@@ -371,6 +371,7 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
     }
     if instruction.status != LiftStatus::Exact
         && !crate::ir::mips_divide_partial(instruction)
+        && !crate::ir::x86_16_far_return_partial(instruction)
         && !crate::ir::r5900_float_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)

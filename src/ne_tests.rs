@@ -113,7 +113,7 @@ fn open(file: &[u8]) -> Result<Image> {
 /// Segment 1: `push bp; mov bp,sp; mov ax,[bp+6]; call far KERNEL.91;
 /// call far 2:0010; jmp short +0; inc ax; pop bp; retf 2` with the two far
 /// pointers patched by relocation records.
-fn entry_module() -> Vec<u8> {
+pub(crate) fn entry_module() -> Vec<u8> {
     let mut one = vec![
         0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, // push bp; mov bp,sp; mov ax,[bp+6]
         0x9a, 0xff, 0xff, 0x00, 0x00, // call far (KERNEL.91) at 0x06
@@ -136,6 +136,52 @@ fn entry_module() -> Vec<u8> {
     )
 }
 
+/// A module with three exported ordinals: 1 and 2 are named by the resident
+/// name table, and 2 gets a longer name from the non-resident table. Segment
+/// 2 has two entry points, 0x0010 and 0x0020; segment 1 has one.
+pub(crate) fn named_module() -> Vec<u8> {
+    let one = vec![0xc3];
+    let mut two = vec![0x31, 0xc0, 0xcb]; // xor ax,ax; retf
+    two.resize(0x30, 0x90);
+    let entry_table = [
+        2, 2, 0, 0x10, 0, 0, 0x20, 0, // ordinals 1 and 2 in segment 2
+        1, 1, 0, 0x00, 0, // ordinal 3 in segment 1
+        0, 0,
+    ];
+    let mut file = module(
+        &[code(&one, Vec::new()), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &entry_table,
+    );
+    put16(&mut file, NE + 0x0c, 0x8002);
+    let resident_offset = (file.len() - NE) as u16;
+    file.extend_from_slice(&pascal_name("NAMED", 0));
+    file.extend_from_slice(&pascal_name("ExportOne", 1));
+    file.extend_from_slice(&pascal_name("ExportTwo", 2));
+    file.push(0);
+    put16(&mut file, NE + 0x26, resident_offset);
+    let nonresident_offset = u32::try_from(file.len()).unwrap();
+    file.extend_from_slice(&nonresident_name("ExportTwoFull", 2));
+    file.extend_from_slice(&[0, 0, 0]);
+    file[NE + 0x2c..NE + 0x30].copy_from_slice(&nonresident_offset.to_le_bytes());
+    file
+}
+
+fn pascal_name(name: &str, ordinal: u16) -> Vec<u8> {
+    let mut bytes = vec![u8::try_from(name.len()).unwrap()];
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    bytes
+}
+
+fn nonresident_name(name: &str, ordinal: u16) -> Vec<u8> {
+    let mut bytes = ordinal.to_le_bytes().to_vec();
+    bytes.push(u8::try_from(name.len()).unwrap());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes
+}
+
 #[test]
 fn parses_the_header_segments_and_entry() {
     let file = entry_module();
@@ -147,6 +193,33 @@ fn parses_the_header_segments_and_entry() {
     assert!(module.segment_at(0x2_0002).is_some());
     assert!(module.segment_at(0x3_0000).is_none());
     assert!(module.segment_at(0).is_none());
+}
+
+#[test]
+fn metadata_reads_entry_ordinals_and_both_name_tables() {
+    let file = named_module();
+    let module = parsed(&file);
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+
+    assert_eq!(metadata.status, "complete");
+    assert_eq!(metadata.module_name.as_deref(), Some("NAMED"));
+    assert!(metadata.library);
+    assert_eq!(metadata.export_count, 3);
+    assert_eq!(metadata.exports[0].address, Some(0x2_0010));
+    assert_eq!(metadata.exports[0].name.as_deref(), Some("ExportOne"));
+    assert_eq!(metadata.exports[0].name_source, Some("resident_name_table"));
+    // The non-resident name table overrides a shorter resident name.
+    assert_eq!(metadata.exports[1].address, Some(0x2_0020));
+    assert_eq!(metadata.exports[1].name.as_deref(), Some("ExportTwoFull"));
+    assert_eq!(
+        metadata.exports[1].name_source,
+        Some("nonresident_name_table")
+    );
+    assert_eq!(metadata.exports[2].address, Some(0x1_0000));
+    assert_eq!(metadata.exports[2].name, None);
+    assert!(metadata.imports.is_empty());
+    assert!(metadata.resource_table.is_none());
+    assert!(metadata.warnings.is_empty());
 }
 
 #[test]
@@ -478,6 +551,52 @@ fn the_entry_decompiles_with_its_relocated_far_calls() {
         .join("\n");
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
     assert!(!listing.contains("PE import"), "{listing}");
+}
+
+#[test]
+fn a_far_return_is_a_partial_return_not_an_opaque_block() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x2_0000,
+        Limits {
+            max_instructions: 1000,
+            max_blocks: 100,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let ret = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x2_0002)
+        .expect("the far return is lifted");
+    assert_eq!(ret.status, crate::ir::LiftStatus::Partial);
+    assert!(matches!(
+        ret.effects.first(),
+        Some(crate::ir::Effect::Return { stack_pop_bytes: 0 })
+    ));
+    assert!(ret.effects.iter().any(|effect| matches!(
+        effect,
+        crate::ir::Effect::BoundedOpaque { reason, segment_bases, .. }
+            if reason.contains("far return pops CS") && segment_bases.as_slice() == ["cs"]
+    )));
+    let ssa = crate::ssa::build_ssa(&ir);
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let direct = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(direct.contains("return_to_caller(0)"), "{direct}");
+    let pipeline = decompiled(&graph);
+    assert!(
+        pipeline.contains("far return pops CS"),
+        "{pipeline}"
+    );
 }
 
 /// A small deterministic generator for the mutation loop.

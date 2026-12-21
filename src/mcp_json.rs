@@ -20,6 +20,7 @@ pub fn encode_addresses(value: &mut Value) {
                     "entry" | "source" if field.is_object() => encode_addresses(field),
                     "tokens" => crate::decompile::tokens::encode_wide_token_addresses(field),
                     "address"
+                    | "patch_address"
                     | "entry"
                     | "start"
                     | "end"

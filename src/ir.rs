@@ -4042,6 +4042,11 @@ pub(crate) fn r5900_quadword_address_valid(value: &Value) -> bool {
     }
 }
 
+/// A 16-bit far return is partial only in its `CS` segment state.
+pub(crate) fn x86_16_far_return_partial(instruction: &InstructionIr) -> bool {
+    x86_16_ir::far_return_partial(instruction)
+}
+
 /// A successful R5900 COP1 word access has only the recorded write.
 /// The partial status keeps its unmodeled exception path visible.
 pub(crate) fn r5900_float_memory_partial(instruction: &InstructionIr) -> bool {

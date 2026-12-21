@@ -14,6 +14,7 @@
 //! image declared them in.
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 
 /// The image format name of an NE module.
 pub const FORMAT: &str = "ne";
@@ -22,6 +23,107 @@ pub const FORMAT: &str = "ne";
 pub const ARCHITECTURE: &str = "x86_16";
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// The largest file prefix an NE metadata pass reads. The relocation pass
+/// uses the same bound; all name and resource table offsets are bounded by
+/// this before any table is read.
+const MAX_METADATA_FILE_BYTES: u64 = 64 << 20;
+/// Bytes one name-table scan may cover; a table past this is reported partial.
+const MAX_NAME_TABLE_BYTES: usize = 1 << 20;
+/// Resource group rows read for an inspection page.
+const MAX_RESOURCE_GROUPS: usize = 4096;
+/// Export rows kept in an inspection page. The full rows are still used by
+/// the function index.
+const INSPECT_EXPORT_ROWS: usize = 64;
+/// Import rows kept in an inspection page.
+const INSPECT_IMPORT_ROWS: usize = 64;
+
+/// One exported entry point from the NE entry table. An ordinal whose entry
+/// is a constant, or whose segment is not declared, has no address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeExport {
+    pub ordinal: u16,
+    pub address: Option<u64>,
+    pub name: Option<String>,
+    pub name_source: Option<&'static str>,
+}
+
+/// One import discovered through an NE far-pointer relocation record. The
+/// `patch_address` is where the 16:16 pointer is stored in this module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeImport {
+    pub patch_address: u64,
+    pub library: String,
+    pub name: Option<String>,
+    pub ordinal: Option<u16>,
+}
+
+/// A bounded summary of the NE resource table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeResourceTable {
+    pub header_relative_offset: u16,
+    pub file_offset: u64,
+    pub alignment_shift: u16,
+    pub groups: usize,
+    pub resources: u64,
+    pub status: &'static str,
+}
+
+/// Everything NE-specific that can be read from the file, including all
+/// export rows used to build a function index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeMetadata {
+    pub status: &'static str,
+    pub module_name: Option<String>,
+    pub library: bool,
+    pub entry_table_offset: u16,
+    pub entry_table_size: u16,
+    pub export_count: usize,
+    pub exports: Vec<NeExport>,
+    pub imports: Vec<NeImport>,
+    pub resource_table: Option<NeResourceTable>,
+    pub warnings: Vec<String>,
+}
+
+/// The bounded NE view included in `inspect` and MCP `inspect_artifact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeInspection {
+    pub status: &'static str,
+    pub module_name: Option<String>,
+    pub library: bool,
+    pub entry_table_offset: u16,
+    pub entry_table_size: u16,
+    pub export_count: usize,
+    pub exports: Vec<NeExport>,
+    pub imports: Vec<NeImport>,
+    pub import_count: usize,
+    pub resource_table: Option<NeResourceTable>,
+    pub warnings: Vec<String>,
+}
+
+impl NeInspection {
+    pub(crate) fn unreadable(error: String) -> Self {
+        Self {
+            status: "partial",
+            module_name: None,
+            library: false,
+            entry_table_offset: 0,
+            entry_table_size: 0,
+            export_count: 0,
+            exports: Vec::new(),
+            imports: Vec::new(),
+            import_count: 0,
+            resource_table: None,
+            warnings: vec![error],
+        }
+    }
+}
 
 /// The NE header, with the field offsets of the documented format.
 #[derive(Debug, Clone)]
@@ -68,6 +170,10 @@ pub struct NeHeader {
     /// It holds length-prefixed strings: the module names and the names of
     /// functions imported by name.
     pub imported_names_table_offset: u16,
+    /// File offset of the non-resident name table. Unlike the other table
+    /// offsets, this one counts from the start of the file. It pairs
+    /// export ordinals with length-prefixed names.
+    pub nonresident_name_table_offset: u32,
     /// Alignment shift for segment offsets; 0 means 9. A segment at
     /// sector n is at file offset n * 2^shift.
     pub alignment_shift: u16,
@@ -209,6 +315,7 @@ pub fn parse_ne<R: Read + Seek>(source: &mut R, offset: u64) -> Result<NeModule>
         resident_name_table_offset: word(0x26),
         module_reference_table_offset: word(0x28),
         imported_names_table_offset: word(0x2a),
+        nonresident_name_table_offset: dword(0x2c),
         alignment_shift: word(0x32),
         target_os: header[0x36],
         expected_windows_version: word(0x3e),
@@ -686,6 +793,310 @@ fn module_reference_names(file: &[u8], ne: usize, header: &NeHeader) -> Vec<Stri
         .collect()
 }
 
+/// The largest part of the file an NE metadata pass needs. It covers the
+/// relocation records and every name/resource table, then is clamped to the
+/// file length and the 64 MiB read bound.
+fn metadata_bytes_needed(module: &NeModule) -> u64 {
+    let ne = module.ne_offset;
+    let mut end = relocation_bytes_needed(module);
+    if module.header.resident_name_table_offset >= 0x40 {
+        end = end.max(ne + u64::from(module.header.resident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
+    }
+    if module.header.resource_table_offset >= 0x40 {
+        end = end.max(ne + u64::from(module.header.resource_table_offset) + 2 + 8 * MAX_RESOURCE_GROUPS as u64);
+    }
+    if module.header.nonresident_name_table_offset != 0 {
+        end = end.max(u64::from(module.header.nonresident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
+    }
+    end.min(MAX_METADATA_FILE_BYTES)
+}
+
+/// Read all NE metadata this version exposes: exports from the entry table
+/// and name tables, imports from far-pointer relocations, and a bounded
+/// resource table summary.
+pub fn read_ne_metadata(source: &mut (impl Read + Seek)) -> Result<NeMetadata> {
+    let offset = probe(source)?.context("the image has no NE header")?;
+    let module = parse_ne(source, offset)?;
+    let length = source.seek(SeekFrom::End(0))?;
+    let needed = metadata_bytes_needed(&module).min(length);
+    ensure!(
+        needed <= MAX_METADATA_FILE_BYTES,
+        "the NE metadata tables extend {needed} bytes into the file, past the {MAX_METADATA_FILE_BYTES}-byte read bound"
+    );
+    source.seek(SeekFrom::Start(0))?;
+    let mut bytes = vec![0u8; usize::try_from(needed).context("file too large")?];
+    source.read_exact(&mut bytes)?;
+    Ok(read_ne_metadata_from_bytes(&bytes, &module))
+}
+
+/// [`read_ne_metadata`] over bytes already read from the file.
+pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata {
+    let ne = match usize::try_from(module.ne_offset) {
+        Ok(ne) => ne,
+        Err(_) => {
+            return NeMetadata {
+                status: "partial",
+                module_name: None,
+                library: module.header.module_flags & 0x8000 != 0,
+                entry_table_offset: module.header.entry_table_offset,
+                entry_table_size: module.header.entry_table_size,
+                export_count: 0,
+                exports: Vec::new(),
+                imports: Vec::new(),
+                resource_table: None,
+                warnings: vec!["the NE header offset does not fit in memory".to_owned()],
+            };
+        }
+    };
+    let mut warnings = Vec::new();
+    let (names, module_name) = read_export_names(file, ne, &module.header, &mut warnings);
+    let points = entry_table_points(file, ne, &module.header);
+    let mut exports = Vec::new();
+    for (index, address) in points.into_iter().enumerate() {
+        let ordinal = u16::try_from(index + 1).unwrap_or(u16::MAX);
+        let named = names.get(&ordinal);
+        exports.push(NeExport {
+            ordinal,
+            address,
+            name: named.map(|(name, _)| name.clone()),
+            name_source: named.map(|(_, source)| *source),
+        });
+    }
+    let export_count = exports.len();
+
+    let imports = match read_ne_relocations_from_bytes(file, module) {
+        Ok(relocations) => relocations
+            .into_iter()
+            .filter_map(|(patch_address, target)| match target {
+                NeRelocation::Import {
+                    library,
+                    name,
+                    ordinal,
+                } => Some(NeImport {
+                    patch_address,
+                    library,
+                    name,
+                    ordinal,
+                }),
+                NeRelocation::Internal { .. } => None,
+            })
+            .collect(),
+        Err(error) => {
+            warnings.push(format!("NE relocation table: {error:#}"));
+            Vec::new()
+        }
+    };
+    let resource_table = read_resource_summary(file, ne, &module.header, &mut warnings);
+
+    NeMetadata {
+        status: if warnings.is_empty() { "complete" } else { "partial" },
+        module_name,
+        library: module.header.module_flags & 0x8000 != 0,
+        entry_table_offset: module.header.entry_table_offset,
+        entry_table_size: module.header.entry_table_size,
+        export_count,
+        exports,
+        imports,
+        resource_table,
+        warnings,
+    }
+}
+
+/// [`read_ne_metadata`] from a path the caller already validated.
+pub fn read_ne_metadata_from_path(path: &Path) -> Result<NeMetadata> {
+    let mut source = std::fs::File::open(path).context("opening the snapshot for NE metadata")?;
+    read_ne_metadata(&mut source)
+}
+
+/// The bounded view used by `inspect` and MCP `inspect_artifact`.
+pub fn read_ne_inspection(source: &mut (impl Read + Seek)) -> Result<NeInspection> {
+    Ok(ne_inspection(read_ne_metadata(source)?))
+}
+
+/// [`read_ne_inspection`] from a path the caller already validated.
+pub fn read_ne_inspection_from_path(path: &Path) -> Result<NeInspection> {
+    Ok(ne_inspection(read_ne_metadata_from_path(path)?))
+}
+
+fn ne_inspection(metadata: NeMetadata) -> NeInspection {
+    let NeMetadata {
+        status,
+        module_name,
+        library,
+        entry_table_offset,
+        entry_table_size,
+        export_count,
+        exports,
+        imports,
+        resource_table,
+        warnings,
+    } = metadata;
+    NeInspection {
+        status,
+        module_name,
+        library,
+        entry_table_offset,
+        entry_table_size,
+        export_count,
+        exports: exports.into_iter().take(INSPECT_EXPORT_ROWS).collect(),
+        import_count: imports.len(),
+        imports: imports.into_iter().take(INSPECT_IMPORT_ROWS).collect(),
+        resource_table,
+        warnings,
+    }
+}
+
+/// Export names are paired with ordinals by the resident and non-resident
+/// name tables. The resident table stores names before ordinals; the
+/// non-resident table stores ordinal before name and may override a resident
+/// name with a longer one. Ordinal 0 in the resident table is the module
+/// name, not an export.
+fn read_export_names(
+    file: &[u8],
+    ne: usize,
+    header: &NeHeader,
+    warnings: &mut Vec<String>,
+) -> (BTreeMap<u16, (String, &'static str)>, Option<String>) {
+    let mut names: BTreeMap<u16, (String, &'static str)> = BTreeMap::new();
+    let mut module_name = None;
+    let resident = usize::from(header.resident_name_table_offset);
+    if resident != 0 {
+        if resident < 0x40 {
+            warnings.push("the NE resident name table overlaps the header".to_owned());
+        } else {
+            let mut at = ne.saturating_add(resident);
+            let limit = at.saturating_add(MAX_NAME_TABLE_BYTES).min(file.len());
+            while at < limit {
+                let Some(len) = file.get(at).copied() else {
+                    warnings.push("the NE resident name table is truncated".to_owned());
+                    break;
+                };
+                if len == 0 {
+                    break;
+                }
+                let len = usize::from(len);
+                let Some((text, ordinal)) = read_named_entry(file, at, len, false) else {
+                    warnings.push("the NE resident name table is truncated".to_owned());
+                    break;
+                };
+                if ordinal == 0 {
+                    if module_name.is_none() && !text.is_empty() {
+                        module_name = Some(text);
+                    }
+                } else if !text.is_empty() && names.len() < MAX_ENTRY_ORDINALS {
+                    names.entry(ordinal).or_insert((text, "resident_name_table"));
+                }
+                match at.checked_add(1 + len + 2) {
+                    Some(next) if next <= limit => at = next,
+                    _ => {
+                        warnings.push("the NE resident name table is truncated".to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let nonresident = usize::try_from(header.nonresident_name_table_offset).unwrap_or(usize::MAX);
+    if nonresident != 0 && nonresident < file.len() {
+        let mut at = nonresident;
+        let limit = at.saturating_add(MAX_NAME_TABLE_BYTES).min(file.len());
+        while at + 3 <= limit {
+            let ordinal = u16::from_le_bytes([file[at], file[at + 1]]);
+            let len = usize::from(file[at + 2]);
+            if ordinal == 0 || len == 0 {
+                break;
+            }
+            let Some(bytes) = read_slice(file, at + 3, len) else {
+                warnings.push("the NE non-resident name table is truncated".to_owned());
+                break;
+            };
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            if !text.is_empty() {
+                names.insert(ordinal, (text, "nonresident_name_table"));
+            }
+            match at.checked_add(3 + len) {
+                Some(next) if next <= limit => at = next,
+                _ => {
+                    warnings.push("the NE non-resident name table is truncated".to_owned());
+                    break;
+                }
+            }
+        }
+    }
+    (names, module_name)
+}
+
+/// One resident-table entry: a length-prefixed name then its ordinal.
+fn read_named_entry(file: &[u8], at: usize, len: usize, ordinal_first: bool) -> Option<(String, u16)> {
+    if ordinal_first {
+        let ordinal = read_u16_at(file, at)?;
+        let len = *file.get(at.checked_add(2)?)?;
+        let bytes = read_slice(file, at.checked_add(3)?, usize::from(len))?;
+        Some((String::from_utf8_lossy(bytes).into_owned(), ordinal))
+    } else {
+        let bytes = read_slice(file, at.checked_add(1)?, len)?;
+        let ordinal = read_u16_at(file, at.checked_add(1 + len)?)?;
+        Some((String::from_utf8_lossy(bytes).into_owned(), ordinal))
+    }
+}
+
+/// A bounded summary of the NE resource table. Type and name ids are not
+/// decoded here; the inspection reports whether the table is present, how
+/// many group rows it declares and how many resource instances those rows
+/// cover.
+fn read_resource_summary(
+    file: &[u8],
+    ne: usize,
+    header: &NeHeader,
+    warnings: &mut Vec<String>,
+) -> Option<NeResourceTable> {
+    let offset = usize::from(header.resource_table_offset);
+    if offset == 0 {
+        return None;
+    }
+    let at = ne.saturating_add(offset);
+    let Some(shift) = read_u16_at(file, at) else {
+        warnings.push("the NE resource table is truncated".to_owned());
+        return Some(NeResourceTable {
+            header_relative_offset: header.resource_table_offset,
+            file_offset: (ne as u64).saturating_add(offset as u64),
+            alignment_shift: 0,
+            groups: 0,
+            resources: 0,
+            status: "partial",
+        });
+    };
+    let mut row = at.saturating_add(2);
+    let mut groups = 0_usize;
+    let mut resources = 0_u64;
+    let mut status = "read";
+    while row + 8 <= file.len() {
+        if file[row] == 0 {
+            break;
+        }
+        resources = resources.saturating_add(u64::from(u16::from_le_bytes([file[row + 2], file[row + 3]])));
+        groups += 1;
+        if groups >= MAX_RESOURCE_GROUPS {
+            status = "partial";
+            break;
+        }
+        row += 8;
+    }
+    if row + 8 > file.len() {
+        status = "partial";
+        warnings.push("the NE resource table is truncated".to_owned());
+    }
+    Some(NeResourceTable {
+        header_relative_offset: header.resource_table_offset,
+        file_offset: (ne as u64).saturating_add(offset as u64),
+        alignment_shift: shift,
+        groups,
+        resources,
+        status,
+    })
+}
+
 /// A length-prefixed string: one length byte and that many characters.
 fn read_pascal(file: &[u8], at: usize) -> Option<String> {
     let len = *file.get(at)?;
@@ -705,4 +1116,4 @@ fn read_slice(file: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 
 #[cfg(test)]
 #[path = "ne_tests.rs"]
-mod tests;
+pub(crate) mod tests;

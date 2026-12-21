@@ -40,7 +40,7 @@ use crate::{
     symbols::{self, SymbolRole},
 };
 
-pub const FUNCTION_INDEX_SCHEMA_VERSION: u32 = 1;
+pub const FUNCTION_INDEX_SCHEMA_VERSION: u32 = 2;
 /// Names the discovery rules and name sources this index was built with. A
 /// change to either is a new profile and a new file; older files stay valid.
 ///
@@ -114,6 +114,11 @@ const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
 /// that build did not have.
 const UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-elf-plt-aliases";
+/// v20 names NE exported entry points from the entry table and the resident
+/// or non-resident name tables. v21 adds the internal targets of relocated
+/// NE far calls as inferred function starts. An NE index built under v20 or
+/// earlier lacks those starts, so it is built again.
+const NE_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-ne-far-calls";
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -126,9 +131,21 @@ const MAX_NAME_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPORTS: usize = 65_536;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_WARNINGS: usize = 16;
-const FUNCTION_BYTES: usize = 24;
+const FUNCTION_BYTES_V1: usize = 24;
+const FUNCTION_BYTES: usize = 28;
+
+const fn function_row_bytes(schema_version: u32) -> usize {
+    if schema_version >= 2 {
+        FUNCTION_BYTES
+    } else {
+        FUNCTION_BYTES_V1
+    }
+}
 const NAME_BYTES: usize = 32;
 const NONE: u32 = u32::MAX;
+/// Evidence bits that cannot fit in the low 24 bits of a v1 function row's
+/// `flags` word, kept verbatim in the v2 row's extra evidence word.
+const HIGH_EVIDENCE_BITS: u32 = 0xff00_0000;
 /// Functions before the nearest preceding start that are checked for a
 /// declared extent holding an address.
 const MAX_ENCLOSING_LOOKBACK: usize = 16;
@@ -208,8 +225,16 @@ pub mod evidence {
     pub const LITERAL_BRANCH: u32 = 1 << 23;
     /// An ARM32 load of a pooled pointer in a raw firmware sweep. Inferred.
     pub const ARM32_LITERAL_POOL: u32 = 1 << 24;
+    /// An ordinal and address in an NE entry table, optionally named by the
+    /// resident or non-resident name table. The table row is observed; that
+    /// the entry starts a liftable function is inferred.
+    pub const NE_ENTRY_TABLE: u32 = 1 << 25;
+    /// A relocated 16:16 far pointer in an NE module points at this entry.
+    /// The relocation row is observed; that the target starts a function is
+    /// inferred.
+    pub const NE_FAR_CALL: u32 = 1 << 26;
 
-    pub(super) const NAMES: [(u32, &str); 25] = [
+    pub(super) const NAMES: [(u32, &str); 27] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -235,6 +260,8 @@ pub mod evidence {
         (USER_DEFINITION, "user_definition"),
         (LITERAL_BRANCH, "arm32_literal_branch"),
         (ARM32_LITERAL_POOL, "arm32_literal_pool"),
+        (NE_ENTRY_TABLE, "ne_entry_table"),
+        (NE_FAR_CALL, "ne_far_call"),
     ];
 }
 
@@ -395,6 +422,8 @@ pub struct Function {
     pub end: u64,
     pub flags: u32,
     name: u32,
+    /// Evidence bits above the 24 that fit in `flags` (schema v2 and later).
+    extra_evidence: u32,
 }
 
 impl Function {
@@ -429,13 +458,13 @@ impl Function {
     pub fn evidence(&self) -> Vec<&'static str> {
         evidence::NAMES
             .iter()
-            .filter(|(bit, _)| (self.flags >> 8) & bit != 0)
+            .filter(|(bit, _)| self.has_evidence(*bit))
             .map(|(_, name)| *name)
             .collect()
     }
 
     pub fn has_evidence(&self, bit: u32) -> bool {
-        (self.flags >> 8) & bit != 0
+        (self.flags >> 8) & bit != 0 || self.extra_evidence & HIGH_EVIDENCE_BITS & bit != 0
     }
 
     pub fn contains(&self, address: u64) -> bool {
@@ -585,13 +614,19 @@ impl FunctionIndex {
 
     pub fn function(&self, ordinal: usize) -> Function {
         let bytes = self.loaded.section(1);
-        let at = ordinal * FUNCTION_BYTES;
+        let at = ordinal * function_row_bytes(self.header.schema_version);
+        let extra_evidence = if self.header.schema_version >= 2 {
+            u32_at(bytes, at + 24)
+        } else {
+            0
+        };
         Function {
             ordinal,
             address: u64_at(bytes, at),
             end: u64_at(bytes, at + 8),
             name: u32_at(bytes, at + 16),
             flags: u32_at(bytes, at + 20),
+            extra_evidence,
         }
     }
 
@@ -825,6 +860,8 @@ fn index_path(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
 fn profile_for_format(format: &str) -> &'static str {
     if format == crate::xbe::FORMAT {
         XBE_FUNCTION_INDEX_PROFILE
+    } else if format == crate::ne::FORMAT {
+        NE_FUNCTION_INDEX_PROFILE
     } else {
         FUNCTION_INDEX_PROFILE
     }
@@ -899,7 +936,7 @@ fn open(
     let header: FunctionIndexHeader =
         serde_json::from_slice(loaded.section(0)).context("function index header")?;
     ensure!(
-        header.schema_version == FUNCTION_INDEX_SCHEMA_VERSION
+        matches!(header.schema_version, 1 | FUNCTION_INDEX_SCHEMA_VERSION)
             && ((header.profile == profile_for_format(&header.format)
                 && !is_pe_i386(&header.format, &header.architecture))
                 || (is_pe_i386(&header.format, &header.architecture)
@@ -955,8 +992,9 @@ fn open(
     let blob = loaded.section(3).len();
     // Checked: a count near 2^61 would wrap to the table's real size in a
     // release build and send every accessor past the end of the table.
+    let function_row_bytes = function_row_bytes(header.schema_version);
     ensure!(
-        header.function_count.checked_mul(FUNCTION_BYTES) == Some(functions.len())
+        header.function_count.checked_mul(function_row_bytes) == Some(functions.len())
             && header.name_count.checked_mul(NAME_BYTES) == Some(names.len()),
         "function index tables do not match their header"
     );
@@ -973,7 +1011,7 @@ fn open(
             "function index name record is out of range"
         );
     }
-    for at in (0..functions.len()).step_by(FUNCTION_BYTES) {
+    for at in (0..functions.len()).step_by(function_row_bytes) {
         let name = u32_at(functions, at + 16);
         ensure!(
             name == NONE || (name as usize) < header.name_count,
@@ -1224,6 +1262,7 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,
             CandidateEvidence::LiteralBranch { .. } => bits |= evidence::LITERAL_BRANCH,
             CandidateEvidence::Arm32LiteralPool { .. } => bits |= evidence::ARM32_LITERAL_POOL,
+            CandidateEvidence::NeFarCall { .. } => bits |= evidence::NE_FAR_CALL,
             CandidateEvidence::MachoObjcTailStub { .. } => {
                 bits |= evidence::TAIL_JUMP | evidence::IMPORT_THUNK;
             }
@@ -1917,6 +1956,57 @@ fn build_index(
         }
     }
 
+    // NE exported entry points are named by the entry table and the
+    // resident/non-resident name tables. The ordinal-to-address row is
+    // observed; treating it as a liftable function start is inferred, as
+    // with a PE export.
+    if image.info.format == crate::ne::FORMAT {
+        match crate::ne::read_ne_metadata_from_path(snapshot) {
+            Ok(metadata) => {
+                symbol_tables = if metadata.status == "complete" {
+                    "read"
+                } else {
+                    "partial"
+                };
+                warnings.extend(metadata.warnings.iter().take(4).cloned());
+                for export in metadata.exports {
+                    let Some(address) = export.address else {
+                        continue;
+                    };
+                    if !image.is_executable_address(address) {
+                        continue;
+                    }
+                    let Some(name) = export.name.as_deref().and_then(bounded_name) else {
+                        continue;
+                    };
+                    if names.iter().any(|entry| {
+                        entry.kind == NameKind::Function && entry.address == address && entry.name == name
+                    }) {
+                        continue;
+                    }
+                    let function = functions.entry(address).or_insert(PendingFunction {
+                        declared_size: None,
+                        confidence: CandidateConfidence::SymbolTable,
+                        arm_mode: None,
+                        evidence: 0,
+                    });
+                    function.evidence |= evidence::NE_ENTRY_TABLE;
+                    names.push(PendingName {
+                        name,
+                        detail: None,
+                        inferred_from: None,
+                        address,
+                        kind: NameKind::Function,
+                    });
+                }
+            }
+            Err(error) => {
+                symbol_tables = "partial";
+                warnings.push(format!("NE entry and name tables were not read: {error:#}"));
+            }
+        }
+    }
+
     if image.info.format == "pe" {
         match image.pe_discovery_exports(MAX_EXPORTS) {
             Ok((base, page)) => {
@@ -2362,6 +2452,10 @@ fn build_index(
         function_bytes.extend_from_slice(&end.to_le_bytes());
         function_bytes.extend_from_slice(&name.to_le_bytes());
         function_bytes.extend_from_slice(&flags.to_le_bytes());
+        // Schema v2 keeps every evidence bit verbatim. The low bits are also
+        // in `flags`, so an old reader can still read a v2 row's first 24
+        // bytes when it is handed one.
+        function_bytes.extend_from_slice(&function.evidence.to_le_bytes());
     }
 
     let mut blob: Vec<u8> = Vec::new();
@@ -2502,6 +2596,35 @@ mod tests {
             .unwrap();
         let index = build(&root, &binary_id, &snapshot, &image).unwrap();
         (scratch, binary_id, index)
+    }
+
+    #[test]
+    fn ne_entry_names_are_searchable_function_names() {
+        let bytes = crate::ne::tests::named_module();
+        let (_scratch, _binary_id, index) = built("fnidx-ne-exports", &bytes);
+        assert_eq!(index.header.profile, NE_FUNCTION_INDEX_PROFILE);
+        for (name, address) in [("ExportOne", 0x2_0010), ("ExportTwoFull", 0x2_0020)] {
+            let mut rows = index.names_exact(name);
+            let ordinal = rows
+                .next()
+                .unwrap_or_else(|| panic!("{name} was not indexed"));
+            let row = index.name(ordinal);
+            assert_eq!(row.name, name);
+            assert_eq!(row.address, address);
+            assert_eq!(row.kind, NameKind::Function);
+            assert!(index.at_entry(address).is_some(), "{name} has no start");
+        }
+    }
+
+    #[test]
+    fn ne_relocated_far_call_target_is_indexed_with_its_evidence() {
+        let bytes = crate::ne::tests::entry_module();
+        let (_scratch, _binary_id, index) = built("fnidx-ne-far-call", &bytes);
+        assert_eq!(index.header.profile, NE_FUNCTION_INDEX_PROFILE);
+        let function = index
+            .at_entry(0x2_0000)
+            .expect("the internal far-call target has no function start");
+        assert!(function.has_evidence(evidence::NE_FAR_CALL));
     }
 
     #[cfg(windows)]

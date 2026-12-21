@@ -1385,6 +1385,14 @@ const MACHO_METADATA_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+ima
 /// are still found (`metadata_starts_newest_key`).
 const MACHO_UNWIND_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v143");
 
+/// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
+/// seeds the internal targets of relocated far pointers
+/// (`DiscoveryPolicy::ne_far_calls`). The sweep name, analysis profile, graphs
+/// and pseudocode stay those of the base profile; only discovery, and with it
+/// the sweep id, changes. NE plans made before v190 keep their keys and
+/// candidates.
+const NE_FAR_CALL_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v190");
+
 /// The key of a new plan: the latest semantic key, plus the discovery
 /// marker of the formats whose discovery a later sweep version changes
 /// (v125 for ELF x86-64 and PE32+ x64, v143 for Mach-O arm64). The Mach-O
@@ -4906,7 +4914,12 @@ fn verified_snapshot_sweep_profile(
     binary_id: &str,
 ) -> Result<(ProfileKey, Option<Box<Image>>)> {
     let (name, thin_intel_executable, cpu) = snapshot_sweep_profile(path);
-    let ordinary = cpu.newest_key(name);
+    let mut ordinary = cpu.newest_key(name);
+    if let Ok(mut probe_file) = File::open(path)
+        && matches!(crate::ne::probe(&mut probe_file), Ok(Some(_)))
+    {
+        ordinary.discovery = Some(NE_FAR_CALL_DISCOVERY.to_owned());
+    }
     if !thin_intel_executable {
         return Ok((ordinary, None));
     }
@@ -5088,6 +5101,7 @@ fn prepare_sweep_plan<'a, T>(
                     macho_unwind_starts: profile.discovery.as_deref()
                         == Some(MACHO_UNWIND_STARTS_DISCOVERY),
                     macho_unwind_libunwind_rows: reads_libunwind_rows(&profile.name),
+                    ne_far_calls: profile.discovery.as_deref() == Some(NE_FAR_CALL_DISCOVERY),
                     objc_tail_stubs: matches!(
                         profile.name.as_str(),
                         MACHO_SELECTOR_TAIL_SWEEP_PROFILE
@@ -9875,6 +9889,18 @@ user-definitions
 
     use super::*;
     use crate::store::snapshot_input;
+
+    #[test]
+    fn ne_snapshot_carries_the_far_call_discovery_marker() {
+        let root = crate::store::trust::tests::scratch("sweep-ne-far-call");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("far.exe");
+        fs::write(&path, crate::ne::tests::entry_module()).unwrap();
+        let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
+        assert_eq!(key.discovery.as_deref(), Some(NE_FAR_CALL_DISCOVERY));
+        assert!(verified_image.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     struct Fixture {
         root: PathBuf,

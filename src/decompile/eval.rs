@@ -2195,6 +2195,7 @@ impl Machine {
             _ if bounded => Unknowns::Bounded,
             _ if instruction.status != LiftStatus::Exact
                 && !crate::ir::mips_divide_partial(instruction)
+                && !crate::ir::x86_16_far_return_partial(instruction)
                 && !crate::ir::r5900_float_memory_partial(instruction) =>
             {
                 Unknowns::All

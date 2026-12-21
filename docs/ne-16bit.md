@@ -38,16 +38,27 @@ no target, and a fall-through that leaves a window ends the block.
   through the entry table) or to an import (a module name and the function's
   name or ordinal). A non-additive record's chain of patched places is
   followed until `0xFFFF`, a link outside the segment, or a place patched
-  already. Internal targets outside every declared segment are dropped.
-  Selector, offset and low-byte records, operating-system fixups and 32-bit
-  forms are not named yet.
-- Bounds: the relocation pass reads at most 64 MiB of the file and refuses a
-  module with more than 2^20 records or 2^22 patched places, and an entry
-  table numbers at most 65,535 ordinals. A refused pass names no far calls;
-  they stay unsupported in the IR.
+  already. Internal targets outside every declared segment are dropped and
+  seed inferred function starts in discovery (`ne_far_call` evidence; new
+  sweep plans carry the v190 discovery marker). Selector, offset and low-byte
+  records, operating-system fixups and 32-bit forms are not named yet.
+- The entry table, the resident name table and the non-resident name table.
+  Ordinals with an entry become function names (`ordinal -> address`) in the
+  function index, so `find_function`, `function_at` and `decompile` accept an
+  exported name. The non-resident table overrides a shorter resident name.
+  A bounded summary of the resource table (offset, alignment shift, group
+  and resource counts) is shown by `inspect`.
+- Bounds: the metadata and relocation passes read at most 64 MiB of the file
+  and refuse a module with more than 2^20 records or 2^22 patched places,
+  and an entry table numbers at most 65,535 ordinals. A refused pass names
+  no far calls; they stay unsupported in the IR. `inspect` pages at most 64
+  export and 64 import rows; the full export rows are used by the index.
 
-Relocations and the entry table are observed metadata. Function starts come
-from traversal only, so they and everything derived from them are inferred.
+Relocations, entry-table ordinals and name-table rows are observed metadata.
+That an exported entry or an internal far-pointer target is a liftable
+function start is inferred, as with a PE export. `inspect` reports the source of each name (`resident_name_table`,
+`nonresident_name_table` or `relocation`) and the resource table's read
+status.
 
 ## Lifting
 
@@ -70,8 +81,16 @@ pointer, the way a PE call goes through its IAT slot. The pseudocode names it
 like a PE import (`KERNEL_ordinal_91`, or the function's name) with the
 provenance comment `/* NE import "KERNEL.91" via relocated far pointer ... */`.
 
-Left unsupported, each as an explicit opaque effect: far returns (`retf`),
-`iret`, far transfers without a relocation record, indirect far transfers,
+A far return (`retf`, `retf imm16`) is lifted as a partial return: the
+control transfer and the caller-cleanup bytes are modeled, and a bounded
+opaque effect records that the popped `CS` segment base is not represented
+in the IR. The direct SSA renderer prints `return_to_caller(n)`; the full
+agent-facing pipeline keeps the CS-pop reason as an explicit opaque line
+because the segment state is still unmodeled. `iret` also pops FLAGS and
+stays opaque.
+
+Left unsupported, each as an explicit opaque effect: `iret`, far transfers
+without a relocation record, indirect far transfers,
 string instructions and `rep`/`lock` prefixes, `int`, `in`/`out`,
 `jcxz`/`loop`, `les`/`lds`, `mul`/`div`/`idiv`, rotates, `enter`, flag and
 interrupt-control instructions, x87, and any instruction that uses a 32-bit
@@ -89,24 +108,28 @@ index (`xref-build`) has no NE-specific rows.
 ## Usage
 
 ```bash
-zword inspect APP.EXE                          # NE layout and segment table
+zword inspect APP.EXE                          # NE layout, entries, imports and resources
+zword find-function LIB.DLL ExportName         # exported ordinals are searchable names
 zword decompile --entry APP.EXE                # the entry point
+zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
+zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
 
 ## Known limitations
 
-- No function names: the entry table's exported entry points and the
-  resident and non-resident name tables are not used as function starts or
-  names yet, so a library without an entry point needs `--assume-entry`.
-- Function discovery does not follow far calls, so a function reached only
-  by a relocated far call (as most Win16 code is) is not a sweep candidate;
-  decompile it by address with `--assume-entry`.
+- Only internal 16:16 far-pointer relocations seed discovery. Imports keep
+  their relocation names and do not create local function starts; an import
+  call through a patched pointer is still `partial` at the call boundary.
 - Data segments are mapped, but their relocation records are not read and
   they are not scanned for pointers.
-- Far returns are unsupported, so a function that ends in `retf` is partial.
-- MCP `inspect_artifact` reports an NE module `partial`: inspection does not
-  list its entry, import and resource tables.
+- A function ending in `retf` is `partial`: the return and its cleanup are
+  modeled in the IR (and printed by the direct renderer), but the popped
+  `CS` segment state stays opaque in the full pipeline.
+- MCP `inspect_artifact` reports `complete` for an NE module whose image and
+  bounded metadata inspection both read cleanly. A truncated or unreadable
+  entry, name, import or resource table is reported `partial` with warnings;
+  no image is `unsupported`.

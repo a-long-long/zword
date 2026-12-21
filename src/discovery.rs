@@ -284,6 +284,12 @@ pub enum CandidateEvidence {
         #[serde(flatten)]
         witness: Box<MachoObjcTailStubEvidence>,
     },
+    /// A relocated 16:16 far pointer at `patch_address` in an NE module
+    /// points to this address. The relocation row is observed; that its
+    /// target starts a function is inferred.
+    NeFarCall {
+        patch_address: u64,
+    },
     /// A function start the user defined for this binary
     /// (crate::function_definitions). Not observed and not inferred.
     UserDefinition,
@@ -672,6 +678,11 @@ pub(crate) struct DiscoveryPolicy {
     /// counts the patterns left out. Off in [`DiscoveryPolicy::CURRENT`]
     /// too: the function and code indexes keep the candidates they have.
     pub elf_unwind_row_interiors: bool,
+    /// Seed the internal targets of relocated 16:16 far pointers in a 16-bit
+    /// NE module (sweep plans carrying the NE far-call discovery marker and
+    /// the function index). A relocation row is observed; that its target
+    /// starts a function is inferred. Off in plans made before this marker.
+    pub ne_far_calls: bool,
 }
 
 impl DiscoveryPolicy {
@@ -693,6 +704,7 @@ impl DiscoveryPolicy {
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
         elf_unwind_row_interiors: false,
+        ne_far_calls: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1676,6 +1688,37 @@ fn discover_core(
                 break;
             }
             state.traverse();
+        }
+    }
+
+    // Win16 code is reached mostly through relocated far calls. Their
+    // internal targets are observed relocation rows, so seed them as
+    // inferred function starts and traverse from them. Import targets keep
+    // their relocation-name semantics in the analysis pass and start no
+    // local function.
+    if policy.ne_far_calls && image.info.format == crate::ne::FORMAT {
+        match image.ne_relocation_index() {
+            Ok(Some(relocations)) => {
+                let before = state.candidates.len();
+                for (patch_address, target) in relocations {
+                    if let crate::ne::NeRelocation::Internal { address } = target {
+                        state.candidate(
+                            *address,
+                            CandidateConfidence::Inferred,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: *patch_address,
+                            },
+                        );
+                    }
+                }
+                if state.candidates.len() != before {
+                    state.traverse();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => discovery
+                .warnings
+                .push(format!("NE far-call seeds were not read: {error}")),
         }
     }
 
@@ -4588,6 +4631,44 @@ mod tests {
 
     fn sectionless_image(entry: u64, machine: u16, code: &[u8]) -> Image {
         sectionless_image_with_unwind(entry, machine, code, None)
+    }
+
+    #[test]
+    fn ne_far_call_policy_seeds_a_relocated_internal_target() {
+        let bytes = crate::ne::tests::entry_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("far-calls.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let seeded = |ne_far_calls| {
+            discover_with_policy(
+                &image,
+                DiscoveryLimits::default(),
+                DiscoveryPolicy {
+                    ne_far_calls,
+                    ..DiscoveryPolicy::CURRENT
+                },
+            )
+        };
+        let before = seeded(false);
+        let after = seeded(true);
+        let evidence = |discovery: &Discovery| {
+            discovery.candidates.iter().find_map(|candidate| {
+                (candidate.address == 0x2_0000).then(|| {
+                    candidate.evidence.iter().any(|item| {
+                        matches!(
+                            item,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: 0x1_000c
+                            }
+                        )
+                    })
+                })
+            })
+        };
+        assert_ne!(evidence(&before), Some(true));
+        assert_eq!(evidence(&after), Some(true));
     }
 
     /// v134 discovery (`arm32_elf_core`) reads the Thumb-only core a

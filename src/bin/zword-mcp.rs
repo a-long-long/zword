@@ -5945,14 +5945,20 @@ impl Zword {
                 | artifact::ArtifactKind::EncryptedDmg
                 | artifact::ArtifactKind::Le
                 | artifact::ArtifactKind::Lx => "unsupported",
-                // A 16-bit NE module whose image opens has a segment-
-                // linearized layout, but inspection does not list its entry,
-                // import and resource tables: partial.
+                // A 16-bit NE module is complete when its image opens and
+                // the bounded inspection of entry, name, import and resource
+                // tables read cleanly. A warning or unreadable table stays
+                // partial; no image stays unsupported.
                 artifact::ArtifactKind::Ne => {
-                    if info.image.is_some() {
-                        "partial"
-                    } else {
-                        "unsupported"
+                    let ne = info
+                        .legacy_executable
+                        .as_ref()
+                        .and_then(|legacy| legacy.ne.as_ref());
+                    match (info.image.as_ref(), ne.map(|report| report.status)) {
+                        (Some(_), Some("complete")) => "complete",
+                        (Some(_), Some("partial" | "unreadable")) | (Some(_), None) => "partial",
+                        (None, _) => "unsupported",
+                        _ => "partial",
                     }
                 }
                 artifact::ArtifactKind::Pe => match info.clr.as_ref().map(|clr| clr.status) {
@@ -10751,7 +10757,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Find a named function, import, thunk or data symbol from path or binary_id. Searches ELF/Mach-O symbols, PE imports/exports, Go tables and supported Rust/C++ demangled names. Exact by default; contains and ignore_case control matching; match is exact, contains, substring_fallback, entry_role (PE entry role) or pseudocode_spelling. Rows are in matches, each with kind (function, import_thunk, import, data), section and decompilable. Only decompilable true is code: import is a pointer slot; data is a variable or pointer, with its pointee (resolve_data reads more). named_by lists the tables naming the address (symbol, pe_export, go_runtime_function, objc_metadata, swift_metadata, import_table); name_inferred_from marks an inferred name. detail full adds extent, size and evidence. Page with next_offset. No sweep required. Repeat on preparing; partial discovery makes a missing name inconclusive."
+        description = "Find a named function, import, thunk or data symbol from path or binary_id. Searches ELF/Mach-O symbols, PE imports/exports, NE entry-table names, Go tables and supported Rust/C++ demangled names. Exact by default; contains and ignore_case control matching; match is exact, contains, substring_fallback, entry_role (PE entry role) or pseudocode_spelling. Rows are in matches, each with kind (function, import_thunk, import, data), section and decompilable. Only decompilable true is code: import is a pointer slot; data is a variable or pointer, with its pointee (resolve_data reads more). named_by lists the tables naming the address (symbol, pe_export, ne_entry_table, go_runtime_function, objc_metadata, swift_metadata, import_table); name_inferred_from marks an inferred name. detail full adds extent, size and evidence. Page with next_offset. No sweep required. Repeat on preparing; partial discovery makes a missing name inconclusive."
     )]
     async fn find_function(
         &self,

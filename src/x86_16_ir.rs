@@ -49,6 +49,19 @@ pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> I
     }
 }
 
+/// A far return is partial only because the popped `CS` segment base is not
+/// modeled; its control transfer and cleanup bytes are lowered normally.
+pub(super) fn far_return_partial(instruction: &InstructionIr) -> bool {
+    instruction.status == LiftStatus::Partial
+        && instruction.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::BoundedOpaque { segment_bases, .. }
+                    if segment_bases.iter().any(|segment| segment == "cs")
+            )
+        })
+}
+
 fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
     if instruction.has_lock_prefix()
         || instruction.has_rep_prefix()
@@ -166,15 +179,30 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             );
         }
         FlowControl::Return => {
-            let stack_pop_bytes = match instruction.code() {
-                Code::Retnw => 0,
-                Code::Retnw_imm16 => instruction.immediate16(),
-                // A far return also pops CS, and IRET pops CS and FLAGS: the
-                // return effect has no form for those, so they stay
-                // unsupported rather than lifted as a near return.
+            let (status, stack_pop_bytes, far) = match instruction.code() {
+                Code::Retnw => (LiftStatus::Exact, 0, false),
+                Code::Retnw_imm16 => (LiftStatus::Exact, instruction.immediate16(), false),
+                // A far return pops CS after IP. The standard Return effect
+                // models the control transfer and the caller-cleanup bytes;
+                // the segment-state pop stays explicit because the IR has no
+                // CS lifetime for 16-bit code.
+                Code::Retfw => (LiftStatus::Partial, 0, true),
+                Code::Retfw_imm16 => (LiftStatus::Partial, instruction.immediate16(), true),
+                // IRET also pops FLAGS, so it stays opaque.
                 _ => return unsupported("return form is not modeled for 16-bit x86"),
             };
-            return (LiftStatus::Exact, vec![Effect::Return { stack_pop_bytes }]);
+            let mut effects = vec![Effect::Return { stack_pop_bytes }];
+            if far {
+                effects.push(Effect::BoundedOpaque {
+                    reason: "far return pops CS; 16-bit segment state is not modeled".to_owned(),
+                    registers: Vec::new(),
+                    segment_bases: vec!["cs".to_owned()],
+                    flags: false,
+                    direction_flag: false,
+                    memory: false,
+                });
+            }
+            return (status, effects);
         }
         FlowControl::Next => {}
         _ => return unsupported("control flow form is not modeled for 16-bit x86"),
@@ -826,6 +854,30 @@ mod tests {
             }]
         ));
 
+        let far = lift_hex("cb");
+        assert_eq!(far.status, LiftStatus::Partial);
+        assert!(matches!(
+            far.effects.as_slice(),
+            [
+                Effect::Return {
+                    stack_pop_bytes: 0
+                },
+                Effect::BoundedOpaque { reason, segment_bases, .. }
+            ] if reason == "far return pops CS; 16-bit segment state is not modeled"
+                && segment_bases.as_slice() == ["cs"]
+        ));
+        let far_imm = lift_hex("ca0400");
+        assert_eq!(far_imm.status, LiftStatus::Partial);
+        assert!(matches!(
+            far_imm.effects.as_slice(),
+            [
+                Effect::Return {
+                    stack_pop_bytes: 4
+                },
+                Effect::BoundedOpaque { .. }
+            ]
+        ));
+
         let push = lift_hex("50");
         assert_eq!(push.status, LiftStatus::Exact);
         let [
@@ -880,8 +932,6 @@ mod tests {
     #[test]
     fn unmodeled_sixteen_bit_forms_stay_opaque() {
         for bytes in [
-            "cb",             // retf
-            "ca0400",         // retf 4
             "cf",             // iret
             "66b878563412",   // mov eax, imm32 (operand-size prefix)
             "678b03",         // mov ax, [ebx] (address-size prefix)
