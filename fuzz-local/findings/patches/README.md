@@ -2,7 +2,11 @@
 
 Each patch is a `git diff` against `bf9cf70b`. They were written during the
 fuzz campaign and reverted from this branch because other agents own the
-files. Apply with `git apply fuzz-local/findings/patches/<name>.patch`.
+files. The fixes are already in the current tree, so `sync.sh` does not apply
+these patches by default; reapplying them duplicates code (for example,
+`types_debug.patch` redefines `max_expansion`). Set `ZFUZZ_APPLY_PATCHES=1`
+only when reproducing the original campaign. To apply one manually, use
+`git apply fuzz-local/findings/patches/<name>.patch`.
 Reproduce a finding with
 `fuzz-local/scripts/zf.sh repro --target <target> --stack-kb 2048 --mem-mb 2048 --timeout-ms 10000 <input>`
 (the `zfuzz` binary built from `fuzz-local/`, profile `fuzz`, which keeps

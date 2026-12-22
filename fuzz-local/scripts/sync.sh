@@ -19,18 +19,21 @@ rsync -a --delete --exclude .git --exclude target \
   --exclude '/fuzz-local/findings' --exclude '/fuzz-local/target' \
   --exclude '/fuzz/Cargo.lock' --exclude '/fuzz/corpus' --exclude '/fuzz/artifacts' \
   "$HERE/" "$DEST/src/"
-# The fuzzed tree is this branch plus the suggested patches for files other
-# agents own (fuzz-local/findings/patches), so known findings do not mask
-# what lies behind them.
-for p in "$HERE"/fuzz-local/findings/patches/*.patch; do
-  [ -f "$p" ] || continue
-  # A Windows checkout has CRLF files; the patches are LF.
-  for f in $(sed -n 's#^+++ b/##p' "$p"); do tr -d '\r' <"$DEST/src/$f" >"$DEST/src/$f.lf" && mv "$DEST/src/$f.lf" "$DEST/src/$f"; done
-  (cd "$DEST/src" && patch -s -p1 --forward <"$p") || echo "patch failed: $p"
-  for f in $(sed -n 's#^+++ b/##p' "$p"); do
-    cmp -s "$DEST/src/$f" "$DEST/patched/$f" 2>/dev/null && touch -r "$DEST/patched/$f" "$DEST/src/$f"
+# The patches under fuzz-local/findings/patches target the old bf9cf70b
+# campaign tree. Their fixes are already in the current tree; applying them
+# again duplicates code (types_debug.patch redefines max_expansion). Opt in
+# only when reproducing that original campaign.
+if [ "${ZFUZZ_APPLY_PATCHES:-0}" = "1" ]; then
+  for p in "$HERE"/fuzz-local/findings/patches/*.patch; do
+    [ -f "$p" ] || continue
+    # A Windows checkout has CRLF files; the patches are LF.
+    for f in $(sed -n 's#^+++ b/##p' "$p"); do tr -d '\r' <"$DEST/src/$f" >"$DEST/src/$f.lf" && mv "$DEST/src/$f.lf" "$DEST/src/$f"; done
+    (cd "$DEST/src" && patch -s -p1 --forward <"$p") || echo "patch failed: $p"
+    for f in $(sed -n 's#^+++ b/##p' "$p"); do
+      cmp -s "$DEST/src/$f" "$DEST/patched/$f" 2>/dev/null && touch -r "$DEST/patched/$f" "$DEST/src/$f"
+    done
   done
-done
+fi
 cd "$DEST/src/fuzz-local"
 if [ "$1" = "--lock" ]; then
   taskset -c 8-19 cargo metadata --offline --format-version 1 >/dev/null
