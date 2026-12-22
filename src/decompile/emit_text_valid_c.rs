@@ -401,8 +401,7 @@ impl Printer<'_> {
                         let _ = write!(line.text, "(uint{bits}_t)(");
                         self.typed_low(line, low, bits, false);
                         line.text.push_str(" * ");
-                        let printed =
-                            self.typed_source(line, multiplier, bits, false, reads, args);
+                        let printed = self.typed_source(line, multiplier, bits, false, reads, args);
                         line.text.push(')');
                         printed
                     }

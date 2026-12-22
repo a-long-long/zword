@@ -434,8 +434,11 @@ fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, Vec<String>)> {
             dividend_high,
             ..
         } => {
-            let pair =
-                crate::ir::x86_divide_registers(*bits, dividend_low.as_ref(), dividend_high.as_ref())?;
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+            )?;
             let mut roots = vec![pair.low.root.as_str().to_owned()];
             if *bits != 8 {
                 roots.push(pair.high.root.as_str().to_owned());
