@@ -118,6 +118,53 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
                 }],
             );
         }
+        // CX count branches have no condition code in iced-x86, so they
+        // need their own flow arm. The target is wrapped like every other
+        // 16-bit near branch; the CX decrement is a separate write and the
+        // branch reads the decremented value with its ZF qualifier.
+        FlowControl::ConditionalBranch
+            if matches!(
+                instruction.code(),
+                Code::Jcxz_rel8_16
+                    | Code::Loop_rel8_16_CX
+                    | Code::Loope_rel8_16_CX
+                    | Code::Loopne_rel8_16_CX
+            ) =>
+        {
+            let (register, decrement, zero_flag) = match instruction.code() {
+                Code::Jcxz_rel8_16 => (Register::CX, false, None),
+                Code::Loop_rel8_16_CX => (Register::CX, true, None),
+                Code::Loope_rel8_16_CX => (Register::CX, true, Some(true)),
+                Code::Loopne_rel8_16_CX => (Register::CX, true, Some(false)),
+                _ => return unsupported("count branch form is not modeled for 16-bit x86"),
+            };
+            let Some(counter) = register_slice(register) else {
+                return unsupported("count branch counter is not modeled for 16-bit x86");
+            };
+            let address = match direct_target(record, instruction) {
+                ControlTarget::Direct { address } => address,
+                ControlTarget::Indirect { .. } => {
+                    return unsupported("count branch target is not modeled for 16-bit x86")
+                }
+            };
+            let mut effects = Vec::with_capacity(2);
+            if decrement {
+                let location = Location::Register {
+                    slice: counter.clone(),
+                };
+                effects.push(write(
+                    location.clone(),
+                    binary_constant(BinaryOp::Subtract, read(location), 1, 16),
+                ));
+            }
+            effects.push(Effect::X86CountBranch {
+                target: address,
+                counter,
+                decrement,
+                zero_flag,
+            });
+            return (LiftStatus::Exact, effects);
+        }
         FlowControl::ConditionalBranch
             if instruction.condition_code() != ConditionCode::None
                 && instruction.op0_kind() == OpKind::NearBranch16 =>
@@ -838,6 +885,45 @@ mod tests {
     }
 
     #[test]
+    fn cx_count_branches_are_lifted_with_the_segment_target() {
+        let target = 0x1_0010;
+        let jcxz = lift_hex("e3fe");
+        assert_eq!(jcxz.status, LiftStatus::Exact);
+        assert!(matches!(
+            jcxz.effects.as_slice(),
+            [Effect::X86CountBranch {
+                target: branch_target,
+                counter,
+                decrement: false,
+                zero_flag: None,
+            }] if branch_target == &target && counter.root == "cx" && counter.bits == 16
+        ));
+
+        for (bytes, flag) in [("e2fe", None), ("e1fe", Some(true)), ("e0fe", Some(false))] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [
+                    Effect::Write {
+                        destination: Location::Register { slice },
+                        ..
+                    },
+                    Effect::X86CountBranch {
+                        target: branch_target,
+                        counter,
+                        decrement: true,
+                        zero_flag,
+                    },
+                ] if slice.root == "cx"
+                    && branch_target == &target
+                    && counter.root == "cx"
+                    && *zero_flag == flag
+            ));
+        }
+    }
+
+    #[test]
     fn returns_and_pushes_use_the_sixteen_bit_stack() {
         let ret = lift_hex("c3");
         assert_eq!(ret.status, LiftStatus::Exact);
@@ -941,8 +1027,6 @@ mod tests {
             "f0ff07",         // lock inc word [bx]
             "ad",             // lodsw
             "cd21",           // int 21h
-            "e3fe",           // jcxz
-            "e2fe",           // loop
             "c41e3412",       // les bx, [0x1234]
             "ff1f",           // call far [bx]
             "ff2f",           // jmp far [bx]

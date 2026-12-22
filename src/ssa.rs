@@ -944,18 +944,30 @@ fn effect_access(
             }
             access.writes = Writes::One(flags);
         }
-        Effect::X86Divide { divisor, bits, .. } => {
+        Effect::X86Divide {
+            divisor,
+            bits,
+            dividend_low,
+            dividend_high,
+            ..
+        } => {
             value_reads([divisor], &mut access.reads, remaining_nodes)?;
-            // Both outputs and the flags belong to one instruction. The old
-            // accumulator pair also supplies a divisor that aliases either root.
-            let rax = register("rax");
-            access.reads.insert(rax.clone());
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+            )
+            .ok_or(SsaIssue::SourceSchema)?;
+            // Both outputs and the flags belong to one instruction. The
+            // accumulator pair also supplies a divisor that may alias a root.
+            let low = register(&pair.low.root);
+            access.reads.insert(low.clone());
             let mut outputs = Vec::with_capacity(if *bits == 8 { 2 } else { 3 });
-            outputs.push(rax);
+            outputs.push(low);
             if *bits != 8 {
-                let rdx = register("rdx");
-                access.reads.insert(rdx.clone());
-                outputs.push(rdx);
+                let high = register(&pair.high.root);
+                access.reads.insert(high.clone());
+                outputs.push(high);
             }
             outputs.push(Variable::Flags);
             access.writes = Writes::Many(outputs.into_boxed_slice());
@@ -1016,19 +1028,29 @@ fn effect_access(
             };
         }
         Effect::X86WideMultiply {
-            multiplier, bits, ..
+            multiplier,
+            bits,
+            accumulator,
+            product_high,
+            ..
         } => {
             value_reads([multiplier], &mut access.reads, remaining_nodes)?;
-            let rax = register("rax");
-            access.reads.insert(rax.clone());
+            let pair = crate::ir::x86_wide_multiply_registers(
+                *bits,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+            )
+            .ok_or(SsaIssue::SourceSchema)?;
+            let low = register(&pair.low.root);
+            access.reads.insert(low.clone());
             access.writes = if *bits == 8 {
-                Writes::Many(Box::new([rax, Variable::Flags]))
+                Writes::Many(Box::new([low, Variable::Flags]))
             } else {
-                let rdx = register("rdx");
+                let high = register(&pair.high.root);
                 if *bits == 16 {
-                    access.reads.insert(rdx.clone());
+                    access.reads.insert(high.clone());
                 }
-                Writes::Many(Box::new([rax, rdx, Variable::Flags]))
+                Writes::Many(Box::new([low, high, Variable::Flags]))
             };
         }
         Effect::Aarch64Float {
@@ -2027,16 +2049,22 @@ mod tests {
                     },
                     bits: 8,
                     signed: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    accumulator: None,
+                    product_high: None,
                 },
             ],
         )]));
@@ -2066,6 +2094,63 @@ mod tests {
             [&rax, &rdx, &Variable::Flags]
         );
         assert_eq!(effects[4].reads, [effects[3].writes[0]]);
+    }
+
+    #[test]
+    fn explicit_x86_accumulator_slices_drive_ssa_roots() {
+        let ax = RegisterSlice {
+            root: "ax".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let dx = RegisterSlice {
+            root: "dx".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let result = build_ssa(&function(vec![block(
+            0,
+            &[],
+            vec![
+                Effect::X86WideMultiply {
+                    multiplier: constant(3),
+                    bits: 16,
+                    signed: false,
+                    accumulator: Some(ax.clone()),
+                    product_high: Some(dx.clone()),
+                },
+                Effect::X86Divide {
+                    divisor: constant(3),
+                    bits: 16,
+                    signed: false,
+                    dividend_low: Some(ax),
+                    dividend_high: Some(dx),
+                },
+            ],
+        )]));
+        assert_eq!(result.status, SsaStatus::Complete);
+        let effects: Vec<_> = result.blocks[0]
+            .instructions
+            .iter()
+            .map(|instruction| &instruction.effects[0])
+            .collect();
+        let variables = |ids: &[DefinitionId]| {
+            ids.iter()
+                .map(|&id| &result.definitions[id as usize].variable)
+                .collect::<Vec<_>>()
+        };
+        let ax = register("ax");
+        let dx = register("dx");
+        assert_eq!(variables(&effects[0].reads), [&ax, &dx]);
+        assert_eq!(
+            variables(&effects[0].writes),
+            [&ax, &dx, &Variable::Flags]
+        );
+        assert_eq!(variables(&effects[1].reads), [&ax, &dx]);
+        assert_eq!(
+            variables(&effects[1].writes),
+            [&ax, &dx, &Variable::Flags]
+        );
     }
 
     #[test]

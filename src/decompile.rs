@@ -987,7 +987,15 @@ fn render_instructions(
                     divisor,
                     bits,
                     signed,
-                } => match expression.x86_divide(divisor, *bits, *signed) {
+                    dividend_low,
+                    dividend_high,
+                } => match expression.x86_divide(
+                    divisor,
+                    *bits,
+                    *signed,
+                    dividend_low.as_ref(),
+                    dividend_high.as_ref(),
+                ) {
                     Some(text) => text,
                     None => {
                         output.result.unknown(
@@ -1020,7 +1028,15 @@ fn render_instructions(
                     multiplier,
                     bits,
                     signed,
-                } => expression.x86_multiply(multiplier, *bits, *signed),
+                    accumulator,
+                    product_high,
+                } => expression.x86_multiply(
+                    multiplier,
+                    *bits,
+                    *signed,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                ),
                 Effect::X86Endbranch => "x86_endbranch64();".to_owned(),
                 Effect::Aarch64Float {
                     op,
@@ -1849,19 +1865,34 @@ impl Expression<'_> {
         }
     }
 
-    fn x86_multiply(&mut self, multiplier: &Value, bits: u16, signed: bool) -> String {
+    fn x86_multiply(
+        &mut self,
+        multiplier: &Value,
+        bits: u16,
+        signed: bool,
+        accumulator: Option<&crate::ir::RegisterSlice>,
+        product_high: Option<&crate::ir::RegisterSlice>,
+    ) -> String {
+        let Some(pair) = crate::ir::x86_wide_multiply_registers(bits, accumulator, product_high)
+        else {
+            return self.unknown_outputs();
+        };
         let results = match (bits, self.binding.writes.as_slice()) {
-            (8, [rax, flags]) => format!("d{rax}, d{flags}"),
-            (16 | 32 | 64, [rax, rdx, flags]) => format!("d{rax}, d{rdx}, d{flags}"),
+            (8, [low, flags]) => format!("d{low}, d{flags}"),
+            (16 | 32 | 64, [low, high, flags]) => format!("d{low}, d{high}, d{flags}"),
             _ => return self.unknown_outputs(),
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
+        let low = self.read(&Variable::Register {
+            root: pair.low.root.as_str().to_owned(),
+        });
         let multiplier = self.value(multiplier);
         let args = if bits == 16 {
-            let rdx = self.read(&Variable::Register { root: "rdx".into() });
-            format!("{rax}, {rdx}, {multiplier}")
+            let high = self.read(&Variable::Register {
+                root: pair.high.root.as_str().to_owned(),
+            });
+            format!("{low}, {high}, {multiplier}")
         } else {
-            format!("{rax}, {multiplier}")
+            format!("{low}, {multiplier}")
         };
         let sign = if signed { 'S' } else { 'U' };
         format!("({results}) = x86_multiply{sign}{bits}({args});")
@@ -1944,30 +1975,51 @@ impl Expression<'_> {
         "unknown_effects();".to_owned()
     }
 
-    fn x86_divide(&mut self, divisor: &Value, bits: u16, signed: bool) -> Option<String> {
+    fn x86_divide(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        signed: bool,
+        dividend_low: Option<&crate::ir::RegisterSlice>,
+        dividend_high: Option<&crate::ir::RegisterSlice>,
+    ) -> Option<String> {
+        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)?;
+        let archived = dividend_low.is_none() && dividend_high.is_none();
         let (results, register_semantics) = match (bits, self.binding.writes.as_slice()) {
-            (8, [rax, flags]) => (
-                format!("d{rax}, d{flags}"),
-                "AX dividend. Quotient in AL and remainder in AH, preserving upper RAX",
+            (8, [low, flags]) => (
+                format!("d{low}, d{flags}"),
+                if archived {
+                    "AX dividend. Quotient in AL and remainder in AH, preserving upper RAX"
+                } else {
+                    "low and high accumulator slices form the dividend; quotient in the low slice and remainder in the high slice"
+                },
             ),
-            (16 | 32 | 64, [rax, rdx, flags]) => {
-                let semantics = match bits {
-                    16 => {
-                        "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX"
+            (16 | 32 | 64, [low, high, flags]) => {
+                let semantics = if archived {
+                    match bits {
+                        16 => "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX",
+                        32 => "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively",
+                        _ => "RDX:RAX dividend. Quotient in RAX and remainder in RDX",
                     }
-                    32 => {
-                        "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively"
+                } else {
+                    match bits {
+                        16 => "high:low dividend; quotient in the low slice and remainder in the high slice, preserving the roots",
+                        32 => "high:low dividend; quotient and remainder zero-extend into their roots",
+                        _ => "high:low dividend; quotient in the low slice and remainder in the high slice",
                     }
-                    _ => "RDX:RAX dividend. Quotient in RAX and remainder in RDX",
                 };
-                (format!("d{rax}, d{rdx}, d{flags}"), semantics)
+                (format!("d{low}, d{high}, d{flags}"), semantics)
             }
             _ => return None,
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
-        let mut arguments = vec![rax];
+        let low = self.read(&Variable::Register {
+            root: pair.low.root.as_str().to_owned(),
+        });
+        let mut arguments = vec![low];
         if bits != 8 {
-            arguments.push(self.read(&Variable::Register { root: "rdx".into() }));
+            arguments.push(self.read(&Variable::Register {
+                root: pair.high.root.as_str().to_owned(),
+            }));
         }
         arguments.push(self.value(divisor));
         let (sign, rounding) = if signed {

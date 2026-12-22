@@ -992,6 +992,74 @@ pub(crate) fn r5900_gpr_slice(register: u8, bits: u8) -> RegisterSlice {
     }
 }
 
+/// The two implicit accumulator slices of an x86 double-width operation.
+/// `low` holds the low dividend/multiplicand and receives the quotient or
+/// low product; `high` holds the high dividend and receives the remainder or
+/// high product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X86ImplicitRegisters {
+    pub low: RegisterSlice,
+    pub high: RegisterSlice,
+}
+
+fn x86_slice(root: &str, low_bit: u8, bits: u8) -> RegisterSlice {
+    RegisterSlice {
+        root: root.to_owned().into(),
+        low_bit,
+        bits,
+    }
+}
+
+fn x86_implicit_valid(bits: u16, low: &RegisterSlice, high: &RegisterSlice) -> bool {
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return false;
+    }
+    if bits == 8 {
+        // AL/AH (or their 16-bit-root equivalent) form one 16-bit pair.
+        low.bits == 8
+            && high.bits == 8
+            && low.root == high.root
+            && high.low_bit == low.low_bit + 8
+    } else {
+        low.bits == u8::try_from(bits).unwrap()
+            && high.bits == u8::try_from(bits).unwrap()
+            && low.low_bit == 0
+            && high.low_bit == 0
+    }
+}
+
+/// Resolve the implicit accumulator pair of `X86Divide`, falling back to
+/// `rax`/`rdx` for archived IR that has no explicit slices.
+pub(crate) fn x86_divide_registers(
+    bits: u16,
+    low: Option<&RegisterSlice>,
+    high: Option<&RegisterSlice>,
+) -> Option<X86ImplicitRegisters> {
+    let default_low = if bits == 8 {
+        x86_slice("rax", 0, 8)
+    } else {
+        x86_slice("rax", 0, u8::try_from(bits).ok()?)
+    };
+    let default_high = if bits == 8 {
+        x86_slice("rax", 8, 8)
+    } else {
+        x86_slice("rdx", 0, u8::try_from(bits).ok()?)
+    };
+    let low = low.cloned().unwrap_or(default_low);
+    let high = high.cloned().unwrap_or(default_high);
+    x86_implicit_valid(bits, &low, &high).then_some(X86ImplicitRegisters { low, high })
+}
+
+/// Resolve the implicit accumulator pair of `X86WideMultiply`, falling back
+/// to `rax`/`rdx` for archived IR that has no explicit slices.
+pub(crate) fn x86_wide_multiply_registers(
+    bits: u16,
+    accumulator: Option<&RegisterSlice>,
+    product_high: Option<&RegisterSlice>,
+) -> Option<X86ImplicitRegisters> {
+    x86_divide_registers(bits, accumulator, product_high)
+}
+
 fn r5900_register_index(root: &str, prefix: &str) -> Option<u8> {
     match *root.strip_prefix(prefix)?.as_bytes() {
         [ones @ b'0'..=b'9'] => Some(ones - b'0'),
@@ -2993,6 +3061,16 @@ pub enum Effect {
         divisor: Value,
         bits: u16,
         signed: bool,
+        /// Low accumulator slice: the low half of the dividend and the
+        /// quotient destination. Missing in archived IR, where it is
+        /// `rax[0..bits]` (`rax[0..8]` for 8-bit division).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dividend_low: Option<RegisterSlice>,
+        /// High accumulator slice: the high half of the dividend and the
+        /// remainder destination. Missing in archived IR, where it is
+        /// `rax[8..16]` for 8-bit division and `rdx[0..bits]` otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dividend_high: Option<RegisterSlice>,
     },
     /// Select a bit with the index reduced modulo the operand width. CF
     /// receives the original bit and ZF is preserved. OF/SF/AF/PF are undefined.
@@ -3021,6 +3099,15 @@ pub enum Effect {
         multiplier: Value,
         bits: u16,
         signed: bool,
+        /// Implicit multiplicand and low-product destination. Missing in
+        /// archived IR, where it is `rax[0..bits]` (`rax[0..8]` for 8-bit
+        /// multiplication).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accumulator: Option<RegisterSlice>,
+        /// High-product destination. Missing in archived IR, where it is
+        /// `rax[8..16]` for 8-bit multiplication and `rdx[0..bits]` otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_high: Option<RegisterSlice>,
     },
     /// An x86 SSE scalar floating-point operation on the successful path
     /// (IR schema 33). `bits` is the width of the floating-point value the
@@ -5861,6 +5948,8 @@ fn lift_divide(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             divisor: read(divisor),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Idiv,
+            dividend_low: None,
+            dividend_high: None,
         }],
     )
 }
@@ -5877,6 +5966,8 @@ fn lift_wide_multiply(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             multiplier: read(multiplier),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Imul,
+            accumulator: None,
+            product_high: None,
         }],
     )
 }
@@ -6720,6 +6811,58 @@ mod tests {
     }
 
     #[test]
+    fn explicit_x86_accumulator_slices_resolve_and_archived_ir_defaults() {
+        let default = x86_divide_registers(16, None, None).unwrap();
+        assert_eq!(default.low.root.as_str(), "rax");
+        assert_eq!(default.high.root.as_str(), "rdx");
+        assert_eq!((default.low.bits, default.high.bits), (16, 16));
+
+        let ax = RegisterSlice {
+            root: "ax".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let dx = RegisterSlice {
+            root: "dx".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let explicit = x86_divide_registers(16, Some(&ax), Some(&dx)).unwrap();
+        assert_eq!(explicit.low, ax);
+        assert_eq!(explicit.high, dx);
+        let wide = x86_wide_multiply_registers(16, Some(&ax), Some(&dx)).unwrap();
+        assert_eq!(wide.low, ax);
+        assert_eq!(wide.high, dx);
+
+        let bad = RegisterSlice {
+            root: "ax".into(),
+            low_bit: 0,
+            bits: 8,
+        };
+        assert!(x86_divide_registers(16, Some(&bad), Some(&dx)).is_none());
+
+        let archived = Effect::X86Divide {
+            divisor: Value::Constant { value: 3, bits: 16 },
+            bits: 16,
+            signed: false,
+            dividend_low: None,
+            dividend_high: None,
+        };
+        let json = serde_json::to_string(&archived).unwrap();
+        assert!(!json.contains("dividend_low"));
+        assert!(!json.contains("dividend_high"));
+        let decoded: Effect = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            Effect::X86Divide {
+                dividend_low: None,
+                dividend_high: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn implicit_multiply_preserves_width_and_old_schema() {
         for (bytes, bits, signed) in [
             (&[0xf6, 0xe4][..], 8, false),    // mul ah
@@ -6735,6 +6878,7 @@ mod tests {
                     multiplier: Value::Read { location },
                     bits: width,
                     signed: is_signed,
+                    ..
                 },
             ] = instruction.effects.as_slice()
             else {
@@ -6865,6 +7009,8 @@ mod tests {
                     }),
                     bits,
                     signed,
+                    dividend_low: None,
+                    dividend_high: None,
                 }],
             );
             assert_eq!(
@@ -6877,7 +7023,7 @@ mod tests {
         assert_eq!(ir.status, LiftStatus::Exact);
         assert!(matches!(
             ir.effects.as_slice(),
-            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true }]
+            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true, .. }]
                 if matches!(location.as_ref(), Location::Memory { address, bits: 64 }
                     if address.segment.as_deref() == Some("fs")
                         && address.base.as_ref().is_some_and(|base| base.root == "rax")

@@ -1571,24 +1571,29 @@ impl Machine {
                 multiplier,
                 bits,
                 signed: sign,
+                accumulator,
+                product_high,
             } => {
-                if !matches!(bits, 8 | 16 | 32 | 64) {
-                    return unmodeled("wide multiply width");
-                }
+                let Some(pair) = crate::ir::x86_wide_multiply_registers(
+                    *bits,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                ) else {
+                    return unmodeled("wide multiply accumulator slices");
+                };
                 let bits = *bits;
-                let rax = self.register("rax");
+                let multiplicand = self.slice(&pair.low)?;
                 let multiplier = self.value(multiplier)?;
-                let old_rdx = self.register("rdx");
-                staged.mark(Key::Register("rax".to_owned()), index);
+                staged.mark(Key::Register(pair.low.root.as_str().to_owned()), index);
                 if bits != 8 {
-                    staged.mark(Key::Register("rdx".to_owned()), index);
+                    staged.mark(Key::Register(pair.high.root.as_str().to_owned()), index);
                 }
                 staged.mark(Key::Flags, index);
-                let product = match (rax, multiplier) {
-                    (Some(rax), Some(multiplier)) => Some(if *sign {
-                        signed(rax, bits).wrapping_mul(signed(multiplier, bits)) as u128
+                let product = match (multiplicand, multiplier) {
+                    (Some(multiplicand), Some(multiplier)) => Some(if *sign {
+                        signed(multiplicand, bits).wrapping_mul(signed(multiplier, bits)) as u128
                     } else {
-                        (rax & mask(bits)) * (multiplier & mask(bits))
+                        (multiplicand & mask(bits)) * (multiplier & mask(bits))
                     }),
                     _ => None,
                 };
@@ -1606,35 +1611,24 @@ impl Machine {
                     of: overflow,
                     ..FlagsValue::default()
                 });
-                let merge = |old: Scalar, new: Scalar, width: u16| match (old, new) {
-                    (Some(old), Some(new)) => Some((old & !mask(width)) | new),
-                    _ => None,
-                };
-                match bits {
-                    8 => {
-                        let ax = match (low, high) {
-                            (Some(low), Some(high)) => Some(low | (high << 8)),
-                            _ => None,
-                        };
-                        staged
-                            .registers
-                            .push(("rax".to_owned(), merge(rax, ax, 16)));
-                    }
-                    16 => {
-                        staged
-                            .registers
-                            .push(("rax".to_owned(), merge(rax, low, 16)));
-                        staged
-                            .registers
-                            .push(("rdx".to_owned(), merge(old_rdx, high, 16)));
-                    }
-                    32 => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
-                    }
-                    _ => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
+                if bits == 8 && accumulator.is_none() && product_high.is_none() {
+                    // Archived IR wrote the whole 16-bit RAX once. Keep that
+                    // schedule so stored legacy outputs reproduce byte for
+                    // byte; explicit slices use the two 8-bit halves.
+                    let ax = RegisterSlice {
+                        root: "rax".into(),
+                        low_bit: 0,
+                        bits: 16,
+                    };
+                    let value = match (low, high) {
+                        (Some(low), Some(high)) => Some(low | (high << 8)),
+                        _ => None,
+                    };
+                    self.stage_register(staged, index, &ax, value, false)?;
+                } else {
+                    self.stage_register(staged, index, &pair.low, low, bits == 32)?;
+                    if bits != 8 {
+                        self.stage_register(staged, index, &pair.high, high, bits == 32)?;
                     }
                 }
             }
@@ -1910,7 +1904,17 @@ impl Machine {
                 divisor,
                 bits,
                 signed,
-            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed)?,
+                dividend_low,
+                dividend_high,
+            } => self.stage_x86_divide(
+                staged,
+                index,
+                divisor,
+                *bits,
+                *signed,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+            )?,
             Effect::X86BitTest {
                 target,
                 index: bit,
@@ -2710,17 +2714,24 @@ impl Machine {
         divisor: &Value,
         bits: u16,
         sign: bool,
+        dividend_low: Option<&RegisterSlice>,
+        dividend_high: Option<&RegisterSlice>,
     ) -> Result<(), Unmodeled> {
-        if !matches!(bits, 8 | 16 | 32 | 64) {
-            return unmodeled("divide width");
-        }
-        let rax = self.register("rax");
-        let rdx = self.register("rdx");
+        let Some(pair) =
+            crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)
+        else {
+            return unmodeled("divide accumulator slices");
+        };
+        let low = self.slice(&pair.low)?;
+        let high = self.slice(&pair.high)?;
         let divisor = self.value(divisor)?.map(|value| value & mask(bits));
         let dividend = match bits {
-            8 => rax.map(|rax| rax & 0xffff),
-            _ => match (rax, rdx) {
-                (Some(rax), Some(rdx)) => Some(((rdx & mask(bits)) << bits) | (rax & mask(bits))),
+            8 => match (low, high) {
+                (Some(low), Some(high)) => Some(low | (high << 8)),
+                _ => None,
+            },
+            _ => match (low, high) {
+                (Some(low), Some(high)) => Some(((high & mask(bits)) << bits) | (low & mask(bits))),
                 _ => None,
             },
         };
@@ -2756,36 +2767,21 @@ impl Machine {
         let quotient = result.map(|(quotient, _)| quotient & mask(bits));
         let remainder = result.map(|(_, remainder)| remainder & mask(bits));
         self.stage_flags(staged, effect, FlagsValue::default());
-        let slice = |root: &str, low_bit: u8, bits: u8| RegisterSlice {
-            root: root.into(),
-            low_bit,
-            bits,
-        };
-        match bits {
-            8 => {
-                let ax = match (quotient, remainder) {
-                    (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
-                    _ => None,
-                };
-                self.stage_register(staged, effect, &slice("rax", 0, 16), ax, false)?;
-            }
-            _ => {
-                let narrow = bits as u8;
-                self.stage_register(
-                    staged,
-                    effect,
-                    &slice("rax", 0, narrow),
-                    quotient,
-                    bits == 32,
-                )?;
-                self.stage_register(
-                    staged,
-                    effect,
-                    &slice("rdx", 0, narrow),
-                    remainder,
-                    bits == 32,
-                )?;
-            }
+        if bits == 8 && dividend_low.is_none() && dividend_high.is_none() {
+            // Archived IR wrote one 16-bit RAX value; keep its schedule.
+            let ax = RegisterSlice {
+                root: "rax".into(),
+                low_bit: 0,
+                bits: 16,
+            };
+            let value = match (quotient, remainder) {
+                (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
+                _ => None,
+            };
+            self.stage_register(staged, effect, &ax, value, false)?;
+        } else {
+            self.stage_register(staged, effect, &pair.low, quotient, bits == 32)?;
+            self.stage_register(staged, effect, &pair.high, remainder, bits == 32)?;
         }
         Ok(())
     }

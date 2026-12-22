@@ -2957,16 +2957,27 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(Variable::Memory);
             writes.push(Variable::Memory);
         }
-        Effect::X86Divide { divisor, bits, .. } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) {
-                return Err(Stop::Malformed);
-            }
+        Effect::X86Divide {
+            divisor,
+            bits,
+            dividend_low,
+            dividend_high,
+            ..
+        } => {
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+            )
+            .ok_or(Stop::Malformed)?;
             value_reads([divisor], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            let low = register(&pair.low.root);
+            reads.insert(low.clone());
+            writes.push(low);
             if *bits != 8 {
-                reads.insert(register("rdx"));
-                writes.push(register("rdx"));
+                let high = register(&pair.high.root);
+                reads.insert(high.clone());
+                writes.push(high);
             }
             writes.push(Variable::Flags);
         }
@@ -3022,19 +3033,28 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             writes.push(register("mxcsr_status"));
         }
         Effect::X86WideMultiply {
-            multiplier, bits, ..
+            multiplier,
+            bits,
+            accumulator,
+            product_high,
+            ..
         } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) {
-                return Err(Stop::Malformed);
-            }
+            let pair = crate::ir::x86_wide_multiply_registers(
+                *bits,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+            )
+            .ok_or(Stop::Malformed)?;
             value_reads([multiplier], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            let low = register(&pair.low.root);
+            reads.insert(low.clone());
+            writes.push(low);
             if *bits != 8 {
+                let high = register(&pair.high.root);
                 if *bits == 16 {
-                    reads.insert(register("rdx"));
+                    reads.insert(high.clone());
                 }
-                writes.push(register("rdx"));
+                writes.push(high);
             }
             writes.push(Variable::Flags);
         }

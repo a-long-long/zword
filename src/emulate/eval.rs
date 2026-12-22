@@ -938,12 +938,28 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 divisor,
                 bits,
                 signed: is_signed,
-            } => self.divide(divisor, *bits, *is_signed)?,
+                dividend_low,
+                dividend_high,
+            } => self.divide(
+                divisor,
+                *bits,
+                *is_signed,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+            )?,
             Effect::X86WideMultiply {
                 multiplier,
                 bits,
                 signed: is_signed,
-            } => self.wide_multiply(multiplier, *bits, *is_signed)?,
+                accumulator,
+                product_high,
+            } => self.wide_multiply(
+                multiplier,
+                *bits,
+                *is_signed,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+            )?,
             Effect::X86BitTest {
                 target,
                 index,
@@ -1407,24 +1423,33 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
     }
 
-    fn divide(&mut self, divisor: &Value, bits: u16, is_signed: bool) -> Result<(), Stop> {
+    fn divide(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        is_signed: bool,
+        dividend_low: Option<&RegisterSlice>,
+        dividend_high: Option<&RegisterSlice>,
+    ) -> Result<(), Stop> {
+        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)
+            .ok_or_else(|| Stop::Unmodeled("divide accumulator slices".to_owned()))?;
         let divisor = self.value(divisor)? & mask(bits);
         if divisor == 0 {
             return Err(Stop::Trap("divide error (#DE): zero divisor".to_owned()));
         }
-        let rax = self.machine.register("rax");
-        let rdx = self.machine.register("rdx");
+        let low = self.machine.read_slice(&pair.low);
+        let high = self.machine.read_slice(&pair.high);
         let dividend: u128 = if bits == 8 {
-            rax & 0xffff
+            low | (high << 8)
         } else if bits == 64 {
-            // RDX:RAX does not fit u128 arithmetic with sign; handled below.
+            // The signed RDX:RAX path needs the two halves separately.
             0
         } else {
-            ((rdx & mask(bits)) << bits) | (rax & mask(bits))
+            ((high & mask(bits)) << bits) | (low & mask(bits))
         };
         let (quotient, remainder) = if bits == 64 {
-            let high = rdx & mask(64);
-            let low = rax & mask(64);
+            let high = high & mask(64);
+            let low = low & mask(64);
             if is_signed {
                 let wide = ((high << 64) | low) as i128;
                 let divisor = divisor as u64 as i64 as i128;
@@ -1476,28 +1501,29 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }
             (quotient, dividend % divisor)
         };
-        match bits {
-            8 => {
-                self.pending.push(Pending::Register {
-                    root: RegisterName::new("rax"),
-                    low: 0,
-                    bits: 16,
-                    value: quotient | (remainder << 8),
-                    zero_upper: false,
-                });
-            }
-            _ => {
-                let zero_upper = bits == 32;
-                for (root, value) in [("rax", quotient), ("rdx", remainder)] {
-                    self.pending.push(Pending::Register {
-                        root: RegisterName::new(root),
-                        low: 0,
-                        bits: bits as u8,
-                        value,
-                        zero_upper,
-                    });
-                }
-            }
+        if bits == 8 && dividend_low.is_none() && dividend_high.is_none() {
+            self.pending.push(Pending::Register {
+                root: RegisterName::new("rax"),
+                low: 0,
+                bits: 16,
+                value: quotient | (remainder << 8),
+                zero_upper: false,
+            });
+        } else {
+            self.pending.push(Pending::Register {
+                root: pair.low.root.clone(),
+                low: pair.low.low_bit,
+                bits: pair.low.bits,
+                value: quotient,
+                zero_upper: bits == 32,
+            });
+            self.pending.push(Pending::Register {
+                root: pair.high.root.clone(),
+                low: pair.high.low_bit,
+                bits: pair.high.bits,
+                value: remainder,
+                zero_upper: bits == 32,
+            });
         }
         self.pending.push(Pending::Flags(X86Flags {
             df: self.machine.flags.df,
@@ -1511,9 +1537,17 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         multiplier: &Value,
         bits: u16,
         is_signed: bool,
+        accumulator_slice: Option<&RegisterSlice>,
+        product_high: Option<&RegisterSlice>,
     ) -> Result<(), Stop> {
+        let pair = crate::ir::x86_wide_multiply_registers(
+            bits,
+            accumulator_slice,
+            product_high,
+        )
+        .ok_or_else(|| Stop::Unmodeled("wide multiply accumulator slices".to_owned()))?;
         let source = self.value(multiplier)? & mask(bits);
-        let accumulator = self.machine.register("rax") & mask(bits);
+        let accumulator = self.machine.read_slice(&pair.low) & mask(bits);
         let (low, high, overflow) = if is_signed {
             let product = signed(accumulator, bits) * signed(source, bits);
             let low = product as u128 & mask(bits);
@@ -1524,26 +1558,29 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             let high = (product >> bits) & mask(bits);
             (product & mask(bits), high, high != 0)
         };
-        match bits {
-            8 => self.pending.push(Pending::Register {
+        if bits == 8 && accumulator_slice.is_none() && product_high.is_none() {
+            self.pending.push(Pending::Register {
                 root: RegisterName::new("rax"),
                 low: 0,
                 bits: 16,
                 value: low | (high << 8),
                 zero_upper: false,
-            }),
-            _ => {
-                let zero_upper = bits == 32;
-                for (root, value) in [("rax", low), ("rdx", high)] {
-                    self.pending.push(Pending::Register {
-                        root: RegisterName::new(root),
-                        low: 0,
-                        bits: bits as u8,
-                        value,
-                        zero_upper,
-                    });
-                }
-            }
+            });
+        } else {
+            self.pending.push(Pending::Register {
+                root: pair.low.root.clone(),
+                low: pair.low.low_bit,
+                bits: pair.low.bits,
+                value: low,
+                zero_upper: bits == 32,
+            });
+            self.pending.push(Pending::Register {
+                root: pair.high.root.clone(),
+                low: pair.high.low_bit,
+                bits: pair.high.bits,
+                value: high,
+                zero_upper: bits == 32,
+            });
         }
         self.pending.push(Pending::Flags(X86Flags {
             cf: Some(overflow),

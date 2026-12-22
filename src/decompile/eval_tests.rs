@@ -1819,6 +1819,8 @@ fn x86_division_follows_the_manual_and_faults_before_writing() {
             divisor: constant(divisor, bits),
             bits,
             signed,
+            dividend_low: None,
+            dividend_high: None,
         }])
     };
     // DIV r64: 100 / 7 = 14 remainder 2.

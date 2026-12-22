@@ -286,16 +286,22 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     multiplier: read_bits("rax", 8),
                     bits: 8,
                     signed: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    accumulator: None,
+                    product_high: None,
                 },
             ],
         )]),
@@ -2099,6 +2105,8 @@ impl Generator {
                         multiplier: self.value(bits, 1),
                         bits,
                         signed: self.rng.below(2) == 0,
+                        accumulator: None,
+                        product_high: None,
                     }],
                 )
             }
