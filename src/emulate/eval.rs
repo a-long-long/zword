@@ -1180,7 +1180,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 op,
                 element_bits,
                 repeat,
-            } => self.string(*op, *element_bits, *repeat)?,
+                registers,
+            } => self.string(*op, *element_bits, *repeat, registers)?,
             Effect::X86System { op } => {
                 return Err(match op {
                     X86SystemOp::Syscall
@@ -1591,24 +1592,38 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         Ok(())
     }
 
-    fn string(&mut self, op: X86StringOp, bits: u16, repeat: X86Repeat) -> Result<(), Stop> {
-        if !self.pending.is_empty() {
+    fn string(
+        &mut self,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        registers: &Option<crate::ir::X86StringRegisters>,
+    ) -> Result<(), Stop> {
+        if !self.pending.is_empty()
+            || !registers
+                .as_ref()
+                .is_none_or(crate::ir::X86StringRegisters::validate)
+        {
             return Err(Stop::Unmodeled(
                 "a string instruction with other effects".to_owned(),
             ));
         }
+        let layout = crate::ir::x86_string_registers(registers);
+        let full_mask = mask(layout.address_bits);
+        let address_mask = full_mask as u64;
         let bytes = u64::from(bits / 8);
         let step = if defined(self.machine.flags.df, "DF")? {
             bytes.wrapping_neg()
         } else {
             bytes
         };
-        let mut rsi = self.machine.register("rsi") as u64;
-        let mut rdi = self.machine.register("rdi") as u64;
-        let mut rcx = self.machine.register("rcx") as u64;
-        let accumulator = self.machine.register("rax") & mask(bits);
+        let mut rsi = (self.machine.register(layout.source_index.as_str()) as u64) & address_mask;
+        let mut rdi =
+            (self.machine.register(layout.destination_index.as_str()) as u64) & address_mask;
+        let mut rcx = (self.machine.register(layout.counter.as_str()) as u64) & address_mask;
+        let accumulator = self.machine.register(layout.accumulator.as_str()) & mask(bits);
         let mut flags = self.machine.flags;
-        let mut rax = self.machine.register("rax");
+        let mut rax = self.machine.register(layout.accumulator.as_str());
         let mut iterations = 0u64;
         loop {
             if repeat != X86Repeat::None && rcx == 0 {
@@ -1645,15 +1660,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
             }
             if op.reads_source_index() {
-                rsi = rsi.wrapping_add(step);
+                rsi = rsi.wrapping_add(step) & address_mask;
             }
             if op.reads_destination_index() {
-                rdi = rdi.wrapping_add(step);
+                rdi = rdi.wrapping_add(step) & address_mask;
             }
             if repeat == X86Repeat::None {
                 break;
             }
-            rcx = rcx.wrapping_sub(1);
+            rcx = rcx.wrapping_sub(1) & address_mask;
             if (repeat == X86Repeat::WhileEqual && flags.zf == Some(false))
                 || (repeat == X86Repeat::WhileNotEqual && flags.zf == Some(true))
             {
@@ -1662,16 +1677,16 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         }
         self.extra = iterations.saturating_sub(1);
         if op.reads_source_index() {
-            self.write_root("rsi", u128::from(rsi));
+            self.write_root(layout.source_index.as_str(), u128::from(rsi));
         }
         if op.reads_destination_index() {
-            self.write_root("rdi", u128::from(rdi));
+            self.write_root(layout.destination_index.as_str(), u128::from(rdi));
         }
         if repeat != X86Repeat::None {
-            self.write_root("rcx", u128::from(rcx));
+            self.write_root(layout.counter.as_str(), u128::from(rcx));
         }
         if op == X86StringOp::Load {
-            self.write_root("rax", rax);
+            self.write_root(layout.accumulator.as_str(), rax & full_mask);
         }
         if op.compares() {
             self.pending.push(Pending::Flags(flags));

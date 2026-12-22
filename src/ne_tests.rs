@@ -780,6 +780,114 @@ fn interrupts_and_port_io_have_bounded_boundaries_in_ne() {
     );
 }
 
+#[test]
+fn rotates_and_enter_are_rendered_in_ne() {
+    let body = [
+        0xc8, 0x08, 0x00, 0x00, // enter 8, 0
+        0xb8, 0x01, 0x00, // mov ax, 1
+        0xd1, 0xc0, // rol ax, 1
+        0xd1, 0xd8, // rcr ax, 1
+        0xc9, // leave
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let ssa = crate::ssa::build_ssa(&ir);
+    // The far return is the only partial instruction; the enter and rotates
+    // must not add conflicting writes or malformed effects.
+    assert_eq!(ssa.status, crate::ssa::SsaStatus::Partial);
+    assert!(
+        !ssa.issues.contains(&crate::ssa::SsaIssue::ConflictingWrites)
+            && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
+        "{:?}",
+        ssa.issues
+    );
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let text = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("rol(16"), "{text}");
+    assert!(text.contains("x86_rotate_flags"), "{text}");
+    assert!(text.contains("x86_rcr16"), "{text}");
+    assert!(text.contains("u16(0xa)"), "{text}");
+}
+
+#[test]
+fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
+    let body = [
+        0xbe, 0x00, 0x02, // mov si, 0x200
+        0xbf, 0x00, 0x04, // mov di, 0x400
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xf3, 0xa4, // rep movsb
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let string = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::X86String { .. }))
+        })
+        .expect("rep movsb is lifted");
+    assert_eq!(string.status, crate::ir::LiftStatus::Partial);
+    assert!(string.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::X86String {
+            registers: Some(layout),
+            ..
+        } if layout.address_bits == 16 && layout.source_index == "si" && layout.counter == "cx"
+    )));
+    assert!(string.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::BoundedOpaque { segment_bases, .. }
+            if segment_bases.as_slice() == ["ds", "es"]
+    )));
+    let ssa = crate::ssa::build_ssa(&ir);
+    assert!(
+        !ssa.issues.contains(&crate::ssa::SsaIssue::ConflictingWrites)
+            && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
+        "{:?}",
+        ssa.issues
+    );
+    let pipeline = decompiled(&graph);
+    assert!(
+        pipeline.contains("__x86_string_element_bits8_move_count"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("16-bit string operands use DS:SI and ES:DI"),
+        "{pipeline}"
+    );
+}
+
 /// A small deterministic generator for the mutation loop.
 struct XorShift(u64);
 

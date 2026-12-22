@@ -1461,14 +1461,21 @@ fn x86_core_access(
             op,
             element_bits,
             repeat,
+            registers,
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || !repeat.valid_for(*op)
+                || !registers
+                    .as_ref()
+                    .is_none_or(crate::ir::X86StringRegisters::validate)
+            {
                 return Err(SsaIssue::SourceSchema);
             }
+            let layout = crate::ir::x86_string_registers(registers);
             let mut writes = Vec::with_capacity(5);
-            let mut update = |root: &str, access: &mut Access| {
-                access.reads.insert(register(root));
-                writes.push(register(root));
+            let mut update = |root: &crate::ir::RegisterName, access: &mut Access| {
+                access.reads.insert(register(root.as_str()));
+                writes.push(register(root.as_str()));
             };
             // The direction flag selects the address step. A compare
             // that runs zero iterations keeps the incoming flags.
@@ -1478,18 +1485,18 @@ fn x86_core_access(
             }
             access.reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", access);
+                update(&layout.source_index, access);
             }
             if op.reads_destination_index() {
-                update("rdi", access);
+                update(&layout.destination_index, access);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", access);
+                update(&layout.counter, access);
             }
             if *op == X86StringOp::Load {
-                update("rax", access);
+                update(&layout.accumulator, access);
             } else if op.reads_accumulator() {
-                access.reads.insert(register("rax"));
+                access.reads.insert(register(layout.accumulator.as_str()));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -2764,16 +2771,19 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::Count,
+                registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
+                registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
+                registers: None,
             },
             Effect::X86System {
                 op: X86SystemOp::Cpuid,
@@ -2816,6 +2826,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                registers: None,
             },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
@@ -2878,6 +2889,7 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
+                registers: None,
             }],
         )]));
         assert!(invalid.issues.contains(&SsaIssue::SourceSchema));

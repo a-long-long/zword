@@ -3337,10 +3337,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            registers,
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || !repeat.valid_for(*op)
+                || !registers
+                    .as_ref()
+                    .is_none_or(crate::ir::X86StringRegisters::validate)
+            {
                 return Err(Stop::Malformed);
             }
+            let layout = crate::ir::x86_string_registers(registers);
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
@@ -3351,18 +3358,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(layout.source_index.as_str(), &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(layout.destination_index.as_str(), &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(layout.counter.as_str(), &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(layout.accumulator.as_str(), &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(layout.accumulator.as_str()));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);

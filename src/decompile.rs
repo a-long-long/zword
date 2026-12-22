@@ -1428,7 +1428,8 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
-                } => expression.x86_string(*op, *element_bits, *repeat),
+                    registers,
+                } => expression.x86_string(*op, *element_bits, *repeat, registers),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -1929,30 +1930,40 @@ impl Expression<'_> {
         }
     }
 
-    /// Arguments are memory, then RSI, RDI, RCX and RAX when used, then the
-    /// direction flag and, for a compare, the incoming arithmetic flags.
-    /// Outputs follow the same register order, then memory and flags.
-    fn x86_string(&mut self, op: X86StringOp, bits: u16, repeat: X86Repeat) -> String {
-        let register = |root: &str| Variable::Register { root: root.into() };
+    /// Arguments are memory, then the source index, destination index,
+    /// counter and accumulator roots when used, then the direction flag and,
+    /// for a compare, the incoming arithmetic flags. Outputs follow the
+    /// register order, then memory and flags.
+    fn x86_string(
+        &mut self,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        registers: &Option<crate::ir::X86StringRegisters>,
+    ) -> String {
+        let layout = crate::ir::x86_string_registers(registers);
+        let register = |root: &crate::ir::RegisterName| Variable::Register {
+            root: root.as_str().into(),
+        };
         let mut arguments = vec![self.read(&Variable::Memory)];
         let mut outputs = 0;
         if op.reads_source_index() {
-            arguments.push(self.read(&register("rsi")));
+            arguments.push(self.read(&register(&layout.source_index)));
             outputs += 1;
         }
         if op.reads_destination_index() {
-            arguments.push(self.read(&register("rdi")));
+            arguments.push(self.read(&register(&layout.destination_index)));
             outputs += 1;
         }
         if repeat != X86Repeat::None {
-            arguments.push(self.read(&register("rcx")));
+            arguments.push(self.read(&register(&layout.counter)));
             outputs += 1;
         }
         if op == X86StringOp::Load {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(&layout.accumulator)));
             outputs += 1;
         } else if op.reads_accumulator() {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(&layout.accumulator)));
         }
         arguments.push(self.read(&Variable::DirectionFlag));
         if op.compares() {

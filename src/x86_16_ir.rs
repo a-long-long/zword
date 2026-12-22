@@ -14,8 +14,8 @@ use iced_x86::{
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86Repeat, X86StringOp, X86StringRegisters, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -63,11 +63,11 @@ pub(super) fn far_return_partial(instruction: &InstructionIr) -> bool {
 }
 
 fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix()
-        || instruction.has_rep_prefix()
-        || instruction.has_repne_prefix()
-    {
-        return unsupported("atomic or repeat prefix semantics are not modeled");
+    if instruction.has_lock_prefix() {
+        return unsupported("atomic prefix semantics are not modeled");
+    }
+    if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
+        return lift_string(Operands { instruction });
     }
     let operands = Operands { instruction };
     match instruction.flow_control() {
@@ -261,6 +261,21 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
     if matches!(instruction.mnemonic(), Mnemonic::In | Mnemonic::Out) {
         return lift_port(operands);
     }
+    if matches!(
+        instruction.code(),
+        Code::Movsb_m8_m8
+            | Code::Movsw_m16_m16
+            | Code::Stosb_m8_AL
+            | Code::Stosw_m16_AX
+            | Code::Lodsb_AL_m8
+            | Code::Lodsw_AX_m16
+            | Code::Cmpsb_m8_m8
+            | Code::Cmpsw_m16_m16
+            | Code::Scasb_AL_m8
+            | Code::Scasw_AX_m16
+    ) {
+        return lift_string(operands);
+    }
 
     let effects = match instruction.mnemonic() {
         Mnemonic::Nop => Some(vec![Effect::Nop]),
@@ -270,6 +285,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         Mnemonic::Push => lift_push(operands),
         Mnemonic::Pop => lift_pop(operands),
         Mnemonic::Leave if instruction.code() == Code::Leavew => Some(lift_leave()),
+        Mnemonic::Enter => return lift_enter(operands),
         Mnemonic::Add => lift_binary(operands, BinaryOp::Add, FlagRule::X86Add, true),
         Mnemonic::Sub => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, true),
         Mnemonic::Cmp => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, false),
@@ -283,6 +299,60 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         Some(effects) => (LiftStatus::Exact, effects),
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
+}
+
+/// A 16-bit string instruction (optionally with `REP`/`REPNE`) indexes
+/// `DS:SI` and `ES:DI` with 16-bit registers. The transfer, index updates and
+/// termination condition are exact once the segment bases are fixed; those
+/// bases stay outside the model, so the instruction is partial with an
+/// explicit bounded boundary.
+fn lift_string(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    let (op, element_bits) = match instruction.code() {
+        Code::Movsb_m8_m8 => (X86StringOp::Move, 8),
+        Code::Movsw_m16_m16 => (X86StringOp::Move, 16),
+        Code::Stosb_m8_AL => (X86StringOp::Store, 8),
+        Code::Stosw_m16_AX => (X86StringOp::Store, 16),
+        Code::Lodsb_AL_m8 => (X86StringOp::Load, 8),
+        Code::Lodsw_AX_m16 => (X86StringOp::Load, 16),
+        Code::Cmpsb_m8_m8 => (X86StringOp::Compare, 8),
+        Code::Cmpsw_m16_m16 => (X86StringOp::Compare, 16),
+        Code::Scasb_AL_m8 => (X86StringOp::Scan, 8),
+        Code::Scasw_AX_m16 => (X86StringOp::Scan, 16),
+        _ => return unsupported("string instruction form is not modeled for 16-bit x86"),
+    };
+    let repeat = match (
+        instruction.has_rep_prefix(),
+        instruction.has_repne_prefix(),
+        op.compares(),
+    ) {
+        (false, false, _) => X86Repeat::None,
+        (true, false, true) => X86Repeat::WhileEqual,
+        (true, false, false) => X86Repeat::Count,
+        (false, true, true) => X86Repeat::WhileNotEqual,
+        // REPNE is reserved for compare/scan in x86.
+        _ => return unsupported("repeat prefix form is not modeled for 16-bit x86"),
+    };
+    (
+        LiftStatus::Partial,
+        vec![
+            Effect::X86String {
+                op,
+                element_bits,
+                repeat,
+                registers: Some(X86StringRegisters::flat_16()),
+            },
+            Effect::BoundedOpaque {
+                reason: "16-bit string operands use DS:SI and ES:DI; segment bases are not modeled"
+                    .to_owned(),
+                registers: Vec::new(),
+                segment_bases: vec!["ds".to_owned(), "es".to_owned()],
+                flags: false,
+                direction_flag: false,
+                memory: false,
+            },
+        ],
+    )
 }
 
 /// An interrupt enters a handler outside the analyzed module. The vector is
@@ -377,6 +447,10 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Shl | Sal => lift_shift(operands, BinaryOp::X86ShiftLeft),
         Shr => lift_shift(operands, BinaryOp::X86ShiftRight),
         Sar => lift_shift(operands, BinaryOp::X86ShiftArithmeticRight),
+        Rol => lift_rotate(operands, BinaryOp::RotateLeft),
+        Ror => lift_rotate(operands, BinaryOp::RotateRight),
+        Rcl => lift_rotate_carry(operands, true),
+        Rcr => lift_rotate_carry(operands, false),
         Inc | Dec | Neg | Not => lift_unary(operands),
         Les | Lds => lift_les_lds(operands),
         Mul => lift_wide_multiply(operands),
@@ -403,18 +477,26 @@ fn lift_with_carry(operands: Operands<'_>, op: BinaryOp, rule: FlagRule) -> Opti
     Some(x86_core::carry_arithmetic(destination, right, op, rule))
 }
 
-fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
-    let destination = operands.location(0)?;
+/// The count operand of a shift or rotate, and its value masked to five bits
+/// when it is an immediate. A memory destination needs a nonzero immediate
+/// count: the IR has no way to express a store conditional on the count.
+fn count_operand(operands: Operands<'_>, destination: &Location) -> Option<(Value, Option<u64>)> {
     let count = operands.value(1, 8)?;
-    let constant_count = match &count {
+    let constant = match &count {
         Value::Constant { value, .. } => Some(value & 31),
         _ => None,
     };
-    let is_memory = matches!(destination, Location::Memory { .. });
-    // The IR has no way to express a memory write conditional on the masked count.
-    if is_memory && constant_count.is_none_or(|count| count == 0) {
+    if matches!(destination, Location::Memory { .. })
+        && constant.is_none_or(|count| count == 0)
+    {
         return None;
     }
+    Some((count, constant))
+}
+
+fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    let destination = operands.location(0)?;
+    let (count, constant_count) = count_operand(operands, &destination)?;
     if constant_count == Some(0) {
         return Some(vec![Effect::Nop]);
     }
@@ -426,6 +508,44 @@ fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
         count,
         Some(FlagRule::X86Shift),
     ))
+}
+
+fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    if !matches!(bits, 8 | 16) {
+        return None;
+    }
+    let (count, constant_count) = count_operand(operands, &destination)?;
+    if constant_count == Some(0) {
+        return Some(vec![Effect::Nop]);
+    }
+    let value = read(destination.clone());
+    Some(arithmetic_effects16(
+        destination,
+        op,
+        value,
+        count,
+        Some(FlagRule::X86Rotate),
+    ))
+}
+
+fn lift_rotate_carry(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> {
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    if !matches!(bits, 8 | 16) {
+        return None;
+    }
+    let (count, constant_count) = count_operand(operands, &destination)?;
+    if constant_count == Some(0) {
+        return Some(vec![Effect::Nop]);
+    }
+    Some(vec![Effect::X86RotateCarry {
+        destination,
+        count,
+        left,
+        bits,
+    }])
 }
 
 fn lift_unary(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -756,6 +876,58 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
 
 fn lift_leave() -> Vec<Effect> {
     x86_core::leave(full_register("bp"), full_register("sp"))
+}
+
+/// ENTER with nesting level zero is `push bp; mov bp, sp; sub sp, imm16`,
+/// expressed as one memory write and one write each to `BP` and `SP` so the
+/// SSA state has no conflicting writes. A nonzero nesting level needs several
+/// stack pushes to build the display chain, which a single `Variable::Memory`
+/// write cannot express; it stays an explicit bounded boundary.
+fn lift_enter(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    let alloc = u64::from(instruction.immediate16());
+    let level = instruction.immediate8_2nd() & 0x1f;
+    let bp_location = Location::Register {
+        slice: full_register("bp"),
+    };
+    let sp_location = Location::Register {
+        slice: full_register("sp"),
+    };
+    if level == 0 {
+        // `FrameTemp` is the stack pointer after pushing BP: SP - 2. Both
+        // `BP` and the final `SP` read the pre-instruction stack pointer,
+        // so they must precede any SP write.
+        return (
+            LiftStatus::Exact,
+            vec![
+                write(
+                    stack_memory("sp", 16, -2),
+                    read(bp_location.clone()),
+                ),
+                write(
+                    bp_location,
+                    binary_constant(BinaryOp::Subtract, read(sp_location.clone()), 2, 16),
+                ),
+                write(
+                    sp_location.clone(),
+                    binary_constant(BinaryOp::Subtract, read(sp_location), 2 + alloc, 16),
+                ),
+            ],
+        );
+    }
+    (
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason: format!(
+                "enter with nesting level {level} pushes a display chain; the multiple stack writes are not modeled"
+            ),
+            registers: vec!["bp".to_owned(), "sp".to_owned()],
+            segment_bases: vec!["ss".to_owned()],
+            flags: false,
+            direction_flag: false,
+            memory: true,
+        }],
+    )
 }
 
 fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
@@ -1317,15 +1489,12 @@ mod tests {
             "66b878563412",   // mov eax, imm32 (operand-size prefix)
             "678b03",         // mov ax, [ebx] (address-size prefix)
             "678b0578563412", // mov ax, [disp32]
-            "a4",             // movsb
-            "f3a4",           // rep movsb
+            "f2a4",           // repne movsb (reserved)
             "f0ff07",         // lock inc word [bx]
-            "ad",             // lodsw
+            "f2b0ff",         // repne mov al, 0xff
             "ff1f",           // call far [bx]
             "ff2f",           // jmp far [bx]
-            "d1c0",           // rol ax, 1
             "fa",             // cli
-            "c8040000",       // enter 4, 0
             "6650",           // push eax
             "66e800000100",   // call rel32
         ] {
@@ -1464,5 +1633,233 @@ mod tests {
         // A record that names another place is not used.
         let wrong = lift_at(0x1_0020, "9affff0000", Some(transfer(&import)));
         assert_eq!(wrong.status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn rotates_are_lifted_with_their_flags_and_count() {
+        for (bytes, bits, op, count) in [
+            ("d1c0", 16, BinaryOp::RotateLeft, 1),
+            ("d1c8", 16, BinaryOp::RotateRight, 1),
+            ("d0c0", 8, BinaryOp::RotateLeft, 1),
+            ("d0c8", 8, BinaryOp::RotateRight, 1),
+            ("c1c004", 16, BinaryOp::RotateLeft, 4),
+            ("c0c803", 8, BinaryOp::RotateRight, 3),
+            ("d100", 16, BinaryOp::RotateLeft, 1),
+        ] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert_eq!(lifted.effects.len(), 2, "{bytes}");
+            assert!(matches!(
+                &lifted.effects[0],
+                Effect::Write {
+                    value: Value::Binary { op: written_op, right, bits: written_bits, .. },
+                    ..
+                } if *written_op == op
+                    && *written_bits == bits
+                    && matches!(right.as_ref(), Value::Constant { value, .. } if *value == count)
+            ), "{bytes}: {:?}", lifted.effects);
+            assert!(matches!(
+                &lifted.effects[1],
+                Effect::Flags {
+                    op: flag_op,
+                    rule: FlagRule::X86Rotate,
+                    bits: flag_bits,
+                    ..
+                } if *flag_op == op && *flag_bits == bits
+            ), "{bytes}: {:?}", lifted.effects);
+        }
+
+        // A CL count is read from the low byte of CX.
+        let lifted = lift_hex("d3c0");
+        assert_eq!(lifted.status, LiftStatus::Exact);
+        assert!(matches!(
+            lifted.effects.as_slice(),
+            [
+                Effect::Write {
+                    value: Value::Binary { op: BinaryOp::RotateLeft, right, .. },
+                    ..
+                },
+                Effect::Flags { op: BinaryOp::RotateLeft, rule: FlagRule::X86Rotate, .. },
+            ] if matches!(
+                right.as_ref(),
+                Value::Read { location } if matches!(
+                    &**location,
+                    Location::Register { slice } if slice.root == "cx" && slice.low_bit == 0 && slice.bits == 8
+                )
+            )
+        ));
+
+        // A masked zero immediate is a no-op.
+        assert!(matches!(
+            lift_hex("c1c000").effects.as_slice(),
+            [Effect::Nop]
+        ));
+        // A memory destination with a variable count still has no conditional
+        // store in the IR.
+        assert_eq!(lift_hex("d300").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn rotate_through_carry_uses_the_explicit_carry_effect() {
+        for (bytes, bits, left, count) in [
+            ("d1d0", 16, true, 1),
+            ("d1d8", 16, false, 1),
+            ("d0d0", 8, true, 1),
+            ("d0d8", 8, false, 1),
+            ("c1d010", 16, true, 16),
+        ] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [Effect::X86RotateCarry {
+                    destination: Location::Register { slice },
+                    count: Value::Constant { value, .. },
+                    left: direction,
+                    bits: effect_bits,
+                }] if *effect_bits == bits
+                    && usize::from(slice.bits) == usize::from(bits)
+                    && *direction == left
+                    && *value == count
+            ), "{bytes}: {:?}", lifted.effects);
+        }
+        // RCR al, CL reads the low byte of CX.
+        assert!(matches!(
+            lift_hex("d2d8").effects.as_slice(),
+            [Effect::X86RotateCarry {
+                destination: Location::Register { slice },
+                count: Value::Read { location },
+                left: false,
+                bits: 8,
+            }] if slice.bits == 8 && matches!(
+                &**location,
+                Location::Register { slice } if slice.root == "cx" && slice.bits == 8
+            )
+        ));
+        for bytes in ["c1d000", "c0d800"] {
+            assert!(matches!(
+                lift_hex(bytes).effects.as_slice(),
+                [Effect::Nop]
+            ), "{bytes}");
+        }
+        assert_eq!(lift_hex("d310").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn string_instructions_use_sixteen_bit_index_registers() {
+        for (bytes, op, bits, repeat) in [
+            ("a4", X86StringOp::Move, 8, "none"),
+            ("a5", X86StringOp::Move, 16, "none"),
+            ("f3a4", X86StringOp::Move, 8, "count"),
+            ("aa", X86StringOp::Store, 8, "none"),
+            ("f3ab", X86StringOp::Store, 16, "count"),
+            ("ac", X86StringOp::Load, 8, "none"),
+            ("ad", X86StringOp::Load, 16, "none"),
+            ("a6", X86StringOp::Compare, 8, "none"),
+            ("f3a6", X86StringOp::Compare, 8, "whileequal"),
+            ("f3a7", X86StringOp::Compare, 16, "whileequal"),
+            ("f2a6", X86StringOp::Compare, 8, "whilenotequal"),
+            ("ae", X86StringOp::Scan, 8, "none"),
+            ("f2af", X86StringOp::Scan, 16, "whilenotequal"),
+        ] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [
+                    Effect::X86String {
+                        op: lifted_op,
+                        element_bits,
+                        repeat: lifted_repeat,
+                        registers: Some(layout),
+                    },
+                    Effect::BoundedOpaque { segment_bases, .. },
+                ] if *lifted_op == op
+                    && *element_bits == bits
+                    && format!("{lifted_repeat:?}").to_lowercase() == repeat
+                    && layout.address_bits == 16
+                    && layout.source_index == "si"
+                    && layout.destination_index == "di"
+                    && layout.counter == "cx"
+                    && layout.accumulator == "ax"
+                    && segment_bases.as_slice() == ["ds", "es"]
+            ), "{bytes}: {:?}", lifted.effects);
+        }
+    }
+
+    #[test]
+    fn enter_zero_level_allocates_a_sixteen_bit_frame() {
+        let lifted = lift_hex("c8080000");
+        assert_eq!(lifted.status, LiftStatus::Exact);
+        let [
+            Effect::Write {
+                destination: Location::Memory { address, bits: 16 },
+                value: Value::Read { location },
+                ..
+            },
+            Effect::Write {
+                destination: Location::Register { slice: frame },
+                value: Value::Binary { op: frame_op, right: frame_delta, .. },
+                ..
+            },
+            Effect::Write {
+                destination: Location::Register { slice: stack },
+                value: Value::Binary { op: stack_op, right: stack_delta, .. },
+                ..
+            },
+        ] = lifted.effects.as_slice()
+        else {
+            panic!("unexpected enter effects: {:?}", lifted.effects);
+        };
+        assert_eq!(address.displacement, -2);
+        assert_eq!(address.address_bits, 16);
+        assert!(matches!(
+            &**location,
+            Location::Register { slice } if slice.root == "bp" && slice.bits == 16
+        ));
+        assert_eq!((frame.root.as_str(), frame.bits), ("bp", 16));
+        assert_eq!((stack.root.as_str(), stack.bits), ("sp", 16));
+        assert_eq!(*frame_op, BinaryOp::Subtract);
+        assert_eq!(*stack_op, BinaryOp::Subtract);
+        assert!(matches!(
+            frame_delta.as_ref(),
+            Value::Constant { value: 2, .. }
+        ));
+        assert!(matches!(
+            stack_delta.as_ref(),
+            Value::Constant { value: 10, .. }
+        ));
+        let ssa = crate::ssa::build_ssa(&crate::ir::FunctionIr {
+            schema_version: crate::ir::IR_SCHEMA_VERSION,
+            source_schema_version: crate::ir::X86_CORE_IR_SCHEMA_VERSION,
+            entry: 0x10010,
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+            blocks: vec![crate::ir::IrBlock {
+                start: 0x10010,
+                successors: Vec::new(),
+                instructions: vec![lifted.clone()],
+            }],
+            exact_count: 1,
+            partial_count: 0,
+            opaque_count: 0,
+            lift_coverage: Vec::new(),
+        });
+        assert_eq!(ssa.status, crate::ssa::SsaStatus::Complete);
+
+        let nested = lift_hex("c8080002");
+        assert_eq!(nested.status, LiftStatus::Partial);
+        assert!(matches!(
+            nested.effects.as_slice(),
+            [Effect::BoundedOpaque {
+                reason,
+                registers,
+                segment_bases,
+                memory: true,
+                ..
+            }] if reason.contains("nesting level 2")
+                && registers.as_slice() == ["bp", "sp"]
+                && segment_bases.as_slice() == ["ss"]
+        ));
     }
 }

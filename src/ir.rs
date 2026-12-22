@@ -2476,6 +2476,50 @@ impl X86Repeat {
     }
 }
 
+/// The register roots and index address width of an x86 string instruction.
+/// Absent on `Effect::X86String` means the 64-bit flat form: `rsi`, `rdi`,
+/// `rcx`, `rax` and 64-bit index arithmetic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86StringRegisters {
+    pub source_index: RegisterName,
+    pub destination_index: RegisterName,
+    pub counter: RegisterName,
+    pub accumulator: RegisterName,
+    pub address_bits: u16,
+}
+
+impl X86StringRegisters {
+    pub(crate) fn flat_64() -> Self {
+        Self {
+            source_index: RegisterName::new("rsi"),
+            destination_index: RegisterName::new("rdi"),
+            counter: RegisterName::new("rcx"),
+            accumulator: RegisterName::new("rax"),
+            address_bits: 64,
+        }
+    }
+
+    pub(crate) fn flat_16() -> Self {
+        Self {
+            source_index: RegisterName::new("si"),
+            destination_index: RegisterName::new("di"),
+            counter: RegisterName::new("cx"),
+            accumulator: RegisterName::new("ax"),
+            address_bits: 16,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> bool {
+        matches!(self.address_bits, 16 | 32 | 64)
+    }
+}
+
+pub(crate) fn x86_string_registers(registers: &Option<X86StringRegisters>) -> X86StringRegisters {
+    registers
+        .clone()
+        .unwrap_or_else(X86StringRegisters::flat_64)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum X86SystemOp {
@@ -3373,19 +3417,23 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         zero_flag: Option<bool>,
     },
-    /// A string instruction with 64-bit addressing, run to completion.
-    /// Each iteration transfers or compares one element and then moves
-    /// every index register it uses by the element size, upward when DF is
-    /// clear and downward when DF is set. Repeat forms run zero iterations
-    /// when RCX is zero. Compare and scan set CF, OF, SF, ZF, AF and PF as
-    /// CMP of the first operand listed in `X86StringOp` with the second,
-    /// from the last iteration; zero iterations preserve the flags. A
-    /// 32-bit load clears the upper half of RAX. Faults and interruption
-    /// between iterations are outside this successful-execution model.
+    /// A string instruction run to completion. Each iteration transfers or
+    /// compares one element and then moves every index register it uses by
+    /// the element size, upward when DF is clear and downward when DF is
+    /// set, wrapping at `registers.address_bits`. Repeat forms run zero
+    /// iterations when the counter is zero. Compare and scan set CF, OF, SF,
+    /// ZF, AF and PF as CMP of the first operand listed in `X86StringOp`
+    /// with the second, from the last iteration; zero iterations preserve
+    /// the flags. A 32-bit load clears the upper half of the accumulator.
+    /// Faults and interruption between iterations are outside this
+    /// successful-execution model. When `registers` is absent the 64-bit
+    /// flat form (`rsi`, `rdi`, `rcx`, `rax`) is used.
     X86String {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registers: Option<X86StringRegisters>,
     },
     X86System {
         op: X86SystemOp,

@@ -533,16 +533,19 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::Count,
+                    registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Scan,
                     element_bits: 8,
                     repeat: X86Repeat::WhileNotEqual,
+                    registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Load,
                     element_bits: 32,
                     repeat: X86Repeat::None,
+                    registers: None,
                 },
                 Effect::X86System {
                     op: X86SystemOp::Cpuid,
@@ -585,6 +588,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Store,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    registers: None,
                 },
             ],
         )]),
@@ -2647,6 +2651,7 @@ fn both_x86_64_conventions_return_with_the_direction_flag_clear() {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    registers: None,
                 },
             ],
         )]);

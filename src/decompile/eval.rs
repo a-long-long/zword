@@ -1975,7 +1975,15 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
-            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat)?,
+                registers,
+            } => self.stage_x86_string(
+                staged,
+                index,
+                *op,
+                *element_bits,
+                *repeat,
+                registers,
+            )?,
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -3075,15 +3083,22 @@ impl Machine {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        registers: &Option<crate::ir::X86StringRegisters>,
     ) -> Result<(), Unmodeled> {
-        if !matches!(element_bits, 8 | 16 | 32 | 64) {
+        if !matches!(element_bits, 8 | 16 | 32 | 64)
+            || !registers
+                .as_ref()
+                .is_none_or(crate::ir::X86StringRegisters::validate)
+        {
             return unmodeled("string element width");
         }
+        let layout = crate::ir::x86_string_registers(registers);
+        let address_mask = mask(layout.address_bits);
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let mut rax = self.register("rax");
+        let mut rsi = self.register(layout.source_index.as_str());
+        let mut rdi = self.register(layout.destination_index.as_str());
+        let mut rcx = self.register(layout.counter.as_str());
+        let mut rax = self.register(layout.accumulator.as_str());
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
@@ -3125,9 +3140,9 @@ impl Machine {
         let advance = |index: Scalar| {
             index.map(|index| {
                 if direction == 0 {
-                    index.wrapping_add(step) & mask(64)
+                    index.wrapping_add(step) & address_mask
                 } else {
-                    index.wrapping_sub(step) & mask(64)
+                    index.wrapping_sub(step) & address_mask
                 }
             })
         };
@@ -3218,25 +3233,50 @@ impl Machine {
                 }
             }
         }
-        let register = |root: &str| RegisterSlice {
-            root: root.into(),
+        let register = |root: &crate::ir::RegisterName| RegisterSlice {
+            root: root.clone(),
             low_bit: 0,
-            bits: 64,
+            bits: layout.address_bits as u8,
         };
+        let bounded = |value: Scalar| value.map(|value| value & address_mask);
         for (at, bits, value) in order {
             self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
         }
         if op.reads_source_index() {
-            self.stage_register(staged, effect, &register("rsi"), rsi, false)?;
+            self.stage_register(
+                staged,
+                effect,
+                &register(&layout.source_index),
+                bounded(rsi),
+                false,
+            )?;
         }
         if op.reads_destination_index() {
-            self.stage_register(staged, effect, &register("rdi"), rdi, false)?;
+            self.stage_register(
+                staged,
+                effect,
+                &register(&layout.destination_index),
+                bounded(rdi),
+                false,
+            )?;
         }
         if repeat != X86Repeat::None {
-            self.stage_register(staged, effect, &register("rcx"), rcx, false)?;
+            self.stage_register(
+                staged,
+                effect,
+                &register(&layout.counter),
+                bounded(rcx),
+                false,
+            )?;
         }
         if op == X86StringOp::Load {
-            self.stage_register(staged, effect, &register("rax"), rax, false)?;
+            self.stage_register(
+                staged,
+                effect,
+                &register(&layout.accumulator),
+                bounded(rax),
+                false,
+            )?;
         }
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);

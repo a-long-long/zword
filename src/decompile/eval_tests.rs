@@ -1689,6 +1689,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
             op: crate::ir::X86StringOp::Move,
             element_bits: 8,
             repeat: crate::ir::X86Repeat::Count,
+            registers: None,
         }],
     )]);
     assert_eq!(
@@ -2001,6 +2002,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Store,
             element_bits: 8,
             repeat: X86Repeat::Count,
+            registers: None,
         }]),
     ]);
     assert_eq!(
@@ -2033,11 +2035,37 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Compare,
             element_bits: 8,
             repeat: X86Repeat::WhileEqual,
+            registers: None,
         }]),
     ]);
     assert_eq!(trace.machine.register("rcx"), Some(1));
     assert_eq!(trace.machine.register("rsi"), Some(0x3003));
     assert_eq!((flags_of(&trace).zf, flags_of(&trace).cf), (F, T));
+}
+
+#[test]
+fn sixteen_bit_string_instructions_wrap_at_sixteen_bits() {
+    use crate::ir::{X86Repeat, X86StringOp, X86StringRegisters};
+    let trace = run_program(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        set("di", 0xfffe),
+        set("cx", 4),
+        set("ax", 0x12ab),
+        exact(vec![Effect::X86String {
+            op: X86StringOp::Store,
+            element_bits: 8,
+            repeat: X86Repeat::Count,
+            registers: Some(X86StringRegisters::flat_16()),
+        }]),
+    ]);
+    assert_eq!(trace.machine.load(0xfffe, 16), Some(0xabab));
+    assert_eq!(trace.machine.load(0, 16), Some(0xabab));
+    assert_eq!(trace.machine.register("di"), Some(2));
+    assert_eq!(trace.machine.register("cx"), Some(0));
+    assert_eq!(trace.machine.register("ax"), Some(0x12ab));
 }
 
 #[test]
