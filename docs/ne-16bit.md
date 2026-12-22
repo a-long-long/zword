@@ -78,17 +78,27 @@ conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
 and ZF qualifier, and `ret`/`ret N`. String instructions (`movs`, `stos`,
 `lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne`) are
 lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index, counter and
-accumulator roots; their `DS:SI` and `ES:DI` segment bases are not modeled,
-so they are partial with a bounded boundary that names those two bases.
-`int`/`into`, `in` and `out` are lifted as explicit **bounded** boundaries
-(partial, with a named reason and the register/flag/memory effects they may
-have) instead of opaque instructions. NE functions analyzed before this
-support need a fresh sweep to replace cached decompilations.
+accumulator roots. New NE decompilations use IR schema 62 and semantic
+profile 86: string operands read `ds_base` and `es_base`, and
+segment-register writes define the matching `ds_base`, `es_base` or
+`ss_base`. `int`/`into`, `in` and `out` are lifted as explicit **bounded**
+boundaries (partial, with a named reason and the register/flag/memory effects
+they may have) instead of opaque instructions. NE functions analyzed before
+this support need a fresh sweep to replace cached decompilations.
+
+A sweep of an NE module plans the v193 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 86 under it. The
+decompilations stored under the v70 baseline keep their own files: they are
+no longer selected, because the semantic profile and the IR schema in their
+name no longer match the ones a function command reads. The plan carries the
+far-call discovery marker of v190, so the relocated far-call targets are
+candidates of the sweep.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
-`ds:` override through `bp`, whose default segment is `ss`. Accesses with
-their default segment are modelled in one 16-bit offset space; the segment
-bases are unknown.
+`ds:` override through `bp`, whose default segment is `ss`. Under profile 86,
+an operand without an override also names its default base: `ds` for `bx`,
+`si` and `di`, and `ss` for `bp` and `sp`. The base is symbolic SSA state,
+not a value read from the image; earlier profiles keep the offset-only text.
 
 A far call or far jump whose inline pointer a relocation record patches is
 lifted with the record's target. An internal target is a direct transfer to
@@ -97,13 +107,12 @@ pointer, the way a PE call goes through its IAT slot. The pseudocode names it
 like a PE import (`KERNEL_ordinal_91`, or the function's name) with the
 provenance comment `/* NE import "KERNEL.91" via relocated far pointer ... */`.
 
-A far return (`retf`, `retf imm16`) is lifted as a partial return: the
-control transfer and the caller-cleanup bytes are modeled, and a bounded
-opaque effect records that the popped `CS` segment base is not represented
-in the IR. The direct SSA renderer prints `return_to_caller(n)`; the full
-agent-facing pipeline keeps the CS-pop reason as an explicit opaque line
-because the segment state is still unmodeled. `iret` also pops FLAGS and
-stays opaque.
+A far return (`retf`, `retf imm16`) is exact under profile 86: the control
+transfer and the caller-cleanup bytes are modeled, and the popped far-pointer
+segment word defines `cs_base` from the stack. The full pipeline prints
+`return_to_caller(n)` with `cs_base` as live state; earlier profiles still
+report the CS-pop reason as an explicit bounded boundary. `iret` also pops
+FLAGS and stays opaque.
 
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers, `lock` prefixes,
@@ -134,6 +143,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v193), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-86 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
@@ -145,9 +156,9 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
   local function starts; an import call through a patched pointer is still
   `partial` at the call boundary. Data-segment far pointers are read and
   reported as data references, never as function starts.
-- A function ending in `retf` is `partial`: the return and its cleanup are
-  modeled in the IR (and printed by the direct renderer), but the popped
-  `CS` segment state stays opaque in the full pipeline.
+- A function ending in `retf` is exact under profile 86: the return and its
+  cleanup are modeled, and the popped segment word defines `cs_base`. Earlier
+  profiles keep the `partial` return with its explicit CS-pop boundary.
 - MCP `inspect_artifact` reports `complete` for an NE module whose image and
   bounded metadata inspection both read cleanly. A truncated or unreadable
   entry, name, import or resource table is reported `partial` with warnings;

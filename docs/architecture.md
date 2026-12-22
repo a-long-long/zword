@@ -42,6 +42,8 @@ Optimize for the fastest qualifying results on a published, representative corpu
 
 The current build supports local evaluation with a headless CLI, shared MCP sessions, and immutable per-function artifacts. Distribution and onboarding are verified for the local beta candidates. Seven release gates remain.
 
+**Verification entry points.** Each unchecked gate needs a receipt, not prose. Malformed-input and parser fuzz suites use `fuzz-local/README.md` (`zfuzz` and `fuzz/`, `cargo fuzz` with ASan); store upgrade and archive checks use `scripts/verify-release-store-upgrade.py` and `scripts/verify-release-archive.py`; interrupted-sweep and mixed-client soaks still need a fresh recorded run. Fixed-prompt agent tasks must record answers, latency and tool-output bytes with a named corpus, as required by [public comparison status](../benchmarks/evidence-status.md). Decompiler quality uses `benchmarks/scorecard/README.md` and `benchmarks/replay/native-replay/README.md`; format and firmware gaps are listed in `docs/apple-platform.md`, `docs/ne-16bit.md` and `docs/kernelcache.md`; matched benchmarks follow `docs/benchmark-results.md`. No current receipt closes any of the seven gates.
+
 ### Agent beta
 
 - [x] **Distribution and onboarding.** Produce versioned binaries and checksums for the beta hosts. Verify the install and MCP connection in a clean environment on each advertised host. Cover import, sweep, pinned reads, and a store upgrade in the quick start.
