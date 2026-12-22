@@ -67,7 +67,8 @@ The 16-bit lift (`src/x86_16_ir.rs`) covers register and memory moves with
 flags, shifts, two/three-operand `imul`, one-operand `mul`/`imul`/`div`/
 `idiv` with `al`/`ah` or `ax`/`dx` accumulators, `push`/`pop` against a
 16-bit `sp`, `leave`, `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
-segment-register moves (`mov ds,ax`, `push es`), near calls, jumps,
+segment-register moves (`mov ds,ax`, `push es`) and far-pointer loads
+(`les`/`lds`, offset to the register and segment word to `es`/`ds`), near calls, jumps,
 conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
 and ZF qualifier, and `ret`/`ret N`. NE functions analyzed before this
 support need a fresh sweep to replace cached decompilations.
@@ -95,7 +96,7 @@ stays opaque.
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers,
 string instructions and `rep`/`lock` prefixes, `int`, `in`/`out`,
-`les`/`lds`, rotates, `enter`, flag and
+rotates, `enter`, flag and
 interrupt-control instructions, x87, and any instruction that uses a 32-bit
 register or 32-bit addressing.
 

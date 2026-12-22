@@ -288,6 +288,7 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Shr => lift_shift(operands, BinaryOp::X86ShiftRight),
         Sar => lift_shift(operands, BinaryOp::X86ShiftArithmeticRight),
         Inc | Dec | Neg | Not => lift_unary(operands),
+        Les | Lds => lift_les_lds(operands),
         Mul => lift_wide_multiply(operands),
         // One-operand IMUL is a wide multiply; 2/3-operand forms are plain
         // arithmetic and already handled by `lift_imul`.
@@ -385,6 +386,46 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
         right,
         Some(FlagRule::X86SignedMultiply),
     ))
+}
+
+fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    let segment = match instruction.code() {
+        Code::Les_r16_m1616 => full_register("es"),
+        Code::Lds_r16_m1616 => full_register("ds"),
+        _ => return None,
+    };
+    let Location::Register { slice: destination } = operands.location(0)? else {
+        return None;
+    };
+    if destination.bits != 16 {
+        return None;
+    }
+    let prefix = segment_prefix(instruction);
+    let offset_address = effective_address(instruction, prefix)?;
+    // The segment word is the second 16-bit word of the far pointer, at the
+    // effective address + 2 (absolute displacement or base+displacement).
+    let mut next = instruction.clone();
+    next.set_memory_displacement32(instruction.memory_displacement32().wrapping_add(2));
+    let segment_address = effective_address(&next, prefix)?;
+    Some(vec![
+        write(
+            Location::Register {
+                slice: destination,
+            },
+            read(Location::Memory {
+                address: offset_address,
+                bits: 16,
+            }),
+        ),
+        write(
+            Location::Register { slice: segment },
+            read(Location::Memory {
+                address: segment_address,
+                bits: 16,
+            }),
+        ),
+    ])
 }
 
 fn implicit_multiply_registers(bits: u16) -> Option<(RegisterSlice, RegisterSlice)> {
@@ -673,6 +714,22 @@ fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> Contr
     }
 }
 
+fn segment_prefix(instruction: &Instruction) -> Option<&'static str> {
+    match instruction.segment_prefix() {
+        // DS is the default segment except through BP, whose default is SS:
+        // there an explicit DS override is kept.
+        Register::DS if matches!(instruction.memory_base(), Register::BP | Register::EBP) => {
+            Some("ds")
+        }
+        Register::ES => Some("es"),
+        Register::CS => Some("cs"),
+        Register::SS => Some("ss"),
+        Register::FS => Some("fs"),
+        Register::GS => Some("gs"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Operands<'a> {
     instruction: &'a Instruction,
@@ -693,31 +750,12 @@ impl Operands<'_> {
                 slice: register_slice(instruction.op_register(operand))?,
             }),
             OpKind::Memory => {
-                // A segment override names the segment the access goes
-                // through; the base is still unknown until the module is
-                // loaded, so the address keeps the segment for the
-                // decompiler's segment model.
-                let segment = match instruction.segment_prefix() {
-                    // DS is the default segment except through BP, whose
-                    // default is SS: there the override is kept.
-                    Register::DS
-                        if matches!(instruction.memory_base(), Register::BP | Register::EBP) =>
-                    {
-                        Some("ds")
-                    }
-                    Register::ES => Some("es"),
-                    Register::CS => Some("cs"),
-                    Register::SS => Some("ss"),
-                    Register::FS => Some("fs"),
-                    Register::GS => Some("gs"),
-                    _ => None,
-                };
                 let bits = instruction.memory_size().size().checked_mul(8)?;
                 if !matches!(bits, 8 | 16 | 32) {
                     return None;
                 }
                 Some(Location::Memory {
-                    address: effective_address(instruction, segment)?,
+                    address: effective_address(instruction, segment_prefix(instruction))?,
                     bits: bits as u16,
                 })
             }
@@ -1066,6 +1104,37 @@ mod tests {
     }
 
     #[test]
+    fn les_and_lds_load_the_offset_and_segment_words() {
+        for (bytes, root) in [("c41e3412", "es"), ("c51e3412", "ds")] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert_eq!(lifted.effects.len(), 2, "{bytes}");
+            for (effect, absolute, destination) in lifted
+                .effects
+                .iter()
+                .zip([0x1234_u64, 0x1236])
+                .zip(["bx", root])
+                .map(|((effect, absolute), destination)| (effect, absolute, destination))
+            {
+                assert!(matches!(
+                    effect,
+                    Effect::Write {
+                        destination: Location::Register { slice },
+                        value: Value::Read { location },
+                        zero_extend_upper: false,
+                    } if slice.root == destination
+                        && slice.bits == 16
+                        && matches!(
+                            &**location,
+                            Location::Memory { address, bits: 16 }
+                                if address.absolute == Some(absolute)
+                        )
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn one_operand_multiply_and_divide_use_the_sixteen_bit_accumulators() {
         for (bytes, sign) in [("f6e3", false), ("f6eb", true), ("f7e3", false), ("f7eb", true)] {
             let lifted = lift_hex(bytes);
@@ -1130,7 +1199,6 @@ mod tests {
             "f0ff07",         // lock inc word [bx]
             "ad",             // lodsw
             "cd21",           // int 21h
-            "c41e3412",       // les bx, [0x1234]
             "ff1f",           // call far [bx]
             "ff2f",           // jmp far [bx]
             "d1c0",           // rol ax, 1

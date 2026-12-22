@@ -4,6 +4,7 @@
 use super::*;
 use crate::analysis::{InstructionDecoder, InstructionSet, Limits};
 use crate::image::Image;
+use crate::ir::{Effect, Location};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -630,6 +631,42 @@ fn one_operand_multiply_and_divide_are_rendered_for_ne() {
         .join("\n");
     assert!(text.contains("x86_multiplyU16"), "{text}");
     assert!(text.contains("x86_divideU16"), "{text}");
+}
+
+#[test]
+fn les_and_lds_write_segment_registers_in_ne() {
+    let body = [
+        0xc4, 0x1e, 0x34, 0x12, // les bx, [0x1234]
+        0xc5, 0x1e, 0x34, 0x12, // lds bx, [0x1234]
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let writes_segment = |root: &str| {
+        ir.blocks.iter().flat_map(|block| &block.instructions).any(|insn| {
+            insn.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Write {
+                        destination: Location::Register { slice },
+                        ..
+                    } if slice.root == root
+                )
+            })
+        })
+    };
+    assert!(writes_segment("es"));
+    assert!(writes_segment("ds"));
 }
 
 /// A small deterministic generator for the mutation loop.
