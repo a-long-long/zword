@@ -20,11 +20,11 @@ use crate::ir::{
     NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
-    graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
-    graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
-    graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
-    supports_schema,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+    X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
+    graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
+    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_packed_convert,
+    graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write, supports_schema,
 };
 use crate::ssa::SSA_SCHEMA_VERSION;
 
@@ -1363,6 +1363,10 @@ pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
 /// pointer at entry (`local_8`) as on x86 and AArch64. Every other
 /// architecture lifts under schema 61 as under schema 60.
 pub const ARM32_INDIRECT_PROFILE: ProfileId = 85;
+/// The dispatcher of `current()` after row 85, and the profile it selects for
+/// an NE graph with modeled segment bases (IR schema 62): every other graph
+/// keeps row 85's selection.
+pub const X86_16_SEGMENT_BASES_PROFILE: ProfileId = 86;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -1751,7 +1755,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = ARM32_INDIRECT_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_16_SEGMENT_BASES_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -1943,9 +1947,17 @@ static AARCH64_PE_GAPS: SemanticProfile =
 static ARM32_INDIRECT: SemanticProfile =
     native_row(ARM32_INDIRECT_PROFILE, ARM32_INDIRECT_IR_SCHEMA_VERSION);
 
+static X86_16_SEGMENT_BASES: SemanticProfile = native_row(
+    X86_16_SEGMENT_BASES_PROFILE,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+);
+
 /// The native row of an id below 0x1000 with twins: 36 to `LAST_TWIN_ROW`.
 /// The slots of the unassigned ids hold row 75 and are never served.
 const fn twin_base(index: usize) -> SemanticProfile {
+    if index == (X86_16_SEGMENT_BASES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_BASES;
+    }
     if index == (ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return ARM32_INDIRECT;
     }
@@ -3072,6 +3084,7 @@ fn signed_add_dispatch_base(
             | SYSTEM_FLOAT_VALUES_PROFILE
             | PE_I386_IMPORT_THUNKS_PROFILE
             | ARM32_INDIRECT_PROFILE
+            | X86_16_SEGMENT_BASES_PROFILE
     )
     .then(|| with_offsets(requested, 0, AARCH64_SIGNED_ADD_PROFILE_OFFSET))
 }
@@ -3211,6 +3224,16 @@ pub(crate) fn arm32_indirect() -> &'static SemanticProfile {
     &BASE_ROWS[(ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
+/// `current()`'s dispatcher after row 85, without call-site evidence or
+/// readability (IR schema 62, NE segment bases).
+pub(crate) fn x86_16_segment_bases() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_SEGMENT_BASES_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+fn is_ne_graph(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph.format == crate::ne::FORMAT && graph.architecture == crate::ne::ARCHITECTURE
+}
+
 /// Whether `graph` is one an ARM32 lift reads: a graph of the `arm`
 /// architecture with a verified code mode, of a format `ir` lifts ARM32
 /// code for (ELF, raw firmware, and a Thumb Mach-O of the ARMv7 schema).
@@ -3223,14 +3246,17 @@ fn is_arm32_graph(graph: &crate::analysis::FunctionGraph) -> bool {
                 && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
 }
 
-/// Row 85 for an ARM32 graph whose earlier selection is the plain native
-/// row; otherwise the profile itself, so any other function keeps the
-/// bytes of its earlier profile (a Go ARM32 graph keeps its recovery row).
+/// Row 86 for an NE graph, row 85 for an ARM32 graph whose earlier selection
+/// is the plain native row; otherwise the profile itself, so any other
+/// function keeps the bytes of its earlier profile (a Go ARM32 graph keeps
+/// its recovery row).
 pub(crate) fn with_arm32_indirect(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if base == native() && is_arm32_graph(graph) {
+    if is_ne_graph(graph) {
+        x86_16_segment_bases()
+    } else if base == native() && is_arm32_graph(graph) {
         arm32_indirect()
     } else {
         base
@@ -5138,6 +5164,9 @@ pub(crate) fn for_graph_with_callees(
         }
         return requested;
     }
+    if requested == x86_16_segment_bases() {
+        return requested;
+    }
     if requested == arm32_indirect() {
         let base = for_graph_with_callees(pe_i386_import_thunks(), graph, callees);
         return with_arm32_indirect(base, graph);
@@ -5624,6 +5653,7 @@ pub(crate) fn for_graph(
         return requested;
     }
     match requested.id {
+        X86_16_SEGMENT_BASES_PROFILE => requested,
         ARM32_INDIRECT_PROFILE => {
             let base = for_graph(pe_i386_import_thunks(), graph);
             with_arm32_indirect(base, graph)

@@ -1472,6 +1472,20 @@ fn x86_core_access(
                 return Err(SsaIssue::SourceSchema);
             }
             let layout = crate::ir::x86_string_registers(registers);
+            for segment in layout
+                .source_segment
+                .map(crate::ir::X86Segment::as_str)
+                .into_iter()
+                .chain(
+                    layout
+                        .destination_segment
+                        .map(crate::ir::X86Segment::as_str),
+                )
+            {
+                access.reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
+            }
             let mut writes = Vec::with_capacity(5);
             let mut update = |root: &crate::ir::RegisterName, access: &mut Access| {
                 access.reads.insert(register(root.as_str()));
@@ -1561,8 +1575,28 @@ fn x86_core_access(
     Ok(())
 }
 
-fn register(root: &str) -> Variable {
-    Variable::Register { root: root.into() }
+/// The segment named by a `*_base` pseudo-register root.
+pub(crate) fn segment_base_root(root: &str) -> Option<&'static str> {
+    match root {
+        "cs_base" => Some("cs"),
+        "ds_base" => Some("ds"),
+        "es_base" => Some("es"),
+        "ss_base" => Some("ss"),
+        "fs_base" => Some("fs"),
+        "gs_base" => Some("gs"),
+        _ => None,
+    }
+}
+
+/// The SSA variable of an IR register root. Segment-base pseudo-registers
+/// share the state read by `EffectiveAddressParts.segment`.
+pub(crate) fn register(root: &str) -> Variable {
+    match segment_base_root(root) {
+        Some(segment) => Variable::SegmentBase {
+            segment: segment.to_owned(),
+        },
+        None => Variable::Register { root: root.into() },
+    }
 }
 
 fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
@@ -2149,15 +2183,9 @@ mod tests {
         let ax = register("ax");
         let dx = register("dx");
         assert_eq!(variables(&effects[0].reads), [&ax, &dx]);
-        assert_eq!(
-            variables(&effects[0].writes),
-            [&ax, &dx, &Variable::Flags]
-        );
+        assert_eq!(variables(&effects[0].writes), [&ax, &dx, &Variable::Flags]);
         assert_eq!(variables(&effects[1].reads), [&ax, &dx]);
-        assert_eq!(
-            variables(&effects[1].writes),
-            [&ax, &dx, &Variable::Flags]
-        );
+        assert_eq!(variables(&effects[1].writes), [&ax, &dx, &Variable::Flags]);
     }
 
     #[test]

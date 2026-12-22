@@ -13,13 +13,14 @@ use iced_x86::{
 
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86Repeat, X86StringOp, X86StringRegisters, binary, binary_constant, decode_hex_into,
-    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
+    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86BitCountOp, X86Repeat, X86StringOp,
+    X86StringRegisters, binary, binary_constant, decode_hex_into, location_bits, opaque,
+    operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
-pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> InstructionIr {
+pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid source byte encoding");
@@ -38,7 +39,8 @@ pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> I
             "source bytes do not decode to the recorded 16-bit instruction",
         );
     }
-    let (status, effects) = lift(record, &instruction);
+    let (status, effects) = lift(record, &instruction, schema_version);
+    let effects = model_segment_base_writes(effects, schema_version);
     InstructionIr {
         address: record.address,
         size: record.size,
@@ -62,14 +64,27 @@ pub(super) fn far_return_partial(instruction: &InstructionIr) -> bool {
         })
 }
 
-fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
+fn lift(
+    record: &InstructionRecord,
+    instruction: &Instruction,
+    schema_version: u32,
+) -> (LiftStatus, Vec<Effect>) {
     if instruction.has_lock_prefix() {
         return unsupported("atomic prefix semantics are not modeled");
     }
     if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
-        return lift_string(Operands { instruction });
+        return lift_string(
+            Operands {
+                instruction,
+                schema_version,
+            },
+            schema_version,
+        );
     }
-    let operands = Operands { instruction };
+    let operands = Operands {
+        instruction,
+        schema_version,
+    };
     match instruction.flow_control() {
         // A far call or far jump whose inline 4-byte pointer a relocation
         // record patches: the transfer names the target — an internal
@@ -144,7 +159,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             let address = match direct_target(record, instruction) {
                 ControlTarget::Direct { address } => address,
                 ControlTarget::Indirect { .. } => {
-                    return unsupported("count branch target is not modeled for 16-bit x86")
+                    return unsupported("count branch target is not modeled for 16-bit x86");
                 }
             };
             let mut effects = Vec::with_capacity(2);
@@ -226,28 +241,53 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             );
         }
         FlowControl::Return => {
+            let segmented = operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
             let (status, stack_pop_bytes, far) = match instruction.code() {
                 Code::Retnw => (LiftStatus::Exact, 0, false),
                 Code::Retnw_imm16 => (LiftStatus::Exact, instruction.immediate16(), false),
-                // A far return pops CS after IP. The standard Return effect
-                // models the control transfer and the caller-cleanup bytes;
-                // the segment-state pop stays explicit because the IR has no
-                // CS lifetime for 16-bit code.
-                Code::Retfw => (LiftStatus::Partial, 0, true),
-                Code::Retfw_imm16 => (LiftStatus::Partial, instruction.immediate16(), true),
+                // A far return pops CS after IP. With a segment base in the
+                // SSA state the pop is a normal definition of `cs_base`.
+                Code::Retfw => (
+                    if segmented {
+                        LiftStatus::Exact
+                    } else {
+                        LiftStatus::Partial
+                    },
+                    0,
+                    true,
+                ),
+                Code::Retfw_imm16 => (
+                    if segmented {
+                        LiftStatus::Exact
+                    } else {
+                        LiftStatus::Partial
+                    },
+                    instruction.immediate16(),
+                    true,
+                ),
                 // IRET also pops FLAGS, so it stays opaque.
                 _ => return unsupported("return form is not modeled for 16-bit x86"),
             };
-            let mut effects = vec![Effect::Return { stack_pop_bytes }];
-            if far {
-                effects.push(Effect::BoundedOpaque {
-                    reason: "far return pops CS; 16-bit segment state is not modeled".to_owned(),
-                    registers: Vec::new(),
-                    segment_bases: vec!["cs".to_owned()],
-                    flags: false,
-                    direction_flag: false,
-                    memory: false,
-                });
+            let mut effects = Vec::with_capacity(2);
+            if far && segmented {
+                effects.push(segment_base_write(
+                    "cs",
+                    read(stack_memory("sp", 16, 2, operands.schema_version)),
+                ));
+                effects.push(Effect::Return { stack_pop_bytes });
+            } else {
+                effects.push(Effect::Return { stack_pop_bytes });
+                if far {
+                    effects.push(Effect::BoundedOpaque {
+                        reason: "far return pops CS; 16-bit segment state is not modeled"
+                            .to_owned(),
+                        registers: Vec::new(),
+                        segment_bases: vec!["cs".to_owned()],
+                        flags: false,
+                        direction_flag: false,
+                        memory: false,
+                    });
+                }
             }
             return (status, effects);
         }
@@ -274,7 +314,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             | Code::Scasb_AL_m8
             | Code::Scasw_AX_m16
     ) {
-        return lift_string(operands);
+        return lift_string(operands, schema_version);
     }
 
     let effects = match instruction.mnemonic() {
@@ -302,11 +342,10 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
 }
 
 /// A 16-bit string instruction (optionally with `REP`/`REPNE`) indexes
-/// `DS:SI` and `ES:DI` with 16-bit registers. The transfer, index updates and
-/// termination condition are exact once the segment bases are fixed; those
-/// bases stay outside the model, so the instruction is partial with an
-/// explicit bounded boundary.
-fn lift_string(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+/// `DS:SI` and `ES:DI` with 16-bit registers. Older schemas leave those bases
+/// outside the model and use a bounded boundary. Schema 62 names them in the
+/// `X86String` layout, so the transfer is exact over the segment-base state.
+fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
     let instruction = operands.instruction;
     let (op, element_bits) = match instruction.code() {
         Code::Movsb_m8_m8 => (X86StringOp::Move, 8),
@@ -333,6 +372,17 @@ fn lift_string(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
         // REPNE is reserved for compare/scan in x86.
         _ => return unsupported("repeat prefix form is not modeled for 16-bit x86"),
     };
+    if schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+        return (
+            LiftStatus::Exact,
+            vec![Effect::X86String {
+                op,
+                element_bits,
+                repeat,
+                registers: Some(X86StringRegisters::segmented_16()),
+            }],
+        );
+    }
     (
         LiftStatus::Partial,
         vec![
@@ -406,7 +456,11 @@ fn lift_port(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
         ),
         Code::Out_imm8_AL | Code::Out_imm8_AX => (
             false,
-            if code == Code::Out_imm8_AL { "al" } else { "ax" },
+            if code == Code::Out_imm8_AL {
+                "al"
+            } else {
+                "ax"
+            },
             format!("imm8 0x{:02x}", instruction.immediate8()),
         ),
         Code::Out_DX_AL | Code::Out_DX_AX => (
@@ -486,9 +540,7 @@ fn count_operand(operands: Operands<'_>, destination: &Location) -> Option<(Valu
         Value::Constant { value, .. } => Some(value & 31),
         _ => None,
     };
-    if matches!(destination, Location::Memory { .. })
-        && constant.is_none_or(|count| count == 0)
-    {
+    if matches!(destination, Location::Memory { .. }) && constant.is_none_or(|count| count == 0) {
         return None;
     }
     Some((count, constant))
@@ -612,17 +664,15 @@ fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
         return None;
     }
     let prefix = segment_prefix(instruction);
-    let offset_address = effective_address(instruction, prefix)?;
+    let offset_address = effective_address(instruction, prefix, operands.schema_version)?;
     // The segment word is the second 16-bit word of the far pointer, at the
     // effective address + 2 (absolute displacement or base+displacement).
     let mut next = instruction.clone();
     next.set_memory_displacement32(instruction.memory_displacement32().wrapping_add(2));
-    let segment_address = effective_address(&next, prefix)?;
+    let segment_address = effective_address(&next, prefix, operands.schema_version)?;
     Some(vec![
         write(
-            Location::Register {
-                slice: destination,
-            },
+            Location::Register { slice: destination },
             read(Location::Memory {
                 address: offset_address,
                 bits: 16,
@@ -640,14 +690,8 @@ fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
 
 fn implicit_multiply_registers(bits: u16) -> Option<(RegisterSlice, RegisterSlice)> {
     let (low, high) = match bits {
-        8 => (
-            register_slice(Register::AL)?,
-            register_slice(Register::AH)?,
-        ),
-        16 => (
-            register_slice(Register::AX)?,
-            register_slice(Register::DX)?,
-        ),
+        8 => (register_slice(Register::AL)?, register_slice(Register::AH)?),
+        16 => (register_slice(Register::AX)?, register_slice(Register::DX)?),
         _ => return None,
     };
     Some((low, high))
@@ -769,7 +813,8 @@ fn lift_extend(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_lea(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let destination = operands.location(0)?;
-    let address = effective_address(instruction, None)?;
+    // LEA computes the offset only; it does not add a segment base.
+    let address = effective_address(instruction, None, 0)?;
     let bits = location_bits(&destination);
     Some(vec![write(destination, Value::Address { address, bits })])
 }
@@ -835,7 +880,10 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let bits = (bytes * 8) as u16;
     let value = operands.value(0, bits)?;
     Some(vec![
-        write(stack_memory("sp", bits, -i64::from(bytes)), value),
+        write(
+            stack_memory("sp", bits, -i64::from(bytes), operands.schema_version),
+            value,
+        ),
         adjust_stack_pointer(BinaryOp::Subtract, bytes as u64),
     ])
 }
@@ -870,7 +918,10 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
             effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
         }
     }
-    effects.push(write(destination, read(stack_memory("sp", bits, 0))));
+    effects.push(write(
+        destination,
+        read(stack_memory("sp", bits, 0, operands.schema_version)),
+    ));
     Some(effects)
 }
 
@@ -901,7 +952,7 @@ fn lift_enter(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
             LiftStatus::Exact,
             vec![
                 write(
-                    stack_memory("sp", 16, -2),
+                    stack_memory("sp", 16, -2, operands.schema_version),
                     read(bp_location.clone()),
                 ),
                 write(
@@ -940,21 +991,78 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
     )
 }
 
-fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
+fn stack_memory(base: &str, bits: u16, displacement: i64, schema_version: u32) -> Location {
+    let segmented = schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
     Location::Memory {
         address: EffectiveAddress::from(EffectiveAddressParts {
-            segment: None,
+            segment: segmented.then(|| "ss".to_owned()),
             base: Some(full_register(base)),
             index: None,
             index_signed: false,
             scale: 1,
             displacement,
             address_bits: 16,
-            linear_bits: None,
+            linear_bits: segmented.then_some(32),
             absolute: None,
         }),
         bits,
     }
+}
+
+/// The `*_base` pseudo-register written when a segment selector changes.
+fn segment_base_slice(segment: &str) -> RegisterSlice {
+    RegisterSlice {
+        root: format!("{segment}_base").into(),
+        low_bit: 0,
+        bits: 64,
+    }
+}
+
+fn segment_base_write(segment: &str, selector: Value) -> Effect {
+    write(
+        Location::Register {
+            slice: segment_base_slice(segment),
+        },
+        binary(
+            BinaryOp::ShiftLeft,
+            Value::Extend {
+                value: Box::new(selector),
+                bits: 64,
+                signed: false,
+            },
+            Value::Constant { value: 4, bits: 64 },
+            64,
+        ),
+    )
+}
+
+/// Under schema 62, every write of a 16-bit segment selector also defines
+/// the matching segment base. The original selector write stays in place for
+/// `mov ax,ds`, `push ds` and the segment-load instructions.
+fn model_segment_base_writes(effects: Vec<Effect>, schema_version: u32) -> Vec<Effect> {
+    if schema_version < X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+        return effects;
+    }
+    let mut expanded = Vec::with_capacity(effects.len() * 2);
+    for effect in effects {
+        if let Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            ..
+        } = &effect
+            && slice.bits == 16
+            && slice.low_bit == 0
+            && matches!(slice.root.as_str(), "ds" | "es" | "ss")
+        {
+            let segment = slice.root.as_str().to_owned();
+            let selector = value.clone();
+            expanded.push(effect);
+            expanded.push(segment_base_write(&segment, selector));
+        } else {
+            expanded.push(effect);
+        }
+    }
+    expanded
 }
 
 fn write(destination: Location, value: Value) -> Effect {
@@ -995,6 +1103,7 @@ fn segment_prefix(instruction: &Instruction) -> Option<&'static str> {
 #[derive(Clone, Copy)]
 struct Operands<'a> {
     instruction: &'a Instruction,
+    schema_version: u32,
 }
 
 impl Operands<'_> {
@@ -1017,7 +1126,11 @@ impl Operands<'_> {
                     return None;
                 }
                 Some(Location::Memory {
-                    address: effective_address(instruction, segment_prefix(instruction))?,
+                    address: effective_address(
+                        instruction,
+                        segment_prefix(instruction),
+                        self.schema_version,
+                    )?,
                     bits: bits as u16,
                 })
             }
@@ -1026,7 +1139,11 @@ impl Operands<'_> {
     }
 }
 
-fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option<EffectiveAddress> {
+fn effective_address(
+    instruction: &Instruction,
+    segment: Option<&str>,
+    schema_version: u32,
+) -> Option<EffectiveAddress> {
     let base = match instruction.memory_base() {
         Register::None => None,
         register => Some(register_slice(register)?),
@@ -1035,6 +1152,16 @@ fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option
         Register::None => None,
         register => Some(register_slice(register)?),
     };
+    let segment = segment.or_else(|| {
+        if schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+            match base.as_ref().map(|base| base.root.as_str()) {
+                Some("bp" | "sp") => Some("ss"),
+                _ => Some("ds"),
+            }
+        } else {
+            None
+        }
+    });
     let raw_displacement = instruction.memory_displacement32();
     let (address_bits, displacement, absolute) = match base.as_ref().or(index.as_ref()) {
         Some(register) if register.bits == 16 => (16, i64::from(raw_displacement as i16), None),
@@ -1052,8 +1179,8 @@ fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option
         scale: instruction.memory_index_scale(),
         displacement,
         address_bits,
-        // The segment base is unknown and segment plus offset is a 24-bit
-        // (286) or 32-bit (386) linear address, not a 16-bit one.
+        // A segment plus offset is a 24-bit (286) or 32-bit (386) linear
+        // address, not a 16-bit one. The base is symbolic under schema 62.
         linear_bits: segment.map(|_| 32),
         absolute,
     }))
@@ -1136,7 +1263,7 @@ mod tests {
     use super::*;
     use crate::pe_import_calls::PeImportTransfer;
 
-    fn lift_hex(bytes: &str) -> InstructionIr {
+    fn lift_hex_with_schema(bytes: &str, schema_version: u32) -> InstructionIr {
         lift_record(
             &InstructionRecord {
                 address: 0x10010,
@@ -1151,8 +1278,12 @@ mod tests {
                 pe_import: None,
                 xbe_kernel_import: None,
             },
-            0,
+            schema_version,
         )
+    }
+
+    fn lift_hex(bytes: &str) -> InstructionIr {
+        lift_hex_with_schema(bytes, 0)
     }
 
     #[test]
@@ -1307,9 +1438,7 @@ mod tests {
         assert!(matches!(
             far_imm.effects.as_slice(),
             [
-                Effect::Return {
-                    stack_pop_bytes: 4
-                },
+                Effect::Return { stack_pop_bytes: 4 },
                 Effect::BoundedOpaque { .. }
             ]
         ));
@@ -1398,7 +1527,12 @@ mod tests {
 
     #[test]
     fn one_operand_multiply_and_divide_use_the_sixteen_bit_accumulators() {
-        for (bytes, sign) in [("f6e3", false), ("f6eb", true), ("f7e3", false), ("f7eb", true)] {
+        for (bytes, sign) in [
+            ("f6e3", false),
+            ("f6eb", true),
+            ("f7e3", false),
+            ("f7eb", true),
+        ] {
             let lifted = lift_hex(bytes);
             assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
             let bits = if bytes.starts_with("f6") { 8 } else { 16 };
@@ -1423,7 +1557,12 @@ mod tests {
             ));
         }
 
-        for (bytes, sign) in [("f6f3", false), ("f6fb", true), ("f7f3", false), ("f7fb", true)] {
+        for (bytes, sign) in [
+            ("f6f3", false),
+            ("f6fb", true),
+            ("f7f3", false),
+            ("f7fb", true),
+        ] {
             let lifted = lift_hex(bytes);
             assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
             let bits = if bytes.starts_with("f6") { 8 } else { 16 };
@@ -1649,24 +1788,32 @@ mod tests {
             let lifted = lift_hex(bytes);
             assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
             assert_eq!(lifted.effects.len(), 2, "{bytes}");
-            assert!(matches!(
-                &lifted.effects[0],
-                Effect::Write {
-                    value: Value::Binary { op: written_op, right, bits: written_bits, .. },
-                    ..
-                } if *written_op == op
-                    && *written_bits == bits
-                    && matches!(right.as_ref(), Value::Constant { value, .. } if *value == count)
-            ), "{bytes}: {:?}", lifted.effects);
-            assert!(matches!(
-                &lifted.effects[1],
-                Effect::Flags {
-                    op: flag_op,
-                    rule: FlagRule::X86Rotate,
-                    bits: flag_bits,
-                    ..
-                } if *flag_op == op && *flag_bits == bits
-            ), "{bytes}: {:?}", lifted.effects);
+            assert!(
+                matches!(
+                    &lifted.effects[0],
+                    Effect::Write {
+                        value: Value::Binary { op: written_op, right, bits: written_bits, .. },
+                        ..
+                    } if *written_op == op
+                        && *written_bits == bits
+                        && matches!(right.as_ref(), Value::Constant { value, .. } if *value == count)
+                ),
+                "{bytes}: {:?}",
+                lifted.effects
+            );
+            assert!(
+                matches!(
+                    &lifted.effects[1],
+                    Effect::Flags {
+                        op: flag_op,
+                        rule: FlagRule::X86Rotate,
+                        bits: flag_bits,
+                        ..
+                    } if *flag_op == op && *flag_bits == bits
+                ),
+                "{bytes}: {:?}",
+                lifted.effects
+            );
         }
 
         // A CL count is read from the low byte of CX.
@@ -1710,18 +1857,22 @@ mod tests {
         ] {
             let lifted = lift_hex(bytes);
             assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
-            assert!(matches!(
-                lifted.effects.as_slice(),
-                [Effect::X86RotateCarry {
-                    destination: Location::Register { slice },
-                    count: Value::Constant { value, .. },
-                    left: direction,
-                    bits: effect_bits,
-                }] if *effect_bits == bits
-                    && usize::from(slice.bits) == usize::from(bits)
-                    && *direction == left
-                    && *value == count
-            ), "{bytes}: {:?}", lifted.effects);
+            assert!(
+                matches!(
+                    lifted.effects.as_slice(),
+                    [Effect::X86RotateCarry {
+                        destination: Location::Register { slice },
+                        count: Value::Constant { value, .. },
+                        left: direction,
+                        bits: effect_bits,
+                    }] if *effect_bits == bits
+                        && usize::from(slice.bits) == usize::from(bits)
+                        && *direction == left
+                        && *value == count
+                ),
+                "{bytes}: {:?}",
+                lifted.effects
+            );
         }
         // RCR al, CL reads the low byte of CX.
         assert!(matches!(
@@ -1737,10 +1888,10 @@ mod tests {
             )
         ));
         for bytes in ["c1d000", "c0d800"] {
-            assert!(matches!(
-                lift_hex(bytes).effects.as_slice(),
-                [Effect::Nop]
-            ), "{bytes}");
+            assert!(
+                matches!(lift_hex(bytes).effects.as_slice(), [Effect::Nop]),
+                "{bytes}"
+            );
         }
         assert_eq!(lift_hex("d310").status, LiftStatus::Opaque);
     }
@@ -1764,26 +1915,30 @@ mod tests {
         ] {
             let lifted = lift_hex(bytes);
             assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
-            assert!(matches!(
-                lifted.effects.as_slice(),
-                [
-                    Effect::X86String {
-                        op: lifted_op,
-                        element_bits,
-                        repeat: lifted_repeat,
-                        registers: Some(layout),
-                    },
-                    Effect::BoundedOpaque { segment_bases, .. },
-                ] if *lifted_op == op
-                    && *element_bits == bits
-                    && format!("{lifted_repeat:?}").to_lowercase() == repeat
-                    && layout.address_bits == 16
-                    && layout.source_index == "si"
-                    && layout.destination_index == "di"
-                    && layout.counter == "cx"
-                    && layout.accumulator == "ax"
-                    && segment_bases.as_slice() == ["ds", "es"]
-            ), "{bytes}: {:?}", lifted.effects);
+            assert!(
+                matches!(
+                    lifted.effects.as_slice(),
+                    [
+                        Effect::X86String {
+                            op: lifted_op,
+                            element_bits,
+                            repeat: lifted_repeat,
+                            registers: Some(layout),
+                        },
+                        Effect::BoundedOpaque { segment_bases, .. },
+                    ] if *lifted_op == op
+                        && *element_bits == bits
+                        && format!("{lifted_repeat:?}").to_lowercase() == repeat
+                        && layout.address_bits == 16
+                        && layout.source_index == "si"
+                        && layout.destination_index == "di"
+                        && layout.counter == "cx"
+                        && layout.accumulator == "ax"
+                        && segment_bases.as_slice() == ["ds", "es"]
+                ),
+                "{bytes}: {:?}",
+                lifted.effects
+            );
         }
     }
 
@@ -1799,12 +1954,22 @@ mod tests {
             },
             Effect::Write {
                 destination: Location::Register { slice: frame },
-                value: Value::Binary { op: frame_op, right: frame_delta, .. },
+                value:
+                    Value::Binary {
+                        op: frame_op,
+                        right: frame_delta,
+                        ..
+                    },
                 ..
             },
             Effect::Write {
                 destination: Location::Register { slice: stack },
-                value: Value::Binary { op: stack_op, right: stack_delta, .. },
+                value:
+                    Value::Binary {
+                        op: stack_op,
+                        right: stack_delta,
+                        ..
+                    },
                 ..
             },
         ] = lifted.effects.as_slice()
@@ -1860,6 +2025,81 @@ mod tests {
             }] if reason.contains("nesting level 2")
                 && registers.as_slice() == ["bp", "sp"]
                 && segment_bases.as_slice() == ["ss"]
+        ));
+    }
+
+    #[test]
+    fn schema_62_names_default_segment_bases() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        fn address_of(ir: &InstructionIr) -> (Option<String>, Option<u8>) {
+            let [
+                Effect::Write {
+                    value: Value::Read { location },
+                    ..
+                },
+            ] = ir.effects.as_slice()
+            else {
+                panic!("unexpected effects: {:?}", ir.effects);
+            };
+            let Location::Memory { address, .. } = location.as_ref() else {
+                panic!("unexpected operand: {location:?}");
+            };
+            (address.segment.clone(), address.linear_bits)
+        }
+        let ds = address_of(&lift_hex_with_schema("8b4702", SCHEMA));
+        assert_eq!(ds.0.as_deref(), Some("ds"));
+        assert_eq!(ds.1, Some(32));
+
+        let ss = address_of(&lift_hex_with_schema("8b4602", SCHEMA));
+        assert_eq!(ss.0.as_deref(), Some("ss"));
+    }
+
+    #[test]
+    fn schema_62_defines_segment_bases_for_selector_writes_and_far_returns() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let mov = lift_hex_with_schema("8ed8", SCHEMA);
+        assert_eq!(mov.status, LiftStatus::Exact);
+        let bases = mov
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } if slice.root == "ds_base" => Some(slice.bits),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bases, [64]);
+
+        let ret = lift_hex_with_schema("cb", SCHEMA);
+        assert_eq!(ret.status, LiftStatus::Exact);
+        assert!(matches!(
+            ret.effects.first(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            }) if slice.root == "cs_base" && slice.bits == 64
+        ));
+        assert!(matches!(
+            ret.effects.last(),
+            Some(Effect::Return { stack_pop_bytes: 0 })
+        ));
+        assert!(!super::far_return_partial(&ret));
+    }
+
+    #[test]
+    fn schema_62_string_operations_are_exact_over_segment_bases() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let string = lift_hex_with_schema("f3a4", SCHEMA);
+        assert_eq!(string.status, LiftStatus::Exact);
+        assert!(matches!(
+            string.effects.as_slice(),
+            [Effect::X86String {
+                registers: Some(layout),
+                ..
+            }] if layout.source_segment == Some(crate::ir::X86Segment::Ds)
+                && layout.destination_segment == Some(crate::ir::X86Segment::Es)
         ));
     }
 }

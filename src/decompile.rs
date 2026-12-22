@@ -1946,6 +1946,20 @@ impl Expression<'_> {
             root: root.as_str().into(),
         };
         let mut arguments = vec![self.read(&Variable::Memory)];
+        for segment in layout
+            .source_segment
+            .map(crate::ir::X86Segment::as_str)
+            .into_iter()
+            .chain(
+                layout
+                    .destination_segment
+                    .map(crate::ir::X86Segment::as_str),
+            )
+        {
+            arguments.push(self.read(&Variable::SegmentBase {
+                segment: segment.to_owned(),
+            }));
+        }
         let mut outputs = 0;
         if op.reads_source_index() {
             arguments.push(self.read(&register(&layout.source_index)));
@@ -2008,15 +2022,25 @@ impl Expression<'_> {
             (16 | 32 | 64, [low, high, flags]) => {
                 let semantics = if archived {
                     match bits {
-                        16 => "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX",
-                        32 => "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively",
+                        16 => {
+                            "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX"
+                        }
+                        32 => {
+                            "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively"
+                        }
                         _ => "RDX:RAX dividend. Quotient in RAX and remainder in RDX",
                     }
                 } else {
                     match bits {
-                        16 => "high:low dividend; quotient in the low slice and remainder in the high slice, preserving the roots",
-                        32 => "high:low dividend; quotient and remainder zero-extend into their roots",
-                        _ => "high:low dividend; quotient in the low slice and remainder in the high slice",
+                        16 => {
+                            "high:low dividend; quotient in the low slice and remainder in the high slice, preserving the roots"
+                        }
+                        32 => {
+                            "high:low dividend; quotient and remainder zero-extend into their roots"
+                        }
+                        _ => {
+                            "high:low dividend; quotient in the low slice and remainder in the high slice"
+                        }
                     }
                 };
                 (format!("d{low}, d{high}, d{flags}"), semantics)

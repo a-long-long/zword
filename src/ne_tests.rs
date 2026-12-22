@@ -634,6 +634,16 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         },
     )
     .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_SEGMENT_BASES_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+    );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
         .blocks
@@ -662,7 +672,8 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
     assert!(direct.contains("return_to_caller(0)"), "{direct}");
     let pipeline = decompiled(&graph);
     assert!(
-        pipeline.contains("far return pops CS"),
+        pipeline.contains("SegmentBase { segment: \"cs\" }")
+            && !pipeline.contains("far return pops CS"),
         "{pipeline}"
     );
 }
@@ -720,17 +731,20 @@ fn les_and_lds_write_segment_registers_in_ne() {
     .unwrap();
     let ir = crate::ir::lift_function(&graph);
     let writes_segment = |root: &str| {
-        ir.blocks.iter().flat_map(|block| &block.instructions).any(|insn| {
-            insn.effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    Effect::Write {
-                        destination: Location::Register { slice },
-                        ..
-                    } if slice.root == root
-                )
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|insn| {
+                insn.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Write {
+                            destination: Location::Register { slice },
+                            ..
+                        } if slice.root == root
+                    )
+                })
             })
-        })
     };
     assert!(writes_segment("es"));
     assert!(writes_segment("ds"));
@@ -775,7 +789,9 @@ fn interrupts_and_port_io_have_bounded_boundaries_in_ne() {
         "{reasons:?}"
     );
     assert!(
-        reasons.iter().any(|reason| reason.contains("out imm8 0x60")),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("out imm8 0x60")),
         "{reasons:?}"
     );
 }
@@ -807,7 +823,8 @@ fn rotates_and_enter_are_rendered_in_ne() {
     // must not add conflicting writes or malformed effects.
     assert_eq!(ssa.status, crate::ssa::SsaStatus::Partial);
     assert!(
-        !ssa.issues.contains(&crate::ssa::SsaIssue::ConflictingWrites)
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
             && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
         "{:?}",
         ssa.issues
@@ -872,18 +889,21 @@ fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
     )));
     let ssa = crate::ssa::build_ssa(&ir);
     assert!(
-        !ssa.issues.contains(&crate::ssa::SsaIssue::ConflictingWrites)
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
             && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
         "{:?}",
         ssa.issues
     );
     let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("x86_rep_movs8"), "{pipeline}");
     assert!(
-        pipeline.contains("__x86_string_element_bits8_move_count"),
+        pipeline.contains("SegmentBase { segment: \"ds\" }")
+            && pipeline.contains("SegmentBase { segment: \"es\" }"),
         "{pipeline}"
     );
     assert!(
-        pipeline.contains("16-bit string operands use DS:SI and ES:DI"),
+        !pipeline.contains("16-bit string operands use DS:SI and ES:DI"),
         "{pipeline}"
     );
 }

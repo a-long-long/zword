@@ -135,6 +135,11 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// transfers and arithmetic (`arm32_float_ir`); semantic row 85. Every
 /// other architecture lifts as under schema 60.
 pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
+/// 16-bit NE segment bases are modeled as SSA variables. Segment-register
+/// writes also define the matching `*_base`, string operands read their
+/// `DS`/`ES` bases, and a far return pops the `CS` base instead of leaving
+/// an opaque boundary. Every other architecture lifts as under schema 61.
+pub(crate) const X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION: u32 = 62;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -195,6 +200,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
     )
 }
 
@@ -1016,10 +1022,7 @@ fn x86_implicit_valid(bits: u16, low: &RegisterSlice, high: &RegisterSlice) -> b
     }
     if bits == 8 {
         // AL/AH (or their 16-bit-root equivalent) form one 16-bit pair.
-        low.bits == 8
-            && high.bits == 8
-            && low.root == high.root
-            && high.low_bit == low.low_bit + 8
+        low.bits == 8 && high.bits == 8 && low.root == high.root && high.low_bit == low.low_bit + 8
     } else {
         low.bits == u8::try_from(bits).unwrap()
             && high.bits == u8::try_from(bits).unwrap()
@@ -2476,9 +2479,35 @@ impl X86Repeat {
     }
 }
 
+/// A segment whose base is named in the SSA state.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86Segment {
+    Cs,
+    Ds,
+    Es,
+    Ss,
+    Fs,
+    Gs,
+}
+
+impl X86Segment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cs => "cs",
+            Self::Ds => "ds",
+            Self::Es => "es",
+            Self::Ss => "ss",
+            Self::Fs => "fs",
+            Self::Gs => "gs",
+        }
+    }
+}
+
 /// The register roots and index address width of an x86 string instruction.
 /// Absent on `Effect::X86String` means the 64-bit flat form: `rsi`, `rdi`,
-/// `rcx`, `rax` and 64-bit index arithmetic.
+/// `rcx`, `rax` and 64-bit index arithmetic. The segment names, when present,
+/// are the bases added to those indices (IR schema 62).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct X86StringRegisters {
     pub source_index: RegisterName,
@@ -2486,6 +2515,10 @@ pub struct X86StringRegisters {
     pub counter: RegisterName,
     pub accumulator: RegisterName,
     pub address_bits: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_segment: Option<X86Segment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_segment: Option<X86Segment>,
 }
 
 impl X86StringRegisters {
@@ -2496,6 +2529,8 @@ impl X86StringRegisters {
             counter: RegisterName::new("rcx"),
             accumulator: RegisterName::new("rax"),
             address_bits: 64,
+            source_segment: None,
+            destination_segment: None,
         }
     }
 
@@ -2506,6 +2541,17 @@ impl X86StringRegisters {
             counter: RegisterName::new("cx"),
             accumulator: RegisterName::new("ax"),
             address_bits: 16,
+            source_segment: None,
+            destination_segment: None,
+        }
+    }
+
+    /// The 16-bit NE form: `DS:SI` and `ES:DI` with named segment bases.
+    pub(crate) fn segmented_16() -> Self {
+        Self {
+            source_segment: Some(X86Segment::Ds),
+            destination_segment: Some(X86Segment::Es),
+            ..Self::flat_16()
         }
     }
 

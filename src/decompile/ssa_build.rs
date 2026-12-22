@@ -27,7 +27,7 @@ use crate::ir::{
     Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
     r5900_gpr_slice, supports_schema,
 };
-use crate::ssa::Variable;
+use crate::ssa::{Variable, segment_base_root};
 
 use super::calls::ObjcArcRegister;
 use super::dom::{self, DomTree};
@@ -817,7 +817,7 @@ fn var_type(variable: &Variable) -> (u16, Class) {
 }
 
 fn register(root: &str) -> Variable {
-    Variable::Register { root: root.into() }
+    crate::ssa::register(root)
 }
 
 fn is_go_internal(convention: CallConvention) -> bool {
@@ -3348,6 +3348,20 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 return Err(Stop::Malformed);
             }
             let layout = crate::ir::x86_string_registers(registers);
+            for segment in layout
+                .source_segment
+                .map(crate::ir::X86Segment::as_str)
+                .into_iter()
+                .chain(
+                    layout
+                        .destination_segment
+                        .map(crate::ir::X86Segment::as_str),
+                )
+            {
+                reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
+            }
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
@@ -3846,6 +3860,9 @@ impl Vars {
     }
 
     fn lookup_register(&self, root: &str) -> Option<VarId> {
+        if segment_base_root(root).is_some() {
+            return self.lookup(&register(root));
+        }
         self.lookup_register_slot(root, aarch64_register_slot(root))
     }
 
@@ -3864,11 +3881,17 @@ impl Vars {
     }
 
     fn intern_register(&mut self, root: &str, budget: &Budget) -> Result<VarId, Stop> {
-        let slot = aarch64_register_slot(root);
-        if let Some(id) = self.lookup_register_slot(root, slot) {
+        let variable = register(root);
+        if let Some(id) = self.lookup(&variable) {
             return Ok(id);
         }
         let id = self.next_id(budget)?;
+        let segment_base = segment_base_root(root).is_some();
+        let slot = if segment_base {
+            None
+        } else {
+            aarch64_register_slot(root)
+        };
         let bits = if let Some(slot) = slot {
             self.aarch64_registers[slot] = id;
             if (VECTOR_REGISTER_START..STACK_POINTER_REGISTER).contains(&slot) {
@@ -3876,13 +3899,15 @@ impl Vars {
             } else {
                 64
             }
+        } else if segment_base {
+            var_type(&variable).0
         } else {
             self.registers
                 .insert(crate::ir::RegisterName::new(root), id);
             root_bits(root)
         };
         self.list.push(Var {
-            variable: register(root),
+            variable,
             bits,
             class: Class::Int,
         });

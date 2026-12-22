@@ -24,7 +24,7 @@ use crate::ir::{
     PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate, X86Flag,
     X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
 };
-use crate::ssa::Variable;
+use crate::ssa::{Variable, segment_base_root};
 
 use super::calls::{ArgPlace, CallTable, RecoveredCall};
 use super::emit::{Cond, Node, Stmt, Tree, VarIx, printed_operands, returned_at};
@@ -759,6 +759,7 @@ enum Key {
 #[derive(Debug, Default)]
 struct Staged {
     registers: Vec<(String, Scalar)>,
+    segments: Vec<(String, Scalar)>,
     flags: Option<FlagsValue>,
     nzcv: Option<FlagsValue>,
     direction: Option<Scalar>,
@@ -859,6 +860,9 @@ impl Machine {
     }
 
     pub fn register(&self, root: &str) -> Scalar {
+        if let Some(segment) = segment_base_root(root) {
+            return self.segment(segment);
+        }
         if let Some(value) = self.registers.get(root) {
             return *value;
         }
@@ -1311,6 +1315,11 @@ impl Machine {
                 _ => None,
             }
         };
+        if let Some(segment) = segment_base_root(&slice.root) {
+            staged.mark(Key::Segment(segment.to_owned()), effect);
+            staged.segments.push((segment.to_owned(), new));
+            return Ok(());
+        }
         staged.mark(Key::Register(slice.root.as_str().to_owned()), effect);
         staged.registers.push((slice.root.as_str().to_owned(), new));
         Ok(())
@@ -1976,14 +1985,7 @@ impl Machine {
                 element_bits,
                 repeat,
                 registers,
-            } => self.stage_x86_string(
-                staged,
-                index,
-                *op,
-                *element_bits,
-                *repeat,
-                registers,
-            )?,
+            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat, registers)?,
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -2254,6 +2256,9 @@ impl Machine {
         if keeps_writes {
             for (root, value) in std::mem::take(&mut staged.registers) {
                 self.registers.insert(root, value);
+            }
+            for (segment, value) in std::mem::take(&mut staged.segments) {
+                self.segments.insert(segment, value);
             }
             if let Some(flags) = staged.flags {
                 self.flags = flags;
@@ -2725,9 +2730,7 @@ impl Machine {
         dividend_low: Option<&RegisterSlice>,
         dividend_high: Option<&RegisterSlice>,
     ) -> Result<(), Unmodeled> {
-        let Some(pair) =
-            crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)
-        else {
+        let Some(pair) = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high) else {
             return unmodeled("divide accumulator slices");
         };
         let low = self.slice(&pair.low)?;
@@ -3099,6 +3102,21 @@ impl Machine {
         let mut rdi = self.register(layout.destination_index.as_str());
         let mut rcx = self.register(layout.counter.as_str());
         let mut rax = self.register(layout.accumulator.as_str());
+        let segment_base = |segment: Option<&str>| match segment {
+            Some(segment) => self.segment(segment).map(|base| base << 4),
+            None => Some(0),
+        };
+        let source_base = segment_base(layout.source_segment.map(crate::ir::X86Segment::as_str));
+        let destination_base = segment_base(
+            layout
+                .destination_segment
+                .map(crate::ir::X86Segment::as_str),
+        );
+        let absolute = |index: Scalar, base: Scalar| {
+            index
+                .zip(base)
+                .map(|(index, base)| base.wrapping_add(index) & mask(64))
+        };
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
@@ -3151,19 +3169,21 @@ impl Machine {
             ran += 1;
             match op {
                 X86StringOp::Move => {
-                    if rsi.is_none() || rdi.is_none() {
+                    let (Some(source_at), Some(destination_at)) =
+                        (absolute(rsi, source_base), absolute(rdi, destination_base))
+                    else {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
-                    }
-                    let value = load(&written, rsi);
-                    let at = rdi.expect("checked") as u64;
+                    };
+                    let value = load(&written, Some(source_at));
+                    let at = destination_at as u64;
                     for (address, byte) in store_bytes(at, element_bits, value) {
                         written.insert(address, byte);
                     }
                     order.push((at, element_bits, value));
                 }
                 X86StringOp::Store => {
-                    let Some(at) = rdi else {
+                    let Some(at) = absolute(rdi, destination_base) else {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
                     };
@@ -3174,11 +3194,11 @@ impl Machine {
                     order.push((at as u64, element_bits, value));
                 }
                 X86StringOp::Load => {
-                    if rsi.is_none() {
+                    let Some(source_at) = absolute(rsi, source_base) else {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
-                    }
-                    let value = load(&written, rsi);
+                    };
+                    let value = load(&written, Some(source_at));
                     rax = match (element_bits, value, rax) {
                         (32 | 64, value, _) => value,
                         (_, Some(value), Some(old)) => Some((old & !mask(element_bits)) | value),
@@ -3187,19 +3207,19 @@ impl Machine {
                 }
                 X86StringOp::Compare | X86StringOp::Scan => {
                     let first = if op == X86StringOp::Compare {
-                        if rsi.is_none() {
+                        let Some(source_at) = absolute(rsi, source_base) else {
                             staged.stop.get_or_insert(StopReason::PoisonAddress);
                             return Ok(());
-                        }
-                        load(&written, rsi)
+                        };
+                        load(&written, Some(source_at))
                     } else {
                         rax.map(|rax| rax & mask(element_bits))
                     };
-                    if rdi.is_none() {
+                    let Some(destination_at) = absolute(rdi, destination_base) else {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
-                    }
-                    let second = load(&written, rdi);
+                    };
+                    let second = load(&written, Some(destination_at));
                     flags = self::flags(
                         FlagRule::X86Subtract,
                         BinaryOp::Subtract,
