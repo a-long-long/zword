@@ -528,12 +528,12 @@ const SOURCE_FAR_POINTER: u8 = 3;
 
 /// The end of the part of the file the relocation pass reads: the name and
 /// entry tables (16-bit offsets from the NE header, plus one length-prefixed
-/// string) and, after each code segment with relocations, the record count
-/// and at most 65,535 records.
+/// string) and, after each segment with relocations — code or data — the
+/// record count and at most 65,535 records.
 fn relocation_bytes_needed(module: &NeModule) -> u64 {
     let mut end = module.ne_offset.saturating_add(0x2_0200);
     for segment in &module.segments {
-        if !segment.is_code() || !segment.has_relocations() || segment.sector == 0 {
+        if !segment.has_relocations() || segment.sector == 0 {
             continue;
         }
         let records_end = segment
@@ -545,9 +545,9 @@ fn relocation_bytes_needed(module: &NeModule) -> u64 {
     end
 }
 
-/// Read the relocation records of every code segment of an NE module and
-/// resolve them, keyed by the linearized address of each patched far
-/// pointer. A record patches a chain of places that share its target; the
+/// Read the relocation records of every segment of an NE module — code and
+/// data — and resolve them, keyed by the linearized address of each patched
+/// far pointer. A record patches a chain of places that share its target; the
 /// first place is the record's offset and each patched place holds the next
 /// one until 0xFFFF, so the chain is followed here.
 pub fn read_ne_relocations(
@@ -579,7 +579,7 @@ pub fn read_ne_relocations_from_bytes(
     let mut map = BTreeMap::new();
     let mut records = 0_usize;
     for segment in &module.segments {
-        if !segment.is_code() || !segment.has_relocations() || segment.sector == 0 {
+        if !segment.has_relocations() || segment.sector == 0 {
             continue;
         }
         let Ok(data_at) = usize::try_from(segment.file_offset(header.alignment_shift)) else {
@@ -616,6 +616,12 @@ pub fn read_ne_relocations_from_bytes(
             // one place it names; it carries no chain.
             let additive = record[1] & 0x04 != 0;
             let place_offset = u16::from_le_bytes([record[2], record[3]]);
+            // The record's first place is inside the segment's stored bytes;
+            // a hostile offset past the segment must not be followed as a
+            // chain link into unrelated file data.
+            if usize::from(place_offset) >= data_len {
+                continue;
+            }
             let Some(target) = resolve_target(
                 file,
                 ne,

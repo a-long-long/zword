@@ -1695,12 +1695,17 @@ fn discover_core(
     // internal targets are observed relocation rows, so seed them as
     // inferred function starts and traverse from them. Import targets keep
     // their relocation-name semantics in the analysis pass and start no
-    // local function.
+    // local function. A far pointer patched into a *data* segment is a data
+    // address, not a call: it is reported by quick refs but never seeds a
+    // function here.
     if policy.ne_far_calls && image.info.format == crate::ne::FORMAT {
         match image.ne_relocation_index() {
             Ok(Some(relocations)) => {
                 let before = state.candidates.len();
                 for (patch_address, target) in relocations {
+                    if !image.is_executable_address(*patch_address) {
+                        continue;
+                    }
                     if let crate::ne::NeRelocation::Internal { address } = target {
                         state.candidate(
                             *address,
@@ -4669,6 +4674,34 @@ mod tests {
         };
         assert_ne!(evidence(&before), Some(true));
         assert_eq!(evidence(&after), Some(true));
+    }
+
+    #[test]
+    fn ne_data_segment_far_pointers_do_not_seed_functions() {
+        let bytes = crate::ne::tests::data_relocation_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("data-far.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let discovery = discover_with_policy(
+            &image,
+            DiscoveryLimits::default(),
+            DiscoveryPolicy {
+                ne_far_calls: true,
+                ..DiscoveryPolicy::CURRENT
+            },
+        );
+        assert!(
+            !discovery.candidates.iter().any(|candidate| {
+                candidate.address == 0x1_0004
+                    && candidate.evidence.iter().any(|item| {
+                        matches!(item, CandidateEvidence::NeFarCall { .. })
+                    })
+            }),
+            "a data far pointer seeded a function: {:?}",
+            discovery.candidates
+        );
     }
 
     /// v134 discovery (`arm32_elf_core`) reads the Thumb-only core a

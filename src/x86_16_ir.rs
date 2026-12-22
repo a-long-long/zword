@@ -251,8 +251,15 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             }
             return (status, effects);
         }
+        FlowControl::Interrupt => return lift_interrupt(operands),
         FlowControl::Next => {}
         _ => return unsupported("control flow form is not modeled for 16-bit x86"),
+    }
+
+    // Port I/O has no memory/register effect the IR can name, so it is a
+    // bounded opaque boundary rather than a plain unsupported instruction.
+    if matches!(instruction.mnemonic(), Mnemonic::In | Mnemonic::Out) {
+        return lift_port(operands);
     }
 
     let effects = match instruction.mnemonic() {
@@ -276,6 +283,89 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         Some(effects) => (LiftStatus::Exact, effects),
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
+}
+
+/// An interrupt enters a handler outside the analyzed module. The vector is
+/// observed; the handler's register, flag and memory effects are not, so
+/// they are bounded rather than silently dropped.
+fn lift_interrupt(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    let vector = match instruction.code() {
+        Code::Int3 => 3,
+        Code::Into => 4,
+        Code::Int1 => 1,
+        Code::Int_imm8 => u16::from(instruction.immediate8()),
+        _ => return unsupported("interrupt form is not modeled for 16-bit x86"),
+    };
+    (
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason: format!(
+                "int 0x{vector:x} enters a handler; its register, flag and memory effects are not modeled"
+            ),
+            registers: vec![
+                "ax".to_owned(),
+                "bx".to_owned(),
+                "cx".to_owned(),
+                "dx".to_owned(),
+            ],
+            segment_bases: Vec::new(),
+            flags: true,
+            direction_flag: true,
+            memory: true,
+        }],
+    )
+}
+
+/// Port I/O talks to a device outside the analyzed module. The port and
+/// width are observed, but the value read or the device state written is
+/// not; only the accumulator (for IN) is a bounded register write.
+fn lift_port(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    let code = instruction.code();
+    let (input, width, port) = match code {
+        Code::In_AL_imm8 | Code::In_AX_imm8 => (
+            true,
+            if code == Code::In_AL_imm8 { "al" } else { "ax" },
+            format!("imm8 0x{:02x}", instruction.immediate8()),
+        ),
+        Code::In_AL_DX | Code::In_AX_DX => (
+            true,
+            if code == Code::In_AL_DX { "al" } else { "ax" },
+            "dx".to_owned(),
+        ),
+        Code::Out_imm8_AL | Code::Out_imm8_AX => (
+            false,
+            if code == Code::Out_imm8_AL { "al" } else { "ax" },
+            format!("imm8 0x{:02x}", instruction.immediate8()),
+        ),
+        Code::Out_DX_AL | Code::Out_DX_AX => (
+            false,
+            if code == Code::Out_DX_AL { "al" } else { "ax" },
+            "dx".to_owned(),
+        ),
+        _ => return unsupported("port I/O form is not modeled for 16-bit x86"),
+    };
+    let reason = if input {
+        format!("in {width}, {port} reads an I/O port; the port value is not modeled")
+    } else {
+        format!("out {port}, {width} writes an I/O port; device effects are not modeled")
+    };
+    (
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason,
+            registers: if input {
+                vec!["ax".to_owned()]
+            } else {
+                Vec::new()
+            },
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: false,
+        }],
+    )
 }
 
 fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -1077,9 +1167,9 @@ mod tests {
         // The entry stub of a Windows 3.x module: a far call whose target
         // is patched by a relocation record.
         assert_eq!(lift_hex("9affff0000").status, LiftStatus::Opaque);
-        // A 66-prefix is not valid in 16-bit mode, DOS interrupts are not
-        // modeled, and a far jump leaves the segment's window.
-        for bytes in ["66b83412", "cd21", "ea34120000"] {
+        // A 66-prefix is not valid in 16-bit mode and a far jump leaves the
+        // segment's window. DOS interrupts are now bounded partial instead.
+        for bytes in ["66b83412", "ea34120000"] {
             assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
         }
     }
@@ -1188,6 +1278,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupts_and_port_io_are_bounded_boundaries() {
+        for (bytes, expected) in [
+            ("cd21", "int 0x21"),
+            ("cc", "int 0x3"),
+            ("ce", "int 0x4"),
+            ("f1", "int 0x1"),
+            ("e460", "in al, imm8 0x60"),
+            ("e580", "in ax, imm8 0x80"),
+            ("ec", "in al, dx"),
+            ("ed", "in ax, dx"),
+            ("e660", "out imm8 0x60, al"),
+            ("e760", "out imm8 0x60, ax"),
+            ("ee", "out dx, al"),
+            ("ef", "out dx, ax"),
+        ] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
+            assert!(
+                matches!(
+                    lifted.effects.as_slice(),
+                    [Effect::BoundedOpaque {
+                        reason,
+                        segment_bases,
+                        ..
+                    }] if reason.contains(expected) && segment_bases.is_empty()
+                ),
+                "{bytes}: {:?}",
+                lifted.effects
+            );
+        }
+    }
+
+    #[test]
     fn unmodeled_sixteen_bit_forms_stay_opaque() {
         for bytes in [
             "cf",             // iret
@@ -1198,11 +1321,9 @@ mod tests {
             "f3a4",           // rep movsb
             "f0ff07",         // lock inc word [bx]
             "ad",             // lodsw
-            "cd21",           // int 21h
             "ff1f",           // call far [bx]
             "ff2f",           // jmp far [bx]
             "d1c0",           // rol ax, 1
-            "e460",           // in al, 0x60
             "fa",             // cli
             "c8040000",       // enter 4, 0
             "6650",           // push eax

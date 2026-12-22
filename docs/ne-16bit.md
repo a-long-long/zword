@@ -32,16 +32,19 @@ no target, and a fall-through that leaves a window ends the block.
   for it. The image opens only when the segment table and every segment fit
   in the file; otherwise `inspect` reports it unsupported and `sweep`
   refuses it with the reason.
-- The relocation records that follow each code segment. Only records that
-  patch a 16:16 far pointer (source type 3) are named. Each resolves to an
-  internal place (a fixed segment and offset, or a movable segment's entry
-  through the entry table) or to an import (a module name and the function's
-  name or ordinal). A non-additive record's chain of patched places is
-  followed until `0xFFFF`, a link outside the segment, or a place patched
-  already. Internal targets outside every declared segment are dropped and
-  seed inferred function starts in discovery (`ne_far_call` evidence; new
-  sweep plans carry the v190 discovery marker). Selector, offset and low-byte
-  records, operating-system fixups and 32-bit forms are not named yet.
+- The relocation records that follow each code **or data** segment. Only
+  records that patch a 16:16 far pointer (source type 3) are named. Each
+  resolves to an internal place (a fixed segment and offset, or a movable
+  segment's entry through the entry table) or to an import (a module name and
+  the function's name or ordinal). A non-additive record's chain of patched
+  places is followed until `0xFFFF`, a link outside the segment, or a place
+  patched already; a first place past the segment's stored bytes is refused.
+  Internal targets outside every declared segment are dropped. Only a far
+  pointer patched into a **code** segment seeds an inferred function start in
+  discovery (`ne_far_call` evidence; new sweep plans carry the v190 discovery
+  marker); a far pointer patched into a data segment is a data address and is
+  reported by `xrefs` instead. Selector, offset and low-byte records,
+  operating-system fixups and 32-bit forms are not named yet.
 - The entry table, the resident name table and the non-resident name table.
   Ordinals with an entry become function names (`ordinal -> address`) in the
   function index, so `find_function`, `function_at` and `decompile` accept an
@@ -70,8 +73,11 @@ flags, shifts, two/three-operand `imul`, one-operand `mul`/`imul`/`div`/
 segment-register moves (`mov ds,ax`, `push es`) and far-pointer loads
 (`les`/`lds`, offset to the register and segment word to `es`/`ds`), near calls, jumps,
 conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
-and ZF qualifier, and `ret`/`ret N`. NE functions analyzed before this
-support need a fresh sweep to replace cached decompilations.
+and ZF qualifier, and `ret`/`ret N`. `int`/`into`, `in` and `out` are lifted
+as explicit **bounded** boundaries (partial, with a named reason and the
+register/flag/memory effects they may have) instead of opaque instructions.
+NE functions analyzed before this support need a fresh sweep to replace
+cached decompilations.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
 `ds:` override through `bp`, whose default segment is `ss`. Accesses with
@@ -95,7 +101,7 @@ stays opaque.
 
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers,
-string instructions and `rep`/`lock` prefixes, `int`, `in`/`out`,
+string instructions and `rep`/`lock` prefixes,
 rotates, `enter`, flag and
 interrupt-control instructions, x87, and any instruction that uses a 32-bit
 register or 32-bit addressing.
@@ -104,10 +110,12 @@ register or 32-bit addressing.
 
 The quick reference index (`zword xrefs`) records near calls and jumps in
 their windows and, for each internal far pointer a relocation record
-patches, a `data_address` reference from the patched place to the target,
-attributed to no function. 16-bit memory displacements and immediates are
-segment offsets and are not matched to addresses. The persisted reference
-index (`xref-build`) has no NE-specific rows.
+patches — whether the patched place is in a code or a data segment — a
+`data_address` reference from the patched place to the target, attributed
+to no function. Data-segment far pointers therefore appear as data
+references but never as function starts. 16-bit memory displacements and
+immediates are segment offsets and are not matched to addresses. The
+persisted reference index (`xref-build`) has no NE-specific rows.
 
 ## Usage
 
@@ -125,11 +133,11 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 
 ## Known limitations
 
-- Only internal 16:16 far-pointer relocations seed discovery. Imports keep
-  their relocation names and do not create local function starts; an import
-  call through a patched pointer is still `partial` at the call boundary.
-- Data segments are mapped, but their relocation records are not read and
-  they are not scanned for pointers.
+- Only internal 16:16 far-pointer relocations patched into a code segment
+  seed discovery. Imports keep their relocation names and do not create
+  local function starts; an import call through a patched pointer is still
+  `partial` at the call boundary. Data-segment far pointers are read and
+  reported as data references, never as function starts.
 - A function ending in `retf` is `partial`: the return and its cleanup are
   modeled in the IR (and printed by the direct renderer), but the popped
   `CS` segment state stays opaque in the full pipeline.

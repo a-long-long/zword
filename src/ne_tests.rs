@@ -29,6 +29,17 @@ fn code(data: &[u8], relocations: Vec<[u8; 8]>) -> Seg {
     }
 }
 
+/// One data segment (the type bits are non-zero), optionally with the
+/// relocation records that patch far pointers stored inside it.
+fn data(data: &[u8], relocations: Vec<[u8; 8]>) -> Seg {
+    Seg {
+        flags: 0x0001 | if relocations.is_empty() { 0 } else { 0x0100 },
+        data: data.to_vec(),
+        relocations,
+        memory_size: 0,
+    }
+}
+
 fn put16(bytes: &mut [u8], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -140,6 +151,23 @@ pub(crate) fn entry_module() -> Vec<u8> {
 /// A module with three exported ordinals: 1 and 2 are named by the resident
 /// name table, and 2 gets a longer name from the non-resident table. Segment
 /// 2 has two entry points, 0x0010 and 0x0020; segment 1 has one.
+/// A module whose second segment is data and holds a far pointer patched to
+/// an address inside the code segment. Used to prove a data pointer never
+/// seeds a function start.
+pub(crate) fn data_relocation_module() -> Vec<u8> {
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x02, 0xffff);
+    module(
+        &[
+            code(&[0xc3; 0x10], Vec::new()),
+            data(&data_bytes, vec![far(0, 0x02, 1, 0x0004)]),
+        ],
+        (1, 0),
+        &[],
+        &[],
+    )
+}
+
 pub(crate) fn named_module() -> Vec<u8> {
     let one = vec![0xc3];
     let mut two = vec![0x31, 0xc0, 0xcb]; // xor ax,ax; retf
@@ -313,6 +341,45 @@ fn relocations_resolve_imports_internal_targets_and_chains() {
     // The seekable reader gives the same map.
     let mut cursor = Cursor::new(&file[..]);
     assert_eq!(read_ne_relocations(&mut cursor, &module).unwrap(), map);
+}
+
+#[test]
+fn data_segment_relocations_are_read_and_first_places_are_bounded() {
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x02, 0xffff);
+    put16(&mut data_bytes, 0x04, 0xffff);
+    let records = vec![
+        far(0, 0x02, 1, 0x0004), // internal far pointer inside the data segment
+        far(1, 0x04, 1, 91),     // import through a data-segment far pointer
+        far(0, 0x10, 1, 0x0004), // first place equals the segment length: refused
+    ];
+    let file = module(
+        &[code(&[0xc3; 0x10], Vec::new()), data(&data_bytes, records)],
+        (1, 0),
+        &["KERNEL"],
+        &[],
+    );
+    let module = parsed(&file);
+
+    let map = read_ne_relocations_from_bytes(&file, &module).unwrap();
+    assert_eq!(
+        map.get(&0x2_0002),
+        Some(&NeRelocation::Internal { address: 0x1_0004 })
+    );
+    assert!(!map.contains_key(&0x2_0010), "out-of-range place was read");
+    let mut cursor = Cursor::new(&file[..]);
+    assert_eq!(read_ne_relocations(&mut cursor, &module).unwrap(), map);
+
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+    assert!(
+        metadata.imports.iter().any(|import| {
+            import.patch_address == 0x2_0004
+                && import.library == "KERNEL"
+                && import.ordinal == Some(91)
+        }),
+        "data-segment import was not reported: {:?}",
+        metadata.imports
+    );
 }
 
 #[test]
@@ -667,6 +734,50 @@ fn les_and_lds_write_segment_registers_in_ne() {
     };
     assert!(writes_segment("es"));
     assert!(writes_segment("ds"));
+}
+
+#[test]
+fn interrupts_and_port_io_have_bounded_boundaries_in_ne() {
+    let body = [
+        0xe4, 0x60, // in al, 0x60
+        0xe6, 0x60, // out 0x60, al
+        0xcd, 0x21, // int 21h (the analysis stops at the interrupt)
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let reasons: Vec<&str> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::BoundedOpaque { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasons.iter().any(|reason| reason.contains("int 0x21")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason.contains("in al")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason.contains("out imm8 0x60")),
+        "{reasons:?}"
+    );
 }
 
 /// A small deterministic generator for the mutation loop.
