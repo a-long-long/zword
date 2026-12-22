@@ -1,6 +1,25 @@
 # Changelog
 
-## 0.2.3 · unreleased
+## 0.2.4 · unreleased
+
+The 16-bit NE reader now names exported entry points, follows internally relocated far calls, reads data-segment relocations, lifts a much wider set of 16-bit instructions, and models segment bases in the SSA state. A far return is an exact return that defines `cs_base`; string operations are exact over `ds_base` and `es_base`. See [16-bit NE notes](docs/ne-16bit.md) for the limits that remain.
+
+### Added
+
+- **NE entry, name, import and resource tables.** `inspect` reports bounded export, import and resource rows. Ordinals with an entry become names in the function index, so `find-function`, `function-at` and `decompile` accept exported names; the non-resident name table overrides a shorter resident name. `inspect_artifact` reports `complete` for an NE module whose image and bounded metadata inspection read cleanly.
+- **NE far-call discovery.** Internal 16:16 far-pointer relocations patched into a code segment seed function starts with `ne_far_call` evidence, so code reached only through a relocated far call becomes a sweep candidate. Imports keep their relocation names and do not create local function starts. New sweep plans carry the v190 discovery marker under the v193 sweep profile; earlier plans keep their candidates.
+- **NE data-segment relocations.** 16:16 far-pointer records after data segments are read too: imports are reported, internal pointers appear as data `xrefs` without seeding functions, and a first patched place past the segment is refused.
+- **More 16-bit NE instruction semantics.** `jcxz`/`loop`/`loope`/`loopne` with an explicit CX decrement and ZF qualifier; one-operand `mul`/`imul`/`div`/`idiv` on AL/AH or AX/DX; `les`/`lds` far-pointer loads; `rol`/`ror` with CF/OF and `rcl`/`rcr` through CF; `enter` with nesting level 0; and `movs`/`stos`/`lods`/`cmps`/`scas` byte and word forms with `rep`/`repne`. The implicit multiply/divide IR now carries explicit accumulator slices, so NE uses AX/DX while archived IR keeps RAX/RDX defaults.
+- **NE segment bases.** New NE decompilations use IR schema 62 and semantic profile 86. Segment-register writes define `ds_base`, `es_base` and `ss_base`; stack and default-segment memory operands name their base; `retf` defines `cs_base` from the stack; and string operations read `ds_base`/`es_base` instead of leaving a bounded unknown boundary. Earlier profiles keep their saved text.
+
+### Changed
+
+- **`retf` and `retf imm16` are exact returns in new NE decompilations.** Profile 86 defines `cs_base` from the popped far-pointer segment word and prints `return_to_caller(n)` with the other segment bases as live-in state. Earlier profiles keep the partial-return text with its explicit CS-pop reason. `iret` stays opaque.
+- **Interrupts, port I/O and bounded partial boundaries.** `int`/`into`, `in` and `out` are no longer opaque: they report a named reason and the register, flag and memory effects they may have. String operations are exact over named segment bases under profile 86; older profiles keep their bounded `DS:SI`/`ES:DI` boundary. `enter` with a nonzero nesting level is bounded partial. `lock` prefixes, `repne` on non-compare string operations, `iret`, far transfers without a relocation record, indirect far transfers, flag and interrupt-control instructions, and x87 remain explicit opaque effects.
+- **NE decompilations need a fresh sweep.** Functions analyzed before these semantics were added keep their stored text. A new sweep of an NE module plans the v193 profile, which pins semantic profile 86 and IR schema 62, so the text it writes replaces the one stored under the v70 baseline; the older file stays in the store but is no longer selected, because its semantic profile and IR schema no longer match the ones a function command reads.
+- **NE modules can be swept.** An NE plan was read-only: the far-call discovery marker of v190 was added after the plan's key was made, so no key of the profile carried it and the runner refused the plan (`legacy sweep is read-only`). A new NE plan carries the marker under its own name (v193) and is writable: `sweep-prepare`, `sweep-run` and `sweep-export` write the pseudocode of the segment-base semantics, with the relocated far-call targets among the candidates.
+
+## 0.2.3 · 2026-12-15
 
 Zword opens Motorola 68000 raw images, Sega Mega Drive ROMs and 16-bit NE modules, and finds functions in raw Cortex-M firmware that only vector tables, pointer tables or computed calls reach. This release recovers more variable types and parameter widths on x86-64, 32-bit x86 and ARM. It also fixes several cases where pseudocode reported as complete dropped a value. See the [release notes](docs/release-0.2.3.md) for upgrading and measurements, and [pseudocode semantics](docs/pseudocode-semantics.md) for the analysis rules and their limits.
 
