@@ -599,6 +599,39 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
     );
 }
 
+#[test]
+fn one_operand_multiply_and_divide_are_rendered_for_ne() {
+    let body = [
+        0xb8, 0x05, 0x00, // mov ax, 5
+        0xbb, 0x03, 0x00, // mov bx, 3
+        0xf7, 0xe3, // mul bx
+        0xf7, 0xf3, // div bx
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let ssa = crate::ssa::build_ssa(&ir);
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let text = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("x86_multiplyU16"), "{text}");
+    assert!(text.contains("x86_divideU16"), "{text}");
+}
+
 /// A small deterministic generator for the mutation loop.
 struct XorShift(u64);
 

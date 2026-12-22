@@ -64,11 +64,13 @@ status.
 
 The 16-bit lift (`src/x86_16_ir.rs`) covers register and memory moves with
 8-bit halves (`al`/`ah` are bits 0 and 8 of `ax`), arithmetic and logic with
-flags, shifts, `imul` with two or three operands, `push`/`pop` against a
+flags, shifts, two/three-operand `imul`, one-operand `mul`/`imul`/`div`/
+`idiv` with `al`/`ah` or `ax`/`dx` accumulators, `push`/`pop` against a
 16-bit `sp`, `leave`, `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
 segment-register moves (`mov ds,ax`, `push es`), near calls, jumps,
 conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
-and ZF qualifier, and `ret`/`ret N`.
+and ZF qualifier, and `ret`/`ret N`. NE functions analyzed before this
+support need a fresh sweep to replace cached decompilations.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
 `ds:` override through `bp`, whose default segment is `ss`. Accesses with
@@ -93,7 +95,7 @@ stays opaque.
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers,
 string instructions and `rep`/`lock` prefixes, `int`, `in`/`out`,
-`les`/`lds`, `mul`/`div`/`idiv`, rotates, `enter`, flag and
+`les`/`lds`, rotates, `enter`, flag and
 interrupt-control instructions, x87, and any instruction that uses a 32-bit
 register or 32-bit addressing.
 

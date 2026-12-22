@@ -288,7 +288,12 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Shr => lift_shift(operands, BinaryOp::X86ShiftRight),
         Sar => lift_shift(operands, BinaryOp::X86ShiftArithmeticRight),
         Inc | Dec | Neg | Not => lift_unary(operands),
+        Mul => lift_wide_multiply(operands),
+        // One-operand IMUL is a wide multiply; 2/3-operand forms are plain
+        // arithmetic and already handled by `lift_imul`.
+        Imul if instruction.op_count() == 1 => lift_wide_multiply(operands),
         Imul => lift_imul(operands),
+        Div | Idiv => lift_divide(operands),
         Xchg => lift_xchg(operands),
         Bsf | Bsr => lift_bit_scan(operands),
         Cbw => lift_sign_extension(Register::AL, Register::AX),
@@ -380,6 +385,51 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
         right,
         Some(FlagRule::X86SignedMultiply),
     ))
+}
+
+fn implicit_multiply_registers(bits: u16) -> Option<(RegisterSlice, RegisterSlice)> {
+    let (low, high) = match bits {
+        8 => (
+            register_slice(Register::AL)?,
+            register_slice(Register::AH)?,
+        ),
+        16 => (
+            register_slice(Register::AX)?,
+            register_slice(Register::DX)?,
+        ),
+        _ => return None,
+    };
+    Some((low, high))
+}
+
+fn lift_wide_multiply(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    let operand = operands.location(0)?;
+    let bits = location_bits(&operand);
+    let (accumulator, product_high) = implicit_multiply_registers(bits)?;
+    let multiplier = operands.value(0, bits)?;
+    Some(vec![Effect::X86WideMultiply {
+        multiplier,
+        bits,
+        signed: instruction.mnemonic() == Mnemonic::Imul,
+        accumulator: Some(accumulator),
+        product_high: Some(product_high),
+    }])
+}
+
+fn lift_divide(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    let operand = operands.location(0)?;
+    let bits = location_bits(&operand);
+    let (dividend_low, dividend_high) = implicit_multiply_registers(bits)?;
+    let divisor = operands.value(0, bits)?;
+    Some(vec![Effect::X86Divide {
+        divisor,
+        bits,
+        signed: instruction.mnemonic() == Mnemonic::Idiv,
+        dividend_low: Some(dividend_low),
+        dividend_high: Some(dividend_high),
+    }])
 }
 
 fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -1016,6 +1066,59 @@ mod tests {
     }
 
     #[test]
+    fn one_operand_multiply_and_divide_use_the_sixteen_bit_accumulators() {
+        for (bytes, sign) in [("f6e3", false), ("f6eb", true), ("f7e3", false), ("f7eb", true)] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            let bits = if bytes.starts_with("f6") { 8 } else { 16 };
+            let (low_root, high_root, low_bit) = if bits == 8 {
+                ("ax", "ax", 8)
+            } else {
+                ("ax", "dx", 0)
+            };
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [Effect::X86WideMultiply {
+                    bits: effect_bits,
+                    signed,
+                    accumulator: Some(low),
+                    product_high: Some(high),
+                    ..
+                }] if *effect_bits == bits
+                    && *signed == sign
+                    && low.root == low_root
+                    && high.root == high_root
+                    && high.low_bit == low_bit
+            ));
+        }
+
+        for (bytes, sign) in [("f6f3", false), ("f6fb", true), ("f7f3", false), ("f7fb", true)] {
+            let lifted = lift_hex(bytes);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            let bits = if bytes.starts_with("f6") { 8 } else { 16 };
+            let (low_root, high_root, low_bit) = if bits == 8 {
+                ("ax", "ax", 8)
+            } else {
+                ("ax", "dx", 0)
+            };
+            assert!(matches!(
+                lifted.effects.as_slice(),
+                [Effect::X86Divide {
+                    bits: effect_bits,
+                    signed,
+                    dividend_low: Some(low),
+                    dividend_high: Some(high),
+                    ..
+                }] if *effect_bits == bits
+                    && *signed == sign
+                    && low.root == low_root
+                    && high.root == high_root
+                    && high.low_bit == low_bit
+            ));
+        }
+    }
+
+    #[test]
     fn unmodeled_sixteen_bit_forms_stay_opaque() {
         for bytes in [
             "cf",             // iret
@@ -1030,7 +1133,6 @@ mod tests {
             "c41e3412",       // les bx, [0x1234]
             "ff1f",           // call far [bx]
             "ff2f",           // jmp far [bx]
-            "f7e3",           // mul bx
             "d1c0",           // rol ax, 1
             "e460",           // in al, 0x60
             "fa",             // cli
