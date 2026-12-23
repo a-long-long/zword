@@ -843,6 +843,69 @@ fn rotates_and_enter_are_rendered_in_ne() {
 }
 
 #[test]
+fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
+    // `loop` and `jcxz` count in the 16-bit `cx`, which is not the `rcx`
+    // the 64-bit forms use.
+    let body = [
+        0xb9, 0x02, 0x00, // mov cx, 2
+        0xe2, 0xfe, // loop $0x03
+        0xe3, 0x02, // jcxz $0x09
+        0x90, 0x90, // nop; nop
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let counters: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::X86CountBranch { counter, .. } => Some(counter.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counters.len(), 2, "{counters:?}");
+    for counter in &counters {
+        assert_eq!(counter.root, "cx");
+        assert_eq!(counter.bits, 16);
+        assert_eq!(counter.low_bit, 0);
+    }
+    let build = crate::decompile::ssa_build::build(
+        &ir,
+        &crate::decompile::ssa_build::BuildOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !build
+            .function
+            .has_issue(crate::decompile::hir::IssueKind::MalformedEffect),
+        "{:?}",
+        build.function.issues
+    );
+    let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(profile.id),
+        crate::decompile::profile::X86_16_SEGMENT_BASES_PROFILE
+    );
+    let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
+    // The count branch is a condition, not an opaque effect.
+    assert!(!text.contains("malformed effect"), "{text}");
+    assert!(text.contains("subtract16"), "{text}");
+    assert!(text.contains("goto L_10003"), "{text}");
+}
+
+#[test]
 fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
     let body = [
         0xbe, 0x00, 0x02, // mov si, 0x200

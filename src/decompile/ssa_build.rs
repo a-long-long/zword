@@ -2159,8 +2159,7 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64)
-                {
+                if !crate::ssa::count_branch_counter(counter) {
                     return Err(Stop::Malformed);
                 }
                 let count = self.read_slice(counter)?;
