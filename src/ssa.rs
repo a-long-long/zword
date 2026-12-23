@@ -1334,7 +1334,7 @@ fn effect_access(
         Effect::Return { .. } | Effect::Nop | Effect::X86Endbranch | Effect::Opaque { .. } => {}
         Effect::X86Lock
         | Effect::X86FlagUpdate { .. }
-        | Effect::X86LoadAh
+        | Effect::X86LoadAh { .. }
         | Effect::X86RotateCarry { .. }
         | Effect::X86DoubleShift { .. }
         | Effect::X86CompareExchange { .. }
@@ -1390,11 +1390,12 @@ fn x86_core_access(
             access.reads.insert(variable.clone());
             access.writes = Writes::One(variable);
         }
-        Effect::X86LoadAh => {
-            let rax = register("rax");
+        Effect::X86LoadAh { ah } => {
+            let root = crate::ir::x86_load_ah_slice(ah.as_ref()).root;
+            let accumulator = register(root.as_str());
             access.reads.insert(Variable::Flags);
-            access.reads.insert(rax.clone());
-            access.writes = Writes::One(rax);
+            access.reads.insert(accumulator.clone());
+            access.writes = Writes::One(accumulator);
         }
         Effect::X86RotateCarry {
             destination,
@@ -2832,7 +2833,7 @@ mod tests {
                 left: false,
                 bits: 64,
             },
-            Effect::X86LoadAh,
+            Effect::X86LoadAh { ah: None },
             Effect::X86CountBranch {
                 target: 0,
                 counter: slice("rcx", 64),

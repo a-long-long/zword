@@ -173,7 +173,7 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Cmc => flag(X86Flag::Carry, X86BitUpdate::Complement),
         Cld => flag(X86Flag::Direction, X86BitUpdate::Reset),
         Std => flag(X86Flag::Direction, X86BitUpdate::Set),
-        Lahf => Some(vec![Effect::X86LoadAh]),
+        Lahf => Some(vec![Effect::X86LoadAh { ah: None }]),
         Sahf => Some(vec![Effect::Flags {
             op: BinaryOp::Or,
             rule: FlagRule::X86StoreAh,

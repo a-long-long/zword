@@ -1337,12 +1337,15 @@ fn render_instructions(
                     let prior = expression.read(&variable);
                     assignment(binding, format!("x86_{update}_{flag}({prior})"))
                 }
-                Effect::X86LoadAh => {
-                    let rax = expression.read(&Variable::Register { root: "rax".into() });
+                Effect::X86LoadAh { ah } => {
+                    let root = crate::ir::x86_load_ah_slice(ah.as_ref()).root;
+                    let accumulator = expression.read(&Variable::Register {
+                        root: root.to_string(),
+                    });
                     let flags = expression.read(&Variable::Flags);
                     assignment(
                         binding,
-                        format!("insert_bits({rax}, 8, 8, x86_lahf({flags}))"),
+                        format!("insert_bits({accumulator}, 8, 8, x86_lahf({flags}))"),
                     )
                 }
                 Effect::X86RotateCarry {

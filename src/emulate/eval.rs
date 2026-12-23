@@ -915,22 +915,23 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 };
                 self.pending.push(Pending::Flags(flags));
             }
-            Effect::X86LoadAh => {
+            Effect::X86LoadAh { ah } => {
                 let flags = self.machine.flags;
                 let bit = |flag: Option<bool>, name: &str, position: u32| {
                     defined(flag, name).map(|flag| u128::from(flag) << position)
                 };
-                let ah = bit(flags.sf, "SF", 7)?
+                let ah_value = bit(flags.sf, "SF", 7)?
                     | bit(flags.zf, "ZF", 6)?
                     | bit(flags.af, "AF", 4)?
                     | bit(flags.pf, "PF", 2)?
                     | 2
                     | bit(flags.cf, "CF", 0)?;
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref());
                 self.pending.push(Pending::Register {
-                    root: RegisterName::new("rax"),
-                    low: 8,
-                    bits: 8,
-                    value: ah,
+                    root: slice.root,
+                    low: slice.low_bit,
+                    bits: slice.bits,
+                    value: ah_value,
                     zero_upper: false,
                 });
             }

@@ -13,10 +13,10 @@ use iced_x86::{
 
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value,
-    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86BitCountOp, X86Repeat, X86StringOp,
-    X86StringRegisters, binary, binary_constant, decode_hex_into, location_bits, opaque,
-    operand_immediate, read, unsupported, x86_core,
+    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
+    X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -69,7 +69,8 @@ fn lift(
     instruction: &Instruction,
     schema_version: u32,
 ) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix() {
+    let atomic = instruction.has_lock_prefix();
+    if atomic && schema_version < X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
         return unsupported("atomic prefix semantics are not modeled");
     }
     if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
@@ -265,7 +266,30 @@ fn lift(
                     instruction.immediate16(),
                     true,
                 ),
-                // IRET also pops FLAGS, so it stays opaque.
+                // IRET pops IP, CS and FLAGS. Under schema 62 the popped CS
+                // word defines `cs_base`; FLAGS is left as a bounded boundary
+                // because the IR has no whole-flag-stack pop effect.
+                Code::Iretw if segmented => {
+                    return (
+                        LiftStatus::Partial,
+                        vec![
+                            segment_base_write(
+                                "cs",
+                                read(stack_memory("sp", 16, 2, operands.schema_version)),
+                            ),
+                            Effect::Return { stack_pop_bytes: 0 },
+                            Effect::BoundedOpaque {
+                                reason: "iret pops FLAGS; 16-bit flags state is not modeled"
+                                    .to_owned(),
+                                registers: Vec::new(),
+                                segment_bases: Vec::new(),
+                                flags: true,
+                                direction_flag: false,
+                                memory: false,
+                            },
+                        ],
+                    );
+                }
                 _ => return unsupported("return form is not modeled for 16-bit x86"),
             };
             let mut effects = Vec::with_capacity(2);
@@ -301,6 +325,14 @@ fn lift(
     if matches!(instruction.mnemonic(), Mnemonic::In | Mnemonic::Out) {
         return lift_port(operands);
     }
+    if schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Cli | Mnemonic::Sti | Mnemonic::Pushf | Mnemonic::Popf
+        )
+    {
+        return lift_flag_boundary(operands);
+    }
     if matches!(
         instruction.code(),
         Code::Movsb_m8_m8
@@ -333,10 +365,15 @@ fn lift(
         Mnemonic::And => lift_binary(operands, BinaryOp::And, FlagRule::X86Logic, true),
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
-        _ => lift_integer(operands),
+        _ => lift_flag_control(operands).or_else(|| lift_integer(operands)),
     };
     match effects {
-        Some(effects) => (LiftStatus::Exact, effects),
+        Some(mut effects) => {
+            if atomic {
+                effects.insert(0, Effect::X86Lock);
+            }
+            (LiftStatus::Exact, effects)
+        }
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
 }
@@ -403,6 +440,33 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
             },
         ],
     )
+}
+
+/// IF and the FLAGS stack word have no aggregate value in the IR, so these
+/// instructions adjust `SP` exactly and leave their flag/memory effects as a
+/// named bounded boundary.
+fn lift_flag_boundary(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    let (name, adjust) = match instruction.mnemonic() {
+        Mnemonic::Cli => ("cli clears IF", None),
+        Mnemonic::Sti => ("sti sets IF", None),
+        Mnemonic::Pushf => ("pushf stores FLAGS on the stack", Some(BinaryOp::Subtract)),
+        Mnemonic::Popf => ("popf loads FLAGS from the stack", Some(BinaryOp::Add)),
+        _ => return unsupported("flag control form is not modeled for 16-bit x86"),
+    };
+    let mut effects = Vec::with_capacity(2);
+    if let Some(op) = adjust {
+        effects.push(adjust_stack_pointer(op, 2));
+    }
+    effects.push(Effect::BoundedOpaque {
+        reason: format!("{name}; 16-bit interrupt and flags state is not modeled"),
+        registers: Vec::new(),
+        segment_bases: Vec::new(),
+        flags: true,
+        direction_flag: false,
+        memory: adjust.is_some(),
+    });
+    (LiftStatus::Partial, effects)
 }
 
 /// An interrupt enters a handler outside the analyzed module. The vector is
@@ -490,6 +554,40 @@ fn lift_port(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
             memory: false,
         }],
     )
+}
+
+/// CF/DF flag-control and AH-flag instructions. These reuse the x86 core
+/// effects, so only the schema-62 NE model enables them; older schemas keep
+/// their opaque text.
+fn lift_flag_control(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    if operands.schema_version < X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+        return None;
+    }
+    let flag = |flag, update| Some(vec![Effect::X86FlagUpdate { flag, update }]);
+    match operands.instruction.mnemonic() {
+        Mnemonic::Clc => flag(X86Flag::Carry, X86BitUpdate::Reset),
+        Mnemonic::Stc => flag(X86Flag::Carry, X86BitUpdate::Set),
+        Mnemonic::Cmc => flag(X86Flag::Carry, X86BitUpdate::Complement),
+        Mnemonic::Cld => flag(X86Flag::Direction, X86BitUpdate::Reset),
+        Mnemonic::Std => flag(X86Flag::Direction, X86BitUpdate::Set),
+        Mnemonic::Sahf => Some(vec![Effect::Flags {
+            op: BinaryOp::Or,
+            rule: FlagRule::X86StoreAh,
+            left: read(Location::Register {
+                slice: register_slice(Register::AH)?,
+            }),
+            right: Value::Constant { value: 0, bits: 8 },
+            bits: 8,
+        }]),
+        Mnemonic::Lahf => Some(vec![Effect::X86LoadAh {
+            ah: Some(RegisterSlice {
+                root: "ax".into(),
+                low_bit: 8,
+                bits: 8,
+            }),
+        }]),
+        _ => None,
+    }
 }
 
 fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -2101,5 +2199,102 @@ mod tests {
             }] if layout.source_segment == Some(crate::ir::X86Segment::Ds)
                 && layout.destination_segment == Some(crate::ir::X86Segment::Es)
         ));
+    }
+
+    #[test]
+    fn schema_62_flag_control_instructions_are_exact() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let cases = [
+            ("f8", X86Flag::Carry, X86BitUpdate::Reset),
+            ("f9", X86Flag::Carry, X86BitUpdate::Set),
+            ("f5", X86Flag::Carry, X86BitUpdate::Complement),
+            ("fc", X86Flag::Direction, X86BitUpdate::Reset),
+            ("fd", X86Flag::Direction, X86BitUpdate::Set),
+        ];
+        for (bytes, flag, update) in cases {
+            let lifted = lift_hex_with_schema(bytes, SCHEMA);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert_eq!(
+                lifted.effects.as_slice(),
+                [Effect::X86FlagUpdate { flag, update }],
+                "{bytes}"
+            );
+            assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
+        }
+        let sahf = lift_hex_with_schema("9e", SCHEMA);
+        assert_eq!(sahf.status, LiftStatus::Exact);
+        assert!(matches!(
+            sahf.effects.as_slice(),
+            [Effect::Flags {
+                rule: FlagRule::X86StoreAh,
+                ..
+            }]
+        ));
+        let lahf = lift_hex_with_schema("9f", SCHEMA);
+        assert_eq!(lahf.status, LiftStatus::Exact);
+        assert!(matches!(
+            lahf.effects.as_slice(),
+            [Effect::X86LoadAh { ah: Some(slice) }]
+                if slice.root == "ax" && slice.low_bit == 8 && slice.bits == 8
+        ));
+    }
+
+    #[test]
+    fn schema_62_lock_prefix_names_the_atomic_boundary() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let locked = lift_hex_with_schema("f0ff07", SCHEMA);
+        assert_eq!(locked.status, LiftStatus::Exact);
+        assert_eq!(locked.effects.first(), Some(&Effect::X86Lock));
+        assert!(locked.effects.len() > 1);
+        assert_eq!(lift_hex("f0ff07").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn schema_62_iret_pops_the_cs_base_and_bounds_flags() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let iret = lift_hex_with_schema("cf", SCHEMA);
+        assert_eq!(iret.status, LiftStatus::Partial);
+        assert!(matches!(
+            iret.effects.first(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            }) if slice.root == "cs_base" && slice.bits == 64
+        ));
+        assert!(matches!(
+            iret.effects.get(1),
+            Some(Effect::Return { stack_pop_bytes: 0 })
+        ));
+        assert!(matches!(
+            iret.effects.last(),
+            Some(Effect::BoundedOpaque { flags: true, .. })
+        ));
+        assert!(!super::far_return_partial(&iret));
+        assert_eq!(lift_hex("cf").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn schema_62_interrupt_and_flags_control_have_bounded_boundaries() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        for (bytes, adjust) in [("fa", None), ("fb", None), ("9c", Some(BinaryOp::Subtract)), ("9d", Some(BinaryOp::Add))] {
+            let lifted = lift_hex_with_schema(bytes, SCHEMA);
+            assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
+            assert!(matches!(
+                lifted.effects.last(),
+                Some(Effect::BoundedOpaque { flags: true, .. })
+            ));
+            assert_eq!(lifted.effects.len(), usize::from(adjust.is_some()) + 1, "{bytes}");
+            if let Some(op) = adjust {
+                assert!(matches!(
+                    lifted.effects.first(),
+                    Some(Effect::Write {
+                        destination: Location::Register { slice },
+                        value: Value::Binary { op: found, .. },
+                        ..
+                    }) if slice.root == "sp" && slice.bits == 16 && *found == op
+                ));
+            }
+            assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
+        }
     }
 }

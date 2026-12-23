@@ -286,19 +286,22 @@ impl Machine {
                     X86BitUpdate::Complement => Some(!target.expect("defined flag")),
                 };
             }
-            Effect::X86LoadAh => {
+            Effect::X86LoadAh { ah } => {
                 let flags = &self.flags;
                 let bit = |flag: Option<bool>, position: u32| {
                     u64::from(flag.expect("defined flag")) << position
                 };
-                let ah = bit(flags.sf, 7)
+                let ah_value = bit(flags.sf, 7)
                     | bit(flags.zf, 6)
                     | bit(flags.af, 4)
                     | bit(flags.pf, 2)
                     | 2
                     | bit(flags.cf, 0);
-                let rax = (self.register("rax") & !0xff00) | (ah << 8);
-                after.registers.insert("rax".to_owned(), rax);
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref());
+                let mask = !(0xff_u64 << slice.low_bit);
+                let root = slice.root.as_str();
+                let rax = (self.register(root) & mask) | (ah_value << slice.low_bit);
+                after.registers.insert(root.to_owned(), rax);
             }
             Effect::X86RotateCarry {
                 destination,

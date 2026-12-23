@@ -1980,7 +1980,7 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
             right: constant(2, 8),
             bits: 8,
         }]),
-        exact(vec![Effect::X86LoadAh]),
+        exact(vec![Effect::X86LoadAh { ah: None }]),
     ]);
     assert_eq!(trace.machine.register("rax"), Some(0x9700));
 }

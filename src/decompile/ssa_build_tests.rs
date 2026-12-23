@@ -566,7 +566,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     left: false,
                     bits: 64,
                 },
-                Effect::X86LoadAh,
+                Effect::X86LoadAh { ah: None },
                 Effect::X86CountBranch {
                     target: 0,
                     counter: slice("rcx", 0, 64),

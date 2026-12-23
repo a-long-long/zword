@@ -68,23 +68,27 @@ status.
 The 16-bit lift (`src/x86_16_ir.rs`) covers register and memory moves with
 8-bit halves (`al`/`ah` are bits 0 and 8 of `ax`), arithmetic and logic with
 flags, shifts, `rol`/`ror` (with rotate CF/OF flags) and `rcl`/`rcr`
-(through CF), two/three-operand `imul`, one-operand `mul`/`imul`/`div`/
-`idiv` with `al`/`ah` or `ax`/`dx` accumulators, `push`/`pop` against a
+(through CF), flag control (`clc`/`stc`/`cmc`/`cld`/`std`, `lahf`/`sahf`
+with an explicit `ax` AH slice), `lock` prefixes (an atomic marker over the
+underlying operation), two/three-operand `imul`, one-operand `mul`/`imul`/
+`div`/`idiv` with `al`/`ah` or `ax`/`dx` accumulators, `push`/`pop` against a
 16-bit `sp`, `leave`, `enter` with nesting level 0 (`push bp; mov bp, sp;
 sub sp, imm16`), `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
 segment-register moves (`mov ds,ax`, `push es`) and far-pointer loads
 (`les`/`lds`, offset to the register and segment word to `es`/`ds`), near calls, jumps,
 conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
 and ZF qualifier, and `ret`/`ret N`. String instructions (`movs`, `stos`,
-`lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne`) are
-lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index, counter and
-accumulator roots. New NE decompilations use IR schema 62 and semantic
-profile 86: string operands read `ds_base` and `es_base`, and
+`lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
+compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
+counter and accumulator roots. New NE decompilations use IR schema 62 and
+semantic profile 86: string operands read `ds_base` and `es_base`, and
 segment-register writes define the matching `ds_base`, `es_base` or
-`ss_base`. `int`/`into`, `in` and `out` are lifted as explicit **bounded**
-boundaries (partial, with a named reason and the register/flag/memory effects
-they may have) instead of opaque instructions. NE functions analyzed before
-this support need a fresh sweep to replace cached decompilations.
+`ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
+are lifted as explicit **bounded** boundaries (partial, with a named reason
+and the register/flag/memory effects they may have) instead of opaque
+instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
+`cs_base` from the stack. NE functions analyzed before this support need a
+fresh sweep to replace cached decompilations.
 
 A sweep of an NE module plans the v193 profile, which pins that row and that
 IR schema, so a fresh plan writes the text of profile 86 under it. The
@@ -111,13 +115,14 @@ A far return (`retf`, `retf imm16`) is exact under profile 86: the control
 transfer and the caller-cleanup bytes are modeled, and the popped far-pointer
 segment word defines `cs_base` from the stack. The full pipeline prints
 `return_to_caller(n)` with `cs_base` as live state; earlier profiles still
-report the CS-pop reason as an explicit bounded boundary. `iret` also pops
-FLAGS and stays opaque.
+report the CS-pop reason as an explicit bounded boundary. Under profile 86
+`iret` is a partial return that likewise defines `cs_base` from the popped
+segment word and reports the FLAGS pop as a bounded boundary (earlier
+profiles keep it opaque).
 
-Left unsupported, each as an explicit opaque effect: `iret`, far transfers
-without a relocation record, indirect far transfers, `lock` prefixes,
-`repne` on non-compare string operations, flag and interrupt-control
-instructions, x87, and any instruction that uses a 32-bit register or 32-bit
+Left unsupported, each as an explicit opaque effect: far transfers without a
+relocation record, indirect far transfers, `repne` on non-compare string
+operations, x87, and any instruction that uses a 32-bit register or 32-bit
 addressing. `enter` with a nonzero nesting level is bounded partial: the
 display-chain pushes need several stack writes, which a single memory write
 cannot express.

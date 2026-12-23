@@ -1063,6 +1063,12 @@ pub(crate) fn x86_wide_multiply_registers(
     x86_divide_registers(bits, accumulator, product_high)
 }
 
+/// Resolve the AH slice written by `X86LoadAh`, falling back to `rax[8..16]`
+/// for archived IR that has no explicit slice.
+pub(crate) fn x86_load_ah_slice(ah: Option<&RegisterSlice>) -> RegisterSlice {
+    ah.cloned().unwrap_or_else(|| x86_slice("rax", 8, 8))
+}
+
 fn r5900_register_index(root: &str, prefix: &str) -> Option<u8> {
     match *root.strip_prefix(prefix)?.as_bytes() {
         [ones @ b'0'..=b'9'] => Some(ones - b'0'),
@@ -3405,9 +3411,12 @@ pub enum Effect {
         flag: X86Flag,
         update: X86BitUpdate,
     },
-    /// LAHF: AH receives SF:ZF:0:AF:0:PF:1:CF. Other RAX bits and all
-    /// flags are preserved.
-    X86LoadAh,
+    /// LAHF: AH receives SF:ZF:0:AF:0:PF:1:CF. Other bits of the accumulator
+    /// root and all flags are preserved. Absent on archived IR means `rax`.
+    X86LoadAh {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ah: Option<RegisterSlice>,
+    },
     /// RCL (`left`) or RCR: rotate the destination through CF. The count
     /// is masked to 6 bits for a 64-bit operand and 5 bits otherwise, then
     /// reduced modulo 9 or 17 for 8- and 16-bit operands. The value and CF

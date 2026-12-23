@@ -908,6 +908,49 @@ fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
     );
 }
 
+#[test]
+fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
+    let body = [
+        0xf8, // clc
+        0xfc, // cld
+        0x9e, // sahf
+        0x9f, // lahf
+        0xf0, 0xff, 0x07, // lock inc word ptr [bx]
+        0xfa, // cli
+        0xfb, // sti
+        0x9c, // pushf
+        0x9d, // popf
+        0xcf, // iret
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("x86_clear_carry"), "{pipeline}");
+    assert!(pipeline.contains("x86_clear_direction"), "{pipeline}");
+    assert!(pipeline.contains("x86_sahf_flags"), "{pipeline}");
+    assert!(pipeline.contains("x86_lahf"), "{pipeline}");
+    assert!(
+        pipeline.contains("lock: atomic read-modify-write"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("SegmentBase { segment: \"cs\" }"),
+        "{pipeline}"
+    );
+    assert!(pipeline.contains("iret pops FLAGS"), "{pipeline}");
+    assert!(pipeline.contains("cli clears IF"), "{pipeline}");
+    assert!(pipeline.contains("pushf stores FLAGS"), "{pipeline}");
+}
+
 /// A small deterministic generator for the mutation loop.
 struct XorShift(u64);
 

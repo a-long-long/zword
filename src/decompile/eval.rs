@@ -1961,9 +1961,9 @@ impl Machine {
                 *left,
                 *bits,
             )?,
-            Effect::X86LoadAh => {
+            Effect::X86LoadAh { ah } => {
                 let flags = self.flags;
-                let ah = (|| {
+                let ah_value = (|| {
                     Some(
                         (u128::from(flags.sf?) << 7)
                             | (u128::from(flags.zf?) << 6)
@@ -1973,12 +1973,8 @@ impl Machine {
                             | u128::from(flags.cf?),
                     )
                 })();
-                let slice = RegisterSlice {
-                    root: "rax".into(),
-                    low_bit: 8,
-                    bits: 8,
-                };
-                self.stage_register(staged, index, &slice, ah, false)?;
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref());
+                self.stage_register(staged, index, &slice, ah_value, false)?;
             }
             Effect::X86String {
                 op,

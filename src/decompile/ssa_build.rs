@@ -3279,10 +3279,11 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(variable.clone());
             writes.push(variable);
         }
-        Effect::X86LoadAh => {
+        Effect::X86LoadAh { ah } => {
+            let root = crate::ir::x86_load_ah_slice(ah.as_ref()).root;
             reads.insert(Variable::Flags);
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(register(root.as_str()));
+            writes.push(register(root.as_str()));
         }
         Effect::X86RotateCarry {
             destination,
