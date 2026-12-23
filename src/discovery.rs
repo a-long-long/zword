@@ -1696,14 +1696,18 @@ fn discover_core(
     // inferred function starts and traverse from them. Import targets keep
     // their relocation-name semantics in the analysis pass and start no
     // local function. A far pointer patched into a *data* segment is a data
-    // address, not a call: it is reported by quick refs but never seeds a
-    // function here.
+    // address, not a call: it is reported by quick refs and never seeds a
+    // function here — unless code actually performs an indirect far transfer
+    // through that slot, which makes it a call edge.
     if policy.ne_far_calls && image.info.format == crate::ne::FORMAT {
         match image.ne_relocation_index() {
             Ok(Some(relocations)) => {
+                let indirect_slots = crate::ne_far_refs::indirect_far_referenced_slots(image);
                 let before = state.candidates.len();
                 for (patch_address, target) in relocations {
-                    if !image.is_executable_address(*patch_address) {
+                    if !image.is_executable_address(*patch_address)
+                        && !indirect_slots.contains(patch_address)
+                    {
                         continue;
                     }
                     if let crate::ne::NeRelocation::Internal { address } = target {
@@ -4700,6 +4704,39 @@ mod tests {
                     })
             }),
             "a data far pointer seeded a function: {:?}",
+            discovery.candidates
+        );
+    }
+
+    #[test]
+    fn ne_indirect_far_through_a_data_pointer_table_seeds_its_internal_target() {
+        let bytes = crate::ne::tests::data_far_table_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("data-far-table.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let discovery = discover_with_policy(
+            &image,
+            DiscoveryLimits::default(),
+            DiscoveryPolicy {
+                ne_far_calls: true,
+                ..DiscoveryPolicy::CURRENT
+            },
+        );
+        assert!(
+            discovery.candidates.iter().any(|candidate| {
+                candidate.address == 0x1_0010
+                    && candidate.evidence.iter().any(|item| {
+                        matches!(
+                            item,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: 0x2_0004
+                            }
+                        )
+                    })
+            }),
+            "indirect call through the data table did not seed 0x1_0010: {:?}",
             discovery.candidates
         );
     }

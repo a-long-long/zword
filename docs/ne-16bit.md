@@ -39,16 +39,23 @@ no target, and a fall-through that leaves a window ends the block.
   the function's name or ordinal). A non-additive record's chain of patched
   places is followed until `0xFFFF`, a link outside the segment, or a place
   patched already; a first place past the segment's stored bytes is refused.
-  Internal targets outside every declared segment are dropped. Only a far
-  pointer patched into a **code** segment seeds an inferred function start in
+  Internal targets outside every declared segment are dropped. A far pointer
+  patched into a **code** segment seeds an inferred function start in
   discovery (`ne_far_call` evidence; new sweep plans carry the v190 discovery
-  marker); a far pointer patched into a data segment is a data address and is
-  reported by `xrefs` instead. Selector, offset and low-byte records,
+  marker). A far pointer patched into a **data** segment is ordinarily a data
+  address reported by `xrefs`, but when code performs an indirect far transfer
+  (`FF /3` CALL m16:16 or `FF /5` JMP m16:16 through a static `[disp16]`
+  operand) that resolves to the slot, its internal target also seeds a
+  function and creates a call/jump edge. Import slots are named in the
+  function index (`import_at`), using the imported name or `ordinal#N` with
+  the library as detail. Selector, offset and low-byte records,
   operating-system fixups and 32-bit forms are not named yet.
 - The entry table, the resident name table and the non-resident name table.
   Ordinals with an entry become function names (`ordinal -> address`) in the
   function index, so `find_function`, `function_at` and `decompile` accept an
-  exported name. The non-resident table overrides a shorter resident name.
+  exported name. An entry-table ordinal with no resident or non-resident name
+  still seeds a function with the inferred name `ne_ordinal_N`. The
+  non-resident table overrides a shorter resident name.
   A bounded summary of the resource table (offset, alignment shift, group
   and resource counts) is shown by `inspect`.
 - Bounds: the metadata and relocation passes read at most 64 MiB of the file
@@ -107,9 +114,18 @@ not a value read from the image; earlier profiles keep the offset-only text.
 A far call or far jump whose inline pointer a relocation record patches is
 lifted with the record's target. An internal target is a direct transfer to
 its linearized address. An import is a transfer through the patched far
-pointer, the way a PE call goes through its IAT slot. The pseudocode names it
-like a PE import (`KERNEL_ordinal_91`, or the function's name) with the
-provenance comment `/* NE import "KERNEL.91" via relocated far pointer ... */`.
+pointer, the way a PE call goes through its IAT slot. An indirect far transfer
+through a static `[disp16]` operand that resolves to a relocated import slot
+gets the same import annotation. The pseudocode names it like a PE import
+(`KERNEL_ordinal_91`, or the function's name) with the provenance comment
+`/* NE import "KERNEL.91" via relocated far pointer ... */`.
+
+`src/x86_16_diff_tests.rs` runs the same lifted 16-bit instructions through
+the reference interpreter (`ir::x86_eval`), the decompiler evaluator
+(`decompile::eval`) and the emulator executor (`emulate::eval`), comparing
+16-bit registers, mapped memory bytes and arithmetic flags from a shared
+concrete state. This guards the scalar semantics shared by the NE decompiler
+and the emulator.
 
 A far return (`retf`, `retf imm16`) is exact under profile 86: the control
 transfer and the caller-cleanup bytes are modeled, and the popped far-pointer
@@ -138,10 +154,14 @@ The quick reference index (`zword xrefs`) records near calls and jumps in
 their windows and, for each internal far pointer a relocation record
 patches — whether the patched place is in a code or a data segment — a
 `data_address` reference from the patched place to the target, attributed
-to no function. Data-segment far pointers therefore appear as data
-references but never as function starts. 16-bit memory displacements and
-immediates are segment offsets and are not matched to addresses. The
-persisted reference index (`xref-build`) has no NE-specific rows.
+to no function. It also records `call`/`jump` edges from direct far transfers
+(`9a`/`ea`) and from indirect far transfers (`FF /3`, `FF /5`) through a
+relocated slot, plus `indirect_call_slot`/`indirect_jump_slot` references
+from an indirect transfer to the slot it reads. An unreferenced data-segment
+far pointer therefore appears only as a data reference and never as a
+function start. Other 16-bit memory displacements and immediates are segment
+offsets and are not matched to addresses. The persisted reference index
+(`xref-build`) has no NE-specific rows.
 
 ## Usage
 
@@ -161,11 +181,14 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 
 ## Known limitations
 
-- Only internal 16:16 far-pointer relocations patched into a code segment
-  seed discovery. Imports keep their relocation names and do not create
-  local function starts; an import call through a patched pointer is still
-  `partial` at the call boundary. Data-segment far pointers are read and
-  reported as data references, never as function starts.
+- Internal 16:16 far-pointer relocations patched into a code segment seed
+  discovery, as do data-segment slots reached by a static indirect far
+  transfer. Other data-segment far pointers are read and reported only as
+  data references, never as function starts. Imports keep their relocation
+  names and do not create local function starts; an import call through a
+  patched pointer is still `partial` at the call boundary. An indirect far
+  transfer through a register-indexed operand (`call far [bx]`) is not
+  resolved statically.
 - A function ending in `retf` is exact under profile 86: the return and its
   cleanup are modeled, and the popped segment word defines `cs_base`. Earlier
   profiles keep the `partial` return with its explicit CS-pop boundary.

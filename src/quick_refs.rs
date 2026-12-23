@@ -1097,6 +1097,115 @@ fn x86_static_memory(instruction: &Instruction) -> Option<u64> {
     .then(|| instruction.memory_displacement64())
 }
 
+/// Record the call/jump edges of 16-bit NE far transfers, including those
+/// through a far pointer patched into a data segment. The relocation pass
+/// above records each internal pointer as a `DataAddress`; this pass ties the
+/// code that actually transfers through the pointer to its target.
+pub(crate) fn ne_far_transfer_rows(
+    image: &Image,
+    relocations: &std::collections::BTreeMap<u64, crate::ne::NeRelocation>,
+    index: Option<&FunctionIndex>,
+    rows: &mut Vec<u8>,
+    coverage: &mut Coverage,
+) {
+    let layout = Layout::new(image);
+    let mut scan = Scan {
+        layout: &layout,
+        rows,
+        lengths: &mut Vec::new(),
+        coverage,
+        function: NO_FUNCTION,
+        start: 0,
+        end: 0,
+    };
+    for segment in &image.info.segments {
+        if !segment.executable {
+            continue;
+        }
+        let length = segment
+            .file_size
+            .min(segment.memory_size)
+            .min(MAX_MAPPED_BYTE_READ as u64) as usize;
+        if length == 0 {
+            continue;
+        }
+        let Ok(read) = image.read_mapped_prefix(segment.address, length) else {
+            continue;
+        };
+        let bytes = &read.bytes;
+        let mut at = 0;
+        while at + 4 <= bytes.len() {
+            let source = segment.address + at as u64;
+            if at + 5 <= bytes.len()
+                && matches!(bytes[at], 0x9a | 0xea)
+                && let Some(crate::ne::NeRelocation::Internal { address }) =
+                    relocations.get(&(source + 1))
+            {
+                let kind = if bytes[at] == 0x9a {
+                    RefKind::Call
+                } else {
+                    RefKind::Jump
+                };
+                ne_transfer(&mut scan, index, kind, source, *address, 5);
+                at += 5;
+                continue;
+            }
+            if let Some((disp16, is_call)) = crate::ne_far_refs::indirect_far_disp16(&bytes[at..])
+                && let Some((slot, target)) =
+                    crate::ne_far_refs::resolve_static_slot(image, relocations, disp16)
+            {
+                let slot_kind = if is_call {
+                    RefKind::IndirectCallSlot
+                } else {
+                    RefKind::IndirectJumpSlot
+                };
+                scan.data(slot_kind, source, slot, 4);
+                if let crate::ne::NeRelocation::Internal { address } = target {
+                    let kind = if is_call {
+                        RefKind::Call
+                    } else {
+                        RefKind::Jump
+                    };
+                    ne_transfer(&mut scan, index, kind, source, *address, 4);
+                }
+            }
+            at += 1;
+        }
+    }
+}
+
+fn ne_transfer(
+    scan: &mut Scan<'_>,
+    index: Option<&FunctionIndex>,
+    kind: RefKind,
+    source: u64,
+    target: u64,
+    size: usize,
+) {
+    let saved = scan.function;
+    scan.function = index
+        .and_then(|index| match index.containing(source) {
+            crate::function_index::Containing::Inside(function) => Some(function.ordinal as u32),
+            _ => None,
+        })
+        .unwrap_or(NO_FUNCTION);
+    scan.transfer(kind, source, target, size);
+    scan.function = saved;
+}
+
+#[cfg(test)]
+pub(crate) fn ne_far_transfer_rows_for_test(image: &Image) -> Vec<Row> {
+    let Ok(Some(relocations)) = image.ne_relocation_index() else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut coverage = Coverage::default();
+    ne_far_transfer_rows(image, relocations, None, &mut rows, &mut coverage);
+    (0..rows.len() / ROW_BYTES)
+        .map(|ordinal| Row::decode(&rows, ordinal * ROW_BYTES))
+        .collect()
+}
+
 fn scan_x86(
     scan: &mut Scan<'_>,
     window: &mut CodeWindow<'_>,
@@ -2836,6 +2945,8 @@ pub fn build(
                     ne_scan.data(RefKind::DataAddress, *source, *address, 4);
                 }
             }
+            drop(ne_scan);
+            ne_far_transfer_rows(image, relocations, Some(index), &mut rows, &mut coverage);
         }
     }
 

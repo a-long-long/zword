@@ -1073,3 +1073,197 @@ fn mutated_modules_never_panic_from_parse_to_pseudocode() {
     assert!(opened > 500, "{opened}");
     assert!(decompiled_count > 500, "{decompiled_count}");
 }
+
+/// A module whose code transfers indirectly through two far pointers stored
+/// in a data segment: `call far [0x0004]` reaches internal `1:0010`, and
+/// `call far [0x0008]` reaches `KERNEL.91`.
+pub(crate) fn data_far_table_module() -> Vec<u8> {
+    let mut one = vec![
+        0xff, 0x1e, 0x04, 0x00, // call far [0x0004]
+        0xff, 0x1e, 0x08, 0x00, // call far [0x0008]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 mov ax,1; retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![far(0, 0x04, 1, 0x0010), far(1, 0x08, 1, 91)],
+            ),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+/// Like `named_module`, but ordinal 3 has no resident or non-resident name.
+pub(crate) fn ordinal_only_module() -> Vec<u8> {
+    let one = vec![0xc3];
+    let mut two = vec![0x31, 0xc0, 0xcb];
+    two.resize(0x30, 0x90);
+    let entry_table = [
+        2, 2, 0, 0x10, 0, 0, 0x20, 0, // ordinals 1 and 2 in segment 2
+        1, 1, 0, 0x00, 0, // ordinal 3 in segment 1 (no name)
+        1, 1, 0, 0x00, 0, // ordinal 4 in segment 1 (same address, no name)
+        0, 0,
+    ];
+    let mut file = module(
+        &[code(&one, Vec::new()), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &entry_table,
+    );
+    put16(&mut file, NE + 0x0c, 0x8002);
+    let resident_offset = (file.len() - NE) as u16;
+    file.extend_from_slice(&pascal_name("NAMED", 0));
+    file.extend_from_slice(&pascal_name("ExportOne", 1));
+    file.extend_from_slice(&pascal_name("ExportTwo", 2));
+    file.push(0);
+    put16(&mut file, NE + 0x26, resident_offset);
+    let nonresident_offset = u32::try_from(file.len()).unwrap();
+    file.extend_from_slice(&nonresident_name("ExportTwoFull", 2));
+    file.extend_from_slice(&[0, 0, 0]);
+    file[NE + 0x2c..NE + 0x30].copy_from_slice(&nonresident_offset.to_le_bytes());
+    file
+}
+
+#[test]
+fn ordinal_only_entry_table_exports_get_inferred_names() {
+    let file = ordinal_only_module();
+    let module = parsed(&file);
+    let metadata = crate::ne::read_ne_metadata_from_bytes(&file, &module);
+    assert_eq!(metadata.exports.len(), 4);
+    assert_eq!(metadata.exports[2].ordinal, 3);
+    assert_eq!(metadata.exports[2].name, None);
+    assert_eq!(metadata.exports[2].address, Some(0x1_0000));
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-ordinal-only");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let image = open(&file).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    let names: Vec<_> = (0..index.name_count())
+        .map(|ordinal| index.name(ordinal))
+        .collect();
+    assert!(
+        names.iter().any(|name| name.name == "ne_ordinal_3"
+            && name.address == 0x1_0000
+            && name.kind == crate::function_index::NameKind::Function),
+        "missing ordinal-only name: {names:?}"
+    );
+    assert!(
+        index
+            .at_entry(0x1_0000)
+            .is_some_and(|function| function.has_evidence(crate::function_index::evidence::NE_ENTRY_TABLE)),
+        "ordinal-only export did not seed a function"
+    );
+}
+
+#[test]
+fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
+    let file = data_far_table_module();
+    let image = open(&file).unwrap();
+    let relocations = image.ne_relocation_index().unwrap().unwrap();
+    assert_eq!(
+        crate::ne_far_refs::indirect_far_referenced_slots(&image),
+        [0x2_0004, 0x2_0008].into_iter().collect()
+    );
+    assert_eq!(
+        relocations.get(&0x2_0004),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0010 })
+    );
+    assert!(
+        matches!(
+            relocations.get(&0x2_0008),
+            Some(crate::ne::NeRelocation::Import { library, ordinal: Some(91), .. })
+                if library == "KERNEL"
+        )
+    );
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let import = graph.blocks.iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0004)
+        .expect("indirect far import call");
+    let transfer = import.pe_import.as_deref().expect("annotated import");
+    assert_eq!(transfer.use_site.slot_address, 0x2_0008);
+    assert_eq!(transfer.use_site.load_address, 0x1_0004);
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert_eq!(transfer.target.ordinal, Some(91));
+    let listing = decompiled(&graph);
+    assert!(listing.contains("16-bit far call stack and ABI effects are not modeled"), "{listing}");
+    assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
+}
+
+#[test]
+fn indirect_far_calls_through_a_data_pointer_table_record_call_edges() {
+    let file = data_far_table_module();
+    let image = open(&file).unwrap();
+    let discovery = crate::discovery::discover(
+        &image,
+        crate::discovery::DiscoveryLimits::default(),
+    );
+    assert!(
+        discovery.candidates.iter().any(|candidate| {
+            candidate.address == 0x1_0010
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::NeFarCall {
+                            patch_address: 0x2_0004
+                        }
+                    )
+                })
+        }),
+        "data far pointer table did not seed its internal target"
+    );
+    let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0000
+                && row.target == 0x1_0010
+                && row.kind == crate::quick_refs::RefKind::Call
+        }),
+        "missing internal call edge: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0000
+                && row.target == 0x2_0004
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing indirect slot xref: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0004
+                && row.target == 0x2_0008
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing import slot xref: {rows:?}"
+    );
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-data-far-table");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    let import = index.import_at(0x2_0008).expect("named import slot");
+    assert_eq!(import.name, "ordinal#91");
+    assert_eq!(import.detail.as_deref(), Some("KERNEL"));
+}

@@ -1976,8 +1976,15 @@ fn build_index(
                     if !image.is_executable_address(address) {
                         continue;
                     }
-                    let Some(name) = export.name.as_deref().and_then(bounded_name) else {
-                        continue;
+                    let (name, inferred_from) = match export.name.as_deref().and_then(bounded_name) {
+                        Some(name) => (name, None),
+                        // An entry-table ordinal with no resident or
+                        // non-resident name is still an exported entry point:
+                        // seed the function and give it an ordinal-based name.
+                        None => (
+                            format!("ne_ordinal_{}", export.ordinal),
+                            Some("inferred; NE entry table ordinal".to_owned()),
+                        ),
                     };
                     if names.iter().any(|entry| {
                         entry.kind == NameKind::Function && entry.address == address && entry.name == name
@@ -1991,18 +1998,53 @@ fn build_index(
                         evidence: 0,
                     });
                     function.evidence |= evidence::NE_ENTRY_TABLE;
-                    names.push(PendingName {
-                        name,
-                        detail: None,
-                        inferred_from: None,
-                        address,
-                        kind: NameKind::Function,
-                    });
+                    if !names.iter().any(|entry| {
+                        entry.kind == NameKind::Function && entry.address == address
+                    }) {
+                        names.push(PendingName {
+                            name,
+                            detail: None,
+                            inferred_from,
+                            address,
+                            kind: NameKind::Function,
+                        });
+                    }
                 }
             }
             Err(error) => {
                 symbol_tables = "partial";
                 warnings.push(format!("NE entry and name tables were not read: {error:#}"));
+            }
+        }
+        // NE imports are far-pointer relocation records rather than a
+        // slot-based IAT. Name each import slot so module/ordinal imports are
+        // available from `FunctionIndex::import_at` just like PE's IAT.
+        if let Ok(Some(relocations)) = image.ne_relocation_index() {
+            for (slot, target) in relocations {
+                let crate::ne::NeRelocation::Import {
+                    library,
+                    name,
+                    ordinal,
+                } = target
+                else {
+                    continue;
+                };
+                let import_name = match (name, ordinal) {
+                    (Some(name), _) => bounded_name(name),
+                    (None, Some(ordinal)) => Some(format!("ordinal#{ordinal}")),
+                    (None, None) => None,
+                };
+                let Some(import_name) = import_name else {
+                    continue;
+                };
+                import_slots.entry(*slot).or_insert(names.len());
+                names.push(PendingName {
+                    name: import_name,
+                    detail: bounded_name(&library),
+                    inferred_from: None,
+                    address: *slot,
+                    kind: NameKind::Import,
+                });
             }
         }
     }

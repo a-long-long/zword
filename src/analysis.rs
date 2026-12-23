@@ -4506,6 +4506,36 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
             record.pe_import = Some(Box::new(ne_relocation_transfer(pointer, target)));
         }
     }
+    // An indirect far transfer (`FF /3` CALL m16:16, `FF /5` JMP m16:16)
+    // through a static `[disp16]` operand reads a relocated far pointer,
+    // typically from a data-segment pointer table. Resolve the slot through
+    // the module's segment layout so the decompiler names its import target.
+    for block in &mut graph.blocks {
+        for record in &mut block.instructions {
+            let mut buffer = [0u8; 15];
+            let Some(bytes) = record_bytes(record, &mut buffer) else {
+                continue;
+            };
+            let Some((disp16, _)) = crate::ne_far_refs::indirect_far_disp16(bytes) else {
+                continue;
+            };
+            let Some((slot, target)) =
+                crate::ne_far_refs::resolve_static_slot(image, relocations, disp16)
+            else {
+                continue;
+            };
+            if !matches!(target, crate::ne::NeRelocation::Import { .. }) {
+                continue;
+            }
+            let mut transfer = ne_relocation_transfer(slot, target);
+            transfer.use_site = crate::pe_import_calls::PeImportUse {
+                slot_address: slot,
+                load_address: record.address,
+                setup_address: None,
+            };
+            record.pe_import = Some(Box::new(transfer));
+        }
+    }
 }
 
 /// The import-transfer record for an NE relocation: an internal target keeps
