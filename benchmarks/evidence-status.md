@@ -43,20 +43,25 @@ Both are WinWorld archives. The 3.1 disks hold the setup files in the SZDD form 
 
 It includes `WINFILE.EXE`, the Paintbrush pair `PBRUSH.EXE`/`PBRUSH.DLL`, `USER.EX`, `GDI.EX`, `SHELL.DLL`, `COMMDLG.DLL`, `MMSYSTEM.DLL`, `DDEML.DLL` and `TOOLHELP.DLL`. Neither release ships `KERNEL32.DLL` or `MSPAINT.DLL`: those are 32-bit Windows 95 DLLs. The 16-bit equivalents are `KRNL286.EX`, `KRNL386.EX`, `USER.EX` and `GDI.EX` for the system, and Paintbrush for the paint program.
 
-**Run.** Zword at commit `b4cfe2a`, `zword inspect`, `zword sweep-prepare`, `zword sweep-run --all` and `zword sweep-export` per module, over one store.
+**Run.** Zword at commit `b4cfe2a` (before) and at commit `15f5838` (after), `zword inspect`, `zword sweep-prepare`, `zword sweep-run --all` and `zword sweep-export` per module, each over its own store.
 
-**Result.** 12,485 sweep candidates over 488 modules: 639 `complete` (5.1%), 11,846 `partial` (94.9%), 0 `failed`, 0 `unsupported`. The Windows 3.1 corpus yields 5,825 candidates (323 complete) and the Windows for Workgroups 3.11 corpus 6,660 (316 complete). 122 modules produced no candidate, 120 of them font resources with no code.
+**Result.** Before: 12,485 sweep candidates over 488 modules, 639 `complete` (5.1%), 11,846 `partial` (94.9%), 0 `failed`, 0 `unsupported`. The Windows 3.1 corpus yields 5,825 candidates (323 complete) and the Windows for Workgroups 3.11 corpus 6,660 (316 complete). After: 32,224 candidates, 2,434 `complete` (7.6%), 29,790 `partial` (92.4%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (1,211 complete) and the Windows for Workgroups 3.11 corpus 17,108 (1,223 complete). 122 modules produced no candidate in either run, 120 of them font resources with no code.
 
-**Census.** The per-function reasons over the 11,846 partial rows:
+The two changes between the runs are the two the corpus found missing: the exported entry points of the entry table seed discovery (the v194 plan), and the 16-bit `cx` counter of `jcxz`/`loop`/`loope`/`loopne` is lowered by the SSA instead of being refused.
 
-| Reason | Count |
-| --- | --- |
-| `16-bit call stack and ABI effects are not modeled` | 24,294 |
-| `malformed effect` | 960 |
-| `int 0x21 enters a handler; its register, flag and memory effects are not modeled` | 543 |
-| `16-bit far call stack and ABI effects are not modeled` | 369 |
-| `source bytes do not decode to the recorded 16-bit instruction` | 200 |
-| `int 0x2f enters a handler; its register, flag and memory effects are not modeled` | 47 |
-| `control flow form is not modeled for 16-bit x86` | 40 |
+**Census.** The per-function reasons over the partial rows:
 
-The index-level reasons, counted once per module with code, are `warning` (626 over the Windows 3.1 corpus) and `unreached_executable_bytes` (182). The counts name the next work: the 16-bit call stack and ABI effects dominate, and `malformed effect` is an internal SSA failure rather than a modeled boundary.
+| Reason | Before | After |
+| --- | --- | --- |
+| `16-bit call stack and ABI effects are not modeled` | 24,294 | 62,479 |
+| `malformed effect` | 960 | 0 |
+| `int 0x21 enters a handler; its register, flag and memory effects are not modeled` | 543 | 666 |
+| `16-bit far call stack and ABI effects are not modeled` | 369 | 957 |
+| `source bytes do not decode to the recorded 16-bit instruction` | 200 | 391 |
+| `far call or jump target is not modeled for 16-bit x86` | 0 | 74 |
+| `int 0x2f enters a handler; its register, flag and memory effects are not modeled` | 47 | 69 |
+| `control flow form is not modeled for 16-bit x86` | 40 | 52 |
+
+`malformed effect` was an internal SSA failure — the 16-bit count branch was refused because the counter was not the 64-bit `rcx` — and is now zero. The other reasons grew with the 2.6 times more code the export seeds reach; the ones that appeared with no count before are the far transfers the newly reached code makes.
+
+The index-level reasons, counted once per module with code, are `warning` (770 over the Windows 3.1 corpus) and `unreached_executable_bytes` (181), with `symbol_tables_partial` on two modules. The counts name the next work: the 16-bit call stack and ABI effects dominate.

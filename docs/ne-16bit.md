@@ -32,6 +32,13 @@ no target, and a fall-through that leaves a window ends the block.
   for it. The image opens only when the segment table and every segment fit
   in the file; otherwise `inspect` reports it unsupported and `sweep`
   refuses it with the reason.
+- The entry table gives every ordinal its segment and offset, and the
+  resident and non-resident name tables give the ordinals their names. An
+  ordinal whose entry is a constant has no address. The entry point of an
+  exported ordinal is an executable address, so it seeds a function start
+  in discovery with the confidence of a symbol table (`ne_export` evidence)
+  and the name its name table gives it; an ordinal with no name is still an
+  exported entry point.
 - The relocation records that follow each code **or data** segment. Every
   source type is named as a bounded fixup: `Offset8` (0), `Selector16` (2),
   `Pointer32` (3, a 16:16 far pointer), `Offset16` (5), `Pointer48` (11),
@@ -45,7 +52,7 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; new sweep plans carry the v190 discovery marker).
+  (`ne_far_call` evidence; new sweep plans carry the v194 discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
   register and performs an indirect far transfer (`FF /3` CALL m16:16 or
@@ -103,13 +110,13 @@ instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
 `cs_base` from the stack. NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v193 profile, which pins that row and that
+A sweep of an NE module plans the v194 profile, which pins that row and that
 IR schema, so a fresh plan writes the text of profile 86 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
-far-call discovery marker of v190, so the relocated far-call targets are
-candidates of the sweep.
+export discovery marker of v194, so the exported entry points and the
+relocated far-call targets are candidates of the sweep.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
 `ds:` override through `bp`, whose default segment is `ss`. Under profile 86,
@@ -192,7 +199,7 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v193), over the v70 one
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v194), over the v70 one
 zword sweep-run <binary-id> <sweep-id>        # writes the profile-86 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
@@ -200,15 +207,14 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 
 ## Known limitations
 
-- A sweep of an NE module does not yet seed the exported entry points as
-  candidates. The function index reads the entry table and the name tables, so
+- A sweep of an NE module seeds the exported entry points as candidates
+  since the v194 plan: the entry table gives every ordinal its address, so
+  an exported function that no other path reaches is decompiled by a sweep
+  too. The function index reads the entry table and the name tables, so
   `find-function`, `function-at` and `decompile` accept an exported name and
-  `function-at` reports its extent, but the discovery pass seeds only the
-  entry-reachable code, the relocated far-call targets and the callback
-  tables. An exported function that no other path reaches is therefore not
-  decompiled by a sweep, and its bytes count as `unreached_executable_bytes`.
-  A 16-bit PE or XBE module seeds its exports, so the two formats differ
-  here.
+  `function-at` reports its extent. The discovery pass still seeds only the
+  entry-reachable code, the exported entry points, the relocated far-call
+  targets and the callback tables.
 - Internal 16:16 far-pointer relocations patched into a code segment seed
   discovery, as do data-segment slots reached by an indirect far transfer
   through a static displacement or a constant-loaded register, and internal
