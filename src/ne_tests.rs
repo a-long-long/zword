@@ -1274,6 +1274,63 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
 }
 
 #[test]
+fn ne_exports_seed_discovery_candidates() {
+    let file = named_module();
+    let image = open(&file).unwrap();
+    let seeded = |ne_exports: bool| {
+        crate::discovery::discover_with_policy(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+            crate::discovery::DiscoveryPolicy {
+                ne_exports,
+                ..crate::discovery::DiscoveryPolicy::CURRENT
+            },
+        )
+    };
+    let with = seeded(true);
+    let without = seeded(false);
+    // The entry table names three ordinals: two in segment 2 and one in
+    // segment 1. Every one of them is code, so every one of them starts a
+    // function.
+    for (address, ordinal) in [(0x2_0010_u64, 1_u16), (0x2_0020, 2), (0x1_0000, 3)] {
+        let found = with.candidates.iter().any(|candidate| {
+            candidate.address == address
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::NeExport { ordinal: seen }
+                            if *seen == ordinal
+                    )
+                })
+        });
+        assert!(
+            found,
+            "the export of ordinal {ordinal} did not seed {address:#x}: {:?}",
+            with.candidates
+        );
+    }
+    // The name the resident name table gives the first ordinal names the
+    // candidate.
+    let named = with
+        .candidates
+        .iter()
+        .find(|candidate| candidate.address == 0x2_0010)
+        .expect("the export of ordinal 1");
+    assert_eq!(named.name.as_deref(), Some("ExportOne"));
+    // Without the marker the exported ordinals are not candidates, except
+    // the one the module's own entry point names.
+    for address in [0x2_0010_u64, 0x2_0020] {
+        assert!(
+            !without
+                .candidates
+                .iter()
+                .any(|candidate| candidate.address == address),
+            "{address:#x} was a candidate without the export seeds"
+        );
+    }
+}
+
+#[test]
 fn indirect_far_calls_through_a_data_pointer_table_record_call_edges() {
     let file = data_far_table_module();
     let image = open(&file).unwrap();

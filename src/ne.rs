@@ -29,6 +29,8 @@ use std::path::Path;
 /// uses the same bound; all name and resource table offsets are bounded by
 /// this before any table is read.
 const MAX_METADATA_FILE_BYTES: u64 = 64 << 20;
+/// The number of bytes an NE header occupies.
+const NE_HEADER_BYTES: u64 = 0x40;
 /// Bytes one name-table scan may cover; a table past this is reported partial.
 const MAX_NAME_TABLE_BYTES: usize = 1 << 20;
 /// Resource group rows read for an inspection page.
@@ -1128,19 +1130,8 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
         }
     };
     let mut warnings = Vec::new();
-    let (names, module_name) = read_export_names(file, ne, &module.header, &mut warnings);
-    let points = entry_table_points(file, ne, &module.header);
-    let mut exports = Vec::new();
-    for (index, address) in points.into_iter().enumerate() {
-        let ordinal = u16::try_from(index + 1).unwrap_or(u16::MAX);
-        let named = names.get(&ordinal);
-        exports.push(NeExport {
-            ordinal,
-            address,
-            name: named.map(|(name, _)| name.clone()),
-            name_source: named.map(|(_, source)| *source),
-        });
-    }
+    let (exports, module_name, name_warnings) = read_ne_export_table(file, module);
+    warnings.extend(name_warnings);
     let export_count = exports.len();
 
     let (imports, fixup_counts) = match read_ne_fixups_from_bytes(file, module) {
@@ -1193,6 +1184,66 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
         resource_table,
         warnings,
     }
+}
+
+/// The exported entry points of an NE module, by ordinal.
+///
+/// The entry table gives every ordinal a segment and an offset; the name
+/// tables give the ordinals their names. An ordinal whose entry is a
+/// constant, or that has no entry point at all, has no address.
+pub fn read_ne_exports(file: &[u8], module: &NeModule) -> Vec<NeExport> {
+    read_ne_export_table(file, module).0
+}
+
+/// The exports, the module name and the warnings the name tables raised.
+fn read_ne_export_table(
+    file: &[u8],
+    module: &NeModule,
+) -> (Vec<NeExport>, Option<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(ne) = usize::try_from(module.ne_offset).ok() else {
+        return (Vec::new(), None, warnings);
+    };
+    let (names, module_name) = read_export_names(file, ne, &module.header, &mut warnings);
+    let exports = entry_table_points(file, ne, &module.header)
+        .into_iter()
+        .enumerate()
+        .map(|(index, address)| {
+            let ordinal = u16::try_from(index + 1).unwrap_or(u16::MAX);
+            let named = names.get(&ordinal);
+            NeExport {
+                ordinal,
+                address,
+                name: named.map(|(name, _)| name.clone()),
+                name_source: named.map(|(_, source)| *source),
+            }
+        })
+        .collect();
+    (exports, module_name, warnings)
+}
+
+/// The largest part of the file the NE export tables need: the header, the
+/// entry table and the two name tables. The relocation records are not read.
+pub fn export_bytes_needed(module: &NeModule) -> u64 {
+    let ne = module.ne_offset;
+    let mut end = ne + NE_HEADER_BYTES;
+    end = end.max(
+        ne + u64::from(module.header.entry_table_offset)
+            + u64::from(module.header.entry_table_size),
+    );
+    if module.header.resident_name_table_offset >= 0x40 {
+        end = end.max(
+            ne + u64::from(module.header.resident_name_table_offset)
+                + MAX_NAME_TABLE_BYTES as u64,
+        );
+    }
+    if module.header.nonresident_name_table_offset != 0 {
+        end = end.max(
+            u64::from(module.header.nonresident_name_table_offset)
+                + MAX_NAME_TABLE_BYTES as u64,
+        );
+    }
+    end.min(MAX_METADATA_FILE_BYTES)
 }
 
 /// [`read_ne_metadata`] from a path the caller already validated.

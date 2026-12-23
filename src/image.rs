@@ -3376,6 +3376,28 @@ impl Image {
         Ok(Some(Arc::new(map)))
     }
 
+    /// The exported entry points of a 16-bit NE module, by ordinal. The
+    /// address of an export is its segment and offset, the address the
+    /// module's own code is at. `None` for any other format.
+    pub(crate) fn ne_exports(&self) -> Result<Option<Vec<crate::ne::NeExport>>> {
+        if self.info.format != "ne" {
+            return Ok(None);
+        }
+        let mut source = {
+            let file = self.file.lock().map_err(|_| anyhow!("image file lock poisoned"))?;
+            file.try_clone().context("cloning the image file")?
+        };
+        let offset = crate::ne::probe(&mut source)?
+            .ok_or_else(|| anyhow!("the NE image has no NE header"))?;
+        let module = crate::ne::parse_ne(&mut source, offset)?;
+        let length = source.seek(SeekFrom::End(0))?;
+        let needed = crate::ne::export_bytes_needed(&module).min(length);
+        source.seek(SeekFrom::Start(0))?;
+        let mut bytes = vec![0u8; usize::try_from(needed).context("the file is too large")?];
+        source.read_exact(&mut bytes)?;
+        Ok(Some(crate::ne::read_ne_exports(&bytes, &module)))
+    }
+
     /// The relocated places of every NE relocation record — code and data,
     /// far pointers and other fixups — by their linearized patch address.
     /// `None` for any other format.

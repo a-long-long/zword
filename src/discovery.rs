@@ -297,6 +297,11 @@ pub enum CandidateEvidence {
     NeCallback {
         slot: u64,
     },
+    /// The entry table of a 16-bit NE module gives ordinal `ordinal` the
+    /// entry point at this address. The entry table is observed.
+    NeExport {
+        ordinal: u16,
+    },
     /// A function start the user defined for this binary
     /// (crate::function_definitions). Not observed and not inferred.
     UserDefinition,
@@ -690,6 +695,12 @@ pub(crate) struct DiscoveryPolicy {
     /// the function index). A relocation row is observed; that its target
     /// starts a function is inferred. Off in plans made before this marker.
     pub ne_far_calls: bool,
+    /// Seed the entry points a 16-bit NE module exports (sweep plans
+    /// carrying the NE export discovery marker and the function index). The
+    /// entry table is observed, so the address of an exported ordinal starts
+    /// a function with the confidence of a symbol table. Off in plans made
+    /// before this marker.
+    pub ne_exports: bool,
 }
 
 impl DiscoveryPolicy {
@@ -712,6 +723,7 @@ impl DiscoveryPolicy {
         macho_unwind_libunwind_rows: false,
         elf_unwind_row_interiors: false,
         ne_far_calls: true,
+        ne_exports: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1751,6 +1763,43 @@ fn discover_core(
             if state.candidates.len() != before {
                 state.traverse();
             }
+        }
+    }
+
+    if policy.ne_exports && image.info.format == crate::ne::FORMAT {
+        match image.ne_exports() {
+            Ok(Some(exports)) => {
+                let before = state.candidates.len();
+                for export in &exports {
+                    let Some(address) = export.address else {
+                        continue;
+                    };
+                    // An entry table may name a segment that holds data; only
+                    // the executable ones start a function.
+                    if !image.is_executable_address(address) {
+                        continue;
+                    }
+                    state.candidate(
+                        address,
+                        CandidateConfidence::SymbolTable,
+                        CandidateEvidence::NeExport {
+                            ordinal: export.ordinal,
+                        },
+                    );
+                    if let Some(candidate) = state.candidates.get_mut(&address)
+                        && candidate.name.is_none()
+                    {
+                        candidate.name = export.name.clone();
+                    }
+                }
+                if state.candidates.len() != before {
+                    state.traverse();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => discovery
+                .warnings
+                .push(format!("NE export seeds were not read: {error}")),
         }
     }
 
