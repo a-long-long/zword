@@ -2069,6 +2069,34 @@ fn sixteen_bit_string_instructions_wrap_at_sixteen_bits() {
 }
 
 #[test]
+fn nested_enter_builds_a_display_chain_and_frame() {
+    let trace = run_program(vec![
+        set("bp", 0x2000),
+        set("sp", 0x1000),
+        exact(vec![Effect::X86Enter { alloc: 8, level: 3 }]),
+    ]);
+    assert_eq!(trace.machine.register("bp"), Some(0x0ffe));
+    // 2 pushes for BP/display + 4 for 2 display iterations + alloc 8.
+    assert_eq!(trace.machine.register("sp"), Some(0x0fee));
+    let base = crate::decompile::eval::initial_segment(3, "ss");
+    let at = |offset: u64| ((base + u128::from(offset)) & 0xffff_ffff) as u64;
+    // push bp at SP - 2
+    assert_eq!(trace.machine.load(at(0x0ffe), 16), Some(0x2000));
+    // First display-chain iteration: BP = 0x1ffe, push [BP], push frame_temp.
+    assert_eq!(
+        trace.machine.load(at(0x0ffc), 16),
+        trace.machine.load(at(0x1ffe), 16)
+    );
+    assert_eq!(trace.machine.load(at(0x0ffa), 16), Some(0x0ffe));
+    // Second iteration: BP = 0x1ffc, push [BP], push frame_temp.
+    assert_eq!(
+        trace.machine.load(at(0x0ff8), 16),
+        trace.machine.load(at(0x1ffc), 16)
+    );
+    assert_eq!(trace.machine.load(at(0x0ff6), 16), Some(0x0ffe));
+}
+
+#[test]
 fn value_forms_follow_their_definitions() {
     let swap = Value::ByteSwap {
         value: Box::new(constant(0x0102_0304_0506_0708, 64)),

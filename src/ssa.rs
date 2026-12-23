@@ -1340,6 +1340,7 @@ fn effect_access(
         | Effect::X86CompareExchange { .. }
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
+        | Effect::X86Enter { .. }
         | Effect::X86System { .. }
         | Effect::BoundedOpaque { .. } => {
             if schema_version < X86_CORE_IR_SCHEMA_VERSION {
@@ -1520,6 +1521,22 @@ fn x86_core_access(
                 writes.push(Variable::Flags);
             }
             access.writes = writes_from(writes);
+        }
+        Effect::X86Enter { level, .. } => {
+            if !(*level >= 1 && *level <= 31) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            access.reads.insert(register("sp"));
+            access.reads.insert(register("bp"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![
+                register("bp"),
+                register("sp"),
+                Variable::Memory,
+            ]);
         }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {

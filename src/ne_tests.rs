@@ -951,6 +951,61 @@ fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
     assert!(pipeline.contains("pushf stores FLAGS"), "{pipeline}");
 }
 
+#[test]
+fn nested_enter_is_exact_in_ne_profile_86() {
+    let body = [
+        0xc8, 0x08, 0x00, 0x02, // enter 8, 2
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("x86_enter16"), "{pipeline}");
+    assert!(!pipeline.contains("ConflictingWrites"), "{pipeline}");
+    assert!(
+        !pipeline.contains("pushes a display chain"),
+        "{pipeline}"
+    );
+}
+
+#[test]
+fn indirect_far_transfers_are_modeled_in_ne_profile_86() {
+    let body = [
+        0xbf, 0x00, 0x02, // mov di, 0x200
+        0xff, 0x2f, // jmp far [di]
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("jump_indirect"), "{pipeline}");
+    assert!(
+        pipeline.contains("SegmentBase { segment: \"cs\" }"),
+        "{pipeline}"
+    );
+    assert!(
+        !pipeline.contains("indirect far transfer"),
+        "{pipeline}"
+    );
+}
+
 /// A small deterministic generator for the mutation loop.
 struct XorShift(u64);
 

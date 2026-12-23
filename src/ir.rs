@@ -3490,6 +3490,20 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         registers: Option<X86StringRegisters>,
     },
+    /// 16-bit `ENTER imm16, imm8` with a nonzero nesting level
+    /// (`src/x86_16_ir.rs`). `alloc` is the imm16 local-frame size and
+    /// `level` (1..=31) is `imm8 & 0x1f`. Using 16-bit `sp`/`bp` offsets
+    /// wrapped into a 32-bit linear stack address over `ss_base`, execution
+    /// is: push `bp`; `frame_temp = sp`; repeat `level - 1` times
+    /// (`bp -= 2`; push `SS:[bp]`; push `frame_temp`); `bp = frame_temp`;
+    /// `sp -= alloc`. All `sp`/`bp` arithmetic wraps at 16 bits and every
+    /// stack address is `ss_base + offset` masked to 32 bits. The whole
+    /// ordered sequence is one effect so its several stack writes share a
+    /// single `Memory` state in SSA.
+    X86Enter {
+        alloc: u16,
+        level: u8,
+    },
     X86System {
         op: X86SystemOp,
     },

@@ -194,6 +194,11 @@ fn lift(
             );
         }
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
+            if instruction.code() == Code::Jmp_m1616
+                && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+            {
+                return lift_indirect_far(operands, false);
+            }
             let target = match (instruction.code(), instruction.op0_kind()) {
                 (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
                 (Code::Jmp_rm16, OpKind::Register | OpKind::Memory) => operands
@@ -224,6 +229,12 @@ fn lift(
                     },
                 ],
             );
+        }
+        FlowControl::IndirectCall
+            if instruction.code() == Code::Call_m1616
+                && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION =>
+        {
+            return lift_indirect_far(operands, true);
         }
         FlowControl::IndirectCall if instruction.code() == Code::Call_rm16 => {
             let Some(value) = operands.value(0, 16) else {
@@ -1029,9 +1040,9 @@ fn lift_leave() -> Vec<Effect> {
 
 /// ENTER with nesting level zero is `push bp; mov bp, sp; sub sp, imm16`,
 /// expressed as one memory write and one write each to `BP` and `SP` so the
-/// SSA state has no conflicting writes. A nonzero nesting level needs several
-/// stack pushes to build the display chain, which a single `Variable::Memory`
-/// write cannot express; it stays an explicit bounded boundary.
+/// SSA state has no conflicting writes. Under schema 62 a nonzero nesting
+/// level is modeled by a single `Effect::X86Enter` whose ordered stack writes
+/// are evaluated inside the effect; older schemas keep the bounded boundary.
 fn lift_enter(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
     let instruction = operands.instruction;
     let alloc = u64::from(instruction.immediate16());
@@ -1064,6 +1075,15 @@ fn lift_enter(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
             ],
         );
     }
+    if operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+        return (
+            LiftStatus::Exact,
+            vec![Effect::X86Enter {
+                alloc: instruction.immediate16(),
+                level,
+            }],
+        );
+    }
     (
         LiftStatus::Partial,
         vec![Effect::BoundedOpaque {
@@ -1077,6 +1097,84 @@ fn lift_enter(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
             memory: true,
         }],
     )
+}
+
+/// The high word of an `m16:16` far pointer sits two bytes above the low word.
+fn far_pointer_high_address(address: &EffectiveAddress) -> EffectiveAddress {
+    let mut parts = address.clone().into_parts();
+    if let Some(absolute) = &mut parts.absolute {
+        *absolute = absolute.wrapping_add(2);
+    } else {
+        parts.displacement += 2;
+    }
+    parts.into()
+}
+
+/// `JMP FAR m16:16` and `CALL FAR m16:16`: the pointer's low word is the
+/// offset and its high word the segment selector. The selector defines
+/// `cs_base` (`selector << 4`) and the branch/call target is the 32-bit
+/// linear `cs_base + offset`, matching the segment-base model. A far call
+/// still does not model pushing the return `CS:IP`, so it stays partial.
+fn lift_indirect_far(operands: Operands<'_>, call: bool) -> (LiftStatus, Vec<Effect>) {
+    let Some(Location::Memory { address, .. }) = operands.location(0) else {
+        return unsupported("indirect far transfer operand is not modeled for 16-bit x86");
+    };
+    let offset = read(Location::Memory {
+        address: address.clone(),
+        bits: 16,
+    });
+    let segment = read(Location::Memory {
+        address: far_pointer_high_address(&address),
+        bits: 16,
+    });
+    let cs_base = binary(
+        BinaryOp::ShiftLeft,
+        Value::Extend {
+            value: Box::new(segment.clone()),
+            bits: 64,
+            signed: false,
+        },
+        Value::Constant { value: 4, bits: 64 },
+        64,
+    );
+    let target_value = binary(
+        BinaryOp::And,
+        binary(
+            BinaryOp::Add,
+            cs_base,
+            Value::Extend {
+                value: Box::new(offset),
+                bits: 64,
+                signed: false,
+            },
+            64,
+        ),
+        Value::Constant {
+            value: 0xffff_ffff,
+            bits: 64,
+        },
+        64,
+    );
+    let target = ControlTarget::Indirect {
+        value: target_value,
+    };
+    let mut effects = vec![segment_base_write("cs", segment)];
+    effects.push(if call {
+        Effect::Call { target }
+    } else {
+        Effect::Branch {
+            target,
+            condition: None,
+        }
+    });
+    if call {
+        effects.push(Effect::Opaque {
+            reason: "16-bit far call stack and ABI effects are not modeled".to_owned(),
+        });
+        (LiftStatus::Partial, effects)
+    } else {
+        (LiftStatus::Exact, effects)
+    }
 }
 
 fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
@@ -2271,6 +2369,51 @@ mod tests {
         ));
         assert!(!super::far_return_partial(&iret));
         assert_eq!(lift_hex("cf").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn schema_62_indirect_far_transfers_name_the_pointer_and_cs_base() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let jmp = lift_hex_with_schema("ff2f", SCHEMA);
+        assert_eq!(jmp.status, LiftStatus::Exact);
+        assert!(matches!(
+            jmp.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            }, Effect::Branch {
+                target: ControlTarget::Indirect { .. },
+                condition: None
+            }] if slice.root == "cs_base" && slice.bits == 64
+        ));
+        let call = lift_hex_with_schema("ff1f", SCHEMA);
+        assert_eq!(call.status, LiftStatus::Partial);
+        assert!(matches!(
+            call.effects.as_slice(),
+            [Effect::Write { .. }, Effect::Call { target: ControlTarget::Indirect { .. } }, Effect::Opaque { .. }]
+        ));
+        assert_eq!(lift_hex("ff2f").status, LiftStatus::Opaque);
+        assert_eq!(lift_hex("ff1f").status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn schema_62_nested_enter_builds_a_display_chain() {
+        const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
+        let lifted = lift_hex_with_schema("c8080002", SCHEMA);
+        assert_eq!(lifted.status, LiftStatus::Exact);
+        assert_eq!(
+            lifted.effects.as_slice(),
+            [Effect::X86Enter {
+                alloc: 8,
+                level: 2
+            }]
+        );
+        let legacy = lift_hex("c8080002");
+        assert_eq!(legacy.status, LiftStatus::Partial);
+        assert!(matches!(
+            legacy.effects.as_slice(),
+            [Effect::BoundedOpaque { .. }]
+        ));
     }
 
     #[test]

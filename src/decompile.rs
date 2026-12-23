@@ -1433,6 +1433,7 @@ fn render_instructions(
                     repeat,
                     registers,
                 } => expression.x86_string(*op, *element_bits, *repeat, registers),
+                Effect::X86Enter { alloc, level } => expression.x86_enter(*alloc, *level),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -1995,6 +1996,21 @@ impl Expression<'_> {
                 op.name(),
                 arguments.join(", ")
             ),
+        )
+    }
+
+    /// Arguments are memory, `ss_base`, `bp` and `sp`; outputs are the new
+    /// `bp`, `sp` and memory state, matching `effect_access`.
+    fn x86_enter(&mut self, alloc: u16, level: u8) -> String {
+        let memory = self.read(&Variable::Memory);
+        let ss_base = self.read(&Variable::SegmentBase {
+            segment: "ss".to_owned(),
+        });
+        let bp = self.read(&Variable::Register { root: "bp".into() });
+        let sp = self.read(&Variable::Register { root: "sp".into() });
+        self.x86_outputs(
+            3,
+            format!("x86_enter16({memory}, {ss_base}, {bp}, {sp}, {alloc}, {level})"),
         )
     }
 

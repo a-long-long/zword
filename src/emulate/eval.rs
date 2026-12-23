@@ -1183,6 +1183,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 repeat,
                 registers,
             } => self.string(*op, *element_bits, *repeat, registers)?,
+            Effect::X86Enter { alloc, level } => self.enter(*alloc, *level)?,
             Effect::X86System { op } => {
                 return Err(match op {
                     X86SystemOp::Syscall
@@ -1692,6 +1693,38 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         if op.compares() {
             self.pending.push(Pending::Flags(flags));
         }
+        Ok(())
+    }
+
+    /// 16-bit ENTER with a nonzero nesting level. The emulator has no `ss`
+    /// base, so stack offsets are used as flat addresses (as for 16-bit
+    /// string operations), letting later pushes be observed by display-chain
+    /// reads.
+    fn enter(&mut self, alloc: u16, level: u8) -> Result<(), Stop> {
+        if !self.pending.is_empty() || level == 0 || level > 31 {
+            return Err(Stop::Unmodeled(
+                "an enter instruction with other effects".to_owned(),
+            ));
+        }
+        let mut bp = (self.machine.register("bp") & mask(16)) as u64;
+        let mut sp = (self.machine.register("sp") & mask(16)) as u64;
+        let m16 = mask(16) as u64;
+        self.memory.write_value(sp.wrapping_sub(2), 16, u128::from(bp))?;
+        sp = sp.wrapping_sub(2) & m16;
+        let frame_temp = sp;
+        for _ in 1..level {
+            bp = bp.wrapping_sub(2) & m16;
+            let entry = self.memory.read_value(bp, 16)?;
+            self.memory.write_value(sp.wrapping_sub(2), 16, entry)?;
+            sp = sp.wrapping_sub(2) & m16;
+            self.memory.write_value(sp.wrapping_sub(2), 16, u128::from(frame_temp))?;
+            sp = sp.wrapping_sub(2) & m16;
+        }
+        bp = frame_temp;
+        sp = sp.wrapping_sub(u64::from(alloc)) & m16;
+        self.extra = u64::from(level - 1);
+        self.write_root("bp", u128::from(bp));
+        self.write_root("sp", u128::from(sp));
         Ok(())
     }
 

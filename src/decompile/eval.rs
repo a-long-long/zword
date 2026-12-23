@@ -1982,6 +1982,9 @@ impl Machine {
                 repeat,
                 registers,
             } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat, registers)?,
+            Effect::X86Enter { alloc, level } => {
+                self.stage_x86_enter(staged, index, *alloc, *level)?
+            }
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -3297,6 +3300,81 @@ impl Machine {
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);
         }
+        Ok(())
+    }
+
+    /// 16-bit ENTER with a nonzero nesting level. Runs the display-chain
+    /// pushes on a private copy of the bytes it writes so later stack reads
+    /// observe earlier pushes, then commits the ordered stores and the final
+    /// `bp`/`sp` values.
+    fn stage_x86_enter(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        alloc: u16,
+        level: u8,
+    ) -> Result<(), Unmodeled> {
+        if level == 0 || level > 31 {
+            return unmodeled("enter nesting level");
+        }
+        let ss_base = self.segment("ss");
+        let mut bp = self.register("bp").map(|value| value & mask(16));
+        let mut sp = self.register("sp").map(|value| value & mask(16));
+        let mut written: HashMap<u64, Option<u8>> = HashMap::new();
+        let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
+        let absolute = |offset: Scalar| {
+            offset
+                .zip(ss_base)
+                .map(|(offset, base)| base.wrapping_add(offset) & mask(32))
+        };
+        let load = |written: &HashMap<u64, Option<u8>>, address: Scalar| -> Scalar {
+            let address = address? as u64;
+            let mut value = 0u128;
+            for index in 0..2u64 {
+                let at = address.wrapping_add(index);
+                let byte = match written.get(&at) {
+                    Some(byte) => (*byte)?,
+                    None => self.load(at, 8)? as u8,
+                };
+                value |= u128::from(byte) << (index * 8);
+            }
+            Some(value)
+        };
+        let mut push = |value: Scalar,
+                    sp: &mut Scalar,
+                    written: &mut HashMap<u64, Option<u8>>,
+                    order: &mut Vec<(u64, u16, Scalar)>| {
+            *sp = sp.map(|sp| sp.wrapping_sub(2) & mask(16));
+            let Some(at) = absolute(*sp) else {
+                staged.stop.get_or_insert(StopReason::PoisonAddress);
+                return;
+            };
+            for (address, byte) in store_bytes(at as u64, 16, value) {
+                written.insert(address, byte);
+            }
+            order.push((at as u64, 16, value));
+        };
+        push(bp, &mut sp, &mut written, &mut order);
+        let frame_temp = sp;
+        for _ in 1..level {
+            bp = bp.map(|bp| bp.wrapping_sub(2) & mask(16));
+            let entry = load(&written, absolute(bp));
+            push(entry, &mut sp, &mut written, &mut order);
+            push(frame_temp, &mut sp, &mut written, &mut order);
+        }
+        bp = frame_temp;
+        sp = sp.map(|sp| sp.wrapping_sub(u128::from(alloc)) & mask(16));
+        let bounded = |value: Scalar| value.map(|value| value & mask(16));
+        for (at, bits, value) in order {
+            self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
+        }
+        let register = |root: &str| RegisterSlice {
+            root: root.into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        self.stage_register(staged, effect, &register("bp"), bounded(bp), false)?;
+        self.stage_register(staged, effect, &register("sp"), bounded(sp), false)?;
         Ok(())
     }
 }

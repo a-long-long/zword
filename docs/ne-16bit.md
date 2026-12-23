@@ -120,12 +120,17 @@ report the CS-pop reason as an explicit bounded boundary. Under profile 86
 segment word and reports the FLAGS pop as a bounded boundary (earlier
 profiles keep it opaque).
 
+`enter` with a nonzero nesting level is exact under profile 86: a single
+`Effect::X86Enter` encapsulates the ordered display-chain stack writes so the
+SSA state has no conflicting writes; older profiles keep the bounded partial
+boundary. `jmp far m16:16` and `call far m16:16` are likewise modeled under
+profile 86: the pointer's segment word defines `cs_base`, and the target is
+the 32-bit linear `cs_base + offset` computed from the two pointer words. A
+far call stays partial because pushing its return `CS:IP` is not modeled.
+
 Left unsupported, each as an explicit opaque effect: far transfers without a
-relocation record, indirect far transfers, `repne` on non-compare string
-operations, x87, and any instruction that uses a 32-bit register or 32-bit
-addressing. `enter` with a nonzero nesting level is bounded partial: the
-display-chain pushes need several stack writes, which a single memory write
-cannot express.
+relocation record, `repne` on non-compare string operations, x87, and any
+instruction that uses a 32-bit register or 32-bit addressing.
 
 ## References
 

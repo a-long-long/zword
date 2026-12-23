@@ -3393,6 +3393,20 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.push(Variable::Flags);
             }
         }
+        Effect::X86Enter { level, .. } => {
+            if !(*level >= 1 && *level <= 31) {
+                return Err(Stop::Malformed);
+            }
+            reads.insert(register("sp"));
+            reads.insert(register("bp"));
+            reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            reads.insert(Variable::Memory);
+            writes.push(register("bp"));
+            writes.push(register("sp"));
+            writes.push(Variable::Memory);
+        }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {
                 reads.insert(register("rax"));

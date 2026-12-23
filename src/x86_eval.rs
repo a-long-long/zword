@@ -83,6 +83,30 @@ impl Machine {
         self.registers.get(root).copied().unwrap_or(0)
     }
 
+    /// 16-bit ENTER with a nonzero nesting level. Stack offsets are used as
+    /// flat addresses; display-chain reads observe earlier pushes.
+    pub fn enter(&mut self, alloc: u16, level: u8) {
+        assert!((1..=31).contains(&level), "enter nesting level");
+        let m16 = mask(16);
+        let mut bp = self.register("bp") & m16;
+        let mut sp = self.register("sp") & m16;
+        self.store(sp.wrapping_sub(2), 16, bp);
+        sp = sp.wrapping_sub(2) & m16;
+        let frame_temp = sp;
+        for _ in 1..level {
+            bp = bp.wrapping_sub(2) & m16;
+            let entry = self.load(bp, 16);
+            self.store(sp.wrapping_sub(2), 16, entry);
+            sp = sp.wrapping_sub(2) & m16;
+            self.store(sp.wrapping_sub(2), 16, frame_temp);
+            sp = sp.wrapping_sub(2) & m16;
+        }
+        bp = frame_temp;
+        sp = sp.wrapping_sub(u64::from(alloc)) & m16;
+        self.registers.insert("bp".to_owned(), bp);
+        self.registers.insert("sp".to_owned(), sp);
+    }
+
     pub fn load(&self, address: u64, bits: u16) -> u64 {
         (0..u64::from(bits / 8)).fold(0, |value, index| {
             let byte = self
@@ -435,6 +459,7 @@ impl Machine {
                 repeat,
                 registers,
             } => self.string(after, *op, *element_bits, *repeat, registers),
+            Effect::X86Enter { alloc, level } => after.enter(*alloc, *level),
             other => panic!("effect is not evaluated: {other:?}"),
         }
     }
