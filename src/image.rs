@@ -364,6 +364,7 @@ pub struct Image {
     go_call_index: GoCallIndex,
     pe_import_index: PeImportCache,
     ne_relocations: NeRelocationCache,
+    ne_fixups: NeFixupCache,
     xbe_kernel_imports: Vec<xbe::XbeKernelImport>,
     /// Entry points of a raw 68000-family image besides its entry: exception
     /// vectors that name code, and addresses the user gave.
@@ -535,6 +536,8 @@ pub(crate) type PeImportCache = OnceLock<Result<Option<Arc<PeImportIndex>>, Stri
 /// linearized address each one patches.
 pub(crate) type NeRelocationCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
+pub(crate) type NeFixupCache =
+    OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeFixup>>>, String>>;
 pub(crate) type ArmModeCache = OnceLock<Result<Arc<ArmModeIndex>, String>>;
 
 /// What the metadata of a PE32 (i386) image says about its calls: the
@@ -1195,6 +1198,7 @@ impl Image {
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
+            ne_fixups: OnceLock::new(),
             xbe_kernel_imports,
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -1319,6 +1323,7 @@ impl Image {
                 go_call_index: OnceLock::new(),
                 pe_import_index: OnceLock::new(),
                 ne_relocations: OnceLock::new(),
+            ne_fixups: OnceLock::new(),
                 xbe_kernel_imports: Vec::new(),
                 vector_entries: Vec::new(),
                 macho_slice: Some(range),
@@ -1414,6 +1419,7 @@ impl Image {
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
+            ne_fixups: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -1485,6 +1491,7 @@ impl Image {
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
+            ne_fixups: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: view.entries.iter().map(|entry| entry.address).collect(),
             macho_slice: None,
@@ -1705,6 +1712,7 @@ impl Image {
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
+            ne_fixups: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -3364,6 +3372,40 @@ impl Image {
         let module =
             crate::ne::parse_ne(&mut source, offset).map_err(|error| format!("{error:#}"))?;
         let map = crate::ne::read_ne_relocations(&mut source, &module)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(Some(Arc::new(map)))
+    }
+
+    /// The relocated places of every NE relocation record — code and data,
+    /// far pointers and other fixups — by their linearized patch address.
+    /// `None` for any other format.
+    pub(crate) fn ne_fixup_index(
+        &self,
+    ) -> Result<Option<&BTreeMap<u64, crate::ne::NeFixup>>, &str> {
+        self.ne_fixups
+            .get_or_init(|| self.open_ne_fixups())
+            .as_ref()
+            .map(|index| index.as_deref())
+            .map_err(String::as_str)
+    }
+
+    fn open_ne_fixups(
+        &self,
+    ) -> Result<Option<Arc<BTreeMap<u64, crate::ne::NeFixup>>>, String> {
+        if self.info.format != "ne" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| "image file lock poisoned".to_owned())?;
+        let mut source = file.try_clone().map_err(|error| format!("{error:#}"))?;
+        let offset = crate::ne::probe(&mut source)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| "the NE image has no NE header".to_owned())?;
+        let module =
+            crate::ne::parse_ne(&mut source, offset).map_err(|error| format!("{error:#}"))?;
+        let map = crate::ne::read_ne_fixups(&mut source, &module)
             .map_err(|error| format!("{error:#}"))?;
         Ok(Some(Arc::new(map)))
     }

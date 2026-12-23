@@ -233,8 +233,12 @@ pub mod evidence {
     /// The relocation row is observed; that the target starts a function is
     /// inferred.
     pub const NE_FAR_CALL: u32 = 1 << 26;
+    /// A relocated far pointer in an NE callback / procedure-instance table
+    /// points at this entry, and executable code loads the table into a
+    /// register before an indirect far transfer. Inferred.
+    pub const NE_CALLBACK: u32 = 1 << 27;
 
-    pub(super) const NAMES: [(u32, &str); 27] = [
+    pub(super) const NAMES: [(u32, &str); 28] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -262,6 +266,7 @@ pub mod evidence {
         (ARM32_LITERAL_POOL, "arm32_literal_pool"),
         (NE_ENTRY_TABLE, "ne_entry_table"),
         (NE_FAR_CALL, "ne_far_call"),
+        (NE_CALLBACK, "ne_callback"),
     ];
 }
 
@@ -1263,6 +1268,7 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             CandidateEvidence::LiteralBranch { .. } => bits |= evidence::LITERAL_BRANCH,
             CandidateEvidence::Arm32LiteralPool { .. } => bits |= evidence::ARM32_LITERAL_POOL,
             CandidateEvidence::NeFarCall { .. } => bits |= evidence::NE_FAR_CALL,
+            CandidateEvidence::NeCallback { .. } => bits |= evidence::NE_CALLBACK,
             CandidateEvidence::MachoObjcTailStub { .. } => {
                 bits |= evidence::TAIL_JUMP | evidence::IMPORT_THUNK;
             }
@@ -2016,6 +2022,31 @@ fn build_index(
                 warnings.push(format!("NE entry and name tables were not read: {error:#}"));
             }
         }
+        // Callback procedures found in NE far-pointer tables get an
+        // inferred name when no export names the same entry.
+        for candidate in &discovery.candidates {
+            if !candidate
+                .evidence
+                .iter()
+                .any(|evidence| matches!(evidence, CandidateEvidence::NeCallback { .. }))
+            {
+                continue;
+            }
+            let address = candidate.address;
+            if names
+                .iter()
+                .any(|entry| entry.kind == NameKind::Function && entry.address == address)
+            {
+                continue;
+            }
+            names.push(PendingName {
+                name: format!("ne_callback_{:x}_{:x}", address >> 16, address & 0xffff),
+                detail: None,
+                inferred_from: Some("inferred; NE callback far pointer table".to_owned()),
+                address,
+                kind: NameKind::Function,
+            });
+        }
         // NE imports are far-pointer relocation records rather than a
         // slot-based IAT. Name each import slot so module/ordinal imports are
         // available from `FunctionIndex::import_at` just like PE's IAT.
@@ -2041,6 +2072,39 @@ fn build_index(
                 names.push(PendingName {
                     name: import_name,
                     detail: bounded_name(&library),
+                    inferred_from: None,
+                    address: *slot,
+                    kind: NameKind::Import,
+                });
+            }
+        }
+        // Selector, offset and low-byte fixup records also name imported
+        // module/ordinal slots; name them when no far-pointer slot exists.
+        if let Ok(Some(fixups)) = image.ne_fixup_index() {
+            for (slot, fixup) in fixups {
+                if import_slots.contains_key(slot) {
+                    continue;
+                }
+                let crate::ne::NeFixupTarget::Import {
+                    library,
+                    name,
+                    ordinal,
+                } = &fixup.target
+                else {
+                    continue;
+                };
+                let import_name = match (name, ordinal) {
+                    (Some(name), _) => bounded_name(name),
+                    (None, Some(ordinal)) => Some(format!("ordinal#{ordinal}")),
+                    (None, None) => None,
+                };
+                let Some(import_name) = import_name else {
+                    continue;
+                };
+                import_slots.entry(*slot).or_insert(names.len());
+                names.push(PendingName {
+                    name: import_name,
+                    detail: bounded_name(library),
                     inferred_from: None,
                     address: *slot,
                     kind: NameKind::Import,

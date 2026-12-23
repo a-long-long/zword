@@ -17,6 +17,7 @@ use crate::{
         InstructionRecord, InstructionSet,
     },
     discovery::DiscoveryStatus,
+    image::Image,
     ir::decode_hex,
     pe_import_calls,
     store::{
@@ -624,6 +625,7 @@ fn build_with_limits(
     let mut rows = Vec::new();
     let mut graphs = Vec::new();
     let mut data = include_data.then(DataDetector::default);
+    let mut ne_image: Option<Option<Image>> = None;
     for pin in pins {
         if graphs.len() == limits.graphs {
             coverage.budget_limited = true;
@@ -656,6 +658,16 @@ fn build_with_limits(
             coverage.budget_limited = true;
             break;
         }
+        let ne_image_ref = if graph.format == crate::ne::FORMAT {
+            ne_image
+                .get_or_insert_with(|| {
+                    let path = crate::store::open_snapshot(root, binary_id).ok()?;
+                    Image::open(&path).ok()
+                })
+                .as_ref()
+        } else {
+            None
+        };
         let start = rows.len();
         let mut indirect = 0;
         let mut resolved_tables = 0;
@@ -737,6 +749,30 @@ fn build_with_limits(
                         }
                         rows.extend(table_rows);
                         resolved_tables += 1;
+                    } else if let Some((row, is_import)) = ne_image_ref.and_then(|image| {
+                        ne_far_reference(
+                            image,
+                            block,
+                            index,
+                            instruction,
+                            isa,
+                            match instruction.flow.as_str() {
+                                "indirect_call" => FlowControl::IndirectCall,
+                                _ => FlowControl::IndirectBranch,
+                            },
+                            graph_index,
+                        )
+                    }) {
+                        if runs.received + rows.len() == limits.references {
+                            coverage.budget_limited = true;
+                            break;
+                        }
+                        rows.push(row);
+                        if is_import {
+                            annotated_imports += 1;
+                        } else {
+                            resolved_tables += 1;
+                        }
                     } else if let Some(row) = import_reference(
                         &graph.format,
                         &graph.blocks,
@@ -977,6 +1013,72 @@ fn import_reference(
     })
 }
 
+/// Resolve an NE indirect far transfer (`FF /3` CALL m16:16, `FF /5` JMP
+/// m16:16) through its relocated far-pointer slot. Returns `(row, is_import)`
+/// so imports can be counted separately from resolved indirect sites.
+fn ne_far_reference(
+    image: &Image,
+    block: &Block,
+    index: usize,
+    record: &InstructionRecord,
+    isa: InstructionSet,
+    flow: FlowControl,
+    graph: u32,
+) -> Option<(Row, bool)> {
+    let (_, bytes) = decode_source(record, isa, flow)?;
+    let size = usize::try_from(record.size).ok()?;
+    let operand = crate::ne_far_refs::indirect_far_operand(&bytes[..size])?;
+    let mut regs = [None; 8];
+    if let Some(previous) = index.checked_sub(1).and_then(|at| block.instructions.get(at)) {
+        let mut buffer = [0u8; 15];
+        let previous_bytes = crate::ir::decode_hex_into(&previous.bytes, &mut buffer)?;
+        if let Some(load) = crate::ne_far_refs::constant_load(&buffer[..previous_bytes]) {
+            regs[usize::from(load.register)] = Some(load.value);
+        }
+    }
+    let disp16 = operand.effective_disp(&regs)?;
+    let slots = crate::ne_far_refs::far_pointer_slots(image);
+    let (slot, target) = crate::ne_far_refs::resolve_static_slot(image, &slots, disp16)?;
+    let (kind, destination, is_import) = match target {
+        crate::ne::NeRelocation::Import { .. } => {
+            let annotation = record.pe_import.as_ref()?;
+            if annotation.use_site.slot_address != slot {
+                return None;
+            }
+            (
+                if operand.is_call {
+                    ReferenceKind::ImportCall
+                } else {
+                    ReferenceKind::ImportJump
+                },
+                slot,
+                true,
+            )
+        }
+        crate::ne::NeRelocation::Internal { address } => (
+            if operand.is_call {
+                ReferenceKind::Call
+            } else {
+                ReferenceKind::Jump
+            },
+            *address,
+            false,
+        ),
+    };
+    Some((
+        Row {
+            target: destination,
+            source: record.address,
+            graph,
+            kind,
+            size: operand.length,
+            bytes,
+            has_setup: false,
+        },
+        is_import,
+    ))
+}
+
 fn reference(
     record: &InstructionRecord,
     isa: InstructionSet,
@@ -985,8 +1087,20 @@ fn reference(
     graph: u32,
 ) -> Option<Row> {
     let (decoded, bytes) = decode_source(record, isa, flow)?;
-    let target = decoded.direct_target(record.address)?;
-    if kind != ReferenceKind::Call && !record.successors.contains(&target) {
+    let ne_direct_far = isa == InstructionSet::X86_16
+        && matches!(kind, ReferenceKind::Call | ReferenceKind::Jump)
+        && matches!(bytes[0], 0x9a | 0xea);
+    let target = match decoded.direct_target(record.address) {
+        Some(target) => target,
+        // An NE direct far transfer (`9a`/`ea`) patches an inline 16:16
+        // pointer; the relocation annotation names its internal target.
+        None if ne_direct_far => record.pe_import.as_ref()?.target.slot_address,
+        None => return None,
+    };
+    if kind != ReferenceKind::Call
+        && !ne_direct_far
+        && !record.successors.contains(&target)
+    {
         return None;
     }
     Some(Row {

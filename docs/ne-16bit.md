@@ -32,24 +32,30 @@ no target, and a fall-through that leaves a window ends the block.
   for it. The image opens only when the segment table and every segment fit
   in the file; otherwise `inspect` reports it unsupported and `sweep`
   refuses it with the reason.
-- The relocation records that follow each code **or data** segment. Only
-  records that patch a 16:16 far pointer (source type 3) are named. Each
-  resolves to an internal place (a fixed segment and offset, or a movable
-  segment's entry through the entry table) or to an import (a module name and
-  the function's name or ordinal). A non-additive record's chain of patched
-  places is followed until `0xFFFF`, a link outside the segment, or a place
-  patched already; a first place past the segment's stored bytes is refused.
-  Internal targets outside every declared segment are dropped. A far pointer
-  patched into a **code** segment seeds an inferred function start in
-  discovery (`ne_far_call` evidence; new sweep plans carry the v190 discovery
-  marker). A far pointer patched into a **data** segment is ordinarily a data
-  address reported by `xrefs`, but when code performs an indirect far transfer
-  (`FF /3` CALL m16:16 or `FF /5` JMP m16:16 through a static `[disp16]`
-  operand) that resolves to the slot, its internal target also seeds a
-  function and creates a call/jump edge. Import slots are named in the
-  function index (`import_at`), using the imported name or `ordinal#N` with
-  the library as detail. Selector, offset and low-byte records,
-  operating-system fixups and 32-bit forms are not named yet.
+- The relocation records that follow each code **or data** segment. Every
+  source type is named as a bounded fixup: `Offset8` (0), `Selector16` (2),
+  `Pointer32` (3, a 16:16 far pointer), `Offset16` (5), `Pointer48` (11),
+  `Offset32` (13), and 80x87 operating-system fixups. `inspect` reports how
+  many patched places of each kind were read (`fixup_counts`). A record
+  resolves to an internal place (a fixed segment and offset, a segment
+  selector, or a movable segment's entry through the entry table), to an
+  import (a module name and the function's name or ordinal, or a module
+  selector), or to an OS-fixup reference. A non-additive record's chain of
+  patched places is followed until `0xFFFF`, a link outside the segment, or a
+  place patched already; `Offset8` and OS fixups do not chain. Internal
+  targets outside every declared segment are dropped. A far pointer patched
+  into a **code** segment seeds an inferred function start in discovery
+  (`ne_far_call` evidence; new sweep plans carry the v190 discovery marker).
+  A far pointer patched into a **data** segment is ordinarily a data address
+  reported by `xrefs`, but when executable code loads its address into a
+  register and performs an indirect far transfer (`FF /3` CALL m16:16 or
+  `FF /5` JMP m16:16) through it, its internal target also seeds a function
+  and creates a call/jump edge. A contiguous 4-byte-stride table of far
+  pointers referenced that way is recognized as a Win16 callback /
+  procedure-instance table (`ne_callback` evidence, `ne_callback_S_O`
+  inferred names). Import slots — from far-pointer, selector, offset and
+  low-byte records — are named in the function index (`import_at`), using the
+  imported name or `ordinal#N` with the library as detail.
 - The entry table, the resident name table and the non-resident name table.
   Ordinals with an entry become function names (`ordinal -> address`) in the
   function index, so `find_function`, `function_at` and `decompile` accept an
@@ -140,9 +146,18 @@ profiles keep it opaque).
 `Effect::X86Enter` encapsulates the ordered display-chain stack writes so the
 SSA state has no conflicting writes; older profiles keep the bounded partial
 boundary. `jmp far m16:16` and `call far m16:16` are likewise modeled under
-profile 86: the pointer's segment word defines `cs_base`, and the target is
-the 32-bit linear `cs_base + offset` computed from the two pointer words. A
-far call stays partial because pushing its return `CS:IP` is not modeled.
+profile 86 for every addressing form, including register-indexed `[bx]`,
+`[si]`, `[di]` and `[bp+disp]`: the pointer's segment word defines `cs_base`,
+and the target is the 32-bit linear `cs_base + offset` computed from the two
+pointer words. A far call stays partial because pushing its return `CS:IP` is
+not modeled.
+
+A far pointer stored in a data table is either one 32-bit relocated field or
+an adjacent pair of `Offset16` + `Selector16` records; both forms are
+reconstructed into relocated far-pointer slots. For an indirect far transfer
+through a register, the slot is resolved only when an immediately preceding
+`mov r16, imm16` or `lea r16, [disp16]` gives the base/index a constant; no
+target is guessed from arbitrary register values.
 
 Left unsupported, each as an explicit opaque effect: far transfers without a
 relocation record, `repne` on non-compare string operations, x87, and any
@@ -154,14 +169,18 @@ The quick reference index (`zword xrefs`) records near calls and jumps in
 their windows and, for each internal far pointer a relocation record
 patches — whether the patched place is in a code or a data segment — a
 `data_address` reference from the patched place to the target, attributed
-to no function. It also records `call`/`jump` edges from direct far transfers
+to no function, including selector, offset and low-byte fixups whose target
+is internal. It also records `call`/`jump` edges from direct far transfers
 (`9a`/`ea`) and from indirect far transfers (`FF /3`, `FF /5`) through a
-relocated slot, plus `indirect_call_slot`/`indirect_jump_slot` references
-from an indirect transfer to the slot it reads. An unreferenced data-segment
-far pointer therefore appears only as a data reference and never as a
-function start. Other 16-bit memory displacements and immediates are segment
-offsets and are not matched to addresses. The persisted reference index
-(`xref-build`) has no NE-specific rows.
+relocated slot or a constant-loaded register, plus
+`indirect_call_slot`/`indirect_jump_slot` references from an indirect
+transfer to the slot it reads. An unreferenced data-segment far pointer
+therefore appears only as a data reference and never as a function start.
+Other 16-bit memory displacements and immediates are segment offsets and are
+not matched to addresses. The persisted reference index (`xref-build`) also
+records NE direct far transfers and resolved indirect far transfers, with
+`import_call`/`import_jump` rows for import slots and `call`/`jump` rows for
+internal targets.
 
 ## Usage
 
@@ -182,13 +201,14 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 ## Known limitations
 
 - Internal 16:16 far-pointer relocations patched into a code segment seed
-  discovery, as do data-segment slots reached by a static indirect far
-  transfer. Other data-segment far pointers are read and reported only as
-  data references, never as function starts. Imports keep their relocation
-  names and do not create local function starts; an import call through a
-  patched pointer is still `partial` at the call boundary. An indirect far
-  transfer through a register-indexed operand (`call far [bx]`) is not
-  resolved statically.
+  discovery, as do data-segment slots reached by an indirect far transfer
+  through a static displacement or a constant-loaded register, and internal
+  targets of callback / procedure-instance pointer tables. Other
+  data-segment far pointers are read and reported only as data references,
+  never as function starts. Imports keep their relocation names and do not
+  create local function starts; an import call through a patched pointer is
+  still `partial` at the call boundary. An indirect far transfer through a
+  register whose value is not a nearby constant is not resolved statically.
 - A function ending in `retf` is exact under profile 86: the return and its
   cleanup are modeled, and the popped segment word defines `cs_base`. Earlier
   profiles keep the `partial` return with its explicit CS-pop boundary.

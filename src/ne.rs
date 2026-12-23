@@ -86,6 +86,7 @@ pub struct NeMetadata {
     pub export_count: usize,
     pub exports: Vec<NeExport>,
     pub imports: Vec<NeImport>,
+    pub fixup_counts: NeFixupCounts,
     pub resource_table: Option<NeResourceTable>,
     pub warnings: Vec<String>,
 }
@@ -103,8 +104,22 @@ pub struct NeInspection {
     pub exports: Vec<NeExport>,
     pub imports: Vec<NeImport>,
     pub import_count: usize,
+    pub fixup_counts: NeFixupCounts,
     pub resource_table: Option<NeResourceTable>,
     pub warnings: Vec<String>,
+}
+
+/// How many patched places of each NE relocation form were named.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NeFixupCounts {
+    pub far_pointer: usize,
+    pub selector: usize,
+    pub offset: usize,
+    pub low_byte: usize,
+    pub wide: usize,
+    pub os_fixup: usize,
+    pub other: usize,
 }
 
 impl NeInspection {
@@ -119,6 +134,7 @@ impl NeInspection {
             exports: Vec::new(),
             imports: Vec::new(),
             import_count: 0,
+            fixup_counts: NeFixupCounts::default(),
             resource_table: None,
             warnings: vec![error],
         }
@@ -523,8 +539,82 @@ pub const MAX_RELOCATION_FILE_BYTES: u64 = 64 << 20;
 const MAX_ENTRY_ORDINALS: usize = 0xffff;
 /// The source type of a record that patches a 16:16 far pointer. Selector
 /// (2), offset (5), low-byte (0) and 32-bit forms patch something else and
-/// are not named by this pass.
+/// are named by the fixup pass instead.
 const SOURCE_FAR_POINTER: u8 = 3;
+
+/// What an NE relocation record patches in the image (byte 0 & 0x7f).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeFixupSource {
+    /// `Offset8` (0): the low byte of a target.
+    LowByte,
+    /// `Selector16` (2): a 16-bit segment selector (or real-mode paragraph).
+    Selector16,
+    /// `Pointer32` (3): a 16:16 far pointer (16-bit segment + 16-bit offset).
+    FarPointer32,
+    /// `Offset16` (5): a 16-bit offset within a segment.
+    Offset16,
+    /// `Pointer48` (11): a 16:32 far pointer.
+    FarPointer48,
+    /// `Offset32` (13): a 32-bit offset within a segment.
+    Offset32,
+    /// Any other source type, kept as a bounded observation.
+    Other(u8),
+}
+
+impl NeFixupSource {
+    fn from_byte(byte: u8) -> Self {
+        match byte {
+            0 => Self::LowByte,
+            2 => Self::Selector16,
+            3 => Self::FarPointer32,
+            5 => Self::Offset16,
+            11 => Self::FarPointer48,
+            13 => Self::Offset32,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Width in bytes of the field this source patches.
+    pub(crate) fn width(self) -> u8 {
+        match self {
+            Self::LowByte => 1,
+            Self::Selector16 | Self::Offset16 => 2,
+            Self::FarPointer32 | Self::Offset32 => 4,
+            Self::FarPointer48 => 6,
+            Self::Other(_) => 1,
+        }
+    }
+}
+
+/// What an NE relocation record refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeFixupTarget {
+    /// An internal linearized address (`segment << 16 | offset`).
+    Internal { address: u64 },
+    /// A 16-bit selector naming an internal segment.
+    Segment { segment: u8 },
+    /// An import from another module: its library and name or ordinal.
+    Import {
+        library: String,
+        name: Option<String>,
+        ordinal: Option<u16>,
+    },
+    /// A 16-bit selector naming an imported module.
+    ModuleSelector { library: String },
+    /// An 80x87 emulation fixup sequence, identified by its reference word.
+    OsFixup { reference: u16 },
+    /// A target this pass does not name.
+    Other,
+}
+
+/// One relocated place of a non-far-pointer NE relocation record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeFixup {
+    pub source: NeFixupSource,
+    pub target: NeFixupTarget,
+    /// Width in bytes of the patched field.
+    pub size: u8,
+}
 
 /// The end of the part of the file the relocation pass reads: the name and
 /// entry tables (16-bit offsets from the NE header, plus one length-prefixed
@@ -663,6 +753,188 @@ pub fn read_ne_relocations_from_bytes(
         }
     }
     Ok(map)
+}
+
+/// Read every relocation record of an NE module — code and data — as bounded
+/// fixups keyed by the linearized address of each patched place. Unlike
+/// [`read_ne_relocations`], this names selector, offset, low-byte, wide and
+/// OS-fixup records in addition to 16:16 far pointers.
+pub fn read_ne_fixups(
+    source: &mut (impl Read + Seek),
+    module: &NeModule,
+) -> Result<BTreeMap<u64, NeFixup>> {
+    let length = source.seek(SeekFrom::End(0))?;
+    let needed = relocation_bytes_needed(module).min(length);
+    ensure!(
+        needed <= MAX_RELOCATION_FILE_BYTES,
+        "the NE relocation tables extend {needed} bytes into the file, past the {MAX_RELOCATION_FILE_BYTES}-byte read bound"
+    );
+    source.seek(SeekFrom::Start(0))?;
+    let mut file = vec![0u8; usize::try_from(needed).context("file too large")?];
+    source.read_exact(&mut file)?;
+    read_ne_fixups_from_bytes(&file, module)
+}
+
+/// [`read_ne_fixups`] over bytes already read from the file.
+pub fn read_ne_fixups_from_bytes(
+    file: &[u8],
+    module: &NeModule,
+) -> Result<BTreeMap<u64, NeFixup>> {
+    let header = &module.header;
+    let ne = usize::try_from(module.ne_offset).context("NE offset too large")?;
+    let entry_points = entry_table_points(file, ne, header);
+    let module_names = module_reference_names(file, ne, header);
+
+    let mut map = BTreeMap::new();
+    let mut records = 0_usize;
+    for segment in &module.segments {
+        if !segment.has_relocations() || segment.sector == 0 {
+            continue;
+        }
+        let Ok(data_at) = usize::try_from(segment.file_offset(header.alignment_shift)) else {
+            continue;
+        };
+        let data_len = segment.file_size() as usize;
+        let Some(count_at) = data_at.checked_add(data_len) else {
+            continue;
+        };
+        let Some(count) = read_u16_at(file, count_at) else {
+            continue;
+        };
+        let mut at = count_at + 2;
+        for _ in 0..count {
+            let Some(record) = read_slice(file, at, 8) else {
+                break;
+            };
+            at += 8;
+            records += 1;
+            ensure!(
+                records <= MAX_RELOCATION_RECORDS,
+                "the NE module has more than {MAX_RELOCATION_RECORDS} relocation records"
+            );
+            let source = NeFixupSource::from_byte(record[0] & 0x7f);
+            let reloc_type = record[1] & 0x03;
+            let additive = record[1] & 0x04 != 0;
+            let place_offset = u16::from_le_bytes([record[2], record[3]]);
+            let size = if reloc_type == 3 { 1 } else { source.width() };
+            if usize::from(place_offset) + usize::from(size) > data_len {
+                continue;
+            }
+            let Some(target) = resolve_fixup_target(
+                file,
+                ne,
+                module,
+                &entry_points,
+                &module_names,
+                source,
+                reloc_type,
+                record,
+            ) else {
+                continue;
+            };
+            let fixup = NeFixup { source, target, size };
+            let mut place = place_offset;
+            loop {
+                let address = segment.address() | u64::from(place);
+                if map.contains_key(&address) {
+                    break;
+                }
+                map.insert(address, fixup.clone());
+                ensure!(
+                    map.len() <= MAX_RELOCATION_PLACES,
+                    "the NE relocation chains patch more than {MAX_RELOCATION_PLACES} places"
+                );
+                // Low-byte patches cannot chain, and an additive record names
+                // only the one place it patches.
+                if additive || source == NeFixupSource::LowByte || reloc_type == 3 {
+                    break;
+                }
+                let Some(link) = read_u16_at(file, data_at + usize::from(place)) else {
+                    break;
+                };
+                if link == 0xFFFF
+                    || usize::from(link) + usize::from(size) > data_len
+                {
+                    break;
+                }
+                place = link;
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Resolve one relocation record's target as a bounded fixup observation.
+fn resolve_fixup_target(
+    file: &[u8],
+    ne: usize,
+    module: &NeModule,
+    entry_points: &[Option<u64>],
+    module_names: &[String],
+    source: NeFixupSource,
+    reloc_type: u8,
+    record: &[u8],
+) -> Option<NeFixupTarget> {
+    let header = &module.header;
+    let ordinal = u16::from_le_bytes([record[6], record[7]]);
+    match reloc_type {
+        // An operating-system fixup is an 80x87 emulation patch, not a
+        // segment/offset or import reference.
+        3 => Some(NeFixupTarget::OsFixup {
+            reference: u16::from_le_bytes([record[4], record[5]]),
+        }),
+        // An internal reference: a segment selector, or a linearized address.
+        0 => {
+            if source == NeFixupSource::Selector16 {
+                let segment = record[4];
+                if segment == 0xff {
+                    return None;
+                }
+                module.segment_at((u64::from(segment)) << 16)?;
+                return Some(NeFixupTarget::Segment { segment });
+            }
+            let address = if record[4] == 0xff {
+                entry_points
+                    .get(usize::from(ordinal).checked_sub(1)?)
+                    .copied()
+                    .flatten()?
+            } else {
+                (u64::from(record[4]) << 16) | u64::from(ordinal)
+            };
+            module.segment_at(address)?;
+            Some(NeFixupTarget::Internal { address })
+        }
+        // An import by ordinal or by name from another module.
+        1 | 2 => {
+            let index = usize::from(u16::from_le_bytes([record[4], record[5]]));
+            let library = module_names
+                .get(index.checked_sub(1)?)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("module_{index}"));
+            if source == NeFixupSource::Selector16 {
+                return Some(NeFixupTarget::ModuleSelector { library });
+            }
+            if reloc_type == 2 {
+                let name = read_pascal(
+                    file,
+                    ne + usize::from(header.imported_names_table_offset) + usize::from(ordinal),
+                );
+                Some(NeFixupTarget::Import {
+                    library,
+                    name: name.filter(|name| !name.is_empty()),
+                    ordinal: None,
+                })
+            } else {
+                Some(NeFixupTarget::Import {
+                    library,
+                    name: None,
+                    ordinal: Some(ordinal),
+                })
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Resolve one relocation record's target, or `None` when it is not a far
@@ -849,6 +1121,7 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
                 export_count: 0,
                 exports: Vec::new(),
                 imports: Vec::new(),
+                fixup_counts: NeFixupCounts::default(),
                 resource_table: None,
                 warnings: vec!["the NE header offset does not fit in memory".to_owned()],
             };
@@ -870,26 +1143,39 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
     }
     let export_count = exports.len();
 
-    let imports = match read_ne_relocations_from_bytes(file, module) {
-        Ok(relocations) => relocations
-            .into_iter()
-            .filter_map(|(patch_address, target)| match target {
-                NeRelocation::Import {
+    let (imports, fixup_counts) = match read_ne_fixups_from_bytes(file, module) {
+        Ok(fixups) => {
+            let mut counts = NeFixupCounts::default();
+            let mut imports = Vec::new();
+            for (patch_address, fixup) in fixups {
+                match (&fixup.source, &fixup.target) {
+                    (_, NeFixupTarget::OsFixup { .. }) => counts.os_fixup += 1,
+                    (NeFixupSource::FarPointer32, _) => counts.far_pointer += 1,
+                    (NeFixupSource::Selector16, _) => counts.selector += 1,
+                    (NeFixupSource::Offset16, _) => counts.offset += 1,
+                    (NeFixupSource::LowByte, _) => counts.low_byte += 1,
+                    (NeFixupSource::FarPointer48 | NeFixupSource::Offset32, _) => counts.wide += 1,
+                    (NeFixupSource::Other(_), _) => counts.other += 1,
+                }
+                if let NeFixupTarget::Import {
                     library,
                     name,
                     ordinal,
-                } => Some(NeImport {
-                    patch_address,
-                    library,
-                    name,
-                    ordinal,
-                }),
-                NeRelocation::Internal { .. } => None,
-            })
-            .collect(),
+                } = fixup.target
+                {
+                    imports.push(NeImport {
+                        patch_address,
+                        library,
+                        name,
+                        ordinal,
+                    });
+                }
+            }
+            (imports, counts)
+        }
         Err(error) => {
             warnings.push(format!("NE relocation table: {error:#}"));
-            Vec::new()
+            (Vec::new(), NeFixupCounts::default())
         }
     };
     let resource_table = read_resource_summary(file, ne, &module.header, &mut warnings);
@@ -903,6 +1189,7 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
         export_count,
         exports,
         imports,
+        fixup_counts,
         resource_table,
         warnings,
     }
@@ -934,6 +1221,7 @@ fn ne_inspection(metadata: NeMetadata) -> NeInspection {
         export_count,
         exports,
         imports,
+        fixup_counts,
         resource_table,
         warnings,
     } = metadata;
@@ -947,6 +1235,7 @@ fn ne_inspection(metadata: NeMetadata) -> NeInspection {
         exports: exports.into_iter().take(INSPECT_EXPORT_ROWS).collect(),
         import_count: imports.len(),
         imports: imports.into_iter().take(INSPECT_IMPORT_ROWS).collect(),
+        fixup_counts,
         resource_table,
         warnings,
     }

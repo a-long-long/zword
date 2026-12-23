@@ -4480,17 +4480,17 @@ fn aarch64_slot_jump(block: &Block, index: usize) -> Option<pe_import_calls::PeI
 /// inline pointer sits at a patched place becomes a call to the record's
 /// target — an internal address, or an import the decompiler names.
 fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
-    let relocations = match image.ne_relocation_index() {
-        Ok(Some(relocations)) => relocations,
-        Ok(None) => return,
-        Err(error) => {
-            // Far calls and jumps stay unsupported in the lift; say why.
-            graph.warnings.push(format!(
-                "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
-            ));
-            return;
-        }
-    };
+    if let Err(error) = image.ne_relocation_index() {
+        // Far calls and jumps stay unsupported in the lift; say why.
+        graph.warnings.push(format!(
+            "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
+        ));
+        return;
+    }
+    let relocations = crate::ne_far_refs::far_pointer_slots(image);
+    if relocations.is_empty() {
+        return;
+    }
     for block in &mut graph.blocks {
         for record in &mut block.instructions {
             // A far call (`9a`) or far jump (`ea`) with its inline 4-byte
@@ -4507,20 +4507,33 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
         }
     }
     // An indirect far transfer (`FF /3` CALL m16:16, `FF /5` JMP m16:16)
-    // through a static `[disp16]` operand reads a relocated far pointer,
-    // typically from a data-segment pointer table. Resolve the slot through
-    // the module's segment layout so the decompiler names its import target.
+    // through a static `[disp16]` or a register loaded by an immediately
+    // preceding constant (`mov bx, imm16`, `lea bx, [disp16]`) reads a
+    // relocated far pointer, typically from a data-segment pointer table.
+    // Resolve the slot through the module's segment layout so the decompiler
+    // names its import target.
     for block in &mut graph.blocks {
+        let mut previous_load: Option<crate::ne_far_refs::ConstantLoad> = None;
         for record in &mut block.instructions {
             let mut buffer = [0u8; 15];
             let Some(bytes) = record_bytes(record, &mut buffer) else {
+                previous_load = None;
                 continue;
             };
-            let Some((disp16, _)) = crate::ne_far_refs::indirect_far_disp16(bytes) else {
+            let mut regs = [None; 8];
+            if let Some(load) = previous_load {
+                regs[usize::from(load.register)] = Some(load.value);
+            }
+            previous_load = crate::ne_far_refs::constant_load(bytes);
+            let Some(operand) = crate::ne_far_refs::indirect_far_operand(bytes) else {
+                continue;
+            };
+
+            let Some(disp16) = operand.effective_disp(&regs) else {
                 continue;
             };
             let Some((slot, target)) =
-                crate::ne_far_refs::resolve_static_slot(image, relocations, disp16)
+                crate::ne_far_refs::resolve_static_slot(image, &relocations, disp16)
             else {
                 continue;
             };

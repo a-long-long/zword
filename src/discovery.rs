@@ -290,6 +290,13 @@ pub enum CandidateEvidence {
     NeFarCall {
         patch_address: u64,
     },
+    /// An internal far pointer in an NE callback / procedure-instance table
+    /// at `slot` whose address is loaded into a register before an indirect
+    /// far transfer. The table slot is observed; that its target starts a
+    /// callback function is inferred.
+    NeCallback {
+        slot: u64,
+    },
     /// A function start the user defined for this binary
     /// (crate::function_definitions). Not observed and not inferred.
     UserDefinition,
@@ -1728,6 +1735,22 @@ fn discover_core(
             Err(error) => discovery
                 .warnings
                 .push(format!("NE far-call seeds were not read: {error}")),
+        }
+        // Win16 callback / procedure-instance tables hold internal far
+        // pointers loaded into a register before an indirect far transfer.
+        let callbacks = crate::ne_far_refs::callback_pointer_targets(&image);
+        if !callbacks.is_empty() {
+            let before = state.candidates.len();
+            for (slot, address) in callbacks {
+                state.candidate(
+                    address,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::NeCallback { slot },
+                );
+            }
+            if state.candidates.len() != before {
+                state.traverse();
+            }
         }
     }
 

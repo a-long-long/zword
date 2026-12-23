@@ -1267,3 +1267,256 @@ fn indirect_far_calls_through_a_data_pointer_table_record_call_edges() {
     assert_eq!(import.name, "ordinal#91");
     assert_eq!(import.detail.as_deref(), Some("KERNEL"));
 }
+
+/// Code loads `bx`/`si` with a far-pointer slot offset and then performs a
+/// register-indexed `call far [bx]` / `jmp far [si]`.
+pub(crate) fn register_far_module() -> Vec<u8> {
+    let mut one = vec![
+        0xbb, 0x08, 0x00, // mov bx, 0x0008 (KERNEL.91 import slot)
+        0xff, 0x1f, // call far [bx]
+        0x8d, 0x36, 0x04, 0x00, // lea si, [0x0004] (internal 1:0010 slot)
+        0xff, 0x2c, // jmp far [si]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 mov ax,1; retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![far(0, 0x04, 1, 0x0010), far(1, 0x08, 1, 91)],
+            ),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn register_indexed_indirect_far_transfers_resolve_and_annotate_imports() {
+    let file = register_far_module();
+    let image = open(&file).unwrap();
+    assert_eq!(
+        crate::ne_far_refs::indirect_far_referenced_slots(&image),
+        [0x2_0004, 0x2_0008].into_iter().collect()
+    );
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let import = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0003)
+        .expect("call far [bx]");
+    let transfer = import.pe_import.as_deref().expect("annotated import");
+    assert_eq!(transfer.use_site.slot_address, 0x2_0008);
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert_eq!(transfer.target.ordinal, Some(91));
+    let listing = decompiled(&graph);
+    assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
+    let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0009
+                && row.target == 0x1_0010
+                && row.kind == crate::quick_refs::RefKind::Jump
+        }),
+        "missing jump edge from jmp far [si]: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0003
+                && row.target == 0x2_0008
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing indirect slot xref: {rows:?}"
+    );
+}
+
+/// A data table of split `Offset16` + `Selector16` far pointers, plus a
+/// low-byte patch and an 80x87 OS fixup, referenced by `mov bx, 0x0004;
+/// call far [bx]`.
+pub(crate) fn split_fixup_table_module() -> Vec<u8> {
+    let mut one = vec![
+        0xbb, 0x04, 0x00, // mov bx, 0x0004
+        0xff, 0x1f, // call far [bx]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 callback
+    one.resize(0x18, 0x90);
+    one.extend_from_slice(&[0xb8, 0x02, 0x00, 0xcb]); // 1:0018 callback
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    // offset 0x0004 -> 1:0010, selector 1 at 0x0006
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x06, 0xffff);
+    // offset 0x0008 -> 1:0018, selector 1 at 0x000a
+    put16(&mut data_bytes, 0x08, 0xffff);
+    put16(&mut data_bytes, 0x0a, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![
+                    [5, 0, 0x04, 0x00, 1, 0, 0x10, 0], // Offset16 internal 1:0010
+                    [2, 0, 0x06, 0x00, 1, 0, 0, 0],    // Selector16 segment 1
+                    [5, 0, 0x08, 0x00, 1, 0, 0x18, 0], // Offset16 internal 1:0018
+                    [2, 0, 0x0a, 0x00, 1, 0, 0, 0],    // Selector16 segment 1
+                    [0, 0, 0x0c, 0x00, 1, 0, 0x01, 0], // Offset8 low byte
+                    [3, 3, 0x0e, 0x00, 0, 0, 0, 0],    // OS fixup
+                ],
+            ),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn split_offset_selector_relocations_reconstruct_callback_tables_and_fixup_counts() {
+    let file = split_fixup_table_module();
+    let image = open(&file).unwrap();
+    let inspection = read_ne_inspection(&mut Cursor::new(&file)).unwrap();
+    assert_eq!(inspection.fixup_counts.offset, 2);
+    assert_eq!(inspection.fixup_counts.selector, 2);
+    assert_eq!(inspection.fixup_counts.low_byte, 1);
+    assert_eq!(inspection.fixup_counts.os_fixup, 1);
+
+    let reconstructed = crate::ne_far_refs::reconstructed_far_pointers(&image);
+    assert_eq!(
+        reconstructed.get(&0x2_0004),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0010 })
+    );
+    assert_eq!(
+        reconstructed.get(&0x2_0008),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0018 })
+    );
+    let fixups = image.ne_fixup_index().unwrap().unwrap();
+    assert_eq!(
+        fixups.get(&0x2_000c).unwrap().source,
+        crate::ne::NeFixupSource::LowByte
+    );
+    assert_eq!(
+        fixups.get(&0x2_000e).unwrap().target,
+        crate::ne::NeFixupTarget::OsFixup { reference: 0 }
+    );
+
+    let callbacks = crate::ne_far_refs::callback_pointer_targets(&image);
+    assert_eq!(callbacks, vec![(0x2_0004, 0x1_0010), (0x2_0008, 0x1_0018)]);
+
+    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    for address in [0x1_0010, 0x1_0018] {
+        assert!(
+            discovery.candidates.iter().any(|candidate| {
+                candidate.address == address
+                    && candidate.evidence.iter().any(|item| matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::NeCallback { .. }
+                    ))
+            }),
+            "callback at {address:#x} was not seeded: {:?}",
+            discovery.candidates
+        );
+    }
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-split-fixups");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    assert!(
+        index
+            .at_entry(0x1_0010)
+            .is_some_and(|function| function.has_evidence(crate::function_index::evidence::NE_CALLBACK)),
+        "callback evidence missing from the function index"
+    );
+    let names: Vec<_> = (0..index.name_count())
+        .map(|ordinal| index.name(ordinal))
+        .collect();
+    assert!(
+        names.iter().any(|name| name.name == "ne_callback_1_10"),
+        "callback name missing: {names:?}"
+    );
+}
+
+#[test]
+fn persistent_xref_index_records_ne_control_and_import_rows() {
+    let file = register_far_module();
+    let mut path = std::env::temp_dir();
+    path.push(format!("zword-ne-xref-{}.exe", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let scratch = crate::strings::fixtures::Scratch::new("ne-xref-build");
+    let root = scratch.0.clone();
+    let binary = crate::store::snapshot_input(&path, &root, 4096)
+        .unwrap()
+        .binary_id;
+    let prepared = crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+        .unwrap();
+    while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
+        .unwrap()
+        .pending
+        != 0
+    {}
+    let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
+    let answer = crate::references::page(&root, &binary, &index.index_id, 0x2_0008, 0, 100)
+        .unwrap();
+    assert!(
+        answer.references.iter().any(|row| {
+            row.source == 0x1_0003
+                && row.kind == crate::references::ReferenceKind::ImportCall
+        }),
+        "missing NE import call row: {:?}",
+        answer.references
+    );
+    let internal = crate::references::page(&root, &binary, &index.index_id, 0x1_0010, 0, 100)
+        .unwrap();
+    assert!(
+        internal.references.iter().any(|row| {
+            row.source == 0x1_0009 && row.kind == crate::references::ReferenceKind::Jump
+        }),
+        "missing NE indirect jump row: {:?}",
+        internal.references
+    );
+    let _ = std::fs::remove_file(&path);
+
+    // Direct far transfers (`9a`/`ea`) also produce persistent call rows.
+    let file = entry_module();
+    std::fs::write(&path, &file).unwrap();
+    let binary = crate::store::snapshot_input(&path, &root, 4096)
+        .unwrap()
+        .binary_id;
+    let prepared = crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+        .unwrap();
+    while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
+        .unwrap()
+        .pending
+        != 0
+    {}
+    let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
+    let direct = crate::references::page(&root, &binary, &index.index_id, 0x2_0000, 0, 100)
+        .unwrap();
+    assert!(
+        direct.references.iter().any(|row| {
+            row.source == 0x1_000b && row.kind == crate::references::ReferenceKind::Call
+        }),
+        "missing NE direct far call row: {:?}",
+        direct.references
+    );
+    let _ = std::fs::remove_file(&path);
+}
