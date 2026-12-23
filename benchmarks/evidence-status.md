@@ -8,11 +8,55 @@ Zword analyzes native, managed, bytecode, firmware, and media artifacts through 
 | Android applications and DEX | Unranked | The same app version and method-body deliverable, verified bodyless definitions, complete and partial methods, semantics, and recovery. |
 | Apple applications, caches, and firmware | Unranked | Matched image or member selection, original-byte and answer checks, complete and partial coverage, and restart results. A known-entry answer does not qualify a whole image. |
 | Console executables and media | Unranked | Separate checks for catalog, extracted clear payload, executable analysis, encrypted or unsupported members, and saved code results. |
+| 16-bit NE modules | Unranked (functional evaluation only; the input is not redistributable) | The acquisition recipe and digests of the install disks, the per-module discovery and sweep counters, and the partial-reason census below. |
 
 A scored result must name a redistributable input and its terms; input digest; Zword commit, executable and archive digests; peer edition, version, command and supported route; host; cold or warm state; and equal deliverable. Report wall time, p95, CPU, peak RAM, retained bytes, tool calls and tokens where relevant. Include original-byte and independent answer checks, coverage denominators, explicit partial and failed states, and offline reopen after restart. Publish the per-case losses and exclusions alongside aggregate results. Until those receipts exist, implementation tests and historical diagnostics are not a public leaderboard.
 
 ## Partial reason census
 
-A `partial` answer is not one condition, so a total count cannot direct the next fix. Before changing an analysis rule, collect a census from a fixed, digest-named corpus. `sweep-export` writes four tab-separated fields per row — address, status suffix, base64 pseudocode and a JSON details object with `decompilation_artifact_id` (`../src/sweep/export.rs:1272-1293`) — but it does not carry `partial_reasons`. For each `partial` address, call `zword decompile <file-or-binary-id> 0xADDRESS --detail full` (`../docs/cli-reference.md:215`) or the MCP `decompile` with full detail, then count the answer's `partial_reasons` together with the binary ID, sweep version and semantic profile. Keep the export digest and one answer digest per address; record one line per reason and publish the per-case losses with the aggregate, as the method above requires. `../scripts/partial-reasons.py` implements this: `python scripts/partial-reasons.py <tsv> <target> --store DIR --output report.json`. It validates the four TSV fields, skips non-partial rows, calls `decompile --detail full` per partial address, and writes totals plus per-address reasons with the TSV digest.
+A `partial` answer is not one condition, so a total count cannot direct the next fix. Before changing an analysis rule, collect a census from a fixed, digest-named corpus. The reasons live in two places, and neither is a `partial_reasons` field of `decompile`:
+
+- The **per-function** reasons are stated inline in the pseudocode, as an opaque or bounded effect (`/* opaque memory: <reason> */`). `sweep-export` writes four tab-separated fields per row — address, status suffix, base64 pseudocode and a JSON details object with `decompilation_artifact_id` (`../src/sweep/export.rs:1272-1293`) — so counting them needs no further call: decode the base64 body and read the reasons off it.
+- The **index-level** reasons are what the function index states for the module: `unreached_executable_bytes` and the metadata warnings. `zword function-at <file-or-binary-id> <address>` reports them under `partial_reasons`.
+
+Keep the export digest and one answer digest per address; record one line per reason and publish the per-case losses with the aggregate, as the method above requires. `../scripts/partial-reasons.py` implements this: `python scripts/partial-reasons.py <tsv> <target> --store DIR --index-reasons --output report.json`. It validates the four TSV fields, skips non-partial rows, counts the inline reasons of every partial body, adds the index reasons of the module with `--index-reasons`, and writes totals plus per-address reasons with the TSV digest.
 
 The 0.2.3 whole-binary run is the available baseline but not a census: 7,310 of 74,777 candidates are `partial`, concentrated in `elf-x64-python3.12` (4,253) and `pe-x64-ntdll.dll` (1,978) ([coverage](results/whole-binary-0.2.3/README.md#coverage)). It does not break the total down by reason. Reason tokens currently emitted or reported by the engine include `unreached_executable_bytes` and `data_runs_missing` (`src/onecall.rs:1805,2033`), `unwind_part` and `x87_result` (`src/onecall.rs:7544-7553`), `code_unsupported`, `functions_without_graph`, `sweep_incomplete` and `layout_incomplete` (`src/search.rs:906,1375,1378,1602`), `function_count_limit`, `function_name_bytes_limit`, `address_name_count_limit` and `address_name_bytes_limit` (`src/i64/functions.rs:126,162,191,199`), and `time_limit` (`src/libsig.rs:464`). A change should name the reason it targets and show the before/after count for that reason, not only the total.
+
+## 16-bit NE corpus receipt
+
+This is a functional evaluation, not a scored comparison: Microsoft Windows 3.1 and Windows for Workgroups 3.11 are not redistributable, so the corpus stays out of the public inputs and the result carries no numeric lead claim.
+
+**Input.** The retail install disks of two releases, as six 1.44 MB FAT12 floppy images each:
+
+| Release | Media | Media SHA-256 |
+| --- | --- | --- |
+| Microsoft Windows 3.1 (3.10.103) (3.5) | `Microsoft Windows 3.1 (3.10.103) (3.5).7z` | `1669bd0a505024ed1b852c1d77a71fcbcbd6dcf4fddd78163e780c7778225cd5` |
+| Microsoft Windows 3.11 (Retail Full) (3.5) | `Microsoft Windows 3.11 (Retail Full) (3.5).7z` | `4fadab322aa3e41fa02cb0bc01d572762653f3bf62876efaeed7cac9e6775f2f` |
+
+Both are WinWorld archives. The 3.1 disks hold the setup files in the SZDD form (`compress.exe`), which the Windows `expand.exe` restores; the 3.11 disks hold them in the KWAJ form (`compress.exe` with the "Jeff Johnson" LZ and Huffman method), which `expand.exe` does not read. The corpus is every restored file whose header is an NE module:
+
+| Corpus | Modules | Manifest SHA-256 (module names and their own digests, in name order) |
+| --- | --- | --- |
+| Windows 3.1 | 243 | `365209d09399df887fc6441d4f4a5cba400e3e1ab0d38b5059a9b7dedb06b8f2` |
+| Windows for Workgroups 3.11 | 245 | `cb63890abf7bc1265c47758bb957e4351c2a92f387d7627a544d7cd4076935f6` |
+
+It includes `WINFILE.EXE`, the Paintbrush pair `PBRUSH.EXE`/`PBRUSH.DLL`, `USER.EX`, `GDI.EX`, `SHELL.DLL`, `COMMDLG.DLL`, `MMSYSTEM.DLL`, `DDEML.DLL` and `TOOLHELP.DLL`. Neither release ships `KERNEL32.DLL` or `MSPAINT.DLL`: those are 32-bit Windows 95 DLLs. The 16-bit equivalents are `KRNL286.EX`, `KRNL386.EX`, `USER.EX` and `GDI.EX` for the system, and Paintbrush for the paint program.
+
+**Run.** Zword at commit `b4cfe2a`, `zword inspect`, `zword sweep-prepare`, `zword sweep-run --all` and `zword sweep-export` per module, over one store.
+
+**Result.** 12,485 sweep candidates over 488 modules: 639 `complete` (5.1%), 11,846 `partial` (94.9%), 0 `failed`, 0 `unsupported`. The Windows 3.1 corpus yields 5,825 candidates (323 complete) and the Windows for Workgroups 3.11 corpus 6,660 (316 complete). 122 modules produced no candidate, 120 of them font resources with no code.
+
+**Census.** The per-function reasons over the 11,846 partial rows:
+
+| Reason | Count |
+| --- | --- |
+| `16-bit call stack and ABI effects are not modeled` | 24,294 |
+| `malformed effect` | 960 |
+| `int 0x21 enters a handler; its register, flag and memory effects are not modeled` | 543 |
+| `16-bit far call stack and ABI effects are not modeled` | 369 |
+| `source bytes do not decode to the recorded 16-bit instruction` | 200 |
+| `int 0x2f enters a handler; its register, flag and memory effects are not modeled` | 47 |
+| `control flow form is not modeled for 16-bit x86` | 40 |
+
+The index-level reasons, counted once per module with code, are `warning` (626 over the Windows 3.1 corpus) and `unreached_executable_bytes` (182). The counts name the next work: the 16-bit call stack and ABI effects dominate, and `malformed effect` is an internal SSA failure rather than a modeled boundary.

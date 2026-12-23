@@ -200,6 +200,15 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 
 ## Known limitations
 
+- A sweep of an NE module does not yet seed the exported entry points as
+  candidates. The function index reads the entry table and the name tables, so
+  `find-function`, `function-at` and `decompile` accept an exported name and
+  `function-at` reports its extent, but the discovery pass seeds only the
+  entry-reachable code, the relocated far-call targets and the callback
+  tables. An exported function that no other path reaches is therefore not
+  decompiled by a sweep, and its bytes count as `unreached_executable_bytes`.
+  A 16-bit PE or XBE module seeds its exports, so the two formats differ
+  here.
 - Internal 16:16 far-pointer relocations patched into a code segment seed
   discovery, as do data-segment slots reached by an indirect far transfer
   through a static displacement or a constant-loaded register, and internal
