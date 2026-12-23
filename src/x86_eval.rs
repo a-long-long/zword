@@ -13,7 +13,7 @@ use super::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Flags {
+pub(crate) struct Flags {
     pub cf: Option<bool>,
     pub pf: Option<bool>,
     pub af: Option<bool>,
@@ -39,7 +39,7 @@ impl Flags {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Machine {
+pub(crate) struct Machine {
     /// 64-bit register roots. An absent root reads as zero.
     pub registers: BTreeMap<String, u64>,
     /// Roots whose value an effect left undefined.
@@ -55,6 +55,22 @@ fn mask(bits: u16) -> u64 {
 
 fn msb(value: u64, bits: u16) -> bool {
     (value >> (bits - 1)) & 1 == 1
+}
+
+fn sized_signed(value: u128, bits: u16) -> i128 {
+    if bits >= 128 {
+        return value as i128;
+    }
+    let field = if bits == 64 {
+        u64::MAX as u128
+    } else {
+        mask(bits) as u128
+    };
+    if (value >> (bits - 1)) & 1 == 1 {
+        (value | !field) as i128
+    } else {
+        (value & field) as i128
+    }
 }
 
 fn even_parity(value: u64) -> bool {
@@ -460,6 +476,147 @@ impl Machine {
                 registers,
             } => self.string(after, *op, *element_bits, *repeat, registers),
             Effect::X86Enter { alloc, level } => after.enter(*alloc, *level),
+            Effect::X86WideMultiply {
+                multiplier,
+                bits,
+                signed,
+                accumulator,
+                product_high,
+            } => {
+                let bits = *bits;
+                let Some(pair) = crate::ir::x86_wide_multiply_registers(
+                    bits,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                ) else {
+                    panic!("wide multiply accumulator slices");
+                };
+                let bit_mask = u128::from(mask(bits));
+                let multiplicand = u128::from(self.read(&Location::Register {
+                    slice: pair.low.clone(),
+                })) & bit_mask;
+                let multiplier = u128::from(self.value(multiplier)) & bit_mask;
+                let product: u128 = if *signed {
+                    (sized_signed(multiplicand, bits) * sized_signed(multiplier, bits)) as u128
+                } else {
+                    multiplicand * multiplier
+                };
+                let low = product & bit_mask;
+                let high = (product >> bits) & bit_mask;
+                let overflow = if *signed {
+                    sized_signed(low, bits) != product as i128
+                } else {
+                    product >> bits != 0
+                };
+                after.flags = Flags {
+                    cf: Some(overflow),
+                    of: Some(overflow),
+                    df: self.flags.df,
+                    ..Flags::default()
+                };
+                if bits == 8 && accumulator.is_none() && product_high.is_none() {
+                    self.write(
+                        after,
+                        &Location::Register {
+                            slice: pair.low.clone(),
+                        },
+                        (low | (high << 8)) as u64,
+                        false,
+                    );
+                } else {
+                    self.write(
+                        after,
+                        &Location::Register {
+                            slice: pair.low.clone(),
+                        },
+                        low as u64,
+                        bits == 32,
+                    );
+                    if bits != 8 || product_high.is_some() {
+                        self.write(
+                            after,
+                            &Location::Register {
+                                slice: pair.high.clone(),
+                            },
+                            high as u64,
+                            bits == 32,
+                        );
+                    }
+                }
+            }
+            Effect::X86Divide {
+                divisor,
+                bits,
+                signed,
+                dividend_low,
+                dividend_high,
+            } => {
+                let bits = *bits;
+                let Some(pair) =
+                    crate::ir::x86_divide_registers(bits, dividend_low.as_ref(), dividend_high.as_ref())
+                else {
+                    panic!("divide accumulator slices");
+                };
+                let bit_mask = u128::from(mask(bits));
+                let low = u128::from(self.read(&Location::Register {
+                    slice: pair.low.clone(),
+                })) & bit_mask;
+                let high = u128::from(self.read(&Location::Register {
+                    slice: pair.high.clone(),
+                })) & bit_mask;
+                let divisor = u128::from(self.value(divisor)) & bit_mask;
+                let dividend = if bits == 8 {
+                    low | (high << 8)
+                } else {
+                    (high << bits) | low
+                };
+                let width = bits * 2;
+                let outcome = if divisor == 0 {
+                    Err(())
+                } else if *signed {
+                    let dividend = sized_signed(dividend, width);
+                    let divisor = sized_signed(divisor, bits);
+                    match dividend.checked_div(divisor) {
+                        Some(quotient) if sized_signed(quotient as u128, bits) == quotient => {
+                            Ok((
+                                quotient as u128 & bit_mask,
+                                (dividend % divisor) as u128 & bit_mask,
+                            ))
+                        }
+                        _ => Err(()),
+                    }
+                } else {
+                    let quotient = dividend / divisor;
+                    if quotient > bit_mask {
+                        Err(())
+                    } else {
+                        Ok((quotient, dividend % divisor))
+                    }
+                };
+                let Ok((quotient, remainder)) = outcome else {
+                    panic!("divide error (#DE)");
+                };
+                after.flags = Flags {
+                    df: self.flags.df,
+                    ..Flags::default()
+                };
+                self.write(
+                    after,
+                    &Location::Register {
+                        slice: pair.low.clone(),
+                    },
+                    quotient as u64,
+                    bits == 32,
+                );
+                self.write(
+                    after,
+                    &Location::Register {
+                        slice: pair.high.clone(),
+                    },
+                    remainder as u64,
+                    bits == 32,
+                );
+            }
             other => panic!("effect is not evaluated: {other:?}"),
         }
     }
@@ -609,6 +766,39 @@ impl Machine {
                 af: None,
                 ..self.result_flags(binary(op, left, right, bits), bits)
             },
+            FlagRule::X86Shift => {
+                let count = right & if bits == 64 { 63 } else { 31 };
+                if count == 0 {
+                    return self.flags;
+                }
+                let width = u64::from(bits);
+                let result = binary(op, left, right, bits);
+                let (carry, overflow) = match op {
+                    BinaryOp::X86ShiftLeft | BinaryOp::ShiftLeft => {
+                        let carry = (count < width).then(|| (left >> (width - count)) & 1 == 1);
+                        (carry, carry.map(|carry| msb(result, bits) != carry))
+                    }
+                    BinaryOp::X86ShiftRight | BinaryOp::ShiftRight => (
+                        (count < width).then(|| (left >> (count - 1)) & 1 == 1),
+                        Some(msb(left, bits)),
+                    ),
+                    BinaryOp::X86ShiftArithmeticRight | BinaryOp::ShiftArithmeticRight => (
+                        Some(if count >= width {
+                            msb(left, bits)
+                        } else {
+                            (u128::from(left) >> (count - 1)) & 1 == 1
+                        }),
+                        Some(false),
+                    ),
+                    other => panic!("shift flag rule with {other:?}"),
+                };
+                Flags {
+                    cf: carry,
+                    of: if count == 1 { overflow } else { None },
+                    af: None,
+                    ..self.result_flags(result, bits)
+                }
+            }
             FlagRule::X86Rotate => {
                 let masked = right & if bits == 64 { 63 } else { 31 };
                 if masked == 0 {
@@ -659,6 +849,17 @@ impl Machine {
                     None,
                     Some(msb(result, bits)),
                 )
+            }
+            FlagRule::X86SignedMultiply => {
+                let product =
+                    sized_signed(u128::from(left), bits) * sized_signed(u128::from(right), bits);
+                let fits = sized_signed(product as u128, bits) == product;
+                Flags {
+                    cf: Some(!fits),
+                    of: Some(!fits),
+                    df: self.flags.df,
+                    ..Flags::default()
+                }
             }
             FlagRule::X86StoreAh => Flags {
                 cf: Some(left & 1 != 0),

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::analysis::InstructionRecord;
 
-pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
+pub(crate) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid source byte encoding");

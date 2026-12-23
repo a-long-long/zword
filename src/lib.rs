@@ -213,6 +213,8 @@ pub mod raw_firmware;
 pub mod raw_firmware_cli;
 #[cfg(test)]
 mod recursion_probe;
+#[cfg(test)]
+mod x86_16_diff_tests;
 pub mod references;
 mod riscv;
 mod riscv_ir;

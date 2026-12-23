@@ -33,7 +33,7 @@ pub(crate) use aarch64_system_ir::TINDEX;
 mod arm32_ir;
 mod mips_delay;
 #[path = "x86_16_ir.rs"]
-mod x86_16_ir;
+pub(crate) mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]
@@ -42,7 +42,7 @@ mod x86_byte_order;
 mod x86_core;
 #[cfg(test)]
 #[path = "x86_eval.rs"]
-mod x86_eval;
+pub(crate) mod x86_eval;
 #[path = "x86_integer_bits.rs"]
 mod x86_integer_bits;
 #[path = "x86_simd.rs"]

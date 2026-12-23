@@ -1779,11 +1779,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let width = u128::from(bits);
                 let (carry, overflow) = match op {
                     BinaryOp::X86ShiftLeft | BinaryOp::ShiftLeft => {
-                        let carry = (count <= width).then(|| (left >> (width - count)) & 1 == 1);
+                        let carry = (count < width).then(|| (left >> (width - count)) & 1 == 1);
                         (carry, carry.map(|carry| msb(result, bits) != carry))
                     }
                     BinaryOp::X86ShiftRight | BinaryOp::ShiftRight => (
-                        (count <= width).then(|| (left >> (count - 1)) & 1 == 1),
+                        (count < width).then(|| (left >> (count - 1)) & 1 == 1),
                         Some(msb(left, bits)),
                     ),
                     BinaryOp::X86ShiftArithmeticRight | BinaryOp::ShiftArithmeticRight => {

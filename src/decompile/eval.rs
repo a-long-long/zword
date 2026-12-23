@@ -630,7 +630,7 @@ pub fn initial_direction(seed: u64) -> u128 {
     u128::from(mix(seed, "df", 6) & 1)
 }
 
-fn initial_byte(seed: u64, address: u64) -> u8 {
+pub(crate) fn initial_byte(seed: u64, address: u64) -> u8 {
     let mut z = seed ^ address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1594,7 +1594,7 @@ impl Machine {
                 let multiplicand = self.slice(&pair.low)?;
                 let multiplier = self.value(multiplier)?;
                 staged.mark(Key::Register(pair.low.root.as_str().to_owned()), index);
-                if bits != 8 {
+                if bits != 8 || product_high.is_some() {
                     staged.mark(Key::Register(pair.high.root.as_str().to_owned()), index);
                 }
                 staged.mark(Key::Flags, index);
@@ -1620,23 +1620,34 @@ impl Machine {
                     of: overflow,
                     ..FlagsValue::default()
                 });
-                if bits == 8 && accumulator.is_none() && product_high.is_none() {
-                    // Archived IR wrote the whole 16-bit RAX once. Keep that
-                    // schedule so stored legacy outputs reproduce byte for
-                    // byte; explicit slices use the two 8-bit halves.
+                if bits == 8
+                    && (pair.low.root == pair.high.root
+                        || (accumulator.is_none() && product_high.is_none()))
+                {
+                    // AL and AH share one register root: one 16-bit staged
+                    // write keeps the high byte from overwriting the low one.
                     let ax = RegisterSlice {
                         root: "rax".into(),
                         low_bit: 0,
                         bits: 16,
                     };
+                    let slice = if accumulator.is_none() && product_high.is_none() {
+                        ax
+                    } else {
+                        RegisterSlice {
+                            root: pair.low.root.clone(),
+                            low_bit: pair.low.low_bit.min(pair.high.low_bit),
+                            bits: 16,
+                        }
+                    };
                     let value = match (low, high) {
                         (Some(low), Some(high)) => Some(low | (high << 8)),
                         _ => None,
                     };
-                    self.stage_register(staged, index, &ax, value, false)?;
+                    self.stage_register(staged, index, &slice, value, false)?;
                 } else {
                     self.stage_register(staged, index, &pair.low, low, bits == 32)?;
-                    if bits != 8 {
+                    if bits != 8 || product_high.is_some() {
                         self.stage_register(staged, index, &pair.high, high, bits == 32)?;
                     }
                 }
@@ -2777,18 +2788,30 @@ impl Machine {
         let quotient = result.map(|(quotient, _)| quotient & mask(bits));
         let remainder = result.map(|(_, remainder)| remainder & mask(bits));
         self.stage_flags(staged, effect, FlagsValue::default());
-        if bits == 8 && dividend_low.is_none() && dividend_high.is_none() {
-            // Archived IR wrote one 16-bit RAX value; keep its schedule.
-            let ax = RegisterSlice {
-                root: "rax".into(),
-                low_bit: 0,
-                bits: 16,
+        if bits == 8
+            && (pair.low.root == pair.high.root
+                || (dividend_low.is_none() && dividend_high.is_none()))
+        {
+            // Quotient and remainder share one register root: one 16-bit
+            // staged write keeps both halves.
+            let slice = if dividend_low.is_none() && dividend_high.is_none() {
+                RegisterSlice {
+                    root: "rax".into(),
+                    low_bit: 0,
+                    bits: 16,
+                }
+            } else {
+                RegisterSlice {
+                    root: pair.low.root.clone(),
+                    low_bit: pair.low.low_bit.min(pair.high.low_bit),
+                    bits: 16,
+                }
             };
             let value = match (quotient, remainder) {
                 (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
                 _ => None,
             };
-            self.stage_register(staged, effect, &ax, value, false)?;
+            self.stage_register(staged, effect, &slice, value, false)?;
         } else {
             self.stage_register(staged, effect, &pair.low, quotient, bits == 32)?;
             self.stage_register(staged, effect, &pair.high, remainder, bits == 32)?;
@@ -3097,9 +3120,9 @@ impl Machine {
         let layout = crate::ir::x86_string_registers(registers);
         let address_mask = mask(layout.address_bits);
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register(layout.source_index.as_str());
-        let mut rdi = self.register(layout.destination_index.as_str());
-        let mut rcx = self.register(layout.counter.as_str());
+        let mut rsi = self.register(layout.source_index.as_str()).map(|v| v & address_mask);
+        let mut rdi = self.register(layout.destination_index.as_str()).map(|v| v & address_mask);
+        let mut rcx = self.register(layout.counter.as_str()).map(|v| v & address_mask);
         let mut rax = self.register(layout.accumulator.as_str());
         let segment_base = |segment: Option<&str>| match segment {
             Some(segment) => self.segment(segment).map(|base| base << 4),
