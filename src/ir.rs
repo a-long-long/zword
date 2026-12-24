@@ -159,6 +159,11 @@ pub(crate) const X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION: u32 = 64;
 /// `xlat`, and the BCD adjustments `daa`/`das`/`aaa`/`aas`/`aam`/`aad`.
 /// Every other architecture lifts as under schema 64.
 pub(crate) const X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION: u32 = 65;
+/// NE relocated import calls infer their Win16 `__pascal` callee-pop byte
+/// count from the caller's consecutive word pushes when no caller cleanup
+/// follows the call, modeling the callee's `SP` adjustment explicitly. Every
+/// other architecture lifts as under schema 65.
+pub(crate) const X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION: u32 = 66;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -224,6 +229,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_CALL_ABI_IR_SCHEMA_VERSION
             | X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
             | X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+            | X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
     )
 }
 

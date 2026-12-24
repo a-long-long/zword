@@ -1,4 +1,4 @@
-//! 16-bit NE calling-convention inference (IR schema 64).
+//! 16-bit NE calling-convention inference (IR schema 66).
 //!
 //! A 16-bit call passes its arguments on the stack. Its return address is two
 //! bytes (`IP`) for a near call and four bytes (`CS:IP`) for a far call, so a
@@ -48,6 +48,9 @@ pub enum X86_16Basis {
     CalleeReturns,
     /// Caller cleanup (`add sp, N`) observed right after the call.
     CallerCleanup,
+    /// A relocated NE import whose pushed argument bytes have no caller
+    /// cleanup: the Win16 `__pascal` callee pops them (`retf N`).
+    ImportPascal,
     /// The default assumed 16-bit convention, with no cleaner evidence.
     Assumed,
     /// This function's own far or near return, used for its parameter offset.
@@ -330,6 +333,65 @@ fn caller_cleanup(graph: &FunctionGraph, block: &Block, index: usize) -> Option<
     }
 }
 
+/// Whether `record` is a 16-bit `push` (two bytes on the stack), excluding
+/// 32-bit operand-size (`0x66`) forms.
+fn is_word_push(record: &InstructionRecord) -> bool {
+    let mut bytes = [0; 15];
+    let Some(length) = crate::ir::decode_hex_into(&record.bytes, &mut bytes) else {
+        return false;
+    };
+    if length == 0 || length != record.size as usize {
+        return false;
+    }
+    let mut prefix = 0;
+    while prefix < length
+        && matches!(
+            bytes[prefix],
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3
+        )
+    {
+        prefix += 1;
+    }
+    if bytes.get(prefix) == Some(&0x66) {
+        return false;
+    }
+    let insn =
+        Decoder::with_ip(16, &bytes[..length], record.address, DecoderOptions::NONE).decode();
+    if insn.is_invalid() || insn.len() != length || insn.mnemonic() != Mnemonic::Push {
+        return false;
+    }
+    // A pushed segment register saves a segment, not a stack argument.
+    !(insn.op0_kind() == OpKind::Register
+        && matches!(
+            insn.op0_register(),
+            Register::CS | Register::DS | Register::ES | Register::SS | Register::FS | Register::GS
+        ))
+}
+
+/// Consecutive 16-bit `push` bytes immediately preceding `index` in `block`.
+/// Each word push passes two argument bytes; the walk stops at the first
+/// instruction that is not a word push so an unrelated `sub sp, N` or frame
+/// setup is never mistaken for call arguments.
+fn pushed_argument_bytes(block: &Block, index: usize) -> u16 {
+    let mut bytes = 0u16;
+    for record in block.instructions[..index].iter().rev() {
+        if !is_word_push(record) {
+            break;
+        }
+        bytes = bytes.saturating_add(2);
+    }
+    bytes
+}
+
+/// Whether the call transfers to a relocated NE import (a named module and
+/// ordinal or symbol), rather than an internal target.
+fn is_ne_import_call(record: &InstructionRecord) -> bool {
+    record.pe_import.as_deref().is_some_and(|transfer| {
+        transfer.target.table == crate::pe_metadata::PeImportTable::NeRelocation
+            && !transfer.target.library.text.is_empty()
+    })
+}
+
 /// Whether the IR ends a far return: the popped `CS` selector defines the
 /// `cs_base` pseudo-register just before `Effect::Return`.
 fn is_far_return(effects: &[Effect]) -> bool {
@@ -422,6 +484,11 @@ pub(crate) fn model_calls(
             };
             let far = is_far_call(&decoded);
             let cleanup = caller_cleanup(graph, block, index);
+            let import_pushed = (schema_version
+                >= crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+                && is_ne_import_call(record))
+            .then(|| pushed_argument_bytes(block, index))
+            .unwrap_or(0);
             let mut callee_pops = match &target {
                 ControlTarget::Direct { address } => summaries
                     .get(address)
@@ -429,13 +496,26 @@ pub(crate) fn model_calls(
                     .map_or(0, |summary| summary.pops),
                 _ => 0,
             };
+            // A relocated import has no callee code to summarize. When the
+            // caller pushed argument words and does not clean them up itself,
+            // the Win16 `__pascal` callee removes them with `retf N`.
+            let mut import_inferred = false;
+            if callee_pops == 0 && cleanup.is_none() && import_pushed > 0 {
+                callee_pops = import_pushed;
+                import_inferred = true;
+            }
             // Do not count the same cleanup twice: a caller that removes the
             // bytes itself stays under the caller-cleanup assumption.
             if cleanup.is_some_and(|bytes| bytes == callee_pops && callee_pops > 0) {
                 callee_pops = 0;
+                import_inferred = false;
             }
             let basis = if callee_pops > 0 {
-                X86_16Basis::CalleeReturns
+                if import_inferred {
+                    X86_16Basis::ImportPascal
+                } else {
+                    X86_16Basis::CalleeReturns
+                }
             } else if cleanup.is_some() {
                 X86_16Basis::CallerCleanup
             } else {

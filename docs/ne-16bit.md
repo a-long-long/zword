@@ -52,7 +52,7 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; the v195, v196 and v197 sweep plans carry the
+  (`ne_far_call` evidence; the v195, v196, v197 and v198 sweep plans carry the
   v194 export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
@@ -110,18 +110,19 @@ memory form of `xchg` (implicitly locked), `shld`/`shrd`, `pusha`/`popa`,
 instructions (`movs`, `stos`,
 `lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
 compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
-counter and accumulator roots. New NE decompilations use IR schema 65 and
-semantic profile 89: string operands read `ds_base` and `es_base`, and
-segment-register writes define the matching `ds_base`, `es_base` or
+counter and accumulator roots. String operands read `ds_base` and `es_base`,
+and segment-register writes define the matching `ds_base`, `es_base` or
 `ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. NE functions analyzed before this support need a
+`cs_base` from the stack. New NE decompilations use IR schema 66 and
+semantic profile 90, adding inferred `__pascal` argument bytes on relocated
+import calls (below). NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v197 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 89 under it. The
+A sweep of an NE module plans the v198 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 90 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -201,9 +202,10 @@ per-call and per-function convention (`CallConvention::X86_16`):
   `Effect::AbiCall` with that `callee_pops` followed by an explicit
   `sp = sp + N` write. A caller that instead removes the bytes itself with
   `add sp, N` or `lea sp, [sp+N]` keeps the caller-cleanup assumption, so the
-  same bytes are never counted twice. Calls with no cleaner evidence, imports
-  (whose NE metadata has no argument count), and unresolved indirect calls
-  keep the assumed caller-cleanup convention.
+  same bytes are never counted twice. Calls with no cleaner evidence and
+  unresolved indirect calls keep the assumed caller-cleanup convention. From
+  profile 90, relocated import calls also infer their callee-pop bytes (see
+  below).
 - A modeled call is still `Partial` at the ABI boundary and is disclosed on
   the `// assumes:` line and the `/* inferred x86_16_<...> ABI */` call
   comment (`x86_16_cdecl`, `x86_16_cdecl_far`, `x86_16_pascal`,
@@ -230,6 +232,23 @@ Profile 89 / IR schema 65 adds the remaining common Win16 scalar forms:
 interpreter, the decompiler evaluator and the emulator executor from a shared
 state, comparing registers, memory and flags. Earlier profiles keep them
 unsupported.
+
+### Import stack balance (profile 90)
+
+Profile 90 / IR schema 66 infers the Win16 `__pascal` callee-pop byte count of
+a relocated NE import call (an import name or `LIB.ordinal`, rendered as
+`call(ne_import("..."))`). NE import metadata carries no argument count and
+there is no callee body to summarize, so the evidence comes from the call
+site: consecutive 16-bit `push` instructions immediately before the call give
+the pushed argument bytes (two bytes each), and the absence of a following
+`add sp, N` or `lea sp, [sp+N]` caller cleanup means the callee removes them
+with `retf N`. The call becomes `CallConvention::X86_16` with
+`X86_16Basis::ImportPascal` and that `callee_pops`, followed by an explicit
+`sp = sp + N` write, rendered as the `x86_16_pascal_far` ABI. A caller that
+cleans up the bytes itself (or a call with no preceding word pushes) keeps
+the earlier `x86_16_cdecl_far` / `CallerCleanup` / `Assumed` treatment, so the
+same bytes are never counted twice. Earlier profiles keep imports under the
+assumed caller-cleanup convention.
 
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
@@ -276,8 +295,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v197), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-89 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v198), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-90 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

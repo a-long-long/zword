@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
+        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
+        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1273,6 +1273,131 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
     assert!(listing.contains("call(ne_import(\"KERNEL.91\"))"), "{listing}");
     assert!(listing.contains("call(0x10010)"), "{listing}");
+}
+
+/// A module whose entry pushes `pushes`, calls the relocated `KERNEL.91`
+/// import, executes `after`, then returns far.
+fn import_stack_module(pushes: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut one = pushes.to_vec();
+    one.extend_from_slice(&[0xff, 0x1e, 0x08, 0x00]); // call far [0x0008]
+    one.extend_from_slice(after);
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn relocated_import_calls_infer_pascal_callee_pops_from_pushed_arguments() {
+    // push bx; push ax; call far [0x0008] (KERNEL.91); retf
+    let file = import_stack_module(&[0x53, 0x50], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let find_call = |schema: u32| {
+        crate::ir::lift_function_for_schema(&graph, schema)
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| {
+                instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+            })
+            .expect("the import call is lifted")
+            .clone()
+    };
+    let call = find_call(crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION);
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.far && conv.callee_pops == 4
+                && conv.basis == crate::ir::X86_16Basis::ImportPascal
+        )),
+        "{:?}",
+        call.effects
+    );
+    assert!(call.effects.iter().any(crate::x86_16_abi::is_stack_adjustment));
+    let listing = decompiled(&graph);
+    assert!(listing.contains("inferred x86_16_pascal_far ABI"), "{listing}");
+    assert!(listing.contains("call(ne_import(\"KERNEL.91\"))"), "{listing}");
+    // The previous schema keeps the assumed caller-cleanup convention.
+    let older = find_call(crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION);
+    assert!(
+        older.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.callee_pops == 0 && conv.basis == crate::ir::X86_16Basis::Assumed
+        )),
+        "{:?}",
+        older.effects
+    );
+}
+
+#[test]
+fn relocated_import_with_caller_cleanup_does_not_double_count() {
+    // push ax; call far [0x0008] (KERNEL.91); add sp, 2; retf
+    let file = import_stack_module(&[0x50], &[0x81, 0xc4, 0x02, 0x00]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the import call is lifted");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.callee_pops == 0 && conv.basis == crate::ir::X86_16Basis::CallerCleanup
+        )),
+        "{:?}",
+        call.effects
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("inferred x86_16_cdecl_far ABI"), "{listing}");
 }
 
 #[test]
@@ -1765,11 +1890,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
+        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -1956,15 +2081,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
+        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
