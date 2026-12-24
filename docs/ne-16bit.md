@@ -100,8 +100,8 @@ conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
 and ZF qualifier, and `ret`/`ret N`. String instructions (`movs`, `stos`,
 `lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
 compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
-counter and accumulator roots. New NE decompilations use IR schema 62 and
-semantic profile 86: string operands read `ds_base` and `es_base`, and
+counter and accumulator roots. New NE decompilations use IR schema 63 and
+semantic profile 87: string operands read `ds_base` and `es_base`, and
 segment-register writes define the matching `ds_base`, `es_base` or
 `ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
 are lifted as explicit **bounded** boundaries (partial, with a named reason
@@ -110,8 +110,8 @@ instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
 `cs_base` from the stack. NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v194 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 86 under it. The
+A sweep of an NE module plans the v195 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 87 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -128,8 +128,9 @@ A far call or far jump whose inline pointer a relocation record patches is
 lifted with the record's target. An internal target is a direct transfer to
 its linearized address. An import is a transfer through the patched far
 pointer, the way a PE call goes through its IAT slot. An indirect far transfer
-through a static `[disp16]` operand that resolves to a relocated import slot
-gets the same import annotation. The pseudocode names it like a PE import
+through a static `[disp16]` operand or a constant-loaded register that
+resolves to a relocated import slot gets the same import annotation. The
+pseudocode names it like a PE import
 (`KERNEL_ordinal_91`, or the function's name) with the provenance comment
 `/* NE import "KERNEL.91" via relocated far pointer ... */`.
 
@@ -159,12 +160,33 @@ and the target is the 32-bit linear `cs_base + offset` computed from the two
 pointer words. A far call stays partial because pushing its return `CS:IP` is
 not modeled.
 
+### Calling convention (profile 87)
+
+Under profile 87 / IR schema 63, every 16-bit call — near, far, direct and
+indirect — is summarized as `Effect::AbiCall` with the assumed
+`CallConvention::X86_16Cdecl` instead of an opaque call-stack boundary. The
+assumption is that arguments are on the stack in 2-byte slots, caller cleanup
+is used (a `__pascal` callee that pops its own arguments with `ret N` is not
+modeled yet), the integer result is in `AX` (`DX:AX` for 32 bits),
+`BX`/`SI`/`DI`/`BP`/`SP` and the `DS`/`ES`/`SS` segment bases are callee-saved,
+and `AX`/`CX`/`DX`/`CS` and the flags are volatile. SSA clobber and decompiler
+call recovery follow that convention, so callee-saved registers and frame
+values survive calls, and the call's `AX` result is named. The lift still
+marks the call `Partial` because the IR alone cannot say what the callee does;
+the confidence summary counts it as an assumed ABI. Earlier profiles keep the
+`Effect::Call` + `Effect::Opaque` pair.
+
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
 reconstructed into relocated far-pointer slots. For an indirect far transfer
 through a register, the slot is resolved only when an immediately preceding
 `mov r16, imm16` or `lea r16, [disp16]` gives the base/index a constant; no
 target is guessed from arbitrary register values.
+
+Within the call convention, pushing the return `CS:IP` on a far call and
+`__pascal` callee stack cleanup (`ret N`) are not modeled; the assumed
+caller-cleanup convention is a documented approximation, not a proof of the
+callee's stack depth.
 
 Left unsupported, each as an explicit opaque effect: far transfers without a
 relocation record, `repne` on non-compare string operations, x87, and any

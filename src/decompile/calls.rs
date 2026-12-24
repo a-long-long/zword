@@ -843,6 +843,12 @@ pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvent
             CallConvention::Aapcs32
         });
     }
+    if schema >= crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
+        && side.format == crate::ne::FORMAT
+        && side.architecture == crate::ne::ARCHITECTURE
+    {
+        return Some(CallConvention::X86_16Cdecl);
+    }
     convention_for_image(&side.format, &side.architecture)
 }
 
@@ -1275,6 +1281,8 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => {
             &["arm_r0", "arm_r1", "arm_r2", "arm_r3"]
         }
+        // 16-bit NE: every argument is on the stack.
+        CallConvention::X86_16Cdecl => &[],
     }
 }
 
@@ -1304,6 +1312,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         | CallConvention::MipsN64Be => Some("mips64_r29"),
         CallConvention::I386(_) => Some("esp"),
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r13"),
+        CallConvention::X86_16Cdecl => Some("sp"),
         _ => None,
     }
 }
@@ -1343,6 +1352,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::M68kGcc => Some(0),
         // AAPCS32: a call pushes nothing; the first stack argument is at SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
+        // 16-bit NE: arguments start at the stack pointer of the call.
+        CallConvention::X86_16Cdecl => Some(0),
         _ => None,
     }
 }
@@ -1384,6 +1395,8 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         // AAPCS32: the return address is in LR, so the first stack
         // parameter is at the entry SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
+        // 16-bit NE: above the two-byte near return address a call pushed.
+        CallConvention::X86_16Cdecl => Some(2),
         _ => None,
     }
 }
@@ -1422,6 +1435,7 @@ pub(crate) fn stack_argument_slot_bytes(convention: CallConvention) -> i64 {
         | CallConvention::Aapcs32
         | CallConvention::Aapcs32Vfp
         | CallConvention::M68kGcc => 4,
+        CallConvention::X86_16Cdecl => 2,
         _ => 8,
     }
 }

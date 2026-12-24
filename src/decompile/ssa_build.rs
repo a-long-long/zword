@@ -5976,6 +5976,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoMorestackAmd64
         | CallConvention::GoMorestackArm64 => None,
         CallConvention::I386(_) => Some("eax"),
+        CallConvention::X86_16Cdecl => Some("ax"),
     }
 }
 

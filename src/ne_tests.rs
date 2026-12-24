@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASES_PROFILE
+        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASES_PROFILE
+        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1269,7 +1269,7 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
     assert_eq!(transfer.target.library.text, "KERNEL");
     assert_eq!(transfer.target.ordinal, Some(91));
     let listing = decompiled(&graph);
-    assert!(listing.contains("16-bit far call stack and ABI effects are not modeled"), "{listing}");
+    assert!(listing.contains("inferred x86_16_cdecl ABI"), "{listing}");
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
 }
 
@@ -1639,4 +1639,111 @@ fn persistent_xref_index_records_ne_control_and_import_rows() {
         direct.references
     );
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let calls_at = |schema: u32| {
+        crate::ir::lift_function_for_schema(&graph, schema)
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| matches!(instruction.address, 0x1_0006 | 0x1_000b))
+            .map(|instruction| (instruction.status, instruction.effects.clone()))
+            .collect::<Vec<_>>()
+    };
+    let old = calls_at(crate::ir::X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION);
+    assert_eq!(old.len(), 2);
+    for (status, effects) in &old {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(matches!(
+            effects.as_slice(),
+            [crate::ir::Effect::Call { .. }, crate::ir::Effect::Opaque { .. }]
+        ));
+    }
+    let new = calls_at(crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION);
+    assert_eq!(new.len(), 2);
+    for (status, effects) in &new {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16Cdecl,
+                    link_address: None,
+                    go_evidence: None,
+                    ..
+                }]
+            ),
+            "unexpected ABI call effects: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn sixteen_bit_assumed_abi_preserves_callee_saved_registers_and_segment_bases() {
+    use crate::ir::CallConvention;
+    let convention = CallConvention::X86_16Cdecl;
+    assert_eq!(convention.name(), "x86_16_cdecl");
+    assert_eq!(convention.input_registers(), &["sp"]);
+    for root in ["sp", "bx", "si", "di", "bp"] {
+        assert!(convention.preserves_register(root), "{root}");
+    }
+    for root in ["ax", "cx", "dx", "cs"] {
+        assert!(!convention.preserves_register(root), "{root}");
+    }
+    for segment in ["ds", "es", "ss"] {
+        assert!(convention.preserves_segment_base(segment), "{segment}");
+    }
+    assert!(!convention.preserves_segment_base("cs"));
+    assert_eq!(
+        crate::decompile::ssa_build::integer_return_register(convention),
+        Some("ax")
+    );
+    assert_eq!(
+        crate::decompile::calls::stack_argument_slot_bytes(convention),
+        2
+    );
+    assert_eq!(crate::decompile::calls::stack_pointer(convention), Some("sp"));
+    assert_eq!(crate::decompile::calls::outgoing_stack_base(convention), Some(0));
+    assert_eq!(crate::decompile::calls::incoming_stack_base(convention), Some(2));
+}
+
+#[test]
+fn profile_87_names_ne_calls_under_the_assumed_abi() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("// assumes: x86_16_cdecl"), "{listing}");
+    assert!(!listing.contains("16-bit call stack and ABI effects are not modeled"), "{listing}");
 }

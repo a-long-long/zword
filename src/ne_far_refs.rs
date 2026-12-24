@@ -212,17 +212,6 @@ fn modrm_16_registers(rm: u8) -> Option<(Option<u8>, Option<u8>)> {
     }
 }
 
-/// The static `[disp16]` form of `indirect_far_disp16`, kept for callers that
-/// only handle absolute memory operands.
-pub(crate) fn indirect_far_disp16(bytes: &[u8]) -> Option<(u16, bool)> {
-    let operand = indirect_far_operand(bytes)?;
-    if operand.base.is_none() && operand.index.is_none() {
-        Some((operand.disp, operand.is_call))
-    } else {
-        None
-    }
-}
-
 /// A preceding instruction that loads a 16-bit constant into a register:
 /// `mov r16, imm16` (`B8+r`) or `lea r16, [disp16]` (`8D /r` with `mod=00
 /// rm=110`).

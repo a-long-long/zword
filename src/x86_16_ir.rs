@@ -15,10 +15,36 @@ use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
     X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
-    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, binary, binary_constant, decode_hex_into,
-    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
+    CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
+    unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
+
+/// A 16-bit call under the assumed NE calling convention. Schema 63 replaces
+/// the opaque call-stack boundary with an ABI-scoped call; earlier schemas
+/// keep the unsummarized call and opaque pair.
+fn call_effects(target: ControlTarget, schema_version: u32, far: bool) -> Vec<Effect> {
+    if schema_version >= X86_16_CALL_ABI_IR_SCHEMA_VERSION {
+        vec![Effect::AbiCall {
+            target,
+            convention: CallConvention::X86_16Cdecl,
+            link_address: None,
+            go_evidence: None,
+        }]
+    } else {
+        vec![
+            Effect::Call { target },
+            Effect::Opaque {
+                reason: if far {
+                    "16-bit far call stack and ABI effects are not modeled".to_owned()
+                } else {
+                    "16-bit call stack and ABI effects are not modeled".to_owned()
+                },
+            },
+        ]
+    }
+}
 
 pub(crate) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let mut bytes = [0; 15];
@@ -118,12 +144,7 @@ fn lift(
             if matches!(instruction.code(), Code::Call_ptr1616) {
                 return (
                     LiftStatus::Partial,
-                    vec![
-                        Effect::Call { target },
-                        Effect::Opaque {
-                            reason: "16-bit call stack and ABI effects are not modeled".to_owned(),
-                        },
-                    ],
+                    call_effects(target, operands.schema_version, true),
                 );
             }
             return (
@@ -197,7 +218,7 @@ fn lift(
             if instruction.code() == Code::Jmp_m1616
                 && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
             {
-                return lift_indirect_far(operands, false);
+                return lift_indirect_far(operands, false, operands.schema_version);
             }
             let target = match (instruction.code(), instruction.op0_kind()) {
                 (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
@@ -220,21 +241,14 @@ fn lift(
         FlowControl::Call if instruction.op0_kind() == OpKind::NearBranch16 => {
             return (
                 LiftStatus::Partial,
-                vec![
-                    Effect::Call {
-                        target: direct_target(record, instruction),
-                    },
-                    Effect::Opaque {
-                        reason: "16-bit call stack and ABI effects are not modeled".to_owned(),
-                    },
-                ],
+                call_effects(direct_target(record, instruction), operands.schema_version, false),
             );
         }
         FlowControl::IndirectCall
             if instruction.code() == Code::Call_m1616
                 && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION =>
         {
-            return lift_indirect_far(operands, true);
+            return lift_indirect_far(operands, true, operands.schema_version);
         }
         FlowControl::IndirectCall if instruction.code() == Code::Call_rm16 => {
             let Some(value) = operands.value(0, 16) else {
@@ -242,14 +256,11 @@ fn lift(
             };
             return (
                 LiftStatus::Partial,
-                vec![
-                    Effect::Call {
-                        target: ControlTarget::Indirect { value },
-                    },
-                    Effect::Opaque {
-                        reason: "16-bit call stack and ABI effects are not modeled".to_owned(),
-                    },
-                ],
+                call_effects(
+                    ControlTarget::Indirect { value },
+                    operands.schema_version,
+                    false,
+                ),
             );
         }
         FlowControl::Return => {
@@ -1115,7 +1126,11 @@ fn far_pointer_high_address(address: &EffectiveAddress) -> EffectiveAddress {
 /// `cs_base` (`selector << 4`) and the branch/call target is the 32-bit
 /// linear `cs_base + offset`, matching the segment-base model. A far call
 /// still does not model pushing the return `CS:IP`, so it stays partial.
-fn lift_indirect_far(operands: Operands<'_>, call: bool) -> (LiftStatus, Vec<Effect>) {
+fn lift_indirect_far(
+    operands: Operands<'_>,
+    call: bool,
+    schema_version: u32,
+) -> (LiftStatus, Vec<Effect>) {
     let Some(Location::Memory { address, .. }) = operands.location(0) else {
         return unsupported("indirect far transfer operand is not modeled for 16-bit x86");
     };
@@ -1159,20 +1174,14 @@ fn lift_indirect_far(operands: Operands<'_>, call: bool) -> (LiftStatus, Vec<Eff
         value: target_value,
     };
     let mut effects = vec![segment_base_write("cs", segment)];
-    effects.push(if call {
-        Effect::Call { target }
-    } else {
-        Effect::Branch {
-            target,
-            condition: None,
-        }
-    });
     if call {
-        effects.push(Effect::Opaque {
-            reason: "16-bit far call stack and ABI effects are not modeled".to_owned(),
-        });
+        effects.extend(call_effects(target, schema_version, true));
         (LiftStatus::Partial, effects)
     } else {
+        effects.push(Effect::Branch {
+            target,
+            condition: None,
+        });
         (LiftStatus::Exact, effects)
     }
 }

@@ -140,6 +140,13 @@ pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
 /// `DS`/`ES` bases, and a far return pops the `CS` base instead of leaving
 /// an opaque boundary. Every other architecture lifts as under schema 61.
 pub(crate) const X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION: u32 = 62;
+/// 16-bit NE calls are summarized under the Win16 16-bit calling convention
+/// (`CallConvention::X86_16Cdecl`) instead of leaving an opaque boundary. The
+/// caller cleans up stack arguments; the callee returns its result in `AX`
+/// (`DX:AX` for 32 bits) and preserves `BX`, `SI`, `DI`, `BP`, `SP` and the
+/// `DS`, `ES`, `SS` segment bases. Every other architecture lifts as under
+/// schema 62.
+pub(crate) const X86_16_CALL_ABI_IR_SCHEMA_VERSION: u32 = 63;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -201,6 +208,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
             | X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+            | X86_16_CALL_ABI_IR_SCHEMA_VERSION
     )
 }
 
@@ -1814,6 +1822,14 @@ pub enum CallConvention {
     /// A2-A6 and the stack pointer preserved, D0, D1, A0, A1 and the
     /// condition codes not.
     M68kGcc,
+    /// The 16-bit x86 stack convention assumed for NE calls under IR schema
+    /// 63: arguments on the stack in 2-byte slots, caller cleanup (the callee
+    /// pops no argument bytes), result in `AX` (`DX:AX` for 32 bits), and
+    /// `BX`, `SI`, `DI`, `BP`, `SP` plus the `DS`, `ES` and `SS` segment bases
+    /// callee-saved. This is an assumption, like `Aapcs32` and `M68kGcc`: a
+    /// Win16 `__pascal` callee that pops its own arguments with `ret N` is not
+    /// modeled yet, and calls stay partial at the ABI boundary.
+    X86_16Cdecl,
 }
 
 impl CallConvention {
@@ -1887,6 +1903,7 @@ impl CallConvention {
             Self::I386(call) => call.kind.name(),
             Self::Aapcs32 => "aapcs32",
             Self::Aapcs32Vfp => "aapcs32_vfp",
+            Self::X86_16Cdecl => "x86_16_cdecl",
         }
     }
 
@@ -1994,6 +2011,7 @@ impl CallConvention {
                 "arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_d0", "arm_d1", "arm_d2",
                 "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
             ],
+            Self::X86_16Cdecl => &["sp"],
         }
     }
 
@@ -2259,6 +2277,9 @@ impl CallConvention {
                         number.parse::<u8>().is_ok_and(|n| (8..=15).contains(&n))
                     })
             }
+            // 16-bit Windows / OS/2 1.x: BX, SI, DI, BP and SP are
+            // callee-saved; AX, CX, DX, CS and the flags are not.
+            Self::X86_16Cdecl => matches!(root, "sp" | "bx" | "si" | "di" | "bp"),
         }
     }
 
@@ -2272,6 +2293,8 @@ impl CallConvention {
         // 32-bit Windows keeps the thread environment block in FS.
         matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
             || matches!(self, Self::I386(_)) && segment == "fs"
+            // Win16 callees preserve DS, ES and SS; CS may change on a far call.
+            || matches!(self, Self::X86_16Cdecl) && matches!(segment, "ds" | "es" | "ss")
     }
 }
 
