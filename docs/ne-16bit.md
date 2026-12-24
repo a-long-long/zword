@@ -234,9 +234,13 @@ unsupported.
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
 reconstructed into relocated far-pointer slots. For an indirect far transfer
-through a register, the slot is resolved only when an immediately preceding
-`mov r16, imm16` or `lea r16, [disp16]` gives the base/index a constant; no
-target is guessed from arbitrary register values.
+through a register, executable code is decoded on exact instruction boundaries
+and 16-bit register constants are propagated along straight-line runs (from
+`mov r16, imm16`, `lea r16, [disp16]`, register copies, and `xor`/`sub` self
+clears); any instruction with unknown side effects or a control-flow boundary
+clears the state. No target is guessed from arbitrary register values or from
+immediate bytes, and candidate slots are ordered data segments first, then by
+ascending linear address, so overlapping 16-bit offsets resolve deterministically.
 
 Left unsupported, each as an explicit opaque effect: `repne` on non-compare
 string operations, x87, and any instruction that uses a 32-bit register or

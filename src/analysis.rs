@@ -4508,31 +4508,33 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
         }
     }
     // An indirect far transfer (`FF /3` CALL m16:16, `FF /5` JMP m16:16)
-    // through a static `[disp16]` or a register loaded by an immediately
-    // preceding constant (`mov bx, imm16`, `lea bx, [disp16]`) reads a
+    // through a static `[disp16]` or a register loaded by straight-line
+    // constant propagation (`mov bx, imm16`, `lea bx, [disp16]`, ...) reads a
     // relocated far pointer, typically from a data-segment pointer table.
     // Resolve the slot through the module's segment layout so the decompiler
     // names its import target.
     for block in &mut graph.blocks {
-        let mut previous_load: Option<crate::ne_far_refs::ConstantLoad> = None;
+        let mut state = crate::ne_far_refs::ConstantState::default();
         for record in &mut block.instructions {
             let mut buffer = [0u8; 15];
             let Some(bytes) = record_bytes(record, &mut buffer) else {
-                previous_load = None;
+                state = crate::ne_far_refs::ConstantState::default();
                 continue;
             };
-            let mut regs = [None; 8];
-            if let Some(load) = previous_load {
-                regs[usize::from(load.register)] = Some(load.value);
-            }
-            previous_load = crate::ne_far_refs::constant_load(bytes);
-            let Some(operand) = crate::ne_far_refs::indirect_far_operand(bytes) else {
+            let Some(insn) = crate::ne_far_refs::decode_instruction(bytes) else {
+                state = crate::ne_far_refs::ConstantState::default();
+                continue;
+            };
+            let Some(operand) = crate::ne_far_refs::far_operand(&insn) else {
+                crate::ne_far_refs::advance_state(&mut state, &insn);
                 continue;
             };
 
-            let Some(disp16) = operand.effective_disp(&regs) else {
+            let Some(disp16) = operand.effective_disp(&state.regs) else {
+                crate::ne_far_refs::advance_state(&mut state, &insn);
                 continue;
             };
+            crate::ne_far_refs::advance_state(&mut state, &insn);
             let Some((slot, target)) =
                 crate::ne_far_refs::resolve_static_slot(image, &relocations, disp16)
             else {

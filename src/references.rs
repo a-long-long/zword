@@ -1027,16 +1027,21 @@ fn ne_far_reference(
 ) -> Option<(Row, bool)> {
     let (_, bytes) = decode_source(record, isa, flow)?;
     let size = usize::try_from(record.size).ok()?;
-    let operand = crate::ne_far_refs::indirect_far_operand(&bytes[..size])?;
-    let mut regs = [None; 8];
-    if let Some(previous) = index.checked_sub(1).and_then(|at| block.instructions.get(at)) {
-        let mut buffer = [0u8; 15];
+    let insn = crate::ne_far_refs::decode_instruction(&bytes[..size])?;
+    let operand = crate::ne_far_refs::far_operand(&insn)?;
+    let mut state = crate::ne_far_refs::ConstantState::default();
+    let mut buffer = [0u8; 15];
+    for previous in &block.instructions[..index] {
         let previous_bytes = crate::ir::decode_hex_into(&previous.bytes, &mut buffer)?;
-        if let Some(load) = crate::ne_far_refs::constant_load(&buffer[..previous_bytes]) {
-            regs[usize::from(load.register)] = Some(load.value);
+        if let Some(previous_insn) =
+            crate::ne_far_refs::decode_instruction(&buffer[..previous_bytes])
+        {
+            crate::ne_far_refs::advance_state(&mut state, &previous_insn);
+        } else {
+            state = crate::ne_far_refs::ConstantState::default();
         }
     }
-    let disp16 = operand.effective_disp(&regs)?;
+    let disp16 = operand.effective_disp(&state.regs)?;
     let slots = crate::ne_far_refs::far_pointer_slots(image);
     let (slot, target) = crate::ne_far_refs::resolve_static_slot(image, &slots, disp16)?;
     let (kind, destination, is_import) = match target {

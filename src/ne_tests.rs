@@ -1978,3 +1978,112 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         );
     }
 }
+
+/// `mov bx, 0x0004` followed by harmless instructions before `call far [bx]`:
+/// straight-line constant propagation must reach the far transfer.
+#[test]
+fn indirect_far_resolves_through_straight_line_constant_propagation() {
+    let mut one = vec![
+        0xbb, 0x04, 0x00, // mov bx, 0x0004
+        0x90, // nop
+        0x3d, 0x01, 0x00, // cmp ax, 1
+        0x51, // push cx
+        0xff, 0x1f, // call far [bx] at 0x0008
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let data_bytes = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let sites = crate::ne_far_refs::indirect_far_sites(&image);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].source, 0x1_0008);
+    assert_eq!(sites[0].slot, 0x2_0004);
+    assert_eq!(sites[0].target, 0x1_0010);
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let call = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0008)
+        .expect("call far [bx]");
+    assert_eq!(
+        call.pe_import.as_deref().unwrap().target.slot_address,
+        0x1_0010
+    );
+    assert!(decompiled(&graph).contains("call(0x10010)"));
+}
+
+/// The bytes `ff 1e 04 00` inside `mov ax, 0x1eff; add al, 0` are not an
+/// instruction boundary, so the byte-wise scanner must not mistake them for
+/// `call far [0x0004]`.
+#[test]
+fn indirect_far_scan_follows_instruction_boundaries_not_immediates() {
+    let mut one = vec![
+        0xb8, 0xff, 0x1e, // mov ax, 0x1eff
+        0x04, 0x00, // add al, 0
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let data_bytes = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    assert!(crate::ne_far_refs::indirect_far_sites(&image).is_empty());
+    assert!(crate::ne_far_refs::callback_pointer_targets(&image).is_empty());
+}
+
+/// When two data segments expose a far pointer at the same 16-bit offset,
+/// `static_slot_candidates` orders data addresses ascending, so resolution is
+/// deterministic and does not depend on the order relocation rows were read.
+#[test]
+fn static_slot_disambiguation_is_deterministic_across_data_segments() {
+    let mut one = vec![0xff, 0x1e, 0x04, 0x00, 0xcb]; // call far [0x0004]; retf
+    one.resize(0x10, 0x90);
+    let low = vec![0_u8; 0x10];
+    let high = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&high, vec![far(0, 0x04, 1, 0x0018)]),
+            data(&low, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let candidates = crate::ne_far_refs::static_slot_candidates(&image, 0x0004);
+    assert_eq!(candidates, vec![0x2_0004, 0x3_0004, 0x1_0004]);
+    let slots = crate::ne_far_refs::far_pointer_slots(&image);
+    let (slot, target) =
+        crate::ne_far_refs::resolve_static_slot(&image, &slots, 0x0004).expect("resolved slot");
+    assert_eq!(slot, 0x2_0004);
+    assert_eq!(
+        target,
+        &crate::ne::NeRelocation::Internal { address: 0x1_0018 }
+    );
+}

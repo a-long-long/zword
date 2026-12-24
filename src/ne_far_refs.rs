@@ -12,14 +12,160 @@
 //! patched by a far-pointer relocation record or as two adjacent 16-bit fields
 //! patched by an `Offset16` + `Selector16` pair of records. Both forms are
 //! collected by [`far_pointer_slots`]. For a register-indexed operand such as
-//! `call far [bx]`, the displacement is only resolved when the base/index
-//! registers are set to constants by immediately preceding `mov reg, imm16`
-//! or `lea reg, [disp16]` instructions; nothing is guessed from data.
+//! `call far [bx]`, executable code is decoded on exact instruction boundaries
+//! and 16-bit register constants are propagated through straight-line runs
+//! (from `mov r16, imm16`, `lea r16, [disp16]`, register copies and `xor`/`sub`
+//! self-clears). Unknown instructions and control-flow boundaries clear the
+//! state, so nothing is guessed from data or from immediates.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
+
 use crate::image::Image;
 use crate::ne::{NeFixupSource, NeFixupTarget, NeRelocation};
+
+/// Decode one 16-bit x86 instruction from the start of `bytes`.
+pub(crate) fn decode_instruction(bytes: &[u8]) -> Option<Instruction> {
+    let mut decoder = Decoder::with_ip(16, bytes, 0, DecoderOptions::NONE);
+    let insn = decoder.decode();
+    (!insn.is_invalid()).then_some(insn)
+}
+
+/// The ModRM / iced register encoding of a 16-bit general register (or one of
+/// its 8-bit halves, whose write invalidates the whole 16-bit constant).
+fn gp_index(reg: Register) -> Option<u8> {
+    match reg {
+        Register::AX | Register::AL | Register::AH => Some(0),
+        Register::CX | Register::CL | Register::CH => Some(1),
+        Register::DX | Register::DL | Register::DH => Some(2),
+        Register::BX | Register::BL | Register::BH => Some(3),
+        Register::SP | Register::SPL => Some(4),
+        Register::BP | Register::BPL => Some(5),
+        Register::SI | Register::SIL => Some(6),
+        Register::DI | Register::DIL => Some(7),
+        _ => None,
+    }
+}
+
+/// Known 16-bit general register constants at a point in a straight-line
+/// instruction sequence, indexed by ModRM register encoding
+/// (`0=AX, 1=CX, 2=DX, 3=BX, 4=SP, 5=BP, 6=SI, 7=DI`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConstantState {
+    pub(crate) regs: [Option<u16>; 8],
+}
+
+impl ConstantState {
+    /// Apply one decoded 16-bit instruction, recording constant loads and
+    /// conservatively dropping any register whose value may have changed.
+    /// Unknown instructions clear all registers so no value is ever guessed.
+    pub(crate) fn apply(&mut self, insn: &Instruction) {
+        let constant = match insn.mnemonic() {
+            Mnemonic::Mov
+                if insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Immediate16 =>
+            {
+                gp_index(insn.op0_register()).map(|reg| (reg, insn.immediate16()))
+            }
+            Mnemonic::Lea
+                if insn.op0_kind() == OpKind::Register
+                    && insn.memory_base() == Register::None
+                    && insn.memory_index() == Register::None =>
+            {
+                gp_index(insn.op0_register()).map(|reg| (reg, insn.memory_displacement64() as u16))
+            }
+            Mnemonic::Mov
+                if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register =>
+            {
+                gp_index(insn.op0_register())
+                    .zip(gp_index(insn.op1_register()))
+                    .and_then(|(dst, src)| self.regs[usize::from(src)].map(|value| (dst, value)))
+            }
+            Mnemonic::Xor | Mnemonic::Sub
+                if insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op0_register() == insn.op1_register() =>
+            {
+                gp_index(insn.op0_register()).map(|reg| (reg, 0))
+            }
+            _ => None,
+        };
+        if let Some((reg, value)) = constant {
+            self.regs[usize::from(reg)] = Some(value);
+            return;
+        }
+        match clobber(insn) {
+            Clobber::None => {}
+            Clobber::One(reg) => self.regs[usize::from(reg)] = None,
+            Clobber::All => self.regs = [None; 8],
+        }
+    }
+}
+
+/// How an instruction affects the known 16-bit general register constants.
+enum Clobber {
+    None,
+    One(u8),
+    All,
+}
+
+/// Instructions whose 16-bit form clobbers every general register.
+fn writes_all_gp(insn: &Instruction) -> bool {
+    use Mnemonic::*;
+    matches!(
+        insn.mnemonic(),
+        Pusha | Popa | Iret | Into | Cbw | Cwd | Lahf | Mul | Imul | Div | Idiv | Xlatb
+    )
+}
+
+/// Conservative register write set of one decoded 16-bit instruction.
+fn clobber(insn: &Instruction) -> Clobber {
+    if writes_all_gp(insn) {
+        return Clobber::All;
+    }
+    use Mnemonic::*;
+    match insn.mnemonic() {
+        // Instructions that never write a general register.
+        Nop | Clc | Stc | Cmc | Cld | Std | Cli | Sti | Sahf | Cmp | Test | Pushf | Pushfq
+        | Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge
+        | Jle | Jg | Jcxz | Loop | Loope | Loopne | Call | Ret | Retf | Int | Int3 | Hlt | Wait
+        | Bound | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Movsb | Movsw | Movsd
+        | Movsq | Stosb | Stosw | Stosd | Stosq | Lodsb | Lodsw | Lodsd | Lodsq | Cmpsb | Cmpsw
+        | Cmpsd | Cmpsq | Scasb | Scasw | Scasd | Scasq => Clobber::None,
+        // `LEA` and single-destination ALU/move instructions write op0; `XCHG`
+        // additionally writes op1.
+        Lea | Mov | Movzx | Movsx | Add | Adc | Sub | Sbb | And | Or | Xor | Inc | Dec | Neg
+        | Not | Shl | Shr | Sar | Rol | Ror | Rcl | Rcr | Pop | Lds | Les => {
+            gp_index(insn.op0_register()).map_or(Clobber::All, Clobber::One)
+        }
+        Push => Clobber::One(4),
+        Xchg => match (gp_index(insn.op0_register()), gp_index(insn.op1_register())) {
+            (Some(a), Some(b)) if a == b => Clobber::One(a),
+            _ => Clobber::All,
+        },
+        // Unknown instruction: invalidate everything rather than propagate a
+        // stale constant.
+        _ => Clobber::All,
+    }
+}
+
+/// Whether a decoded 16-bit instruction ends a straight-line constant
+/// propagation region.
+fn is_boundary(insn: &Instruction) -> bool {
+    !matches!(insn.flow_control(), FlowControl::Next)
+}
+
+/// Advance a straight-line constant state by one decoded instruction,
+/// resetting it at control-flow boundaries.
+pub(crate) fn advance_state(state: &mut ConstantState, insn: &Instruction) {
+    state.apply(insn);
+    if is_boundary(insn) {
+        *state = ConstantState::default();
+    }
+}
 
 /// Candidate linear patch addresses for a static 16-bit offset `disp16`.
 pub(crate) fn static_slot_candidates(image: &Image, disp16: u16) -> Vec<u64> {
@@ -37,6 +183,8 @@ pub(crate) fn static_slot_candidates(image: &Image, disp16: u16) -> Vec<u64> {
             data.push(address);
         }
     }
+    data.sort_unstable();
+    code.sort_unstable();
     data.extend(code);
     data
 }
@@ -108,12 +256,6 @@ pub(crate) fn resolve_static_slot<'a>(
         .find_map(|slot| far_slots.get(&slot).map(|target| (slot, target)))
 }
 
-/// The 16-bit general register encoding used by ModRM addressing.
-pub(crate) const REG_BX: u8 = 3;
-pub(crate) const REG_BP: u8 = 5;
-pub(crate) const REG_SI: u8 = 6;
-pub(crate) const REG_DI: u8 = 7;
-
 /// The decoded memory operand of an `FF /3` CALL m16:16 or `FF /5` JMP m16:16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndirectFarOperand {
@@ -142,125 +284,55 @@ impl IndirectFarOperand {
     }
 }
 
-/// Decode a 16-bit indirect far transfer (`FF /3` CALL m16:16, `FF /5`
-/// JMP m16:16), allowing legacy prefixes and every 16-bit ModRM addressing
-/// form. Returns the operand together with its instruction length.
-pub(crate) fn indirect_far_operand(bytes: &[u8]) -> Option<IndirectFarOperand> {
-    let mut index = 0;
-    while index < bytes.len()
-        && matches!(
-            bytes[index],
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
-        )
-    {
-        index += 1;
-    }
-    let b = bytes.get(index..)?;
-    if b.len() < 2 || b[0] != 0xff {
-        return None;
-    }
-    let modrm = b[1];
-    let reg = (modrm >> 3) & 7;
-    let rm = modrm & 7;
-    let mod_bits = modrm >> 6;
-    let is_call = reg == 3;
-    if !is_call && reg != 5 {
-        return None;
-    }
-    let (disp, base, index_reg, length) = match (mod_bits, rm) {
-        (0, 6) => {
-            let disp = u16::from_le_bytes([*b.get(2)?, *b.get(3)?]);
-            (disp, None, None, 4)
-        }
-        (0, rm) => {
-            let (base, index) = modrm_16_registers(rm).unwrap_or((None, None));
-            (0, base, index, 2)
-        }
-        (1, rm) => {
-            let disp8 = *b.get(2)? as i8;
-            let (base, index) = modrm_16_registers(rm).map_or((Some(REG_BP), None), |(b, i)| (b, i));
-            (u16::from(disp8 as i16 as u16), base, index, 3)
-        }
-        (2, rm) => {
-            let disp = u16::from_le_bytes([*b.get(2)?, *b.get(3)?]);
-            let (base, index) = modrm_16_registers(rm).map_or((Some(REG_BP), None), |(b, i)| (b, i));
-            (disp, base, index, 4)
-        }
+/// The decoded memory operand of a `FF /3` CALL m16:16 or `FF /5` JMP m16:16.
+pub(crate) fn far_operand(insn: &Instruction) -> Option<IndirectFarOperand> {
+    let is_call = match insn.code() {
+        Code::Call_m1616 => true,
+        Code::Jmp_m1616 => false,
         _ => return None,
     };
+    if insn.op0_kind() != OpKind::Memory {
+        return None;
+    }
     Some(IndirectFarOperand {
-        disp,
-        base,
-        index: index_reg,
+        disp: insn.memory_displacement64() as u16,
+        base: gp_index(insn.memory_base()),
+        index: gp_index(insn.memory_index()),
         is_call,
-        length: u8::try_from(index + length).ok()?,
+        length: u8::try_from(insn.len()).ok()?,
     })
 }
 
-/// Base and index register of a 16-bit ModRM `rm` field (excluding `rm = 6`,
-/// which is the direct `[disp16]` / `[bp+disp]` form).
-fn modrm_16_registers(rm: u8) -> Option<(Option<u8>, Option<u8>)> {
-    match rm {
-        0 => Some((Some(REG_BX), Some(REG_SI))),
-        1 => Some((Some(REG_BX), Some(REG_DI))),
-        2 => Some((Some(REG_BP), Some(REG_SI))),
-        3 => Some((Some(REG_BP), Some(REG_DI))),
-        4 => Some((None, Some(REG_SI))),
-        5 => Some((None, Some(REG_DI))),
-        7 => Some((Some(REG_BX), None)),
-        _ => None,
+/// Walk every executable NE segment on exact decoded 16-bit instruction
+/// boundaries, carrying a straight-line [`ConstantState`]. The state is
+/// reset at each control-flow boundary so constants never leak across joins.
+pub(crate) fn for_each_executable_instruction(
+    image: &Image,
+    mut visit: impl FnMut(u64, &Instruction, &ConstantState),
+) {
+    for segment in &image.info.segments {
+        if !segment.executable {
+            continue;
+        }
+        let length = segment.file_size.min(segment.memory_size).min(1 << 20);
+        if length == 0 {
+            continue;
+        }
+        let Ok(read) = image.read_mapped_prefix(segment.address, length as usize) else {
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(16, &read.bytes, segment.address, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        let mut state = ConstantState::default();
+        while decoder.can_decode() {
+            decoder.decode_out(&mut insn);
+            if insn.is_invalid() {
+                break;
+            }
+            visit(insn.ip(), &insn, &state);
+            advance_state(&mut state, &insn);
+        }
     }
-}
-
-/// A preceding instruction that loads a 16-bit constant into a register:
-/// `mov r16, imm16` (`B8+r`) or `lea r16, [disp16]` (`8D /r` with `mod=00
-/// rm=110`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConstantLoad {
-    pub(crate) register: u8,
-    pub(crate) value: u16,
-    pub(crate) length: usize,
-}
-
-pub(crate) fn constant_load(bytes: &[u8]) -> Option<ConstantLoad> {
-    let b = bytes.get(..)?;
-    if b.len() >= 3 && (0xb8..=0xbf).contains(&b[0]) {
-        // `66 B8+r` is a 32-bit mov; `preceding_constants` excludes it.
-        return Some(ConstantLoad {
-            register: b[0] - 0xb8,
-            value: u16::from_le_bytes([b[1], b[2]]),
-            length: 3,
-        });
-    }
-    if b.len() >= 4 && b[0] == 0x8d && b[1] >> 6 == 0 && b[1] & 7 == 6 {
-        return Some(ConstantLoad {
-            register: (b[1] >> 3) & 7,
-            value: u16::from_le_bytes([b[2], b[3]]),
-            length: 4,
-        });
-    }
-    None
-}
-
-/// Known 16-bit register constants loaded by an instruction immediately
-/// before an indirect far transfer. Only a directly preceding `mov r16,
-/// imm16` or `lea r16, [disp16]` is accepted; anything else leaves the
-/// registers unknown so no target is guessed.
-pub(crate) fn preceding_constants(bytes_before: &[u8]) -> [Option<u16>; 8] {
-    let mut regs = [None; 8];
-    if let Some(tail) = bytes_before.len().checked_sub(3)
-        && (tail == 0 || bytes_before[tail - 1] != 0x66)
-        && let Some(load) = constant_load(&bytes_before[tail..])
-    {
-        regs[usize::from(load.register)] = Some(load.value);
-    }
-    if let Some(tail) = bytes_before.len().checked_sub(4)
-        && let Some(load) = constant_load(&bytes_before[tail..])
-        && load.length == 4
-    {
-        regs[usize::from(load.register)] = Some(load.value);
-    }
-    regs
 }
 
 /// One statically resolved indirect far transfer in executable NE code.
@@ -274,62 +346,44 @@ pub(crate) struct IndirectFarSite {
     pub(crate) is_import: bool,
 }
 
-/// Scan executable NE code for indirect far transfers whose effective
-/// displacement (static or propagated from an immediately preceding constant
-/// load) resolves to a relocated far-pointer slot.
+/// Scan executable NE code on instruction boundaries for indirect far
+/// transfers whose effective displacement (static or propagated through a
+/// straight-line constant load) resolves to a relocated far-pointer slot.
 pub(crate) fn indirect_far_sites(image: &Image) -> Vec<IndirectFarSite> {
     let relocations = far_pointer_slots(image);
     if relocations.is_empty() {
         return Vec::new();
     }
     let mut sites = Vec::new();
-    for segment in &image.info.segments {
-        if !segment.executable {
-            continue;
-        }
-        let length = segment.file_size.min(segment.memory_size).min(1 << 20);
-        if length == 0 {
-            continue;
-        }
-        let Ok(read) = image.read_mapped_prefix(segment.address, length as usize) else {
-            continue;
+    for_each_executable_instruction(image, |source, insn, state| {
+        let Some(operand) = far_operand(insn) else {
+            return;
         };
-        let bytes = &read.bytes;
-        let mut at = 0;
-        while at < bytes.len() {
-            let Some(operand) = indirect_far_operand(&bytes[at..]) else {
-                at += 1;
-                continue;
-            };
-            let before = &bytes[at.saturating_sub(4)..at];
-            let regs = preceding_constants(before);
-            let Some(disp16) = operand.effective_disp(&regs) else {
-                at += 1;
-                continue;
-            };
-            if let Some((slot, target)) = resolve_static_slot(image, &relocations, disp16) {
-                let kind = if target_is_import(target) {
-                    Some(true)
-                } else {
-                    matches!(target, NeRelocation::Internal { .. }).then_some(false)
-                };
-                if let Some(is_import) = kind {
-                    sites.push(IndirectFarSite {
-                        source: segment.address | at as u64,
-                        slot,
-                        target: match target {
-                            NeRelocation::Internal { address } => *address,
-                            NeRelocation::Import { .. } => slot,
-                        },
-                        is_call: operand.is_call,
-                        size: operand.length,
-                        is_import,
-                    });
-                }
-            }
-            at += usize::from(operand.length.max(1));
+        let Some(disp16) = operand.effective_disp(&state.regs) else {
+            return;
+        };
+        let Some((slot, target)) = resolve_static_slot(image, &relocations, disp16) else {
+            return;
+        };
+        let kind = if target_is_import(target) {
+            Some(true)
+        } else {
+            matches!(target, NeRelocation::Internal { .. }).then_some(false)
+        };
+        if let Some(is_import) = kind {
+            sites.push(IndirectFarSite {
+                source,
+                slot,
+                target: match target {
+                    NeRelocation::Internal { address } => *address,
+                    NeRelocation::Import { .. } => slot,
+                },
+                is_call: operand.is_call,
+                size: operand.length,
+                is_import,
+            });
         }
-    }
+    });
     sites
 }
 
@@ -357,63 +411,36 @@ pub(crate) fn callback_pointer_targets(image: &Image) -> Vec<(u64, u64)> {
         return Vec::new();
     }
     let mut callbacks = Vec::new();
-    for segment in &image.info.segments {
-        if !segment.executable {
-            continue;
-        }
-        let length = segment.file_size.min(segment.memory_size).min(1 << 20);
-        if length == 0 {
-            continue;
-        }
-        let Ok(read) = image.read_mapped_prefix(segment.address, length as usize) else {
-            continue;
+    for_each_executable_instruction(image, |_, insn, state| {
+        let Some(operand) = far_operand(insn) else {
+            return;
         };
-        let bytes = &read.bytes;
-        let mut at = 0;
-        while at + 3 <= bytes.len() {
-            let Some(load) = constant_load(&bytes[at..]) else {
-                at += 1;
-                continue;
-            };
-            let mut uses_register = false;
-            let limit = (at + 64).min(bytes.len());
-            let mut scan = at + load.length;
-            while scan + 2 <= limit {
-                if let Some(operand) = indirect_far_operand(&bytes[scan..])
-                    && (operand.base == Some(load.register)
-                        || operand.index == Some(load.register))
-                {
-                    uses_register = true;
-                    break;
-                }
-                scan += 1;
-            }
-            if !uses_register {
-                at += 1;
-                continue;
-            }
-            if let Some((slot, _)) = resolve_static_slot(image, &slots, load.value) {
-                let mut start = slot;
-                while let Some(previous) = start.checked_sub(4)
-                    && slots.contains_key(&previous)
-                {
-                    start = previous;
-                }
-                let mut cursor = start;
-                while slots.contains_key(&cursor) {
-                    if let Some(NeRelocation::Internal { address }) = slots.get(&cursor)
-                        && image.is_executable_address(*address)
-                    {
-                        callbacks.push((cursor, *address));
-                    }
-                    cursor += 4;
-                }
-            }
-            at += load.length;
+        if operand.base.is_none() && operand.index.is_none() {
+            return;
         }
-    }
+        let Some(disp16) = operand.effective_disp(&state.regs) else {
+            return;
+        };
+        let Some((slot, _)) = resolve_static_slot(image, &slots, disp16) else {
+            return;
+        };
+        let mut start = slot;
+        while let Some(previous) = start.checked_sub(4)
+            && slots.contains_key(&previous)
+        {
+            start = previous;
+        }
+        let mut cursor = start;
+        while slots.contains_key(&cursor) {
+            if let Some(NeRelocation::Internal { address }) = slots.get(&cursor)
+                && image.is_executable_address(*address)
+            {
+                callbacks.push((cursor, *address));
+            }
+            cursor += 4;
+        }
+    });
     callbacks.sort_unstable();
     callbacks.dedup();
     callbacks
 }
-
