@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
+        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -672,8 +672,8 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
     assert!(direct.contains("return_to_caller(0)"), "{direct}");
     let pipeline = decompiled(&graph);
     assert!(
-        pipeline.contains("SegmentBase { segment: \"cs\" }")
-            && !pipeline.contains("far return pops CS"),
+        !pipeline.contains("far return pops CS")
+            && !pipeline.contains("d0 = live_in("),
         "{pipeline}"
     );
 }
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
+        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -959,10 +959,12 @@ fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
         ssa.issues
     );
     let pipeline = decompiled(&graph);
-    assert!(pipeline.contains("x86_rep_movs8"), "{pipeline}");
     assert!(
-        pipeline.contains("SegmentBase { segment: \"ds\" }")
-            && pipeline.contains("SegmentBase { segment: \"es\" }"),
+        pipeline.contains("__x86_string_element_bits8_move_count"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("ds_base=ds_base") && pipeline.contains("es_base=es_base"),
         "{pipeline}"
     );
     assert!(
@@ -996,22 +998,25 @@ fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
         },
     )
     .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.effects.contains(&Effect::X86Lock)),
+        "{:?}",
+        ir.blocks
+    );
     let pipeline = decompiled(&graph);
-    assert!(pipeline.contains("x86_clear_carry"), "{pipeline}");
-    assert!(pipeline.contains("x86_clear_direction"), "{pipeline}");
-    assert!(pipeline.contains("x86_sahf_flags"), "{pipeline}");
-    assert!(pipeline.contains("x86_lahf"), "{pipeline}");
-    assert!(
-        pipeline.contains("lock: atomic read-modify-write"),
-        "{pipeline}"
-    );
-    assert!(
-        pipeline.contains("SegmentBase { segment: \"cs\" }"),
-        "{pipeline}"
-    );
-    assert!(pipeline.contains("iret pops FLAGS"), "{pipeline}");
-    assert!(pipeline.contains("cli clears IF"), "{pipeline}");
-    assert!(pipeline.contains("pushf stores FLAGS"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"cli clears IF"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"sti sets IF"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"pushf stores FLAGS"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"popf loads FLAGS"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"iret pops FLAGS"), "{pipeline}");
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
 #[test]
@@ -1032,12 +1037,13 @@ fn nested_enter_is_exact_in_ne_profile_86() {
     )
     .unwrap();
     let pipeline = decompiled(&graph);
-    assert!(pipeline.contains("x86_enter16"), "{pipeline}");
+    assert!(pipeline.contains("__x86_enter_alloc8_level2"), "{pipeline}");
     assert!(!pipeline.contains("ConflictingWrites"), "{pipeline}");
     assert!(
         !pipeline.contains("pushes a display chain"),
         "{pipeline}"
     );
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
 #[test]
@@ -1058,15 +1064,13 @@ fn indirect_far_transfers_are_modeled_in_ne_profile_86() {
     )
     .unwrap();
     let pipeline = decompiled(&graph);
-    assert!(pipeline.contains("jump_indirect"), "{pipeline}");
-    assert!(
-        pipeline.contains("SegmentBase { segment: \"cs\" }"),
-        "{pipeline}"
-    );
+    assert!(pipeline.contains("__jump_indirect("), "{pipeline}");
+    assert!(pipeline.contains("ds_base"), "{pipeline}");
     assert!(
         !pipeline.contains("indirect far transfer"),
         "{pipeline}"
     );
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
 /// A small deterministic generator for the mutation loop.
@@ -1269,10 +1273,13 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
     assert_eq!(transfer.target.library.text, "KERNEL");
     assert_eq!(transfer.target.ordinal, Some(91));
     let listing = decompiled(&graph);
-    assert!(listing.contains("inferred x86_16_cdecl_far ABI"), "{listing}");
-    assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
-    assert!(listing.contains("call(ne_import(\"KERNEL.91\"))"), "{listing}");
-    assert!(listing.contains("call(0x10010)"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 2 calls"),
+        "{listing}"
+    );
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
+    assert!(listing.contains("sub_10010("), "{listing}");
+    assert!(!listing.contains("d0 = live_in("), "{listing}");
 }
 
 /// A module whose entry pushes `pushes`, calls the relocated `KERNEL.91`
@@ -1339,8 +1346,11 @@ fn relocated_import_calls_infer_pascal_callee_pops_from_pushed_arguments() {
     );
     assert!(call.effects.iter().any(crate::x86_16_abi::is_stack_adjustment));
     let listing = decompiled(&graph);
-    assert!(listing.contains("inferred x86_16_pascal_far ABI"), "{listing}");
-    assert!(listing.contains("call(ne_import(\"KERNEL.91\"))"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_pascal_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
     // The previous schema keeps the assumed caller-cleanup convention.
     let older = find_call(crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION);
     assert!(
@@ -1397,7 +1407,10 @@ fn relocated_import_with_caller_cleanup_does_not_double_count() {
         call.effects
     );
     let listing = decompiled(&graph);
-    assert!(listing.contains("inferred x86_16_cdecl_far ABI"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
 }
 
 #[test]
@@ -1573,12 +1586,12 @@ fn register_indexed_indirect_far_transfers_resolve_and_annotate_imports() {
     assert_eq!(transfer.target.library.text, "KERNEL");
     assert_eq!(transfer.target.ordinal, Some(91));
     let listing = decompiled(&graph);
-    assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
     assert!(
-        listing.contains("call(ne_import(\"KERNEL.91\"))"),
+        listing.contains("// assumes: x86_16_cdecl_far"),
         "{listing}"
     );
-    assert!(listing.contains("jump_unrecovered(0x10010)"), "{listing}");
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
+    assert!(listing.contains("__jump_unrecovered(0x10010)"), "{listing}");
     let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
     assert!(
         rows.iter().any(|row| {
@@ -1890,15 +1903,53 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
+        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
     assert!(!listing.contains("16-bit call stack and ABI effects are not modeled"), "{listing}");
+}
+
+#[test]
+fn segment_base_writes_stay_in_the_native_pipeline() {
+    // `rep movsb` carries a bounded opaque effect over `ds_base` and
+    // `es_base`: renaming must find those variables instead of failing the
+    // native SSA build and falling back to the legacy flat listing.
+    let body = [
+        0xbe, 0x00, 0x02, // mov si, 0x200
+        0xbf, 0x00, 0x04, // mov di, 0x400
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xf3, 0xa4, // rep movsb
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let profile = crate::decompile::profile::for_graph(
+        crate::decompile::profile::current(),
+        &graph,
+    );
+    let ir = crate::ir::lift_function(&graph);
+    let build = crate::decompile::ssa_build::build(
+        &ir,
+        &crate::decompile::pipeline::build_options(profile),
+    );
+    assert!(build.is_ok(), "{:?}", build.err());
+    let listing = decompiled(&graph);
+    assert!(listing.contains("es_base=es_base"), "{listing}");
+    assert!(!listing.contains("d0 = live_in("), "{listing}");
 }
 
 /// A far caller at 1:0000 calling a `__pascal` far callee at 2:0000 whose
@@ -1997,7 +2048,11 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
         crate::decompile::calls::incoming_stack_base(crate::ir::CallConvention::X86_16Cdecl),
         Some(2)
     );
-    assert!(decompiled(&graph).contains("inferred x86_16_pascal_far ABI"));
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_pascal_far"),
+        "{listing}"
+    );
 }
 
 #[test]
@@ -2081,15 +2136,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_IMPORT_STACK_BALANCE_PROFILE
+        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
@@ -2152,7 +2207,8 @@ fn indirect_far_resolves_through_straight_line_constant_propagation() {
         call.pe_import.as_deref().unwrap().target.slot_address,
         0x1_0010
     );
-    assert!(decompiled(&graph).contains("call(0x10010)"));
+    let listing = decompiled(&graph);
+    assert!(listing.contains("sub_10010("), "{listing}");
 }
 
 /// The bytes `ff 1e 04 00` inside `mov ax, 0x1eff; add al, 0` are not an

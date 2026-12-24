@@ -52,8 +52,8 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; the v195, v196, v197 and v198 sweep plans carry the
-  v194 export discovery marker).
+  (`ne_far_call` evidence; the v195, v196, v197, v198 and v199 sweep plans carry
+  the v194 export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
   register and performs an indirect far transfer (`FF /3` CALL m16:16 or
@@ -69,7 +69,9 @@ no target, and a fall-through that leaves a window ends the block.
   `call(0x...)` / `jump_unrecovered(0x...)` `ControlTarget::Direct`, and an
   import becomes `call(ne_import("KERNEL.91"))` / `jump_indirect(ne_import(...))`
   with the resolved far-pointer record as a comment. Earlier profiles keep the
-  computed `CS:IP` pointer expression.
+  computed `CS:IP` pointer expression. In the native C-like emitter (profile 91
+  and later) a resolved import far call is named `KERNEL_ordinal_91(...)`, while
+  the legacy flat listing prints `call(ne_import("KERNEL.91"))`.
 - The entry table, the resident name table and the non-resident name table.
   Ordinals with an entry become function names (`ordinal -> address`) in the
   function index, so `find_function`, `function_at` and `decompile` accept an
@@ -116,13 +118,14 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 66 and
-semantic profile 90, adding inferred `__pascal` argument bytes on relocated
-import calls (below). NE functions analyzed before this support need a
+`cs_base` from the stack. New NE decompilations use IR schema 67 and
+semantic profile 91, adding inferred `__pascal` argument bytes on relocated
+import calls (below) and interning segment-base pseudo-registers in the native
+SSA builder (profile 91). NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v198 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 90 under it. The
+A sweep of an NE module plans the v199 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 91 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -250,6 +253,17 @@ the earlier `x86_16_cdecl_far` / `CallerCleanup` / `Assumed` treatment, so the
 same bytes are never counted twice. Earlier profiles keep imports under the
 assumed caller-cleanup convention.
 
+### Segment-base SSA variables (profile 91)
+
+Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
+`fs_base` and `gs_base` in the native SSA builder's `Variable::SegmentBase`
+table as well as by their `*_base` root name. Earlier profiles interned only the
+root name, so a rename that looked up a segment base failed the native build and
+fell back to the legacy flat listing (`d0 = live_in(...)`) for every NE function
+that wrote a segment base, including `retf` and string instructions. With
+profile 91 those functions stay in the native C-like emitter; profiles up to 90
+keep their saved text.
+
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
 reconstructed into relocated far-pointer slots. For an indirect far transfer
@@ -295,8 +309,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v198), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-90 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v199), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-91 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

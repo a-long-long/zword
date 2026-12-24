@@ -164,6 +164,11 @@ pub(crate) const X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION: u32 = 65;
 /// follows the call, modeling the callee's `SP` adjustment explicitly. Every
 /// other architecture lifts as under schema 65.
 pub(crate) const X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION: u32 = 66;
+/// NE segment-base pseudo-registers are interned once in the native SSA
+/// builder, so an NE function that writes `cs_base`, `ds_base`, `es_base` or
+/// `ss_base` stays in the native pipeline instead of falling back to the
+/// legacy flat listing. Every other architecture lifts as under schema 66.
+pub(crate) const X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION: u32 = 67;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -230,6 +235,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
             | X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
             | X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
     )
 }
 

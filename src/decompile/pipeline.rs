@@ -1546,6 +1546,8 @@ pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         arm32_svc_registers: profile.has_svc_registers(),
+        intern_segment_bases: profile.ir_schema
+            >= crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
         ..BuildOptions::default()
     }
 }

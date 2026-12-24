@@ -2817,3 +2817,42 @@ mod aarch64_dit {
         }
     }
 }
+
+mod segment_base_vars {
+    use super::*;
+    use crate::decompile::limits::{Budget, WORK_BUDGET};
+
+    #[test]
+    fn segment_base_pseudo_registers_are_interned_once_and_found_by_name() {
+        let mut vars = Vars::new(true);
+        let budget = Budget::new(WORK_BUDGET);
+        let first = vars.intern_register("es_base", &budget).unwrap();
+        assert_eq!(vars.lookup_register("es_base"), Some(first));
+        assert_eq!(
+            vars.lookup(&Variable::SegmentBase {
+                segment: "es".into()
+            }),
+            Some(first)
+        );
+        assert_eq!(vars.intern_register("es_base", &budget).unwrap(), first);
+        assert_eq!(vars.list.len(), 1);
+    }
+
+    #[test]
+    fn earlier_profiles_do_not_intern_segment_bases_in_other() {
+        let mut vars = Vars::new(false);
+        let budget = Budget::new(WORK_BUDGET);
+        let first = vars.intern_register("es_base", &budget).unwrap();
+        assert_eq!(
+            vars.lookup(&Variable::SegmentBase {
+                segment: "es".into()
+            }),
+            None
+        );
+        // Without the `self.other` entry, a second reference creates a new
+        // variable instead of resolving to the first one: renaming cannot
+        // find the segment-base variable by its `Variable::SegmentBase` key.
+        assert_eq!(vars.intern_register("es_base", &budget).unwrap(), first + 1);
+        assert_eq!(vars.list.len(), 2);
+    }
+}

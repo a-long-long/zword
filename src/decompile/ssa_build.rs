@@ -69,6 +69,10 @@ pub struct BuildOptions {
     /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
     /// of the call number to R7 before `svc 0` is an input of the call.
     pub arm32_svc_registers: bool,
+    /// Intern `*_base` segment pseudo-registers under their
+    /// `Variable::SegmentBase` key so renaming can find them (NE IR schema
+    /// 67 and later). Earlier profiles keep their saved text.
+    pub intern_segment_bases: bool,
 }
 
 impl Default for BuildOptions {
@@ -80,6 +84,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
+            intern_segment_bases: false,
         }
     }
 }
@@ -3878,16 +3883,24 @@ struct Vars {
     other: BTreeMap<Variable, VarId>,
     // Every lookup path shares this first-seen ordering.
     list: Vec<Var>,
+    intern_segment_bases: bool,
 }
 
-impl Default for Vars {
-    fn default() -> Self {
+impl Vars {
+    fn new(intern_segment_bases: bool) -> Self {
         Self {
             aarch64_registers: [NO_VAR; STACK_POINTER_REGISTER + 1],
             registers: BTreeMap::new(),
             other: BTreeMap::new(),
             list: Vec::new(),
+            intern_segment_bases,
         }
+    }
+}
+
+impl Default for Vars {
+    fn default() -> Self {
+        Self::new(false)
     }
 }
 
@@ -3943,6 +3956,11 @@ impl Vars {
                 64
             }
         } else if segment_base {
+            // Segment-base pseudo-registers are looked up by their
+            // `Variable::SegmentBase` key, not by the raw `*_base` name.
+            if self.intern_segment_bases {
+                self.other.insert(variable.clone(), id);
+            }
             var_type(&variable).0
         } else {
             self.registers
@@ -4217,7 +4235,7 @@ impl<'a> Builder<'a> {
             callee_overwrites_preserved,
             float_sites: &NO_FLOAT_SITES,
             budget,
-            vars: Vars::default(),
+            vars: Vars::new(options.intern_segment_bases),
             plans: Vec::new(),
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
