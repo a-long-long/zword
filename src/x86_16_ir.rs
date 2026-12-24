@@ -13,9 +13,10 @@ use iced_x86::{
 
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
-    CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BcdOp,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
+    CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
     binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
     unsupported, x86_core,
 };
@@ -614,6 +615,11 @@ fn lift_flag_control(operands: Operands<'_>) -> Option<Vec<Effect>> {
 
 fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
+    if operands.schema_version >= X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION {
+        if let Some(effects) = lift_extended(operands) {
+            return Some(effects);
+        }
+    }
     use Mnemonic::*;
     match instruction.mnemonic() {
         Adc => lift_with_carry(operands, BinaryOp::Add, FlagRule::X86AddCarry),
@@ -643,6 +649,79 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => lift_conditional(operands, false),
         _ => None,
     }
+}
+
+/// 16-bit scalar instructions enabled from schema 65: the memory form of
+/// `XCHG` (implicitly locked), `SHLD`/`SHRD`, `PUSHA`/`POPA`, `XLAT`, and the
+/// BCD adjustments. Earlier schemas keep them unsupported.
+fn lift_extended(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    use Mnemonic::*;
+    match instruction.mnemonic() {
+        Xchg => lift_xchg_memory(operands),
+        Shld | Shrd => lift_double_shift(operands),
+        Pusha => Some(vec![Effect::X86StackAll { pop: false }]),
+        Popa => Some(vec![Effect::X86StackAll { pop: true }]),
+        Xlatb => Some(vec![Effect::X86Xlat {
+            segment: segment_prefix(instruction).map(str::to_owned),
+        }]),
+        Daa => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::DecimalAdjustAfterAddition,
+            immediate: 0,
+        }]),
+        Das => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::DecimalAdjustAfterSubtraction,
+            immediate: 0,
+        }]),
+        Aaa => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::AsciiAdjustAfterAddition,
+            immediate: 0,
+        }]),
+        Aas => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::AsciiAdjustAfterSubtraction,
+            immediate: 0,
+        }]),
+        Aam => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::AsciiAdjustAfterMultiply,
+            immediate: instruction.immediate8(),
+        }]),
+        Aad => Some(vec![Effect::X86BcdAdjust {
+            op: X86BcdOp::AsciiAdjustBeforeDivision,
+            immediate: instruction.immediate8(),
+        }]),
+        _ => None,
+    }
+}
+
+fn lift_xchg_memory(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let first = operands.location(0)?;
+    let second = operands.location(1)?;
+    if location_bits(&first) != location_bits(&second)
+        || matches!(first, Location::Memory { .. }) && matches!(second, Location::Memory { .. })
+    {
+        return None;
+    }
+    Some(vec![
+        write(first.clone(), read(second.clone())),
+        write(second, read(first)),
+    ])
+}
+
+fn lift_double_shift(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    if !matches!(bits, 16) {
+        return None;
+    }
+    let source = operands.value(1, bits)?;
+    let count = operands.value(2, 8)?;
+    Some(vec![Effect::X86DoubleShift {
+        destination,
+        source,
+        count: Box::new(count),
+        left: operands.instruction.mnemonic() == Mnemonic::Shld,
+        bits,
+    }])
 }
 
 fn lift_with_carry(operands: Operands<'_>, op: BinaryOp, rule: FlagRule) -> Option<Vec<Effect>> {

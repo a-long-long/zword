@@ -154,6 +154,11 @@ pub(crate) const X86_16_CALL_ABI_IR_SCHEMA_VERSION: u32 = 63;
 /// explicit `SP` adjustment after the call. Every other architecture lifts as
 /// under schema 63.
 pub(crate) const X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION: u32 = 64;
+/// 16-bit NE lifts the remaining scalar instructions common in Win16 code:
+/// `xchg [mem], r16` (implicitly locked), `shld`/`shrd`, `pusha`/`popa`,
+/// `xlat`, and the BCD adjustments `daa`/`das`/`aaa`/`aas`/`aam`/`aad`.
+/// Every other architecture lifts as under schema 64.
+pub(crate) const X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION: u32 = 65;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -218,6 +223,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
             | X86_16_CALL_ABI_IR_SCHEMA_VERSION
             | X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+            | X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
     )
 }
 
@@ -2336,6 +2342,147 @@ pub enum X86BitCountOp {
     TrailingZeros,
 }
 
+/// A packed or unpacked BCD adjustment (`Effect::X86BcdAdjust`) on `AL`/`AX`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86BcdOp {
+    /// DAA: adjust `AL` after adding two packed BCD bytes.
+    DecimalAdjustAfterAddition,
+    /// DAS: adjust `AL` after subtracting two packed BCD bytes.
+    DecimalAdjustAfterSubtraction,
+    /// AAA: adjust `AX` after adding two unpacked BCD bytes.
+    AsciiAdjustAfterAddition,
+    /// AAS: adjust `AX` after subtracting two unpacked BCD bytes.
+    AsciiAdjustAfterSubtraction,
+    /// AAM imm8 (default 10): split `AL` into `AH = AL / imm8`, `AL = AL % imm8`.
+    AsciiAdjustAfterMultiply,
+    /// AAD imm8 (default 10): merge `AL = (AH * imm8 + AL) & 0xff`, `AH = 0`.
+    AsciiAdjustBeforeDivision,
+}
+
+/// The six arithmetic flags a BCD adjustment may define, in the order
+/// `(CF, PF, AF, ZF, SF, OF)`. `None` means undefined.
+pub(crate) type X86BcdFlags = [Option<bool>; 6];
+
+/// Execute one 16-bit x86 BCD adjustment on `AX`, returning the new `AX` and
+/// the six arithmetic flags. Shared by the three evaluators so their decimal
+/// semantics cannot drift.
+pub(crate) fn x86_bcd_adjust(
+    old_ax: u16,
+    old_cf: Option<bool>,
+    old_af: Option<bool>,
+    op: X86BcdOp,
+    immediate: u8,
+) -> (u16, X86BcdFlags) {
+    let old_cf = old_cf.unwrap_or(false);
+    let old_af = old_af.unwrap_or(false);
+    let mut al = (old_ax & 0xff) as u8;
+    let mut ah = (old_ax >> 8) as u8;
+    let cf: Option<bool>;
+    let af: Option<bool>;
+    let pf: Option<bool>;
+    let zf: Option<bool>;
+    let sf: Option<bool>;
+    let of: Option<bool>;
+    match op {
+        X86BcdOp::DecimalAdjustAfterAddition => {
+            let old_al = al;
+            if (al & 0x0f) > 9 || old_af {
+                al = al.wrapping_add(6);
+                af = Some(true);
+            } else {
+                af = Some(false);
+            }
+            if old_al > 0x99 || old_cf {
+                al = al.wrapping_add(0x60);
+            }
+            cf = Some(old_cf || old_al > 0x99);
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+            of = None;
+        }
+        X86BcdOp::DecimalAdjustAfterSubtraction => {
+            let old_al = al;
+            let adjust = (al & 0x0f) > 9 || old_af;
+            if adjust {
+                al = al.wrapping_sub(6);
+                af = Some(true);
+            } else {
+                af = Some(false);
+            }
+            if old_al > 0x99 || old_cf {
+                al = al.wrapping_sub(0x60);
+            }
+            cf = Some(old_cf || old_al > 0x99 || (adjust && old_al < 6));
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterAddition => {
+            let mut ax = old_ax;
+            if (al & 0x0f) > 9 || old_af {
+                ax = ax.wrapping_add(0x106);
+                af = Some(true);
+                cf = Some(true);
+            } else {
+                af = Some(false);
+                cf = Some(false);
+            }
+            al = (ax & 0xff) as u8 & 0x0f;
+            ah = (ax >> 8) as u8;
+            sf = None;
+            zf = None;
+            pf = None;
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterSubtraction => {
+            let mut ax = old_ax;
+            if (al & 0x0f) > 9 || old_af {
+                ax = ax.wrapping_sub(0x106);
+                af = Some(true);
+                cf = Some(true);
+            } else {
+                af = Some(false);
+                cf = Some(false);
+            }
+            al = (ax & 0xff) as u8 & 0x0f;
+            ah = (ax >> 8) as u8;
+            sf = None;
+            zf = None;
+            pf = None;
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterMultiply => {
+            let divisor = u32::from(if immediate == 0 { 10 } else { immediate });
+            ah = (u32::from(al) / divisor) as u8;
+            al = (u32::from(al) % divisor) as u8;
+            cf = None;
+            af = None;
+            of = None;
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+        }
+        X86BcdOp::AsciiAdjustBeforeDivision => {
+            let divisor = u32::from(if immediate == 0 { 10 } else { immediate });
+            al = ((u32::from(ah) * divisor + u32::from(al)) & 0xff) as u8;
+            ah = 0;
+            cf = None;
+            af = None;
+            of = None;
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+        }
+    }
+    (
+        (u16::from(ah) << 8) | u16::from(al),
+        [cf, pf, af, zf, sf, of],
+    )
+}
+
 /// An x86 SSE scalar floating-point operation ([`Effect::X86Float`]), as
 /// the Intel SDM defines its legacy-encoded instruction.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3546,6 +3693,31 @@ pub enum Effect {
     X86Enter {
         alloc: u16,
         level: u8,
+    },
+    /// 16-bit `PUSHA` (`pop: false`) or `POPA` (`pop: true`). PUSHA pushes
+    /// `AX`, `CX`, `DX`, `BX`, the pre-instruction `SP`, `BP`, `SI`, `DI` in
+    /// that order, decrementing `SP` by 2 for each; POPA pops `DI`, `SI`,
+    /// `BP`, skips the saved `SP` word (discarding it and adding 2), then pops
+    /// `BX`, `DX`, `CX`, `AX`, incrementing `SP` by 2 for every word. All
+    /// `SP` arithmetic wraps at 16 bits and each stack address is
+    /// `ss_base + offset` masked to 32 bits. The ordered sequence is one
+    /// effect so its eight stack writes share a single `Memory` state in SSA.
+    X86StackAll {
+        pop: bool,
+    },
+    /// 16-bit `XLAT` / `XLATB`: `AL = DS:[BX + zero_extend(AL)]`, with an
+    /// optional segment override. All other registers and flags are preserved.
+    X86Xlat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segment: Option<String>,
+    },
+    /// A packed or unpacked BCD adjustment on `AL`/`AX` (`DAA`, `DAS`,
+    /// `AAA`, `AAS`, `AAM`, `AAD`). `immediate` is the `AAM`/`AAD` divisor
+    /// (default 10) and zero for the other four forms. The documented CF, AF
+    /// and, for unpacked adjustments, OF/SF/ZF/PF updates are performed.
+    X86BcdAdjust {
+        op: X86BcdOp,
+        immediate: u8,
     },
     X86System {
         op: X86SystemOp,

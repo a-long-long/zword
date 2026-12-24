@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
+        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
+        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1758,11 +1758,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
+        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -1920,4 +1920,54 @@ fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
         "unexpected caller-cleanup effects: {:?}",
         call.effects
     );
+}
+
+#[test]
+fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
+    let mut one = vec![
+        0x60, // pusha
+        0x0f, 0xa4, 0xc3, 0x04, // shld bx, ax, 4
+        0x87, 0x07, // xchg [bx], ax (implicitly locked)
+        0xd7, // xlatb
+        0x27, // daa
+        0x61, // popa
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let file = module(&[code(&one, Vec::new())], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(ir.partial_count, 0);
+    assert_eq!(ir.opaque_count, 0);
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        assert_eq!(
+            instruction.status,
+            crate::ir::LiftStatus::Exact,
+            "at 0x{:x}: {:?}",
+            instruction.address,
+            instruction.effects
+        );
+    }
 }

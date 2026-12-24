@@ -3406,6 +3406,35 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             writes.push(register("sp"));
             writes.push(Variable::Memory);
         }
+        Effect::X86StackAll { pop } => {
+            let regs = ["ax", "cx", "dx", "bx", "bp", "si", "di"];
+            reads.insert(register("sp"));
+            reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            reads.insert(Variable::Memory);
+            if !pop {
+                reads.extend(regs.map(register));
+            }
+            writes.push(register("sp"));
+            writes.push(Variable::Memory);
+            writes.extend(regs.map(register));
+        }
+        Effect::X86Xlat { segment } => {
+            reads.insert(register("bx"));
+            reads.insert(register("ax"));
+            reads.insert(Variable::SegmentBase {
+                segment: segment.clone().unwrap_or_else(|| "ds".to_owned()),
+            });
+            reads.insert(Variable::Memory);
+            writes.push(register("ax"));
+        }
+        Effect::X86BcdAdjust { .. } => {
+            reads.insert(register("ax"));
+            reads.insert(Variable::Flags);
+            writes.push(register("ax"));
+            writes.push(Variable::Flags);
+        }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {
                 reads.insert(register("rax"));

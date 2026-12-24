@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
-    PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate, X86Flag,
-    X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BcdOp, X86BitCountOp, X86BitUpdate,
+    X86Flag, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
 };
 use crate::ssa::{Variable, segment_base_root};
 
@@ -1996,6 +1996,11 @@ impl Machine {
             Effect::X86Enter { alloc, level } => {
                 self.stage_x86_enter(staged, index, *alloc, *level)?
             }
+            Effect::X86StackAll { pop } => self.stage_x86_stack_all(staged, index, *pop)?,
+            Effect::X86Xlat { segment } => self.stage_x86_xlat(staged, index, segment.as_deref())?,
+            Effect::X86BcdAdjust { op, immediate } => {
+                self.stage_x86_bcd_adjust(staged, index, *op, *immediate)?
+            }
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -3398,6 +3403,154 @@ impl Machine {
         };
         self.stage_register(staged, effect, &register("bp"), bounded(bp), false)?;
         self.stage_register(staged, effect, &register("sp"), bounded(sp), false)?;
+        Ok(())
+    }
+
+    fn stage_x86_stack_all(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        pop: bool,
+    ) -> Result<(), Unmodeled> {
+        let ss_base = self.segment("ss");
+        let absolute = |offset: Scalar| {
+            offset
+                .zip(ss_base)
+                .map(|(offset, base)| base.wrapping_add(offset) & mask(32))
+        };
+        let mut sp = self.register("sp").map(|value| value & mask(16));
+        let mut written: HashMap<u64, Option<u8>> = HashMap::new();
+        let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
+        let load = |written: &HashMap<u64, Option<u8>>, address: Scalar| -> Scalar {
+            let address = address? as u64;
+            let mut value = 0u128;
+            for index in 0..2u64 {
+                let at = address.wrapping_add(index);
+                let byte = match written.get(&at) {
+                    Some(byte) => (*byte)?,
+                    None => self.load(at, 8)? as u8,
+                };
+                value |= u128::from(byte) << (index * 8);
+            }
+            Some(value)
+        };
+        let mut push = |value: Scalar,
+                        sp: &mut Scalar,
+                        written: &mut HashMap<u64, Option<u8>>,
+                        order: &mut Vec<(u64, u16, Scalar)>| {
+            *sp = sp.map(|sp| sp.wrapping_sub(2) & mask(16));
+            let Some(at) = absolute(*sp) else {
+                staged.stop.get_or_insert(StopReason::PoisonAddress);
+                return;
+            };
+            for (address, byte) in store_bytes(at as u64, 16, value) {
+                written.insert(address, byte);
+            }
+            order.push((at as u64, 16, value));
+        };
+        let reg = |root: &str| RegisterSlice {
+            root: root.into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        if !pop {
+            let saved_sp = sp;
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                let value = self.register(root).map(|value| value & mask(16));
+                push(value, &mut sp, &mut written, &mut order);
+            }
+            push(saved_sp, &mut sp, &mut written, &mut order);
+        } else {
+            for root in ["di", "si", "bp"] {
+                let value = load(&written, absolute(sp));
+                self.stage_register(staged, effect, &reg(root), value, false)?;
+                sp = sp.map(|sp| sp.wrapping_add(2) & mask(16));
+            }
+            sp = sp.map(|sp| sp.wrapping_add(2) & mask(16));
+            for root in ["bx", "dx", "cx", "ax"] {
+                let value = load(&written, absolute(sp));
+                self.stage_register(staged, effect, &reg(root), value, false)?;
+                sp = sp.map(|sp| sp.wrapping_add(2) & mask(16));
+            }
+        }
+        for (at, bits, value) in order {
+            self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
+        }
+        self.stage_register(staged, effect, &reg("sp"), sp, false)?;
+        Ok(())
+    }
+
+    fn stage_x86_xlat(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        segment: Option<&str>,
+    ) -> Result<(), Unmodeled> {
+        let segment = segment.unwrap_or("ds");
+        let base = self.segment(segment);
+        let bx = self.register("bx").map(|value| value & mask(16));
+        let ax = self.register("ax").map(|value| value & mask(16));
+        let offset = bx.zip(ax).map(|(bx, ax)| (bx + (ax & mask(8))) & mask(16));
+        let address = offset
+            .zip(base)
+            .map(|(offset, base)| base.wrapping_add(offset) & mask(32));
+        let byte = match address {
+            Some(address) => self.load(address as u64, 8).map(u128::from),
+            None => None,
+        };
+        let value = ax.zip(byte).map(|(ax, byte)| (ax & !mask(8)) | byte);
+        self.stage_register(
+            staged,
+            effect,
+            &RegisterSlice {
+                root: "ax".into(),
+                low_bit: 0,
+                bits: 16,
+            },
+            value,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn stage_x86_bcd_adjust(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        op: X86BcdOp,
+        immediate: u8,
+    ) -> Result<(), Unmodeled> {
+        let ax = self.register("ax").map(|value| value & mask(16));
+        let flags = self.flags;
+        let (new_ax, [cf, pf, af, zf, sf, of]) = match (ax, flags.cf, flags.af) {
+            (Some(ax), Some(old_cf), Some(old_af)) => {
+                let (ax, f) =
+                    crate::ir::x86_bcd_adjust(ax as u16, Some(old_cf), Some(old_af), op, immediate);
+                (Some(u128::from(ax)), f)
+            }
+            _ => (None, [None; 6]),
+        };
+        let new_flags = FlagsValue {
+            cf,
+            pf,
+            af,
+            zf,
+            sf,
+            of,
+            ..FlagsValue::default()
+        };
+        self.stage_register(
+            staged,
+            effect,
+            &RegisterSlice {
+                root: "ax".into(),
+                low_bit: 0,
+                bits: 16,
+            },
+            new_ax,
+            false,
+        )?;
+        self.stage_flags(staged, effect, new_flags);
         Ok(())
     }
 }

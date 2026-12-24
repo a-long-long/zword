@@ -829,6 +829,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | NE_EXPORT_SWEEP_PROFILE
             | NE_CALL_ABI_SWEEP_PROFILE
             | NE_CALL_CONVENTION_SWEEP_PROFILE
+            | NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
             | RAW_ARM32_TABLES_SWEEP_PROFILE
             | ARM32_ELF_CORE_SWEEP_PROFILE
@@ -1165,6 +1166,7 @@ impl Manifest {
                     | NE_EXPORT_SWEEP_PROFILE
                     | NE_CALL_ABI_SWEEP_PROFILE
                     | NE_CALL_CONVENTION_SWEEP_PROFILE
+                    | NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
                     | RAW_ARM32_TABLES_SWEEP_PROFILE
                     | ARM32_ELF_CORE_SWEEP_PROFILE
@@ -1430,6 +1432,13 @@ const NE_CALL_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-swe
 /// export and far-pointer seeds.
 const NE_CALL_CONVENTION_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v196");
 
+/// Sweep v197: new plans for a 16-bit NE module carry this name. The plan
+/// pins the extended 16-bit scalar lift (semantic profile 89, IR schema 65):
+/// `xchg [mem], r16`, `shld`/`shrd`, `pusha`/`popa`, `xlat` and the BCD
+/// adjustments. Discovery keeps the v194 export and far-pointer seeds.
+const NE_SCALAR_EXTENSIONS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v197");
+
 /// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
 /// seeds the internal targets of relocated far pointers
 /// (`DiscoveryPolicy::ne_far_calls`). The sweep name, analysis profile, graphs
@@ -1470,6 +1479,7 @@ fn with_ne_export_discovery(mut key: ProfileKey) -> ProfileKey {
     if key.name == NE_EXPORT_SWEEP_PROFILE
         || key.name == NE_CALL_ABI_SWEEP_PROFILE
         || key.name == NE_CALL_CONVENTION_SWEEP_PROFILE
+        || key.name == NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
     {
         key.discovery = Some(NE_EXPORT_SWEEP_PROFILE.to_owned());
     }
@@ -1996,7 +2006,7 @@ impl SnapshotCpu {
 /// pointers; the semantics are the NE 16-bit calling convention of the
 /// one-function commands.
 fn ne_sweep_key(cpu: SnapshotCpu) -> ProfileKey {
-    cpu.newest_key(NE_CALL_CONVENTION_SWEEP_PROFILE)
+    cpu.newest_key(NE_SCALAR_EXTENSIONS_SWEEP_PROFILE)
 }
 
 /// The key of a plan for a 16-bit NE module made before v194: the far-call
@@ -3827,6 +3837,9 @@ fn profile(name: &str) -> ProfileKey {
         NE_CALL_CONVENTION_SWEEP_PROFILE => {
             crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
         }
+        NE_SCALAR_EXTENSIONS_SWEEP_PROFILE => {
+            crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+        }
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -3996,6 +4009,7 @@ fn profile(name: &str) -> ProfileKey {
         }
         NE_CALL_ABI_SWEEP_PROFILE => semantic_profiles::x86_16_call_abi(),
         NE_CALL_CONVENTION_SWEEP_PROFILE => semantic_profiles::x86_16_call_convention(),
+        NE_SCALAR_EXTENSIONS_SWEEP_PROFILE => semantic_profiles::x86_16_scalar_extensions(),
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -4066,6 +4080,7 @@ fn profile(name: &str) -> ProfileKey {
                 | NE_EXPORT_SWEEP_PROFILE
                 | NE_CALL_ABI_SWEEP_PROFILE
                 | NE_CALL_CONVENTION_SWEEP_PROFILE
+                | NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                 | PE_X64_FH4_THROW_SWEEP_PROFILE
@@ -4659,6 +4674,7 @@ fn prepare_earlier_sweep_without_snapshot(
             if name == NE_EXPORT_SWEEP_PROFILE
                 || name == NE_CALL_ABI_SWEEP_PROFILE
                 || name == NE_CALL_CONVENTION_SWEEP_PROFILE
+                || name == NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
             {
                 ne_sweep_key(cpu)
             } else {
@@ -4920,7 +4936,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
         // the NE segment-base semantics of the one-function commands, and
         // its discovery seeds the entry points the module exports.
         if matches!(crate::ne::probe(&mut file), Ok(Some(_))) {
-            return ordinary(NE_CALL_CONVENTION_SWEEP_PROFILE);
+            return ordinary(NE_SCALAR_EXTENSIONS_SWEEP_PROFILE);
         }
         return match snapshot_pe32_plus_machine(&mut file) {
             // Every x64 image plans v185, whatever its exception
@@ -5046,6 +5062,7 @@ fn verified_snapshot_sweep_profile(
     let ordinary = if name == NE_EXPORT_SWEEP_PROFILE
                 || name == NE_CALL_ABI_SWEEP_PROFILE
                 || name == NE_CALL_CONVENTION_SWEEP_PROFILE
+                || name == NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
             {
         ne_sweep_key(cpu)
     } else {
@@ -6599,7 +6616,8 @@ impl SweepRunner {
                 | NE_SEGMENT_BASES_SWEEP_PROFILE
                 | NE_EXPORT_SWEEP_PROFILE
                 | NE_CALL_ABI_SWEEP_PROFILE
-                | NE_CALL_CONVENTION_SWEEP_PROFILE,
+                | NE_CALL_CONVENTION_SWEEP_PROFILE
+                | NE_SCALAR_EXTENSIONS_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // ELF x86-64 as one-function commands analyzed it before v191:
             // a jump no guard bounds stays unresolved.
@@ -10039,7 +10057,7 @@ user-definitions
         fs::write(&path, crate::ne::tests::entry_module()).unwrap();
         let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
-        assert_eq!(key.name, NE_CALL_CONVENTION_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_SCALAR_EXTENSIONS_SWEEP_PROFILE);
         assert!(verified_image.is_none());
         // A plan made before v194 keeps the far-call marker of v190 and its
         // own name, so its candidates stay.
@@ -10058,25 +10076,25 @@ user-definitions
         fs::write(&path, &file).unwrap();
         let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
         assert!(verified_image.is_none());
-        assert_eq!(key.name, NE_CALL_CONVENTION_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_SCALAR_EXTENSIONS_SWEEP_PROFILE);
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
-        // The v195 plan keeps its own name, IR schema and semantic profile.
-        let v195 = super::profile(NE_CALL_ABI_SWEEP_PROFILE);
-        assert_eq!(v195.name, NE_CALL_ABI_SWEEP_PROFILE);
+        // The v196 plan keeps its own name, IR schema and semantic profile.
+        let v196 = super::profile(NE_CALL_CONVENTION_SWEEP_PROFILE);
+        assert_eq!(v196.name, NE_CALL_CONVENTION_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v195)).ir_schema,
-            crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
+            super::semantic_profile_of(Some(&v196)).ir_schema,
+            crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
         );
         // The plan pins the row the one-function commands read for a
         // 16-bit module, at the IR schema that models the calling convention.
         let semantic = super::semantic_profile_of(Some(&key));
         assert_eq!(
             semantic.ir_schema,
-            crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+            crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
         );
         assert_eq!(
             crate::decompile::profile::base_profile_id(semantic.id),
-            crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
+            crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
         );
         // The graph of a 16-bit module selects that row under the plan's
         // key, as the one-function commands do.
@@ -10094,11 +10112,11 @@ user-definitions
         let selected = facts.select(semantic, &graph);
         assert_eq!(
             crate::decompile::profile::base_profile_id(selected.id),
-            crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
+            crate::decompile::profile::X86_16_SCALAR_EXTENSIONS_PROFILE
         );
         assert_eq!(
             selected.ir_schema,
-            crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+            crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
         );
         // The v70 baseline plan of the same module keeps its own sweep id:
         // a fresh sweep replaces the decompilations stored under it.
@@ -10114,7 +10132,7 @@ user-definitions
         let rendered = super::current_rendering(super::ne_sweep_key(SnapshotCpu::Other));
         assert_eq!(rendered.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
         assert!(
-            super::expression_keys(&super::profile(NE_CALL_CONVENTION_SWEEP_PROFILE))
+            super::expression_keys(&super::profile(NE_SCALAR_EXTENSIONS_SWEEP_PROFILE))
                 .any(|candidate| candidate == rendered)
         );
         // The plan of v193 keeps its own sweep id, so its candidates stay.

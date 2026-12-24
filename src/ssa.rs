@@ -1341,6 +1341,9 @@ fn effect_access(
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
         | Effect::X86Enter { .. }
+        | Effect::X86StackAll { .. }
+        | Effect::X86Xlat { .. }
+        | Effect::X86BcdAdjust { .. }
         | Effect::X86System { .. }
         | Effect::BoundedOpaque { .. } => {
             if schema_version < X86_CORE_IR_SCHEMA_VERSION {
@@ -1537,6 +1540,34 @@ fn x86_core_access(
                 register("sp"),
                 Variable::Memory,
             ]);
+        }
+        Effect::X86StackAll { pop } => {
+            let regs = ["ax", "cx", "dx", "bx", "bp", "si", "di"];
+            access.reads.insert(register("sp"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            access.reads.insert(Variable::Memory);
+            if !pop {
+                access.reads.extend(regs.map(register));
+            }
+            let mut writes = vec![register("sp"), Variable::Memory];
+            writes.extend(regs.map(register));
+            access.writes = writes_from(writes);
+        }
+        Effect::X86Xlat { segment } => {
+            access.reads.insert(register("bx"));
+            access.reads.insert(register("ax"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: segment.clone().unwrap_or_else(|| "ds".to_owned()),
+            });
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![register("ax")]);
+        }
+        Effect::X86BcdAdjust { .. } => {
+            access.reads.insert(register("ax"));
+            access.reads.insert(Variable::Flags);
+            access.writes = writes_from(vec![register("ax"), Variable::Flags]);
         }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {

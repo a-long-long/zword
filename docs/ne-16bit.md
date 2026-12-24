@@ -52,8 +52,8 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; the v195 and v196 sweep plans carry the v194
-  export discovery marker).
+  (`ne_far_call` evidence; the v195, v196 and v197 sweep plans carry the
+  v194 export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
   register and performs an indirect far transfer (`FF /3` CALL m16:16 or
@@ -98,11 +98,14 @@ sub sp, imm16`), `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
 segment-register moves (`mov ds,ax`, `push es`) and far-pointer loads
 (`les`/`lds`, offset to the register and segment word to `es`/`ds`), near calls, jumps,
 conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
-and ZF qualifier, and `ret`/`ret N`. String instructions (`movs`, `stos`,
+and ZF qualifier, and `ret`/`ret N`. From profile 89 the lift also covers the
+memory form of `xchg` (implicitly locked), `shld`/`shrd`, `pusha`/`popa`,
+`xlat`, and the BCD adjustments `daa`/`das`/`aaa`/`aas`/`aam`/`aad`. String
+instructions (`movs`, `stos`,
 `lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
 compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
-counter and accumulator roots. New NE decompilations use IR schema 64 and
-semantic profile 88: string operands read `ds_base` and `es_base`, and
+counter and accumulator roots. New NE decompilations use IR schema 65 and
+semantic profile 89: string operands read `ds_base` and `es_base`, and
 segment-register writes define the matching `ds_base`, `es_base` or
 `ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
 are lifted as explicit **bounded** boundaries (partial, with a named reason
@@ -111,8 +114,8 @@ instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
 `cs_base` from the stack. NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v196 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 88 under it. The
+A sweep of an NE module plans the v197 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 89 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -200,6 +203,28 @@ per-call and per-function convention (`CallConvention::X86_16`):
   comment (`x86_16_cdecl`, `x86_16_cdecl_far`, `x86_16_pascal`,
   `x86_16_pascal_far`).
 
+### Extended scalar lift (profile 89)
+
+Profile 89 / IR schema 65 adds the remaining common Win16 scalar forms:
+
+- `xchg [mem], r16` (and its 8-bit form) remembers that the memory form is
+  implicitly locked, and uses the pre-instruction register and memory values
+  for both writes.
+- `shld` / `shrd` on 16-bit operands use `Effect::X86DoubleShift` with the
+  documented modulo-32 count and undefined-above-width behavior.
+- `pusha` / `popa` are single `Effect::X86StackAll` effects whose ordered
+  `ss_base`-relative stack writes share one `Memory` state in SSA; `POPA`
+  discards the saved `SP` word.
+- `xlat` is `Effect::X86Xlat` (`AL = DS:[BX + AL]`, honoring a segment override).
+- `daa`/`das`/`aaa`/`aas`/`aam`/`aad` share one `x86_bcd_adjust` semantic
+  function through `Effect::X86BcdAdjust`, including their defined and
+  undefined flag updates.
+
+`src/x86_16_diff_tests.rs` evaluates all of these through the reference
+interpreter, the decompiler evaluator and the emulator executor from a shared
+state, comparing registers, memory and flags. Earlier profiles keep them
+unsupported.
+
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
 reconstructed into relocated far-pointer slots. For an indirect far transfer
@@ -241,8 +266,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v196), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-88 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v197), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-89 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

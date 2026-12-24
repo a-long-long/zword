@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
-    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
+    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BcdOp, X86BitCountOp,
     X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
 };
 
@@ -442,11 +442,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             let base = match segment.as_str() {
                 "fs" => self.machine.fs_base,
                 "gs" => self.machine.gs_base,
-                other => {
-                    return Err(Stop::Unmodeled(format!(
-                        "segment {other} has no base in the emulator"
-                    )));
-                }
+                // NE segment bases are symbolic SSA roots in the register file.
+                other => self.machine.register(&format!("{other}_base")) as u64,
             };
             linear = linear.wrapping_add(base);
             if let Some(bits) = address.linear_bits {
@@ -1184,6 +1181,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 registers,
             } => self.string(*op, *element_bits, *repeat, registers)?,
             Effect::X86Enter { alloc, level } => self.enter(*alloc, *level)?,
+            Effect::X86StackAll { pop } => self.stack_all(*pop)?,
+            Effect::X86Xlat { .. } => self.xlat()?,
+            Effect::X86BcdAdjust { op, immediate } => self.bcd_adjust(*op, *immediate)?,
             Effect::X86System { op } => {
                 return Err(match op {
                     X86SystemOp::Syscall
@@ -1725,6 +1725,68 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         self.extra = u64::from(level - 1);
         self.write_root("bp", u128::from(bp));
         self.write_root("sp", u128::from(sp));
+        Ok(())
+    }
+
+    fn stack_all(&mut self, pop: bool) -> Result<(), Stop> {
+        let m16 = mask(16) as u64;
+        let mut sp = (self.machine.register("sp") & m16 as u128) as u64;
+        if !pop {
+            let saved_sp = sp;
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                let value = self.machine.register(root) & m16 as u128;
+                self.memory.write_value(sp.wrapping_sub(2), 16, value)?;
+                sp = sp.wrapping_sub(2) & m16;
+            }
+            self.memory
+                .write_value(sp.wrapping_sub(2), 16, u128::from(saved_sp))?;
+            sp = sp.wrapping_sub(2) & m16;
+            self.write_root("sp", u128::from(sp));
+        } else {
+            let mut loaded = Vec::with_capacity(8);
+            for _ in 0..8 {
+                loaded.push(self.memory.read_value(sp, 16)?);
+                sp = sp.wrapping_add(2) & m16;
+            }
+            // The fourth word is the saved SP, discarded by POPA.
+            for (root, value) in ["di", "si", "bp", "bx", "dx", "cx", "ax"].into_iter().zip([
+                loaded[0], loaded[1], loaded[2], loaded[4], loaded[5], loaded[6], loaded[7],
+            ]) {
+                self.write_root(root, value);
+            }
+            self.write_root("sp", u128::from(sp));
+        }
+        Ok(())
+    }
+
+    fn xlat(&mut self) -> Result<(), Stop> {
+        let ax = self.machine.register("ax") & mask(16);
+        let bx = self.machine.register("bx") & mask(16);
+        let address = ((bx + (ax & mask(8))) & mask(16)) as u64;
+        let byte = self.memory.read_value(address, 8)?;
+        self.write_root("ax", (ax & !mask(8)) | byte);
+        Ok(())
+    }
+
+    fn bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) -> Result<(), Stop> {
+        let (ax, [cf, pf, af, zf, sf, of]) = crate::ir::x86_bcd_adjust(
+            (self.machine.register("ax") & mask(16)) as u16,
+            self.machine.flags.cf,
+            self.machine.flags.af,
+            op,
+            immediate,
+        );
+        let df = self.machine.flags.df;
+        self.write_root("ax", u128::from(ax));
+        self.pending.push(Pending::Flags(X86Flags {
+            cf,
+            pf,
+            af,
+            zf,
+            sf,
+            of,
+            df,
+        }));
         Ok(())
     }
 

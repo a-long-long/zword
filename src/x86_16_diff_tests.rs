@@ -192,7 +192,7 @@ fn run_and_compare(label: &str, schema: u32, groups: Vec<Vec<Effect>>) {
     // start from an empty pending queue and commit between instructions. The
     // emulator uses flat 16-bit string addresses, so it needs no segment init.
     let (mut e_machine, mut e_memory) = emulator_state(&regs, flags, &memory);
-    for group in &groups {
+    for group in std::iter::once(&init).chain(groups.iter()) {
         let mut writes = Writes::default();
         {
             let mut exec = Exec::new(&e_machine, &mut e_memory, ADDRESS, true, 1000, writes);
@@ -475,4 +475,31 @@ fn differential_evaluators_agree_on_sixteen_bit_flag_updates_and_count_branches(
     assert_eq!(ref_machine.flags.zf, Some(false));
     assert_eq!(ref_machine.flags.cf, Some(false));
     assert_eq!(ref_machine.flags.df, Some(false));
+}
+
+#[test]
+fn differential_evaluators_agree_on_extended_sixteen_bit_scalar_instructions() {
+    use crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION;
+    for hex in [
+        "87c3",     // xchg bx, ax
+        "8607",     // xchg [bx], al (implicitly locked)
+        "8707",     // xchg [bx], ax (implicitly locked)
+        "0fa4c304", // shld bx, ax, 4
+        "0facc304", // shrd bx, ax, 4
+        "0fa5c3",   // shld bx, ax, cl
+        "0fadc3",   // shrd bx, ax, cl
+        "60",       // pusha
+        "61",       // popa
+        "d7",       // xlatb
+        "27",       // daa
+        "2f",       // das
+        "37",       // aaa
+        "3f",       // aas
+        "d40a",     // aam 10
+        "d50a",     // aad 10
+        "d407",     // aam 7
+        "d507",     // aad 7
+    ] {
+        compare(hex, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION);
+    }
 }

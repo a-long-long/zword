@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BitUpdate,
-    X86Flag, X86Repeat, X86StringOp,
+    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BcdOp,
+    X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +123,70 @@ impl Machine {
         self.registers.insert("sp".to_owned(), sp);
     }
 
+    /// 16-bit PUSHA / POPA with flat stack addresses.
+    pub fn stack_all(&mut self, pop: bool) {
+        let m16 = mask(16);
+        let mut sp = self.register("sp") & m16;
+        if !pop {
+            let saved_sp = sp;
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                let value = self.register(root) & m16;
+                self.store(sp.wrapping_sub(2), 16, value);
+                sp = sp.wrapping_sub(2) & m16;
+            }
+            self.store(sp.wrapping_sub(2), 16, saved_sp);
+            sp = sp.wrapping_sub(2) & m16;
+        } else {
+            for root in ["di", "si", "bp"] {
+                self.registers
+                    .insert(root.to_owned(), self.load(sp, 16));
+                sp = sp.wrapping_add(2) & m16;
+            }
+            // The saved SP word is discarded.
+            sp = sp.wrapping_add(2) & m16;
+            for root in ["bx", "dx", "cx", "ax"] {
+                self.registers
+                    .insert(root.to_owned(), self.load(sp, 16));
+                sp = sp.wrapping_add(2) & m16;
+            }
+            self.registers.insert("sp".to_owned(), sp);
+            return;
+        }
+        self.registers.insert("sp".to_owned(), sp);
+    }
+
+    /// 16-bit XLAT with a flat table address.
+    pub fn xlat(&mut self) {
+        let address = ((self.register("bx") & mask(16)) + (self.register("ax") & mask(8))) & mask(16);
+        let byte = self.load(address, 8);
+        let ax = (self.register("ax") & !mask(8)) | byte;
+        self.registers.insert("ax".to_owned(), ax);
+    }
+
+    /// A packed or unpacked BCD adjustment of `AL`/`AX` and the arithmetic
+    /// flags. Undefined flags are `None`.
+    /// A packed or unpacked BCD adjustment of `AL`/`AX` and the arithmetic
+    /// flags. Undefined flags are `None`.
+    pub fn bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) {
+        let (ax, [cf, pf, af, zf, sf, of]) = crate::ir::x86_bcd_adjust(
+            (self.register("ax") & mask(16)) as u16,
+            self.flags.cf,
+            self.flags.af,
+            op,
+            immediate,
+        );
+        self.registers.insert("ax".to_owned(), u64::from(ax));
+        self.flags = Flags {
+            cf,
+            pf,
+            af,
+            zf,
+            sf,
+            of,
+            df: self.flags.df,
+        };
+    }
+
     pub fn load(&self, address: u64, bits: u16) -> u64 {
         (0..u64::from(bits / 8)).fold(0, |value, index| {
             let byte = self
@@ -153,7 +217,6 @@ impl Machine {
     }
 
     fn address(&self, address: &EffectiveAddress) -> u64 {
-        assert!(address.segment.is_none(), "segment bases are not evaluated");
         let offset = match address.absolute {
             Some(absolute) => absolute,
             None => {
@@ -166,7 +229,19 @@ impl Machine {
                     .wrapping_add(address.displacement as u64)
             }
         };
-        offset & mask(u16::from(address.address_bits))
+        let offset = offset & mask(u16::from(address.address_bits));
+        match address.segment.as_deref() {
+            Some(segment) => {
+                let base = self.register(&format!("{segment}_base"));
+                let linear = base.wrapping_add(offset);
+                if address.linear_bits == Some(32) {
+                    linear & mask(32)
+                } else {
+                    linear
+                }
+            }
+            None => offset,
+        }
     }
 
     fn read(&self, location: &Location) -> u64 {
@@ -476,6 +551,9 @@ impl Machine {
                 registers,
             } => self.string(after, *op, *element_bits, *repeat, registers),
             Effect::X86Enter { alloc, level } => after.enter(*alloc, *level),
+            Effect::X86StackAll { pop } => after.stack_all(*pop),
+            Effect::X86Xlat { .. } => after.xlat(),
+            Effect::X86BcdAdjust { op, immediate } => after.bcd_adjust(*op, *immediate),
             Effect::X86WideMultiply {
                 multiplier,
                 bits,

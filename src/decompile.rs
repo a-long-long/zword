@@ -8,7 +8,8 @@ use crate::ir::{
     Aarch64BtiTarget, Aarch64Condition, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
     CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr,
     IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value,
-    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, supports_schema,
+    X86BcdOp, X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp,
+    supports_schema,
 };
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
 use crate::ssa::{
@@ -1434,6 +1435,11 @@ fn render_instructions(
                     registers,
                 } => expression.x86_string(*op, *element_bits, *repeat, registers),
                 Effect::X86Enter { alloc, level } => expression.x86_enter(*alloc, *level),
+                Effect::X86StackAll { pop } => expression.x86_stack_all(*pop),
+                Effect::X86Xlat { segment } => expression.x86_xlat(segment.as_deref()),
+                Effect::X86BcdAdjust { op, immediate } => {
+                    expression.x86_bcd_adjust(*op, *immediate)
+                }
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -2011,6 +2017,51 @@ impl Expression<'_> {
         self.x86_outputs(
             3,
             format!("x86_enter16({memory}, {ss_base}, {bp}, {sp}, {alloc}, {level})"),
+        )
+    }
+
+    /// Arguments are `sp`, `ss_base`, memory and, for PUSHA, the seven
+    /// general-purpose registers; outputs are `sp`, memory and those seven
+    /// registers, matching `effect_access`.
+    fn x86_stack_all(&mut self, pop: bool) -> String {
+        let sp = self.read(&Variable::Register { root: "sp".into() });
+        let ss_base = self.read(&Variable::SegmentBase {
+            segment: "ss".to_owned(),
+        });
+        let memory = self.read(&Variable::Memory);
+        let mut args = vec![sp, ss_base, memory];
+        if !pop {
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                args.push(self.read(&Variable::Register { root: root.into() }));
+            }
+        }
+        self.x86_outputs(9, format!("x86_stackall16({}, {})", args.join(", "), pop))
+    }
+
+    /// Arguments are `bx`, `ax`, the segment base and memory; the output is
+    /// `ax`, matching `effect_access`.
+    fn x86_xlat(&mut self, segment: Option<&str>) -> String {
+        let bx = self.read(&Variable::Register { root: "bx".into() });
+        let ax = self.read(&Variable::Register { root: "ax".into() });
+        let segment = segment.unwrap_or("ds");
+        let base = self.read(&Variable::SegmentBase {
+            segment: segment.to_owned(),
+        });
+        let memory = self.read(&Variable::Memory);
+        self.x86_outputs(
+            1,
+            format!("x86_xlat16({bx}, {ax}, {base}, {memory}, {segment})"),
+        )
+    }
+
+    /// Arguments are `ax` and the incoming flags; outputs are `ax` and the
+    /// flags, matching `effect_access`.
+    fn x86_bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) -> String {
+        let ax = self.read(&Variable::Register { root: "ax".into() });
+        let flags = self.read(&Variable::Flags);
+        self.x86_outputs(
+            2,
+            format!("x86_bcd_{op:?}({ax}, {flags}, {immediate})"),
         )
     }
 
