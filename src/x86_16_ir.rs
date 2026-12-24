@@ -219,7 +219,12 @@ fn lift(
             if instruction.code() == Code::Jmp_m1616
                 && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
             {
-                return lift_indirect_far(operands, false, operands.schema_version);
+                return lift_indirect_far(
+                    operands,
+                    false,
+                    operands.schema_version,
+                    record.pe_import.as_deref(),
+                );
             }
             let target = match (instruction.code(), instruction.op0_kind()) {
                 (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
@@ -249,7 +254,12 @@ fn lift(
             if instruction.code() == Code::Call_m1616
                 && operands.schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION =>
         {
-            return lift_indirect_far(operands, true, operands.schema_version);
+            return lift_indirect_far(
+                operands,
+                true,
+                operands.schema_version,
+                record.pe_import.as_deref(),
+            );
         }
         FlowControl::IndirectCall if instruction.code() == Code::Call_rm16 => {
             let Some(value) = operands.value(0, 16) else {
@@ -1209,6 +1219,7 @@ fn lift_indirect_far(
     operands: Operands<'_>,
     call: bool,
     schema_version: u32,
+    import: Option<&crate::pe_import_calls::PeImportTransfer>,
 ) -> (LiftStatus, Vec<Effect>) {
     let Some(Location::Memory { address, .. }) = operands.location(0) else {
         return unsupported("indirect far transfer operand is not modeled for 16-bit x86");
@@ -1249,8 +1260,21 @@ fn lift_indirect_far(
         },
         64,
     );
-    let target = ControlTarget::Indirect {
-        value: target_value,
+    let target = if schema_version >= X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+        && let Some(import) = import
+        && import.target.table == crate::pe_metadata::PeImportTable::NeRelocation
+        && import.target.library.text.is_empty()
+    {
+        // A relocated internal far pointer resolves to a code address. Name
+        // it directly so the pseudocode is concrete and callee stack/ABI
+        // analysis can use the target.
+        ControlTarget::Direct {
+            address: import.target.slot_address,
+        }
+    } else {
+        ControlTarget::Indirect {
+            value: target_value,
+        }
     };
     let mut effects = vec![segment_base_write("cs", segment)];
     if call {

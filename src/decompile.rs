@@ -782,6 +782,7 @@ fn render_instructions(
             let mut expression = Expression {
                 ssa,
                 binding,
+                schema_version: stack.schema_version(),
                 missing: false,
                 missing_outputs: false,
             };
@@ -1256,7 +1257,11 @@ fn render_instructions(
                         format!("if ({predicate}) {edge}")
                     }
                 }
-                Effect::Call { target } => format!("call({});", expression.target(target)),
+                Effect::Call { target } => format!(
+                    "call({});",
+                    resolved_far_target(instruction, target, expression.schema_version)
+                        .unwrap_or_else(|| expression.target(target))
+                ),
                 Effect::AbiCall {
                     target,
                     convention,
@@ -1267,7 +1272,8 @@ fn render_instructions(
                         Some(instruction.address),
                         "call signature, target effects, and return behavior remain unknown",
                     );
-                    let target = expression.target(target);
+                    let target = resolved_far_target(instruction, target, expression.schema_version)
+                        .unwrap_or_else(|| expression.target(target));
                     let call = if *convention == CallConvention::GoUnresolved {
                         format!("call({target}); /* Go calling convention unresolved */")
                     } else if *convention == CallConvention::GoStackI386
@@ -1528,7 +1534,7 @@ fn render_instructions(
                     Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Branch { .. }
                 )
             {
-                text.push_str(&import_annotation(&import.target));
+                text.push_str(&import_annotation(import));
             }
             if expression.missing {
                 output
@@ -1640,21 +1646,53 @@ fn assignment(binding: &EffectBindings, rhs: String) -> String {
     }
 }
 
-fn import_annotation(target: &PeImportTarget) -> String {
+fn ne_import_label(target: &PeImportTarget) -> String {
+    let symbol = match (&target.name, target.ordinal) {
+        (Some(name), _) => name.text.clone(),
+        (None, Some(ordinal)) => ordinal.to_string(),
+        (None, None) => "?".to_owned(),
+    };
+    let separator = if target.name.is_some() { "!" } else { "." };
+    format!("{}{separator}{symbol}", target.library.text).replace("*/", "* /")
+}
+
+/// A resolved NE import far transfer is rendered with the decoded import
+/// symbol in place of the computed `CS:IP` pointer expression. Internal far
+/// pointers are already `ControlTarget::Direct` from the 16-bit lifter.
+fn resolved_far_target(
+    instruction: &InstructionIr,
+    target: &ControlTarget,
+    schema_version: u32,
+) -> Option<String> {
+    if schema_version < crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION {
+        return None;
+    }
+    let import = &instruction.pe_import.as_deref()?.target;
+    if !matches!(target, ControlTarget::Indirect { .. })
+        || import.table != PeImportTable::NeRelocation
+        || import.library.text.is_empty()
+    {
+        return None;
+    }
+    Some(format!("ne_import({:?})", ne_import_label(import)))
+}
+
+fn import_annotation(transfer: &crate::pe_import_calls::PeImportTransfer) -> String {
+    let target = &transfer.target;
     let table = match target.table {
         PeImportTable::Ordinary => "PE import",
         PeImportTable::DelayLoad => "PE delay import",
         PeImportTable::NeRelocation => {
-            let symbol = match (&target.name, target.ordinal) {
-                (Some(name), _) => name.text.clone(),
-                (None, Some(ordinal)) => ordinal.to_string(),
-                (None, None) => "?".to_owned(),
-            };
-            let separator = if target.name.is_some() { "!" } else { "." };
-            let label = format!("{}{separator}{symbol}", target.library.text).replace("*/", "* /");
+            if target.library.text.is_empty() {
+                return format!(
+                    " /* NE far target 0x{:x} via relocated far pointer 0x{:x} */",
+                    target.slot_address, transfer.use_site.slot_address
+                );
+            }
             return format!(
-                " /* NE import {label:?} via relocated far pointer 0x{:x} */",
-                target.slot_address
+                " /* NE import {:?} via relocated far pointer 0x{:x} */",
+                ne_import_label(target),
+                transfer.use_site.slot_address
             );
         }
     };
@@ -1701,7 +1739,8 @@ fn transfer(
     match target {
         ControlTarget::Direct { address } => direct_transfer(*address, labels, instruction, output),
         ControlTarget::Indirect { value } => {
-            let target = expression.value(value);
+            let target =
+                resolved_far_target(instruction, target, expression.schema_version).unwrap_or_else(|| expression.value(value));
             if successors.is_empty() || !successors.iter().all(|target| labels.contains(target)) {
                 output.result.unknown(
                     Some(instruction.address),
@@ -1790,6 +1829,7 @@ fn continuation(
 struct Expression<'a> {
     ssa: &'a FunctionSsa,
     binding: &'a EffectBindings,
+    schema_version: u32,
     missing: bool,
     missing_outputs: bool,
 }

@@ -1271,6 +1271,8 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
     let listing = decompiled(&graph);
     assert!(listing.contains("inferred x86_16_cdecl_far ABI"), "{listing}");
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
+    assert!(listing.contains("call(ne_import(\"KERNEL.91\"))"), "{listing}");
+    assert!(listing.contains("call(0x10010)"), "{listing}");
 }
 
 #[test]
@@ -1447,6 +1449,11 @@ fn register_indexed_indirect_far_transfers_resolve_and_annotate_imports() {
     assert_eq!(transfer.target.ordinal, Some(91));
     let listing = decompiled(&graph);
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
+    assert!(
+        listing.contains("call(ne_import(\"KERNEL.91\"))"),
+        "{listing}"
+    );
+    assert!(listing.contains("jump_unrecovered(0x10010)"), "{listing}");
     let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
     assert!(
         rows.iter().any(|row| {

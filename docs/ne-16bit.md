@@ -61,9 +61,15 @@ no target, and a fall-through that leaves a window ends the block.
   and creates a call/jump edge. A contiguous 4-byte-stride table of far
   pointers referenced that way is recognized as a Win16 callback /
   procedure-instance table (`ne_callback` evidence, `ne_callback_S_O`
-  inferred names). Import slots — from far-pointer, selector, offset and
+  inferred names).   Import slots — from far-pointer, selector, offset and
   low-byte records — are named in the function index (`import_at`), using the
-  imported name or `ordinal#N` with the library as detail.
+  imported name or `ordinal#N` with the library as detail. Under profile 89 an
+  indirect far transfer whose pointer slot resolves to a relocation is
+  rendered with its named target: an internal target becomes a concrete
+  `call(0x...)` / `jump_unrecovered(0x...)` `ControlTarget::Direct`, and an
+  import becomes `call(ne_import("KERNEL.91"))` / `jump_indirect(ne_import(...))`
+  with the resolved far-pointer record as a comment. Earlier profiles keep the
+  computed `CS:IP` pointer expression.
 - The entry table, the resident name table and the non-resident name table.
   Ordinals with an entry become function names (`ordinal -> address`) in the
   function index, so `find_function`, `function_at` and `decompile` accept an

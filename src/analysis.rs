@@ -4538,7 +4538,10 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
             else {
                 continue;
             };
-            if !matches!(target, crate::ne::NeRelocation::Import { .. }) {
+            if !matches!(
+                target,
+                crate::ne::NeRelocation::Import { .. } | crate::ne::NeRelocation::Internal { .. }
+            ) {
                 continue;
             }
             let mut transfer = ne_relocation_transfer(slot, target);
