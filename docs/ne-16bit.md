@@ -118,14 +118,17 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 67 and
-semantic profile 91, adding inferred `__pascal` argument bytes on relocated
-import calls (below) and interning segment-base pseudo-registers in the native
-SSA builder (profile 91). NE functions analyzed before this support need a
-fresh sweep to replace cached decompilations.
+`cs_base` from the stack. New NE decompilations use IR schema 68 and
+semantic profile 92, adding recovered stack arguments on NE calls, 32-bit
+operand-size forms (32-bit register slices, dword `push`/`pop`, 32-bit string
+operations, `0x66` near branches and calls, `wait`), unrelocated immediate
+far transfers, and bounded `ins`/`outs` port boundaries (below), on top of
+the inferred `__pascal` argument bytes on relocated import calls and the
+interned segment-base pseudo-registers of profile 91. NE functions analyzed
+before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v199 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 91 under it. The
+A sweep of an NE module plans the v200 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 92 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -253,6 +256,32 @@ the earlier `x86_16_cdecl_far` / `CallerCleanup` / `Assumed` treatment, so the
 same bytes are never counted twice. Earlier profiles keep imports under the
 assumed caller-cleanup convention.
 
+### NE stack arguments and 32-bit operand-size forms (profile 92)
+
+Profile 92 / IR schema 68 recovers the stack arguments of a 16-bit NE call.
+Every argument is one 2-byte slot the caller stored below its `sp` before the
+call; the walk of outgoing stores gives the contiguous prefix, so the call
+prints `KERNEL_ordinal_91(/*?*/ (uint16_t)ax, /*?*/ (uint16_t)bx)` instead of
+`/* unknown arguments */` (or `(?)`). A `callee_pops` count from an inferred
+`__pascal` import bounds the list, and calls without stored slots keep the
+previous unknown list. The stack-offset recognizer follows 16-bit
+`ss_base + (uint16_t)(sp ± d)` addresses through `Extract`/`Insert` nodes, and
+the frame's escape analysis no longer treats the intermediate parts of such an
+address as escaped locals.
+
+Schema 68 also lifts the remaining 16-bit operand-size forms: 32-bit registers
+are the low 32 bits of the same root as their 16-bit names (`eax`..`edi` alias
+`ax`..`di`), so 32-bit `mov`/`xor`/`push`/`pop` and 32-bit string operations
+(`movsd`, `stosd`, `lodsd`, `cmpsd`, `scasd`) read and write through that
+root; `0x66`-prefixed near branches and calls decode as 32-bit targets and are
+modeled when the target stays in the instruction's 64 KiB window (a target
+outside it faults on a 16-bit CPU and remains unsupported); `wait` is a no-op.
+`ins`/`outs` (with or without `rep`) are bounded boundaries over their index
+register, repeat counter and memory side, like port `in`/`out`. An immediate
+`9a`/`ea` far transfer whose pointer has no relocation record now names the
+literal pointer target `(selector << 4) + offset` and defines `cs_base`, the
+same way an indirect `call far m16:16` does.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -276,9 +305,12 @@ immediate bytes, and candidate slots are ordered data segments first, then by
 ascending linear address, so overlapping 16-bit offsets resolve deterministically.
 
 Left unsupported, each as an explicit opaque effect: `repne` on non-compare
-string operations, x87, and any instruction that uses a 32-bit register or
-32-bit addressing. A far transfer whose inline pointer has no relocation
-record has no modeled target and stays unsupported.
+string operations, x87, 32-bit addressing forms, and the remaining legacy
+scalar instructions not listed above (`bt`/`bts`/`btr`/`btc`, `lsl`, `verr`/
+`verw`, `bound`, `arpl`, 32-bit indirect calls, and shifts of a memory
+destination by a variable count). An immediate far transfer whose inline
+pointer has no relocation record is modeled through its literal pointer under
+profile 92; earlier profiles keep it unsupported.
 
 ## References
 
@@ -309,8 +341,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v199), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-91 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v200), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-92 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

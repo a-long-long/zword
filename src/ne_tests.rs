@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
+        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
+        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1000,7 +1000,7 @@ fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
     .unwrap();
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
     );
     assert!(
         ir.blocks
@@ -1903,11 +1903,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
+        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -2136,15 +2136,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_SEGMENT_BASE_SSA_PROFILE
+        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
@@ -2266,5 +2266,108 @@ fn static_slot_disambiguation_is_deterministic_across_data_segments() {
     assert_eq!(
         target,
         &crate::ne::NeRelocation::Internal { address: 0x1_0018 }
+    );
+}
+
+/// A module whose entry calls the relocated `KERNEL.91` far import and
+/// returns far with `add sp, 2` (caller cleanup).
+fn import_cdecl_module(pushes: &[u8]) -> Vec<u8> {
+    let mut one = pushes.to_vec();
+    one.extend_from_slice(&[0xff, 0x1e, 0x08, 0x00]); // call far [0x0008]
+    one.extend_from_slice(&[0x81, 0xc4, 0x02, 0x00]); // add sp, 2
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+/// The text of the first call to `KERNEL_ordinal_91` in `listing`.
+fn first_import_call(listing: &str) -> &str {
+    let start = listing.find("KERNEL_ordinal_91(").expect("the import call")
+        + "KERNEL_ordinal_91(".len();
+    let mut depth = 0usize;
+    for (offset, byte) in listing.as_bytes()[start..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return &listing[start..start + offset],
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    panic!("the argument list closes");
+}
+
+#[test]
+fn ne_calls_show_their_recovered_stack_arguments() {
+    // push bx; push ax; call far [0x0008] (KERNEL.91); retf
+    let file = import_stack_module(&[0x53, 0x50], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("/* unknown arguments */"), "{listing}");
+    let arguments = first_import_call(&listing);
+    assert!(arguments.contains("ax"), "{listing}");
+    assert!(arguments.contains("bx"), "{listing}");
+    assert!(listing.contains("/* arguments inferred */"), "{listing}");
+    // The far call lowers normally: no opaque effect follows it.
+    assert!(!listing.contains("unmodeled instruction"), "{listing}");
+    // The earlier profile (semantic row 91, IR schema 67) keeps the
+    // unknown argument list: the recovery is gated on the schema.
+    let older = crate::decompile::pipeline::run(
+        &graph,
+        &crate::decompile::pipeline::Context::for_profile(
+            crate::decompile::profile::with_explicit_call_arguments(
+                crate::decompile::profile::x86_16_segment_base_ssa(),
+            ),
+        ),
+    )
+    .decompilation
+    .lines
+    .iter()
+    .map(|line| line.text.as_str())
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(older.contains("KERNEL_ordinal_91(?)"), "{older}");
+}
+
+#[test]
+fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
+    // push ax; call far [0x0008] (KERNEL.91); add sp, 2; retf
+    let file = import_cdecl_module(&[0x50]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("/* unknown arguments */"), "{listing}");
+    let arguments = first_import_call(&listing);
+    assert!(arguments.contains("ax"), "{listing}");
+    assert!(!listing.contains("unmodeled instruction"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
+        "{listing}"
     );
 }

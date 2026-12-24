@@ -16,7 +16,7 @@ use super::{
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BcdOp,
     X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
     CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
-    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
     binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
     unsupported, x86_core,
 };
@@ -120,41 +120,69 @@ fn lift(
         FlowControl::Call | FlowControl::UnconditionalBranch
             if matches!(instruction.code(), Code::Call_ptr1616 | Code::Jmp_ptr1616) =>
         {
-            let Some(transfer) = record.pe_import.as_deref() else {
-                return unsupported("far call or jump target is not modeled for 16-bit x86");
-            };
-            // The analysis attaches the record only to a 5-byte far transfer
-            // whose inline pointer (one byte in) a relocation patches.
-            let pointer = record.address + 1;
-            if transfer.use_site.slot_address != pointer {
-                return unsupported("far call or jump target is not modeled for 16-bit x86");
-            }
-            let target = if transfer.target.library.text.is_empty() {
-                // An internal target: the linearized address the loader
-                // writes into the pointer.
-                ControlTarget::Direct {
-                    address: transfer.target.slot_address,
+            let call = matches!(instruction.code(), Code::Call_ptr1616);
+            if let Some(transfer) = record.pe_import.as_deref() {
+                // The analysis attaches the record only to a 5-byte far
+                // transfer whose inline pointer (one byte in) a relocation
+                // patches.
+                let pointer = record.address + 1;
+                if transfer.use_site.slot_address != pointer {
+                    return unsupported("far call or jump target is not modeled for 16-bit x86");
                 }
-            } else {
-                // An import: the transfer goes through the far pointer the
-                // loader patches, as a PE call goes through its IAT slot.
-                ControlTarget::Indirect {
-                    value: read(patched_far_pointer(pointer)),
+                let target = if transfer.target.library.text.is_empty() {
+                    // An internal target: the linearized address the loader
+                    // writes into the pointer.
+                    ControlTarget::Direct {
+                        address: transfer.target.slot_address,
+                    }
+                } else {
+                    // An import: the transfer goes through the far pointer the
+                    // loader patches, as a PE call goes through its IAT slot.
+                    ControlTarget::Indirect {
+                        value: read(patched_far_pointer(pointer)),
+                    }
+                };
+                if call {
+                    return (
+                        LiftStatus::Partial,
+                        call_effects(target, operands.schema_version, true),
+                    );
                 }
-            };
-            if matches!(instruction.code(), Code::Call_ptr1616) {
                 return (
-                    LiftStatus::Partial,
-                    call_effects(target, operands.schema_version, true),
+                    LiftStatus::Exact,
+                    vec![Effect::Branch {
+                        target,
+                        condition: None,
+                    }],
                 );
             }
-            return (
-                LiftStatus::Exact,
-                vec![Effect::Branch {
-                    target,
-                    condition: None,
-                }],
-            );
+            if schema_version < X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION {
+                return unsupported("far call or jump target is not modeled for 16-bit x86");
+            }
+            // An unrelocated far pointer names a literal selector and offset:
+            // the transfer goes to `(selector << 4) + offset`, and the
+            // loaded CS base becomes the selector's paragraph.
+            let offset = Value::Constant {
+                value: u64::from(instruction.far_branch16()),
+                bits: 16,
+            };
+            let selector = Value::Constant {
+                value: u64::from(instruction.far_branch_selector()),
+                bits: 16,
+            };
+            let target = ControlTarget::Indirect {
+                value: far_target_value(offset, selector.clone()),
+            };
+            let mut effects = vec![segment_base_write("cs", selector)];
+            if call {
+                effects.extend(call_effects(target, operands.schema_version, true));
+                return (LiftStatus::Partial, effects);
+            }
+            effects.push(Effect::Branch {
+                target,
+                condition: None,
+            });
+            return (LiftStatus::Exact, effects);
         }
         // CX count branches have no condition code in iced-x86, so they
         // need their own flow arm. The target is wrapped like every other
@@ -205,12 +233,17 @@ fn lift(
         }
         FlowControl::ConditionalBranch
             if instruction.condition_code() != ConditionCode::None
-                && instruction.op0_kind() == OpKind::NearBranch16 =>
+                && (instruction.op0_kind() == OpKind::NearBranch16
+                    || (instruction.op0_kind() == OpKind::NearBranch32
+                        && schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION)) =>
         {
+            let Some(target) = near_target(record, instruction, schema_version) else {
+                return unsupported("branch target leaves the segment window");
+            };
             return (
                 LiftStatus::Exact,
                 vec![Effect::Branch {
-                    target: direct_target(record, instruction),
+                    target,
                     condition: Some(format!("{:?}", instruction.condition_code())),
                 }],
             );
@@ -228,6 +261,9 @@ fn lift(
             }
             let target = match (instruction.code(), instruction.op0_kind()) {
                 (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
+                (_, OpKind::NearBranch32) => {
+                    near_target(record, instruction, schema_version)
+                }
                 (Code::Jmp_rm16, OpKind::Register | OpKind::Memory) => operands
                     .value(0, 16)
                     .map(|value| ControlTarget::Indirect { value }),
@@ -244,10 +280,17 @@ fn lift(
                 None => unsupported("branch target is not modeled"),
             };
         }
-        FlowControl::Call if instruction.op0_kind() == OpKind::NearBranch16 => {
+        FlowControl::Call
+            if instruction.op0_kind() == OpKind::NearBranch16
+                || (instruction.op0_kind() == OpKind::NearBranch32
+                    && schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION) =>
+        {
+            let Some(target) = near_target(record, instruction, schema_version) else {
+                return unsupported("call target leaves the segment window");
+            };
             return (
                 LiftStatus::Partial,
-                call_effects(direct_target(record, instruction), operands.schema_version, false),
+                call_effects(target, operands.schema_version, false),
             );
         }
         FlowControl::IndirectCall
@@ -366,24 +409,20 @@ fn lift(
     {
         return lift_flag_boundary(operands);
     }
-    if matches!(
-        instruction.code(),
-        Code::Movsb_m8_m8
-            | Code::Movsw_m16_m16
-            | Code::Stosb_m8_AL
-            | Code::Stosw_m16_AX
-            | Code::Lodsb_AL_m8
-            | Code::Lodsw_AX_m16
-            | Code::Cmpsb_m8_m8
-            | Code::Cmpsw_m16_m16
-            | Code::Scasb_AL_m8
-            | Code::Scasw_AX_m16
-    ) {
+    if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        && let Some((input, element_bits)) = string_port_io_form(instruction.code())
+    {
+        return lift_string_port_io(operands, input, element_bits);
+    }
+    if string_form(instruction.code(), schema_version).is_some() {
         return lift_string(operands, schema_version);
     }
 
     let effects = match instruction.mnemonic() {
         Mnemonic::Nop => Some(vec![Effect::Nop]),
+        Mnemonic::Wait if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            Some(vec![Effect::Nop])
+        }
         Mnemonic::Mov => lift_mov(operands),
         Mnemonic::Movsx | Mnemonic::Movzx => lift_extend(operands),
         Mnemonic::Lea => lift_lea(operands),
@@ -415,9 +454,10 @@ fn lift(
 /// `DS:SI` and `ES:DI` with 16-bit registers. Older schemas leave those bases
 /// outside the model and use a bounded boundary. Schema 62 names them in the
 /// `X86String` layout, so the transfer is exact over the segment-base state.
-fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    let instruction = operands.instruction;
-    let (op, element_bits) = match instruction.code() {
+/// The string operation and element width of an 8-, 16- or (from schema
+/// 68) 32-bit string instruction.
+fn string_form(code: Code, schema_version: u32) -> Option<(X86StringOp, u16)> {
+    Some(match code {
         Code::Movsb_m8_m8 => (X86StringOp::Move, 8),
         Code::Movsw_m16_m16 => (X86StringOp::Move, 16),
         Code::Stosb_m8_AL => (X86StringOp::Store, 8),
@@ -428,7 +468,89 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
         Code::Cmpsw_m16_m16 => (X86StringOp::Compare, 16),
         Code::Scasb_AL_m8 => (X86StringOp::Scan, 8),
         Code::Scasw_AX_m16 => (X86StringOp::Scan, 16),
-        _ => return unsupported("string instruction form is not modeled for 16-bit x86"),
+        Code::Movsd_m32_m32 if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            (X86StringOp::Move, 32)
+        }
+        Code::Stosd_m32_EAX if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            (X86StringOp::Store, 32)
+        }
+        Code::Lodsd_EAX_m32 if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            (X86StringOp::Load, 32)
+        }
+        Code::Cmpsd_m32_m32 if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            (X86StringOp::Compare, 32)
+        }
+        Code::Scasd_EAX_m32 if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            (X86StringOp::Scan, 32)
+        }
+        _ => return None,
+    })
+}
+
+/// Whether a string instruction reads from (`true`, INS) or writes to
+/// (`false`, OUTS) an I/O port, with its element width.
+fn string_port_io_form(code: Code) -> Option<(bool, u16)> {
+    Some(match code {
+        Code::Insb_m8_DX => (true, 8),
+        Code::Insw_m16_DX => (true, 16),
+        Code::Insd_m32_DX => (true, 32),
+        Code::Outsb_DX_m8 => (false, 8),
+        Code::Outsw_DX_m16 => (false, 16),
+        Code::Outsd_DX_m32 => (false, 32),
+        _ => return None,
+    })
+}
+
+/// `INS`/`OUTS`: the index register moves as in any string instruction, but
+/// the port value and the device effects are outside the model, so the
+/// instruction is a bounded boundary over the index, the repeat counter and
+/// the memory side.
+fn lift_string_port_io(
+    operands: Operands<'_>,
+    input: bool,
+    element_bits: u16,
+) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    if instruction.has_repne_prefix() {
+        return unsupported("repeat prefix form is not modeled for 16-bit x86");
+    }
+    let repeated = instruction.has_rep_prefix();
+    let mut registers = vec![if input { "di".to_owned() } else { "si".to_owned() }];
+    if repeated {
+        registers.push("cx".to_owned());
+    }
+    let (segment_bases, memory) = if input {
+        (vec!["es".to_owned()], true)
+    } else {
+        let segment = segment_prefix(instruction).unwrap_or("ds");
+        (vec![segment.to_owned()], false)
+    };
+    let mnemonic = if input { "ins" } else { "outs" };
+    let repeat = if repeated { " (REP)" } else { "" };
+    (
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason: format!(
+                "{mnemonic}{repeat} with {element_bits}-bit elements uses an I/O port; the port value and device effects are not modeled"
+            ),
+            registers,
+            segment_bases,
+            flags: false,
+            direction_flag: false,
+            memory,
+        }],
+    )
+}
+
+fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
+    let instruction = operands.instruction;
+    if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        && let Some((input, element_bits)) = string_port_io_form(instruction.code())
+    {
+        return lift_string_port_io(operands, input, element_bits);
+    }
+    let Some((op, element_bits)) = string_form(instruction.code(), schema_version) else {
+        return unsupported("string instruction form is not modeled for 16-bit x86");
     };
     let repeat = match (
         instruction.has_rep_prefix(),
@@ -1083,7 +1205,9 @@ fn arithmetic_effects16(
 fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let bytes = -instruction.stack_pointer_increment();
-    if bytes != 2 {
+    let wide = bytes == 4
+        && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+    if bytes != 2 && !wide {
         return None;
     }
     let bits = (bytes * 8) as u16;
@@ -1100,7 +1224,9 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let bytes = instruction.stack_pointer_increment();
-    if bytes != 2 {
+    let wide = bytes == 4
+        && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+    if bytes != 2 && !wide {
         return None;
     }
     let bits = (bytes * 8) as u16;
@@ -1210,6 +1336,58 @@ fn far_pointer_high_address(address: &EffectiveAddress) -> EffectiveAddress {
     parts.into()
 }
 
+/// The 32-bit linear target of a far pointer: `(selector << 4) + offset`.
+fn far_target_value(offset: Value, selector: Value) -> Value {
+    let cs_base = binary(
+        BinaryOp::ShiftLeft,
+        Value::Extend {
+            value: Box::new(selector),
+            bits: 64,
+            signed: false,
+        },
+        Value::Constant { value: 4, bits: 64 },
+        64,
+    );
+    binary(
+        BinaryOp::And,
+        binary(
+            BinaryOp::Add,
+            cs_base,
+            Value::Extend {
+                value: Box::new(offset),
+                bits: 64,
+                signed: false,
+            },
+            64,
+        ),
+        Value::Constant {
+            value: 0xffff_ffff,
+            bits: 64,
+        },
+        64,
+    )
+}
+
+/// The direct target of a near branch or call, including a 32-bit
+/// operand-size form (`0x66`) from schema 68. A 32-bit near target that
+/// leaves the instruction's 64 KiB window fails on a 16-bit CPU, so it
+/// has no target, matching the analysis traversal.
+fn near_target(
+    record: &InstructionRecord,
+    instruction: &Instruction,
+    schema_version: u32,
+) -> Option<ControlTarget> {
+    match instruction.op0_kind() {
+        OpKind::NearBranch16 => Some(direct_target(record, instruction)),
+        OpKind::NearBranch32 if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION => {
+            let target = instruction.near_branch_target();
+            ((target >> 16) == (record.address >> 16))
+                .then_some(ControlTarget::Direct { address: target })
+        }
+        _ => None,
+    }
+}
+
 /// `JMP FAR m16:16` and `CALL FAR m16:16`: the pointer's low word is the
 /// offset and its high word the segment selector. The selector defines
 /// `cs_base` (`selector << 4`) and the branch/call target is the 32-bit
@@ -1232,34 +1410,7 @@ fn lift_indirect_far(
         address: far_pointer_high_address(&address),
         bits: 16,
     });
-    let cs_base = binary(
-        BinaryOp::ShiftLeft,
-        Value::Extend {
-            value: Box::new(segment.clone()),
-            bits: 64,
-            signed: false,
-        },
-        Value::Constant { value: 4, bits: 64 },
-        64,
-    );
-    let target_value = binary(
-        BinaryOp::And,
-        binary(
-            BinaryOp::Add,
-            cs_base,
-            Value::Extend {
-                value: Box::new(offset),
-                bits: 64,
-                signed: false,
-            },
-            64,
-        ),
-        Value::Constant {
-            value: 0xffff_ffff,
-            bits: 64,
-        },
-        64,
-    );
+    let target_value = far_target_value(offset, segment.clone());
     let target = if schema_version >= X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
         && let Some(import) = import
         && import.target.table == crate::pe_metadata::PeImportTable::NeRelocation
@@ -1425,9 +1576,17 @@ impl Operands<'_> {
     fn location(self, operand: u32) -> Option<Location> {
         let instruction = self.instruction;
         match instruction.op_kind(operand) {
-            OpKind::Register => Some(Location::Register {
-                slice: register_slice(instruction.op_register(operand))?,
-            }),
+            OpKind::Register => {
+                let register = instruction.op_register(operand);
+                let slice = if self.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+                    && let Some(slice) = wide_register_slice(register)
+                {
+                    slice
+                } else {
+                    register_slice(register)?
+                };
+                Some(Location::Register { slice })
+            }
             OpKind::Memory => {
                 let bits = instruction.memory_size().size().checked_mul(8)?;
                 if !matches!(bits, 8 | 16 | 32) {
@@ -1511,6 +1670,27 @@ fn patched_far_pointer(pointer: u64) -> Location {
         }),
         bits: 32,
     }
+}
+
+/// The 32-bit operand-size slice of a 16-bit register root (`esi` is the
+/// low 32 bits of the root `si`), from IR schema 68.
+fn wide_register_slice(register: Register) -> Option<RegisterSlice> {
+    let root = match register {
+        Register::EAX => "ax",
+        Register::ECX => "cx",
+        Register::EDX => "dx",
+        Register::EBX => "bx",
+        Register::ESP => "sp",
+        Register::EBP => "bp",
+        Register::ESI => "si",
+        Register::EDI => "di",
+        _ => return None,
+    };
+    Some(RegisterSlice {
+        root: root.into(),
+        low_bit: 0,
+        bits: 32,
+    })
 }
 
 fn register_slice(register: Register) -> Option<RegisterSlice> {
@@ -2550,6 +2730,172 @@ mod tests {
                 ));
             }
             assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn schema_68_lifts_32_bit_operand_size_forms() {
+        const SCHEMA: u32 = X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+        // push esi: a 32-bit push, decrementing SP by four and storing ESI
+        // through the aliased root `si`.
+        let push = lift_hex_with_schema("6656", SCHEMA);
+        assert_eq!(push.status, LiftStatus::Exact);
+        assert!(matches!(
+            push.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Memory { address, .. },
+                value: Value::Read { location },
+                ..
+            }, Effect::Write {
+                destination: Location::Register { slice: sp },
+                value: Value::Binary { op: BinaryOp::Subtract, .. },
+                ..
+            }] if matches!(&**location, Location::Register { slice }
+                    if slice.root == "si" && slice.bits == 32)
+                && address.displacement == -4
+                && sp.root == "sp"
+                && sp.bits == 16
+        ));
+        let pop = lift_hex_with_schema("665f", SCHEMA);
+        assert_eq!(pop.status, LiftStatus::Exact);
+        assert!(matches!(
+            pop.effects.last(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Read { .. },
+                ..
+            }) if slice.root == "di" && slice.bits == 32
+        ));
+        // xor eax, eax writes the 32-bit slice of root `ax`.
+        let xor = lift_hex_with_schema("6631c0", SCHEMA);
+        assert_eq!(xor.status, LiftStatus::Exact);
+        assert!(matches!(
+            xor.effects.first(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            }) if slice.root == "ax" && slice.bits == 32
+        ));
+        // The previous schema keeps every one of them unmodeled.
+        for bytes in ["6656", "665f", "6631c0"] {
+            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+        }
+    }
+
+    #[test]
+    fn schema_68_lifts_operand_size_prefixed_near_branches_and_calls() {
+        const SCHEMA: u32 = X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+        // 66 74 20: je short with a 32-bit operand-size prefix, from
+        // 0x10010 to 0x10010 + 3 + 0x20.
+        let branch = lift_hex_with_schema("667420", SCHEMA);
+        assert_eq!(branch.status, LiftStatus::Exact, "{:?}", branch.effects);
+        assert!(matches!(
+            branch.effects.as_slice(),
+            [Effect::Branch {
+                target: ControlTarget::Direct { address: 0x10033 },
+                condition: Some(condition),
+            }] if condition == "e"
+        ), "{:?}", branch.effects);
+        // A 32-bit near target that leaves the instruction's 64 KiB window
+        // faults on a 16-bit CPU and has no target.
+        let outside = lift_hex_with_schema("667480", SCHEMA);
+        assert_ne!(outside.status, LiftStatus::Exact);
+        let call = lift_hex_with_schema("66e800000000", SCHEMA);
+        assert_eq!(call.status, LiftStatus::Partial);
+        assert!(matches!(
+            call.effects.as_slice(),
+            [Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x10016 },
+                ..
+            }]
+        ));
+        for bytes in ["667420", "66e800000000"] {
+            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+        }
+    }
+
+    #[test]
+    fn schema_68_lifts_unrelocated_far_transfers_through_their_pointer() {
+        const SCHEMA: u32 = X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+        // 9A 34 12 00 00: call far 0000:1234.
+        let call = lift_hex_with_schema("9a34120000", SCHEMA);
+        assert_eq!(call.status, LiftStatus::Partial);
+        assert!(matches!(
+            call.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Binary { op: BinaryOp::ShiftLeft, .. },
+                ..
+            }, Effect::AbiCall {
+                target: ControlTarget::Indirect { .. },
+                ..
+            }] if slice.root == "cs_base" && slice.bits == 64
+        ));
+        // EA 34 12 00 00: jmp far 0000:1234.
+        let jump = lift_hex_with_schema("ea34120000", SCHEMA);
+        assert_eq!(jump.status, LiftStatus::Exact);
+        assert!(matches!(
+            jump.effects.as_slice(),
+            [Effect::Write { .. }, Effect::Branch {
+                target: ControlTarget::Indirect { .. },
+                condition: None,
+            }]
+        ));
+        for bytes in ["9a34120000", "ea34120000"] {
+            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+        }
+    }
+
+    #[test]
+    fn schema_68_lifts_string_port_and_32_bit_string_forms() {
+        const SCHEMA: u32 = X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+        // outsw / insw are bounded port boundaries naming their index.
+        let outs = lift_hex_with_schema("6f", SCHEMA);
+        assert_eq!(outs.status, LiftStatus::Partial);
+        assert!(matches!(
+            outs.effects.as_slice(),
+            [Effect::BoundedOpaque {
+                reason,
+                registers,
+                segment_bases,
+                memory: false,
+                ..
+            }] if reason.contains("outs with 16-bit elements uses an I/O port")
+                && registers == &["si".to_owned()]
+                && segment_bases == &["ds".to_owned()]
+        ));
+        let ins = lift_hex_with_schema("6d", SCHEMA);
+        assert_eq!(ins.status, LiftStatus::Partial);
+        assert!(matches!(
+            ins.effects.as_slice(),
+            [Effect::BoundedOpaque {
+                reason,
+                registers,
+                segment_bases,
+                memory: true,
+                ..
+            }] if reason.contains("ins with 16-bit elements uses an I/O port")
+                && registers == &["di".to_owned()]
+                && segment_bases == &["es".to_owned()]
+        ));
+        // rep movsd is an exact 32-bit string move.
+        let movsd = lift_hex_with_schema("f366a5", SCHEMA);
+        assert_eq!(movsd.status, LiftStatus::Exact);
+        assert!(matches!(
+            movsd.effects.as_slice(),
+            [Effect::X86String {
+                op: X86StringOp::Move,
+                element_bits: 32,
+                repeat: X86Repeat::Count,
+                ..
+            }]
+        ));
+        // wait has no modeled state effect.
+        let wait = lift_hex_with_schema("9b", SCHEMA);
+        assert_eq!(wait.status, LiftStatus::Exact);
+        assert_eq!(wait.effects.as_slice(), [Effect::Nop]);
+        for bytes in ["6f", "6d", "f366a5", "9b"] {
+            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
         }
     }
 }

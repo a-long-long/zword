@@ -169,6 +169,11 @@ pub(crate) const X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION: u32 = 66;
 /// `ss_base` stays in the native pipeline instead of falling back to the
 /// legacy flat listing. Every other architecture lifts as under schema 66.
 pub(crate) const X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION: u32 = 67;
+/// NE decompilations show the stack arguments an NE call pushes (the
+/// decompiler recovers them from outgoing 16-bit stack slots) and lift the
+/// remaining 32-bit stack pushes and operand-size-prefixed branches. Every
+/// other architecture lifts as under schema 67.
+pub(crate) const X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION: u32 = 68;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -236,6 +241,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
             | X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
             | X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
+            | X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
     )
 }
 

@@ -2919,31 +2919,84 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
     None
 }
 
-/// `value` as an offset from the stack pointer at function entry.
-pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    let value = function.values.get(value as usize)?;
-    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-        Some(Op::LiveIn(var)) if *var == sp => Some(None),
-        Some(Op::Const(constant)) => Some(Some(constant.get())),
-        _ => None,
+/// Whether `id` is the live-in `ss_base` segment base of a 16-bit NE
+/// function, the base a segmented stack address adds.
+fn is_stack_segment_base(function: &Function, id: ValueId) -> bool {
+    let Some(value) = function.values.get(id as usize) else {
+        return false;
     };
-    let signed = |constant: u128| match value.bits {
-        64 => Some(constant as u64 as i64),
-        32 => Some(i64::from(constant as u32 as i32)),
-        _ => None,
+    let Op::LiveIn(var) = value.op else {
+        return false;
     };
+    matches!(
+        function.vars.get(var as usize).map(|var| &var.variable),
+        Some(Variable::SegmentBase { segment }) if segment == "ss"
+    )
+}
+
+/// A constant value at the width the value itself carries; a 16-bit
+/// displacement (`sp + 0xFFFE`) is the sign-extended displacement it
+/// denotes.
+fn stack_constant(function: &Function, id: ValueId) -> Option<i64> {
+    let value = function.values.get(id as usize)?;
+    let Op::Const(constant) = value.op else {
+        return None;
+    };
+    let raw = constant.get();
+    Some(match value.bits {
+        64 => raw as u64 as i64,
+        32 => i64::from(raw as u32 as i32),
+        16 => i64::from(raw as u16 as i16),
+        8 => i64::from(raw as u8 as i8),
+        _ => return None,
+    })
+}
+
+fn stack_offset(function: &Function, value_id: ValueId, sp: VarId, depth: u8) -> Option<i64> {
+    if depth > 16 {
+        return None;
+    }
+    let value = function.values.get(value_id as usize)?;
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
-        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) | (Some(constant), None) => signed(constant),
-            _ => None,
-        },
-        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
-            _ => None,
-        },
+        // A low slice, extension or low-half update of the stack pointer
+        // keeps its distance from the entry stack pointer. 16-bit NE code
+        // updates `sp` by replacing only its low 16 bits (`Insert`), and
+        // addresses the stack as `ss_base + (uint16_t)(sp ± d)`.
+        Op::Extract { lo: 0, v } | Op::Ext { v, .. } => {
+            stack_offset(function, *v, sp, depth + 1)
+        }
+        Op::Insert { lo: 0, v, .. } => stack_offset(function, *v, sp, depth + 1),
+        Op::Bin(BinaryOp::Add, a, b) => {
+            if is_stack_segment_base(function, *a) {
+                return stack_offset(function, *b, sp, depth + 1);
+            }
+            if is_stack_segment_base(function, *b) {
+                return stack_offset(function, *a, sp, depth + 1);
+            }
+            if let Some(offset) = stack_offset(function, *a, sp, depth + 1)
+                && let Some(constant) = stack_constant(function, *b)
+            {
+                return offset.checked_add(constant);
+            }
+            if let Some(offset) = stack_offset(function, *b, sp, depth + 1)
+                && let Some(constant) = stack_constant(function, *a)
+            {
+                return offset.checked_add(constant);
+            }
+            None
+        }
+        Op::Bin(BinaryOp::Subtract, a, b) => {
+            let offset = stack_offset(function, *a, sp, depth + 1)?;
+            offset.checked_sub(stack_constant(function, *b)?)
+        }
         _ => None,
     }
+}
+
+/// `value` as an offset from the stack pointer at function entry.
+pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    stack_offset(function, value, sp, 0)
 }
 
 /// Stack bytes the function itself reads back or whose address it uses as
@@ -2983,7 +3036,7 @@ impl Frame {
                 frame.escaped.insert(offset);
             }
         };
-        for value in &function.values {
+        for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { addr, .. } => {
                     if let Some(offset) = entry_stack_offset(function, *addr, sp) {
@@ -3001,10 +3054,11 @@ impl Frame {
                         }
                     }
                 }
-                // The parts of a stack address are not uses of it.
-                Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
-                    if matches!(function.value(*b).op, Op::Const(_))
-                        || matches!(function.value(*a).op, Op::Const(_)) => {}
+                // The parts of a stack address are not uses of it; only a
+                // whole address used as a value (a stored value, a call
+                // argument, an operand of anything else) escapes, where
+                // `escape` records it.
+                _ if entry_stack_offset(function, id as ValueId, sp).is_some() => {}
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
         }
@@ -3623,6 +3677,89 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// The stack arguments of a 16-bit NE call: every argument is one 2-byte
+/// slot the caller stored below its stack pointer. A callee-pop count
+/// (the `retf N` of a `__pascal` import or the `ret N` of a direct callee)
+/// bounds the list; otherwise the walk of outgoing stores gives its
+/// contiguous prefix, and no stored slot means no argument evidence.
+fn x86_16_stack_arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    prototype: Option<Prototype>,
+    convention: CallConvention,
+    call_boundaries: bool,
+    stack: &mut StackEvidence<'_>,
+) -> (Vec<RecoveredArg>, Source) {
+    let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
+        return (Vec::new(), Source::Unknown);
+    };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    let callee_slots = match convention {
+        CallConvention::X86_16(call) if call.callee_pops > 0 => {
+            let bytes = i64::from(call.callee_pops);
+            (bytes % slot_bytes == 0).then(|| (bytes / slot_bytes) as usize)
+        }
+        _ => None,
+    };
+    let (wanted, source) = match prototype {
+        Some(prototype) if !prototype.variadic => {
+            (usize::from(prototype.parameters), Source::Prototype)
+        }
+        _ => match callee_slots {
+            Some(count) => (count.min(MAX_STACK_ARGUMENTS), Source::Heuristic),
+            None => (MAX_STACK_ARGUMENTS, Source::Heuristic),
+        },
+    };
+    if wanted == 0 {
+        return (
+            Vec::new(),
+            if prototype.is_some() {
+                Source::Prototype
+            } else {
+                Source::Unknown
+            },
+        );
+    }
+    let (slots, cut) = outgoing_slots(
+        function,
+        site,
+        frame,
+        convention,
+        base,
+        wanted,
+        call_boundaries,
+        stack,
+    );
+    stack.incomplete |= cut;
+    let mut args = Vec::new();
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(value) = slot else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * index as i64) as u32,
+            },
+            float: None,
+            value: *value,
+            confidence: match source {
+                Source::Prototype => Confidence::Medium,
+                _ => Confidence::Low,
+            },
+        });
+    }
+    if source == Source::Heuristic
+        && callee_slots.is_some_and(|count| args.len() < count.min(MAX_STACK_ARGUMENTS))
+    {
+        stack.incomplete = true;
+    }
+    if args.is_empty() && source == Source::Heuristic {
+        return (args, Source::Unknown);
+    }
+    (args, source)
+}
+
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`. `valid_c`: the valid-C layer, under which a
@@ -3654,6 +3791,25 @@ fn arguments(
     }
     let registers = argument_registers(convention);
     if registers.is_empty() {
+        // 16-bit NE passes every argument in a 2-byte stack slot. The
+        // outgoing stores before the call give the list from schema 68 on;
+        // earlier profiles keep the unknown argument list.
+        if matches!(
+            convention,
+            CallConvention::X86_16Cdecl | CallConvention::X86_16(_)
+        ) && function.source_schema_version
+            >= crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        {
+            return x86_16_stack_arguments(
+                function,
+                site,
+                frame,
+                prototype,
+                convention,
+                call_boundaries,
+                stack,
+            );
+        }
         return (Vec::new(), Source::Unknown);
     }
     // One entry per argument register: the value before the call, absent

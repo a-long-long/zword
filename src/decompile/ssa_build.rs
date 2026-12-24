@@ -332,7 +332,7 @@ fn control_of(instruction: &InstructionIr) -> Control {
     control
 }
 
-fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
+fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     if crate::ir::mips_o32_delay_call(instruction) {
         return Unknowns::Call(CallConvention::MipsO32);
     }
@@ -347,6 +347,36 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
         } else {
             Unknowns::Call(*convention)
         };
+    }
+    // A 16-bit far call defines `cs_base` before its ABI call (IR schema
+    // 68), and a callee that pops its arguments follows the call with a
+    // stack adjustment. Both forms lower normally: without this shape the
+    // call would be treated as unmodeled and an extra opaque effect would
+    // follow it.
+    if schema_version >= crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        && let Some((
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            },
+            rest,
+        )) = effects.split_first()
+        && slice.root == "cs_base"
+        && let Some(convention) = match rest {
+            [Effect::AbiCall { convention, .. }] => Some(*convention),
+            [Effect::AbiCall { convention, .. }, adjustment]
+                if crate::x86_16_abi::is_stack_adjustment(adjustment) =>
+            {
+                Some(*convention)
+            }
+            _ => crate::callee_effects::kept_call(rest),
+        }
+        && matches!(
+            convention,
+            CallConvention::X86_16Cdecl | CallConvention::X86_16(_)
+        )
+    {
+        return Unknowns::Call(convention);
     }
     // A call followed by the registers its callee hands back (see
     // `crate::callee_effects`).
@@ -4354,7 +4384,7 @@ impl<'a> Builder<'a> {
             for (offset, instruction) in self.instructions(block).iter().enumerate() {
                 let index = self.insns.len() as InsnIx;
                 let mut plan = Plan::default();
-                let shape = unknowns_of(instruction);
+                let shape = unknowns_of(instruction, self.ir.schema_version);
                 if shape == Unknowns::Call(CallConvention::Aapcs64) {
                     plan.darwin_stack_check =
                         self.darwin_stack_checks.get(&instruction.address).copied();
