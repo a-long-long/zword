@@ -147,6 +147,13 @@ pub(crate) const X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION: u32 = 62;
 /// `DS`, `ES`, `SS` segment bases. Every other architecture lifts as under
 /// schema 62.
 pub(crate) const X86_16_CALL_ABI_IR_SCHEMA_VERSION: u32 = 63;
+/// 16-bit NE calls carry an inferred per-site convention: the far return
+/// `CS:IP` width (4 bytes, versus 2 for near) sets the parameter offset of
+/// far functions, and a callee that pops its own stack arguments
+/// (`ret N` / `retf N`, the Win16 `__pascal` convention) is modeled with an
+/// explicit `SP` adjustment after the call. Every other architecture lifts as
+/// under schema 63.
+pub(crate) const X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION: u32 = 64;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -158,6 +165,7 @@ pub(crate) const ARM32_FPSCR_NZCV: &str = "arm_fpscr_nzcv";
 pub(crate) const ARM32_FPSCR_STATUS: &str = "arm_fpscr_status";
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
+pub use crate::x86_16_abi::{X86_16Basis, X86_16Call};
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
     matches!(
@@ -209,6 +217,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
             | X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
             | X86_16_CALL_ABI_IR_SCHEMA_VERSION
+            | X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
     )
 }
 
@@ -1830,6 +1839,13 @@ pub enum CallConvention {
     /// Win16 `__pascal` callee that pops its own arguments with `ret N` is not
     /// modeled yet, and calls stay partial at the ABI boundary.
     X86_16Cdecl,
+    /// An inferred 16-bit NE call or function interface (IR schema 64).
+    /// `far` records a 4-byte `CS:IP` return address, which puts the first
+    /// stack parameter 4 bytes above the entry `SP` (2 bytes for near calls);
+    /// `callee_pops` records the bytes a `__pascal` callee removes with
+    /// `ret N` / `retf N`. The rest of the convention matches
+    /// `X86_16Cdecl`, and calls stay partial at the assumed ABI boundary.
+    X86_16(X86_16Call),
 }
 
 impl CallConvention {
@@ -1904,6 +1920,7 @@ impl CallConvention {
             Self::Aapcs32 => "aapcs32",
             Self::Aapcs32Vfp => "aapcs32_vfp",
             Self::X86_16Cdecl => "x86_16_cdecl",
+            Self::X86_16(call) => call.name(),
         }
     }
 
@@ -2011,7 +2028,7 @@ impl CallConvention {
                 "arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_d0", "arm_d1", "arm_d2",
                 "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
             ],
-            Self::X86_16Cdecl => &["sp"],
+            Self::X86_16Cdecl | Self::X86_16(_) => &["sp"],
         }
     }
 
@@ -2279,7 +2296,9 @@ impl CallConvention {
             }
             // 16-bit Windows / OS/2 1.x: BX, SI, DI, BP and SP are
             // callee-saved; AX, CX, DX, CS and the flags are not.
-            Self::X86_16Cdecl => matches!(root, "sp" | "bx" | "si" | "di" | "bp"),
+            Self::X86_16Cdecl | Self::X86_16(_) => {
+                matches!(root, "sp" | "bx" | "si" | "di" | "bp")
+            }
         }
     }
 
@@ -2294,7 +2313,8 @@ impl CallConvention {
         matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
             || matches!(self, Self::I386(_)) && segment == "fs"
             // Win16 callees preserve DS, ES and SS; CS may change on a far call.
-            || matches!(self, Self::X86_16Cdecl) && matches!(segment, "ds" | "es" | "ss")
+            || matches!(self, Self::X86_16Cdecl | Self::X86_16(_))
+                && matches!(segment, "ds" | "es" | "ss")
     }
 }
 
@@ -5088,6 +5108,9 @@ fn lift_function_with_layers(
         let exact = crate::x86_32_abi::model_calls(graph, &mut blocks, schema_version);
         exact_count += exact;
         partial_count -= exact;
+    }
+    if schema_version >= X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION {
+        crate::x86_16_abi::model_calls(graph, &mut blocks, schema_version);
     }
     FunctionIr {
         schema_version,

@@ -52,7 +52,8 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; new sweep plans carry the v194 discovery marker).
+  (`ne_far_call` evidence; the v195 and v196 sweep plans carry the v194
+  export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
   register and performs an indirect far transfer (`FF /3` CALL m16:16 or
@@ -100,8 +101,8 @@ conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
 and ZF qualifier, and `ret`/`ret N`. String instructions (`movs`, `stos`,
 `lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
 compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
-counter and accumulator roots. New NE decompilations use IR schema 63 and
-semantic profile 87: string operands read `ds_base` and `es_base`, and
+counter and accumulator roots. New NE decompilations use IR schema 64 and
+semantic profile 88: string operands read `ds_base` and `es_base`, and
 segment-register writes define the matching `ds_base`, `es_base` or
 `ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
 are lifted as explicit **bounded** boundaries (partial, with a named reason
@@ -110,8 +111,8 @@ instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
 `cs_base` from the stack. NE functions analyzed before this support need a
 fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v195 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 87 under it. The
+A sweep of an NE module plans the v196 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 88 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -119,7 +120,7 @@ export discovery marker of v194, so the exported entry points and the
 relocated far-call targets are candidates of the sweep.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
-`ds:` override through `bp`, whose default segment is `ss`. Under profile 86,
+`ds:` override through `bp`, whose default segment is `ss`. From profile 86 onward,
 an operand without an override also names its default base: `ds` for `bx`,
 `si` and `di`, and `ss` for `bp` and `sp`. The base is symbolic SSA state,
 not a value read from the image; earlier profiles keep the offset-only text.
@@ -141,33 +142,33 @@ the reference interpreter (`ir::x86_eval`), the decompiler evaluator
 concrete state. This guards the scalar semantics shared by the NE decompiler
 and the emulator.
 
-A far return (`retf`, `retf imm16`) is exact under profile 86: the control
+A far return (`retf`, `retf imm16`) is exact from profile 86 onward: the control
 transfer and the caller-cleanup bytes are modeled, and the popped far-pointer
 segment word defines `cs_base` from the stack. The full pipeline prints
 `return_to_caller(n)` with `cs_base` as live state; earlier profiles still
-report the CS-pop reason as an explicit bounded boundary. Under profile 86
+report the CS-pop reason as an explicit bounded boundary. From profile 86 onward
 `iret` is a partial return that likewise defines `cs_base` from the popped
 segment word and reports the FLAGS pop as a bounded boundary (earlier
 profiles keep it opaque).
 
-`enter` with a nonzero nesting level is exact under profile 86: a single
+`enter` with a nonzero nesting level is exact from profile 86 onward: a single
 `Effect::X86Enter` encapsulates the ordered display-chain stack writes so the
 SSA state has no conflicting writes; older profiles keep the bounded partial
-boundary. `jmp far m16:16` and `call far m16:16` are likewise modeled under
-profile 86 for every addressing form, including register-indexed `[bx]`,
+boundary. `jmp far m16:16` and `call far m16:16` are likewise modeled from
+profile 86 onward for every addressing form, including register-indexed `[bx]`,
 `[si]`, `[di]` and `[bp+disp]`: the pointer's segment word defines `cs_base`,
 and the target is the 32-bit linear `cs_base + offset` computed from the two
-pointer words. A far call stays partial because pushing its return `CS:IP` is
-not modeled.
+pointer words. A far call stays partial because its effect on the callee's
+registers and memory is not known; its return-address width is modeled in the
+calling convention below.
 
-### Calling convention (profile 87)
+### Calling convention (profiles 87 and 88)
 
 Under profile 87 / IR schema 63, every 16-bit call — near, far, direct and
 indirect — is summarized as `Effect::AbiCall` with the assumed
 `CallConvention::X86_16Cdecl` instead of an opaque call-stack boundary. The
 assumption is that arguments are on the stack in 2-byte slots, caller cleanup
-is used (a `__pascal` callee that pops its own arguments with `ret N` is not
-modeled yet), the integer result is in `AX` (`DX:AX` for 32 bits),
+is used, the integer result is in `AX` (`DX:AX` for 32 bits),
 `BX`/`SI`/`DI`/`BP`/`SP` and the `DS`/`ES`/`SS` segment bases are callee-saved,
 and `AX`/`CX`/`DX`/`CS` and the flags are volatile. SSA clobber and decompiler
 call recovery follow that convention, so callee-saved registers and frame
@@ -176,6 +177,29 @@ marks the call `Partial` because the IR alone cannot say what the callee does;
 the confidence summary counts it as an assumed ABI. Earlier profiles keep the
 `Effect::Call` + `Effect::Opaque` pair.
 
+Profile 88 / IR schema 64 refines that single assumption into an inferred
+per-call and per-function convention (`CallConvention::X86_16`):
+
+- A near call pushes a 2-byte `IP` return address and a far call pushes a
+  4-byte `CS:IP` return address. As on 32-bit x86, the return address is
+  implicit in the parameter offset rather than an explicit `SP` write:
+  a far function's first stack parameter sits 4 bytes above its entry `SP`
+  (`incoming_stack_base = 4`), a near function's 2 bytes (`incoming_stack_base
+  = 2`). The interface is read from the function's own `retf` / `ret` returns.
+- Where every return of a direct internal callee agrees on its immediate pop
+  bytes (`ret N` or `retf N`, the Win16 `__pascal` convention), the caller's
+  graph records an `ne callee stack:` evidence warning and the call becomes
+  `Effect::AbiCall` with that `callee_pops` followed by an explicit
+  `sp = sp + N` write. A caller that instead removes the bytes itself with
+  `add sp, N` or `lea sp, [sp+N]` keeps the caller-cleanup assumption, so the
+  same bytes are never counted twice. Calls with no cleaner evidence, imports
+  (whose NE metadata has no argument count), and unresolved indirect calls
+  keep the assumed caller-cleanup convention.
+- A modeled call is still `Partial` at the ABI boundary and is disclosed on
+  the `// assumes:` line and the `/* inferred x86_16_<...> ABI */` call
+  comment (`x86_16_cdecl`, `x86_16_cdecl_far`, `x86_16_pascal`,
+  `x86_16_pascal_far`).
+
 A far pointer stored in a data table is either one 32-bit relocated field or
 an adjacent pair of `Offset16` + `Selector16` records; both forms are
 reconstructed into relocated far-pointer slots. For an indirect far transfer
@@ -183,14 +207,10 @@ through a register, the slot is resolved only when an immediately preceding
 `mov r16, imm16` or `lea r16, [disp16]` gives the base/index a constant; no
 target is guessed from arbitrary register values.
 
-Within the call convention, pushing the return `CS:IP` on a far call and
-`__pascal` callee stack cleanup (`ret N`) are not modeled; the assumed
-caller-cleanup convention is a documented approximation, not a proof of the
-callee's stack depth.
-
-Left unsupported, each as an explicit opaque effect: far transfers without a
-relocation record, `repne` on non-compare string operations, x87, and any
-instruction that uses a 32-bit register or 32-bit addressing.
+Left unsupported, each as an explicit opaque effect: `repne` on non-compare
+string operations, x87, and any instruction that uses a 32-bit register or
+32-bit addressing. A far transfer whose inline pointer has no relocation
+record has no modeled target and stays unsupported.
 
 ## References
 
@@ -221,8 +241,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v194), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-86 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v196), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-88 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
@@ -246,7 +266,7 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
   create local function starts; an import call through a patched pointer is
   still `partial` at the call boundary. An indirect far transfer through a
   register whose value is not a nearby constant is not resolved statically.
-- A function ending in `retf` is exact under profile 86: the return and its
+- A function ending in `retf` is exact from profile 86 onward: the return and its
   cleanup are modeled, and the popped segment word defines `cs_base`. Earlier
   profiles keep the `partial` return with its explicit CS-pop boundary.
 - MCP `inspect_artifact` reports `complete` for an NE module whose image and

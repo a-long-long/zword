@@ -3121,6 +3121,7 @@ fn analyze_whole_function(
     if plt_exports {
         annotate_plt_exports(image, &mut graph);
     }
+    crate::x86_16_abi::annotate(image, &mut graph, profile);
     Ok(graph)
 }
 

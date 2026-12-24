@@ -123,7 +123,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 15] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -135,6 +135,7 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
     crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX,
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
+    crate::x86_16_abi::CALLEE_STACK_WARNING_PREFIX,
     crate::analysis::PLT_EXPORT_WARNING_PREFIX,
     // Transfers resolved from the image's own encodings and fixups.
     crate::analysis::REGISTER_BRANCH_WARNING_PREFIX,

@@ -1134,6 +1134,13 @@ pub(crate) fn kept_call(effects: &[Effect]) -> Option<CallConvention> {
             },
             adjustment,
         ] if crate::x86_32_abi::is_stack_adjustment(adjustment) => Some(*convention),
+        [
+            Effect::AbiCall {
+                convention: convention @ CallConvention::X86_16(_),
+                ..
+            },
+            adjustment,
+        ] if crate::x86_16_abi::is_stack_adjustment(adjustment) => Some(*convention),
         [Effect::AbiCall { convention, .. }, kept @ ..] if !kept.is_empty() => {
             kept.iter().all(keeps).then_some(*convention)
         }
@@ -1150,7 +1157,10 @@ pub(crate) fn kept_registers(effects: &[Effect]) -> Vec<&str> {
             Effect::Write {
                 destination: Location::Register { slice },
                 ..
-            } if keeps(effect) || crate::x86_32_abi::is_stack_adjustment(effect) => {
+            } if keeps(effect)
+                || crate::x86_32_abi::is_stack_adjustment(effect)
+                || crate::x86_16_abi::is_stack_adjustment(effect) =>
+            {
                 Some(slice.root.as_str())
             }
             _ => None,

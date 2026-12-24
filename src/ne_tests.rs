@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
+        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
+        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1269,7 +1269,7 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
     assert_eq!(transfer.target.library.text, "KERNEL");
     assert_eq!(transfer.target.ordinal, Some(91));
     let listing = decompiled(&graph);
-    assert!(listing.contains("inferred x86_16_cdecl ABI"), "{listing}");
+    assert!(listing.contains("inferred x86_16_cdecl_far ABI"), "{listing}");
     assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
 }
 
@@ -1672,9 +1672,9 @@ fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
             [crate::ir::Effect::Call { .. }, crate::ir::Effect::Opaque { .. }]
         ));
     }
-    let new = calls_at(crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION);
-    assert_eq!(new.len(), 2);
-    for (status, effects) in &new {
+    let assumed = calls_at(crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION);
+    assert_eq!(assumed.len(), 2);
+    for (status, effects) in &assumed {
         assert_eq!(*status, crate::ir::LiftStatus::Partial);
         assert!(
             matches!(
@@ -1687,6 +1687,27 @@ fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
                 }]
             ),
             "unexpected ABI call effects: {effects:?}"
+        );
+    }
+    let inferred = calls_at(crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION);
+    assert_eq!(inferred.len(), 2);
+    for (status, effects) in &inferred {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                        far: true,
+                        callee_pops: 0,
+                        basis: crate::ir::X86_16Basis::Assumed,
+                    }),
+                    link_address: None,
+                    go_evidence: None,
+                    ..
+                }]
+            ),
+            "unexpected inferred call effects: {effects:?}"
         );
     }
 }
@@ -1737,13 +1758,166 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_ABI_PROFILE
+        crate::decompile::profile::X86_16_CALL_CONVENTION_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
-    assert!(listing.contains("// assumes: x86_16_cdecl"), "{listing}");
+    assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
     assert!(!listing.contains("16-bit call stack and ABI effects are not modeled"), "{listing}");
+}
+
+/// A far caller at 1:0000 calling a `__pascal` far callee at 2:0000 whose
+/// `retf 4` removes four bytes of stack arguments. The caller does not clean
+/// up the stack itself.
+fn pascal_module() -> Vec<u8> {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, // push bp; mov bp,sp
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far 2:0000 at 0x03
+        0x5d, 0xcb, // pop bp; retf
+    ];
+    one.resize(0x20, 0x90);
+    let mut two = vec![
+        0xb8, 0x01, 0x00, // mov ax,1
+        0xca, 0x04, 0x00, // retf 4
+    ];
+    two.resize(0x10, 0x90);
+    module(
+        &[code(&one, vec![far(0, 0x04, 2, 0x0000)]), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_address() {
+    let file = pascal_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee stack: ")
+                && warning.contains("0x20000 far pops4")),
+        "missing callee summary: {:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0003)
+        .expect("far call");
+    assert_eq!(call.status, crate::ir::LiftStatus::Partial);
+    assert!(
+        matches!(
+            call.effects.as_slice(),
+            [
+                crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                        far: true,
+                        callee_pops: 4,
+                        basis: crate::ir::X86_16Basis::CalleeReturns,
+                    }),
+                    ..
+                },
+                adjustment,
+            ] if crate::x86_16_abi::is_stack_adjustment(adjustment)
+        ),
+        "unexpected pascal call effects: {:?}",
+        call.effects
+    );
+    assert_eq!(
+        crate::callee_effects::kept_call(&call.effects),
+        Some(crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+            far: true,
+            callee_pops: 4,
+            basis: crate::ir::X86_16Basis::CalleeReturns,
+        }))
+    );
+    let convention = crate::x86_16_abi::own_convention(&ir);
+    assert_eq!(
+        convention,
+        crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+            far: true,
+            callee_pops: 0,
+            basis: crate::ir::X86_16Basis::OwnReturns,
+        })
+    );
+    assert_eq!(crate::decompile::calls::incoming_stack_base(convention), Some(4));
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(crate::ir::CallConvention::X86_16Cdecl),
+        Some(2)
+    );
+    assert!(decompiled(&graph).contains("inferred x86_16_pascal_far ABI"));
+}
+
+#[test]
+fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, // push bp; mov bp,sp
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far 2:0000 at 0x03
+        0x83, 0xc4, 0x04, // add sp,4
+        0x5d, 0xcb, // pop bp; retf
+    ];
+    one.resize(0x20, 0x90);
+    let mut two = vec![0xb8, 0x01, 0x00, 0xca, 0x04, 0x00]; // mov ax,1; retf 4
+    two.resize(0x10, 0x90);
+    let file = module(
+        &[code(&one, vec![far(0, 0x04, 2, 0x0000)]), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0003)
+        .expect("far call");
+    assert!(
+        matches!(
+            call.effects.as_slice(),
+            [crate::ir::Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                    far: true,
+                    callee_pops: 0,
+                    basis: crate::ir::X86_16Basis::CallerCleanup,
+                }),
+                ..
+            }]
+        ),
+        "unexpected caller-cleanup effects: {:?}",
+        call.effects
+    );
 }
