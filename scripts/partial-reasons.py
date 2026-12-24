@@ -5,9 +5,12 @@ A `partial` answer is not one condition, so a total count cannot direct the
 next fix. This reads a sweep-export TSV and counts, for every partial row, the
 reason the pseudocode carries:
 
-- the per-function reasons, which the pseudocode states inline as an opaque
-  or bounded effect (`/* opaque memory: <reason> */`). They are already in the
-  TSV, so counting them needs no further call.
+- the per-function reasons, which the pseudocode states either as an inline
+  opaque or bounded effect (`/* opaque memory: <reason> */`, legacy flat
+  listing) or as the first string argument of `__opaque("<reason>", ...)`
+  (native C-like emitter). They are already in the TSV, so counting them needs
+  no further call. The `// assumes: <text>` header line is counted separately
+  as the analysis assumptions the pseudocode rests on.
 - the index-level reasons, which the function index states for the module
   (`unreached_executable_bytes` and the metadata warnings). `zword function-at`
   reports them; with `--index-reasons` this asks for them once per module.
@@ -28,20 +31,45 @@ import subprocess
 import sys
 import tempfile
 
-# An opaque or bounded effect states its reason after the first colon, for
-# example `/* opaque memory: 16-bit call stack and ABI effects are not
-# modeled */` or `/* opaque flags: int 0x21 enters a handler; ... */`.
+# The legacy flat listing states an opaque or bounded effect's reason after
+# the first colon, for example `/* opaque memory: 16-bit call stack and ABI
+# effects are not modeled */` or `/* opaque flags: int 0x21 enters a handler;
+# ... */`.
 EFFECT = re.compile(r"/\*\s*(?:opaque|bounded opaque)[^*]*?:([^*/]*)\*/")
+# The native C-like emitter states it in the first argument of `__opaque`,
+# for example `__opaque("in al, dx reads an I/O port; ...", memory);`.
+OPAQUE = re.compile(r'__opaque\("((?:[^"\\]|\\.)*)"')
+# A header line states the ABI or analysis assumption the body rests on.
+ASSUMES = re.compile(r"^\s*// assumes:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def decode(body):
+    """Decode the base64 pseudocode of one sweep-export row."""
+    return base64.b64decode(body).decode("utf-8", "replace")
 
 
 def function_reasons(body):
-    """The reasons the pseudocode of one function states inline."""
+    """The opaque-effect reasons the pseudocode of one function states."""
     counts = Counter()
-    text = base64.b64decode(body).decode("utf-8", "replace")
+    text = decode(body)
     for match in EFFECT.finditer(text):
         reason = match.group(1).strip()
         if reason:
             counts[reason] += 1
+    for match in OPAQUE.finditer(text):
+        reason = match.group(1).strip()
+        if reason:
+            counts[reason] += 1
+    return counts
+
+
+def function_assumptions(body):
+    """The `// assumes:` header lines the pseudocode of one function states."""
+    counts = Counter()
+    for match in ASSUMES.finditer(decode(body)):
+        assumption = match.group(1).strip()
+        if assumption:
+            counts[assumption] += 1
     return counts
 
 
@@ -93,15 +121,22 @@ def sha256(path):
 
 def self_test():
     body = base64.b64encode(
+        b"// assumes: x86_16_cdecl_far at 1 call with inferred arguments\n"
         b"void f() {\n"
         b"    g(); /* opaque memory: 16-bit call stack and ABI effects are not modeled */\n"
         b"    h(); /* opaque memory: 16-bit call stack and ABI effects are not modeled */\n"
         b"    i(); /* opaque flags: int 0x21 enters a handler */\n"
+        b"    __opaque(\"in al, dx reads an I/O port; the port value is not modeled\", memory);\n"
+        b"    __opaque(\"unmodeled instruction\");\n"
         b"}\n"
     ).decode("ascii")
     counts = function_reasons(body)
     assert counts["16-bit call stack and ABI effects are not modeled"] == 2, counts
     assert counts["int 0x21 enters a handler"] == 1, counts
+    assert counts["in al, dx reads an I/O port; the port value is not modeled"] == 1, counts
+    assert counts["unmodeled instruction"] == 1, counts
+    assumptions = function_assumptions(body)
+    assert assumptions == {"x86_16_cdecl_far at 1 call with inferred arguments": 1}, assumptions
 
     with tempfile.TemporaryDirectory() as directory:
         tsv = Path(directory) / "export.tsv"
@@ -148,15 +183,19 @@ def main():
     if args.max_rows is not None:
         rows = rows[: args.max_rows]
     totals = Counter()
+    assumption_totals = Counter()
     per_row = []
     for address, body, details in rows:
         counts = function_reasons(body)
+        assumptions = function_assumptions(body)
         totals.update(counts)
+        assumption_totals.update(assumptions)
         per_row.append(
             {
                 "address": address,
                 "decompilation_artifact_id": details.get("decompilation_artifact_id"),
                 "reasons": dict(counts),
+                "assumptions": dict(assumptions),
             }
         )
 
@@ -165,8 +204,11 @@ def main():
         "tsv_sha256": sha256(args.tsv),
         "target": args.target,
         "partial_rows": len(rows),
-        "rows_with_reasons": sum(1 for row in per_row if row["reasons"]),
+        "rows_with_reasons": sum(
+            1 for row in per_row if row["reasons"] or row["assumptions"]
+        ),
         "totals": dict(totals.most_common()),
+        "assumptions": dict(assumption_totals.most_common()),
         "rows": per_row,
     }
     if args.index_reasons:
@@ -177,6 +219,8 @@ def main():
         )
     for reason, count in totals.most_common():
         print(f"{count:8d}  {reason}")
+    for assumption, count in assumption_totals.most_common():
+        print(f"{count:8d}  assumes: {assumption}")
     if args.output is not None:
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"report: {args.output}", file=sys.stderr)
