@@ -984,8 +984,8 @@ fn discover_core(
         discovery.status = DiscoveryStatus::Unsupported;
         discovery.warnings.push(if bounded_macho {
             "Mach-O discovery has no file-backed code ranges".into()
-        } else if image.resource_only() {
-            crate::pe_resources::RESOURCE_ONLY_MESSAGE.into()
+        } else if let Some(message) = image.resource_only_message() {
+            message.into()
         } else {
             "image has no file-backed executable ranges".into()
         });

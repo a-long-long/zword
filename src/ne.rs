@@ -5,7 +5,9 @@
 //! layout here follows the documented NE header: a 64-byte header whose
 //! table offsets count from the header itself, an 8-byte-per-segment
 //! segment table, and a CS:IP entry whose high word is a segment number
-//! from 1.
+//! from 1. A resource-only module such as a Windows `.fon` font declares
+//! no segments: it is accepted with an empty segment table, no entry and
+//! its resource table, and native analysis reports it as resource-only.
 //!
 //! zword analyses NE code with a linearized address space: a segment's
 //! offset `o` in segment number `n` is the address `(n << 16) | o`. Each
@@ -21,6 +23,11 @@ pub const FORMAT: &str = "ne";
 /// The architecture name of NE code: 16-bit x86 over the segment-linearized
 /// address space. It is not `i386`, so no 32-bit rule applies to it.
 pub const ARCHITECTURE: &str = "x86_16";
+/// The explicit state the native analyses report for a zero-segment NE
+/// module (such as a `.fon` font): it has no code segments to decode.
+pub const RESOURCE_ONLY_MESSAGE: &str = "resource-only NE module (such as a .fon font): it declares \
+     no segments, so there is no code to analyse. Inspect its header and resource table with CLI \
+     inspect or MCP inspect_artifact";
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -33,8 +40,14 @@ const MAX_METADATA_FILE_BYTES: u64 = 64 << 20;
 const NE_HEADER_BYTES: u64 = 0x40;
 /// Bytes one name-table scan may cover; a table past this is reported partial.
 const MAX_NAME_TABLE_BYTES: usize = 1 << 20;
+/// Bytes the resource-table scan may cover; a table past this is reported
+/// partial. Type rows are 8 bytes; each resource name row is 12 bytes.
+const MAX_RESOURCE_TABLE_BYTES: usize = 1 << 20;
 /// Resource group rows read for an inspection page.
 const MAX_RESOURCE_GROUPS: usize = 4096;
+/// One resource name row on disk: offset, length, flags, id, then the
+/// reserved handle and usage words.
+const RESOURCE_NAMEINFO_BYTES: usize = 12;
 /// Export rows kept in an inspection page. The full rows are still used by
 /// the function index.
 const INSPECT_EXPORT_ROWS: usize = 64;
@@ -270,7 +283,8 @@ impl NeSegment {
 pub struct NeModule {
     /// The NE header.
     pub header: NeHeader,
-    /// The segment table, numbered from 1.
+    /// The segment table, numbered from 1. Empty for a resource-only module
+    /// (such as a `.fon` font), whose header declares no segments.
     pub segments: Vec<NeSegment>,
     /// The file offset of the NE header.
     pub ne_offset: u64,
@@ -345,39 +359,42 @@ pub fn parse_ne<R: Read + Seek>(source: &mut R, offset: u64) -> Result<NeModule>
     };
     ensure!(shift <= 24, "NE alignment shift {shift} is too large");
     let count = usize::from(parsed.segment_count);
-    ensure!(count > 0, "the NE module declares no segments");
-    let table_at = offset
-        .checked_add(u64::from(parsed.segment_table_offset))
-        .context("the segment table offset overflows the file")?;
-    ensure!(
-        table_at
-            .checked_add(count as u64 * 8)
-            .is_some_and(|end| end <= file_size),
-        "the segment table does not fit in the file"
-    );
-    source
-        .seek(SeekFrom::Start(table_at))
-        .context("seeking to the NE segment table")?;
     let mut segments = Vec::with_capacity(count);
-    for number in 1..=count as u16 {
-        let mut entry = [0u8; 8];
-        source.read_exact(&mut entry)?;
-        let segment = NeSegment {
-            number,
-            sector: u16::from_le_bytes([entry[0], entry[1]]),
-            length: u16::from_le_bytes([entry[2], entry[3]]),
-            flags: u16::from_le_bytes([entry[4], entry[5]]),
-            memory_size: u16::from_le_bytes([entry[6], entry[7]]),
-        };
-        let end = segment
-            .file_offset(shift)
-            .checked_add(segment.file_size())
-            .context("the NE segment offset overflows the file")?;
+    // A zero-segment module (a Windows .fon font, for one) has no segment
+    // table to read; its header tables and resource table are still valid.
+    if count > 0 {
+        let table_at = offset
+            .checked_add(u64::from(parsed.segment_table_offset))
+            .context("the segment table offset overflows the file")?;
         ensure!(
-            end <= file_size,
-            "NE segment {number} extends past the file"
+            table_at
+                .checked_add(count as u64 * 8)
+                .is_some_and(|end| end <= file_size),
+            "the segment table does not fit in the file"
         );
-        segments.push(segment);
+        source
+            .seek(SeekFrom::Start(table_at))
+            .context("seeking to the NE segment table")?;
+        for number in 1..=count as u16 {
+            let mut entry = [0u8; 8];
+            source.read_exact(&mut entry)?;
+            let segment = NeSegment {
+                number,
+                sector: u16::from_le_bytes([entry[0], entry[1]]),
+                length: u16::from_le_bytes([entry[2], entry[3]]),
+                flags: u16::from_le_bytes([entry[4], entry[5]]),
+                memory_size: u16::from_le_bytes([entry[6], entry[7]]),
+            };
+            let end = segment
+                .file_offset(shift)
+                .checked_add(segment.file_size())
+                .context("the NE segment offset overflows the file")?;
+            ensure!(
+                end <= file_size,
+                "NE segment {number} extends past the file"
+            );
+            segments.push(segment);
+        }
     }
     let entry =
         (u64::from(parsed.entry_point >> 16) << 16) | u64::from(parsed.entry_point & 0xffff);
@@ -1083,7 +1100,7 @@ fn metadata_bytes_needed(module: &NeModule) -> u64 {
         end = end.max(ne + u64::from(module.header.resident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
     }
     if module.header.resource_table_offset >= 0x40 {
-        end = end.max(ne + u64::from(module.header.resource_table_offset) + 2 + 8 * MAX_RESOURCE_GROUPS as u64);
+        end = end.max(ne + u64::from(module.header.resource_table_offset) + 2 + MAX_RESOURCE_TABLE_BYTES as u64);
     }
     if module.header.nonresident_name_table_offset != 0 {
         end = end.max(u64::from(module.header.nonresident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
@@ -1387,10 +1404,13 @@ fn read_named_entry(file: &[u8], at: usize, len: usize, ordinal_first: bool) -> 
     }
 }
 
-/// A bounded summary of the NE resource table. Type and name ids are not
-/// decoded here; the inspection reports whether the table is present, how
-/// many group rows it declares and how many resource instances those rows
-/// cover.
+/// A bounded summary of the NE resource table. The table is a word of
+/// alignment shift followed by resource type blocks: an 8-byte TYPEINFO
+/// (type id, count, reserved) and `count` 12-byte NAMEINFO rows (offset,
+/// length, flags, id, handle, usage). A zero type id ends the type rows.
+/// Type and name ids are not decoded here; the inspection reports whether
+/// the table is present, how many group rows it declares and how many
+/// resource instances those rows cover.
 fn read_resource_summary(
     file: &[u8],
     ne: usize,
@@ -1413,23 +1433,45 @@ fn read_resource_summary(
             status: "partial",
         });
     };
+    let limit = at.saturating_add(MAX_RESOURCE_TABLE_BYTES).min(file.len());
     let mut row = at.saturating_add(2);
     let mut groups = 0_usize;
     let mut resources = 0_u64;
     let mut status = "read";
-    while row + 8 <= file.len() {
-        if file[row] == 0 {
+    let mut truncated = false;
+    loop {
+        if row.saturating_add(2) > limit {
+            truncated = true;
             break;
         }
-        resources = resources.saturating_add(u64::from(u16::from_le_bytes([file[row + 2], file[row + 3]])));
+        if file[row] == 0 && file[row + 1] == 0 {
+            break;
+        }
+        if row.saturating_add(8) > limit {
+            truncated = true;
+            break;
+        }
+        let count = usize::from(u16::from_le_bytes([file[row + 2], file[row + 3]]));
         groups += 1;
+        resources = resources.saturating_add(count as u64);
+        let Some(next) = row
+            .checked_add(8)
+            .and_then(|entries| entries.checked_add(count.saturating_mul(RESOURCE_NAMEINFO_BYTES)))
+        else {
+            truncated = true;
+            break;
+        };
+        if next > limit {
+            truncated = true;
+            break;
+        }
+        row = next;
         if groups >= MAX_RESOURCE_GROUPS {
             status = "partial";
             break;
         }
-        row += 8;
     }
-    if row + 8 > file.len() {
+    if truncated {
         status = "partial";
         warnings.push("the NE resource table is truncated".to_owned());
     }

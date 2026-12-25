@@ -22,7 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,9 +37,18 @@ use crate::ir::{
 /// Prefix of the graph warning that lists, per direct callee, its return
 /// address width and the bytes it pops (`far pops4`, `near pops0`).
 pub const CALLEE_STACK_WARNING_PREFIX: &str = "ne callee stack: ";
+/// Prefix of the graph warning that lists, per direct callee, the return
+/// address width and the 2-byte stack argument slots its body reads
+/// (`far args2`).
+pub const CALLEE_ARGUMENTS_WARNING_PREFIX: &str = "ne callee arguments: ";
 
 const MAX_SUMMARIZED_CALLEES: usize = 32;
 const MAX_CALLEE_STEPS: usize = 512;
+/// Most 2-byte argument slots a callee summary counts (the caller's
+/// `MAX_STACK_ARGUMENTS`).
+const MAX_ARGUMENT_SLOTS: u8 = 12;
+/// Steps of one callee's argument analysis, across branches and loops.
+const MAX_ARGUMENT_STEPS: usize = 4096;
 
 /// Where a 16-bit call's convention came from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +74,10 @@ pub struct X86_16Call {
     pub far: bool,
     /// Bytes the callee removes from the stack on return.
     pub callee_pops: u16,
+    /// 2-byte stack argument slots the call passes, when the callee's code
+    /// or return fixes them (IR schema 72, `x86_16_call_argument_recovery`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_slots: Option<u8>,
     /// Evidence for the convention.
     pub basis: X86_16Basis,
 }
@@ -187,6 +201,434 @@ fn summarize_callee(image: &Image, target: u64) -> Option<CalleeSummary> {
     summary
 }
 
+/// The stack argument slots a direct callee's body reads, and its return
+/// address width as its returns show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CalleeArguments {
+    far: bool,
+    slots: u8,
+}
+
+impl CalleeArguments {
+    fn words(self) -> Vec<String> {
+        vec![
+            if self.far { "far" } else { "near" }.to_owned(),
+            format!("args{}", self.slots),
+        ]
+    }
+
+    fn parse(words: &[String]) -> Option<Self> {
+        let far = match words.first()?.as_str() {
+            "far" => true,
+            "near" => false,
+            _ => return None,
+        };
+        let slots = words.get(1)?.strip_prefix("args")?.parse::<u8>().ok()?;
+        Some(Self { far, slots })
+    }
+}
+
+/// The stack pointer and frame pointer offsets from entry that one point of
+/// a callee's body sees, `None` where paths disagree or the value is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CalleeState {
+    sp: Option<i64>,
+    bp: Option<i64>,
+}
+
+impl CalleeState {
+    fn join(self, other: Self) -> Self {
+        let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
+        Self {
+            sp: same(self.sp, other.sp),
+            bp: same(self.bp, other.bp),
+        }
+    }
+}
+
+fn is_sp(register: Register) -> bool {
+    matches!(register, Register::SP | Register::ESP)
+}
+
+fn is_bp(register: Register) -> bool {
+    matches!(register, Register::BP | Register::EBP)
+}
+
+/// Whether `raw` starts with the 32-bit operand-size (`0x66`) and 32-bit
+/// address-size (`0x67`) prefixes in 16-bit mode.
+fn wide_prefixes(raw: &[u8]) -> (bool, bool) {
+    let mut operand = false;
+    let mut address = false;
+    for &byte in raw {
+        match byte {
+            0x66 => operand = true,
+            0x67 => address = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3 => {}
+            _ => break,
+        }
+    }
+    (operand, address)
+}
+
+/// A displacement as the 16-bit (or 32-bit address-size) addressing mode
+/// signs it.
+fn displacement(raw: u64, address32: bool) -> i64 {
+    if address32 {
+        i64::from(raw as u32 as i32)
+    } else {
+        i64::from(raw as u16 as i16)
+    }
+}
+
+/// The entry-relative stack offset of `[base + index + displacement]`, when
+/// its base is `sp` or `bp` at a known offset. `Ok(None)` for a memory
+/// operand not based on `sp`/`bp`; `Err(())` for a stack-based operand whose
+/// offset the state cannot resolve.
+fn callee_frame_offset(
+    state: CalleeState,
+    base: Register,
+    index: Register,
+    displacement: i64,
+) -> Result<Option<i64>, ()> {
+    let base_offset = if is_sp(base) {
+        Some(state.sp)
+    } else if is_bp(base) {
+        Some(state.bp)
+    } else {
+        None
+    };
+    let Some(base_offset) = base_offset else {
+        return Ok(None);
+    };
+    if index != Register::None {
+        return Err(());
+    }
+    let Some(offset) = base_offset else {
+        return Err(());
+    };
+    Ok(Some(offset + displacement))
+}
+
+/// What every reachable point of a callee's body reads as stack arguments:
+/// the bytes above its return address it loads (at any width), and whether
+/// it takes the address of an argument area (`None` when the body uses its
+/// argument area in a way the summary cannot bound).
+fn summarize_callee_arguments(image: &Image, target: u64) -> Option<CalleeArguments> {
+    let window = target & !0xffff;
+    if image.info.architecture != crate::ne::ARCHITECTURE {
+        return None;
+    }
+    let available = usize::try_from(0x1_0000_u64 - (target & 0xffff)).unwrap_or(0x1_0000);
+    let bytes = image.read_code(target, available).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut states: BTreeMap<u64, CalleeState> = BTreeMap::new();
+    let entry = CalleeState {
+        sp: Some(0),
+        bp: None,
+    };
+    let mut pending = vec![(target, entry)];
+    let mut steps = 0usize;
+    let mut max_read_end: i64 = 0;
+    let mut max_write_end: i64 = 0;
+    let mut max_lea_offset: Option<i64> = None;
+    let mut escapes = false;
+    let mut far: Option<bool> = None;
+    while let Some((address, incoming)) = pending.pop() {
+        let merged = match states.get(&address) {
+            Some(existing) => existing.join(incoming),
+            None => incoming,
+        };
+        if states.get(&address) == Some(&merged) {
+            continue;
+        }
+        states.insert(address, merged);
+        steps += 1;
+        if steps > MAX_ARGUMENT_STEPS {
+            return None;
+        }
+        if address >> 16 != window >> 16 || address < window || address >= window + 0x1_0000 {
+            return None;
+        }
+        let offset = usize::try_from(address - window).ok()?;
+        if offset >= bytes.len() {
+            return None;
+        }
+        let instruction =
+            Decoder::with_ip(16, &bytes[offset..], address, DecoderOptions::NONE).decode();
+        if instruction.is_invalid() || instruction.len() == 0 {
+            return None;
+        }
+        let length = usize::try_from(instruction.len()).ok()?;
+        let raw = bytes.get(offset..offset.checked_add(length)?)?;
+        let next = address + length as u64;
+        let flow = instruction.flow_control();
+        if flow == FlowControl::Return {
+            let is_far = match instruction.code() {
+                Code::Retnw => false,
+                Code::Retnw_imm16 => false,
+                Code::Retfw => true,
+                Code::Retfw_imm16 => true,
+                _ => return None,
+            };
+            if far.is_some_and(|previous| previous != is_far) {
+                return None;
+            }
+            far = Some(is_far);
+            continue;
+        }
+        let (operand32, address32) = wide_prefixes(raw);
+        let word = if operand32 { 4i64 } else { 2i64 };
+        let (mut info_writes_sp, mut info_writes_bp) = (false, false);
+        {
+            let info = factory.info(&instruction);
+            for memory in info.used_memory() {
+                match callee_frame_offset(
+                    merged,
+                    memory.base(),
+                    memory.index(),
+                    displacement(memory.displacement(), address32),
+                ) {
+                    Ok(Some(offset)) => {
+                        let end = offset + memory.memory_size().size() as i64;
+                        if matches!(
+                            memory.access(),
+                            OpAccess::Read
+                                | OpAccess::CondRead
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) {
+                            max_read_end = max_read_end.max(end);
+                        }
+                        if matches!(
+                            memory.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) {
+                            max_write_end = max_write_end.max(end);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
+            }
+            for used in info.used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                ) {
+                    let register = used.register();
+                    if is_sp(register) {
+                        info_writes_sp = true;
+                    }
+                    if is_bp(register) {
+                        info_writes_bp = true;
+                    }
+                }
+            }
+        }
+        let mut next_state = merged;
+        let (mut handled_sp, mut handled_bp) = (false, false);
+        match instruction.mnemonic() {
+            Mnemonic::Push => {
+                if instruction.op0_kind() == OpKind::Register && is_sp(instruction.op0_register()) {
+                    escapes = true;
+                }
+                if let Some(sp) = merged.sp {
+                    next_state.sp = Some(sp - word);
+                }
+                handled_sp = true;
+            }
+            Mnemonic::Pop => {
+                if instruction.op0_kind() == OpKind::Register && is_sp(instruction.op0_register()) {
+                    next_state.sp = None;
+                } else if let Some(sp) = merged.sp {
+                    next_state.sp = Some(sp + word);
+                }
+                handled_sp = true;
+            }
+            Mnemonic::Pusha | Mnemonic::Pushad => {
+                if let Some(sp) = merged.sp {
+                    next_state.sp = Some(sp - 8 * word);
+                }
+                handled_sp = true;
+            }
+            Mnemonic::Popa | Mnemonic::Popad => {
+                if let Some(sp) = merged.sp {
+                    next_state.sp = Some(sp + 8 * word);
+                }
+                handled_sp = true;
+            }
+            Mnemonic::Enter => {
+                let alloc = i64::from(instruction.immediate16());
+                next_state.bp = merged.sp.map(|sp| sp - word);
+                next_state.sp = merged.sp.map(|sp| sp - word - alloc);
+                handled_sp = true;
+                handled_bp = true;
+            }
+            Mnemonic::Leave => {
+                next_state.sp = merged.bp.map(|bp| bp + word);
+                next_state.bp = None;
+                handled_sp = true;
+                handled_bp = true;
+            }
+            Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
+                let destination = instruction.op0_register();
+                if is_sp(destination) {
+                    next_state.sp = match instruction.op1_kind() {
+                        OpKind::Register => {
+                            let source = instruction.op1_register();
+                            if is_bp(source) {
+                                merged.bp
+                            } else if is_sp(source) {
+                                merged.sp
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    handled_sp = true;
+                } else if is_bp(destination) {
+                    next_state.bp = match instruction.op1_kind() {
+                        OpKind::Register => {
+                            let source = instruction.op1_register();
+                            if is_sp(source) {
+                                merged.sp
+                            } else if is_bp(source) {
+                                merged.bp
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    handled_bp = true;
+                }
+            }
+            Mnemonic::Add | Mnemonic::Sub
+                if instruction.op0_kind() == OpKind::Register
+                    && is_sp(instruction.op0_register()) =>
+            {
+                let value = match instruction.op1_kind() {
+                    OpKind::Immediate8to16 => Some(i64::from(instruction.immediate8to16())),
+                    OpKind::Immediate16 => Some(i64::from(instruction.immediate16() as i16)),
+                    OpKind::Immediate8to32 => Some(i64::from(instruction.immediate8to32())),
+                    OpKind::Immediate32 => Some(i64::from(instruction.immediate32() as i32)),
+                    _ => None,
+                };
+                if let (Some(sp), Some(value)) = (merged.sp, value) {
+                    next_state.sp = Some(if instruction.mnemonic() == Mnemonic::Add {
+                        sp + value
+                    } else {
+                        sp - value
+                    });
+                }
+                handled_sp = true;
+            }
+            Mnemonic::Lea => {
+                let destination = if instruction.op0_kind() == OpKind::Register {
+                    instruction.op0_register()
+                } else {
+                    Register::None
+                };
+                let resolved = callee_frame_offset(
+                    merged,
+                    instruction.memory_base(),
+                    instruction.memory_index(),
+                    displacement(instruction.memory_displacement64(), address32),
+                );
+                match resolved {
+                    Ok(Some(offset)) => {
+                        max_lea_offset = Some(max_lea_offset.map_or(offset, |old| old.max(offset)));
+                        if is_sp(destination) {
+                            next_state.sp = Some(offset);
+                            handled_sp = true;
+                        } else if is_bp(destination) {
+                            next_state.bp = Some(offset);
+                            handled_bp = true;
+                        }
+                    }
+                    Ok(None) => {
+                        if is_sp(destination) {
+                            next_state.sp = None;
+                            handled_sp = true;
+                        } else if is_bp(destination) {
+                            next_state.bp = None;
+                            handled_bp = true;
+                        }
+                    }
+                    Err(()) => {
+                        // A stack address with a dynamic base: it may point at
+                        // the arguments.
+                        escapes = true;
+                        if is_sp(destination) {
+                            next_state.sp = None;
+                            handled_sp = true;
+                        } else if is_bp(destination) {
+                            next_state.bp = None;
+                            handled_bp = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        // `mov reg, sp`/`bp` publishes the frame address, and storing it to
+        // memory or another register makes the argument area reachable.
+        if instruction.mnemonic() == Mnemonic::Mov && instruction.op1_kind() == OpKind::Register {
+            let source = instruction.op1_register();
+            if (is_sp(source) || is_bp(source) && merged.bp.is_some())
+                && !(instruction.op0_kind() == OpKind::Register
+                    && (is_sp(instruction.op0_register()) || is_bp(instruction.op0_register())))
+            {
+                escapes = true;
+            }
+        }
+        if info_writes_sp && !handled_sp {
+            next_state.sp = None;
+        }
+        if info_writes_bp && !handled_bp {
+            next_state.bp = None;
+        }
+        match flow {
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                if instruction.op0_kind() == OpKind::NearBranch16 {
+                    pending.push((instruction.near_branch_target(), next_state));
+                }
+                if flow == FlowControl::ConditionalBranch {
+                    pending.push((next, next_state));
+                }
+            }
+            FlowControl::Next => pending.push((next, next_state)),
+            FlowControl::Call => {
+                let mut called = next_state;
+                called.sp = None;
+                pending.push((next, called));
+            }
+            _ => return None,
+        }
+    }
+    let far = far?;
+    let return_bytes = if far { 4 } else { 2 };
+    if escapes
+        || max_lea_offset.is_some_and(|offset| offset >= return_bytes)
+        || max_write_end > return_bytes
+    {
+        return None;
+    }
+    let bytes = (max_read_end - return_bytes).clamp(0, i64::from(MAX_ARGUMENT_SLOTS) * 2);
+    let slots = u8::try_from((bytes + 1) / 2).ok()?;
+    Some(CalleeArguments { far, slots })
+}
+
 /// Record the observed return-address width and callee pop bytes of each
 /// direct internal callee of `graph`.
 pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: AnalysisProfile) {
@@ -220,12 +662,21 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         }
     }
     let mut summaries = BTreeMap::new();
+    let mut arguments = BTreeMap::new();
     for target in targets.into_iter().take(MAX_SUMMARIZED_CALLEES) {
         if let Some(summary) = summarize_callee(image, target) {
             summaries.insert(target, summary.words());
         }
+        if let Some(summary) = summarize_callee_arguments(image, target) {
+            arguments.insert(target, summary.words());
+        }
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
+        if !graph.warnings.contains(&warning) {
+            graph.warnings.push(warning);
+        }
+    }
+    for warning in crate::callee_effects::warnings(CALLEE_ARGUMENTS_WARNING_PREFIX, &arguments) {
         if !graph.warnings.contains(&warning) {
             graph.warnings.push(warning);
         }
@@ -240,6 +691,17 @@ fn callee_summaries(graph: &FunctionGraph) -> HashMap<u64, CalleeSummary> {
             crate::callee_effects::parse_warning(CALLEE_STACK_WARNING_PREFIX, warning)
         })
         .filter_map(|(target, words)| Some((target, CalleeSummary::parse(&words)?)))
+        .collect()
+}
+
+fn callee_arguments(graph: &FunctionGraph) -> HashMap<u64, CalleeArguments> {
+    graph
+        .warnings
+        .iter()
+        .flat_map(|warning| {
+            crate::callee_effects::parse_warning(CALLEE_ARGUMENTS_WARNING_PREFIX, warning)
+        })
+        .filter_map(|(target, words)| Some((target, CalleeArguments::parse(&words)?)))
         .collect()
 }
 
@@ -431,6 +893,7 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     CallConvention::X86_16(X86_16Call {
         far,
         callee_pops: 0,
+        stack_slots: None,
         basis: X86_16Basis::OwnReturns,
     })
 }
@@ -450,6 +913,7 @@ pub(crate) fn model_calls(
         return 0;
     }
     let summaries = callee_summaries(graph);
+    let arguments = callee_arguments(graph);
     for (block, lifted) in graph.blocks.iter().zip(blocks.iter_mut()) {
         if block.instructions.len() != lifted.instructions.len() {
             continue;
@@ -530,11 +994,22 @@ pub(crate) fn model_calls(
                 continue;
             };
             let (link_address, go_evidence) = (*link_address, go_evidence.clone());
+            let stack_slots = (schema_version
+                >= crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION)
+                .then(|| match &target {
+                    ControlTarget::Direct { address } => arguments
+                        .get(address)
+                        .filter(|arguments| arguments.far == far)
+                        .map(|arguments| arguments.slots),
+                    _ => None,
+                })
+                .flatten();
             instruction.effects[position] = Effect::AbiCall {
                 target,
                 convention: CallConvention::X86_16(X86_16Call {
                     far,
                     callee_pops,
+                    stack_slots,
                     basis,
                 }),
                 link_address,

@@ -939,15 +939,27 @@ impl Image {
         Ok(false)
     }
 
-    /// A PE image with no executable section, entry point or CLI header but
-    /// with resources (such as a `.mui` file): there is no code to analyse.
+    /// An image with no code to analyse: a PE image with no executable
+    /// section, entry point or CLI header but with resources (such as a
+    /// `.mui` file), or a zero-segment NE module (such as a `.fon` font).
     pub fn resource_only(&self) -> bool {
-        self.info.format == "pe"
+        self.resource_only_message().is_some()
+    }
+
+    /// The explicit state a resource-only image reports to native analyses:
+    /// a PE resource-only image names the PE resources command, and a
+    /// zero-segment NE module names its header and resource table.
+    pub fn resource_only_message(&self) -> Option<&'static str> {
+        if self.info.format == crate::ne::FORMAT && self.info.segments.is_empty() {
+            return Some(crate::ne::RESOURCE_ONLY_MESSAGE);
+        }
+        (self.info.format == "pe"
             && self.info.entry.is_none()
             && self.info.cli_directory.is_none()
             && !self.info.segments.iter().any(|segment| segment.executable)
             && crate::pe_resources::code_presence(&self.path)
-                == Some(crate::pe_resources::CodePresence::ResourceOnly)
+                == Some(crate::pe_resources::CodePresence::ResourceOnly))
+        .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -1138,12 +1150,14 @@ impl Image {
             // per 64 KiB window, so a segment's offset o in segment n is
             // the address (n << 16) | o.
             let module = crate::ne::parse_ne(&mut source, offset)?;
-            open_warnings.push(
-                "NE code is addressed one segment per 64 KiB window: a segment's offset o in \
-                 segment n is the address (n << 16) | o, and the module's entry is its CS:IP \
-                 linearized the same way"
-                    .to_owned(),
-            );
+            if !module.segments.is_empty() {
+                open_warnings.push(
+                    "NE code is addressed one segment per 64 KiB window: a segment's offset o in \
+                     segment n is the address (n << 16) | o, and the module's entry is its CS:IP \
+                     linearized the same way"
+                        .to_owned(),
+                );
+            }
             (
                 ne_image_info(&module),
                 ElfMetadata::default(),

@@ -20,8 +20,9 @@ use crate::ir::{
     NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
-    X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
-    X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+    X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION,
+    X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION, X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
+    X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
     X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
     X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
     X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
@@ -1411,6 +1412,12 @@ pub const X86_16_ZERO_FILLED_TAIL_PROFILE: ProfileId = 94;
 /// an NE graph with wider 32-bit operand/address forms and named 386/x87
 /// boundaries (IR schema 71): every other graph keeps row 94's selection.
 pub const X86_16_WIDE_FORMS_PROFILE: ProfileId = 95;
+/// The dispatcher of `current()` after row 95, and the profile it selects for
+/// an NE graph with recovered call arguments (IR schema 72): empty argument
+/// lists proven by a complete slot walk, slots across memory joins, and an
+/// internal callee's 2-byte argument slot count. Every other graph keeps row
+/// 95's selection.
+pub const X86_16_CALL_ARGUMENT_RECOVERY_PROFILE: ProfileId = 96;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -1799,7 +1806,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = X86_16_WIDE_FORMS_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_16_CALL_ARGUMENT_RECOVERY_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -2041,9 +2048,17 @@ static X86_16_WIDE_FORMS: SemanticProfile = native_row(
     X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
 );
 
+static X86_16_CALL_ARGUMENT_RECOVERY: SemanticProfile = native_row(
+    X86_16_CALL_ARGUMENT_RECOVERY_PROFILE,
+    X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION,
+);
+
 /// The native row of an id below 0x1000 with twins: 36 to `LAST_TWIN_ROW`.
 /// The slots of the unassigned ids hold row 75 and are never served.
 const fn twin_base(index: usize) -> SemanticProfile {
+    if index == (X86_16_CALL_ARGUMENT_RECOVERY_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CALL_ARGUMENT_RECOVERY;
+    }
     if index == (X86_16_WIDE_FORMS_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return X86_16_WIDE_FORMS;
     }
@@ -3210,6 +3225,7 @@ fn signed_add_dispatch_base(
             | X86_16_XCHG_BYTE_ALIAS_PROFILE
             | X86_16_ZERO_FILLED_TAIL_PROFILE
             | X86_16_WIDE_FORMS_PROFILE
+            | X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
     )
     .then(|| with_offsets(requested, 0, AARCH64_SIGNED_ADD_PROFILE_OFFSET))
 }
@@ -3355,6 +3371,12 @@ pub(crate) fn x86_16_wide_forms() -> &'static SemanticProfile {
     &BASE_ROWS[(X86_16_WIDE_FORMS_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
+/// `current()`'s dispatcher after row 95, without call-site evidence or
+/// readability (IR schema 72, NE call argument recovery).
+pub(crate) fn x86_16_call_argument_recovery() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_CALL_ARGUMENT_RECOVERY_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
 /// `current()`'s dispatcher after row 93, without call-site evidence or
 /// readability (IR schema 70, NE zero-filled segment tail).
 pub(crate) fn x86_16_zero_filled_tail() -> &'static SemanticProfile {
@@ -3423,7 +3445,7 @@ fn is_arm32_graph(graph: &crate::analysis::FunctionGraph) -> bool {
                 && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
 }
 
-/// Row 95 for an NE graph, row 85 for an ARM32 graph whose earlier selection
+/// Row 96 for an NE graph, row 85 for an ARM32 graph whose earlier selection
 /// is the plain native row; otherwise the profile itself, so any other
 /// function keeps the bytes of its earlier profile (a Go ARM32 graph keeps
 /// its recovery row).
@@ -3432,7 +3454,7 @@ pub(crate) fn with_arm32_indirect(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if is_ne_graph(graph) {
-        x86_16_wide_forms()
+        x86_16_call_argument_recovery()
     } else if base == native() && is_arm32_graph(graph) {
         arm32_indirect()
     } else {
@@ -5341,7 +5363,8 @@ pub(crate) fn for_graph_with_callees(
         }
         return requested;
     }
-    if requested == x86_16_wide_forms()
+    if requested == x86_16_call_argument_recovery()
+        || requested == x86_16_wide_forms()
         || requested == x86_16_zero_filled_tail()
         || requested == x86_16_xchg_byte_alias()
         || requested == x86_16_stack_arguments()
@@ -5840,7 +5863,8 @@ pub(crate) fn for_graph(
         return requested;
     }
     match requested.id {
-        X86_16_WIDE_FORMS_PROFILE
+        X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
+        | X86_16_WIDE_FORMS_PROFILE
         | X86_16_ZERO_FILLED_TAIL_PROFILE
         | X86_16_XCHG_BYTE_ALIAS_PROFILE
         | X86_16_STACK_ARGUMENTS_PROFILE

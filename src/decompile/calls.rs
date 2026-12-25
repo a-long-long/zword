@@ -857,6 +857,7 @@ pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvent
         return Some(CallConvention::X86_16(crate::ir::X86_16Call {
             far: false,
             callee_pops: 0,
+            stack_slots: None,
             basis: crate::ir::X86_16Basis::Assumed,
         }));
     }
@@ -2952,8 +2953,14 @@ fn stack_constant(function: &Function, id: ValueId) -> Option<i64> {
     })
 }
 
-fn stack_offset(function: &Function, value_id: ValueId, sp: VarId, depth: u8) -> Option<i64> {
-    if depth > 16 {
+fn stack_offset(
+    function: &Function,
+    value_id: ValueId,
+    sp: VarId,
+    depth: u8,
+    follow_phi: bool,
+) -> Option<i64> {
+    if depth > if follow_phi { 64 } else { 16 } {
         return None;
     }
     let value = function.values.get(value_id as usize)?;
@@ -2964,22 +2971,36 @@ fn stack_offset(function: &Function, value_id: ValueId, sp: VarId, depth: u8) ->
         // updates `sp` by replacing only its low 16 bits (`Insert`), and
         // addresses the stack as `ss_base + (uint16_t)(sp ± d)`.
         Op::Extract { lo: 0, v } | Op::Ext { v, .. } => {
-            stack_offset(function, *v, sp, depth + 1)
+            stack_offset(function, *v, sp, depth + 1, follow_phi)
         }
-        Op::Insert { lo: 0, v, .. } => stack_offset(function, *v, sp, depth + 1),
+        Op::Insert { lo: 0, v, .. } => stack_offset(function, *v, sp, depth + 1, follow_phi),
+        // 16-bit NE (IR schema 72, `x86_16_call_argument_recovery`): a
+        // stack pointer or address whose every incoming path is the same
+        // distance from entry is that distance.
+        Op::Phi { inputs, .. } if follow_phi => {
+            let mut offset: Option<i64> = None;
+            for &(_, input) in inputs.iter() {
+                let resolved = stack_offset(function, input, sp, depth + 1, follow_phi)?;
+                if offset.is_some_and(|previous| previous != resolved) {
+                    return None;
+                }
+                offset = Some(resolved);
+            }
+            offset
+        }
         Op::Bin(BinaryOp::Add, a, b) => {
             if is_stack_segment_base(function, *a) {
-                return stack_offset(function, *b, sp, depth + 1);
+                return stack_offset(function, *b, sp, depth + 1, follow_phi);
             }
             if is_stack_segment_base(function, *b) {
-                return stack_offset(function, *a, sp, depth + 1);
+                return stack_offset(function, *a, sp, depth + 1, follow_phi);
             }
-            if let Some(offset) = stack_offset(function, *a, sp, depth + 1)
+            if let Some(offset) = stack_offset(function, *a, sp, depth + 1, follow_phi)
                 && let Some(constant) = stack_constant(function, *b)
             {
                 return offset.checked_add(constant);
             }
-            if let Some(offset) = stack_offset(function, *b, sp, depth + 1)
+            if let Some(offset) = stack_offset(function, *b, sp, depth + 1, follow_phi)
                 && let Some(constant) = stack_constant(function, *a)
             {
                 return offset.checked_add(constant);
@@ -2987,7 +3008,7 @@ fn stack_offset(function: &Function, value_id: ValueId, sp: VarId, depth: u8) ->
             None
         }
         Op::Bin(BinaryOp::Subtract, a, b) => {
-            let offset = stack_offset(function, *a, sp, depth + 1)?;
+            let offset = stack_offset(function, *a, sp, depth + 1, follow_phi)?;
             offset.checked_sub(stack_constant(function, *b)?)
         }
         _ => None,
@@ -2996,7 +3017,55 @@ fn stack_offset(function: &Function, value_id: ValueId, sp: VarId, depth: u8) ->
 
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    stack_offset(function, value, sp, 0)
+    stack_offset(function, value, sp, 0, false)
+}
+
+/// 16-bit NE (IR schema 72): like [`entry_stack_offset`], through stack
+/// pointer joins whose every path has the same offset.
+fn x86_16_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    stack_offset(function, value, sp, 0, true)
+}
+
+/// Whether `sp` is the 16-bit NE stack pointer variable: a root `sp`
+/// whose low half updates through `Insert` from its entry value (16-bit
+/// NE code replaces only the low 16 bits of `sp`).
+fn is_x86_16_sp(function: &Function, sp: VarId) -> bool {
+    if !function
+        .vars
+        .get(sp as usize)
+        .is_some_and(|var| matches!(&var.variable, Variable::Register { root } if root == "sp"))
+    {
+        return false;
+    }
+    let Some(entry) = function
+        .values
+        .iter()
+        .position(|value| matches!(value.op, Op::LiveIn(other) if other == sp))
+    else {
+        return false;
+    };
+    let entry = entry as ValueId;
+    function
+        .values
+        .iter()
+        .any(|value| matches!(value.op, Op::Insert { lo: 0, into, .. } if into == entry))
+}
+
+/// Whether `function` is lifted under 16-bit NE call argument recovery (IR
+/// schema 72) with the 16-bit `sp` variable.
+fn x86_16_argument_recovery(function: &Function, sp: VarId) -> bool {
+    function.source_schema_version >= crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+        && is_x86_16_sp(function, sp)
+}
+
+/// The offset from `sp`'s entry value, through 16-bit NE stack pointer
+/// joins under IR schema 72.
+fn ne16_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    if x86_16_argument_recovery(function, sp) {
+        x86_16_stack_offset(function, value, sp)
+    } else {
+        entry_stack_offset(function, value, sp)
+    }
 }
 
 /// Stack bytes the function itself reads back or whose address it uses as
@@ -3029,8 +3098,16 @@ impl Frame {
             loaded: Vec::new(),
             escaped: BTreeSet::new(),
         };
+        let phi_offsets = x86_16_argument_recovery(function, sp);
+        let offset_of = |id: ValueId| {
+            if phi_offsets {
+                x86_16_stack_offset(function, id, sp)
+            } else {
+                entry_stack_offset(function, id, sp)
+            }
+        };
         let escape = |frame: &mut Self, id: ValueId| {
-            if let Some(offset) = entry_stack_offset(function, id, sp)
+            if let Some(offset) = offset_of(id)
                 && !matches!(function.value(id).op, Op::LiveIn(_))
             {
                 frame.escaped.insert(offset);
@@ -3039,7 +3116,7 @@ impl Frame {
         for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { addr, .. } => {
-                    if let Some(offset) = entry_stack_offset(function, *addr, sp) {
+                    if let Some(offset) = offset_of(*addr) {
                         frame
                             .loaded
                             .push((offset, i64::from(value.bits.div_ceil(8))));
@@ -3058,7 +3135,7 @@ impl Frame {
                 // whole address used as a value (a stored value, a call
                 // argument, an operand of anything else) escapes, where
                 // `escape` records it.
-                _ if entry_stack_offset(function, id as ValueId, sp).is_some() => {}
+                _ if offset_of(id as ValueId).is_some() => {}
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
         }
@@ -3702,6 +3779,20 @@ fn x86_16_stack_arguments(
         }
         _ => None,
     };
+    if function.source_schema_version >= crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+    {
+        return x86_16_stack_arguments_current(
+            function,
+            site,
+            frame,
+            prototype,
+            convention,
+            base,
+            slot_bytes,
+            callee_slots,
+            stack,
+        );
+    }
     let (wanted, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             (usize::from(prototype.parameters), Source::Prototype)
@@ -3758,6 +3849,301 @@ fn x86_16_stack_arguments(
         return (args, Source::Unknown);
     }
     (args, source)
+}
+
+/// 16-bit NE call arguments under IR schema 72
+/// (`x86_16_call_argument_recovery`): the outgoing slot walk crosses memory
+/// joins, a complete walk with no outgoing store proves an empty argument
+/// list, and an internal callee's 2-byte argument slot count bounds the
+/// list.
+#[allow(clippy::too_many_arguments)]
+fn x86_16_stack_arguments_current(
+    function: &Function,
+    site: &CallSite,
+    frame: &Frame,
+    prototype: Option<Prototype>,
+    convention: CallConvention,
+    base: i64,
+    slot_bytes: i64,
+    callee_slots: Option<usize>,
+    stack: &mut StackEvidence<'_>,
+) -> (Vec<RecoveredArg>, Source) {
+    let call_slots = match convention {
+        CallConvention::X86_16(call) => call.stack_slots.map(usize::from),
+        _ => None,
+    };
+    let declared = match prototype {
+        Some(prototype) if !prototype.variadic => Some(usize::from(prototype.parameters)),
+        _ => None,
+    };
+    let (wanted, source) = match declared {
+        Some(count) => (count, Source::Prototype),
+        None => match (call_slots, callee_slots) {
+            (Some(callee), Some(pops)) => {
+                (callee.max(pops).min(MAX_STACK_ARGUMENTS), Source::Summary)
+            }
+            (Some(callee), None) => (callee.min(MAX_STACK_ARGUMENTS), Source::Summary),
+            (None, Some(pops)) => (pops.min(MAX_STACK_ARGUMENTS), Source::Heuristic),
+            (None, None) => (MAX_STACK_ARGUMENTS, Source::Heuristic),
+        },
+    };
+    if wanted == 0 {
+        return (
+            Vec::new(),
+            match source {
+                Source::Prototype => Source::Prototype,
+                Source::Summary => Source::Summary,
+                _ => Source::Unknown,
+            },
+        );
+    }
+    let Some((slots, clean, stored_outgoing)) =
+        x86_16_outgoing_slots(function, site, frame, slot_bytes, base, wanted)
+    else {
+        return (
+            Vec::new(),
+            match source {
+                Source::Prototype => Source::Prototype,
+                _ => Source::Unknown,
+            },
+        );
+    };
+    let mut args = Vec::new();
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(value) = slot else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * index as i64) as u32,
+            },
+            float: None,
+            value: *value,
+            confidence: match source {
+                Source::Prototype => Confidence::Medium,
+                _ => Confidence::Low,
+            },
+        });
+    }
+    match source {
+        Source::Summary => {
+            if args.len() < wanted {
+                stack.incomplete = true;
+            }
+        }
+        Source::Heuristic
+            if callee_slots.is_some_and(|count| args.len() < count.min(MAX_STACK_ARGUMENTS)) =>
+        {
+            stack.incomplete = true;
+        }
+        _ => {}
+    }
+    if args.is_empty() {
+        match source {
+            Source::Prototype => return (args, Source::Prototype),
+            Source::Summary => return (args, Source::Summary),
+            Source::Heuristic => {
+                if prototype.is_none() && callee_slots.is_none() && clean && !stored_outgoing {
+                    return (args, Source::Summary);
+                }
+                return (args, Source::Unknown);
+            }
+            _ => return (args, Source::Unknown),
+        }
+    }
+    (args, source)
+}
+
+/// Most memory values one 16-bit outgoing-slot walk visits across stores
+/// and joins.
+const MAX_NE16_WALK: usize = MAX_STORE_WALK * 4;
+
+/// The outgoing 2-byte stack slots of a call under IR schema 72, walking
+/// through memory joins, and whether the walk reached a boundary with
+/// nothing that could have written the slots it left empty.
+fn x86_16_outgoing_slots(
+    function: &Function,
+    site: &CallSite,
+    frame: &Frame,
+    slot_bytes: i64,
+    base: i64,
+    wanted: usize,
+) -> Option<(Vec<Option<ValueId>>, bool, bool)> {
+    let sp_at_call = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+        .and_then(|arg| ne16_stack_offset(function, arg.value, frame.sp))?;
+    let mut walker = Ne16SlotWalker {
+        function,
+        frame,
+        sp: frame.sp,
+        sp_at_call,
+        base,
+        slot_bytes,
+        steps: 0,
+        visiting: BTreeSet::new(),
+        stored_outgoing: false,
+    };
+    let mut slots: Vec<Option<ValueId>> = vec![None; wanted.min(MAX_STACK_ARGUMENTS)];
+    let clean = walker.walk(site.mem, &mut slots, 0);
+    Some((slots, clean, walker.stored_outgoing))
+}
+
+/// Walks the store chain that leads to a call's memory state, across
+/// memory joins: a slot keeps a value only when every incoming path stored
+/// that same value; any conflict, missing path or unknown write cuts the
+/// slot list there.
+struct Ne16SlotWalker<'a> {
+    function: &'a Function,
+    frame: &'a Frame,
+    sp: VarId,
+    sp_at_call: i64,
+    base: i64,
+    slot_bytes: i64,
+    steps: usize,
+    visiting: BTreeSet<ValueId>,
+    stored_outgoing: bool,
+}
+
+/// Whether `var` is the function's memory variable.
+fn is_memory_var(function: &Function, var: VarId) -> bool {
+    function
+        .vars
+        .get(var as usize)
+        .is_some_and(|var| var.variable == Variable::Memory)
+}
+
+/// Whether the address `value` may point into the stack: a stack-segment
+/// or stack-pointer derived address does, a constants-only or another
+/// segment's direct address does not, and any other value does.
+fn ne16_address_may_alias_stack(function: &Function, value: ValueId, sp: VarId, depth: u8) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    if x86_16_stack_offset(function, value, sp).is_some() {
+        return true;
+    }
+    let Some(current) = function.values.get(value as usize) else {
+        return true;
+    };
+    match &current.op {
+        Op::Const(_) => false,
+        Op::LiveIn(var) => match function.vars.get(*var as usize).map(|var| &var.variable) {
+            Some(Variable::SegmentBase { segment }) => segment == "ss",
+            _ => true,
+        },
+        Op::Bin(_, a, b) => {
+            ne16_address_may_alias_stack(function, *a, sp, depth + 1)
+                || ne16_address_may_alias_stack(function, *b, sp, depth + 1)
+        }
+        Op::Not(v) | Op::Neg(v) | Op::Ext { v, .. } | Op::Extract { v, .. } => {
+            ne16_address_may_alias_stack(function, *v, sp, depth + 1)
+        }
+        Op::Insert { into, v, .. } => {
+            ne16_address_may_alias_stack(function, *into, sp, depth + 1)
+                || ne16_address_may_alias_stack(function, *v, sp, depth + 1)
+        }
+        _ => true,
+    }
+}
+
+impl Ne16SlotWalker<'_> {
+    fn walk(&mut self, mut memory: ValueId, slots: &mut Vec<Option<ValueId>>, depth: u8) -> bool {
+        let mut path_clean = true;
+        loop {
+            if depth > 32 || self.steps >= MAX_NE16_WALK {
+                return false;
+            }
+            if slots.iter().all(Option::is_some) {
+                return path_clean;
+            }
+            self.steps += 1;
+            let Some(value) = self.function.values.get(memory as usize) else {
+                return false;
+            };
+            match &value.op {
+                Op::Store { mem_in, addr, v } => {
+                    let bits = self.function.value(*v).bits;
+                    let width = i64::from(bits.div_ceil(8));
+                    if let Some(offset) = ne16_stack_offset(self.function, *addr, self.sp) {
+                        let relative = offset.wrapping_sub(self.sp_at_call).wrapping_sub(self.base);
+                        let range = self.slot_bytes * slots.len() as i64;
+                        let aligned = relative >= 0 && relative % self.slot_bytes == 0;
+                        if aligned && bits <= 64 {
+                            let slot = (relative / self.slot_bytes) as usize;
+                            if slot < slots.len() && self.frame.is_outgoing(offset, self.slot_bytes)
+                            {
+                                self.stored_outgoing = true;
+                                if slots[slot].is_none() {
+                                    slots[slot] = Some(*v);
+                                }
+                            }
+                        } else if relative < range
+                            && relative.saturating_add(width) > 0
+                            && self.frame.is_outgoing(offset, width.max(self.slot_bytes))
+                        {
+                            // A wide or unaligned store into the argument
+                            // area cannot be shown as a slot and means the
+                            // slots it covers are not proven empty.
+                            self.stored_outgoing = true;
+                        }
+                    } else if ne16_address_may_alias_stack(self.function, *addr, self.sp, 0) {
+                        path_clean = false;
+                    }
+                    memory = *mem_in;
+                }
+                Op::Phi { var, inputs } if is_memory_var(self.function, *var) => {
+                    if !self.visiting.insert(memory) {
+                        return false;
+                    }
+                    let before = slots.clone();
+                    let mut merged: Option<Vec<Option<ValueId>>> = None;
+                    let mut branch_clean = true;
+                    for &(_, input) in inputs.iter() {
+                        let mut branch = before.clone();
+                        branch_clean &= self.walk(input, &mut branch, depth + 1);
+                        if let Some(current) = &mut merged {
+                            for index in 0..current.len() {
+                                if before.get(index).is_some_and(Option::is_some) {
+                                    continue;
+                                }
+                                let other = branch.get(index).copied().flatten();
+                                if current[index] == other {
+                                    continue;
+                                }
+                                match current[index] {
+                                    Some(_) => {
+                                        current.truncate(index);
+                                        break;
+                                    }
+                                    None => current[index] = other,
+                                }
+                            }
+                        } else {
+                            merged = Some(branch);
+                        }
+                    }
+                    self.visiting.remove(&memory);
+                    let Some(mut merged) = merged else {
+                        slots.clear();
+                        return false;
+                    };
+                    if let Some(first) = merged.iter().position(|slot| slot.is_none()) {
+                        merged.truncate(first);
+                    }
+                    *slots = merged;
+                    return path_clean && branch_clean;
+                }
+                Op::LiveIn(var) if is_memory_var(self.function, *var) => return path_clean,
+                Op::CallResult {
+                    loc: RetLoc::Memory(_),
+                    ..
+                } => return path_clean,
+                _ => return false,
+            }
+        }
+    }
 }
 
 /// `further` is how many argument positions the further results the

@@ -231,8 +231,9 @@ pub struct ArtifactInfo {
     /// How a relocatable object (ELF `ET_REL`, COFF object) is analyzed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocatable: Option<RelocatableNote>,
-    /// Set for a resource-only PE image (such as a `.mui` file): it has no
-    /// code to analyse, and the message names the resources command.
+    /// Set for an image with no code to analyse: a resource-only PE image
+    /// (such as a `.mui` file), or a zero-segment NE module (such as a
+    /// `.fon` font).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_only: Option<&'static str>,
     /// The observed PE header identity (see `pe_header`). Not serialized
@@ -1198,6 +1199,22 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    let resource_only = match kind {
+        ArtifactKind::Pe
+            if crate::pe_resources::code_presence(path)
+                == Some(crate::pe_resources::CodePresence::ResourceOnly) =>
+        {
+            Some(crate::pe_resources::RESOURCE_ONLY_MESSAGE)
+        }
+        ArtifactKind::Ne
+            if image
+                .as_ref()
+                .is_some_and(|info| info.format == crate::ne::FORMAT && info.segments.is_empty()) =>
+        {
+            Some(crate::ne::RESOURCE_ONLY_MESSAGE)
+        }
+        _ => None,
+    };
     Ok(ArtifactInfo {
         path: path.display().to_string(),
         size: metadata.len(),
@@ -1235,10 +1252,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         clr,
         ar_archive,
         relocatable,
-        resource_only: (kind == ArtifactKind::Pe
-            && crate::pe_resources::code_presence(path)
-                == Some(crate::pe_resources::CodePresence::ResourceOnly))
-        .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
+        resource_only,
         pe_header,
         legacy_executable,
     })

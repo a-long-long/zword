@@ -442,10 +442,6 @@ fn hostile_headers_are_refused() {
     put16(&mut file, NE + 0x1c, 0xffff);
     assert_eq!(probe(&mut Cursor::new(&file[..])).unwrap(), None);
     assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
-    // No segments.
-    let mut file = base.clone();
-    put16(&mut file, NE + 0x1c, 0);
-    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
     // An alignment shift past 24.
     let mut file = base.clone();
     put16(&mut file, NE + 0x32, 25);
@@ -638,11 +634,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +892,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1845,6 +1841,7 @@ fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
                     convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
                         far: true,
                         callee_pops: 0,
+                        stack_slots: None,
                         basis: crate::ir::X86_16Basis::Assumed,
                     }),
                     link_address: None,
@@ -1903,11 +1900,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -2016,6 +2013,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
                     convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
                         far: true,
                         callee_pops: 4,
+                        stack_slots: None,
                         basis: crate::ir::X86_16Basis::CalleeReturns,
                     }),
                     ..
@@ -2031,6 +2029,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
         Some(crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
             far: true,
             callee_pops: 4,
+            stack_slots: None,
             basis: crate::ir::X86_16Basis::CalleeReturns,
         }))
     );
@@ -2040,6 +2039,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
         crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
             far: true,
             callee_pops: 0,
+            stack_slots: None,
             basis: crate::ir::X86_16Basis::OwnReturns,
         })
     );
@@ -2099,6 +2099,7 @@ fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
                 convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
                     far: true,
                     callee_pops: 0,
+                    stack_slots: None,
                     basis: crate::ir::X86_16Basis::CallerCleanup,
                 }),
                 ..
@@ -2136,15 +2137,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
@@ -2481,3 +2482,436 @@ fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
     );
 }
 
+
+#[test]
+fn ne_calls_with_no_pushed_arguments_show_an_empty_list() {
+    // call far [0x0008] (KERNEL.91); retf
+    let file = import_stack_module(&[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(
+        !listing.contains("unknown arguments"),
+        "{listing}"
+    );
+    assert_eq!(first_import_call(&listing), "", "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
+    // The earlier profile (semantic row 95, IR schema 71) keeps the unknown
+    // argument list: the recovery is gated on the schema.
+    let older = crate::decompile::pipeline::run(
+        &graph,
+        &crate::decompile::pipeline::Context::for_profile(
+            crate::decompile::profile::with_explicit_call_arguments(
+                crate::decompile::profile::x86_16_wide_forms(),
+            ),
+        ),
+    )
+    .decompilation
+    .lines
+    .iter()
+    .map(|line| line.text.as_str())
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(older.contains("KERNEL_ordinal_91(?)"), "{older}");
+}
+
+fn branch_call_module(then_push: u8, else_push: u8) -> Vec<u8> {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, // push bp; mov bp,sp
+        0x8b, 0x46, 0x06, // mov ax,[bp+6]
+        0x85, 0xc9, // test cx,cx
+        0x74, 0x03, // jz +3 -> 0x0d
+        then_push, // 0x0a
+        0xeb, 0x01, // 0x0b jmp +1 -> 0x0e
+        else_push, // 0x0d
+        0xff, 0x1e, 0x08, 0x00, // 0x0e call far [0x0008]
+        0x5d, 0xcb, // pop bp; retf
+    ];
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn ne_call_arguments_cross_a_memory_join() {
+    // Both paths push the same `ax`; the call's memory state is a phi of
+    // the two stores and the stack pointer a phi at one offset.
+    let file = branch_call_module(0x50, 0x50);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("unknown arguments"), "{listing}");
+    let arguments = first_import_call(&listing);
+    assert!(!arguments.is_empty(), "{listing}");
+    assert!(listing.contains("/* arguments inferred */"), "{listing}");
+    // The conflict: the paths pushed different values, so no argument is
+    // shown (the walk cannot pick one value for the slot).
+    let conflicted = branch_call_module(0x50, 0x53);
+    let image = open(&conflicted).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(
+        first_import_call(&listing).contains("unknown arguments"),
+        "{listing}"
+    );
+}
+
+fn internal_callee_module(callee: &[u8], pushes: &[u8], caller_after: &[u8]) -> Vec<u8> {
+    let mut one = vec![0x55, 0x8b, 0xec]; // push bp; mov bp,sp
+    one.extend_from_slice(pushes);
+    let call_at = one.len();
+    one.extend_from_slice(&[0x9a, 0xff, 0xff, 0x00, 0x00]);
+    let relocation = far(0, (call_at + 1) as u16, 2, 0x0000);
+    one.extend_from_slice(caller_after);
+    one.push(0x5d); // pop bp
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut two = callee.to_vec();
+    two.resize(0x10, 0x90);
+    module(
+        &[code(&one, vec![relocation]), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &[0, 0],
+    )
+}
+
+fn call_arguments<'a>(listing: &'a str, name: &str) -> &'a str {
+    let needle = format!("{name}(");
+    let start = listing
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{needle} in {listing}"))
+        + needle.len();
+    let mut depth = 0usize;
+    for (offset, byte) in listing.as_bytes()[start..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return &listing[start..start + offset],
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    panic!("the argument list closes");
+}
+
+#[test]
+fn internal_callee_stack_reads_bound_the_call_arguments() {
+    // callee: push bp; mov bp,sp; mov ax,[bp+6]; pop bp; retf
+    let callee = vec![0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, 0x5d, 0xcb];
+    // caller: push bp; mov bp,sp; push ax; push bx; call far 2:0000;
+    // add sp,4; pop bp; retf
+    let file = internal_callee_module(&callee, &[0x50, 0x53], &[0x83, 0xc4, 0x04]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph.warnings.iter().any(|warning| {
+            warning.contains("ne callee arguments: ") && warning.contains("0x20000 far args1")
+        }),
+        "missing callee argument summary: {:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the far call");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                    far: true,
+                    stack_slots: Some(1),
+                    ..
+                }),
+                ..
+            }
+        )),
+        "unexpected call effects: {:?}",
+        call.effects
+    );
+    let earlier = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+    );
+    assert!(earlier.blocks.iter().flat_map(|block| &block.instructions).any(
+        |instruction| instruction.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                    stack_slots: None,
+                    ..
+                }),
+                ..
+            }
+        ))
+    ));
+    let listing = decompiled(&graph);
+    let arguments = call_arguments(&listing, "sub_20000");
+    assert!(arguments.contains("bx"), "{listing}");
+    assert!(!arguments.contains("ax"), "{listing}");
+    assert!(!arguments.contains("unknown"), "{listing}");
+}
+
+#[test]
+fn internal_callee_reading_no_slot_takes_no_arguments() {
+    // callee: xor ax,ax; retf
+    let callee = vec![0x31, 0xc0, 0xcb];
+    let file = internal_callee_module(&callee, &[0x50, 0x53], &[0x83, 0xc4, 0x04]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph.warnings.iter().any(|warning| {
+            warning.contains("ne callee arguments: ") && warning.contains("0x20000 far args0")
+        }),
+        "missing callee argument summary: {:?}",
+        graph.warnings
+    );
+    let listing = decompiled(&graph);
+    let arguments = call_arguments(&listing, "sub_20000");
+    assert_eq!(arguments, "", "{listing}");
+}
+
+#[test]
+fn internal_callee_taking_an_argument_address_has_no_slot_constraint() {
+    // callee: push bp; mov bp,sp; lea di,[bp+6]; pop bp; retf
+    let callee = vec![0x55, 0x8b, 0xec, 0x8d, 0x7e, 0x06, 0x5d, 0xcb];
+    let file = internal_callee_module(&callee, &[0x50, 0x53], &[0x83, 0xc4, 0x04]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee arguments: ")),
+        "unexpected callee argument summary: {:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the far call");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                    stack_slots: None,
+                    ..
+                }),
+                ..
+            }
+        )),
+        "unexpected call effects: {:?}",
+        call.effects
+    );
+}
+
+/// One resource type block: the 8-byte TYPEINFO followed by `count`
+/// 12-byte NAMEINFO rows. Some NAMEINFO fields are set to values that look
+/// like type ids, so stepping by 8 bytes would read the block wrongly.
+fn resource_type(type_id: u16, count: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&type_id.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    for index in 0..count {
+        bytes.extend_from_slice(&(0x48_u16 + index * 0x20).to_le_bytes());
+        bytes.extend_from_slice(&0x0900_u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0c50_u16.to_le_bytes());
+        bytes.extend_from_slice(&(0x2c00_u16 + index).to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+    }
+    bytes
+}
+
+/// A zero-segment NE module shaped like a Windows `.fon` font: no segments,
+/// no entry point, an empty name table and a resource table with the given
+/// `(type id, resource count)` blocks.
+fn zero_segment_module(groups: &[(u16, u16)]) -> Vec<u8> {
+    let mut file = module(&[], (0, 0), &[], &[]);
+    align(&mut file);
+    let offset = file.len() - NE;
+    file.extend_from_slice(&0x0004_u16.to_le_bytes());
+    for &(type_id, count) in groups {
+        file.extend_from_slice(&resource_type(type_id, count));
+    }
+    file.extend_from_slice(&0_u16.to_le_bytes());
+    put16(&mut file, NE + 0x0c, 0x8000);
+    put16(&mut file, NE + 0x24, offset as u16);
+    file
+}
+
+#[test]
+fn zero_segment_ne_module_is_a_resource_only_image() {
+    let file = zero_segment_module(&[(0x8007, 1), (0x8008, 2)]);
+    let module = parsed(&file);
+    assert!(module.segments.is_empty());
+    assert_eq!(module.header.segment_count, 0);
+    assert_eq!(module.entry_address(), None);
+
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+    assert_eq!(metadata.status, "complete");
+    assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
+    let table = metadata.resource_table.as_ref().expect("the resource table");
+    assert_eq!(table.alignment_shift, 4);
+    assert_eq!(table.groups, 2);
+    assert_eq!(table.resources, 3);
+    assert_eq!(table.status, "read");
+
+    let inspection = read_ne_inspection(&mut Cursor::new(&file)).unwrap();
+    assert_eq!(inspection.status, "complete");
+    assert_eq!(inspection.export_count, 0);
+    assert_eq!(inspection.resource_table, metadata.resource_table);
+
+    let image = open(&file).unwrap();
+    assert_eq!(image.info.format, crate::ne::FORMAT);
+    assert_eq!(image.info.architecture, "x86_16");
+    assert!(image.info.segments.is_empty());
+    assert_eq!(image.info.entry, None);
+    assert_eq!(
+        image.resource_only_message(),
+        Some(crate::ne::RESOURCE_ONLY_MESSAGE)
+    );
+    assert!(image.resource_only());
+    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    assert_eq!(
+        discovery.status,
+        crate::discovery::DiscoveryStatus::Unsupported
+    );
+    assert_eq!(discovery.warnings, [crate::ne::RESOURCE_ONLY_MESSAGE]);
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-resource-only");
+    let path = scratch.0.join("ARIAL.FON");
+    std::fs::write(&path, &file).unwrap();
+    let opened = crate::lookup::open_image(&path, |path| {
+        Ok(crate::native_view::ImageSource::Native(path.to_owned()))
+    })
+    .unwrap();
+    let crate::lookup::OpenedImage::Unsupported(message) = opened else {
+        panic!("a zero-segment NE module opened for analysis");
+    };
+    assert_eq!(message, crate::ne::RESOURCE_ONLY_MESSAGE);
+    let info = crate::artifact::inspect(&path, 4).unwrap();
+    assert_eq!(info.kind, crate::artifact::ArtifactKind::Ne);
+    assert_eq!(info.resource_only, Some(crate::ne::RESOURCE_ONLY_MESSAGE));
+    let image = info.image.as_ref().expect("the NE image");
+    assert_eq!(image.format, "ne");
+    assert!(image.segments.is_empty());
+    assert_eq!(image.entry, None);
+    let legacy = info.legacy_executable.as_ref().expect("the NE header");
+    assert_eq!(legacy.segment_count, Some(0));
+    let ne = legacy.ne.as_ref().expect("the NE inspection");
+    assert_eq!(ne.status, "complete");
+    assert!(ne.warnings.is_empty(), "{:?}", ne.warnings);
+    let table = ne.resource_table.as_ref().expect("the resource table");
+    assert_eq!((table.groups, table.resources, table.status), (2, 3, "read"));
+
+    // A module with a segment is still an ordinary NE image.
+    let ordinary = open(&entry_module()).unwrap();
+    assert!(!ordinary.resource_only());
+    assert_eq!(ordinary.resource_only_message(), None);
+}
+
+#[test]
+fn truncated_ne_resource_table_is_reported_partial() {
+    let full = zero_segment_module(&[(0x8007, 1)]);
+    let module = parsed(&full);
+    let table_at = NE + usize::from(module.header.resource_table_offset);
+    // The shift word, the 8-byte TYPEINFO and 4 bytes of the NAMEINFO row.
+    let mut file = full.clone();
+    file.truncate(table_at + 2 + 8 + 4);
+    let module = parsed(&file);
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+    assert_eq!(metadata.status, "partial");
+    assert_eq!(
+        metadata.warnings,
+        ["the NE resource table is truncated".to_owned()]
+    );
+    let table = metadata.resource_table.as_ref().expect("the resource table");
+    assert_eq!(table.groups, 1);
+    assert_eq!(table.resources, 1);
+    assert_eq!(table.status, "partial");
+}

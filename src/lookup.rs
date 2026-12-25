@@ -656,7 +656,10 @@ pub fn open_image(
     }
     match source?.open() {
         Ok(image) if image.resource_only() => Ok(OpenedImage::Unsupported(
-            crate::pe_resources::RESOURCE_ONLY_MESSAGE.to_owned(),
+            image
+                .resource_only_message()
+                .unwrap_or(crate::pe_resources::RESOURCE_ONLY_MESSAGE)
+                .to_owned(),
         )),
         Ok(mut image) => {
             image.buffer_stored_macho_reads();

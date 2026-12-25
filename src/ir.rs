@@ -189,6 +189,13 @@ pub(crate) const X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION: u32 = 70;
 /// boundaries instead of leaving them as generic opaque instructions. Every
 /// other architecture lifts as under schema 70.
 pub(crate) const X86_16_WIDE_FORMS_IR_SCHEMA_VERSION: u32 = 71;
+/// NE call argument recovery reads the outgoing stack slots across memory
+/// merges, proves an empty argument list when the whole memory lineage to the
+/// previous call (or function entry) writes no outgoing slot, and takes the
+/// 2-byte stack argument slot count an internal direct callee's code reads
+/// (`X86_16Call::stack_slots`). Every other architecture lifts as under
+/// schema 71.
+pub(crate) const X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION: u32 = 72;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -260,6 +267,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
             | X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
             | X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+            | X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
     )
 }
 

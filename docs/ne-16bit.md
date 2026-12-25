@@ -31,7 +31,12 @@ no target, and a fall-through that leaves a window ends the block.
   means 9). A segment is never mapped smaller than the bytes the file stores
   for it. The image opens only when the segment table and every segment fit
   in the file; otherwise `inspect` reports it unsupported and `sweep`
-  refuses it with the reason.
+  refuses it with the reason. A module that declares zero segments (a
+  Windows `.fon` font, for one) has no segment table to read, opens with an
+  empty segment list and no entry, and is reported as resource-only: its
+  header and resource table are still inspected, while `discovery` and
+  `sweep-prepare` report `unsupported` and `decompile --entry` returns the
+  resource-only message instead of code.
 - The entry table gives every ordinal its segment and offset, and the
   resident and non-resident name tables give the ordinals their names. An
   ordinal whose entry is a constant has no address. The entry point of an
@@ -79,7 +84,12 @@ no target, and a fall-through that leaves a window ends the block.
   still seeds a function with the inferred name `ne_ordinal_N`. The
   non-resident table overrides a shorter resident name.
   A bounded summary of the resource table (offset, alignment shift, group
-  and resource counts) is shown by `inspect`.
+  and resource counts) is shown by `inspect`. The table is a word of
+  alignment shift followed by resource type blocks: an 8-byte TYPEINFO
+  (type id, resource count, reserved) and `count` 12-byte NAMEINFO rows
+  (offset, length, flags, id, handle, usage), ending at a zero type id. The
+  read stops at 1 MiB or 4,096 groups; a block that does not fit in the file
+  reports `partial` with a truncation warning and the groups read so far.
 - Bounds: the metadata and relocation passes read at most 64 MiB of the file
   and refuse a module with more than 2^20 records or 2^22 patched places,
   and an entry table numbers at most 65,535 ordinals. A refused pass names
@@ -118,10 +128,11 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 71 and
-semantic profile 95, adding wider 32-bit operand/address forms, 386 bit
+`cs_base` from the stack. New NE decompilations use IR schema 72 and
+semantic profile 96, adding NE call argument recovery (below) on top of
+the profile-95 semantics: wider 32-bit operand/address forms, 386 bit
 tests, `fs`/`gs` and far-pointer loads, and named x87 and protected-mode
-boundaries on top of the profile-94 semantics: zero-filled segment-tail
+boundaries, which sit on the profile-94 semantics: zero-filled segment-tail
 instruction recovery, single-write register-form `XCHG` between same-root
 byte aliases, and the profile-92 semantics: recovered stack arguments on NE calls, 32-bit
 operand-size forms (32-bit register slices, dword `push`/`pop`, 32-bit string
@@ -131,8 +142,8 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v203 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 95 under it. The
+A sweep of an NE module plans the v204 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 96 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -337,7 +348,40 @@ not modeled` boundary for most 16-bit NE code:
 
 Earlier profiles keep their saved text.
 
-A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the current profile 95 / IR schema 71 plans, compared with the v199 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
+### NE call argument recovery (profile 96)
+
+Profile 96 / IR schema 72 refines the stack argument list of every 16-bit
+NE call:
+
+- **Empty argument lists.** When the outgoing store walk runs to a boundary
+  — function entry memory or the memory result of an earlier call — and no
+  store could have written an outgoing slot, the call shows `()`, not
+  `/* unknown arguments */` (or `(?)`). A store whose address could not be
+  proved non-stack (one not built from `sp`/`bp` or a non-stack segment)
+  keeps the list unknown.
+- **Slots across memory joins.** A call whose memory state and stack pointer
+  are joins of paths (`Op::Phi`) keeps a slot when every incoming path
+  stored the same value at the same offset; a missing path, differing value,
+  wide or unaligned write, unknown write, cycle or budget cut truncates the
+  slot list at that point. A stack pointer join whose paths sit at one
+  offset is recognized along with the store walk.
+- **Internal callee bounds.** `x86_16_abi::annotate` also summarizes the
+  body of each direct internal callee: the width of the far/near return
+  (`far`/`near`) and the 2-byte argument slots its loads reach above the
+  return address (`argsN`), recorded in the `ne callee arguments:` graph
+  warning. A callee that takes the address of its argument area (`lea` at
+  or above the return address), publishes its frame address (`mov reg, sp`),
+  writes the argument area, or whose body cannot be bounded (`call` with
+  unresolved stack pointer, dynamic indexing, unrecognized control flow)
+  gets no summary and keeps the caller's own slots. `model_calls` copies
+  the matching slot count into `X86_16Call::stack_slots`, and call recovery
+  uses it to take that many slots and mark the list incomplete when fewer
+  are stored; `args0` proves an empty list.
+
+Earlier profiles keep their saved text.
+
+A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the
+profile 95 / IR schema 71 plans, compared with the v199 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
 
 ### Segment-base SSA variables (profile 91)
 
@@ -406,8 +450,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v203), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-95 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v204), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-96 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
@@ -438,3 +482,8 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
   bounded metadata inspection both read cleanly. A truncated or unreadable
   entry, name, import or resource table is reported `partial` with warnings;
   no image is `unsupported`.
+- A zero-segment NE module (such as a `.fon` font) declares no segments and
+  no entry point, so it has no code to analyse; it is reported as
+  resource-only rather than decompiled or swept. Its resource table is
+  summarized by counts and offset, not decoded into individual font
+  resources.
