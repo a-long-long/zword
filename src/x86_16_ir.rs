@@ -17,7 +17,8 @@ use super::{
     X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
     CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
     X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
-    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    X86_16_WIDE_FORMS_IR_SCHEMA_VERSION, X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
     binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
     unsupported, x86_core,
 };
@@ -258,6 +259,25 @@ fn lift(
             return (LiftStatus::Exact, effects);
         }
         FlowControl::ConditionalBranch
+            if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+                && matches!(instruction.mnemonic(), Mnemonic::Jcxz | Mnemonic::Jecxz)
+                && instruction.op0_kind() == OpKind::NearBranch16 =>
+        {
+            let target = direct_target(record, instruction);
+            let condition = if instruction.mnemonic() == Mnemonic::Jecxz {
+                "ECX == 0"
+            } else {
+                "CX == 0"
+            };
+            return (
+                LiftStatus::Exact,
+                vec![Effect::Branch {
+                    target,
+                    condition: Some(condition.to_owned()),
+                }],
+            );
+        }
+        FlowControl::ConditionalBranch
             if instruction.condition_code() != ConditionCode::None
                 && (instruction.op0_kind() == OpKind::NearBranch16
                     || (instruction.op0_kind() == OpKind::NearBranch32
@@ -293,6 +313,13 @@ fn lift(
                 (Code::Jmp_rm16, OpKind::Register | OpKind::Memory) => operands
                     .value(0, 16)
                     .map(|value| ControlTarget::Indirect { value }),
+                (Code::Jmp_rm32, OpKind::Register | OpKind::Memory)
+                    if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+                {
+                    operands
+                        .value(0, 32)
+                        .map(|value| ControlTarget::Indirect { value })
+                }
                 _ => None,
             };
             return match target {
@@ -330,8 +357,17 @@ fn lift(
                 record.pe_import.as_deref(),
             );
         }
-        FlowControl::IndirectCall if instruction.code() == Code::Call_rm16 => {
-            let Some(value) = operands.value(0, 16) else {
+        FlowControl::IndirectCall
+            if instruction.code() == Code::Call_rm16
+                || (instruction.code() == Code::Call_rm32
+                    && schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION) =>
+        {
+            let bits = if instruction.code() == Code::Call_rm32 {
+                32
+            } else {
+                16
+            };
+            let Some(value) = operands.value(0, bits) else {
                 return unsupported("call target operand is not modeled for 16-bit x86");
             };
             return (
@@ -392,6 +428,20 @@ fn lift(
                         ],
                     );
                 }
+                Code::Sysexitd if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
+                    return (
+                        LiftStatus::Partial,
+                        vec![Effect::BoundedOpaque {
+                            reason: "sysexit returns to ring 3; protected-mode privilege and stack state is not modeled"
+                                .to_owned(),
+                            registers: Vec::new(),
+                            segment_bases: vec!["cs".to_owned(), "ss".to_owned()],
+                            flags: false,
+                            direction_flag: false,
+                            memory: false,
+                        }],
+                    );
+                }
                 _ => return unsupported("return form is not modeled for 16-bit x86"),
             };
             let mut effects = Vec::with_capacity(2);
@@ -435,6 +485,16 @@ fn lift(
     {
         return lift_flag_boundary(operands);
     }
+    if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        && matches!(instruction.code(), Code::Pushad | Code::Popad)
+    {
+        return lift_pushad_popad(operands);
+    }
+    if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        && matches!(instruction.code(), Code::Pushfd | Code::Popfd)
+    {
+        return lift_flag_boundary(operands);
+    }
     if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
         && let Some((input, element_bits)) = string_port_io_form(instruction.code())
     {
@@ -472,8 +532,105 @@ fn lift(
             }
             (LiftStatus::Exact, effects)
         }
+        None if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
+            lift_named_boundary(operands)
+                .unwrap_or_else(|| unsupported("instruction or operand form is not modeled for 16-bit x86"))
+        }
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
+}
+
+/// Named bounded boundaries for state the 16-bit IR does not model: the x87
+/// floating-point stack and protected-mode descriptor/privilege state. They
+/// preserve every GPR, segment base and flag the instruction does not write,
+/// so the surrounding function stays in the native emitter instead of
+/// degrading on a whole-state opaque boundary.
+fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect>)> {
+    let instruction = operands.instruction;
+    let code = format!("{:?}", instruction.code());
+    let memory = instruction.op0_kind() == OpKind::Memory
+        || instruction.op1_kind() == OpKind::Memory;
+    let mnemonic = format!("{:?}", instruction.mnemonic()).to_lowercase();
+    let (reason, registers, flags) = if code.starts_with('F') {
+        // x87 instructions touch the FPU stack and status word, not EFLAGS.
+        // `fnstsw ax` is the one form that writes a general-purpose register.
+        let registers = if instruction.code() == Code::Fnstsw_AX {
+            vec!["ax".to_owned()]
+        } else {
+            Vec::new()
+        };
+        (
+            format!("{mnemonic} uses the x87 floating-point stack; x87 register and status state is not modeled"),
+            registers,
+            false,
+        )
+    } else {
+        if code.contains("xmm") || code.contains("Xmm") {
+            (
+                format!("{mnemonic} uses SSE vector register state; vector state is not modeled"),
+                Vec::new(),
+                false,
+            )
+        } else {
+            match instruction.mnemonic() {
+                Mnemonic::Lar | Mnemonic::Lsl | Mnemonic::Verr | Mnemonic::Verw
+                | Mnemonic::Arpl | Mnemonic::Bound => {
+                    let registers = if matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Lar | Mnemonic::Lsl | Mnemonic::Arpl
+                    ) {
+                        let destination = operands.location(0)?;
+                        if let Location::Register { slice } = destination {
+                            vec![slice.root.to_string()]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        format!("{mnemonic} uses protected-mode descriptor and privilege state; 16-bit descriptor and privilege state is not modeled"),
+                        registers,
+                        true,
+                    )
+                }
+                Mnemonic::Hlt => (
+                    "hlt halts the processor; halt and interrupt state is not modeled".to_owned(),
+                    Vec::new(),
+                    false,
+                ),
+                Mnemonic::Salc => (
+                    "salc uses CF to set AL; 16-bit flags state is not modeled".to_owned(),
+                    vec!["ax".to_owned()],
+                    false,
+                ),
+                Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
+                | Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcl | Mnemonic::Rcr
+                    if instruction.op0_kind() == OpKind::Memory
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register() == Register::CL =>
+                {
+                    (
+                        format!("{mnemonic} of a memory operand by CL has a conditional store; 16-bit operand form is not modeled"),
+                        Vec::new(),
+                        true,
+                    )
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some((
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason,
+            registers,
+            segment_bases: Vec::new(),
+            flags,
+            direction_flag: false,
+            memory,
+        }],
+    ))
 }
 
 /// A 16-bit string instruction (optionally with `REP`/`REPNE`) indexes
@@ -570,6 +727,14 @@ fn lift_string_port_io(
 
 fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
     let instruction = operands.instruction;
+    if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+        && instruction.code() == Code::Hlt
+        && instruction.has_rep_prefix()
+    {
+        // F3 F4 is PAUSE: a processor hint with no register, flag or memory
+        // effect.
+        return (LiftStatus::Exact, vec![Effect::Nop]);
+    }
     if schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
         && let Some((input, element_bits)) = string_port_io_form(instruction.code())
     {
@@ -587,6 +752,12 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
         (true, false, true) => X86Repeat::WhileEqual,
         (true, false, false) => X86Repeat::Count,
         (false, true, true) => X86Repeat::WhileNotEqual,
+        // REPNE on a non-compare string instruction repeats on CX, like REP.
+        (false, true, false)
+            if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+        {
+            X86Repeat::Count
+        }
         // REPNE is reserved for compare/scan in x86.
         _ => return unsupported("repeat prefix form is not modeled for 16-bit x86"),
     };
@@ -631,13 +802,23 @@ fn lift_flag_boundary(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
     let (name, adjust) = match instruction.mnemonic() {
         Mnemonic::Cli => ("cli clears IF", None),
         Mnemonic::Sti => ("sti sets IF", None),
-        Mnemonic::Pushf => ("pushf stores FLAGS on the stack", Some(BinaryOp::Subtract)),
-        Mnemonic::Popf => ("popf loads FLAGS from the stack", Some(BinaryOp::Add)),
+        Mnemonic::Pushf => ("pushf stores FLAGS on the stack", Some((BinaryOp::Subtract, 2))),
+        Mnemonic::Popf => ("popf loads FLAGS from the stack", Some((BinaryOp::Add, 2))),
+        Mnemonic::Pushfd
+            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+        {
+            ("pushfd stores EFLAGS on the stack", Some((BinaryOp::Subtract, 4)))
+        }
+        Mnemonic::Popfd
+            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+        {
+            ("popfd loads EFLAGS from the stack", Some((BinaryOp::Add, 4)))
+        }
         _ => return unsupported("flag control form is not modeled for 16-bit x86"),
     };
     let mut effects = Vec::with_capacity(2);
-    if let Some(op) = adjust {
-        effects.push(adjust_stack_pointer(op, 2));
+    if let Some((op, bytes)) = adjust {
+        effects.push(adjust_stack_pointer(op, bytes));
     }
     effects.push(Effect::BoundedOpaque {
         reason: format!("{name}; 16-bit interrupt and flags state is not modeled"),
@@ -648,6 +829,41 @@ fn lift_flag_boundary(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
         memory: adjust.is_some(),
     });
     (LiftStatus::Partial, effects)
+}
+
+/// `pushad`/`popad` save and restore the eight 32-bit general-purpose
+/// registers and adjust `sp` by 32. The IR models a 16-bit stack pointer and
+/// 32-bit low register slices, not a full 32-bit `esp` stack state, so the
+/// stack adjustment is exact and the register transfers are bounded.
+fn lift_pushad_popad(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
+    let pop = operands.instruction.code() == Code::Popad;
+    let registers = if pop {
+        ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        vec!["sp".to_owned()]
+    };
+    (
+        LiftStatus::Partial,
+        vec![
+            adjust_stack_pointer(if pop { BinaryOp::Add } else { BinaryOp::Subtract }, 32),
+            Effect::BoundedOpaque {
+                reason: if pop {
+                    "popad restores 32-bit general-purpose registers; 32-bit stack state is not modeled"
+                } else {
+                    "pushad stores 32-bit general-purpose registers; 32-bit stack state is not modeled"
+                }
+                .to_owned(),
+                registers,
+                segment_bases: Vec::new(),
+                flags: false,
+                direction_flag: false,
+                memory: !pop,
+            },
+        ],
+    )
 }
 
 /// An interrupt enters a handler outside the analyzed module. The vector is
@@ -790,7 +1006,7 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Rcl => lift_rotate_carry(operands, true),
         Rcr => lift_rotate_carry(operands, false),
         Inc | Dec | Neg | Not => lift_unary(operands),
-        Les | Lds => lift_les_lds(operands),
+        Les | Lds | Lgs | Lfs => lift_les_lds(operands),
         Mul => lift_wide_multiply(operands),
         // One-operand IMUL is a wide multiply; 2/3-operand forms are plain
         // arithmetic and already handled by `lift_imul`.
@@ -798,6 +1014,11 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Imul => lift_imul(operands),
         Div | Idiv => lift_divide(operands),
         Xchg => lift_xchg(operands),
+        Bt | Bts | Btr | Btc
+            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+        {
+            lift_bit_test(operands)
+        }
         Bsf | Bsr => lift_bit_scan(operands),
         Cbw => lift_sign_extension(Register::AL, Register::AX),
         Cwd => lift_sign_extension(Register::AX, Register::DX),
@@ -881,7 +1102,9 @@ fn lift_xchg_memory(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_double_shift(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
-    if !matches!(bits, 16) {
+    if bits != 16
+        && !(bits == 32 && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+    {
         return None;
     }
     let source = operands.value(1, bits)?;
@@ -935,7 +1158,10 @@ fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
 fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
-    if !matches!(bits, 8 | 16) {
+    if !matches!(bits, 8 | 16)
+        && !(bits == 32
+            && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+    {
         return None;
     }
     let (count, constant_count) = count_operand(operands, &destination)?;
@@ -955,7 +1181,10 @@ fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
 fn lift_rotate_carry(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> {
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
-    if !matches!(bits, 8 | 16) {
+    if !matches!(bits, 8 | 16)
+        && !(bits == 32
+            && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+    {
         return None;
     }
     let (count, constant_count) = count_operand(operands, &destination)?;
@@ -1022,30 +1251,37 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
 
 fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
-    let segment = match instruction.code() {
-        Code::Les_r16_m1616 => full_register("es"),
-        Code::Lds_r16_m1616 => full_register("ds"),
+    let wide = operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION;
+    let (segment_name, offset_bits, segment_offset) = match instruction.code() {
+        Code::Les_r16_m1616 => ("es", 16, 2),
+        Code::Lds_r16_m1616 => ("ds", 16, 2),
+        Code::Lgs_r16_m1616 if wide => ("gs", 16, 2),
+        Code::Lfs_r16_m1616 if wide => ("fs", 16, 2),
+        Code::Les_r32_m1632 if wide => ("es", 32, 4),
+        Code::Lds_r32_m1632 if wide => ("ds", 32, 4),
+        Code::Lgs_r32_m1632 if wide => ("gs", 32, 4),
+        Code::Lfs_r32_m1632 if wide => ("fs", 32, 4),
         _ => return None,
     };
+    let segment = full_register(segment_name);
     let Location::Register { slice: destination } = operands.location(0)? else {
         return None;
     };
-    if destination.bits != 16 {
+    if destination.bits != offset_bits {
         return None;
     }
     let prefix = segment_prefix(instruction);
     let offset_address = effective_address(instruction, prefix, operands.schema_version)?;
-    // The segment word is the second 16-bit word of the far pointer, at the
-    // effective address + 2 (absolute displacement or base+displacement).
+    // The segment word follows the offset word(s) of the far pointer.
     let mut next = instruction.clone();
-    next.set_memory_displacement32(instruction.memory_displacement32().wrapping_add(2));
+    next.set_memory_displacement32(instruction.memory_displacement32().wrapping_add(segment_offset));
     let segment_address = effective_address(&next, prefix, operands.schema_version)?;
     Some(vec![
         write(
             Location::Register { slice: destination },
             read(Location::Memory {
                 address: offset_address,
-                bits: 16,
+                bits: offset_bits as u16,
             }),
         ),
         write(
@@ -1058,10 +1294,16 @@ fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
     ])
 }
 
-fn implicit_multiply_registers(bits: u16) -> Option<(RegisterSlice, RegisterSlice)> {
+fn implicit_multiply_registers(
+    bits: u16,
+    schema_version: u32,
+) -> Option<(RegisterSlice, RegisterSlice)> {
     let (low, high) = match bits {
         8 => (register_slice(Register::AL)?, register_slice(Register::AH)?),
         16 => (register_slice(Register::AX)?, register_slice(Register::DX)?),
+        32 if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
+            (wide_register_slice(Register::EAX)?, wide_register_slice(Register::EDX)?)
+        }
         _ => return None,
     };
     Some((low, high))
@@ -1071,7 +1313,8 @@ fn lift_wide_multiply(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let operand = operands.location(0)?;
     let bits = location_bits(&operand);
-    let (accumulator, product_high) = implicit_multiply_registers(bits)?;
+    let (accumulator, product_high) =
+        implicit_multiply_registers(bits, operands.schema_version)?;
     let multiplier = operands.value(0, bits)?;
     Some(vec![Effect::X86WideMultiply {
         multiplier,
@@ -1086,7 +1329,8 @@ fn lift_divide(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let operand = operands.location(0)?;
     let bits = location_bits(&operand);
-    let (dividend_low, dividend_high) = implicit_multiply_registers(bits)?;
+    let (dividend_low, dividend_high) =
+        implicit_multiply_registers(bits, operands.schema_version)?;
     let divisor = operands.value(0, bits)?;
     Some(vec![Effect::X86Divide {
         divisor,
@@ -1107,6 +1351,47 @@ fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
         return None;
     };
     Some(x86_core::exchange_registers(left.clone(), right.clone()))
+}
+
+/// 386 `BT`/`BTS`/`BTR`/`BTC` from schema 71: register or memory target with
+/// an immediate or same-width register bit index. The `X86BitTest` effect
+/// carries the CF result and the optional bit update.
+fn lift_bit_test(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    let target = operands.location(0)?;
+    let bits = location_bits(&target);
+    if !matches!(bits, 16 | 32) {
+        return None;
+    }
+    let index = match instruction.op1_kind() {
+        OpKind::Immediate8 => Value::Constant {
+            value: u64::from(instruction.immediate8()),
+            bits: 8,
+        },
+        OpKind::Register if matches!(target, Location::Register { .. }) => {
+            let slice = operands.location(1)?;
+            if location_bits(&slice) != bits {
+                return None;
+            }
+            read(slice)
+        }
+        // A register index with a memory target addresses a signed bit
+        // string that can move the effective address outside the operand.
+        _ => return None,
+    };
+    let update = match instruction.mnemonic() {
+        Mnemonic::Bt => None,
+        Mnemonic::Bts => Some(X86BitUpdate::Set),
+        Mnemonic::Btr => Some(X86BitUpdate::Reset),
+        Mnemonic::Btc => Some(X86BitUpdate::Complement),
+        _ => return None,
+    };
+    Some(vec![Effect::X86BitTest {
+        target,
+        index,
+        update,
+        bits,
+    }])
 }
 
 fn lift_bit_scan(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -1183,10 +1468,20 @@ fn lift_extend(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_lea(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let destination = operands.location(0)?;
-    // LEA computes the offset only; it does not add a segment base.
-    let address = effective_address(instruction, None, 0)?;
+    // LEA computes the offset only; it does not add a segment base. Pass the
+    // schema so 32-bit address-size forms decode, then clear the default
+    // segment that `effective_address` supplies for data references.
+    let mut address = effective_address(instruction, None, operands.schema_version)?.into_parts();
+    address.segment = None;
+    address.linear_bits = None;
     let bits = location_bits(&destination);
-    Some(vec![write(destination, Value::Address { address, bits })])
+    Some(vec![write(
+        destination,
+        Value::Address {
+            address: address.into(),
+            bits,
+        },
+    )])
 }
 
 fn lift_binary(
@@ -1550,7 +1845,9 @@ fn model_segment_base_writes(effects: Vec<Effect>, schema_version: u32) -> Vec<E
         } = &effect
             && slice.bits == 16
             && slice.low_bit == 0
-            && matches!(slice.root.as_str(), "ds" | "es" | "ss")
+            && (matches!(slice.root.as_str(), "ds" | "es" | "ss")
+                || (schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+                    && matches!(slice.root.as_str(), "fs" | "gs")))
         {
             let segment = slice.root.as_str().to_owned();
             let selector = value.clone();
@@ -1617,7 +1914,19 @@ impl Operands<'_> {
         match instruction.op_kind(operand) {
             OpKind::Register => {
                 let register = instruction.op_register(operand);
-                let slice = if self.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+                let slice = if self.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+                    && let Some(segment) = match register {
+                        Register::FS => Some("fs"),
+                        Register::GS => Some("gs"),
+                        _ => None,
+                    }
+                {
+                    RegisterSlice {
+                        root: segment.into(),
+                        low_bit: 0,
+                        bits: 16,
+                    }
+                } else if self.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
                     && let Some(slice) = wide_register_slice(register)
                 {
                     slice
@@ -1645,6 +1954,17 @@ impl Operands<'_> {
     }
 }
 
+/// The register slice naming an address-size base or index. Under schema 71
+/// a 32-bit address-size (`0x67`) operand may use `eax`..`edi`, the low 32
+/// bits of the same root as `ax`..`di`.
+fn address_register_slice(register: Register, schema_version: u32) -> Option<RegisterSlice> {
+    register_slice(register).or_else(|| {
+        (schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+            .then_some(())
+            .and_then(|_| wide_register_slice(register))
+    })
+}
+
 fn effective_address(
     instruction: &Instruction,
     segment: Option<&str>,
@@ -1652,16 +1972,16 @@ fn effective_address(
 ) -> Option<EffectiveAddress> {
     let base = match instruction.memory_base() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(address_register_slice(register, schema_version)?),
     };
     let index = match instruction.memory_index() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(address_register_slice(register, schema_version)?),
     };
     let segment = segment.or_else(|| {
         if schema_version >= X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
             match base.as_ref().map(|base| base.root.as_str()) {
-                Some("bp" | "sp") => Some("ss"),
+                Some("bp" | "ebp" | "sp" | "esp") => Some("ss"),
                 _ => Some("ds"),
             }
         } else {
@@ -1669,11 +1989,16 @@ fn effective_address(
         }
     });
     let raw_displacement = instruction.memory_displacement32();
+    let wide_address = schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION;
     let (address_bits, displacement, absolute) = match base.as_ref().or(index.as_ref()) {
         Some(register) if register.bits == 16 => (16, i64::from(raw_displacement as i16), None),
+        Some(register) if register.bits == 32 && wide_address => {
+            (32, i64::from(raw_displacement as i32), None)
+        }
         Some(_) => return None,
         None => match instruction.memory_displ_size() {
             2 => (16, 0, Some(u64::from(raw_displacement as u16))),
+            4 if wide_address => (32, 0, Some(u64::from(raw_displacement as u32))),
             _ => return None,
         },
     };

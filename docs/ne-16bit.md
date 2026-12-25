@@ -118,10 +118,12 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 70 and
-semantic profile 94, adding zero-filled segment-tail instruction recovery and
-single-write register-form `XCHG` between same-root byte aliases on top of
-the profile-92 semantics: recovered stack arguments on NE calls, 32-bit
+`cs_base` from the stack. New NE decompilations use IR schema 71 and
+semantic profile 95, adding wider 32-bit operand/address forms, 386 bit
+tests, `fs`/`gs` and far-pointer loads, and named x87 and protected-mode
+boundaries on top of the profile-94 semantics: zero-filled segment-tail
+instruction recovery, single-write register-form `XCHG` between same-root
+byte aliases, and the profile-92 semantics: recovered stack arguments on NE calls, 32-bit
 operand-size forms (32-bit register slices, dword `push`/`pop`, 32-bit string
 operations, `0x66` near branches and calls, `wait`), unrelocated immediate
 far transfers, and bounded `ins`/`outs` port boundaries (below), on top of
@@ -129,8 +131,8 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v202 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 94 under it. The
+A sweep of an NE module plans the v203 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 95 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -309,6 +311,32 @@ invalid byte sequences (such as `f0 f1`, `fe df`, `fe ff` and `ff ff`, which
 stay invalid with zero bytes appended) remain opaque. Earlier profiles keep
 their saved text.
 
+### Wider operand forms and named 386 boundaries (profile 95)
+
+Profile 95 / IR schema 71 removes the generic `instruction or operand form is
+not modeled` boundary for most 16-bit NE code:
+
+- **32-bit operand and address sizes.** `0x66` operand-size and `0x67`
+  address-size prefixes now lift through the same `mov`, `lea`, `push`/`pop`,
+  binary/rotate/shift/double-shift and multiply/divide paths as their 16-bit
+  forms, with 32-bit low register slices sharing the `ax`..`di` roots and
+  32-bit effective addresses. `call dword ptr` / `jmp dword ptr` and
+  `jcxz`/`jecxz` control flow lift exactly, `repne` on non-compare string
+  instructions repeats on `cx` like `rep`, and `f3 f4` (`pause`) is a no-op.
+- **386 bit tests.** `bt`, `bts`, `btr` and `btc` lift to `X86BitTest` with
+  the carry flag and optional bit update.
+- **Segment and far-pointer loads.** `fs`/`gs` join `ds`/`es`/`ss` in the
+  register slice and segment-base model, `les`/`lds`/`lgs`/`lfs` lift their
+  16- and 32-bit far pointers, and `pushad`/`popad`/`pushfd`/`popfd` adjust
+  `sp` exactly with a bounded register/flags boundary.
+- **Named boundaries.** x87 floating-point instructions, protected-mode
+  descriptor/privilege instructions (`lar`, `lsl`, `verr`, `verw`, `bound`,
+  `arpl`), SSE vector instructions, `hlt`, `salc`, `sysexit` and memory shifts
+  by `CL` become `BoundedOpaque` boundaries with a specific reason and exact
+  register/flag/memory clobber sets instead of whole-state opaque instructions.
+
+Earlier profiles keep their saved text.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -368,8 +396,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v202), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-94 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v203), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-95 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1903,11 +1903,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -2136,15 +2136,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
@@ -2480,3 +2480,4 @@ fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
         "{listing}"
     );
 }
+

@@ -390,6 +390,31 @@ impl Machine {
                 after.flags =
                     self.flag_rule(*rule, *op, self.value(left), self.value(right), *bits);
             }
+            Effect::X86BitTest {
+                target,
+                index,
+                update,
+                bits,
+            } => {
+                let value = self.read(target);
+                let position = self.value(index) % u64::from(*bits);
+                let old = (value >> position) & 1 == 1;
+                after.flags = Flags {
+                    cf: Some(old),
+                    ..self.flags.clone()
+                };
+                let new = match update {
+                    None => value,
+                    Some(X86BitUpdate::Set) => value | (1 << position),
+                    Some(X86BitUpdate::Reset) => value & !(1 << position),
+                    Some(X86BitUpdate::Complement) => value ^ (1 << position),
+                };
+                if update.is_some() {
+                    let zero_upper = matches!(target, Location::Register { slice }
+                        if slice.bits == 32 && slice.low_bit == 0);
+                    self.write(after, target, new & mask(*bits), zero_upper);
+                }
+            }
             Effect::X86FlagUpdate { flag, update } => {
                 let target = match flag {
                     X86Flag::Carry => &mut after.flags.cf,

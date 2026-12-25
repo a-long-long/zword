@@ -2847,8 +2847,7 @@ impl Machine {
             effect,
             FlagsValue {
                 cf: old,
-                zf: self.flags.zf,
-                ..FlagsValue::default()
+                ..self.flags.clone()
             },
         );
         if let Some(update) = update {

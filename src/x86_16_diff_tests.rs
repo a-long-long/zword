@@ -546,3 +546,80 @@ fn zero_filled_tail_completes_truncated_returns_from_schema_70() {
         );
     }
 }
+
+#[test]
+fn wide_operand_forms_match_differential_evaluators_from_schema_71() {
+    use crate::ir::{
+        X86_16_WIDE_FORMS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    };
+    for hex in [
+        "0fa3d0",   // bt ax, dx
+        "0fabc3",   // bts bx, ax
+        "0fb3cb",   // btr bx, cx
+        "0fbbd3",   // btc bx, dx
+        "0fbae307", // bt bx, 7
+        "660fb7c3", // movzx eax, bx
+        "660fbfc3", // movsx eax, bx
+    ] {
+        compare(hex, X86_16_WIDE_FORMS_IR_SCHEMA_VERSION);
+    }
+    for hex in [
+        "66c1c004", // rol eax, 4
+        "66f7e3",   // mul ebx
+        "66d1e0",   // shl eax, 1
+        "66d3e8",   // shr eax, cl
+    ] {
+        compare(hex, X86_16_WIDE_FORMS_IR_SCHEMA_VERSION);
+    }
+    // 32-bit addressing (0x67) lifts to an exact 32-bit effective address.
+    let previous = X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION;
+    for hex in ["678b4504", "678d4510", "6667c7042401020304"] {
+        assert_eq!(lift(hex, previous).status, LiftStatus::Opaque, "{hex}");
+        assert_eq!(
+            lift(hex, X86_16_WIDE_FORMS_IR_SCHEMA_VERSION).status,
+            LiftStatus::Exact,
+            "{hex}"
+        );
+    }
+}
+
+#[test]
+fn wide_forms_boundaries_are_named_and_version_gated() {
+    use crate::ir::{
+        X86_16_WIDE_FORMS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    };
+    let schema = X86_16_WIDE_FORMS_IR_SCHEMA_VERSION;
+    let previous = X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION;
+    // x87 and protected-mode instructions become named bounded boundaries
+    // from schema 71, while earlier schemas keep the generic opaque text.
+    for (hex, needle) in [
+        ("d9e8", "x87 floating-point stack"),
+        ("d9e0", "x87 floating-point stack"),
+        ("0f02c1", "protected-mode descriptor"),
+        ("0f00e0", "protected-mode descriptor"),
+        ("f4", "hlt halts the processor"),
+    ] {
+        assert_eq!(lift(hex, previous).status, LiftStatus::Opaque, "{hex}");
+        let ir = lift(hex, schema);
+        assert_eq!(ir.status, LiftStatus::Partial, "{hex}");
+        assert!(
+            matches!(
+                ir.effects.as_slice(),
+                [Effect::BoundedOpaque { reason, .. }] if reason.contains(needle)
+            ),
+            "{hex}: {:?}",
+            ir.effects
+        );
+    }
+    // PAUSE (F3 F4) is an exact no-op from schema 71.
+    assert_eq!(lift("f3f4", previous).status, LiftStatus::Opaque);
+    assert_eq!(lift("f3f4", schema).effects.as_slice(), [Effect::Nop]);
+    // REPNE MOVS repeats on CX like REP MOVS from schema 71.
+    assert_eq!(lift("f2a5", previous).status, LiftStatus::Opaque);
+    let repne = lift("f2a5", schema);
+    assert_eq!(repne.status, LiftStatus::Exact);
+    assert!(matches!(
+        repne.effects.as_slice(),
+        [Effect::X86String { repeat: crate::ir::X86Repeat::Count, .. }]
+    ));
+}

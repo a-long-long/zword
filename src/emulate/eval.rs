@@ -969,10 +969,6 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let bit = (old >> index) & 1 == 1;
                 let mut flags = self.machine.flags;
                 flags.cf = Some(bit);
-                flags.of = None;
-                flags.sf = None;
-                flags.af = None;
-                flags.pf = None;
                 if let Some(update) = update {
                     let new = match update {
                         X86BitUpdate::Set => old | (1 << index),

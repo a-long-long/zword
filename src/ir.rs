@@ -184,6 +184,11 @@ pub(crate) const X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION: u32 = 69;
 /// `jmp far ptr16:16` there decode instead of becoming opaque. Every other
 /// architecture lifts as under schema 69.
 pub(crate) const X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION: u32 = 70;
+/// NE decompilations lift wider 32-bit operand/address forms, 386 bit tests,
+/// segment-register and far-pointer loads, and name x87 and protected-mode
+/// boundaries instead of leaving them as generic opaque instructions. Every
+/// other architecture lifts as under schema 70.
+pub(crate) const X86_16_WIDE_FORMS_IR_SCHEMA_VERSION: u32 = 71;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -254,6 +259,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
             | X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
             | X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+            | X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     )
 }
 
