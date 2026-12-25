@@ -43,36 +43,36 @@ Both are WinWorld archives. The 3.1 disks hold the setup files in the SZDD form 
 
 It includes `WINFILE.EXE`, the Paintbrush pair `PBRUSH.EXE`/`PBRUSH.DLL`, `USER.EX`, `GDI.EX`, `SHELL.DLL`, `COMMDLG.DLL`, `MMSYSTEM.DLL`, `DDEML.DLL` and `TOOLHELP.DLL`. Neither release ships `KERNEL32.DLL` or `MSPAINT.DLL`: those are 32-bit Windows 95 DLLs. The 16-bit equivalents are `KRNL286.EX`, `KRNL386.EX`, `USER.EX` and `GDI.EX` for the system, and Paintbrush for the paint program.
 
-**Run.** Zword at commit `b4cfe2a` (before), `15f5838` (after) and `c49b411` (current), `zword inspect`, `zword sweep-prepare`, `zword sweep-run --all` and `zword sweep-export` per module, each over its own store. The `c49b411` run used `zword 0.2.3 (commit c49b41134b1c, aarch64-unknown-linux-gnu)` with the current `scripts/partial-reasons.py` (which counts native `__opaque` reasons and `// assumes:` headers).
+**Run.** Zword at commit `b4cfe2a` (before), `15f5838` (after) and `c49b411`, plus the working tree at profiles 93 and 94 (IR schemas 69 and 70), `zword inspect`, `zword sweep-prepare`, `zword sweep-run --all` and `zword sweep-export` per module, each over its own store. The `c49b411` and working-tree runs used `zword 0.2.3 (aarch64-unknown-linux-gnu)` with the current `scripts/partial-reasons.py` (which counts native `__opaque` reasons and `// assumes:` headers).
 
-**Result.** Before: 12,485 sweep candidates over 488 modules, 639 `complete` (5.1%), 11,846 `partial` (94.9%), 0 `failed`, 0 `unsupported`. The Windows 3.1 corpus yields 5,825 candidates (323 complete) and the Windows for Workgroups 3.11 corpus 6,660 (316 complete). After: 32,224 candidates, 2,434 `complete` (7.6%), 29,790 `partial` (92.4%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (1,211 complete) and the Windows for Workgroups 3.11 corpus 17,108 (1,223 complete). Current (`c49b411`): 32,224 candidates, 7,599 `complete` (23.6%), 24,625 `partial` (76.4%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (3,565 complete) and the Windows for Workgroups 3.11 corpus 17,108 (4,034 complete). 122 modules produced no candidate in every run, 120 of them font resources with no code. The candidate totals are unchanged from `15f5838`, so the discovery seeds are identical and the 5,165 additional `complete` functions come from newly modeled 16-bit semantics rather than more code reached.
+**Result.** Before: 12,485 sweep candidates over 488 modules, 639 `complete` (5.1%), 11,846 `partial` (94.9%), 0 `failed`, 0 `unsupported`. The Windows 3.1 corpus yields 5,825 candidates (323 complete) and the Windows for Workgroups 3.11 corpus 6,660 (316 complete). After: 32,224 candidates, 2,434 `complete` (7.6%), 29,790 `partial` (92.4%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (1,211 complete) and the Windows for Workgroups 3.11 corpus 17,108 (1,223 complete). At `c49b411`: 32,224 candidates, 7,599 `complete` (23.6%), 24,625 `partial` (76.4%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (3,565 complete) and the Windows for Workgroups 3.11 corpus 17,108 (4,034 complete). Profile 93: 32,224 candidates, 7,753 `complete` (24.06%), 24,471 `partial` (75.94%), 0 `failed`, 0 `unsupported` — the Windows 3.1 corpus 15,116 (3,642 complete) and the Windows for Workgroups 3.11 corpus 17,108 (4,111 complete). Current (profile 94): 32,224 candidates, 7,753 `complete` (24.06%), 24,471 `partial` (75.94%), 0 `failed`, 0 `unsupported` — the same per-release counts; profile 94 changes which reasons the partial rows report, not the complete/partial split. 122 modules produced no candidate in every run, 120 of them font resources with no code. The candidate totals are unchanged from `15f5838`, so the discovery seeds are identical and the 5,319 additional `complete` functions come from newly modeled 16-bit semantics rather than more code reached.
 
-The two changes between the before and after runs are the two the corpus found missing: the exported entry points of the entry table seed discovery (the v194 plan), and the 16-bit `cx` counter of `jcxz`/`loop`/`loope`/`loopne` is lowered by the SSA instead of being refused. Between `15f5838` and `c49b411`, profiles 87–92 add the assumed and inferred 16-bit call convention, exact far returns and segment bases, the named indirect-far relocation resolution, inferred `__pascal` argument bytes on relocated imports, recovered stack arguments and the remaining common scalar and operand-size forms — which removes the two call-stack/ABI boundaries that dominated the `15f5838` census.
+The two changes between the before and after runs are the two the corpus found missing: the exported entry points of the entry table seed discovery (the v194 plan), and the 16-bit `cx` counter of `jcxz`/`loop`/`loope`/`loopne` is lowered by the SSA instead of being refused. Between `15f5838` and `c49b411`, profiles 87–92 add the assumed and inferred 16-bit call convention, exact far returns and segment bases, the named indirect-far relocation resolution, inferred `__pascal` argument bytes on relocated imports, recovered stack arguments and the remaining common scalar and operand-size forms — which removes the two call-stack/ABI boundaries that dominated the `15f5838` census. Profile 93 makes register-form `XCHG` between same-root byte aliases publish one 16-bit byte swap instead of two conflicting writes to the same root variable, which removes all 591 `conflicting writes` and turns 154 more functions `complete` (sweep v201). Profile 94 completes the trailing immediate or far pointer of an instruction at a segment's file-backed edge with the loader's zero-filled tail (`memory_size` past `file_size`), so 507 of the 551 `source bytes do not decode` boundaries decode as exact `retf imm16` / `retn imm16` / `jmp far ptr16:16`; the 44 that remain are genuinely invalid byte sequences (`f0 f1`, `fe df`, `fe ff`, `ff ff`), and 88 later instructions are reached and named as unmodeled forms (sweep v202).
 
 **Census.** The per-function reasons over the partial rows:
 
-| Reason | Before | After | Current (`c49b411`) |
-| --- | --- | --- | --- |
-| `16-bit call stack and ABI effects are not modeled` | 24,294 | 62,479 | 0 |
-| `16-bit far call stack and ABI effects are not modeled` | 369 | 957 | 0 |
-| `malformed effect` | 960 | 0 | 0 |
-| `far call or jump target is not modeled for 16-bit x86` | 0 | 74 | 0 |
-| `instruction or operand form is not modeled for 16-bit x86` | — | — | 4,870 |
-| `out dx, ax writes an I/O port; device effects are not modeled` | — | — | 1,866 |
-| `out dx, al writes an I/O port; device effects are not modeled` | — | — | 1,343 |
-| `int 0x21 enters a handler; its register, flag and memory effects are not modeled` | 543 | 666 | 1,039 |
-| `pushf stores FLAGS on the stack; 16-bit interrupt and flags state is not modeled` | — | — | 798 |
-| `conflicting writes` | — | — | 591 |
-| `source bytes do not decode to the recorded 16-bit instruction` | 200 | 391 | 551 |
-| `in al, dx reads an I/O port; the port value is not modeled` | — | — | 529 |
-| `sti sets IF; 16-bit interrupt and flags state is not modeled` | — | — | 447 |
-| `cli clears IF; 16-bit interrupt and flags state is not modeled` | — | — | 368 |
-| `popf loads FLAGS from the stack; 16-bit interrupt and flags state is not modeled` | — | — | 345 |
-| `in ax, dx reads an I/O port; the port value is not modeled` | — | — | 183 |
-| `int 0x2f enters a handler; its register, flag and memory effects are not modeled` | 47 | 69 | 151 |
-| `int 0x31 enters a handler; its register, flag and memory effects are not modeled` | — | — | 121 |
-| `control flow form is not modeled for 16-bit x86` | 40 | 52 | 22 |
+| Reason | Before | After | `c49b411` | Profile 93 | Current (profile 94) |
+| --- | --- | --- | --- | --- | --- |
+| `16-bit call stack and ABI effects are not modeled` | 24,294 | 62,479 | 0 | 0 | 0 |
+| `16-bit far call stack and ABI effects are not modeled` | 369 | 957 | 0 | 0 | 0 |
+| `malformed effect` | 960 | 0 | 0 | 0 | 0 |
+| `far call or jump target is not modeled for 16-bit x86` | 0 | 74 | 0 | 0 | 0 |
+| `instruction or operand form is not modeled for 16-bit x86` | — | — | 4,870 | 4,870 | 4,958 |
+| `out dx, ax writes an I/O port; device effects are not modeled` | — | — | 1,866 | 1,866 | 1,866 |
+| `out dx, al writes an I/O port; device effects are not modeled` | — | — | 1,343 | 1,343 | 1,343 |
+| `int 0x21 enters a handler; its register, flag and memory effects are not modeled` | 543 | 666 | 1,039 | 1,039 | 1,039 |
+| `pushf stores FLAGS on the stack; 16-bit interrupt and flags state is not modeled` | — | — | 798 | 798 | 798 |
+| `conflicting writes` | — | — | 591 | 0 | 0 |
+| `source bytes do not decode to the recorded 16-bit instruction` | 200 | 391 | 551 | 551 | 44 |
+| `in al, dx reads an I/O port; the port value is not modeled` | — | — | 529 | 529 | 529 |
+| `sti sets IF; 16-bit interrupt and flags state is not modeled` | — | — | 447 | 447 | 447 |
+| `cli clears IF; 16-bit interrupt and flags state is not modeled` | — | — | 368 | 368 | 368 |
+| `popf loads FLAGS from the stack; 16-bit interrupt and flags state is not modeled` | — | — | 345 | 345 | 345 |
+| `in ax, dx reads an I/O port; the port value is not modeled` | — | — | 183 | 183 | 183 |
+| `int 0x2f enters a handler; its register, flag and memory effects are not modeled` | 47 | 69 | 151 | 151 | 151 |
+| `int 0x31 enters a handler; its register, flag and memory effects are not modeled` | — | — | 121 | 121 | 121 |
+| `control flow form is not modeled for 16-bit x86` | 40 | 52 | 22 | 22 | 22 |
 
 `malformed effect` was an internal SSA failure — the 16-bit count branch was refused because the counter was not the 64-bit `rcx` — and is now zero. In the `15f5838` run the other reasons grew with the 2.6 times more code the export seeds reach, and the far-transfer reasons appeared as newly reached code made such transfers. In the `c49b411` run the two call-stack/ABI boundaries are gone (62,479 + 957 → 0), so the remaining partial functions are bounded by explicit device, interrupt, flags and unmodeled-operand effects; `int 0x21` and `source bytes do not decode` rise because functions that previously stopped at the call boundary now reach those effects. A `—` means that reason was not broken out in the earlier census, not that its count was measured as zero.
 
-The index-level reasons, counted once per module with code, are unchanged from `15f5838`: `warning` (770 over the Windows 3.1 corpus; 794 over 3.11) and `unreached_executable_bytes` (181 over 3.1; 183 over 3.11), with `symbol_tables_partial` on two modules per release. The `c49b411` counts now name the next work: unmodeled 16-bit operand forms, port I/O, interrupts and FLAGS state, plus `conflicting writes`, rather than the call-stack and ABI effects that dominated `15f5838`.
+The index-level reasons, counted once per module with code, are unchanged from `15f5838`: `warning` (770 over the Windows 3.1 corpus; 794 over 3.11) and `unreached_executable_bytes` (181 over 3.1; 183 over 3.11), with `symbol_tables_partial` on two modules per release. The current counts name the next work: unmodeled 16-bit operand forms, port I/O, interrupts and FLAGS state, rather than the call-stack and ABI effects that dominated `15f5838`, the `conflicting writes` that `c49b411` left, or the truncated segment-tail instructions that profile 93 left.

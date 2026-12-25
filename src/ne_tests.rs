@@ -638,11 +638,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -896,7 +896,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
     let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -1903,11 +1903,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
@@ -2136,15 +2136,15 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+        crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
-        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
     );
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
@@ -2157,6 +2157,115 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
             instruction.effects
         );
     }
+}
+
+/// Same-root 8-bit `xchg` aliases (`xchg al,ah`, `xchg bl,bh`) publish one
+/// 16-bit byte swap, so the SSA builder must not downgrade the instruction
+/// for writing the same variable twice.
+#[test]
+fn same_root_byte_xchg_does_not_conflict_in_ssa() {
+    let mut one = vec![
+        0x86, 0xc4, // xchg al, ah
+        0x86, 0xdf, // xchg bl, bh
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let file = module(&[code(&one, Vec::new())], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(ir.opaque_count, 0);
+    let ssa = crate::ssa::build_ssa(&ir);
+    assert!(
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites),
+        "{:?}",
+        ssa.issues
+    );
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("conflicting writes"), "{listing}");
+    // Schema 68 keeps the saved text of earlier profiles, where the same
+    // instruction downgraded on two writes to the same root variable.
+    let earlier = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        crate::ssa::build_ssa(&earlier)
+            .issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
+    );
+}
+
+/// The NE loader zero-fills a segment from `file_size` to `memory_size`,
+/// while code reads stop at the file-backed bytes. A `retf imm16` at that
+/// edge loses its high immediate byte, and schema 70 completes it with the
+/// loader's zero byte.
+#[test]
+fn zero_filled_segment_tail_completes_truncated_return() {
+    let mut one = vec![
+        0x55, // push bp
+        0x8b, 0xec, // mov bp, sp
+        0x5d, // pop bp
+        0xca, 0x04, // retf 4; high immediate byte in the zero-filled tail
+    ];
+    let mut seg = code(&one, Vec::new());
+    seg.memory_size = one.len() as u16 + 2;
+    let file = module(&[seg], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let tail = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|insn| insn.address == 0x1_0004)
+        .expect("the segment-tail instruction");
+    assert_eq!(tail.flow.as_str(), "invalid");
+    assert_eq!(tail.bytes.as_str(), "ca04");
+    fn tail_insn(ir: &crate::ir::FunctionIr) -> &crate::ir::InstructionIr {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|insn| insn.address == 0x1_0004)
+            .expect("the segment-tail instruction is lifted")
+    }
+    // Schema 69 keeps the opaque "source bytes do not decode" text.
+    let earlier = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(tail_insn(&earlier).status, crate::ir::LiftStatus::Opaque);
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(tail_insn(&ir).status, crate::ir::LiftStatus::Exact);
+    assert!(
+        tail_insn(&ir)
+            .effects
+            .contains(&Effect::Return { stack_pop_bytes: 4 })
+    );
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("source bytes do not decode"), "{listing}");
 }
 
 /// `mov bx, 0x0004` followed by harmless instructions before `call far [bx]`:

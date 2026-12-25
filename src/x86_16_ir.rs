@@ -17,6 +17,7 @@ use super::{
     X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
     CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
     X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
     binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
     unsupported, x86_core,
 };
@@ -47,6 +48,10 @@ fn call_effects(target: ControlTarget, schema_version: u32, far: bool) -> Vec<Ef
     }
 }
 
+/// Most zero-filled bytes a NE segment's tail can lend to one truncated
+/// instruction (`retf`/`retn imm16` needs 1, `jmp far ptr16:16` needs 2).
+const MAX_ZERO_FILLED_TAIL: usize = 4;
+
 pub(crate) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -58,14 +63,35 @@ pub(crate) fn lift_record(record: &InstructionRecord, schema_version: u32) -> In
             "source byte length does not match instruction record",
         );
     }
-    let instruction =
-        Decoder::with_ip(16, &bytes[..length], record.address, DecoderOptions::NONE).decode();
-    if instruction.is_invalid() || instruction.len() != length {
-        return opaque(
-            record,
-            "source bytes do not decode to the recorded 16-bit instruction",
-        );
-    }
+    let raw = Decoder::with_ip(16, &bytes[..length], record.address, DecoderOptions::NONE).decode();
+    let instruction = if raw.is_invalid() || raw.len() != length {
+        // The NE loader zero-fills a segment from `file_size` to
+        // `memory_size`, while code reads stop at the file-backed bytes. An
+        // instruction at that edge loses the trailing immediate or far
+        // pointer bytes (typically `retf imm16`, `retn imm16` or `jmp far
+        // ptr16:16`) and the analysis records it as `invalid`. From schema 70,
+        // let those trailing zero bytes complete the instruction, accepting
+        // the result only when one valid instruction consumes them.
+        let padded = (schema_version >= X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+            && record.flow.as_str() == "invalid")
+            .then(|| Decoder::with_ip(16, &bytes, record.address, DecoderOptions::NONE).decode())
+            .filter(|decoded| {
+                !decoded.is_invalid()
+                    && decoded.len() > length
+                    && decoded.len() - length <= MAX_ZERO_FILLED_TAIL
+            });
+        match padded {
+            Some(decoded) => decoded,
+            None => {
+                return opaque(
+                    record,
+                    "source bytes do not decode to the recorded 16-bit instruction",
+                );
+            }
+        }
+    } else {
+        raw
+    };
     let (status, effects) = lift(record, &instruction, schema_version);
     let effects = model_segment_base_writes(effects, schema_version);
     InstructionIr {
@@ -790,7 +816,20 @@ fn lift_extended(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     use Mnemonic::*;
     match instruction.mnemonic() {
-        Xchg => lift_xchg_memory(operands),
+        Xchg if operands.schema_version < X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION => {
+            lift_xchg_memory(operands)
+        }
+        // From schema 69, the register form (including same-root byte aliases
+        // like `xchg al, ah`) falls through to `lift_xchg` /
+        // `exchange_registers`, which publishes one 16-bit `ByteSwap` write
+        // instead of two writes to the same root variable. Take only the
+        // implicitly locked memory form here so the two paths never disagree.
+        Xchg
+            if operands.instruction.op0_kind() == OpKind::Memory
+                || operands.instruction.op1_kind() == OpKind::Memory =>
+        {
+            lift_xchg_memory(operands)
+        }
         Shld | Shrd => lift_double_shift(operands),
         Pusha => Some(vec![Effect::X86StackAll { pop: false }]),
         Popa => Some(vec![Effect::X86StackAll { pop: true }]),

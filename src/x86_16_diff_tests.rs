@@ -31,13 +31,17 @@ const MEM_START: u64 = 0;
 const MEM_END: u64 = 0x1_0000;
 
 fn lift(hex: &str, schema: u32) -> InstructionIr {
+    lift_with_flow(hex, schema, Default::default())
+}
+
+fn lift_with_flow(hex: &str, schema: u32, flow: crate::analysis::Flow) -> InstructionIr {
     let bytes = RecordBytes::from_hex(&hex.to_owned()).unwrap();
     let record = InstructionRecord {
         address: ADDRESS,
         size: (bytes.as_str().len() / 2) as u32,
         bytes,
         text: String::new(),
-        flow: Default::default(),
+        flow,
         successors: smallvec::SmallVec::new(),
         jump_table: None,
         go_call: None,
@@ -45,7 +49,11 @@ fn lift(hex: &str, schema: u32) -> InstructionIr {
         pe_import: None,
         xbe_kernel_import: None,
     };
-    let ir = x86_16_ir::lift_record(&record, schema);
+    x86_16_ir::lift_record(&record, schema)
+}
+
+fn lift_exact(hex: &str, schema: u32) -> InstructionIr {
+    let ir = lift(hex, schema);
     assert_eq!(ir.status, LiftStatus::Exact, "{hex} (schema {schema}): {:?}", ir.effects);
     ir
 }
@@ -215,7 +223,7 @@ fn run_and_compare(label: &str, schema: u32, groups: Vec<Vec<Effect>>) {
 }
 
 fn compare(hex: &str, schema: u32) {
-    let lifted = lift(hex, schema);
+    let lifted = lift_exact(hex, schema);
     run_and_compare(hex, schema, vec![lifted.effects]);
 }
 
@@ -479,7 +487,9 @@ fn differential_evaluators_agree_on_sixteen_bit_flag_updates_and_count_branches(
 
 #[test]
 fn differential_evaluators_agree_on_extended_sixteen_bit_scalar_instructions() {
-    use crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION;
+    use crate::ir::{
+        X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION, X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    };
     for hex in [
         "87c3",     // xchg bx, ax
         "8607",     // xchg [bx], al (implicitly locked)
@@ -501,5 +511,38 @@ fn differential_evaluators_agree_on_extended_sixteen_bit_scalar_instructions() {
         "d507",     // aad 7
     ] {
         compare(hex, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION);
+    }
+    // Same-root byte aliases publish one 16-bit ByteSwap from schema 69.
+    for hex in ["86c4", "86e0", "86df", "86cd"] {
+        compare(hex, X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION);
+    }
+}
+
+#[test]
+fn zero_filled_tail_completes_truncated_returns_from_schema_70() {
+    use crate::ir::{
+        X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    };
+    let invalid = crate::analysis::Flow::from_static("invalid");
+    for (hex, pop) in [("ca04", 4), ("ca06", 6), ("c208", 8), ("c20c", 12)] {
+        let opaque = lift_with_flow(
+            hex,
+            X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+            invalid.clone(),
+        );
+        assert_eq!(opaque.status, LiftStatus::Opaque, "{hex}");
+        let lifted = lift_with_flow(
+            hex,
+            X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+            invalid.clone(),
+        );
+        assert_eq!(lifted.status, LiftStatus::Exact, "{hex}");
+        assert!(
+            lifted
+                .effects
+                .contains(&Effect::Return { stack_pop_bytes: pop }),
+            "{hex}: {:?}",
+            lifted.effects
+        );
     }
 }

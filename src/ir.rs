@@ -174,6 +174,16 @@ pub(crate) const X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION: u32 = 67;
 /// remaining 32-bit stack pushes and operand-size-prefixed branches. Every
 /// other architecture lifts as under schema 67.
 pub(crate) const X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION: u32 = 68;
+/// NE register-form `XCHG` between same-root byte aliases (`xchg al, ah`)
+/// publishes one 16-bit `ByteSwap` write instead of two conflicting writes to
+/// the same root variable. Every other architecture lifts as under schema 68.
+pub(crate) const X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION: u32 = 69;
+/// NE instructions at the end of a segment's file-backed bytes use the
+/// loader's zero-filled tail (`memory_size` past `file_size`) for immediates
+/// and far pointers that the file truncates, so `retf imm16`/`retn imm16` and
+/// `jmp far ptr16:16` there decode instead of becoming opaque. Every other
+/// architecture lifts as under schema 69.
+pub(crate) const X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION: u32 = 70;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -242,6 +252,8 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
             | X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
             | X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+            | X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
+            | X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
     )
 }
 

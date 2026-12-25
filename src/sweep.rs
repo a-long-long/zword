@@ -833,6 +833,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
             | NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
             | NE_STACK_ARGUMENTS_SWEEP_PROFILE
+            | NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+            | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
             | RAW_ARM32_TABLES_SWEEP_PROFILE
             | ARM32_ELF_CORE_SWEEP_PROFILE
@@ -1173,6 +1175,8 @@ impl Manifest {
                     | NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
                     | NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
                     | NE_STACK_ARGUMENTS_SWEEP_PROFILE
+                    | NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+                    | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
                     | RAW_ARM32_TABLES_SWEEP_PROFILE
                     | ARM32_ELF_CORE_SWEEP_PROFILE
@@ -1462,12 +1466,24 @@ const NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE: &str =
 const NE_SEGMENT_BASE_SSA_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v199");
 
-/// Sweep v200: new plans for a 16-bit NE module carry this name. The plan
-/// pins NE stack argument recovery and the lifted 32-bit stack pushes and
+/// Sweep v200: the plan of a 16-bit NE module made before v201. It pins NE
+/// stack argument recovery and the lifted 32-bit stack pushes and
 /// operand-size-prefixed branches (semantic profile 92, IR schema 68).
 /// Discovery keeps the v194 export and far-pointer seeds.
 const NE_STACK_ARGUMENTS_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v200");
+
+/// Sweep v201: the plan of a 16-bit NE module made before v202. It pins
+/// single-write same-root byte `XCHG` (semantic profile 93, IR schema 69).
+/// Discovery keeps the v194 export and far-pointer seeds.
+const NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v201");
+
+/// Sweep v202: new plans for a 16-bit NE module carry this name. The plan
+/// pins zero-filled segment-tail instruction recovery (semantic profile 94,
+/// IR schema 70). Discovery keeps the v194 export and far-pointer seeds.
+const NE_ZERO_FILLED_TAIL_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v202");
 
 /// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
 /// seeds the internal targets of relocated far pointers
@@ -1513,6 +1529,8 @@ fn with_ne_export_discovery(mut key: ProfileKey) -> ProfileKey {
         || key.name == NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
         || key.name == NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
         || key.name == NE_STACK_ARGUMENTS_SWEEP_PROFILE
+        || key.name == NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+        || key.name == NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
     {
         key.discovery = Some(NE_EXPORT_SWEEP_PROFILE.to_owned());
     }
@@ -2039,7 +2057,7 @@ impl SnapshotCpu {
 /// pointers; the semantics are the NE 16-bit calling convention of the
 /// one-function commands.
 fn ne_sweep_key(cpu: SnapshotCpu) -> ProfileKey {
-    cpu.newest_key(NE_STACK_ARGUMENTS_SWEEP_PROFILE)
+    cpu.newest_key(NE_ZERO_FILLED_TAIL_SWEEP_PROFILE)
 }
 
 /// The key of a plan for a 16-bit NE module made before v194: the far-call
@@ -3882,6 +3900,12 @@ fn profile(name: &str) -> ProfileKey {
         NE_STACK_ARGUMENTS_SWEEP_PROFILE => {
             crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
         }
+        NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE => {
+            crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
+        }
+        NE_ZERO_FILLED_TAIL_SWEEP_PROFILE => {
+            crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+        }
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -4057,6 +4081,8 @@ fn profile(name: &str) -> ProfileKey {
         }
         NE_SEGMENT_BASE_SSA_SWEEP_PROFILE => semantic_profiles::x86_16_segment_base_ssa(),
         NE_STACK_ARGUMENTS_SWEEP_PROFILE => semantic_profiles::x86_16_stack_arguments(),
+        NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE => semantic_profiles::x86_16_xchg_byte_alias(),
+        NE_ZERO_FILLED_TAIL_SWEEP_PROFILE => semantic_profiles::x86_16_zero_filled_tail(),
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -4131,6 +4157,8 @@ fn profile(name: &str) -> ProfileKey {
                 | NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
                 | NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
                 | NE_STACK_ARGUMENTS_SWEEP_PROFILE
+                | NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+                | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                 | PE_X64_FH4_THROW_SWEEP_PROFILE
@@ -4728,6 +4756,8 @@ fn prepare_earlier_sweep_without_snapshot(
                 || name == NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
                 || name == NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
                 || name == NE_STACK_ARGUMENTS_SWEEP_PROFILE
+                || name == NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+                || name == NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
             {
                 ne_sweep_key(cpu)
             } else {
@@ -4989,7 +5019,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
         // the NE segment-base semantics of the one-function commands, and
         // its discovery seeds the entry points the module exports.
         if matches!(crate::ne::probe(&mut file), Ok(Some(_))) {
-            return ordinary(NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+            return ordinary(NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
         }
         return match snapshot_pe32_plus_machine(&mut file) {
             // Every x64 image plans v185, whatever its exception
@@ -5119,6 +5149,8 @@ fn verified_snapshot_sweep_profile(
                 || name == NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
                 || name == NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
                 || name == NE_STACK_ARGUMENTS_SWEEP_PROFILE
+                || name == NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+                || name == NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
             {
         ne_sweep_key(cpu)
     } else {
@@ -10115,7 +10147,7 @@ user-definitions
         fs::write(&path, crate::ne::tests::entry_module()).unwrap();
         let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
-        assert_eq!(key.name, NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
         assert!(verified_image.is_none());
         // A plan made before v194 keeps the far-call marker of v190 and its
         // own name, so its candidates stay.
@@ -10134,8 +10166,22 @@ user-definitions
         fs::write(&path, &file).unwrap();
         let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
         assert!(verified_image.is_none());
-        assert_eq!(key.name, NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
+        // The v201 plan keeps its own name, IR schema and semantic profile.
+        let v201 = super::profile(NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
+        assert_eq!(v201.name, NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
+        assert_eq!(
+            super::semantic_profile_of(Some(&v201)).ir_schema,
+            crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
+        );
+        // The v200 plan keeps its own name, IR schema and semantic profile.
+        let v200 = super::profile(NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        assert_eq!(v200.name, NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        assert_eq!(
+            super::semantic_profile_of(Some(&v200)).ir_schema,
+            crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        );
         // The v198 plan keeps its own name, IR schema and semantic profile.
         let v198 = super::profile(NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
         assert_eq!(v198.name, NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
@@ -10155,11 +10201,11 @@ user-definitions
         let semantic = super::semantic_profile_of(Some(&key));
         assert_eq!(
             semantic.ir_schema,
-            crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+            crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
         );
         assert_eq!(
             crate::decompile::profile::base_profile_id(semantic.id),
-            crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+            crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
         );
         // The graph of a 16-bit module selects that row under the plan's
         // key, as the one-function commands do.
@@ -10177,11 +10223,11 @@ user-definitions
         let selected = facts.select(semantic, &graph);
         assert_eq!(
             crate::decompile::profile::base_profile_id(selected.id),
-            crate::decompile::profile::X86_16_STACK_ARGUMENTS_PROFILE
+            crate::decompile::profile::X86_16_ZERO_FILLED_TAIL_PROFILE
         );
         assert_eq!(
             selected.ir_schema,
-            crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+            crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
         );
         // The v70 baseline plan of the same module keeps its own sweep id:
         // a fresh sweep replaces the decompilations stored under it.
@@ -10197,7 +10243,7 @@ user-definitions
         let rendered = super::current_rendering(super::ne_sweep_key(SnapshotCpu::Other));
         assert_eq!(rendered.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
         assert!(
-            super::expression_keys(&super::profile(NE_STACK_ARGUMENTS_SWEEP_PROFILE))
+            super::expression_keys(&super::profile(NE_ZERO_FILLED_TAIL_SWEEP_PROFILE))
                 .any(|candidate| candidate == rendered)
         );
         // The plan of v193 keeps its own sweep id, so its candidates stay.

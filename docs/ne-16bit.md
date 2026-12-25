@@ -118,8 +118,10 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 68 and
-semantic profile 92, adding recovered stack arguments on NE calls, 32-bit
+`cs_base` from the stack. New NE decompilations use IR schema 70 and
+semantic profile 94, adding zero-filled segment-tail instruction recovery and
+single-write register-form `XCHG` between same-root byte aliases on top of
+the profile-92 semantics: recovered stack arguments on NE calls, 32-bit
 operand-size forms (32-bit register slices, dword `push`/`pop`, 32-bit string
 operations, `0x66` near branches and calls, `wait`), unrelocated immediate
 far transfers, and bounded `ins`/`outs` port boundaries (below), on top of
@@ -127,8 +129,8 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v200 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 92 under it. The
+A sweep of an NE module plans the v202 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 94 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
@@ -282,6 +284,31 @@ register, repeat counter and memory side, like port `in`/`out`. An immediate
 literal pointer target `(selector << 4) + offset` and defines `cs_base`, the
 same way an indirect `call far m16:16` does.
 
+### Same-root byte `XCHG` (profile 93)
+
+Profile 93 / IR schema 69 fixes the register form of `XCHG` between two byte
+aliases of the same root (`xchg al, ah`, `xchg bl, bh`, `xchg cl, ch`). From
+schema 65, `lift_extended` took every `XCHG` through the memory-form lowering,
+which published two writes to the same 16-bit root variable; the SSA builder
+downgraded those instructions with `conflicting writes`. Profile 93 takes only
+the implicitly locked memory form there and lets register-form `XCHG` fall
+through to `exchange_registers`, which publishes one 16-bit `ByteSwap` write.
+Earlier profiles keep their saved text.
+
+### Zero-filled segment tail (profile 94)
+
+The NE loader zero-fills each segment from its file length to its memory
+size, while code reads stop at the file-backed bytes. An instruction that
+straddles that edge — typically `retf imm16` / `retn imm16` (`ca iw` / `c2 iw`)
+or `jmp far ptr16:16` (`ea`) — loses its trailing immediate or pointer bytes
+and the analysis records it as `invalid`. Profile 94 / IR schema 70 completes
+such a truncated record with the loader's zero bytes when one valid 16-bit
+instruction consumes them, so `ca 06` at a segment's end lifts as an exact
+`retf 6` instead of an opaque `source bytes do not decode` boundary. Genuinely
+invalid byte sequences (such as `f0 f1`, `fe df`, `fe ff` and `ff ff`, which
+stay invalid with zero bytes appended) remain opaque. Earlier profiles keep
+their saved text.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -309,8 +336,8 @@ string operations, x87, 32-bit addressing forms, and the remaining legacy
 scalar instructions not listed above (`bt`/`bts`/`btr`/`btc`, `lsl`, `verr`/
 `verw`, `bound`, `arpl`, 32-bit indirect calls, and shifts of a memory
 destination by a variable count). An immediate far transfer whose inline
-pointer has no relocation record is modeled through its literal pointer under
-profile 92; earlier profiles keep it unsupported.
+pointer has no relocation record is modeled through its literal pointer from
+profile 92 onward; earlier profiles keep it unsupported.
 
 ## References
 
@@ -341,8 +368,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v200), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-92 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v202), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-94 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
