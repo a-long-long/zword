@@ -337,6 +337,8 @@ not modeled` boundary for most 16-bit NE code:
 
 Earlier profiles keep their saved text.
 
+A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the current profile 95 / IR schema 71 plans, compared with the v199 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -359,13 +361,21 @@ clears the state. No target is guessed from arbitrary register values or from
 immediate bytes, and candidate slots are ordered data segments first, then by
 ascending linear address, so overlapping 16-bit offsets resolve deterministically.
 
-Left unsupported, each as an explicit opaque effect: `repne` on non-compare
-string operations, x87, 32-bit addressing forms, and the remaining legacy
-scalar instructions not listed above (`bt`/`bts`/`btr`/`btc`, `lsl`, `verr`/
-`verw`, `bound`, `arpl`, 32-bit indirect calls, and shifts of a memory
-destination by a variable count). An immediate far transfer whose inline
-pointer has no relocation record is modeled through its literal pointer from
-profile 92 onward; earlier profiles keep it unsupported.
+From profile 95 these remaining forms are no longer generic opaque
+instructions: `repne` on non-compare string operations, 32-bit addressing
+forms, `bt`/`bts`/`btr`/`btc` and 32-bit indirect calls are lifted exactly,
+and `pushad`/`popad`/`pushfd`/`popfd` adjust `sp` exactly with a bounded
+register/flags boundary; x87, protected-mode descriptor/privilege
+instructions (`lar`/`lsl`/`verr`/`verw`/`bound`/`arpl`), SSE, `hlt`, `salc`,
+`sysexit` and memory-destination shifts by `CL` become named `BoundedOpaque`
+boundaries with their clobber sets. Port I/O (`in`/`out`/`ins`/`outs`),
+DOS interrupts (`int N`/`int3`/`into`), flag control
+(`pushf`/`popf`/`cli`/`sti`), `iret`'s flags pop and x87/descriptor state
+remain partial boundaries because the device, handler, interrupt-flag or
+descriptor state they touch is outside the IR model. An immediate far
+transfer whose inline pointer has no relocation record is modeled through
+its literal pointer from profile 92 onward; earlier profiles keep it
+unsupported.
 
 ## References
 
