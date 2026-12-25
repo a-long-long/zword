@@ -7,7 +7,7 @@ use crate::image::Image;
 const MAX_ENTRIES: u32 = 128;
 const ENTRY_BYTES: usize = 4;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpTableEvidence {
     pub encoding: String,
     pub selector: String,
@@ -103,7 +103,7 @@ pub(crate) enum PeSwitchProfile {
     Bounds,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpTableEntry {
     pub index: u32,
     pub entry_address: u64,
@@ -112,6 +112,7 @@ pub struct JumpTableEntry {
     pub target_address: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Dispatch {
     pub jump_address: u64,
     pub protected_start: u64,
@@ -184,7 +185,12 @@ pub(crate) fn infer_all(
     pe_unwind: crate::image::PeUnwindRule,
     forms: DispatchForms,
 ) -> Vec<Dispatch> {
-    if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
+    let read = match image.info.format.as_str() {
+        "elf" | "pe" => true,
+        "macho" => forms.macho,
+        _ => false,
+    };
+    if !read || image.info.architecture != "x86_64" {
         return Vec::new();
     }
     if !may_have_dispatch(graph) {
@@ -278,7 +284,7 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
-    if forms.unguarded && image.info.format == "elf" && !prospero {
+    if forms.unguarded && matches!(image.info.format.as_str(), "elf" | "macho") && !prospero {
         // Last, so that a jump any other form resolves keeps the rows it
         // proves.
         for block in &graph.blocks {
@@ -350,8 +356,12 @@ pub(crate) struct DispatchForms {
     /// wherever the base of the table is set, every row the mask admits
     /// leading to a case of the function (`unguarded::infer`, a Rust
     /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
-    /// (one-function commands, sweep v191).
+    /// (one-function commands, sweep v191), and Mach-O x86-64 from 0.2.5 on.
     pub unguarded: bool,
+    /// The tables of Mach-O x86-64 code, in every form an ELF image's are
+    /// read in: from 0.2.5 on (`analysis::reads_intel_macho_tables`). No
+    /// earlier plan reads one.
+    pub macho: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -368,9 +378,29 @@ mod remap;
 mod shifted;
 #[path = "jump_table_unguarded.rs"]
 mod unguarded;
+pub(crate) use general::{MAX_DISPATCH_INSTRUCTIONS, MAX_ENTRIES as MAX_GUARDED_ENTRIES};
 pub use reentry::ReentryGuardEvidence;
+pub(crate) use remap::rows as remapped_rows;
 #[cfg(test)]
 pub(crate) use unguarded::tests::elf_fixture as unguarded_elf_fixture;
+
+#[cfg(test)]
+#[path = "../tests/fixtures/macho_fixups/builder.rs"]
+mod macho_fixture_builder;
+#[cfg(test)]
+#[path = "jump_table_macho_tests.rs"]
+pub(crate) mod macho_tests;
+
+/// The bytes of a guarded table. Compilers put the tables of Mach-O code into
+/// the code section, behind the function. They are read like those of a PE
+/// file, from read-only bytes the decoded fixups show dyld leaves alone.
+fn guarded_table_bytes(image: &Image, address: u64, length: usize) -> Option<(u64, Vec<u8>)> {
+    if image.info.format == "macho" {
+        image.read_static_dispatch_table(address, length).ok()
+    } else {
+        image.read_static_jump_table(address, length).ok()
+    }
+}
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {
     general::replay_from_guard(graph, table).is_some()
@@ -540,9 +570,8 @@ fn infer_guarded(
     if image.info.format == "pe" && table_address % ENTRY_BYTES as u64 != 0 {
         return None;
     }
-    let (table_file_offset, bytes) = image
-        .read_static_jump_table(table_address, count as usize * ENTRY_BYTES)
-        .ok()?;
+    let (table_file_offset, bytes) =
+        guarded_table_bytes(image, table_address, count as usize * ENTRY_BYTES)?;
     let mut entries = Vec::with_capacity(count as usize);
     for index in 0..count {
         let offset = index as usize * ENTRY_BYTES;

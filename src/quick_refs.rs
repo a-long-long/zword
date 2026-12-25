@@ -12,6 +12,7 @@
 //! - x86 immediates that equal a mapped address, in images that are not
 //!   position independent;
 //! - AArch64 `adr`, literal loads, and `adrp` paired with `add` or a load;
+//! - `adr` and the addresses in literal pools of Game Boy Advance code;
 //! - pointer-sized values in data that equal a function start.
 //!
 //! Everything here is inferred from bytes. A linear decode can misread data
@@ -23,6 +24,8 @@
 //! [`ReferenceSource`] is the seam for that alternative: anything that can
 //! list references to an address range and from a function can stand in for
 //! [`QuickRefs`] in the one-call tools.
+
+mod gba;
 
 use std::{
     path::{Path, PathBuf},
@@ -37,7 +40,7 @@ use iced_x86::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analysis::{InstructionDecoder, InstructionSet},
+    analysis::{InstructionDecoder, InstructionSet, only_reads_own_address},
     arm32::ArmMode,
     function_index::{CodeWindow, Function, FunctionIndex, pointer_data_ranges},
     image::{Image, MAX_MAPPED_BYTE_READ},
@@ -54,6 +57,11 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 ///
 /// v3 adds the table of [`QuickRefs::chained_parent`]: for each x86-64 PE
 /// unwind fragment, the function its chained unwind record names.
+///
+/// v4 of an i386, x86-64 or RISC-V image leaves out a call that only reads its own
+/// address (`analysis::only_reads_own_address`) from the function index of
+/// 0.2.5 on.
+/// The rows belong to one function index, so none made before is read.
 pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
@@ -955,12 +963,19 @@ struct Layout {
 
 impl Layout {
     fn new(image: &Image) -> Self {
+        // A Wii U or Vita layout maps imported data as zero-fill, and
+        // references to it are how an import is found.
+        let zero_fill = image.file_offset_base().is_some();
         let mut mapped: Vec<(u64, u64, bool)> = image
             .info
             .segments
             .iter()
             .filter_map(|segment| {
-                let size = segment.file_size.min(segment.memory_size);
+                let size = if zero_fill {
+                    segment.memory_size
+                } else {
+                    segment.file_size.min(segment.memory_size)
+                };
                 let end = segment.address.checked_add(size)?;
                 (size != 0).then_some((segment.address, end, segment.executable))
             })
@@ -1103,6 +1118,7 @@ fn scan_x86(
     bits: u32,
     info: &mut InstructionInfoFactory,
 ) -> bool {
+    let image = window.image();
     let mut cursor = scan.start;
     let mut instruction = Instruction::default();
     // The register a `lea` last loaded an address into, the address, and
@@ -1187,7 +1203,11 @@ fn scan_x86(
             };
             match instruction.flow_control() {
                 FlowControl::Call if near => {
-                    scan.transfer(RefKind::Call, source, near_target(), size)
+                    let target = near_target();
+                    // `call $+5` calls nothing.
+                    if !only_reads_own_address(image, source, size as u64, target) {
+                        scan.transfer(RefKind::Call, source, target, size);
+                    }
                 }
                 FlowControl::UnconditionalBranch if near => {
                     scan.transfer(RefKind::Jump, source, near_target(), size)
@@ -1532,6 +1552,7 @@ fn scan_aarch64(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>) -> bool {
 /// register between. Every transfer ends the pairs.
 fn scan_riscv(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, xlen: crate::riscv::Xlen) -> bool {
     const RISCV_PAIR_WINDOW: u32 = 8;
+    let image = window.image();
     let mut upper: [Option<(u64, u32)>; 32] = [None; 32];
     let mut pairing = crate::riscv::Pairing::default();
     let mut count = 0_u32;
@@ -1589,7 +1610,12 @@ fn scan_riscv(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, xlen: crate::ris
             }
             if let Some(target) = instruction.target {
                 match instruction.flow {
-                    FlowControl::Call => scan.transfer(RefKind::Call, pc, target, size),
+                    // `jal ra,.+4` calls nothing.
+                    FlowControl::Call => {
+                        if !only_reads_own_address(image, pc, size as u64, target) {
+                            scan.transfer(RefKind::Call, pc, target, size);
+                        }
+                    }
                     FlowControl::UnconditionalBranch => {
                         scan.transfer(RefKind::Jump, pc, target, size)
                     }
@@ -2464,7 +2490,7 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
             | InstructionSet::R5900
             | InstructionSet::Cell(_)
             | InstructionSet::Riscv(crate::riscv::Xlen::Rv32)
-            | InstructionSet::Power(crate::power::Variant::Ppc32)
+            | InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Espresso)
             | InstructionSet::Sparc(crate::sparc::Variant::Sparc32),
         ) => (4, false),
         // NE data holds 16-bit offsets; far pointers carry a selector.
@@ -2488,8 +2514,11 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
     let big_endian = matches!(
         isa,
         Some(
-            InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Ppc64)
-                | InstructionSet::Sparc(_)
+            InstructionSet::Power(
+                crate::power::Variant::Ppc32
+                    | crate::power::Variant::Espresso
+                    | crate::power::Variant::Ppc64
+            ) | InstructionSet::Sparc(_)
         )
     ) || matches!(isa, Some(InstructionSet::Mips(variant)) if variant.big_endian);
     (width, thumb, big_endian)
@@ -2741,6 +2770,7 @@ pub fn build(
         }
         first_batch = false;
         let batch_end = (next + BATCH_FUNCTIONS).min(function_count);
+        let mut gba_far = gba::far_branches();
         for ordinal in next..batch_end {
             if coverage.bytes_decoded >= decode_bound {
                 coverage.decode_limit_reached = true;
@@ -2766,6 +2796,10 @@ pub fn build(
                 Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
                 Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
+                Some(InstructionSet::Arm32(default)) if image.info.format == crate::gba::FORMAT => {
+                    let mode = function.arm_mode().unwrap_or(default);
+                    gba::scan(&mut scan, image, mode, &mut gba_far)
+                }
                 Some(InstructionSet::Arm32(default)) => scan_arm32(
                     &mut scan,
                     &mut window,
@@ -2906,6 +2940,11 @@ pub fn build(
             Some(InstructionSet::Aarch64) => {
                 "AArch64: adr, literal loads, and adrp paired with add or a scaled load within \
                  16 instructions"
+            }
+            Some(InstructionSet::Arm32(_)) if image.info.format == crate::gba::FORMAT => {
+                "ARM32 of a Game Boy Advance image: the word of a PC-relative literal load as \
+                 an address when it is one, calls and jumps through a register loaded so, and \
+                 adr"
             }
             Some(InstructionSet::Arm32(_)) => {
                 "ARM32: none. Only direct branches and data pointers are indexed"
@@ -3147,6 +3186,33 @@ pub(crate) mod tests {
         // st_size of the `main` entry: .symtab at 0x300, third entry.
         bytes[0x300 + 48 + 16..0x300 + 48 + 24].copy_from_slice(&13_u64.to_le_bytes());
         bytes
+    }
+
+    /// `jal ra,.+4` is the call of no function, unless one is declared there.
+    #[test]
+    fn a_risc_v_call_that_reads_its_own_address_is_no_row() {
+        use crate::analysis::later_elf::{Function, Machine, Op, Starts, addresses, image};
+        const FUNCTIONS: [Function<'static>; 4] = [
+            ("reads", &[Op::Here, Op::Return]),
+            ("caller", &[Op::Call(0), Op::Return]),
+            ("enters", &[Op::Call(3)]),
+            ("behind", &[Op::Return]),
+        ];
+        for machine in [Machine::Riscv64, Machine::Riscv32] {
+            let name = format!("qrefs-{machine:?}");
+            let built = prepare(&name, &image(machine, Starts::Both, &FUNCTIONS));
+            let refs = ready(&built);
+            let at = addresses(machine, &FUNCTIONS);
+            let rows = |address: u64| {
+                let (_, rows) = refs.references_to(address, address + 1, 0, 16);
+                rows.iter()
+                    .map(|row| (row.source, row.kind))
+                    .collect::<Vec<_>>()
+            };
+            assert!(rows(at[0] + 4).is_empty(), "{machine:?}");
+            assert_eq!(rows(at[0]), [(at[1], RefKind::Call)], "{machine:?}");
+            assert_eq!(rows(at[3]), [(at[2], RefKind::Call)], "{machine:?}");
+        }
     }
 
     #[test]

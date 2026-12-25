@@ -143,12 +143,13 @@ impl Pe32 {
         self.bytes[at..at + 4].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
     }
 
-    /// The file offset of an RVA of `.rdata` or `.data`.
+    /// The file offset of an RVA of `.text`, `.rdata` or `.data`.
     pub fn file_offset(rva: u32) -> usize {
         match rva {
+            0x1000..0x1200 => TEXT_RAW + (rva - 0x1000) as usize,
             0x2000..0x2800 => RDATA_RAW + (rva - 0x2000) as usize,
             0x3000..0x3200 => DATA_RAW + (rva - 0x3000) as usize,
-            _ => panic!("RVA {rva:#x} is outside .rdata and .data"),
+            _ => panic!("RVA {rva:#x} is outside .text, .rdata and .data"),
         }
     }
 
@@ -161,6 +162,11 @@ impl Pe32 {
     /// The absolute address `target` (a virtual address), relocated.
     pub fn pointer(&mut self, rva: u32, target: u32) {
         self.u32(rva, target);
+        self.relocate(rva);
+    }
+
+    /// A relocation of the word at an RVA, whatever it holds.
+    pub fn relocate(&mut self, rva: u32) {
         self.relocations.push(rva);
     }
 

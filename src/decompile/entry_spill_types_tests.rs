@@ -551,6 +551,27 @@ fn an_integer_conversion_types_nothing() {
     assert_eq!(before, after);
 }
 
+/// `mov edi, "count: %lu\n"; xor eax, eax; call printf; ret`: RSI is as the
+/// function received it, which alone would not say that the call takes it.
+/// The format does.
+#[test]
+fn an_argument_the_format_asks_for_is_certain() {
+    let graph = block(&[
+        Insn::Bytes(&[0xbf, 0x10, 0x20, 0x00, 0x00]), // mov edi, 0x2010
+        Insn::Bytes(&[0x31, 0xc0]),                   // xor eax, eax
+        Insn::Call(PRINTF),
+        Insn::Bytes(&[0xc3]), // ret
+    ]);
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    let call = text
+        .lines()
+        .find(|line| line.contains("printf("))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(call.contains(", rsi)"), "{text}");
+    assert!(!call.contains("/*?*/"), "{text}");
+    assert!(header(&text).contains("rsi"), "{text}");
+}
+
 #[test]
 fn printf_string_arguments_follow_the_conversions() {
     use super::calls::printf_string_arguments;

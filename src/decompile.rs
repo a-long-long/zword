@@ -25,7 +25,15 @@ mod arm32_call_argument_tests;
 pub mod arm32_caller_widths;
 pub mod arm32_calls;
 #[cfg(test)]
+mod arm32_carry_text_tests;
+mod arm32_float_results;
+#[cfg(test)]
+mod arm32_float_results_tests;
+#[cfg(test)]
+mod arm32_predicated_tests;
+#[cfg(test)]
 mod arm_semantics_tests;
+pub(crate) mod arm_vectors;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;
@@ -40,6 +48,8 @@ mod call_contracts_tests;
 #[cfg(test)]
 mod call_pointer_render_tests;
 pub mod call_results;
+#[cfg(test)]
+mod called_through_tests;
 pub mod callee_reads;
 pub mod callees;
 #[cfg(test)]
@@ -58,6 +68,8 @@ pub mod condense_loads;
 pub mod condense_status;
 pub mod conditions;
 pub mod confidence;
+#[cfg(test)]
+mod cxx_runtime_tests;
 mod darwin_stack_check;
 #[cfg(test)]
 mod data_symbols_tests;
@@ -66,6 +78,7 @@ pub mod dce;
 mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
+pub(crate) mod device_memory;
 mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
@@ -76,15 +89,25 @@ pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
+pub(crate) mod entry_registers;
+#[cfg(test)]
+mod entry_registers_tests;
 #[cfg(test)]
 mod entry_spill_types_tests;
 pub mod eval;
 pub(crate) mod explicit_returns;
 #[cfg(test)]
 mod explicit_returns_tests;
+mod first_reads;
+mod float_arguments;
+#[cfg(test)]
+mod float_arguments_tests;
 pub(crate) mod float_calls;
 #[cfg(test)]
 mod float_calls_tests;
+mod float_lanes;
+mod float_look;
+pub(crate) mod float_returns;
 #[cfg(test)]
 mod forwarded_floats_tests;
 #[cfg(test)]
@@ -96,14 +119,34 @@ mod frame_local_tests;
 #[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
+mod framework_imports_tests;
+#[cfg(test)]
 mod globals_protos_tests;
 pub mod go_recovery;
 pub(crate) mod graph_facts;
+mod guard_registers;
+#[cfg(test)]
+mod guard_registers_tests;
+#[cfg(test)]
+mod handed_on_tests;
 pub mod hir;
+pub(crate) mod i386_pushes;
+#[cfg(test)]
+mod i386_pushes_tests;
 pub mod id_hash;
 pub mod inferred_types;
 pub(crate) mod itanium_names;
+#[cfg(test)]
+mod kept_lanes_tests;
+mod left_floats;
+#[cfg(test)]
+mod left_floats_tests;
+mod left_in_r0;
+pub(crate) mod left_registers;
+#[cfg(test)]
+mod left_registers_tests;
 pub mod library_types;
+mod lifted_callees;
 pub mod limits;
 pub mod listing;
 pub mod literals;
@@ -114,18 +157,31 @@ mod load_reuse_tests;
 mod loop_counter_names_tests;
 pub(crate) mod m68k_results;
 pub mod macho_cleanup;
+pub(crate) mod made_room;
+#[cfg(test)]
+mod made_room_tests;
+mod may_read;
+pub mod memory_order;
 #[cfg(test)]
 mod named_objects_tests;
 pub mod names;
 pub mod narrow_args;
+pub(crate) mod narrow_results;
+#[cfg(test)]
+mod narrow_results_tests;
+mod no_convention;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
 pub mod origin;
+mod outlined;
+pub(crate) mod overwritten;
 pub mod pac;
 pub mod pair_results;
 #[cfg(test)]
 mod partial_causes_tests;
+#[cfg(test)]
+mod pe32_tail_tests;
 pub(crate) mod pe32_thunks;
 pub(crate) mod pe_catch;
 mod pe_stack_probe;
@@ -140,19 +196,39 @@ pub mod protos;
 #[cfg(test)]
 mod prototype_width_tests;
 pub mod provenance;
+mod put_away;
+#[cfg(test)]
+mod put_away_tests;
+mod read_since;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
+mod recent;
 pub(crate) mod resource_calls;
+pub(crate) mod result_address_stores;
+pub(crate) mod result_addresses;
+mod results_i386;
 mod return_targets;
 pub mod return_uses;
+#[cfg(test)]
+mod riscv_slots_tests;
 pub mod rules;
 #[cfg(test)]
 mod same_callee_answers_tests;
+mod saved_halves;
+#[cfg(test)]
+mod saved_halves_tests;
 #[cfg(test)]
 mod scalar_float_tests;
 pub mod sccp;
+pub mod second_registers;
+pub(crate) mod shared_results;
+#[cfg(test)]
+mod shared_results_cpus_tests;
+#[cfg(test)]
+mod shared_returns_tests;
 #[cfg(test)]
 mod shared_void_exit_tests;
+mod side_look;
 pub mod simplify;
 #[cfg(test)]
 mod slot_types_tests;
@@ -175,8 +251,11 @@ mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+mod switch_targets;
 #[cfg(test)]
 mod system_float_values_tests;
+#[cfg(test)]
+mod sysv_float_call_tests;
 pub(crate) mod tail_entry;
 #[cfg(test)]
 mod tail_mixed_tests;
@@ -185,12 +264,22 @@ mod tail_paths_tests;
 #[cfg(test)]
 mod tail_register_tests;
 pub mod tailcall;
+mod target_order;
+#[cfg(test)]
+mod target_order_tests;
 pub mod tokens;
 pub mod unwind_parts;
 #[cfg(test)]
 mod use_types_tests;
 #[cfg(test)]
+mod variable_names_tests;
+pub(crate) mod void_callees;
+#[cfg(test)]
 mod wide_operand_text_tests;
+#[cfg(test)]
+mod win64_float_call_tests;
+#[cfg(test)]
+mod x86_memory_operand_tests;
 mod x87;
 mod xmm_results;
 #[cfg(test)]
@@ -354,6 +443,20 @@ fn evidence_from_instruction(
 pub struct Unknown {
     pub address: Option<u64>,
     pub reason: String,
+    /// What the reason is, where another layer may settle it: a reader asks
+    /// for this and not for the words. The 0.2.5 outputs write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReasonCode>,
+}
+
+/// The reasons with a code of their own ([`Unknown::code`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    /// The header lists integer and floating-point parameters, and the
+    /// registers do not say how the two follow each other. A declaration
+    /// that names every parameter of the header does.
+    ParameterOrder,
 }
 
 impl Decompilation {
@@ -373,9 +476,19 @@ impl Decompilation {
             self.unknowns.push(Unknown {
                 address,
                 reason: reason.into(),
+                code: None,
             });
         } else {
             self.omitted_unknowns += 1;
+        }
+    }
+
+    /// [`Self::unknown`] with a code, where the list still has room.
+    fn unknown_as(&mut self, code: Option<ReasonCode>, reason: &str) {
+        let listed = self.unknowns.len();
+        self.unknown(None, reason);
+        if let Some(unknown) = self.unknowns.get_mut(listed) {
+            unknown.code = code;
         }
     }
 }
@@ -962,6 +1075,7 @@ fn render_instructions(
                         FlagRule::Arm32LogicClearC => "arm32_logic_clear_c",
                         FlagRule::Arm32LogicSetC => "arm32_logic_set_c",
                         FlagRule::Arm32ShiftCarry => "arm32_shift_carry",
+                        FlagRule::Arm32Shifter => "arm32_shifter_nzcv",
                         FlagRule::X86Add => "x86_add_flags",
                         FlagRule::X86Subtract => "x86_sub_flags",
                         FlagRule::X86AddCarry => "x86_adc_flags",
@@ -1008,6 +1122,7 @@ fn render_instructions(
                     divisor,
                     bits,
                     signed,
+                    ia32: false,
                 } => match expression.x86_divide(divisor, *bits, *signed) {
                     Some(text) => text,
                     None => {
@@ -1041,7 +1156,20 @@ fn render_instructions(
                     multiplier,
                     bits,
                     signed,
+                    ia32: false,
                 } => expression.x86_multiply(multiplier, *bits, *signed),
+                // Profile bit 60 only, which no legacy profile has.
+                Effect::X86Divide { ia32: true, .. }
+                | Effect::X86WideMultiply { ia32: true, .. }
+                | Effect::X86String { ia32: true, .. }
+                | Effect::X86LoadAh { ia32: true }
+                | Effect::X86CompareExchange { ia32: true, .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "this 32-bit x86 effect is outside the legacy renderer",
+                    );
+                    "unknown_effects();".to_owned()
+                }
                 Effect::X86Endbranch => "x86_endbranch64();".to_owned(),
                 Effect::Aarch64Float {
                     op,
@@ -1342,7 +1470,7 @@ fn render_instructions(
                     let prior = expression.read(&variable);
                     assignment(binding, format!("x86_{update}_{flag}({prior})"))
                 }
-                Effect::X86LoadAh => {
+                Effect::X86LoadAh { ia32: false } => {
                     let rax = expression.read(&Variable::Register { root: "rax".into() });
                     let flags = expression.read(&Variable::Flags);
                     assignment(
@@ -1386,6 +1514,7 @@ fn render_instructions(
                     destination,
                     source,
                     bits,
+                    ia32: false,
                 } => {
                     // Outputs are the destination, RAX and the flags; a
                     // destination in RAX shares the accumulator's output.
@@ -1433,6 +1562,7 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
+                    ia32: false,
                 } => expression.x86_string(*op, *element_bits, *repeat),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
@@ -3992,6 +4122,10 @@ mod tests {
                     reached_calls: Default::default(),
                     vector: None,
                     handed_on: Vec::new(),
+                    entered_above: false,
+                    entered_from: None,
+                    past_switch: false,
+                    jumps_in_own_row: false,
                 }))
             }
         }
@@ -4000,7 +4134,9 @@ mod tests {
             work_budget: build.stats.work + 10,
             ..BuildOptions::default()
         };
-        let output = pipeline::native(ir, None, profile::current(), &options, &UnreadCallers);
+        // Later outputs show the result: the body makes it for the return.
+        let requested = profile::before_outputs_025();
+        let output = pipeline::native(ir, None, requested, &options, &UnreadCallers);
         assert!(
             matches!(output.fallback, Some(pipeline::Fallback::Emitter { .. })),
             "{:?}",

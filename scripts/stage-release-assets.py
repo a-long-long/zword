@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the exact six independently qualified release archives and receipts."""
+"""Stage the exact independently qualified release archives and receipts."""
 
 import argparse
 import hashlib
@@ -13,7 +13,6 @@ import sys
 
 TARGETS = {
     "aarch64-apple-darwin": "tar.gz",
-    "x86_64-apple-darwin": "tar.gz",
     "aarch64-pc-windows-msvc": "zip",
     "x86_64-pc-windows-msvc": "zip",
     "aarch64-unknown-linux-gnu": "tar.gz",

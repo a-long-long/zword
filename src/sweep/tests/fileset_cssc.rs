@@ -84,7 +84,10 @@ fn cssc_windows_distinguish_parent_and_sibling_without_changing_metadata() -> Re
             )));
             let limits = DiscoveryLimits::default();
             let plan = prepare_sweep(root, &view.binary_id, limits)?;
-            assert_eq!(plan.sweep_id, profile_id_for(limits, &key)?);
+            assert_eq!(
+                plan.sweep_id,
+                profile_id_for(limits, &with_outputs_025(key))?
+            );
             let alias = crate::native_view::publish(root, &descriptor(b"ZWFSV002", id, 0))?;
             assert!(open(root, &alias).is_err());
         }
@@ -226,7 +229,7 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
         let earlier = prepare_sweep(root, old, limits)?;
         assert_eq!(
             earlier.sweep_id,
-            profile_id_for(limits, &before_itanium_names(base))?
+            profile_id_for(limits, &with_outputs_025(before_itanium_names(base)))?
         );
         let latest = prepare_sweep(root, new, limits)?;
         let (_, manifest) = open_plan(root, new, &latest.sweep_id)?;

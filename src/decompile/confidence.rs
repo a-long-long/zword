@@ -29,6 +29,40 @@ pub struct ConfidenceSummary {
     pub live_unknown_values: u32,
     pub unstructured_edges: u32,
     pub min: Confidence,
+    /// Whether the function returns a result is not decided
+    /// (`shared_results`): one path leaves the return register as the
+    /// function received it, and every other what a call left there or a
+    /// value the function also uses. On ARM32 also where every path leaves
+    /// one of the last two, which the text shows for the result, or where a
+    /// floating-point result that the function uses is still in the result
+    /// register at a return (`arm32_float_results`). The status does not count it. Written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undecided_result: bool,
+    /// The parameters the header marks with `/*?*/`, in its order: nothing
+    /// proves that the function takes them. Every other parameter is settled.
+    /// Written only when there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain_parameters: Vec<UncertainParameter>,
+}
+
+/// A register the header declares although nothing proves that the function
+/// takes it (0.2.5 outputs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UncertainParameter {
+    pub register: String,
+    pub reason: UncertainReason,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UncertainReason {
+    /// The function hands the register on, as it received it, to a call that
+    /// may not take it (marked there too), and does nothing else with it.
+    HandedOn,
+    /// The text does not use the register. It keeps the place of the one
+    /// behind it, which is handed on.
+    Position,
 }
 
 fn is_zero(value: &u32) -> bool {

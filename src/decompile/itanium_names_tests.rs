@@ -422,19 +422,20 @@ const LEFT_TO_THE_DEFAULT: [(&str, &str); 13] = [
     // source behind these wrappers declares it.
     ("Recording", "plt_forwarded_rows"),
     ("Pe32ImportThunks", "plt_forwarded_rows"),
+    ("Recording", "export_definition"),
+    ("Pe32ImportThunks", "export_definition"),
     // Asked of ARM32 ELF graphs only; the wrapper stands in profiles that
     // only PE32 i386 graphs select.
     ("Pe32ImportThunks", "arm32_output_layout"),
-    // Not forwarded by the wrapper in any released profile: a graph with
-    // PLT stubs of the image's own exports has the trait's answer to
-    // these. Forwarding them is a change to the text of released profiles
-    // and takes a profile bit of its own; until then they are listed here
-    // so that the list says what the sources do.
+    // Nothing to answer: only ELF x86-64 and AArch64 graphs name PLT stubs
+    // of the image's own exports. The first is asked of ARM32 graphs, and
+    // the second has answers for PE x86-64 images alone.
     ("ElfPltExports", "arm32_output_layout"),
     ("ElfPltExports", "msvc_x64_helper"),
-    ("ElfPltExports", "closed_argument_reads"),
+    // Asked by profiles before bit 60 alone, whose text stays: they were
+    // told nothing. The later ones ask `unread_result_handed_on_viewed`,
+    // which the wrapper forwards.
     ("ElfPltExports", "unread_result_handed_on"),
-    ("ElfPltExports", "unread_result_handed_on_viewed"),
 ];
 
 /// A source that stands in front of another forwards every question of
@@ -666,8 +667,11 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
     for format in ["macho", "pe"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
+        let below = profile::for_graph(profile::before_outputs_025(), &graph);
+        assert_eq!(below, prior, "{format}");
+        // Bit 60 stands over it.
         let now = profile::for_graph(profile::current(), &graph);
-        assert_eq!(now, prior, "{format}");
+        assert!(!now.has_itanium_names(), "{format}");
         let text = |dispatcher| {
             let output = pipeline::run_with(&graph, &Context::for_profile(dispatcher), &Names);
             output.decompilation.text()
@@ -686,7 +690,7 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
         );
         assert_eq!(
             now.id,
-            prior.id | profile::ITANIUM_NAMES_PROFILE_OFFSET,
+            prior.id | profile::ITANIUM_NAMES_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET,
             "{format}"
         );
         let text = |dispatcher| {

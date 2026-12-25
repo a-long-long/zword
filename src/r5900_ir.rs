@@ -345,6 +345,19 @@ fn scratch(root: &str, bits: u8) -> Location {
     }
 }
 
+/// Holds the target of a jump through a register over the delay slot.
+const TARGET: &str = "r5900_latched_target";
+
+fn latch_target(register: u8) -> Effect {
+    write(scratch(TARGET, 32), reg(register, 32))
+}
+
+/// Whether `effect` keeps the return address for the return behind the delay
+/// slot, as `jr $ra` does.
+pub(crate) fn keeps_return_address(effect: &Effect) -> bool {
+    *effect == latch_target(31)
+}
+
 fn jump(address: u64) -> Effect {
     Effect::Branch {
         target: ControlTarget::Direct { address },
@@ -391,9 +404,8 @@ fn pair(
             )
         }
         Some(Control::Indirect { register, link }) => {
-            let location = scratch("r5900_latched_target", 32);
-            before.push(write(location.clone(), reg(register, 32)));
-            let value = read(location);
+            before.push(latch_target(register));
+            let value = read(scratch(TARGET, 32));
             let target = ControlTarget::Indirect {
                 value: value.clone(),
             };

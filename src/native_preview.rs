@@ -533,7 +533,11 @@ fn finish_preview(mut preview: EntryPreview, result: Result<()>) -> EntryPreview
 
 fn standalone(kind: ArtifactKind, path: &Path) -> Result<bool> {
     Ok(match kind {
-        ArtifactKind::Elf | ArtifactKind::Pe | ArtifactKind::PsxExe | ArtifactKind::Xbe => true,
+        ArtifactKind::Elf
+        | ArtifactKind::Pe
+        | ArtifactKind::PsxExe
+        | ArtifactKind::Gba
+        | ArtifactKind::Xbe => true,
         ArtifactKind::MachO => artifact::inspect(path, 0)?.fat.is_none(),
         _ => false,
     })

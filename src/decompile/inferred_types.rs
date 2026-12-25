@@ -46,7 +46,7 @@ use std::collections::HashMap;
 
 use super::id_hash::{IdMap, IdSet};
 
-use super::calls::CallTable;
+use super::calls::{CallTable, CarriedAs};
 use super::emit::{self, Node, Tree, VarIx};
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
@@ -297,7 +297,7 @@ impl Inferred {
 }
 
 /// Who reads a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum User {
     Value(ValueId),
     /// A terminator (by its block), a switch, a register set for a call
@@ -647,6 +647,31 @@ pub fn infer(
         }
         pass.symbol_names(calls, &mut inferred);
     }
+    if !calls.global_names.is_empty() {
+        // Not a name the text already gives a function.
+        let taken = |name: &str| {
+            calls.definition_name.as_deref() == Some(name)
+                || calls
+                    .calls
+                    .iter()
+                    .any(|call| call.name.as_deref() == Some(name))
+        };
+        let named = inferred.named.iter().filter_map(|named| match named.place {
+            Place::Global(address) => Some(address),
+            Place::Frame(_) => None,
+        });
+        let arrays = inferred.global_arrays.iter().map(|&(base, _)| base);
+        for address in named.chain(arrays).collect::<Vec<_>>() {
+            if let Some(name) = calls.global_names.get(&address)
+                && !taken(name)
+            {
+                inferred
+                    .symbols
+                    .entry(address)
+                    .or_insert_with(|| name.clone());
+            }
+        }
+    }
     // The propagated-types layer, over what the rules above decided.
     if let Some(inputs) = propagate {
         pass.propagate(calls, &inputs, &typed, &mut inferred);
@@ -734,9 +759,10 @@ impl Pass<'_> {
                         push(&mut self.printed, target, User::Whole(index as u32));
                     }
                     block.term.for_each_operand(|operand| {
-                        if !call
-                            .is_some_and(|call| call.args.iter().any(|arg| arg.value == operand))
-                        {
+                        let mut passed = call.into_iter().flat_map(|call| {
+                            call.args.iter().copied().chain(call.register_inputs())
+                        });
+                        if !passed.any(|arg| arg.value == operand) {
                             push(&mut self.users, operand, User::Whole(index as u32));
                         }
                     });
@@ -761,8 +787,27 @@ impl Pass<'_> {
                 push(&mut self.printed, arg.value, User::Argument);
             }
             if let Some(arg) = call.carried {
-                push(&mut self.users, arg.value, User::Whole(u32::MAX));
-                push(&mut self.printed, arg.value, User::Whole(u32::MAX));
+                // What the callee reads is given to it as the arguments are.
+                let user = match call.carried_as {
+                    CarriedAs::ReturnRegister => User::Whole(u32::MAX),
+                    CarriedAs::ResultAddress | CarriedAs::Input => User::Argument,
+                };
+                push(&mut self.users, arg.value, user);
+                push(&mut self.printed, arg.value, user);
+            }
+            for arg in &call.inputs {
+                push(&mut self.users, arg.value, User::Argument);
+                push(&mut self.printed, arg.value, User::Argument);
+            }
+        }
+        // A call may write the object whose address it gets in X8, also where
+        // that is one of several, or the text cannot show it
+        // (`result_addresses`).
+        let found = calls.result_addresses.iter();
+        for passed in found.flat_map(|found| &found.passed) {
+            for &(_, address) in &passed.slots {
+                push(&mut self.users, address, User::Argument);
+                push(&mut self.printed, address, User::Argument);
             }
         }
         let mut sels = Vec::new();

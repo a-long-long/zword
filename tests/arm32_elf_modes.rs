@@ -13,6 +13,10 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 const CORTEX_M: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-m.elf");
 const CORTEX_A: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a.elf");
 const CORTEX_A_PIE: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a-pie.elf");
@@ -32,7 +36,7 @@ fn scratch(name: &str) -> PathBuf {
 fn zword(args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {

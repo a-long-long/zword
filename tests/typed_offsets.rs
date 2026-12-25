@@ -7,6 +7,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -28,7 +32,7 @@ fn run(scratch: &fixtures::Scratch, arguments: &[&str]) -> String {
         .args(arguments)
         .arg("--store")
         .arg(scratch.0.join("store"))
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),
@@ -220,7 +224,8 @@ fn step_unresolved(answer: &Value) -> bool {
 #[test]
 fn a_constant_followed_by_more_arithmetic_is_not_scaled() {
     // `mov rax, rsi; add rax, 4; add rax, rdi; ret`: `out + 4 + n` bytes.
-    // Scaling only the constant (`out + 1 + n`) would make C scale `n`.
+    // Scaling only the constant (`out + 1 + n`) would make C scale `n`, so
+    // the whole step is one of bytes.
     let scratch = fixtures::Scratch::new("typed-step-then-more");
     let path = write_image(
         &scratch,
@@ -232,10 +237,9 @@ fn a_constant_followed_by_more_arithmetic_is_not_scaled() {
     apply_signature(&scratch, &path, "uint32_t *f(uint64_t n, uint32_t *out)");
     let answer = typed(&scratch, &path);
     let text = answer["pseudocode"].as_str().expect("pseudocode");
-    assert!(!text.contains("out + 1 + n"), "{text}");
-    assert!(!text.contains("out + 1 +"), "{text}");
-    assert!(step_unresolved(&answer), "{answer}");
-    assert_eq!(answer["status"], "partial", "{answer}");
+    assert!(text.contains("return (char*)out + 4 + n;"), "{text}");
+    assert!(!step_unresolved(&answer), "{answer}");
+    assert_eq!(answer["status"], "complete", "{answer}");
 }
 
 #[test]
@@ -251,38 +255,28 @@ fn a_scaled_index_step_is_not_scaled() {
     apply_signature(&scratch, &path, "uint32_t *f(uint64_t n, uint32_t *out)");
     let answer = typed(&scratch, &path);
     let text = answer["pseudocode"].as_str().expect("pseudocode");
-    assert!(!text.contains("out + 2"), "{text}");
-    assert!(step_unresolved(&answer), "{answer}");
-    assert_eq!(answer["status"], "partial", "{answer}");
+    assert!(text.contains("return (char*)out + n * 8;"), "{text}");
+    assert!(!step_unresolved(&answer), "{answer}");
+    assert_eq!(answer["status"], "complete", "{answer}");
 }
 
 #[test]
-fn an_unresolved_step_leaves_the_answer_and_the_signature_partial() {
+fn a_step_by_an_index_reads_the_bytes_of_the_text() {
     // `mov eax, [rsi + rdi*4]; ret`: the stored body reads
-    // `*(uint32_t *)(rsi + rdi * 4)`. Under the prototype `out + rdi * 4`
-    // would be sixteen bytes a step in C, and the step cannot be printed in
-    // elements: neither the type nor the answer is complete.
-    let scratch = fixtures::Scratch::new("typed-step-unresolved");
-    let path = write_image(&scratch, "typed-step-unresolved", &[0x8b, 0x04, 0xbe, 0xc3]);
+    // `*(uint32_t *)(rsi + rdi * 4)`. Under the prototype `out + n * 4`
+    // would be sixteen bytes a step in C.
+    let scratch = fixtures::Scratch::new("typed-step-index");
+    let path = write_image(&scratch, "typed-step-index", &[0x8b, 0x04, 0xbe, 0xc3]);
     let applied = apply_signature(&scratch, &path, "uint32_t *f(uint64_t n, uint32_t *out)");
     let answer = typed(&scratch, &path);
-    assert!(step_unresolved(&answer), "{answer}");
-    assert_eq!(answer["status"], "partial", "{answer}");
+    let text = answer["pseudocode"].as_str().expect("pseudocode");
     assert!(
-        answer["partial_reasons"]
-            .as_array()
-            .is_some_and(|reasons| reasons.iter().any(|reason| reason
-                .as_str()
-                .is_some_and(|text| text.contains("types false")))),
-        "{answer}"
+        text.contains("return *(uint32_t*)((char*)out + n * 4);"),
+        "{text}"
     );
-    assert_eq!(applied["status"], "partial", "{applied}");
-    assert!(
-        applied["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("could not be scaled")),
-        "{applied}"
-    );
+    assert!(!step_unresolved(&answer), "{answer}");
+    assert_eq!(answer["status"], "complete", "{answer}");
+    assert_eq!(applied["status"], "applied", "{applied}");
 }
 
 /// The reporter's structure (issue 2): `x` at 0x195f8, `y` at 0x53158.
@@ -449,10 +443,10 @@ fn a_prototype_with_fewer_parameters_types_the_ones_it_covers() {
     );
 }
 
-/// A prototype with more parameters than the code uses shows the ones the
-/// code has and names the rest as not shown.
+/// A declared prototype with more parameters than the code uses is the
+/// header: C allows a parameter that is not used.
 #[test]
-fn a_prototype_with_more_parameters_shows_the_ones_the_code_uses() {
+fn a_declared_prototype_with_more_parameters_is_the_header() {
     // `mov rax, [rdi + 0x90]; ret`.
     let scratch = fixtures::Scratch::new("typed-more-parameters");
     let path = write_image(
@@ -469,21 +463,22 @@ fn a_prototype_with_more_parameters_shows_the_ones_the_code_uses() {
             "struct Input { uint8_t pad[0x90]; uint64_t client; uint32_t code; };",
         ],
     );
-    apply_signature(
+    let applied = apply_signature(
         &scratch,
         &path,
         "uint64_t OnKeyDown(struct Input *this, int32_t keycode)",
     );
+    assert_eq!(applied["status"], "applied", "{applied}");
     let answer = typed(&scratch, &path);
     let text = answer["pseudocode"].as_str().expect("pseudocode");
     assert!(
-        text.contains("uint64_t OnKeyDown(struct Input *this) {"),
+        text.contains("uint64_t OnKeyDown(struct Input *this, int32_t keycode) {"),
         "{text}"
     );
     assert!(text.contains("this->client"), "{text}");
-    let reason = answer["types"]["signature"]["header_partial"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(reason.contains("keycode is not shown"), "{answer}");
-    assert_eq!(answer["status"], "partial", "{answer}");
+    assert!(
+        answer["types"]["signature"]["header_partial"].is_null(),
+        "{answer}"
+    );
+    assert_eq!(answer["status"], "complete", "{answer}");
 }

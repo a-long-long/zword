@@ -3,15 +3,18 @@
 //! `import_annotations`. Requests arrive as JSON values so both front ends
 //! parse them the same way.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
 
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 use super::{
-    ADDRESS_COMMENT, Applied, Edit, Entry, FORMAT_VERSION, FUNCTION_COMMENT, FUNCTION_NAME,
-    GLOBAL_NAME, Outcome, Source, TAG, VARIABLE_NAME, WriteOptions, address_key, entry_json, load,
-    parse_address_key, parse_variable_key, read_revision, variable_key,
+    ADDRESS_COMMENT, AnnotationSet, Applied, Edit, Entry, FORMAT_VERSION, FUNCTION_COMMENT,
+    FUNCTION_NAME, GLOBAL_NAME, Outcome, Source, TAG, VARIABLE_NAME, WriteOptions, address_key,
+    entry_json, load, parse_address_key, parse_variable_key, read_revision, variable_key,
 };
 use crate::{
     decomp_store,
@@ -33,6 +36,9 @@ pub const MAX_EXPORT_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_LISTED_OUTCOMES: usize = 256;
 /// The interchange document's format name.
 pub const EXPORT_FORMAT: &str = "zword-annotations";
+/// Times the names of a batch are compared with a set that other clients
+/// change meanwhile. After that nothing is applied.
+const MAX_NAME_CHECKS: usize = 16;
 /// Pseudocode lines read to check a variable identifier.
 const MAX_CHECKED_LINES: usize = 1 << 20;
 
@@ -183,7 +189,10 @@ fn parse_item(item: &Value) -> Result<Requested> {
 struct Pseudocode {
     entry: u64,
     artifact: String,
-    identifiers: std::collections::BTreeSet<String>,
+    identifiers: BTreeSet<String>,
+    /// Names the text prints for a loop counter. The counter prints as
+    /// `v<n>` once another variable has the name.
+    counters: BTreeSet<String>,
 }
 
 /// Decompile the function at `address` and collect the identifiers of its
@@ -211,7 +220,8 @@ fn pseudocode(
         return Ok(Err(answer));
     };
     let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
-    let mut identifiers = std::collections::BTreeSet::new();
+    let mut identifiers = BTreeSet::new();
+    let mut counters = BTreeSet::new();
     let mut at = 0;
     while at < line_count.min(MAX_CHECKED_LINES) {
         let page = decomp_store::read_decompilation_page(
@@ -239,6 +249,7 @@ fn pseudocode(
                                 super::present::counter_generated_name(text, token.entity)
                         {
                             identifiers.insert(generated);
+                            counters.insert(text.to_owned());
                         }
                         identifiers.insert(text.to_owned());
                     }
@@ -250,11 +261,112 @@ fn pseudocode(
         entry,
         artifact: artifact.to_owned(),
         identifiers,
+        counters,
     }))
 }
 
 fn error_row(index: usize, message: impl Into<String>) -> Value {
     json!({"index": index, "message": message.into()})
+}
+
+/// The edits after which two variables of a text would read as one: a
+/// variable has the name the text gives another one, and that one has no
+/// other name when the batch is applied. Two can swap their names, and one
+/// can take the name of another that moves away. `code` has the texts the
+/// batch names variables of, by function, and `same` says whether two
+/// decompilations of a function have the same lines.
+fn shared_names(
+    set: &AnnotationSet,
+    edits: &[(usize, Edit)],
+    code: &BTreeMap<u64, &Pseudocode>,
+    same: impl Fn(u64, &str, &str) -> bool,
+) -> Vec<Value> {
+    let edits = || {
+        edits
+            .iter()
+            .filter(|(_, edit)| edit.kind() == VARIABLE_NAME)
+            .filter_map(|(index, edit)| {
+                let (entry, identifier) = parse_variable_key(edit.key())?;
+                Some((*index, edit, entry, identifier))
+            })
+    };
+    // The names in these functions as the batch leaves them.
+    let functions: BTreeSet<u64> = edits().map(|(_, _, entry, _)| entry).collect();
+    let prefixes: Vec<String> = functions.iter().map(|e| format!("0x{e:x}/")).collect();
+    let mut after: BTreeMap<&str, &Value> = prefixes
+        .iter()
+        .flat_map(|prefix| set.prefixed(VARIABLE_NAME, prefix))
+        .map(|(key, saved)| (key, &saved.value))
+        .collect();
+    for (_, edit, _, _) in edits() {
+        match edit {
+            Edit::Set { key, value, .. } | Edit::Restore { key, value, .. } => {
+                after.insert(key, value);
+            }
+            Edit::Remove { key, .. } => {
+                after.remove(key.as_str());
+            }
+        }
+    }
+    let owners: HashMap<(u64, &str), (&str, &Value)> = after
+        .iter()
+        .filter_map(|(key, value)| {
+            let (entry, identifier) = parse_variable_key(key)?;
+            Some(((entry, value["name"].as_str()?), (identifier, *value)))
+        })
+        .collect();
+    // Two entries are about one text unless their pins say otherwise.
+    let one_text =
+        |entry: u64, one: &Value, other: &Value| match (one["pin"].as_str(), other["pin"].as_str())
+        {
+            (Some(one), Some(other)) => one == other || same(entry, one, other),
+            _ => true,
+        };
+    let mut errors = Vec::new();
+    for (index, edit, entry, identifier) in edits() {
+        let message = if let Some(value) = after.get(edit.key()) {
+            let taken = value["name"].as_str().filter(|name| {
+                *name != identifier
+                    && code.get(&entry).is_some_and(|code| {
+                        code.identifiers.contains(*name) && !code.counters.contains(*name)
+                    })
+            });
+            let Some(taken) = taken else { continue };
+            let moves = after.get(variable_key(entry, taken).as_str());
+            if moves.is_some_and(|other| {
+                one_text(entry, other, value) && other["name"].as_str() != Some(taken)
+            }) {
+                continue;
+            }
+            format!(
+                "{taken} is already the name of another variable of the pseudocode of {}: choose a name for {identifier} that the text does not use, or give {taken} another name in the same batch",
+                onecall::hex(entry),
+            )
+        } else {
+            // Without its name the variable is what the text calls it.
+            let was = set.get(VARIABLE_NAME, edit.key());
+            let owner = owners.get(&(entry, identifier));
+            let (Some(was), Some((other, value))) = (was, owner) else {
+                continue;
+            };
+            if !one_text(entry, &was.value, value) {
+                continue;
+            }
+            format!(
+                "{identifier} is the name of {other} now: give {other} another name in the same batch"
+            )
+        };
+        errors.push(error_row(index, message));
+    }
+    errors
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: another client that writes after the names of a batch were
+    /// compared and before it is applied.
+    static OTHER_CLIENT: std::cell::Cell<Option<fn(&Session<'_>)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Apply a batch of edits given as JSON objects, atomically.
@@ -358,18 +470,58 @@ pub fn annotate(session: &Session<'_>, items: &[Value], writer: &Writer) -> Resu
             },
         ));
     }
-    if !errors.is_empty() {
-        return Ok(json!({
-            "status": "rejected",
-            "binary_id": session.binary_id,
-            "revision": load(session.root, session.binary_id)?.revision(),
-            "errors": errors,
-            "message": "No edit was applied: a batch applies all of its edits or none. Fix the listed edits and send the batch again.",
-        }));
-    }
     let batch: Vec<Edit> = edits.iter().map(|(_, edit)| edit.clone()).collect();
-    let applied = super::apply(session.root, session.binary_id, &batch, &writer.options())?;
-    Ok(applied_json(session.binary_id, &edits, applied))
+    let code: BTreeMap<u64, &Pseudocode> = functions
+        .values()
+        .filter_map(|code| code.as_ref().ok())
+        .map(|code| (code.entry, code))
+        .collect();
+    let names = batch.iter().any(|edit| edit.kind() == VARIABLE_NAME);
+    let mut tries = 0;
+    loop {
+        let set = load(session.root, session.binary_id)?;
+        if errors.is_empty() {
+            errors = shared_names(&set, &edits, &code, |entry, one, other| {
+                // A text that cannot be read shows no names.
+                let (root, binary_id) = (session.root, session.binary_id);
+                super::present::same_lines(root, binary_id, &set, entry, one, other)
+                    .unwrap_or(false)
+            });
+        }
+        if !errors.is_empty() {
+            return Ok(json!({
+                "status": "rejected",
+                "binary_id": session.binary_id,
+                "revision": set.revision(),
+                "errors": errors,
+                "message": "No edit was applied: a batch applies all of its edits or none. Fix the listed edits and send the batch again.",
+            }));
+        }
+        // The names of the variables were compared with this revision. If
+        // another client changed it since, they are compared again.
+        let mut options = writer.options();
+        if names && options.expected_revision.is_none() {
+            options.expected_revision = Some(set.revision());
+        }
+        #[cfg(test)]
+        if let Some(write) = OTHER_CLIENT.get() {
+            write(session);
+        }
+        let applied = super::apply(session.root, session.binary_id, &batch, &options)?;
+        let changed = matches!(applied, Applied::Conflict { .. });
+        let asked = writer.expected_revision.is_some();
+        tries += 1;
+        if changed && !asked && tries < MAX_NAME_CHECKS {
+            continue;
+        }
+        let mut answer = applied_json(session.binary_id, &edits, applied);
+        if changed && !asked {
+            answer["message"] = json!(
+                "Other clients kept changing the annotations while the names of this batch were compared with them. Nothing was applied. Send the batch again."
+            );
+        }
+        return Ok(answer);
+    }
 }
 
 fn outcomes_json(edits: &[(usize, Edit)], outcomes: &[Outcome]) -> (Value, Value) {
@@ -607,6 +759,7 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     if let Some(prefix) = &listing.key_prefix {
         answer["key_prefix"] = json!(prefix);
     }
+    set.note_left_out(&mut answer);
     Ok(answer)
 }
 
@@ -715,6 +868,7 @@ pub fn export(
             "One page of the document. Repeat with offset set to next_offset and revision set to this revision; the pages' entries together are the set."
         );
     }
+    set.note_left_out(&mut document);
     Ok(document)
 }
 
@@ -773,14 +927,16 @@ pub fn export_to(
     }
 
     let set = load(root, binary_id)?;
-    let Value::Object(header) = json!({
+    let mut header = json!({
         "format": EXPORT_FORMAT,
         "version": FORMAT_VERSION,
         "binary_id": binary_id,
         "revision": set.revision(),
         "entry_count": set.len(),
         "entries": Value::Null,
-    }) else {
+    });
+    set.note_left_out(&mut header);
+    let Value::Object(header) = header else {
         unreachable!("an object literal")
     };
     let mut out = Counting {
@@ -949,6 +1105,14 @@ pub fn import(
     allow_other_binary: bool,
     writer: &Writer,
 ) -> Result<Value> {
+    // The text of a NID database (`crate::vita::nid_db`), not a document.
+    if let Value::String(text) = document {
+        ensure!(
+            !replace,
+            "a NID database adds names; replace does not apply to it"
+        );
+        return crate::vita::nid_db::import(root, binary_id, text, writer);
+    }
     let header = Header {
         format: &document["format"],
         version: &document["version"],
@@ -1075,7 +1239,7 @@ fn import_rows(
     if replace {
         let present: std::collections::HashSet<(&str, &str)> =
             batch.iter().map(|edit| (edit.kind(), edit.key())).collect();
-        let set = load(root, binary_id)?;
+        let set = super::load_stored(root, binary_id)?;
         let removals: Vec<Edit> = set
             .iter()
             .filter(|(kind, key, _)| !present.contains(&(*kind, *key)))
@@ -1125,6 +1289,61 @@ mod tests {
         annotations::NOTE,
         strings::{fixtures, import_fixture},
     };
+
+    /// A name saved for an older decompilation says something about the text
+    /// where that one has the same lines, and only there.
+    #[test]
+    fn names_of_an_older_text_count_where_its_lines_are_the_same() {
+        let named = |variable: &str, name: &str, pin: &str| {
+            let value = json!({"name": name, "pin": pin.repeat(64)});
+            (variable_key(0x1000, variable), value)
+        };
+        let set = |entries: &[(String, Value)]| {
+            let mut set = AnnotationSet::default();
+            for (key, value) in entries {
+                let entry = json!({"value": value, "time_ms": 0, "revision": 1});
+                let entry = serde_json::from_value(entry).unwrap();
+                set.insert_for_tests(VARIABLE_NAME, key, entry);
+            }
+            set
+        };
+        let code = Pseudocode {
+            entry: 0x1000,
+            artifact: "a".repeat(64),
+            identifiers: ["v1", "v3"].map(str::to_owned).into(),
+            counters: BTreeSet::new(),
+        };
+        let errors = |set: &AnnotationSet, edit: Edit, same: bool| {
+            shared_names(
+                set,
+                &[(0, edit)],
+                &[(0x1000, &code)].into(),
+                |entry, _, _| {
+                    assert_eq!(entry, 0x1000);
+                    same
+                },
+            )
+            .len()
+        };
+        // v3 is shown by its older name, so v1 can have the one of the text.
+        let old = set(&[named("v3", "width", "b")]);
+        let (key, value) = named("v1", "v3", "a");
+        let edit = || Edit::set(VARIABLE_NAME, key.clone(), value.clone());
+        assert_eq!(
+            (errors(&old, edit(), true), errors(&old, edit(), false)),
+            (0, 1)
+        );
+        // Without the older name v3 is v3 again, as v1 is.
+        let both = set(&[named("v3", "width", "b"), named("v1", "v3", "a")]);
+        let edit = || Edit::Remove {
+            kind: VARIABLE_NAME.to_owned(),
+            key: variable_key(0x1000, "v3"),
+        };
+        assert_eq!(
+            (errors(&both, edit(), true), errors(&both, edit(), false)),
+            (1, 0)
+        );
+    }
 
     #[test]
     fn edits_are_parsed_strictly() {
@@ -1181,6 +1400,46 @@ mod tests {
             let error = format!("{:#}", parse_item(&bad).err().unwrap());
             assert!(error.contains(needle), "{bad}: {error}");
         }
+    }
+
+    /// Another client that writes each time between the comparison of the
+    /// names and the batch: nothing is applied that was not compared with the
+    /// set it goes into.
+    #[test]
+    fn a_batch_whose_names_are_never_compared_in_time_is_not_applied() {
+        let scratch = fixtures::Scratch::new("annot-race");
+        let root = &scratch.0;
+        let id = import_fixture(root, &fixtures::elf64());
+        let open = || bail!("the image is not needed");
+        let session = Session::new(root, &id, &open);
+        let writer = Writer {
+            by: Source::Agent,
+            author: None,
+            expected_revision: None,
+        };
+        let key = variable_key(0x1000, "v3");
+        let named = Edit::set(VARIABLE_NAME, &*key, json!({"name": "width", "pin": null}));
+        super::super::apply(root, &id, &[named], &writer.options()).unwrap();
+        fn note(session: &Session<'_>) {
+            let set = load(session.root, session.binary_id).unwrap();
+            let comment = Edit::set(ADDRESS_COMMENT, address_key(set.revision()), "seen");
+            let options = WriteOptions::default();
+            super::super::apply(session.root, session.binary_id, &[comment], &options).unwrap();
+        }
+        let removal = [json!({"kind": VARIABLE_NAME, "key": key, "op": "remove"})];
+        OTHER_CLIENT.set(Some(note));
+        let answer = annotate(&session, &removal, &writer).unwrap();
+        OTHER_CLIENT.set(None);
+        assert_eq!(answer["status"], "conflict", "{answer}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.starts_with("Other clients kept"), "{message}");
+        let set = load(root, &id).unwrap();
+        assert!(set.get(VARIABLE_NAME, &key).is_some());
+        assert_eq!(set.kind(ADDRESS_COMMENT).count(), MAX_NAME_CHECKS);
+        // Alone it goes through at once.
+        let answer = annotate(&session, &removal, &writer).unwrap();
+        assert_eq!(answer["status"], "applied", "{answer}");
+        assert!(load(root, &id).unwrap().get(VARIABLE_NAME, &key).is_none());
     }
 
     #[test]

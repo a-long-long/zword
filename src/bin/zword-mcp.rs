@@ -1464,6 +1464,37 @@ impl Needs {
     };
 }
 
+/// What a one-call tool's answer is, and so whether a finished one may be
+/// served again to the same call. Every tool states it.
+enum Answer {
+    /// The report of a tool that changes saved state or writes a file.
+    /// Never served again, whatever its status: the call must act each time,
+    /// and equal arguments can stand for other content of a document or file.
+    Change {
+        /// The lane it runs in once the indexes are in memory.
+        lane: Lane,
+        /// An argument the retry leaves out, as it can have megabytes.
+        left_out: Option<&'static str>,
+    },
+    /// Read from the image, its indexes and the saved revisions, all of
+    /// which the cache key names.
+    Read,
+    /// Also read, but from an analysis the indexes do not hold, named by the
+    /// key. It runs with the analyses until its key has been decompiled, and
+    /// only an answer that holds a decompilation is served again.
+    Analysis(String),
+    /// Read by a scan that is bounded by time, so it can end elsewhere on
+    /// each call: never served again.
+    Scan,
+}
+
+impl Answer {
+    const CHANGE: Self = Self::Change {
+        lane: Lane::Read,
+        left_out: None,
+    };
+}
+
 struct WorkerLimits {
     total: usize,
     sweep: usize,
@@ -3110,17 +3141,24 @@ struct AppleFirmwareRequest {
     /// im4m: an imported IPSW to match component digests against.
     #[serde(default)]
     against_binary_id: Option<String>,
-    /// Load base (0x...) overriding inference for raw images.
+    /// Load base (0x...) overriding inference for raw images; 0x2000000 for
+    /// a GBA multiboot program.
     #[serde(default)]
     base: Option<String>,
     /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select;
     /// m68k or m68020 with base for a raw 68000-family image (a Sega Mega
-    /// Drive ROM is recognized without arch or base).
+    /// Drive ROM is recognized without arch or base); gba for a Game Boy
+    /// Advance ROM whose header is not recognized.
     #[serde(default)]
     arch: Option<String>,
-    /// m68k/m68020: addresses of code (0x...), each a function entry.
+    /// m68k/m68020/gba: addresses of code (0x...), each a function entry.
+    /// For a GBA ROM bit 0 selects Thumb, or write ADDRESS:thumb.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entry: Vec<String>,
+    /// GBA ROM: ranges the program copies to work RAM and runs there, each
+    /// ROM_ADDRESS:RAM_ADDRESS:SIZE.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    map: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table.
     #[serde(default)]
     vectors: bool,
@@ -5765,7 +5803,7 @@ impl Zword {
         binary: BinaryRef,
         arguments: Value,
         needs: Needs,
-        memo: Option<String>,
+        answer: Answer,
         shape: Option<(onecall::Tool, onecall::Detail)>,
         task: impl Fn(&onecall::Session<'_>) -> Result<Value> + Send + Sync + 'static,
     ) -> CallToolResult {
@@ -5794,6 +5832,10 @@ impl Zword {
         let debug_info = (tool == "decompile").then(|| arguments["debug_info"] != false);
         let pdb = debug_info.map(|load| load && arguments["pdb"] != false);
         let mut arguments = arguments;
+        let left_out = match &answer {
+            Answer::Change { left_out, .. } => *left_out,
+            _ => None,
+        };
         if !annotate {
             arguments["annotations"] = json!(false);
         }
@@ -5829,7 +5871,11 @@ impl Zword {
             if let Some(ms) = budget_ms {
                 arguments["budget_ms"] = json!(ms);
             }
-            json!({ "tool": tool, "arguments": arguments })
+            let mut retry = json!({ "tool": tool, "arguments": arguments });
+            if let Some(name) = left_out {
+                retry["pass_again"] = json!([name]);
+            }
+            retry
         };
         // With an image the hint names the container: neither its
         // preparation nor its cached answers are the member's. The
@@ -5848,7 +5894,7 @@ impl Zword {
             let finished = cancellable_wait(waiter, wait, move |slice| waiting.wait(slice)).await;
             if !finished {
                 let progress = f64::from(job.progress.load(Ordering::Relaxed)) / 1000.0;
-                return CallToolResult::structured(json!({
+                return CallToolResult::structured(name_left_out(json!({
                     "status": "preparing",
                     "binary_id": id,
                     "retryable": true,
@@ -5860,7 +5906,7 @@ impl Zword {
                     },
                     "retry": retry(id),
                     "message": "The server is still preparing this binary's indexes in the background. Repeat the same call; it waits up to budget_ms for the preparation. This is not an empty result.",
-                }));
+                })));
             }
         }
         // Another call of this process is building the function index:
@@ -5878,7 +5924,7 @@ impl Zword {
             }
             waited_ms = started.elapsed().as_millis() as u64;
             if onecall::index_build_running(&state.store, id) {
-                return CallToolResult::structured(json!({
+                return CallToolResult::structured(name_left_out(json!({
                     "status": "preparing",
                     "binary_id": id,
                     "retryable": true,
@@ -5893,7 +5939,7 @@ impl Zword {
                     "retry": retry(id),
                     "next": format!("Repeat retry, or repeat it with a larger budget_ms (at most {}) to wait for the answer in one call.", onecall::MAX_BUDGET_MS),
                     "message": "Another call is building this binary's function index. This call waited for it without taking a worker. This is not an empty result.",
-                }));
+                })));
             }
         }
         // A whole-function answer for an ID is built from pinned artifacts
@@ -5901,8 +5947,13 @@ impl Zword {
         // Any other answer by ID is a function of the binary's function,
         // reference, and string indexes, which are content-addressed and
         // immutable once published: a finished answer is served again too.
+        let (kept, memo) = match &answer {
+            Answer::Change { .. } | Answer::Scan => (false, None),
+            Answer::Read => (true, None),
+            Answer::Analysis(key) => (true, Some(key.clone())),
+        };
         let cache_key = match (&hint, &path) {
-            (Some(id), None) => Some(
+            (Some(id), None) if kept => Some(
                 format!(
                     "{tool}|{id}|{}|{}|{}",
                     memo.as_deref().unwrap_or(""),
@@ -5925,7 +5976,12 @@ impl Zword {
         }
         let warm = hint.as_ref().is_some_and(|id| {
             state.nav.is_warm(id, needs.references, needs.strings)
-                && memo.as_ref().is_none_or(|key| state.is_decompiled(id, key))
+                && match &answer {
+                    Answer::Change { lane, .. } => matches!(lane, Lane::Read),
+                    Answer::Read => true,
+                    Answer::Analysis(key) => state.is_decompiled(id, key),
+                    Answer::Scan => false,
+                }
         });
         // A call that only reads indexes held in memory runs with the
         // readers, so a busy analysis lane does not delay it.
@@ -6004,6 +6060,7 @@ impl Zword {
                 if value["status"] == "preparing" {
                     let background = state.start_preparation(&handle, &binary_id, needs.strings);
                     value["preparing"]["background"] = json!(background);
+                    value = name_left_out(value);
                 } else if let Some(key) = &memo
                     && value.get("decompilation").is_some()
                 {
@@ -6043,6 +6100,7 @@ impl Zword {
                     };
                     if value.is_object() {
                         onecall::explain_partial(session, &mut value);
+                        onecall::note_load_address(session, &mut value);
                     }
                     value
                 };
@@ -6066,7 +6124,7 @@ impl Zword {
                 }
                 if let Some(block) = debug_info {
                     let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
-                    value["debug_info"] = zword::types::embedded::shown(block, brief);
+                    zword::types::embedded::show_in(&mut value, block, brief);
                 }
                 if let Some(budget) = max_reply_bytes {
                     if tool == "decompile" {
@@ -6651,6 +6709,11 @@ impl Zword {
                         "partial"
                     }
                     None => "complete",
+                },
+                _ if info.vita.is_some() => match info.vita.as_ref().map(|page| page.status) {
+                    Some("laid_out_on_analysis") => "complete",
+                    Some("malformed") | None => "failed",
+                    Some(status) => status,
                 },
                 artifact::ArtifactKind::Elf if info.r5900_elf.is_some() => info
                     .r5900_elf
@@ -9300,7 +9363,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Apple boot-chain/SEP firmware in one call. operation: inspect (iBoot/SecureROM/SEP/DeviceTree/trust cache: version, inferred base with evidence, layout, children, KBAG encryption state), components (IPSW identities -> iBoot/SEP/kernelcache paths, optional digest checks), sep_apps, iboot_symbols, devicetree, trustcache, im4m, decrypt (user IV+key only), select (returns a binary_id for find/decompile/xrefs/callers/sweep). Observed vs inferred is labelled."
+        description = "Apple boot-chain/SEP firmware in one call. operation: inspect (iBoot/SecureROM/SEP/DeviceTree/trust cache: version, inferred base with evidence, layout, children, KBAG encryption state), components (IPSW identities -> iBoot/SEP/kernelcache paths, optional digest checks), sep_apps, iboot_symbols, devicetree, trustcache, im4m, decrypt (user IV+key only), select (returns a binary_id for find/decompile/xrefs/callers/sweep). inspect and select also take raw Cortex-M flash, 68000 and Game Boy Advance images. Observed vs inferred is labelled."
     )]
     async fn apple_firmware(
         &self,
@@ -10122,7 +10185,9 @@ impl Zword {
                     artifact::ArtifactKind::Elf
                         | artifact::ArtifactKind::Pe
                         | artifact::ArtifactKind::PsxExe
+                        | artifact::ArtifactKind::Gba
                         | artifact::ArtifactKind::Xbe
+                        | artifact::ArtifactKind::VitaSelf
                         | artifact::ArtifactKind::CoffObject
                         | artifact::ArtifactKind::MachO
                         | artifact::ArtifactKind::MachOSliceView
@@ -11171,7 +11236,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none, unmapped, index_not_built, or unsupported. i386 and ARM32 images return status unsupported, because the reference index records data references for x86-64 and AArch64 only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
+        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none (a complete index has no such instruction), partial (none in an index that is not complete; references_note says what it leaves out), unmapped, index_not_built, or unsupported. Images of other architectures than x86-64, AArch64 and RISC-V return status unsupported, because the reference index records data references for these only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
     )]
     async fn find_string_references(
         &self,
@@ -11480,7 +11545,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             Some((onecall::Tool::FindFunction, detail)),
             move |session| {
                 let mut answer = onecall::find_function(session, &query, offset, limit)?;
@@ -11531,7 +11596,7 @@ impl Zword {
             request.binary,
             arguments,
             needs,
-            None,
+            Answer::Read,
             None,
             move |session| onecall::metadata(session, &query),
         )
@@ -11581,7 +11646,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| {
                 let mut answer = onecall::list_functions(session, &listing)?;
@@ -11628,7 +11693,7 @@ impl Zword {
             request.binary,
             json!({ "address": request.address, "detail": detail.as_str() }),
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             Some((onecall::Tool::FunctionAt, detail)),
             move |session| onecall::function_at(session, address),
         )
@@ -11660,7 +11725,7 @@ impl Zword {
             request.binary,
             json!({ "name": request.name, "address": request.address }),
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| onecall::resolve_data(session, &subject),
         )
@@ -11681,7 +11746,7 @@ impl Zword {
             binary,
             json!({}),
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             onecall::function_coverage,
         )
@@ -11812,7 +11877,7 @@ impl Zword {
             request.binary,
             arguments,
             needs,
-            Some(memo),
+            Answer::Analysis(memo),
             Some((onecall::Tool::Decompile, detail)),
             move |session| {
                 let mut answer = match &subject {
@@ -11925,7 +11990,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::REFERENCES,
-            None,
+            Answer::Read,
             Some((onecall::Tool::Xrefs, detail)),
             move |session| {
                 let mut answer = zword::annotations::present::by_name(
@@ -12024,7 +12089,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::REFERENCES,
-            None,
+            Answer::Read,
             Some((shape, detail)),
             move |session| {
                 let mut answer = zword::annotations::present::by_name(
@@ -12066,7 +12131,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Search strings and the functions whose instructions reference them, from path or binary_id. Matches substrings by default, including deep in long Go string runs. An empty first page of an exact query can include separate substring_candidates with their own coverage and evidence. Rows include references_total; page with next_offset. A brief function row can keep a single direct site in sites for anchoring a decompile instruction window. detail full adds offsets, sections, lengths and the fuller site list. String bytes are observed; references are inferred. For an exact unique string held by a switch on a selector value, the reply may include selector (the observed case value) and selector_stores (observed stores of that value in code the holder's callers reach; the link is inferred). In detail full, references_state none means no indexed encoded use; pointer tables and computed addresses may still reach the string. ARM32 data references are not modeled. No sweep required. A string no instruction references may list data_references: aligned pointer-sized data words whose loaded value (relocations applied) is its address, each with record_fields, the words around it with code pointers named as functions and string pointers as text. Values are observed; that they are pointers and the record bounds are inferred. When the string index is partial, string_index.completeness (detail full) and partial_reasons.string_index say which runs it left out, and an empty answer is not evidence of absence."
+        description = "Search strings and the functions whose instructions reference them, from path or binary_id. Matches substrings by default, including deep in long Go string runs. An empty first page of an exact query can include separate substring_candidates with their own coverage and evidence. Rows include references_total; page with next_offset. A brief function row can keep a single direct site in sites for anchoring a decompile instruction window. detail full adds offsets, sections, lengths and the fuller site list. String bytes are observed; references are inferred. For an exact unique string held by a switch on a selector value, the reply may include selector (the observed case value) and selector_stores (observed stores of that value in code the holder's callers reach; the link is inferred). In detail full, references_state is found, none (a complete index holds no encoded use), partial (none in an index that is not complete) or unmapped; pointer tables and computed addresses may still reach the string. ARM32 data references are not modeled. No sweep required. A string no instruction references may list data_references: aligned pointer-sized data words whose loaded value (relocations applied) is its address, each with record_fields, the words around it with code pointers named as functions and string pointers as text. Values are observed; that they are pointers and the record bounds are inferred. When the string index is partial, string_index.completeness (detail full) and partial_reasons.string_index say which runs it left out, and an empty answer is not evidence of absence."
     )]
     async fn find_string(
         &self,
@@ -12103,7 +12168,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::STRINGS,
-            None,
+            Answer::Read,
             Some((onecall::Tool::FindString, detail)),
             move |session| {
                 let mut answer = onecall::find_string_with_substrings(
@@ -12156,7 +12221,7 @@ impl Zword {
             request.binary,
             json!({ "strings": strings }),
             needs,
-            None,
+            Answer::Read,
             None,
             move |session| session.prepare(strings),
         )
@@ -12696,7 +12761,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| onecall::dataflow::value_origin(session, at, &what, detail),
         )
@@ -12747,7 +12812,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| onecall::dataflow::value_uses(session, at, what, offset, limit, detail),
         )
@@ -12793,7 +12858,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::REFERENCES,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| {
                 onecall::dataflow::caller_args(session, &subject, number, offset, limit, detail)
@@ -12888,7 +12953,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| {
                 onecall::emulate::emulate(session, &subject, emulation.clone(), render, detail)
@@ -12939,7 +13004,7 @@ impl Zword {
             run.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| {
                 onecall::emulate::emulate(session, &subject, emulation.clone(), render, detail)
@@ -13180,7 +13245,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::REFERENCES,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| {
                 zword::classes::tools::list_classes(
@@ -13223,7 +13288,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::REFERENCES,
-            Some(memo),
+            Answer::Analysis(memo),
             None,
             move |session| {
                 zword::classes::tools::read_class(session, &class, slot_offset, slot_limit, detail)
@@ -13381,7 +13446,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(search_tools::UNCACHED.to_owned()),
+            Answer::Scan,
             None,
             move |session| zword::search::search_bytes(session, &search),
         )
@@ -13409,7 +13474,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(search_tools::UNCACHED.to_owned()),
+            Answer::Scan,
             None,
             move |session| zword::search::search_instructions(session, &search),
         )
@@ -13437,7 +13502,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(search_tools::UNCACHED.to_owned()),
+            Answer::Scan,
             None,
             move |session| zword::search::search_constants(session, &search),
         )
@@ -13470,7 +13535,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| zword::annotations::tools::annotate(session, &edits, &writer),
         )
@@ -13507,7 +13572,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| zword::function_definitions::define(session, &requests, remove, &writer),
         )
@@ -13558,7 +13623,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| {
                 zword::annotations::tools::list(session.root, session.binary_id, &listing)
@@ -13586,7 +13651,7 @@ impl Zword {
             request.binary,
             json!({ "offset": offset, "revision": revision }),
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| {
                 zword::annotations::tools::export(
@@ -13628,7 +13693,10 @@ impl Zword {
                 "expected_revision": writer.expected_revision,
             }),
             Needs::FUNCTIONS,
-            None,
+            Answer::Change {
+                lane: Lane::Read,
+                left_out: Some("document"),
+            },
             None,
             move |session| {
                 zword::annotations::tools::import(
@@ -13678,18 +13746,22 @@ impl Zword {
             _ => return failure(anyhow::anyhow!("give file or text, not both")),
         };
         let arguments = json!({
-            "file": source.as_ref().ok().map(|(path, _)| path), "text_bytes": source.as_ref().err().map(String::len),
+            "file": source.as_ref().ok().map(|(path, _)| path),
             "format": request.format, "dry_run": options.dry_run,
             "image_base": request.image_base, "on_conflict": request.on_conflict,
             "allow_other_binary": options.allow_other_binary, "keep_observed": options.keep_observed,
             "by": options.writer.by.as_str(), "expected_revision": options.writer.expected_revision,
         });
+        let left_out = source.is_err().then_some("text");
         self.one_call(
             "interop_import",
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Change {
+                lane: Lane::Read,
+                left_out,
+            },
             None,
             move |session| {
                 let file_name = source
@@ -13737,7 +13809,7 @@ impl Zword {
             request.binary,
             json!({ "format": format.id(), "offset": offset, "revision": revision }),
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::interop::cli::export_page(session, format, offset, revision),
         )
@@ -13769,9 +13841,12 @@ impl Zword {
         self.one_call(
             "define_types",
             request.binary,
-            json!({"c": define.c, "pack": define.pack, "replace": define.replace, "check": define.check}),
+            json!({
+                "c": define.c, "pack": define.pack, "replace": define.replace,
+                "check": define.check, "by": writer.by.as_str(), "author": writer.author,
+            }),
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| zword::types::tools::define(session, &define, &writer),
         )
@@ -13814,7 +13889,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::types::tools::list(session.root, session.binary_id, &listing),
         )
@@ -13827,7 +13902,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18), p[k] and *p as p->field (and p->a.b[2]) where p's type is known and a member of exactly that width starts at the byte offset, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. status applied when the stored type changed the text (or a signature was set), partial with stored true and a message when it could not be shown (the function is too large for one answer, a dynamic index or pointer arithmetic on the variable, or a member that does not match), unchanged when nothing happened. Stored as an annotation (source declared, by agent or user)."
+        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18), p[k] and *p as p->field (and p->a.b[2]) where p's type is known and a member of exactly that width starts at the byte offset, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. status applied when the stored type changed the text (or a signature was set), partial with stored true and a message when it could not be shown (a dynamic index or pointer arithmetic on the variable, or a member that does not match), unchanged when nothing happened. Stored as an annotation (source declared, by agent or user)."
     )]
     async fn apply_type(
         &self,
@@ -13848,25 +13923,16 @@ impl Zword {
         let arguments = json!({
             "address": apply.address, "signature": apply.signature, "variable": apply.variable,
             "type": apply.type_text, "global": apply.global, "name": apply.name,
+            "by": writer.by.as_str(), "author": writer.author,
         });
         self.one_call(
             "apply_type",
             request.binary,
             arguments,
             Needs::FUNCTIONS,
+            Answer::CHANGE,
             None,
-            None,
-            move |session| {
-                zword::types::tools::apply(
-                    session,
-                    &apply,
-                    &writer,
-                    zword::types::tools::Budgets {
-                        decompile_bytes: zword::onecall::MCP_DECOMPILE_BYTES,
-                        reply_bytes: page_budget::DEFAULT_REPLY_BYTES,
-                    },
-                )
-            },
+            move |session| zword::types::tools::apply(session, &apply, &writer),
         )
         .await
     }
@@ -13904,17 +13970,18 @@ impl Zword {
             force: request.force,
             replace: request.replace,
             dry_run: request.dry_run,
+            again: None,
         };
         let arguments = json!({
             "debug_path": request.debug_path, "force": load.force, "replace": load.replace,
-            "dry_run": load.dry_run,
+            "dry_run": load.dry_run, "by": writer.by.as_str(), "author": writer.author,
         });
         self.one_call(
             "load_debug_info",
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| {
                 let _pinned = &pinned;
@@ -13956,14 +14023,15 @@ impl Zword {
         let arguments = json!({
             "kind": remove.kind, "name": remove.name, "address": remove.address,
             "variable": remove.variable, "debug_file": remove.debug_file,
-            "all_debug_info": remove.all_debug_info,
+            "all_debug_info": remove.all_debug_info, "by": writer.by.as_str(),
+            "author": writer.author,
         });
         self.one_call(
             "remove_types",
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| zword::types::tools::remove(session, &remove, &writer),
         )
@@ -14017,7 +14085,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::patch::tools::assemble(session, address, &text, forms),
         )
@@ -14048,7 +14116,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| zword::patch::edit(session, &edit),
         )
@@ -14084,7 +14152,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::patch::list(session, set.as_deref(), offset, limit, full),
         )
@@ -14121,7 +14189,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::patch::preview::preview(session, &set, &options),
         )
@@ -14175,7 +14243,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::CHANGE,
             None,
             move |session| {
                 let policy = state.policy();
@@ -14218,7 +14286,10 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            Some(libsig_tools::UNCACHED.to_owned()),
+            Answer::Change {
+                lane: Lane::Heavy,
+                left_out: None,
+            },
             None,
             move |session| zword::libsig::apply(session, &options),
         )
@@ -14246,7 +14317,7 @@ impl Zword {
             request.binary,
             arguments,
             Needs::FUNCTIONS,
-            None,
+            Answer::Read,
             None,
             move |session| zword::libsig::matches(session, &listing, full),
         )
@@ -14276,12 +14347,12 @@ const IMPORT_NEXT_INSPECT: &str =
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Elf, Gba, MachO, Pe, PsxExe};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
-    if !matches!(kind, Elf | Pe | MachO | PsxExe) {
+    if !matches!(kind, Elf | Pe | MachO | PsxExe | Gba) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
     // The same header read as inspect_artifact, with no member or table page.
@@ -14303,6 +14374,10 @@ fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
     if let Some(lowest) = lowest {
         observed["lowest_segment_address"] = json!(onecall::hex(lowest));
     }
+    if let Some(rpx) = &info.wiiu_rpx {
+        // It has no segments of its own: the analyses read its layout.
+        observed["wiiu_rpx"] = json!(rpx.module_kind);
+    }
     if let Some(unavailable) = &info.image_status {
         observed["image_status"] = json!(unavailable.status);
     }
@@ -14311,7 +14386,15 @@ fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
     let direct = info.image_status.is_none()
         && info.fat.is_none()
         && info.clr.is_none()
-        && info.relocatable.is_none();
+        && info
+            .vita
+            .as_ref()
+            .is_none_or(|page| matches!(page.status, "laid_out_on_analysis" | "partial"))
+        && info.relocatable.is_none()
+        && info
+            .wiiu_rpx
+            .as_ref()
+            .is_none_or(|rpx| rpx.status == "laid_out_on_analysis");
     let next = if direct {
         IMPORT_NEXT_NATIVE
     } else {
@@ -14484,7 +14567,11 @@ fn addressed_instruction_evidence(
             .context("missing instruction rows")?;
         compact_instruction_rows(&mut rows);
         window["observed"] = json!(rows.as_array().is_some_and(|rows| !rows.is_empty()));
-        if window["observed"] == true {
+        if let Some(base) = window.get("file_offset_base").cloned() {
+            // Bytes of a derived image, not of the imported file.
+            window["observed"] = json!(false);
+            window["source"] = base;
+        } else if window["observed"] == true {
             window["source"] = json!("original_file_bytes");
         }
         window["rows"] = rows;
@@ -14565,6 +14652,26 @@ fn mark_instruction_evidence(
         Ok((coordinates, image))
     };
     match coordinates() {
+        Ok((_, image)) if image.file_offset_base().is_some() => {
+            evidence["observed"] = json!(false);
+            evidence["source"] = json!(image.file_offset_base());
+            evidence["note"] = json!(
+                "These bytes are of the image zword laid out from this file (decompressed and \
+                 relocated), not of the file itself."
+            );
+            if name_evidence_targets(
+                state,
+                binary_id,
+                &image,
+                cookie_checks,
+                include_immediates,
+                evidence,
+            )
+            .is_err()
+            {
+                evidence["target_names"] = json!("unavailable");
+            }
+        }
         Ok((coordinates, image)) => {
             let rows = evidence["rows"].as_array_mut().into_iter().flatten();
             for (row, (source_index, file_offset)) in rows.zip(coordinates) {
@@ -16176,6 +16283,20 @@ fn merge_sweep_reports(
     latest
 }
 
+/// A preparing reply whose `retry` leaves an argument out says so in its
+/// message as well.
+fn name_left_out(mut reply: Value) -> Value {
+    if let (Some(name), Some(message)) = (
+        reply["retry"]["pass_again"][0].as_str(),
+        reply["message"].as_str(),
+    ) {
+        reply["message"] = json!(format!(
+            "{message} The arguments of retry leave out `{name}`: pass the same `{name}` again."
+        ));
+    }
+    reply
+}
+
 /// The arguments of a call as one stable string, for a result cache key.
 fn cache_tag(retry: &Value) -> String {
     retry["arguments"].to_string()
@@ -17319,6 +17440,9 @@ fn operator_policy(cli: &Cli, state: &State, capsule: bool) -> Result<security::
 // the inline `tests` module it would resolve against `src/bin/tests/`, a
 // directory that does not exist, which Linux path lookup rejects.
 #[cfg(test)]
+#[path = "../../tests/common/ask_again.rs"]
+mod ask_again;
+#[cfg(test)]
 #[path = "../../tests/dyld_builder/mod.rs"]
 mod dyld_builder;
 #[cfg(test)]
@@ -17449,6 +17573,71 @@ mod tests {
             let text = &result.content[0].as_text().expect("a text block").text;
             serde_json::from_str(text).expect("the text block is the JSON document")
         })
+    }
+
+    /// The answer to a call whose first result was `result`, for a test about
+    /// the answer: a reply that is still preparing is followed by the call
+    /// its `retry` names, until there is an answer.
+    async fn answered(service: &Zword, result: CallToolResult) -> Value {
+        structured(settled(service, result).await)
+    }
+
+    /// As [`answered`], of a call that may also be refused in the end.
+    async fn settled(service: &Zword, mut result: CallToolResult) -> CallToolResult {
+        let asking = ask_again::Asking::new();
+        while result.is_error != Some(true) {
+            let reply = structured(result.clone());
+            let Some(retry) = asking.again(&reply) else {
+                break;
+            };
+            macro_rules! ask {
+                ($($tool:ident)*) => {
+                    match retry["tool"].as_str() {
+                        $(Some(stringify!($tool)) => {
+                            let request = serde_json::from_value(retry["arguments"].clone());
+                            service.$tool(Parameters(request.unwrap())).await
+                        })*
+                        _ => panic!("no call to repeat in {reply}"),
+                    }
+                };
+            }
+            result = ask!(decompile list_functions xrefs callers callees find_string find_function
+                function_at resolve_data value_origin value_uses caller_args emulate_function
+                emulate_until);
+        }
+        result
+    }
+
+    /// The answer to `ask`, which is repeated as it is: a `retry` names the
+    /// binary by ID, and only an answer to a call by ID is kept in memory.
+    async fn answered_as_asked<F: Future<Output = CallToolResult>>(ask: impl Fn() -> F) -> Value {
+        let asking = ask_again::Asking::new();
+        loop {
+            let reply = structured(ask().await);
+            if asking.again(&reply).is_none() {
+                return reply;
+            }
+        }
+    }
+
+    /// As [`answered`], of a call whose reply has decompilations attached,
+    /// each with a budget of its own to run out of.
+    async fn answered_with_rows<F: Future<Output = CallToolResult>>(
+        service: &Zword,
+        ask: impl Fn() -> F,
+    ) -> Value {
+        let asking = ask_again::Asking::new();
+        loop {
+            let reply = answered(service, ask().await).await;
+            let mut rows = reply["decompiled"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(reply.get("target_decompilation"));
+            if !rows.any(|row| asking.again(row).is_some()) {
+                return reply;
+            }
+        }
     }
 
     #[tokio::test]
@@ -18854,13 +19043,9 @@ mod tests {
                 cancel,
             })
         };
-        let status = || {
-            Parameters(SweepJobRequest {
-                binary_id: binary_id.clone(),
-                sweep_id: sweep_id.clone(),
-                wait_ms: Some(2000),
-            })
-        };
+        let status =
+            |wait_ms| service.dex_sweep_progress(sweep_job(&binary_id, &sweep_id, Some(wait_ms)));
+        let ended = |answer: &Value| answer["job"]["job_status"] != "running";
         let rows = || {
             Parameters(SweepPageRequest {
                 binary_id: binary_id.clone(),
@@ -18897,13 +19082,20 @@ mod tests {
                 .await,
         );
         assert_eq!(repeat["already_running"], true, "{repeat}");
+        // The job waits for a worker, so a wait that ends first answers for
+        // a job that still runs.
+        let waiting = structured(status(1).await);
+        assert!(!ended(&waiting), "{waiting}");
         let stop = structured(
             service
                 .run_dex_sweep_slice(run(false, true, None, None))
                 .await,
         );
         assert_eq!(stop["cancel_requested"], true, "{stop}");
-        let stopped = structured(service.dex_sweep_progress(status()).await);
+        ended_job(status, ended).await;
+        // An answer reads the counts before the job. Those of this one are
+        // the last, as the job had ended before it.
+        let stopped = structured(status(1).await);
         assert_eq!(stopped["job"]["stop_reason"], "cancelled", "{stopped}");
         assert_eq!(stopped["pending"], 2, "{stopped}");
         drop(held);
@@ -18928,7 +19120,8 @@ mod tests {
                 .await,
         );
         assert_eq!(resumed["job_status"], "running", "{resumed}");
-        let finished = structured(service.dex_sweep_progress(status()).await);
+        ended_job(status, ended).await;
+        let finished = structured(status(1).await);
         assert_eq!(finished["pending"], 0, "{finished}");
         assert_eq!(finished["job"]["stop_reason"], "finished", "{finished}");
         assert_eq!(
@@ -21316,15 +21509,17 @@ mod tests {
 
         let bytes = native_fixtures::elf64_code(&onecall_fixtures::many_calls(300));
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
-        let whole = structured(
+        let whole = answered(
+            &service,
             service
                 .decompile(decompile_request(by_path(), at("0x1000")))
                 .await,
-        );
+        )
+        .await;
         let binary_id = whole["binary_id"].as_str().context("binary ID")?.to_owned();
         let pin = whole["decompilation"]["artifact_id"]
             .as_str()
-            .context("pin")?
+            .with_context(|| format!("no pin in {whole}"))?
             .to_owned();
         let count = whole["decompilation"]["line_count"]
             .as_u64()
@@ -22545,39 +22740,48 @@ mod tests {
                 string_site: "0x100000308",
             },
         ];
-        for expected in &fixtures {
+        for (index, expected) in fixtures.iter().enumerate() {
             let cold = || cold_service(&scratch.0, &expected.bytes, 1 << 20);
-            let imported = |value: &Value| {
-                assert_eq!(value["input"]["imported"], true, "{value}");
-                assert_eq!(value["input"]["path_check"], "full_digest");
-                assert!(matches!(
-                    value["status"].as_str(),
-                    Some("complete" | "partial")
-                ));
+            // A first reply names the input, whether it is preparing or not.
+            let imported = async |service: &Zword, result: CallToolResult| {
+                let first = structured(result.clone());
+                assert_eq!(first["input"]["imported"], true, "{first}");
+                assert_eq!(first["input"]["path_check"], "full_digest");
+                let value = answered(service, result).await;
+                assert!(
+                    matches!(value["status"].as_str(), Some("complete" | "partial")),
+                    "{value}"
+                );
+                value
             };
 
             // 1. By name.
-            let found = structured(
-                cold()
-                    .find_function(find_function_request(by_path(), expected.callee))
-                    .await,
-            );
-            imported(&found);
+            let other = cold();
+            let reply = other
+                .find_function(find_function_request(by_path(), expected.callee))
+                .await;
+            // The first cold calls of one format are held to their budget.
+            if index == 0 {
+                within_the_default_budget(&structured(reply.clone()));
+            }
+            let found = imported(&other, reply).await;
             assert_eq!(found["total"], 1, "{found}");
             assert_eq!(found["matches"][0]["address"], expected.callee_address);
             let binary_id = found["binary_id"].as_str().unwrap().to_owned();
 
             // 2. By interior address.
-            let inside = structured(
-                cold()
+            let other = cold();
+            let inside = imported(
+                &other,
+                other
                     .function_at(Parameters(FunctionAtRequest {
                         binary: by_path(),
                         address: expected.callee_interior.to_owned(),
                         detail: Some("full".to_owned()),
                     }))
                     .await,
-            );
-            imported(&inside);
+            )
+            .await;
             assert_eq!(inside["match"], "body");
             assert_eq!(inside["function"]["address"], expected.callee_address);
             assert_eq!(inside["function"]["name"], expected.callee);
@@ -22590,6 +22794,9 @@ mod tests {
                     .await,
             );
             assert_eq!(whole["input"]["imported"], true, "{whole}");
+            if index == 0 {
+                within_the_default_budget(&whole);
+            }
             if whole["status"] == "preparing" {
                 assert_eq!(whole["retryable"], true, "{whole}");
                 assert_eq!(
@@ -22616,11 +22823,14 @@ mod tests {
                 whole["decompilation"]["line_count"].as_u64().unwrap()
             );
             assert!(!text.is_empty());
-            let interior = structured(
-                cold()
+            let other = cold();
+            let interior = answered(
+                &other,
+                other
                     .decompile(decompile_request(by_path(), at(expected.callee_interior)))
                     .await,
-            );
+            )
+            .await;
             assert_eq!(interior["address"], expected.callee_address);
             assert_eq!(interior["address_match"], "body");
             assert_eq!(interior["pseudocode"], whole["pseudocode"]);
@@ -22635,12 +22845,14 @@ mod tests {
             assert_eq!(again["pseudocode"], whole["pseudocode"]);
 
             // 4. References.
-            let xrefs = structured(
-                cold()
+            let other = cold();
+            let xrefs = imported(
+                &other,
+                other
                     .xrefs(references(by_path(), named(expected.callee)))
                     .await,
-            );
-            imported(&xrefs);
+            )
+            .await;
             assert_eq!(xrefs["by_kind"], json!({"call": 1}), "{xrefs}");
             assert_eq!(xrefs["references"][0]["source"], expected.call_site);
             assert_eq!(
@@ -22650,12 +22862,13 @@ mod tests {
 
             // 5. Callers and callees.
             let service = cold();
-            let callers = structured(
+            let callers = imported(
+                &service,
                 service
                     .callers(references(by_path(), at(expected.callee_interior)))
                     .await,
-            );
-            imported(&callers);
+            )
+            .await;
             assert_eq!(callers["total"], 1, "{callers}");
             assert_eq!(callers["callers"][0]["name"], expected.caller);
             assert_eq!(callers["callers"][0]["address"], expected.caller_address);
@@ -22663,12 +22876,14 @@ mod tests {
                 callers["callers"][0]["call_sites"],
                 json!([expected.call_site])
             );
-            let callees = structured(
-                cold()
+            let other = cold();
+            let callees = imported(
+                &other,
+                other
                     .callees(references(by_path(), named(expected.caller)))
                     .await,
-            );
-            imported(&callees);
+            )
+            .await;
             let listed: Vec<&str> = callees["callees"]
                 .as_array()
                 .unwrap()
@@ -22678,12 +22893,14 @@ mod tests {
             assert!(listed.contains(&expected.callee_address), "{callees}");
 
             // 6. String to its functions.
-            let string = structured(
-                cold()
+            let other = cold();
+            let string = imported(
+                &other,
+                other
                     .find_string(find_string_request(by_path(), expected.string))
                     .await,
-            );
-            imported(&string);
+            )
+            .await;
             assert_eq!(string["total"], 1, "{string}");
             assert_eq!(string["strings"][0]["address"], expected.string_address);
             let users = string["strings"][0]["functions"].as_array().unwrap();
@@ -22749,7 +22966,14 @@ mod tests {
         assert_eq!(first["status"], "preparing", "{first}");
         assert_eq!(first["retryable"], true);
         assert_eq!(first["preparing"]["background"], true);
-        assert_eq!(first["preparing"]["stage"], "reference_scan");
+        // The function index is built on a thread of its own, for which the
+        // call waits a short time even without a budget. On a loaded machine
+        // that time can end first, and the stage is the index's.
+        let stage = first["preparing"]["stage"].as_str();
+        assert!(
+            matches!(stage, Some("function_index" | "reference_scan")),
+            "{first}"
+        );
         assert!(
             first["message"]
                 .as_str()
@@ -22757,10 +22981,13 @@ mod tests {
                 .contains("not an empty result")
         );
         // What is known is returned, and the call to repeat names the ID.
-        assert_eq!(
-            first["known"]["subject"]["function"]["address"],
-            target.as_str()
-        );
+        // Before the index there is nothing to know.
+        if stage == Some("reference_scan") {
+            assert_eq!(
+                first["known"]["subject"]["function"]["address"],
+                target.as_str()
+            );
+        }
         assert!(first.get("callers").is_none());
         let binary_id = first["binary_id"].as_str().unwrap().to_owned();
         assert_eq!(first["retry"]["tool"], "callers");
@@ -22902,7 +23129,12 @@ mod tests {
         let scratch = native_fixtures::Scratch::new("mcp-status-wait");
         let bytes = native_fixtures::elf64_code(&onecall_fixtures::many_calls(8));
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
-        let answer = structured(service.callers(references(by_path(), at("0x1000"))).await);
+        // Answered, so no preparation of its own runs beside the test's.
+        let answer = answered(
+            &service,
+            service.callers(references(by_path(), at("0x1000"))).await,
+        )
+        .await;
         let binary_id = answer["binary_id"].as_str().unwrap().to_owned();
         let job = Arc::new(Job::default());
         service
@@ -22940,6 +23172,28 @@ mod tests {
         assert_ne!(polled["status"], "preparing", "{polled}");
         assert!(polled["waited_ms"].as_u64().unwrap() >= 50, "{polled}");
         Ok(())
+    }
+
+    /// The answer of `ask`, given a `wait_ms`, once `ended` holds. A timed
+    /// wait can end before the job does, as the short first one is likely to.
+    async fn ended_job<F: Future<Output = CallToolResult>>(
+        ask: impl Fn(u64) -> F,
+        ended: impl Fn(&Value) -> bool,
+    ) -> Value {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let started = Instant::now();
+        let mut wait_ms = 1;
+        loop {
+            let answer = structured(ask(wait_ms).await);
+            if ended(&answer) {
+                return answer;
+            }
+            assert!(
+                started.elapsed() < LIMIT,
+                "the job did not end within {LIMIT:?}; the last answer: {answer}"
+            );
+            wait_ms = 2_000;
+        }
     }
 
     fn sweep_job(
@@ -23246,12 +23500,13 @@ mod tests {
             matches!(immediate["status"].as_str(), Some("running" | "finished")),
             "{immediate}"
         );
+        // One call waits for the end of the job, as the tool promises.
         let cancelling = structured(
             service
                 .cancel_sweep(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))
                 .await,
         );
-        assert_eq!(cancelling["cancel_requested"], true);
+        assert_eq!(cancelling["cancel_requested"], true, "{cancelling}");
         assert_eq!(cancelling["status"], "finished", "{cancelling}");
         assert_eq!(cancelling["stop_reason"], "cancelled", "{cancelling}");
         let stopped = structured(
@@ -23278,7 +23533,8 @@ mod tests {
         assert_eq!(service.state.workers.available_permits(), 4);
 
         // Interactive tools answer on the same store while results are partial.
-        let entry = structured(
+        let entry = answered(
+            &service,
             service
                 .function_at(Parameters(FunctionAtRequest {
                     binary: by_id(&binary_id),
@@ -23286,8 +23542,9 @@ mod tests {
                     detail: Some("full".to_owned()),
                 }))
                 .await,
-        );
-        assert_eq!(entry["match"], "entry");
+        )
+        .await;
+        assert_eq!(entry["match"], "entry", "{entry}");
 
         // Resume with the sweep ID and let it finish.
         let resumed = structured(
@@ -23300,11 +23557,13 @@ mod tests {
         // A cold one-call task is answered while the job holds its three
         // workers: the fourth shared worker is left for interactive calls.
         // The last call is at 0x1000 + 5 * 399 and targets 0x1000 + 5 * 400 + 1 + 399.
+        // Asked again, it could wait for the job to end.
         let during = structured(
             service
                 .callers(references(by_id(&binary_id), at("0x1960")))
                 .await,
         );
+        within_the_default_budget(&during);
         assert_eq!(during["total"], 1, "{during}");
         assert_eq!(during["callers"][0]["address"], "0x1000");
         assert_eq!(during["callers"][0]["call_sites"], json!(["0x17cb"]));
@@ -23361,11 +23620,11 @@ mod tests {
                 .start_sweep(start_sweep_request(Some(&binary_id), None, Some(&sweep_id)))
                 .await,
         );
-        let idle = structured(
-            other
-                .sweep_job_status(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))
-                .await,
-        );
+        let idle = ended_job(
+            |wait_ms| other.sweep_job_status(sweep_job(&binary_id, &sweep_id, Some(wait_ms))),
+            |answer| answer["status"] != "running",
+        )
+        .await;
         assert_eq!(idle["stop_reason"], "finished", "{idle}");
         assert_eq!(idle["report"]["published"], 0);
 
@@ -23676,7 +23935,8 @@ mod tests {
         assert!(message(service.callers(large).await).contains("limit"));
         let mut past = references(by_path(), named("helper"));
         past.0.offset = Some(2);
-        assert!(message(service.xrefs(past).await).contains("offset"));
+        let past = settled(&service, service.xrefs(past).await).await;
+        assert!(message(past).contains("offset"));
         let mut bytes_bound = decompile_request(by_path(), named("main"));
         bytes_bound.0.max_bytes = Some(onecall::MAX_DECOMPILE_BYTES + 1);
         assert!(message(service.decompile(bytes_bound).await).contains("max_bytes"));
@@ -23693,19 +23953,23 @@ mod tests {
         );
 
         // Explicit states for names that do not denote code.
-        let unknown = structured(
+        let unknown = answered(
+            &service,
             service
                 .decompile(decompile_request(by_path(), named("no_such_function")))
                 .await,
-        );
-        assert_eq!(unknown["status"], "not_found");
-        let data = structured(
+        )
+        .await;
+        assert_eq!(unknown["status"], "not_found", "{unknown}");
+        let data = answered(
+            &service,
             service
                 .decompile(decompile_request(by_path(), named("_ZN3foo3barE")))
                 .await,
-        );
-        assert_eq!(data["status"], "not_found");
-        assert_eq!(data["target"]["kind"], "data");
+        )
+        .await;
+        assert_eq!(data["status"], "not_found", "{data}");
+        assert_eq!(data["target"]["kind"], "data", "{data}");
 
         // The older navigation tools take the path too.
         let built = structured(
@@ -23746,8 +24010,12 @@ mod tests {
 
         // Bytes that are not a native image are an explicit unsupported state.
         let junk = cold_service(&scratch.0, &[0x5a; 2048], 1 << 20);
-        let unsupported = structured(junk.callers(references(by_path(), at("0x1000"))).await);
-        assert_eq!(unsupported["status"], "unsupported");
+        let unsupported = answered(
+            &junk,
+            junk.callers(references(by_path(), at("0x1000"))).await,
+        )
+        .await;
+        assert_eq!(unsupported["status"], "unsupported", "{unsupported}");
         Ok(())
     }
     /// A finished one-call answer by ID is a function of immutable indexes,
@@ -23846,22 +24114,17 @@ mod tests {
         let bytes = onecall_fixtures::elf(native_fixtures::elf64());
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
         let cached = || service.state.results.lock().unwrap().results.len();
-        let by_path = structured(
-            service
-                .callers(references(by_path(), named("helper")))
-                .await,
-        );
+        let by_path =
+            answered_as_asked(|| service.callers(references(by_path(), named("helper")))).await;
         assert_eq!(cached(), 0);
         // The fixture's documented answer: main calls helper at 0x400107.
-        assert_eq!(by_path["callers"][0]["name"], "main");
+        assert_eq!(by_path["callers"][0]["name"], "main", "{by_path}");
         assert_eq!(by_path["callers"][0]["call_sites"], json!(["0x400107"]));
         let binary_id = by_path["binary_id"].as_str().unwrap().to_owned();
-        let first = structured(
-            service
-                .callers(references(by_id(&binary_id), named("helper")))
-                .await,
-        );
-        assert_eq!(first["callers"], by_path["callers"]);
+        let first =
+            answered_as_asked(|| service.callers(references(by_id(&binary_id), named("helper"))))
+                .await;
+        assert_eq!(first["callers"], by_path["callers"], "{first}");
         assert_eq!(cached(), 1);
         // With every read and analysis slot taken, the repeat still answers.
         let reads = service.state.read_requests.available_permits() as u32;
@@ -23905,16 +24168,14 @@ mod tests {
         let cached = || service.state.results.lock().unwrap().results.len();
 
         // A path-addressed call checks the path every time and is not kept.
-        let whole = structured(
-            service
-                .decompile(decompile_request(by_path(), named("main")))
-                .await,
-        );
+        let whole =
+            answered_as_asked(|| service.decompile(decompile_request(by_path(), named("main"))))
+                .await;
         assert_eq!(cached(), 0);
         let binary_id = whole["binary_id"].as_str().unwrap().to_owned();
         let artifact_id = whole["decompilation"]["artifact_id"]
             .as_str()
-            .unwrap()
+            .unwrap_or_else(|| panic!("no artifact in {whole}"))
             .to_owned();
         let line_count = whole["decompilation"]["line_count"].as_u64().unwrap() as usize;
         assert!(line_count >= 2, "main is lea, call, ret");
@@ -23988,12 +24249,14 @@ mod tests {
         let second = structured(page(1, &artifact_id).await);
         assert_eq!(second["offset"], 1);
         assert_eq!(cached(), 2);
-        let by_identifier = structured(
-            service
-                .decompile(decompile_request(by_id(&binary_id), named("main")))
-                .await,
+        let by_identifier = answered_as_asked(|| {
+            service.decompile(decompile_request(by_id(&binary_id), named("main")))
+        })
+        .await;
+        assert_eq!(
+            by_identifier["pseudocode"], whole["pseudocode"],
+            "{by_identifier}"
         );
-        assert_eq!(by_identifier["pseudocode"], whole["pseudocode"]);
         assert_eq!(
             by_identifier["decompilation"]["artifact_id"],
             artifact_id.as_str()
@@ -24681,7 +24944,7 @@ mod tests {
         let request: FunctionAtRequest = serde_json::from_value(
             json!({"binary_id": id, "address": "0x200110", "detail": "full"}),
         )?;
-        let at = structured(service.function_at(Parameters(request)).await);
+        let at = answered(&service, service.function_at(Parameters(request)).await).await;
         assert_eq!(at["match"], "entry", "{at}");
         assert_eq!(at["function"]["confidence"], "user", "{at}");
         // Too many entries are refused before any is read.
@@ -24754,8 +25017,8 @@ mod tests {
             request.0.compact_evidence = !full;
             request
         };
-        let full = structured(service.decompile(request(true)).await);
-        let compact = structured(service.decompile(request(false)).await);
+        let full = answered(&service, service.decompile(request(true)).await).await;
+        let compact = answered(&service, service.decompile(request(false)).await).await;
         assert_eq!(full["complete_text"], true, "{full}");
         assert_eq!(compact["complete_text"], true, "{compact}");
         assert_eq!(
@@ -24796,7 +25059,7 @@ mod tests {
         let budget = 3072;
         let mut bounded = request(false);
         bounded.0.max_reply_bytes = Some(budget);
-        let page = structured(service.decompile(bounded).await);
+        let page = answered(&service, service.decompile(bounded).await).await;
         assert!(serde_json::to_vec(&page)?.len() <= budget);
         let next = page["next_offset"]
             .as_u64()
@@ -24805,11 +25068,13 @@ mod tests {
         assert_eq!(page["lines"], json!(&compact_lines[..next]));
         let arguments = page["next_call"]["arguments"].clone();
         assert_eq!(arguments["compact_evidence"], true);
-        let next_page = structured(
+        let next_page = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(arguments)?))
                 .await,
-        );
+        )
+        .await;
         let rows = next_page["lines"]
             .as_array()
             .context("missing continued evidence")?;
@@ -24823,11 +25088,13 @@ mod tests {
         let bytes = native_fixtures::elf64_code(&[0x31, 0xc0, 0xc3]);
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
         let call = |arguments| async {
-            structured(
+            answered(
+                &service,
                 service
                     .decompile(Parameters(serde_json::from_value(arguments).unwrap()))
                     .await,
             )
+            .await
         };
         let entry = call(json!({
             "path": "fixture.bin",
@@ -24874,14 +25141,16 @@ mod tests {
         let scratch = native_fixtures::Scratch::new("mcp-instruction-evidence");
         let bytes = native_fixtures::elf64_code(&[0x31, 0xc0, 0xc3]);
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
-        let reply = structured(
+        let reply = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(json!({
                     "path": "fixture.bin", "address": "0x1000", "assume_entry": true,
                     "instruction_limit": 1
                 }))?))
                 .await,
-        );
+        )
+        .await;
         let first = &reply["instruction_evidence"];
         assert_eq!(first["total"], 2, "{reply}");
         assert_eq!(first["truncated"], true);
@@ -24949,11 +25218,15 @@ mod tests {
         let bytes = native_fixtures::elf64_code(&code);
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
         let decompile = |arguments| async {
-            Ok::<_, anyhow::Error>(structured(
-                service
-                    .decompile(Parameters(serde_json::from_value(arguments)?))
-                    .await,
-            ))
+            Ok::<_, anyhow::Error>(
+                answered(
+                    &service,
+                    service
+                        .decompile(Parameters(serde_json::from_value(arguments)?))
+                        .await,
+                )
+                .await,
+            )
         };
         let reply = decompile(json!({
             "path": "fixture.bin", "address": "0x1000", "assume_entry": true,
@@ -25145,28 +25418,34 @@ mod tests {
             "path": "fixture.bin", "address": "0x1000", "assume_entry": true,
             "instruction_limit": 2
         });
-        let default = structured(
+        let default = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(request.clone())?))
                 .await,
-        );
+        )
+        .await;
         let default_evidence = &default["instruction_evidence"];
         assert_eq!(default_evidence["observed"], true, "{default}");
         assert_eq!(default_evidence["rows"][0]["bytes"], "b834120000");
         assert!(default_evidence["rows"][0].get("immediates").is_none());
 
         request["immediates"] = json!(true);
-        let prefix = structured(
+        let prefix = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(request.clone())?))
                 .await,
-        );
+        )
+        .await;
         request["instruction_address"] = json!("0x1000");
-        let anchored = structured(
+        let anchored = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(request)?))
                 .await,
-        );
+        )
+        .await;
         for reply in [&prefix, &anchored] {
             let evidence = &reply["instruction_evidence"];
             assert_eq!(evidence["observed"], true, "{reply}");
@@ -25203,13 +25482,26 @@ mod tests {
         let scratch = native_fixtures::Scratch::new("mcp-instruction-evidence-names");
         let (service, id) =
             imported_fixture(&scratch.0, "tests/fixtures/types/dwarf/c_gcc_dwarf4_O0.elf").await?;
-        let reply = structured(
+        // A cold call whose budget ends first has no pseudocode and so no
+        // evidence for it: it says that it is preparing, and its retry asks
+        // for the evidence again.
+        let cold = structured(
             service
                 .decompile(Parameters(serde_json::from_value(json!({
-                    "binary_id": id, "name": "main", "instruction_limit": 64
+                    "binary_id": id, "name": "main", "instruction_limit": 64, "budget_ms": 0
                 }))?))
                 .await,
         );
+        assert_eq!(cold["status"], "preparing", "{cold}");
+        assert!(cold.get("pseudocode").is_none(), "{cold}");
+        assert!(cold.get("instruction_evidence").is_none(), "{cold}");
+        assert_eq!(cold["retry"]["tool"], "decompile", "{cold}");
+        assert_eq!(
+            cold["retry"]["arguments"]["instruction_limit"], 64,
+            "{cold}"
+        );
+        let again = serde_json::from_value(cold["retry"]["arguments"].clone())?;
+        let reply = answered(&service, service.decompile(Parameters(again)).await).await;
         let evidence = &reply["instruction_evidence"];
         assert_eq!(evidence["observed"], true, "{reply}");
         let rows = evidence["rows"].as_array().unwrap();
@@ -25246,14 +25538,16 @@ mod tests {
             &fs::read(fixtures.join("demo-x86_64.o"))?,
             1 << 20,
         );
-        let reply = structured(
+        let reply = answered(
+            &service,
             service
                 .decompile(Parameters(serde_json::from_value(json!({
                     "path": "fixture.bin", "address": "0x10070", "assume_entry": true,
                     "instruction_limit": 4
                 }))?))
                 .await,
-        );
+        )
+        .await;
         let evidence = &reply["instruction_evidence"];
         assert!(!evidence["rows"].as_array().unwrap().is_empty(), "{reply}");
         assert_eq!(evidence["observed"], false, "{reply}");
@@ -25267,6 +25561,72 @@ mod tests {
         for row in evidence["rows"].as_array().unwrap() {
             assert!(row.get("file_offset").is_none(), "{row}");
         }
+        Ok(())
+    }
+
+    /// A Wii U RPX answers by name over MCP, and no byte of the image zword
+    /// laid out from it is called a byte of the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wiiu_rpx_answers_by_name_and_its_bytes_are_not_called_observed() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-wiiu-rpx");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wiiu/demo-gnu.rpx");
+        let service = cold_service(&scratch.0, &fs::read(fixture)?, 1 << 20);
+        let imported = structured(
+            service
+                .import_artifact(Parameters(ImportRequest {
+                    path: "fixture.bin".to_owned(),
+                }))
+                .await,
+        );
+        assert_eq!(imported["observed"]["wiiu_rpx"], "rpx", "{imported}");
+        assert_eq!(imported["next"], IMPORT_NEXT_NATIVE, "{imported}");
+        for window in [json!({}), json!({"instruction_address": "0x2000258"})] {
+            let mut request = json!({
+                "path": "fixture.bin", "address": "0x2000254", "instruction_limit": 4
+            });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(window.as_object().unwrap().clone());
+            let reply = answered(
+                &service,
+                service
+                    .decompile(Parameters(serde_json::from_value(request)?))
+                    .await,
+            )
+            .await;
+            let text = reply["pseudocode"].as_str().unwrap_or_default();
+            assert!(text.contains("OSReport("), "{reply}");
+            let evidence = &reply["instruction_evidence"];
+            let rows = evidence["rows"].as_array();
+            assert!(rows.is_some_and(|rows| !rows.is_empty()), "{reply}");
+            assert_eq!(evidence["observed"], false, "{reply}");
+            assert_eq!(evidence["source"], "wiiu_rpx_layout", "{reply}");
+        }
+        let callers = answered(
+            &service,
+            service
+                .callers(Parameters(serde_json::from_value(json!({
+                    "path": "fixture.bin", "name": "memcpy_s"
+                }))?))
+                .await,
+        )
+        .await;
+        assert_eq!(callers["callers"][0]["name"], "start", "{callers}");
+        let found = answered(
+            &service,
+            service
+                .find_string(Parameters(serde_json::from_value(json!({
+                    "path": "fixture.bin", "text": "out of memory"
+                }))?))
+                .await,
+        )
+        .await;
+        assert_eq!(
+            found["strings"][0]["functions"][0]["name"], "allocate",
+            "{found}"
+        );
         Ok(())
     }
 
@@ -25361,7 +25721,7 @@ mod tests {
         let service = cold_service(&scratch.0, &bytes, 1 << 20);
         let mut brief = find_function_request(by_path(), "_msg");
         brief.0.detail = None;
-        let found = structured(service.find_function(brief).await);
+        let found = answered(&service, service.find_function(brief).await).await;
         assert_eq!(found["detail"], "brief", "{found}");
         assert!(found.get("functions").is_none(), "{found}");
         let row = &found["matches"][0];
@@ -25381,7 +25741,8 @@ mod tests {
         );
         assert!(!next.contains("kind import"), "{next}");
 
-        let resolved = structured(
+        let resolved = answered(
+            &service,
             service
                 .resolve_data(Parameters(ResolveDataRequest {
                     binary: by_path(),
@@ -25389,7 +25750,8 @@ mod tests {
                     address: None,
                 }))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(resolved["kind"], "data", "{resolved}");
         assert_eq!(resolved["address"], "0x8000", "{resolved}");
         assert_eq!(resolved["pointee"]["value"], "0x450", "{resolved}");
@@ -25397,7 +25759,8 @@ mod tests {
         assert_eq!(resolved["pointee"]["to"]["address"], "0x450", "{resolved}");
         assert!(serde_json::to_vec(&resolved)?.len() <= 8 * 1024);
 
-        let at = structured(
+        let at = answered(
+            &service,
             service
                 .function_at(Parameters(FunctionAtRequest {
                     binary: by_path(),
@@ -25405,7 +25768,8 @@ mod tests {
                     detail: None,
                 }))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(at["match"], "gap", "{at}");
         assert_eq!(at["data_symbol"]["name"], "_msg", "{at}");
         assert_eq!(at["data_symbol"]["kind"], "data", "{at}");
@@ -25815,7 +26179,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        let answer = structured(service.decompile(request("pe_helper")).await);
+        let answer = answered(&service, service.decompile(request("pe_helper")).await).await;
         assert_eq!(answer["address_match"], "pe_export", "{answer}");
         assert_eq!(answer["function"]["name"], "pe_helper");
         assert_eq!(answer["function"]["named_by"], json!(["pe_export"]));
@@ -25831,14 +26195,14 @@ mod tests {
             line["source"]["address"] == "0x140001010" && line["source"]["bytes"] == "31c0"
         }));
 
-        let absent = structured(service.decompile(request("PE_HELPER")).await);
+        let absent = answered(&service, service.decompile(request("PE_HELPER")).await).await;
         assert_eq!(absent["status"], "not_found", "{absent}");
 
         for target in [0x2000_u32, 0x20f8] {
             let mut bytes = bytes.clone();
             bytes[0x4b4..0x4b8].copy_from_slice(&target.to_le_bytes());
             let service = cold_service(&scratch.0, &bytes, 1 << 20);
-            let no_code = structured(service.decompile(request("pe_helper")).await);
+            let no_code = answered(&service, service.decompile(request("pe_helper")).await).await;
             assert_eq!(no_code["status"], "not_found", "{no_code}");
         }
 
@@ -25846,12 +26210,12 @@ mod tests {
         duplicate[0x4c0..0x4c4].copy_from_slice(&0x20e9_u32.to_le_bytes());
         let scratch = native_fixtures::Scratch::new("mcp-pe-export-ambiguous");
         let service = cold_service(&scratch.0, &duplicate, 1 << 20);
-        let ambiguous = structured(service.decompile(request("pe_helper")).await);
+        let ambiguous = answered(&service, service.decompile(request("pe_helper")).await).await;
         assert_eq!(ambiguous["status"], "ambiguous", "{ambiguous}");
 
         duplicate[0x498..0x49c].copy_from_slice(&262_145_u32.to_le_bytes());
         let service = cold_service(&scratch.0, &duplicate, 1 << 20);
-        let partial = structured(service.decompile(request("pe_helper")).await);
+        let partial = answered(&service, service.decompile(request("pe_helper")).await).await;
         assert_eq!(partial["status"], "partial", "{partial}");
         assert_eq!(partial["partial"], json!(["pe_exports"]), "{partial}");
         Ok(())
@@ -26058,24 +26422,27 @@ mod tests {
                 name_sources: false,
             }))
         };
-        let first = structured(list(None, Some(2), None, false).await);
+        let first = answered(&service, list(None, Some(2), None, false).await).await;
         assert_eq!(first["source"], "discovery_only", "{first}");
         assert_eq!(first["total"], count + 1);
         assert_eq!(first["functions"][0]["address"], "0x1000");
         assert_eq!(first["functions"][1]["address"], "0x17d1");
         assert_eq!(first["next_offset"], 2);
-        let tail = structured(list(Some(1), None, Some("0x195f"), false).await);
+        let tail = answered(&service, list(Some(1), None, Some("0x195f"), false).await).await;
         assert_eq!(tail["total"], 2, "{tail}");
         assert_eq!(tail["functions"][0]["address"], "0x1960");
         assert_eq!(tail["next_offset"], Value::Null);
         // The fixture has no symbol table: nothing is named.
-        let named = structured(list(None, None, None, true).await);
+        let named = answered(&service, list(None, None, None, true).await).await;
         assert_eq!(named["total"], 0, "{named}");
 
-        let mut request = references(by_path(), at("0x1960"));
-        request.0.decompile_rows = Some(1);
-        request.0.with_target = true;
-        let callers = structured(service.callers(request).await);
+        let callers = answered_with_rows(&service, || {
+            let mut request = references(by_path(), at("0x1960"));
+            request.0.decompile_rows = Some(1);
+            request.0.with_target = true;
+            service.callers(request)
+        })
+        .await;
         assert_eq!(callers["total"], 1, "{callers}");
         let caller = &callers["decompiled"][0];
         assert_eq!(caller["address"], "0x1000", "{callers}");
@@ -26085,14 +26452,19 @@ mod tests {
         assert_eq!(callers["target_decompilation"]["address"], "0x1960");
         assert!(callers["target_decompilation"]["pseudocode"].is_string());
 
-        let mut request = references(by_path(), at("0x1960"));
-        request.0.decompile_rows = Some(1);
-        request.0.decompile_bytes = Some(512);
-        let answer = structured(service.callers(request).await);
+        let answer = answered_with_rows(&service, || {
+            let mut request = references(by_path(), at("0x1960"));
+            request.0.decompile_rows = Some(1);
+            request.0.decompile_bytes = Some(512);
+            service.callers(request)
+        })
+        .await;
         let attachment = &answer["decompiled"][0];
         let excerpt = &attachment["at_uses"];
         let head = attachment["pseudocode"].as_str().unwrap();
-        let body = excerpt["pseudocode"].as_str().unwrap();
+        let body = excerpt["pseudocode"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no at_uses in {answer}"));
         assert!(body.contains("1960"), "{answer}");
         assert!(head.len() + body.len() <= 512, "{answer}");
         assert_eq!(attachment["next_offset"], head.lines().count());
@@ -26296,11 +26668,18 @@ mod tests {
             })
         };
         let text = "0000000140001007 T helper_renamed\n";
-        let dry = structured(
-            service
-                .interop_import(request(by_path(), None, Some(text), true))
-                .await,
-        );
+        // The retry of an import names the length of its text, not the text.
+        let asking = ask_again::Asking::new();
+        let dry = loop {
+            let reply = structured(
+                service
+                    .interop_import(request(by_path(), None, Some(text), true))
+                    .await,
+            );
+            if asking.again(&reply).is_none() {
+                break reply;
+            }
+        };
         assert_eq!(dry["status"], "dry_run", "{dry}");
         assert_eq!(dry["format"]["id"], "symbols", "{dry}");
         let binary_id = dry["binary_id"].as_str().unwrap().to_owned();
@@ -26354,6 +26733,203 @@ mod tests {
             script.contains("P\\t140001007\\tcalled once\\n"),
             "{script}"
         );
+        Ok(())
+    }
+
+    /// A NID database for the Vita fixture, whose module imports
+    /// 0x12345678 of this library.
+    fn nid_database(row: &str) -> Value {
+        json!(format!(
+            "modules:\n  SceLibKernel:\n    nid: 0x1\n    libraries:\n      SceLibKernel:\n        \
+             nid: 0xCAE9ACE6\n        functions:\n          {row}\n"
+        ))
+    }
+
+    fn vita_service(scratch: &Path) -> (Zword, String) {
+        let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vita/module.velf");
+        let service = cold_service(scratch, &fs::read(module).unwrap(), 1 << 20);
+        let (store, inputs) = (&service.state.store, &service.state.import_root);
+        let snapshot = store::snapshot_input(&inputs.join("fixture.bin"), store, 1 << 20);
+        (service, snapshot.unwrap().binary_id)
+    }
+
+    /// The arguments of these calls are equal but for the document, which no
+    /// cache key holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_is_not_answered_with_the_reply_to_another_document() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-import-answers");
+        let (service, id) = vita_service(&scratch.0);
+        let import = async |document: Value| {
+            let request = json!({"binary_id": id, "document": document, "budget_ms": 60_000});
+            service
+                .import_annotations(Parameters(serde_json::from_value(request).unwrap()))
+                .await
+        };
+        let revision = || zword::annotations::revision(&service.state.store, &id).unwrap();
+
+        let none = structured(import(nid_database("nothingHere: 0x00000001")).await);
+        assert_eq!(none["status"], "complete", "{none}");
+        assert_eq!((&none["names"], revision()), (&json!(0), 0), "{none}");
+        let named = structured(import(nid_database("sceTestArm: 0x12345678")).await);
+        assert_eq!((&named["names"], revision()), (&json!(1), 1), "{named}");
+        // The same database again: what it says now, not what it said.
+        for _ in 0..2 {
+            let again = structured(import(nid_database("sceTestArm: 0x12345678")).await);
+            assert_eq!(again["names"], 0, "{again}");
+            assert_eq!(again["already_named"], 1, "{again}");
+        }
+        let wrong = import(json!({
+            "format": "wrong", "version": 9, "binary_id": id, "entries": []
+        }))
+        .await;
+        let wrong = wrong.structured_content.unwrap();
+        assert!(
+            matches!(wrong["status"].as_str(), Some("rejected" | "failed")),
+            "{wrong}"
+        );
+        assert_eq!(revision(), 1);
+        Ok(())
+    }
+
+    /// A debug file is named by its path: the reply is about what it holds
+    /// at the call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_debug_file_replaced_under_its_name_is_read_again() -> Result<()> {
+        use object::{Object, ObjectSection};
+        let scratch = native_fixtures::Scratch::new("mcp-debug-file-replaced");
+        let (service, id) =
+            imported_fixture(&scratch.0, "tests/fixtures/types/dwarf/c_gcc_dwarf4_O0.elf").await?;
+        let whole = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/types/dwarf/c_gcc_dwarf4_O0.elf"),
+        )?;
+        let (start, size) = object::File::parse(&*whole)?
+            .section_by_name(".debug_abbrev")
+            .and_then(|section| section.file_range())
+            .context(".debug_abbrev")?;
+        let mut damaged = whole.clone();
+        damaged[(start + size / 2) as usize..(start + size) as usize].fill(0);
+        let file = service.state.import_root.join("debug.elf");
+        let dry_run = async || {
+            let request = json!({
+                "binary_id": id, "debug_path": "debug.elf", "dry_run": true, "budget_ms": 60_000
+            });
+            let request = Parameters(serde_json::from_value(request).unwrap());
+            structured(service.load_debug_info(request).await)
+        };
+        fs::write(&file, damaged)?;
+        assert_eq!(dry_run().await["status"], "partial");
+        fs::write(&file, whole)?;
+        assert_eq!(dry_run().await["status"], "checked");
+        Ok(())
+    }
+
+    /// The text of an import is not sent back. The retry says that it is
+    /// missing, and is a call the tool takes once it is added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retry_of_an_import_names_what_to_pass_again() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-import-retry");
+        let (service, id) = vita_service(&scratch.0);
+        let symbols = json!("81000000 T named_by_symbols\n");
+        for (tool, field, content) in [
+            (
+                "import_annotations",
+                "document",
+                nid_database("sceTestArm: 0x12345678"),
+            ),
+            ("interop_import", "text", symbols),
+        ] {
+            let mut caller = Caller::new(service.clone());
+            let preparations = || service.state.preparations.lock().unwrap();
+            preparations().insert(id.clone(), Arc::new(Job::default()));
+            let mut request = json!({"binary_id": id, "budget_ms": 0});
+            request[field] = content.clone();
+            let (_, reply, _) = caller.call(tool, request).await?;
+            preparations().remove(&id);
+            assert_eq!(reply["status"], "preparing", "{reply}");
+            let retry = &reply["retry"];
+            assert_eq!(retry["tool"], tool, "{reply}");
+            assert_eq!(retry["pass_again"], json!([field]), "{reply}");
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`{field}` again")), "{message}");
+
+            let mut again = retry["arguments"].clone();
+            assert!(again.get(field).is_none(), "{reply}");
+            again[field] = content;
+            again["budget_ms"] = json!(60_000);
+            let (failed, answer, _) = caller.call(tool, again).await?;
+            assert!(!failed, "{answer}");
+            assert!(
+                matches!(answer["status"].as_str(), Some("complete" | "applied")),
+                "{answer}"
+            );
+        }
+        // A file is named whole: nothing is left out.
+        fs::write(
+            service.state.import_root.join("names.txt"),
+            "81000000 T a\n",
+        )?;
+        let mut caller = Caller::new(service.clone());
+        let preparations = || service.state.preparations.lock().unwrap();
+        preparations().insert(id.clone(), Arc::new(Job::default()));
+        let request = json!({"binary_id": id, "file": "names.txt", "budget_ms": 0});
+        let (_, reply, _) = caller.call("interop_import", request).await?;
+        preparations().remove(&id);
+        assert_eq!(reply["retry"]["pass_again"], Value::Null, "{reply}");
+        Ok(())
+    }
+
+    /// A repeated call records the writer the first one named. The author of
+    /// an interop_import is the file: it takes no argument for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retry_of_a_change_names_its_writer() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-retry-writer");
+        let (service, id) =
+            imported_fixture(&scratch.0, "tests/fixtures/types/dwarf/c_gcc_dwarf4_O0.elf").await?;
+        let names = service.state.import_root.join("names.txt");
+        fs::write(&names, "401000 T a\n")?;
+        let mut caller = Caller::new(service.clone());
+        for (tool, arguments) in [
+            (
+                "apply_type",
+                json!({"address": "0x401000", "signature": "int f(void)"}),
+            ),
+            ("load_debug_info", json!({"dry_run": true})),
+            ("remove_types", json!({"kind": "struct", "name": "conn"})),
+            ("interop_import", json!({"file": names})),
+            ("define_types", json!({"c": "struct conn { int fd; };"})),
+        ] {
+            let mut request = arguments;
+            request["binary_id"] = json!(id);
+            request["budget_ms"] = json!(0);
+            request["by"] = json!("user");
+            if tool != "interop_import" {
+                request["author"] = json!("someone");
+            }
+            let preparations = || service.state.preparations.lock().unwrap();
+            preparations().insert(id.clone(), Arc::new(Job::default()));
+            let (_, reply, _) = caller.call(tool, request.clone()).await?;
+            preparations().remove(&id);
+            assert_eq!(reply["status"], "preparing", "{reply}");
+            let mut again = reply["retry"]["arguments"].clone();
+            for (name, value) in request.as_object().unwrap() {
+                assert_eq!(&again[name], value, "{tool}: {name} in {reply}");
+            }
+            let schema = &service.tool_router.get(tool).unwrap().input_schema;
+            let unknown = unknown_arguments(tool, schema, again.as_object().unwrap());
+            assert_eq!(unknown, None);
+            if tool == "define_types" {
+                again["budget_ms"] = json!(60_000);
+                let (_, defined, _) = caller.call(tool, again).await?;
+                assert_eq!(defined["status"], "applied", "{defined}");
+            }
+        }
+        let set = zword::annotations::load(&service.state.store, &id)?;
+        let conn = set
+            .get("type.struct", "conn")
+            .context("the defined structure")?;
+        assert_eq!(conn.by, zword::annotations::Source::User);
+        assert_eq!(conn.author.as_deref(), Some("someone"));
         Ok(())
     }
 
@@ -26603,17 +27179,20 @@ mod tests {
             })
         };
         // pe_entry: lea rcx, [0x140002000]; call pe_helper at 0x140001007.
-        let first = structured(
+        let first = answered(
+            &service,
             service
                 .value_origin(origin(by_path(), "0x140001007", "arg:1"))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(first["status"], "complete", "{first}");
         assert_eq!(first["sources"][0]["value"], "0x140002000", "{first}");
         assert_eq!(first["sources"][0]["string"], "Hello from PE", "{first}");
         let binary_id = first["binary_id"].as_str().unwrap().to_owned();
 
-        let uses = structured(
+        let uses = answered(
+            &service,
             service
                 .value_uses(Parameters(ValueUsesRequest {
                     binary: by_id(&binary_id),
@@ -26624,10 +27203,12 @@ mod tests {
                     detail: Some("full".to_owned()),
                 }))
                 .await,
-        );
+        )
+        .await;
         assert!(uses.get("uses").is_some(), "{uses}");
 
-        let sites = structured(
+        let sites = answered(
+            &service,
             service
                 .caller_args(Parameters(CallerArgsRequest {
                     binary: by_id(&binary_id),
@@ -26638,7 +27219,8 @@ mod tests {
                     detail: None,
                 }))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(sites["total"], 1, "{sites}");
         assert_eq!(
             sites["call_sites"][0]["call_site"], "0x140001007",
@@ -26698,11 +27280,13 @@ mod tests {
         };
         // pe_entry: lea rcx, [0x140002000]; call pe_helper; ret.
         // pe_helper: xor eax, eax; ret.
-        let first = structured(
+        let first = answered(
+            &service,
             service
                 .emulate_function(Parameters(plain(by_path(), named("pe_entry"))))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(first["status"], "complete", "{first}");
         assert_eq!(first["return"]["rax"], "0x0", "{first}");
         assert_eq!(first["calls"]["rows"][0]["kind"], "emulated", "{first}");
@@ -26715,11 +27299,16 @@ mod tests {
 
         let mut stubbed = plain(by_id(&binary_id), named("pe_entry"));
         stubbed.stubs = Some(vec![json!({"function": "pe_helper", "return": 7})]);
-        let second = structured(service.emulate_function(Parameters(stubbed)).await);
+        let second = answered(
+            &service,
+            service.emulate_function(Parameters(stubbed)).await,
+        )
+        .await;
         assert_eq!(second["return"]["rax"], "0x7", "{second}");
         assert_eq!(second["calls"]["rows"][0]["kind"], "stub", "{second}");
 
-        let until = structured(
+        let until = answered(
+            &service,
             service
                 .emulate_until(Parameters(EmulateUntilRequest {
                     run: plain(by_id(&binary_id), named("pe_entry")),
@@ -26728,7 +27317,8 @@ mod tests {
                     show: Some(vec!["reg:rcx:14".to_owned()]),
                 }))
                 .await,
-        );
+        )
+        .await;
         assert_eq!(until["status"], "complete", "{until}");
         assert_eq!(until["stop"]["reason"], "reached", "{until}");
         assert_eq!(until["memory"][0]["text"], "Hello from PE", "{until}");

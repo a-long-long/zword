@@ -59,6 +59,10 @@ fn v200_requires_both_the_exact_fileset_key_and_the_matching_view() -> Result<()
     let mut expected = old.clone();
     expected.semantic_profile |= 1 << 109;
     expected.discovery = Some(MACHO_FILESET_X1_LDG_DISCOVERY.to_owned());
+    // The key 0.2.4 planned with stays valid; bit 60 stands over it.
+    assert_eq!(prior_fileset_x1_ldg_key(), expected);
+    assert!(valid_fileset_x1_key(&expected));
+    expected.semantic_profile |= 1 << 60;
     assert!(MACHO_FILESET_X1_LDG_DISCOVERY.ends_with("+image-sweep-v200"));
     assert_eq!(fileset_x1_ldg_key(), expected);
     assert!(valid_fileset_x1_key(&old) && valid_fileset_x1_key(&expected));
@@ -242,10 +246,13 @@ fn v200_changes_only_ldg_graphs_and_reopens_both_pins_in_either_order() -> Resul
             };
             assert_ne!(first, second);
             assert_eq!(a.0, b.0);
-            assert_eq!(a.1 != b.1, ldg);
+            // The new plan selects bit 60 for every graph as well.
+            assert_ne!(a.1, b.1);
             assert_eq!(a.2 != b.2, ldg);
-            assert_eq!(a.4 ^ b.4, if ldg { 1 << 109 } else { 0 });
+            assert_eq!(a.4 ^ b.4, if ldg { 1 << 109 | 1 << 60 } else { 1 << 60 });
             if !ldg {
+                // The text shows neither X9 nor X10, which the instruction
+                // reads and the convention passes nothing in.
                 assert_eq!(a.3, b.3);
             }
             fs::rename(&view.path, root.join("detached-view"))?;
@@ -285,6 +292,8 @@ fn v198_keeps_v117_rendering_and_excludes_v196_ordered_starts() -> Result<()> {
         profile_id_for(limits, &fileset_x1_ldg_key())?
     );
     assert_ne!(fresh.sweep_id, plan.sweep_id);
+    // v198 plans were made before bit 60, which the v143 key now carries.
+    expected.semantic_profile &= !(1 << 60);
     expected.semantic_profile |= 1 << 63;
     expected.discovery = Some(MACHO_FILESET_X1_DISCOVERY.to_owned());
     assert!(MACHO_FILESET_X1_DISCOVERY.ends_with("+image-sweep-v198"));

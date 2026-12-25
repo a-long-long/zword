@@ -42,7 +42,10 @@ use super::{
     Abi, Base, Class, ClassModel, MAX_BASES, MAX_CLASSES, MAX_NAME_BYTES, MAX_SLOTS, MAX_VTABLES,
     SlotTarget, Source, Vtable,
 };
-use crate::store;
+use crate::{
+    elf_relr::{self, StoredInput},
+    store,
+};
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
@@ -274,18 +277,25 @@ fn file_state(root: &Path, binary_id: &str, name: &str) -> String {
     }
 }
 
-fn model_key(binary_id: &str, index_id: &str, with_refs: bool) -> String {
-    hex_digest(&[
+/// `relocations` is the marker of [`crate::elf_relr::StoredInput`]: empty for
+/// an image without a packed relative relocation table, whose keys stay as
+/// they were.
+fn model_key(binary_id: &str, index_id: &str, with_refs: bool, relocations: &str) -> String {
+    let version = MODEL_VERSION.to_string();
+    let binary_id = binary_id.to_ascii_lowercase();
+    let mut parts = vec![
         MODEL_FORMAT,
-        &MODEL_VERSION.to_string(),
-        &binary_id.to_ascii_lowercase(),
+        version.as_str(),
+        binary_id.as_str(),
         index_id,
         if with_refs {
             crate::quick_refs::QUICK_REFS_PROFILE
         } else {
             "no-references"
         },
-    ])
+    ];
+    parts.extend((!relocations.is_empty()).then_some(relocations));
+    hex_digest(&parts)
 }
 
 fn source_code(source: Source) -> u8 {
@@ -373,6 +383,11 @@ struct StoredModel {
     stores_read: bool,
     base_only: usize,
     unsupported: Option<String>,
+    /// The version of `elf_relr` the model was built with. Absent from a
+    /// model stored before the packed relocations were read, and from one of
+    /// an image they cannot be in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elf_relr: Option<u32>,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -472,6 +487,7 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
         stores_read: model.stores_read,
         base_only: model.base_only,
         unsupported: model.unsupported.clone(),
+        elf_relr: elf_relr::reads(&model.format, &model.architecture).then_some(elf_relr::VERSION),
     }
 }
 
@@ -624,23 +640,31 @@ pub fn load_model(
     let Some(directory) = directory(root, binary_id, false)? else {
         return Ok(None);
     };
-    let key = model_key(binary_id, index_id, with_refs);
-    let path = directory.join(format!("model-{key}.json"));
-    let Some(bytes) = read_framed(root, &path, MAX_MODEL_BYTES)? else {
-        return Ok(None);
-    };
-    let Ok(stored) = serde_json::from_slice::<StoredModel>(&bytes) else {
-        return Ok(None);
-    };
-    if stored.format != MODEL_FORMAT
-        || stored.version != MODEL_VERSION
-        || !stored.binary_id.eq_ignore_ascii_case(binary_id)
-        || stored.index_id != index_id
-        || stored.with_refs != with_refs
-    {
-        return Ok(None);
+    for &(relocations, versioned) in StoredInput::of(root, binary_id).lookups() {
+        let key = model_key(binary_id, index_id, with_refs, relocations);
+        let path = directory.join(format!("model-{key}.json"));
+        let Some(bytes) = read_framed(root, &path, MAX_MODEL_BYTES)? else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_slice::<StoredModel>(&bytes) else {
+            continue;
+        };
+        if stored.format != MODEL_FORMAT
+            || stored.version != MODEL_VERSION
+            || !stored.binary_id.eq_ignore_ascii_case(binary_id)
+            || stored.index_id != index_id
+            || stored.with_refs != with_refs
+            || (versioned
+                && elf_relr::reads(&stored.image_format, &stored.architecture)
+                && stored.elf_relr != Some(elf_relr::VERSION))
+        {
+            continue;
+        }
+        if let Ok(model) = from_stored(stored) {
+            return Ok(Some(model));
+        }
     }
-    Ok(from_stored(stored).ok())
+    Ok(None)
 }
 
 /// Write the model; a model whose file would exceed [`MAX_MODEL_BYTES`]
@@ -658,7 +682,8 @@ pub fn save_model(
     }
     let directory = directory(root, binary_id, true)?.context("no class model directory")?;
     sweep_staging(&directory);
-    let key = model_key(binary_id, index_id, with_refs);
+    let relocations = StoredInput::of(root, binary_id).marker();
+    let key = model_key(binary_id, index_id, with_refs, relocations);
     publish(
         &directory,
         &directory.join(format!("model-{key}.json")),
@@ -699,6 +724,10 @@ struct StoredCalls {
     version: u32,
     key: String,
     record: CallsRecord,
+    /// The version of `elf_relr` the class model was built with; absent from
+    /// a record stored before the packed relocations were read.
+    #[serde(default)]
+    elf_relr: Option<u32>,
 }
 
 /// What a function's virtual-call record is a function of.
@@ -713,27 +742,42 @@ pub struct CallsKey<'a> {
     /// The parameter types applied to the function, as the resolution
     /// reads them.
     pub applied: &'a str,
+    /// The packed relative relocations the class model reads; empty for an
+    /// image without them, whose keys stay as they were.
+    pub relocations: &'a str,
 }
 
 impl CallsKey<'_> {
     pub fn digest(&self) -> String {
-        hex_digest(&[
+        let calls_version = CALLS_VERSION.to_string();
+        let model_version = MODEL_VERSION.to_string();
+        let binary_id = self.binary_id.to_ascii_lowercase();
+        let entry = self.entry.to_string();
+        let mut parts = vec![
             CALLS_FORMAT,
-            &CALLS_VERSION.to_string(),
-            &MODEL_VERSION.to_string(),
-            &self.binary_id.to_ascii_lowercase(),
+            &calls_version,
+            &model_version,
+            &binary_id,
             self.index_id,
             self.refs_state,
-            &self.entry.to_string(),
+            &entry,
             self.decompilation,
             self.graph,
             self.applied,
-        ])
+        ];
+        parts.extend((!self.relocations.is_empty()).then_some(self.relocations));
+        hex_digest(&parts)
     }
 }
 
 /// The stored record of `key` (its [`CallsKey::digest`]), if any.
-pub fn load_calls(root: &Path, binary_id: &str, key: &str) -> Result<Option<CallsRecord>> {
+/// `versioned` as [`StoredInput::lookups`] gives it for the key.
+pub fn load_calls(
+    root: &Path,
+    binary_id: &str,
+    key: &str,
+    versioned: bool,
+) -> Result<Option<CallsRecord>> {
     let Some(directory) = directory(root, binary_id, false)? else {
         return Ok(None);
     };
@@ -748,7 +792,11 @@ pub fn load_calls(root: &Path, binary_id: &str, key: &str) -> Result<Option<Call
     let Ok(stored) = serde_json::from_slice::<StoredCalls>(&bytes) else {
         return Ok(None);
     };
-    if stored.format != CALLS_FORMAT || stored.version != CALLS_VERSION || stored.key != key {
+    if stored.format != CALLS_FORMAT
+        || stored.version != CALLS_VERSION
+        || stored.key != key
+        || (versioned && stored.elf_relr != Some(elf_relr::VERSION))
+    {
         return Ok(None);
     }
     let record = stored.record;
@@ -768,12 +816,14 @@ pub fn save_calls(root: &Path, binary_id: &str, key: &str, record: &CallsRecord)
         version: u32,
         key: &'a str,
         record: &'a CallsRecord,
+        elf_relr: u32,
     }
     let body = serde_json::to_vec(&Borrowed {
         format: CALLS_FORMAT,
         version: CALLS_VERSION,
         key,
         record,
+        elf_relr: elf_relr::VERSION,
     })?;
     if body.len() as u64 > MAX_CALLS_BYTES {
         return Ok(());
@@ -933,7 +983,7 @@ mod tests {
         ensure!(store::trust::origin(&root) == store::trust::Origin::Local);
         save_model(&root, &id, "index", false, &model())?;
         let stored = directory(&root, &id, false)?.unwrap();
-        let path = stored.join(format!("model-{}.json", model_key(&id, "index", false)));
+        let path = stored.join(format!("model-{}.json", model_key(&id, "index", false, "")));
         grant_world_file_read(&path)?;
         ensure!(
             load_model(&root, &id, "index", false)?.is_none(),
@@ -955,11 +1005,11 @@ mod tests {
         let (root, id) = scratch("local-public-calls-dir");
         ensure!(store::trust::origin(&root) == store::trust::Origin::Local);
         save_calls(&root, &id, "record", &CallsRecord::default())?;
-        ensure!(load_calls(&root, &id, "record")?.is_some());
+        ensure!(load_calls(&root, &id, "record", false)?.is_some());
         let stored = directory(&root, &id, false)?.unwrap();
         grant_world_read(&stored.join("calls"))?;
         ensure!(
-            load_calls(&root, &id, "record")?.is_none(),
+            load_calls(&root, &id, "record", false)?.is_none(),
             "public virtual-call directory was read as Local"
         );
         fs::remove_dir_all(root)?;
@@ -1000,7 +1050,7 @@ mod tests {
         grant_world_read(&staging)?;
         save_model(&root, &id, "index", false, &model())?;
         crate::windows_path_trust::windows_profile::verify_confidential_directory(&staging)?;
-        let target = directory.join(format!("model-{}.json", model_key(&id, "index", false)));
+        let target = directory.join(format!("model-{}.json", model_key(&id, "index", false, "")));
         crate::windows_path_trust::windows_profile::verify_private_file(&File::open(&target)?)?;
         fs::remove_dir_all(root)?;
         Ok(())
@@ -1039,7 +1089,7 @@ mod tests {
         let (root, id) = scratch("damaged");
         save_model(&root, &id, "index", false, &model()).unwrap();
         let directory = directory(&root, &id, false).unwrap().unwrap();
-        let path = directory.join(format!("model-{}.json", model_key(&id, "index", false)));
+        let path = directory.join(format!("model-{}.json", model_key(&id, "index", false, "")));
         let mut bytes = fs::read(&path).unwrap();
         bytes[10] ^= 1;
         fs::write(&path, &bytes).unwrap();
@@ -1062,6 +1112,114 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A model stored before the packed relative relocations were read is
+    /// not taken for an image that has them, and is for any other.
+    #[test]
+    fn a_model_from_before_the_packed_relocations_is_rebuilt_only_with_them() {
+        use crate::elf_relr::tests::{CODE, DATA, Elf};
+
+        let (root, id) = scratch("relr");
+        let object = store::object_directory(&root, &id, false).unwrap();
+        let old = serde_json::to_vec(&to_stored(&id, "index", false, &model())).unwrap();
+        for (bytes, has_table) in [
+            (Elf::unpacked(&[(DATA, CODE)]).bytes(), false),
+            (b"MZ".to_vec(), false),
+            (Elf::packed(&[DATA]).bytes(), true),
+        ] {
+            fs::write(object.join("input.bin"), bytes).unwrap();
+            let directory = directory(&root, &id, true).unwrap().unwrap();
+            let path = directory.join(format!("model-{}.json", model_key(&id, "index", false, "")));
+            publish(&directory, &path, &old).unwrap();
+            let load = || load_model(&root, &id, "index", false).unwrap();
+            assert_eq!(load().is_none(), has_table);
+            save_model(&root, &id, "index", false, &model()).unwrap();
+            assert!(load().is_some());
+            let files = fs::read_dir(&directory)
+                .unwrap()
+                .filter(|row| row.as_ref().unwrap().path().is_file())
+                .count();
+            assert_eq!(files, 1 + usize::from(has_table));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without the input the store cannot say whether the image has a packed
+    /// table. A model that names what it was built with is found; one from
+    /// before is not, whatever its image was.
+    #[test]
+    fn a_model_without_its_input_is_found_only_when_it_names_its_reader() {
+        use crate::elf_relr::tests::{CODE, DATA, Elf};
+
+        let elf = |architecture: &str| ClassModel {
+            format: "elf".into(),
+            architecture: architecture.into(),
+            ..model()
+        };
+        let old = |id: &str, model: &ClassModel| {
+            let mut stored = to_stored(id, "index", false, model);
+            stored.elf_relr = None;
+            serde_json::to_vec(&stored).unwrap()
+        };
+        for (name, bytes) in [
+            ("detached-packed", Elf::packed(&[DATA]).bytes()),
+            ("detached-plain", Elf::unpacked(&[(DATA, CODE)]).bytes()),
+        ] {
+            let (root, id) = scratch(name);
+            let input = store::object_directory(&root, &id, false)
+                .unwrap()
+                .join("input.bin");
+            let load = || load_model(&root, &id, "index", false).unwrap();
+            let place = |bytes: &[u8]| {
+                let directory = directory(&root, &id, true).unwrap().unwrap();
+                for file in fs::read_dir(&directory).unwrap() {
+                    let path = file.unwrap().path();
+                    if path.is_file() {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+                let key = model_key(&id, "index", false, "");
+                publish(
+                    &directory,
+                    &directory.join(format!("model-{key}.json")),
+                    bytes,
+                )
+                .unwrap();
+            };
+            fs::write(&input, bytes).unwrap();
+            save_model(&root, &id, "index", false, &elf("x86_64")).unwrap();
+            fs::remove_file(&input).unwrap();
+            assert!(load().is_some(), "{name}: the model of this build");
+            place(&old(&id, &elf("x86_64")));
+            assert!(load().is_none(), "{name}: a model of unknown age");
+            // Saved after the input went, from an image still open.
+            save_model(&root, &id, "index", false, &elf("aarch64")).unwrap();
+            assert_eq!(load().unwrap().architecture, "aarch64");
+            // An image the packed tables cannot be in keeps its old model.
+            place(&old(&id, &elf("mips")));
+            assert!(load().is_some());
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_calls_record_without_the_input_is_found_only_when_it_names_its_reader() {
+        let (root, id) = scratch("calls-detached");
+        save_calls(&root, &id, "key", &CallsRecord::default()).unwrap();
+        let load = |versioned| load_calls(&root, &id, "key", versioned).unwrap();
+        assert!(load(false).is_some() && load(true).is_some());
+        let directory = directory(&root, &id, true).unwrap().unwrap();
+        let old = serde_json::json!({
+            "format": CALLS_FORMAT,
+            "version": CALLS_VERSION,
+            "key": "key",
+            "record": CallsRecord::default(),
+        });
+        let path = directory.join("calls/key.json");
+        publish(&directory, &path, &serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(load(false).is_some() && load(true).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn call_records_are_keyed_by_every_input() {
         let (root, id) = scratch("calls");
@@ -1074,12 +1232,41 @@ mod tests {
                 decompilation: "d",
                 graph,
                 applied,
+                relocations: "",
             }
             .digest()
         };
         let first = key("{}", "g");
         assert_ne!(first, key("{\"1\":\"Dog*\"}", "g"));
         assert_ne!(first, key("{}", "h"));
+        // The key of an image without packed relative relocations is the
+        // one it always had, and the marker makes another.
+        let marked = CallsKey {
+            binary_id: &id,
+            index_id: "index",
+            refs_state: "absent",
+            entry: 0x1000,
+            decompilation: "d",
+            graph: "g",
+            applied: "{}",
+            relocations: "elf-relr-v1",
+        };
+        assert_ne!(first, marked.digest());
+        assert_eq!(
+            first,
+            hex_digest(&[
+                CALLS_FORMAT,
+                &CALLS_VERSION.to_string(),
+                &MODEL_VERSION.to_string(),
+                &id,
+                "index",
+                "absent",
+                "4096",
+                "d",
+                "g",
+                "{}",
+            ])
+        );
         let record = CallsRecord {
             empty_model: false,
             calls: vec![RecordedCall {
@@ -1093,14 +1280,18 @@ mod tests {
             truncated: false,
             slot_names: vec![(0x1030, "vtable_2000::slot_1".into())],
         };
-        assert!(load_calls(&root, &id, &first).unwrap().is_none());
+        assert!(load_calls(&root, &id, &first, false).unwrap().is_none());
         save_calls(&root, &id, &first, &record).unwrap();
-        let read = load_calls(&root, &id, &first).unwrap().unwrap();
+        let read = load_calls(&root, &id, &first, false).unwrap().unwrap();
         assert_eq!(
             serde_json::to_value(&read).unwrap(),
             serde_json::to_value(&record).unwrap()
         );
-        assert!(load_calls(&root, &id, &key("{}", "h")).unwrap().is_none());
+        assert!(
+            load_calls(&root, &id, &key("{}", "h"), false)
+                .unwrap()
+                .is_none()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

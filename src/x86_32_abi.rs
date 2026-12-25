@@ -26,7 +26,9 @@
 //! The same register evidence fixes a function's own interface: a function
 //! whose entry reads ECX or EDX before writing them is `__thiscall` or
 //! `__fastcall` (see [`own_convention`]), so its parameter list names those
-//! registers and not only the stack words its returns pop. A body that
+//! registers and not only the stack words its returns pop. From 0.2.5 a
+//! register the function pushes counts by what becomes of the word
+//! (`x86_32_words.rs`). A body that
 //! reads another register at entry, which no 32-bit convention passes,
 //! keeps the convention its returns show; a read of the frame pointer EBP
 //! is no such register, because a prologue helper may set it.
@@ -53,7 +55,9 @@ use iced_x86::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{AnalysisProfile, FunctionGraph, InstructionRecord, Limits};
+use crate::analysis::{
+    AnalysisProfile, FunctionGraph, InstructionRecord, Limits, i386_table_scope,
+};
 use crate::image::Image;
 use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, IrBlock, LiftStatus, Location, RegisterSlice,
@@ -61,6 +65,7 @@ use crate::ir::{
 };
 use crate::pe_import_calls::{PeImportTransfer, PeImportUse};
 use crate::pe_metadata::PeImportTarget;
+use crate::x86_32_results::{self, Leaves, Results};
 
 /// Prefix of the graph warning that lists, per direct callee, what its
 /// code shows about its stack and register interface.
@@ -168,6 +173,17 @@ pub struct I386Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_words: Option<u8>,
     pub basis: I386Basis,
+    /// The stack argument words that the code of a direct callee is seen to
+    /// read, as a mask (bit 0 is the first): one that is missing is not
+    /// known to be read. `None` for every other call, and in a graph made
+    /// before 0.2.5, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<u32>,
+    /// The code of a direct callee is seen to read EDX at entry and not ECX
+    /// (from 0.2.5): ECX has its place in front of an argument, and what the
+    /// caller has in it need not be meant for the call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edx_alone: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -204,9 +220,18 @@ pub(crate) struct CalleeStack {
     pub others: u8,
     /// Bytes of stack arguments the callee reads above its return address.
     pub stack_read: u16,
+    /// Which of the first 32 stack argument words its code is seen to read,
+    /// as a mask (bit 0 is the first): one that is missing is not known to
+    /// be read. `None` in a graph made before 0.2.5, which does not say.
+    pub reads: Option<u32>,
     /// The address of an argument slot is used as a value: the callee may
     /// read any number of arguments (a variadic callee, a `va_list`).
     pub escapes: bool,
+    /// The depth at the returns is only known from the registers the callee
+    /// gives back ([`restores`]). What it reads through the stack pointer
+    /// behind a call nothing is known of has no known place, and `escapes`
+    /// says so.
+    pub restored: bool,
     /// The callee is the MSVC stack probe.
     pub probe: bool,
     /// The code of a callee that is one block without branches or calls
@@ -216,6 +241,12 @@ pub(crate) struct CalleeStack {
     /// The address is the load configuration's guard check slot (the
     /// entry is a slot, not a callee).
     pub guard: bool,
+    /// What the callee leaves for its caller beside EAX, by its code
+    /// (`x86_32_results`). Only the 0.2.5 outputs read it.
+    pub leaves: Option<Leaves>,
+    /// The XMM registers in which its code takes a value (`x86_32_results`),
+    /// bit 0 for XMM0. Only the 0.2.5 outputs read it.
+    pub taken: u8,
 }
 
 impl Default for CalleeStack {
@@ -230,16 +261,27 @@ impl Default for CalleeStack {
             other: None,
             others: 0,
             stack_read: 0,
+            reads: None,
             escapes: false,
+            restored: false,
             probe: false,
             straight: None,
             guard: false,
+            leaves: None,
+            taken: 0,
         }
     }
 }
 
 #[path = "x86_32_inline.rs"]
 mod inline;
+#[path = "x86_32_restores.rs"]
+mod restores;
+#[path = "x86_32_words.rs"]
+mod words;
+
+use restores::{Pointers, Restores, Saves};
+use words::{FrameWords, Takes};
 
 /// Distinct callees summarized per function.
 const MAX_SUMMARIZED_CALLEES: usize = 128;
@@ -263,12 +305,49 @@ const MAX_STACK_WORDS: u16 = 64;
 #[derive(Default)]
 struct SummaryCache {
     image: u64,
-    summaries: HashMap<(u64, u32, AnalysisProfile), CalleeStack>,
+    summaries: HashMap<SummaryKey, CalleeStack>,
     noreturn_slots: HashMap<u64, bool>,
 }
 
+/// The entry of a callee, how deep its own callees are read, the analyzer, and
+/// whether that follows jump tables.
+type SummaryKey = (u64, u32, AnalysisProfile, bool);
+
 thread_local! {
     static CACHE: RefCell<SummaryCache> = RefCell::new(SummaryCache::default());
+}
+
+/// The callee summaries of one image that took in every callee below, for all
+/// its threads: as good at any depth from that many levels on.
+#[derive(Default)]
+pub(crate) struct Summaries(std::sync::Mutex<HashMap<WholeKey, (CalleeStack, u32)>>);
+
+/// A [`SummaryKey`] without the depth.
+type WholeKey = (u64, AnalysisProfile, bool);
+
+impl Summaries {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<WholeKey, (CalleeStack, u32)>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn get(
+        &self,
+        target: u64,
+        depth: u32,
+        profile: AnalysisProfile,
+        tables: bool,
+    ) -> Option<(CalleeStack, u32)> {
+        let held = self.held();
+        let known = held.get(&(target, profile, tables))?;
+        (known.1 <= depth).then(|| known.clone())
+    }
+
+    fn keep(&self, key: WholeKey, summary: &CalleeStack, levels: u32) {
+        let mut held = self.held();
+        if held.len() < MAX_CACHED {
+            held.insert(key, (summary.clone(), levels));
+        }
+    }
 }
 
 use crate::pe_metadata::PeImportIndex;
@@ -312,8 +391,14 @@ impl CalleeStack {
         if self.stack_read > 0 {
             words.push(format!("args={}", self.stack_read));
         }
+        if let Some(reads) = self.reads {
+            words.push(format!("reads={reads:#x}"));
+        }
         if self.escapes {
             words.push("escapes".to_owned());
+        }
+        if self.restored {
+            words.push("restored".to_owned());
         }
         if let Some(code) = &self.straight {
             words.push(format!(
@@ -322,6 +407,12 @@ impl CalleeStack {
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>()
             ));
+        }
+        if let Some(leaves) = self.leaves {
+            words.push(format!("leaves={}", leaves.word()));
+        }
+        if self.taken != 0 {
+            words.push(format!("xmm={:#x}", self.taken));
         }
         words
     }
@@ -335,6 +426,7 @@ impl CalleeStack {
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
                 "escapes" => summary.escapes = true,
+                "restored" => summary.restored = true,
                 "caller-cleanup-first" => summary.caller_cleanup_first = true,
                 word => {
                     if let Some(pops) = word.strip_prefix("ret=") {
@@ -351,12 +443,18 @@ impl CalleeStack {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
                         summary.stack_read = bytes.parse().ok()?;
+                    } else if let Some(mask) = word.strip_prefix("reads=0x") {
+                        summary.reads = Some(u32::from_str_radix(mask, 16).ok()?);
                     } else if let Some(hex) = word.strip_prefix("code=") {
                         let code = crate::ir::decode_hex(hex)?;
                         if code.is_empty() || code.len() > inline::MAX_HELPER_BYTES {
                             return None;
                         }
                         summary.straight = Some(code);
+                    } else if let Some(leaves) = word.strip_prefix("leaves=") {
+                        summary.leaves = Some(Leaves::from_word(leaves)?);
+                    } else if let Some(taken) = word.strip_prefix("xmm=0x") {
+                        summary.taken = u8::from_str_radix(taken, 16).ok()?;
                     } else {
                         return None;
                     }
@@ -393,6 +491,8 @@ const REGISTERS: [(Register, &str); 8] = [
     (Register::ESI, "esi"),
     (Register::EDI, "edi"),
 ];
+const ECX: usize = 1;
+const EDX: usize = 2;
 const ESP: usize = 4;
 const EBP: usize = 5;
 /// EAX, ECX and EDX: what a call under every convention may change.
@@ -442,6 +542,10 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     }
     let guard = image.pe32_guard_check_slot();
     let mut targets = BTreeSet::new();
+    // Where jumps leave the function for another one, whose result is this
+    // one's too.
+    let mut continued = BTreeSet::new();
+    let outputs_025 = profile == AnalysisProfile::I386Outputs025;
     let mut guarded = false;
     for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
         let Some(instruction) = decode(record) else {
@@ -453,12 +557,21 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
                 targets.insert(target);
             }
         }
+        if outputs_025 && record.flow == "branch" && instruction.op0_kind() == OpKind::NearBranch32
+        {
+            let target = instruction.near_branch_target();
+            if !graph.blocks.iter().any(|block| block.start == target)
+                && image.is_executable_address(target)
+            {
+                continued.insert(target);
+            }
+        }
         if record.flow == "indirect_call" && guard.is_some() && absolute_slot(&instruction) == guard
         {
             guarded = true;
         }
     }
-    if targets.is_empty() && !guarded {
+    if targets.is_empty() && !guarded && continued.is_empty() {
         return;
     }
     let mut summaries: BTreeMap<u64, Vec<String>> = targets
@@ -471,6 +584,12 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             )
         })
         .collect();
+    for target in continued.into_iter().take(MAX_SUMMARIZED_CALLEES) {
+        let summary = summarize(image, target, NESTED_DEPTH, profile);
+        if summary.leaves.is_some() || summary.taken != 0 {
+            summaries.entry(target).or_insert_with(|| summary.words());
+        }
+    }
     if let Some(slot) = guard.filter(|_| guarded) {
         summaries.insert(
             slot,
@@ -504,10 +623,12 @@ pub(crate) fn callee_summaries(graph: &FunctionGraph) -> HashMap<u64, CalleeStac
 /// [slot]`, or `call reg` / `jmp reg` where every path loads the register
 /// from the slot (`mov reg, [slot]`) and nothing writes it since.
 fn attribute_import_slots(graph: &mut FunctionGraph, imports: &crate::pe_metadata::PeImportIndex) {
-    let is_slot = |address: u64| imports.contains_key(&address);
+    let is_slot = |address: u64| imports.contains_key(&address) || imports.unread(address);
+    let mut unread = Vec::new();
     // The register facts at each instruction, from the stack walk.
     let mut loaded: HashMap<u64, (u64, u64)> = HashMap::new();
     let _ = walk(
+        ReadRule::Before025,
         graph,
         &mut |_, _, _| CallStep::Unknown,
         &mut |record, instruction, state| {
@@ -526,6 +647,7 @@ fn attribute_import_slots(graph: &mut FunctionGraph, imports: &crate::pe_metadat
             }
         },
         &is_slot,
+        None,
     );
     for record in graph
         .blocks
@@ -554,14 +676,17 @@ fn attribute_import_slots(graph: &mut FunctionGraph, imports: &crate::pe_metadat
                     setup_address: None,
                 }),
         };
-        if let Some(use_site) = use_site
-            && let Some(target) = imports.get(&use_site.slot_address)
-        {
-            record.pe_import = Some(Box::new(PeImportTransfer {
-                use_site,
-                target: target.clone(),
-            }));
+        let Some(use_site) = use_site else {
+            continue;
+        };
+        if let Some(target) = imports.get(&use_site.slot_address) {
+            record.pe_import = Some(Box::new(PeImportTransfer { use_site, target }));
+        } else if imports.unread(use_site.slot_address) {
+            unread.push((record.address, use_site.slot_address));
         }
+    }
+    if let Some(warning) = imports.unread_warning(&unread) {
+        graph.warnings.push(warning);
     }
 }
 
@@ -606,7 +731,7 @@ pub(crate) fn witnessed_import_slot(
 
 /// The slot of `call dword ptr [slot]` / `jmp dword ptr [slot]` (an
 /// absolute address with no segment override).
-fn absolute_slot(instruction: &Instruction) -> Option<u64> {
+pub(crate) fn absolute_slot(instruction: &Instruction) -> Option<u64> {
     if !matches!(instruction.code(), Code::Call_rm32 | Code::Jmp_rm32)
         || instruction.op0_kind() != OpKind::Memory
     {
@@ -615,7 +740,7 @@ fn absolute_slot(instruction: &Instruction) -> Option<u64> {
     absolute_operand(instruction)
 }
 
-fn absolute_operand(instruction: &Instruction) -> Option<u64> {
+pub(crate) fn absolute_operand(instruction: &Instruction) -> Option<u64> {
     (instruction.memory_base() == Register::None
         && instruction.memory_index() == Register::None
         && instruction.memory_size().size() == 4
@@ -624,7 +749,7 @@ fn absolute_operand(instruction: &Instruction) -> Option<u64> {
         .then(|| u64::from(instruction.memory_displacement32()))
 }
 
-fn decode(record: &InstructionRecord) -> Option<Instruction> {
+pub(crate) fn decode(record: &InstructionRecord) -> Option<Instruction> {
     let mut bytes = [0; 15];
     let length = crate::ir::decode_hex_into(&record.bytes, &mut bytes)?;
     if length == 0 || length != record.size as usize {
@@ -638,9 +763,27 @@ fn decode(record: &InstructionRecord) -> Option<Instruction> {
 /// The summary of the callee at `target`, `depth` levels into its own
 /// direct callees.
 fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -> CalleeStack {
+    summarize_levels(image, target, depth, profile).0
+}
+
+/// [`summarize`], with the levels of callees below the function that its
+/// summary took, where these were all it has: any deeper reading says the
+/// same. `None` where the reading stopped at `depth`.
+fn summarize_levels(
+    image: &Image,
+    target: u64,
+    depth: u32,
+    profile: AnalysisProfile,
+) -> (CalleeStack, Option<u32>) {
     let key = image.pe32_evidence_id();
-    // A thread can alternate between saved v128 and v187 plans and a new sweep.
-    let cache_key = (target, depth, profile);
+    // A thread can alternate between saved v128, v187 and v188 plans and a
+    // new sweep, which alone follows the jump tables of a callee.
+    let tables = i386_table_scope::active();
+    let shared = image.pe32_summaries();
+    if let Some((summary, levels)) = shared.get(target, depth, profile, tables) {
+        return (summary, Some(levels));
+    }
+    let cache_key = (target, depth, profile, tables);
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.image != key {
@@ -651,7 +794,7 @@ fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -
         cache.summaries.get(&cache_key).cloned()
     });
     if let Some(summary) = cached {
-        return summary;
+        return (summary, None);
     }
     // A summary in progress answers as unknown to a recursive call.
     CACHE.with(|cache| {
@@ -663,15 +806,23 @@ fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -
             },
         );
     });
-    let summary = summarize_uncached(image, target, depth, profile);
+    let (summary, levels) = summarize_uncached(image, target, depth, profile);
+    // What a failed read or a cancellation cut short is this thread's alone.
+    let shares = levels
+        .filter(|_| image.capture_failure().is_none() && !crate::decompile::cancel::requested());
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        if let Some(levels) = shares {
+            cache.summaries.remove(&cache_key);
+            shared.keep((target, profile, tables), &summary, levels);
+            return;
+        }
         if cache.summaries.len() >= MAX_CACHED {
             cache.summaries.clear();
         }
         cache.summaries.insert(cache_key, summary.clone());
     });
-    summary
+    (summary, shares)
 }
 
 fn summarize_uncached(
@@ -679,79 +830,94 @@ fn summarize_uncached(
     target: u64,
     depth: u32,
     profile: AnalysisProfile,
-) -> CalleeStack {
-    let unknown = |reason: &str| CalleeStack {
-        pops: Err(reason.to_owned()),
-        ..CalleeStack::default()
-    };
+) -> (CalleeStack, Option<u32>) {
+    let alone = |summary: CalleeStack| (summary, Some(0));
     if image
         .read_code(target, PROBE.len())
         .is_ok_and(|bytes| is_stack_probe(&bytes))
     {
-        return CalleeStack {
+        return alone(CalleeStack {
             probe: true,
             pops: Ok(0),
             ..CalleeStack::default()
-        };
+        });
     }
-    if image
-        .read_code(target, 16)
-        .is_ok_and(|bytes| is_cookie_check(target, &bytes))
-    {
+    // The outputs before 0.2.5 take any address for the cookie's.
+    let outputs_025 = profile == AnalysisProfile::I386Outputs025;
+    if image.read_code(target, 16).is_ok_and(|bytes| {
+        match cookie_check(target, &bytes, outputs_025) {
+            Some(compared) => {
+                !outputs_025
+                    || image
+                        .pe32_security_cookie()
+                        .is_none_or(|cookie| cookie == compared)
+            }
+            None => false,
+        }
+    }) {
         // `__security_check_cookie`: under the assumption that the cookie
         // is intact (as on x86-64), it returns at once with ECX read.
-        return CalleeStack {
+        return alone(CalleeStack {
             pops: Ok(0),
             ecx: true,
+            leaves: outputs_025.then_some(Leaves::Kept),
             ..CalleeStack::default()
-        };
+        });
     }
-    let Ok(graph) = crate::analysis::analyze_function_with_profile(
+    let _ends = crate::pe_import_calls::pe32_ends::enter(outputs_025);
+    let Ok(code) = crate::analysis::analyze_callee_code(
         image,
         target,
         SUMMARY_LIMITS,
         AnalysisProfile::PreXbeKernelImports,
-        None,
     ) else {
-        return unknown("unanalyzed");
+        return alone(CalleeStack {
+            pops: Err("unanalyzed".to_owned()),
+            reads: ReadRule::for_graphs(profile).no_words_read(),
+            ..CalleeStack::default()
+        });
     };
+    let graph = code.to_lift();
     let imports = pe32_imports(image);
     let is_slot = |address: u64| imports.is_some_and(|imports| imports.contains_key(&address));
     let guard = image.pe32_guard_check_slot();
-    let import_pops = |slot: u64| {
+    let import_of = |slot: u64| {
         if guard == Some(slot) {
-            return Some(0);
+            return Some(ImportEvidence::GUARD_CHECK);
         }
-        let import = imports?.get(&slot)?;
-        import_evidence(import).ok().map(|evidence| evidence.pops)
+        import_evidence(&imports?.get(&slot)?).ok()
     };
     let mut nested: HashMap<u64, CalleeStack> = HashMap::new();
+    let mut levels = Some(0);
     let mut nested_of = |address: u64| -> CalleeStack {
         nested
             .entry(address)
             .or_insert_with(|| {
                 if depth == 0 {
-                    CalleeStack {
+                    levels = None;
+                    return CalleeStack {
                         pops: Err("depth".to_owned()),
                         ..CalleeStack::default()
-                    }
-                } else {
-                    summarize(image, address, depth - 1, profile)
+                    };
                 }
+                let (summary, below) = summarize_levels(image, address, depth - 1, profile);
+                levels = levels.zip(below).map(|(own, below)| own.max(below + 1));
+                summary
             })
             .clone()
     };
     let mut summary = if profile == AnalysisProfile::I386Abi {
-        summarize_graph(&graph, &is_slot, &import_pops, &mut nested_of)
+        let rule = ReadRule::for_graphs(profile);
+        summarize_graph(rule, graph, &is_slot, &import_of, &mut nested_of)
     } else {
         summarize_with_returns(
             profile,
-            &graph,
+            graph,
             &is_slot,
-            &import_pops,
+            &import_of,
             &mut nested_of,
             &|slot| {
-                let Some(import) = imports.and_then(|index| index.get(&slot)) else {
+                let Some(imports) = imports.filter(|index| index.contains_key(&slot)) else {
                     return false;
                 };
                 // An import's no-return contract is shared by all callers and
@@ -761,18 +927,34 @@ fn summarize_uncached(
                     if cache.noreturn_slots.len() >= MAX_CACHED {
                         cache.noreturn_slots.clear();
                     }
-                    *cache
-                        .noreturn_slots
-                        .entry(slot)
-                        .or_insert_with(|| noreturn_import(import))
+                    *cache.noreturn_slots.entry(slot).or_insert_with(|| {
+                        imports
+                            .get(&slot)
+                            .is_some_and(|import| noreturn_import(&import))
+                    })
                 })
             },
         )
     };
     if summary.pops.is_err() || summary.other.is_some() {
-        summary.straight = straight_code(&graph);
+        summary.straight = straight_code(graph);
     }
-    summary
+    if outputs_025 {
+        let (results, taken) = Results::of_callee(graph, &mut |_, instruction| {
+            if let Some(slot) = absolute_slot(instruction) {
+                let import = imports?.get(&slot)?;
+                return x86_32_results::left_by_import(&import);
+            }
+            let direct = instruction.op0_kind() == OpKind::NearBranch32
+                && instruction.near_branch_target() != instruction.next_ip();
+            direct
+                .then(|| nested_of(instruction.near_branch_target()).leaves)
+                .flatten()
+        });
+        summary.leaves = results.leaves;
+        summary.taken = taken;
+    }
+    (summary, levels)
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no
@@ -808,58 +990,120 @@ fn call_slot(instruction: &Instruction, state: &State) -> Option<u64> {
     absolute_slot(instruction)
 }
 
-/// The summary of one traversed callee. `import_pops` gives the bytes an
-/// import slot's callee pops, `nested_of` the summary of a direct callee.
+/// Which reads of a register say nothing of its value ([`reads_not_counted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadRule {
+    /// The rule of the plans made before 0.2.5: `or ecx, -1` and
+    /// `lea ecx, [ecx]` read ECX, and a pushed register is not followed.
+    Before025,
+    /// They do not: the first sets a constant, the second is a filler. What
+    /// a push stores counts where the word is read or a call takes it
+    /// ([`words`]).
+    Outputs025,
+}
+
+impl ReadRule {
+    /// The rule of a function's own text, by whether its profile has the
+    /// output changes of 0.2.5.
+    pub(crate) fn for_outputs_025(outputs_025: bool) -> Self {
+        match outputs_025 {
+            true => Self::Outputs025,
+            false => Self::Before025,
+        }
+    }
+
+    /// The rule of the callee summaries in a graph made under `profile`.
+    fn for_graphs(profile: AnalysisProfile) -> Self {
+        Self::for_outputs_025(profile == AnalysisProfile::I386Outputs025)
+    }
+
+    /// [`CalleeStack::reads`] of a callee whose code is not seen to read a
+    /// stack argument.
+    fn no_words_read(self) -> Option<u32> {
+        (self == Self::Outputs025).then_some(0)
+    }
+}
+
+/// The summary of one traversed callee. `import_of` gives what is known of
+/// an import slot's callee, `nested_of` the summary of a direct callee.
 pub(crate) fn summarize_graph(
+    rule: ReadRule,
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
-    import_pops: &dyn Fn(u64) -> Option<u16>,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> CalleeStack {
-    let mut summary = CalleeStack::default();
-    // Which nested callees take ECX or EDX, for the entry values a body
-    // hands on.
-    let mut forwarded: Vec<(u8, u64)> = Vec::new();
+    let mut summarize = |restores: Option<&Restores>| {
+        let modeled = HashMap::new();
+        summarize_calls(
+            rule, graph, is_slot, import_of, nested_of, &modeled, restores,
+        )
+    };
+    let summary = summarize(None);
+    if rule == ReadRule::Outputs025
+        && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
+        && let Some(restores) = Restores::of(graph)
+    {
+        let restored = summarize(Some(&restores));
+        if restored.pops.is_ok() {
+            return CalleeStack {
+                restored: true,
+                ..restored
+            };
+        }
+    }
+    summary
+}
+
+/// [`summarize_graph`], with what the calls in `modeled` take, by address, and
+/// the stack pointer at the pops of `restores`.
+fn summarize_calls(
+    rule: ReadRule,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    modeled: &HashMap<u64, Takes>,
+    restores: Option<&Restores>,
+) -> CalleeStack {
+    let mut summary = CalleeStack {
+        reads: rule.no_words_read(),
+        ..CalleeStack::default()
+    };
+    // The entry values of ECX and EDX a body hands on to its callees.
+    let mut handed_on = 0;
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
+        rule,
         graph,
-        &mut |_record, instruction, state| {
-            if let Some(slot) = call_slot(instruction, state)
-                && let Some(pops) = import_pops(slot)
-            {
-                return CallStep::Pops(i64::from(pops));
-            }
-            if instruction.op0_kind() == OpKind::NearBranch32 {
-                let address = instruction.near_branch_target();
-                if address == instruction.next_ip() {
-                    // `call $+5`: a push of the next address.
-                    return CallStep::Pops(-4);
-                }
-                let callee = nested_of(address);
-                if callee.ecx || callee.edx {
-                    let mask = u8::from(callee.ecx) << 1 | u8::from(callee.edx) << 2;
-                    forwarded.push((mask & state.entry, address));
-                }
-                if callee.probe {
-                    return CallStep::Unknown;
-                }
-                if let Ok(pops) = callee.pops {
-                    return CallStep::Pops(i64::from(pops));
-                }
-            }
-            CallStep::Unknown
+        &mut |record, instruction, state| {
+            let takes = if let Some(takes) = modeled.get(&record.address) {
+                *takes
+            } else if let Some(import) = call_slot(instruction, state).and_then(import_of) {
+                Takes::import(rule, &import)
+            } else if instruction.op0_kind() != OpKind::NearBranch32 {
+                Takes::UNKNOWN
+            } else if instruction.near_branch_target() == instruction.next_ip() {
+                Takes::NEXT_ADDRESS
+            } else {
+                Takes::callee(rule, &nested_of(instruction.near_branch_target()))
+            };
+            handed_on |= takes.entry_values(rule, state);
+            takes.step
         },
         &mut |record, instruction, state| {
             // Every path counts, one that never returns too: what an abort
             // reads is an input of the call.
-            observe_body(&mut summary, &mut factory, record, instruction, state);
+            observe_body(rule, &mut summary, &mut factory, record, instruction, state);
+            summary.escapes |= restores.is_some()
+                && state.esp.is_none()
+                && restores::uses_stack_pointer(instruction);
         },
         is_slot,
+        restores,
     );
-    for (mask, _) in forwarded {
-        summary.ecx |= mask & 0b010 != 0;
-        summary.edx |= mask & 0b100 != 0;
-    }
+    summary.ecx |= handed_on & (1 << ECX) != 0;
+    summary.edx |= handed_on & (1 << EDX) != 0;
     let mut pops: Option<u16> = None;
     let mut problem: Option<&str> = None;
     if report.conflict {
@@ -872,19 +1116,40 @@ pub(crate) fn summarize_graph(
                 // The import reads arguments this body does not: how many
                 // is not known here.
                 summary.escapes = true;
-                import_pops(slot)
+                let import = import_of(slot);
+                if let (Some(reads), Some(import)) = (&mut summary.reads, &import) {
+                    *reads |= exit.arguments_left(import.reads);
+                    let taken = exit.entry_values(import.registers);
+                    summary.ecx |= taken & (1 << ECX) != 0;
+                    summary.edx |= taken & (1 << EDX) != 0;
+                }
+                import.map(|import| import.pops)
             }
             ExitKind::TailDirect(address) => {
                 // What the function jumped to reads is read by this one.
                 let tail = nested_of(address);
                 summary.stack_read = summary.stack_read.max(tail.stack_read);
                 summary.escapes |= tail.escapes || tail.pops.is_err();
-                summary.ecx |= tail.ecx;
-                summary.edx |= tail.edx;
-                if summary.other.is_none() {
-                    summary.other = tail.other;
+                if let Some(reads) = &mut summary.reads {
+                    // What it reads and this function has set is no input.
+                    *reads |= exit.arguments_left(tail.reads.unwrap_or(0));
+                    let registers = u8::from(tail.ecx) << ECX | u8::from(tail.edx) << EDX;
+                    let taken = exit.entry_values(registers | tail.others);
+                    summary.ecx |= taken & (1 << ECX) != 0;
+                    summary.edx |= taken & (1 << EDX) != 0;
+                    let others = taken & !(1 << ECX | 1 << EDX);
+                    summary.others |= others;
+                    if summary.other.is_none() && others != 0 {
+                        summary.other = Some(REGISTERS[others.trailing_zeros() as usize].1);
+                    }
+                } else {
+                    summary.ecx |= tail.ecx;
+                    summary.edx |= tail.edx;
+                    if summary.other.is_none() {
+                        summary.other = tail.other;
+                    }
+                    summary.others |= tail.others;
                 }
-                summary.others |= tail.others;
                 tail.pops.ok()
             }
             ExitKind::Unresolved => None,
@@ -924,19 +1189,20 @@ fn summarize_with_returns(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
-    import_pops: &dyn Fn(u64) -> Option<u16>,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     noreturn_slot: &dyn Fn(u64) -> bool,
 ) -> CalleeStack {
     let blocked = std::cell::Cell::new(false);
     let mut summary = summarize_graph(
+        ReadRule::for_graphs(profile),
         graph,
         is_slot,
         &|slot| {
             if noreturn_slot(slot) {
                 blocked.set(true);
             }
-            import_pops(slot)
+            import_of(slot)
         },
         &mut |target| {
             let nested = nested_of(target);
@@ -949,8 +1215,8 @@ fn summarize_with_returns(
     summary.noreturn_import = blocked.get();
     if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
     {
-        summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_pops, nested_of);
-        summary.caller_cleanup_first = profile == AnalysisProfile::I386CallerCleanup
+        summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_of, nested_of);
+        summary.caller_cleanup_first = profile.tells_i386_caller_cleanup()
             && summary.inferred_pops == Some(0)
             && !summary.ecx
             && !summary.edx;
@@ -971,7 +1237,7 @@ fn infer_return_pops(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
-    import_pops: &dyn Fn(u64) -> Option<u16>,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> Option<u16> {
     // The analyzer marks ordinary indirect calls partial. Any further
@@ -987,13 +1253,14 @@ fn infer_return_pops(
     let mut valid = true;
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
+        ReadRule::for_graphs(profile),
         graph,
         &mut |_, instruction, state| {
             match instruction.code() {
                 Code::Call_rm32 => {
                     if let Some(slot) = call_slot(instruction, state) {
-                        if let Some(bytes) = import_pops(slot) {
-                            return CallStep::Pops(i64::from(bytes));
+                        if let Some(import) = import_of(slot) {
+                            return CallStep::Pops(i64::from(import.pops));
                         }
                         if is_slot(slot) {
                             return CallStep::Unknown;
@@ -1035,7 +1302,7 @@ fn infer_return_pops(
                 || matches!(instruction.code(), Code::Enterw_imm16_imm8 | Code::Leavew)
                 // POPAD restores registers from memory, including a
                 // possible frame pointer whose value the walk has lost.
-                || (profile == AnalysisProfile::I386CallerCleanup
+                || (profile.tells_i386_caller_cleanup()
                     && matches!(instruction.code(), Code::Pushad | Code::Popad))
             {
                 valid = false;
@@ -1057,6 +1324,7 @@ fn infer_return_pops(
             }
         },
         is_slot,
+        None,
     );
     if !valid || report.conflict {
         return None;
@@ -1076,6 +1344,7 @@ fn infer_return_pops(
 
 /// What one instruction of a summarized body reads.
 fn observe_body(
+    rule: ReadRule,
     summary: &mut CalleeStack,
     factory: &mut InstructionInfoFactory,
     _record: &InstructionRecord,
@@ -1084,7 +1353,7 @@ fn observe_body(
 ) {
     let info = factory.info(instruction);
     // Registers read before any write on some path.
-    let skipped = reads_not_counted(instruction);
+    let skipped = reads_not_counted(rule, instruction);
     for used in info.used_registers() {
         if !matches!(
             used.access(),
@@ -1095,21 +1364,28 @@ fn observe_body(
         let Some(index) = index_of(used.register()) else {
             continue;
         };
-        if index == ESP || skipped == Some(index) || state.entry & (1 << index) == 0 {
+        if index == ESP || skipped == Some(index) || state.holds[index] == 0 {
             continue;
         }
         // Bytes the body wrote itself on every path.
         let read = byte_mask(used.register());
-        if (read & !state.written_bytes[index]) == 0 {
+        let counted = match rule {
+            ReadRule::Before025 => read,
+            // `mov cl, [eax]; lea edx, [ecx - 1]` computes with the byte that
+            // the body wrote. That the rest is what the register had is how a
+            // compiler works with bytes, not an argument.
+            ReadRule::Outputs025 => read & read.wrapping_neg(),
+        };
+        if counted & !state.written_bytes[index] == 0 {
             continue;
         }
-        match index {
-            1 => summary.ecx = true,
-            2 => summary.edx = true,
-            _ => {
-                summary.others |= 1 << index;
-                summary.other.get_or_insert(REGISTERS[index].1);
-            }
+        // The register itself, or ECX or EDX behind a pop.
+        let held = state.holds[index];
+        summary.ecx |= held & (1 << ECX) != 0;
+        summary.edx |= held & (1 << EDX) != 0;
+        if held & !(1 << ECX | 1 << EDX) != 0 {
+            summary.others |= 1 << index;
+            summary.other.get_or_insert(REGISTERS[index].1);
         }
     }
     // Stack arguments read, and argument addresses used as values.
@@ -1119,13 +1395,24 @@ fn observe_body(
         else {
             continue;
         };
+        let read = matches!(
+            memory.access(),
+            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        );
+        if let Some(reads) = &mut summary.reads
+            && read
+            && words::reads_memory(instruction)
+        {
+            let size = memory.memory_size().size() as i64;
+            *reads |= state.frame.arguments_read(offset, size);
+            let held = state.frame.held(offset, size);
+            summary.ecx |= held & (1 << ECX) != 0;
+            summary.edx |= held & (1 << EDX) != 0;
+        }
         if offset < 4 {
             continue;
         }
-        if matches!(
-            memory.access(),
-            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        ) {
+        if read {
             let end = offset + memory.memory_size().size() as i64 - 4;
             let end = end.clamp(0, i64::from(MAX_STACK_WORDS) * 4) as u16;
             summary.stack_read = summary.stack_read.max(end);
@@ -1162,9 +1449,10 @@ fn observe_body(
 }
 
 /// The register an instruction reads without depending on its value: a
-/// push (a save, or `push ecx` to make room for a local), a zeroing
-/// idiom, `mov edi, edi`.
-fn reads_not_counted(instruction: &Instruction) -> Option<usize> {
+/// push (a save, or `push ecx` to make room for a local), a zeroing idiom,
+/// `mov edi, edi`, and under [`ReadRule::Outputs025`] also what
+/// [`sets_constant`] and [`filler`] know.
+fn reads_not_counted(rule: ReadRule, instruction: &Instruction) -> Option<usize> {
     let same = instruction.op_count() == 2
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register
@@ -1176,20 +1464,74 @@ fn reads_not_counted(instruction: &Instruction) -> Option<usize> {
         Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Mov if same => {
             index_of(instruction.op0_register())
         }
+        Mnemonic::And | Mnemonic::Or | Mnemonic::Lea
+            if rule == ReadRule::Outputs025
+                && (sets_constant(instruction) || filler(instruction)) =>
+        {
+            index_of(instruction.op0_register())
+        }
         _ => None,
     }
+}
+
+/// `or reg, -1`, `and reg, 0` and the same on a word of memory: shorter than
+/// a `mov` of the constant, and the result is the constant whatever was there.
+fn sets_constant(instruction: &Instruction) -> bool {
+    let size = match instruction.op0_kind() {
+        OpKind::Register => instruction.op0_register().size(),
+        OpKind::Memory => instruction.memory_size().size(),
+        _ => 0,
+    };
+    if !matches!(size, 1 | 2 | 4)
+        || !matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+        )
+    {
+        return false;
+    }
+    let ones = u64::MAX >> (64 - 8 * size);
+    match instruction.mnemonic() {
+        Mnemonic::Or => instruction.immediate(1) & ones == ones,
+        Mnemonic::And => instruction.immediate(1) & ones == 0,
+        _ => false,
+    }
+}
+
+/// `lea ecx, [ecx]`, also with a displacement of zero written out: the bytes
+/// a compiler puts in front of a loop to align it.
+fn filler(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Lea
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displacement32() == 0
+        && instruction.memory_base() == instruction.op0_register()
 }
 
 /// The entry-relative offset of `[base + index + displacement]` when its
 /// base is the stack pointer or the frame pointer at a known depth.
 fn frame_offset(state: &State, base: Register, index: Register, displacement: u64) -> Option<i64> {
+    offset_in_frame(state.esp, state.ebp, base, index, displacement)
+}
+
+/// [`frame_offset`] with the stack and the frame pointer at `esp` and `ebp`.
+fn offset_in_frame(
+    esp: Option<i64>,
+    ebp: Option<i64>,
+    base: Register,
+    index: Register,
+    displacement: u64,
+) -> Option<i64> {
     if index != Register::None {
         return None;
     }
     let displacement = i64::from(displacement as u32 as i32);
     match base {
-        Register::ESP => state.esp.map(|esp| esp + displacement),
-        Register::EBP => state.ebp.map(|ebp| ebp + displacement),
+        Register::ESP => esp.map(|esp| esp + displacement),
+        Register::EBP => ebp.map(|ebp| ebp + displacement),
         _ => None,
     }
 }
@@ -1221,18 +1563,23 @@ const PROBE: [u8; 40] = [
 
 /// MSVC's `__security_check_cookie`: `cmp ecx, [__security_cookie]`, a
 /// `jne` to the failure report, and `ret` (each branch and the return
-/// optionally with a `bnd` prefix).
-fn is_cookie_check(address: u64, bytes: &[u8]) -> bool {
+/// optionally with a `bnd` prefix). Newer compilers write the return as
+/// `ret 0`, which removes nothing from the stack either; it counts with
+/// `zero_pop` (`AnalysisProfile::I386Outputs025`). Returns the address of the
+/// word compared with: any function may compare ECX with one, so the caller
+/// asks whether it is the cookie the load configuration names.
+fn cookie_check(address: u64, bytes: &[u8], zero_pop: bool) -> Option<u64> {
     let mut decoder = Decoder::with_ip(32, bytes, address, DecoderOptions::NONE);
     let compare = decoder.decode();
     let branch = decoder.decode();
     let ret = decoder.decode();
-    compare.code() == Code::Cmp_r32_rm32
+    let known = compare.code() == Code::Cmp_r32_rm32
         && compare.op0_register() == Register::ECX
         && compare.op1_kind() == OpKind::Memory
-        && absolute_operand(&compare).is_some()
         && matches!(branch.code(), Code::Jne_rel8_32 | Code::Jne_rel32_32)
-        && ret.code() == Code::Retnd
+        && (ret.code() == Code::Retnd
+            || zero_pop && ret.code() == Code::Retnd_imm16 && ret.immediate16() == 0);
+    known.then(|| absolute_operand(&compare)).flatten()
 }
 
 fn is_stack_probe(bytes: &[u8]) -> bool {
@@ -1258,9 +1605,10 @@ pub(crate) struct State {
     esp: Option<i64>,
     /// The frame pointer, when it holds an entry-relative stack address.
     ebp: Option<i64>,
-    /// Registers that may still hold their value from entry (bit per
-    /// [`REGISTERS`] entry).
-    entry: u8,
+    /// Which registers' values from entry each register may hold (a bit per
+    /// [`REGISTERS`] entry): its own until it is written, and what a pop
+    /// loads ([`words::follow`]).
+    holds: [u8; 8],
     /// Bytes of each register written on every path, by [`byte_mask`]: a
     /// read of only those bytes reads no entry value. `mov cl, ...` marks
     /// the low byte, `mov ch, ...` the high one, `mov cx, ...` both.
@@ -1268,6 +1616,10 @@ pub(crate) struct State {
     /// The import slot each register was loaded from on every path, and
     /// the address of the load.
     slots: [Option<(u64, u64)>; 8],
+    /// The words of the frame ([`ReadRule::Outputs025`]).
+    frame: FrameWords,
+    /// Where the caller's registers are, in a walk with [`Restores`].
+    saves: Option<Box<Saves>>,
 }
 
 impl State {
@@ -1275,9 +1627,11 @@ impl State {
         Self {
             esp: Some(0),
             ebp: None,
-            entry: 0xff,
+            holds: std::array::from_fn(|index| 1 << index),
             written_bytes: [0; 8],
             slots: [None; 8],
+            frame: FrameWords::default(),
+            saves: None,
         }
     }
 
@@ -1288,22 +1642,28 @@ impl State {
         let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
         let mut slots = [None; 8];
         let mut written_bytes = [0; 8];
+        let mut holds = self.holds;
         for index in 0..8 {
+            holds[index] |= other.holds[index];
             if self.slots[index] == other.slots[index] {
                 slots[index] = self.slots[index];
             }
             written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
         }
-        (
-            Self {
-                esp: same(self.esp, other.esp),
-                ebp: same(self.ebp, other.ebp),
-                entry: self.entry | other.entry,
-                written_bytes,
-                slots,
-            },
-            conflict,
-        )
+        let mut joined = Self {
+            esp: same(self.esp, other.esp),
+            ebp: same(self.ebp, other.ebp),
+            holds,
+            written_bytes,
+            slots,
+            frame: self.frame.join(&other.frame),
+            saves: (self.saves.as_ref().zip(other.saves.as_ref()))
+                .map(|(saves, other)| Box::new(saves.join(other))),
+        };
+        if joined.esp.is_none() {
+            joined.frame.forget();
+        }
+        (joined, conflict)
     }
 }
 
@@ -1328,10 +1688,43 @@ enum ExitKind {
     Unresolved,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Exit {
     kind: ExitKind,
     esp: Option<i64>,
+    /// The state before the return or the jump.
+    holds: [u8; 8],
+    written_bytes: [u8; 8],
+    frame: FrameWords,
+}
+
+impl Exit {
+    fn new(kind: ExitKind, state: &State) -> Self {
+        Self {
+            kind,
+            esp: state.esp,
+            holds: state.holds,
+            written_bytes: state.written_bytes,
+            frame: state.frame.clone(),
+        }
+    }
+
+    /// Of `reads`, stack arguments the function jumped to reads, the ones
+    /// this function still has as its caller left them.
+    fn arguments_left(&self, reads: u32) -> u32 {
+        match self.esp {
+            Some(0) => reads & self.frame.arguments_read(4, 32 * 4),
+            _ => 0,
+        }
+    }
+
+    /// The registers whose entry value the function jumped to takes, of the
+    /// `registers` it reads.
+    fn entry_values(&self, registers: u8) -> u8 {
+        (0..8)
+            .filter(|index| registers & (1 << index) != 0 && self.written_bytes[*index] == 0)
+            .fold(0, |taken, index| taken | self.holds[index])
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1346,12 +1739,15 @@ struct Report {
 /// Follow the stack pointer, the frame pointer, entry values and loaded
 /// import slots over the graph from its entry. `call_step` says what each
 /// call does to the stack pointer; `visit` sees every instruction with the
-/// state before it, the last time with the final one.
+/// state before it, the last time with the final one. At the pops of `restores`
+/// the stack pointer is at the word the register was saved in.
 fn walk(
+    rule: ReadRule,
     graph: &FunctionGraph,
     call_step: &mut dyn FnMut(&InstructionRecord, &Instruction, &State) -> CallStep,
     visit: &mut dyn FnMut(&InstructionRecord, &Instruction, &State),
     is_slot: &dyn Fn(u64) -> bool,
+    restores: Option<&Restores>,
 ) -> Report {
     let mut report = Report::default();
     let starts: HashMap<u64, usize> = graph
@@ -1371,7 +1767,10 @@ fn walk(
         .collect();
     let mut factory = InstructionInfoFactory::new();
     let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
-    states[entry] = Some(State::entry());
+    states[entry] = Some(State {
+        saves: restores.map(|_| Box::new(Saves::entry())),
+        ..State::entry()
+    });
     let mut work = vec![entry];
     let mut exits: BTreeMap<u64, Exit> = BTreeMap::new();
     // Each block's state can only lose information, a bounded number of
@@ -1395,9 +1794,20 @@ fn walk(
                 state.esp = None;
                 state.ebp = None;
                 state.slots = [None; 8];
+                state.frame.forget();
+                state.saves = None;
                 last = None;
                 continue;
             };
+            if restores.is_some_and(|restores| restores.is_last(record.address))
+                && let Some(word) = state
+                    .saves
+                    .as_ref()
+                    .and_then(|saves| saves.word_of(instruction))
+            {
+                report.conflict |= state.esp.is_some_and(|esp| esp != word);
+                state.esp = Some(word);
+            }
             visit(record, instruction, &state);
             let step = if matches!(
                 instruction.flow_control(),
@@ -1413,16 +1823,11 @@ fn walk(
                     Code::Retnd_imm16 => ExitKind::Return(instruction.immediate16()),
                     _ => ExitKind::Unresolved,
                 };
-                exits.insert(
-                    record.address,
-                    Exit {
-                        kind,
-                        esp: state.esp,
-                    },
-                );
+                exits.insert(record.address, Exit::new(kind, &state));
                 report.returns.insert(record.address, state.esp);
             }
             transfer(
+                rule,
                 &mut factory,
                 &mut state,
                 instruction,
@@ -1458,13 +1863,7 @@ fn walk(
                 ExitKind::Unresolved
             };
             // The stack pointer before the jump: the jump does not move it.
-            exits.insert(
-                record.address,
-                Exit {
-                    kind,
-                    esp: state.esp,
-                },
-            );
+            exits.insert(record.address, Exit::new(kind, &state));
         }
         for successor in &block.successors {
             let Some(&next) = starts.get(successor) else {
@@ -1490,6 +1889,33 @@ fn walk(
 
 /// The state after one instruction.
 fn transfer(
+    rule: ReadRule,
+    factory: &mut InstructionInfoFactory,
+    state: &mut State,
+    instruction: &Instruction,
+    step: Option<CallStep>,
+    is_slot: &dyn Fn(u64) -> bool,
+    address: u64,
+) {
+    let before = words::Before::from(&*state);
+    let pointers = |state: &State| Pointers {
+        esp: state.esp,
+        ebp: state.ebp,
+    };
+    let pointers_before = pointers(state);
+    transfer_registers(rule, factory, state, instruction, step, is_slot, address);
+    if rule == ReadRule::Outputs025 {
+        words::follow(state, before, factory, instruction, step);
+    }
+    let around = (pointers_before, pointers(state));
+    if let Some(saves) = &mut state.saves {
+        saves.follow(factory, around, instruction, step);
+    }
+}
+
+/// What one instruction does to the registers.
+fn transfer_registers(
+    rule: ReadRule,
     factory: &mut InstructionInfoFactory,
     state: &mut State,
     instruction: &Instruction,
@@ -1514,22 +1940,30 @@ fn transfer(
                     state.written_bytes[index] |= byte_mask(used.register());
                 }
             }
+            // `bsr eax, ecx` leaves EAX as it was only for a zero, which the
+            // code around it has ruled out.
+            OpAccess::CondWrite
+                if rule == ReadRule::Outputs025
+                    && matches!(instruction.mnemonic(), Mnemonic::Bsr | Mnemonic::Bsf) =>
+            {
+                written |= 1 << index;
+            }
             OpAccess::CondWrite | OpAccess::ReadCondWrite => partly |= 1 << index,
             _ => {}
         }
     }
-    if let Some(index) = reads_not_counted(instruction)
-        && instruction.mnemonic() == Mnemonic::Mov
+    if let Some(index) = reads_not_counted(rule, instruction)
+        && matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Lea)
     {
-        // `mov edi, edi` changes nothing.
+        // `mov edi, edi` and `lea ecx, [ecx]` change nothing.
         written &= !(1 << index);
     }
     if step.is_some() {
         written |= VOLATILE;
     }
-    state.entry &= !written;
     for index in 0..8 {
         if written & (1 << index) != 0 {
+            state.holds[index] = 0;
             // No byte of the entry value is left on this path. The mask
             // must say so too: paths join it with AND, and a partly
             // written path on the other side would otherwise restore a
@@ -1661,6 +2095,25 @@ pub(crate) struct ImportEvidence {
     pub pops: u16,
     pub words: Option<u8>,
     pub basis: I386Basis,
+    /// ECX and EDX, by their bits of [`REGISTERS`], where the name says that
+    /// arguments come in them.
+    pub registers: u8,
+    /// The stack words its name or prototype counts, as a mask: of a
+    /// variadic function the ones it declares.
+    reads: u32,
+}
+
+impl ImportEvidence {
+    /// The load configuration's guard check: the target in ECX, nothing on
+    /// the stack.
+    const GUARD_CHECK: Self = Self {
+        kind: I386Kind::Thiscall,
+        pops: 0,
+        words: Some(0),
+        basis: I386Basis::GuardCheck,
+        registers: 1 << ECX,
+        reads: 0,
+    };
 }
 
 /// The convention of calls to an import, from an `@N` decoration of its
@@ -1686,6 +2139,12 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
             pops: 0,
             words: Some(0),
             basis: I386Basis::Decoration,
+            registers: match bytes {
+                0 => 0,
+                1..=4 => 1 << ECX,
+                _ => 1 << ECX | 1 << EDX,
+            },
+            reads: 0,
         });
     }
     // `_name@N` / `name@N`: __stdcall.
@@ -1701,6 +2160,8 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
             pops: bytes,
             words: u8::try_from(bytes / 4).ok(),
             basis: I386Basis::Decoration,
+            registers: 0,
+            reads: words::first_words(u32::from(bytes / 4)),
         });
     }
     use crate::decompile::abi::DeclaredConvention;
@@ -1716,18 +2177,23 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
         return Err(format!("import {name} is declared without parameters"));
     }
     let bytes = prototype.stdcall_argument_bytes();
+    let reads = words::first_words(prototype.declared_argument_bytes().unwrap_or(0) / 4);
     match (prototype.convention(), prototype.is_variadic()) {
         (DeclaredConvention::C, true) => Ok(ImportEvidence {
             kind: I386Kind::Cdecl,
             pops: 0,
             words: None,
             basis: I386Basis::ImportPrototype,
+            registers: 0,
+            reads,
         }),
         (DeclaredConvention::C, false) => Ok(ImportEvidence {
             kind: I386Kind::Cdecl,
             pops: 0,
             words: bytes.and_then(|bytes| u8::try_from(bytes / 4).ok()),
             basis: I386Basis::ImportPrototype,
+            registers: 0,
+            reads,
         }),
         (DeclaredConvention::Stdcall, false) => match bytes {
             Some(bytes) => Ok(ImportEvidence {
@@ -1735,6 +2201,8 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
                 pops: u16::try_from(bytes).map_err(|_| "too many argument bytes".to_owned())?,
                 words: u8::try_from(bytes / 4).ok(),
                 basis: I386Basis::ImportPrototype,
+                registers: 0,
+                reads,
             }),
             None => Err(format!(
                 "stdcall import {name}: a parameter's stack size is not known"
@@ -1832,6 +2300,7 @@ pub(crate) fn model_calls(
     // helper's call is composed with what the walk knows at it.
     let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
     let report = walk(
+        ReadRule::Before025,
         graph,
         &mut |record, instruction, state| match decisions.get(&record.address) {
             Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
@@ -1870,6 +2339,7 @@ pub(crate) fn model_calls(
         },
         &mut |_, _, _| {},
         &|_| false,
+        None,
     );
     let unbalanced = report
         .returns
@@ -2134,6 +2604,8 @@ fn decide(
             callee_pops: evidence.pops,
             stack_words: evidence.words,
             basis: evidence.basis,
+            reads: None,
+            edx_alone: false,
         });
     }
     if let ControlTarget::Direct { address } = target {
@@ -2146,6 +2618,8 @@ fn decide(
                 callee_pops: 0,
                 stack_words: Some(0),
                 basis: I386Basis::CalleeCode,
+                reads: None,
+                edx_alone: false,
             });
         }
         if let Some(other) = callee.other {
@@ -2153,6 +2627,8 @@ fn decide(
                 "the callee 0x{address:x} reads {other} at entry, outside the 32-bit conventions"
             ));
         }
+        // A graph made before 0.2.5 has no word on what is read.
+        let edx_alone = callee.reads.is_some() && callee.edx && !callee.ecx;
         let kind_for = |pops: u16| match (callee.ecx, callee.edx) {
             (true, true) => I386Kind::Fastcall,
             (true, false) => I386Kind::Thiscall,
@@ -2165,18 +2641,24 @@ fn decide(
                 let kind = kind_for(*pops);
                 // Stack words: what the callee pops, or for a caller-clean
                 // callee what it reads.
+                let read = (!callee.escapes)
+                    .then(|| words(callee.stack_read.div_ceil(4) * 4))
+                    .flatten();
                 let stack_words = if *pops > 0 {
                     words(*pops)
-                } else if !callee.escapes {
-                    words(callee.stack_read.div_ceil(4) * 4)
+                } else if callee.restored {
+                    // The caller's own cleanup says how many there are.
+                    cleanup.and_then(words).or(read)
                 } else {
-                    None
+                    read
                 };
                 return Ok(I386Call {
                     kind,
                     callee_pops: *pops,
                     stack_words,
                     basis: I386Basis::CalleeCode,
+                    reads: callee.reads,
+                    edx_alone,
                 });
             }
             Err(reason) if reason == "no-return" || !returns => {
@@ -2188,6 +2670,8 @@ fn decide(
                         .then(|| words(callee.stack_read.div_ceil(4) * 4))
                         .flatten(),
                     basis: I386Basis::CalleeCode,
+                    reads: callee.reads,
+                    edx_alone,
                 });
             }
             Err(reason) => {
@@ -2217,6 +2701,8 @@ fn decide(
                             words(bytes)
                         },
                         basis: I386Basis::CalleeReturns,
+                        reads: callee.reads,
+                        edx_alone,
                     });
                 }
                 if let Some(bytes) = caller_cleanup {
@@ -2225,6 +2711,8 @@ fn decide(
                         callee_pops: 0,
                         stack_words: words(bytes),
                         basis: I386Basis::CallerCleanup,
+                        reads: callee.reads,
+                        edx_alone,
                     });
                 }
                 return Err(format!(
@@ -2243,6 +2731,8 @@ fn decide(
             callee_pops: 0,
             stack_words: Some(0),
             basis: I386Basis::GuardCheck,
+            reads: None,
+            edx_alone: false,
         });
     }
     if !returns {
@@ -2251,6 +2741,8 @@ fn decide(
             callee_pops: 0,
             stack_words: None,
             basis: I386Basis::CallerCleanup,
+            reads: None,
+            edx_alone: false,
         });
     }
     match cleanup {
@@ -2259,6 +2751,8 @@ fn decide(
             callee_pops: 0,
             stack_words: words(bytes),
             basis: I386Basis::CallerCleanup,
+            reads: None,
+            edx_alone: false,
         }),
         None => Err("an indirect call with no evidence of who removes its arguments".to_owned()),
     }
@@ -2282,10 +2776,17 @@ pub(crate) fn header_conventions(
             _ => continue,
         };
         first = false;
-        let position = match kinds.iter().position(|(kind, ..)| *kind == call.kind) {
+        // The name `@Foo@4` is a `__fastcall`'s, also where the call has the
+        // kind that passes ECX alone, or no register (see `tail_convention`).
+        let shown = match (call.kind, call.basis) {
+            (I386Kind::Stdcall, _) => I386Kind::Stdcall,
+            (_, I386Basis::Decoration) => I386Kind::Fastcall,
+            (kind, _) => kind,
+        };
+        let position = match kinds.iter().position(|(kind, ..)| *kind == shown) {
             Some(position) => position,
             None => {
-                kinds.push((call.kind, 0, Vec::new()));
+                kinds.push((shown, 0, Vec::new()));
                 kinds.len() - 1
             }
         };
@@ -2326,7 +2827,14 @@ pub(crate) fn header_conventions(
 /// list on a function that does not have it. The frame pointer EBP is
 /// excepted: a prologue helper may set it without this walk modelling the
 /// helper's write.
-pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
+///
+/// Several layers ask for the convention of the function at hand; `known` keeps
+/// the answer of the last one.
+pub(crate) fn own_convention(
+    rule: ReadRule,
+    ir: &crate::ir::FunctionIr,
+    known: &KnownConvention,
+) -> CallConvention {
     let mut pops: Option<u16> = None;
     let mut mixed = false;
     for effect in ir
@@ -2348,7 +2856,21 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     } else {
         I386Kind::Cdecl
     };
-    let (kind, basis) = match entry_registers(ir) {
+    let modeled = match rule {
+        ReadRule::Before025 => Vec::new(),
+        ReadRule::Outputs025 => modeled_calls(ir),
+    };
+    let from = AskedOf {
+        rule,
+        code: code_of(ir),
+        pops,
+        modeled,
+    };
+    if let Some(found) = known.of(&from) {
+        return found;
+    }
+    let modeled = from.modeled.iter().copied().collect();
+    let (kind, basis) = match entry_registers(rule, ir, &modeled) {
         Some((true, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
         Some((true, false)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
         // EDX without ECX: the second register argument is read, as a
@@ -2356,27 +2878,104 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         Some((false, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
         Some((false, false)) | None => (by_returns, I386Basis::OwnReturns),
     };
-    CallConvention::I386(I386Call {
+    let found = CallConvention::I386(I386Call {
         kind,
         callee_pops: pops,
         stack_words: None,
         basis,
-    })
+        reads: None,
+        edx_alone: false,
+    });
+    known.keep(from, found);
+    found
+}
+
+/// The last answer of [`own_convention`] about one graph, for the next layer
+/// that asks.
+#[derive(Debug, Default)]
+pub(crate) struct KnownConvention(std::sync::Mutex<Option<(AskedOf, CallConvention)>>);
+
+/// All that [`own_convention`] reads of a lift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskedOf {
+    rule: ReadRule,
+    code: u64,
+    pops: u16,
+    modeled: Vec<(u64, Takes)>,
+}
+
+impl KnownConvention {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<(AskedOf, CallConvention)>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn of(&self, from: &AskedOf) -> Option<CallConvention> {
+        let held = self.held();
+        held.as_ref()
+            .filter(|(known, _)| known == from)
+            .map(|(_, found)| *found)
+    }
+
+    fn keep(&self, from: AskedOf, found: CallConvention) {
+        *self.held() = Some((from, found));
+    }
+}
+
+impl Clone for KnownConvention {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.held().clone()))
+    }
+}
+
+/// A number for the instructions of `ir` and the ways between them. It tells
+/// lifts of one graph apart, whose bytes are the same at the same address, so
+/// where the blocks begin and end and a plain mix of the words do: it is asked
+/// for more often than the answer it stands for is worked out.
+fn code_of(ir: &crate::ir::FunctionIr) -> u64 {
+    let mut code = 0_u64;
+    let mut add = |word: u64| {
+        code = (code.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    };
+    add(ir.entry);
+    for block in &ir.blocks {
+        add(block.start);
+        add(block.successors.len() as u64);
+        block.successors.iter().copied().for_each(&mut add);
+        add(block.instructions.len() as u64);
+        add(block.instructions.last().map_or(0, |last| last.address));
+    }
+    code
 }
 
 /// The entry values of ECX and EDX that the function's own body reads,
 /// followed exactly as a callee's interface is (see [`summarize_graph`]): a
 /// push or zeroing idiom only saves a register, a write of some of the
 /// register's bytes leaves the others an entry value, and a call clobbers
-/// the volatile registers. `None` when the body reads another register at
-/// entry, or an instruction does not decode: its interface is then not one
-/// the model understands. EBP alone is no such register (see below).
-fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool)> {
+/// the volatile registers. Under [`ReadRule::Outputs025`] a call also reads
+/// what it takes of the entry values, in a register or in a pushed word, by
+/// the convention the lifter gave it ([`Takes::modeled`]). `None` when the
+/// body reads another register at entry, or an instruction does not decode:
+/// its interface is then not one the model understands. EBP alone is no such
+/// register (see below).
+fn entry_registers(
+    rule: ReadRule,
+    ir: &crate::ir::FunctionIr,
+    modeled: &HashMap<u64, Takes>,
+) -> Option<(bool, bool)> {
     let graph = own_graph(ir)?;
-    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |_| CalleeStack {
+    let mut unknown = |_| CalleeStack {
         pops: Err("depth".to_owned()),
         ..CalleeStack::default()
-    });
+    };
+    let summary = summarize_calls(
+        rule,
+        &graph,
+        &|_| false,
+        &|_| None,
+        &mut unknown,
+        modeled,
+        None,
+    );
     // EBP is the frame pointer. A prologue helper (MSVC's __SEH_prolog4,
     // __EH_prolog3) sets it with a call the walk does not model, so a read
     // of EBP is no evidence against the register arguments. Any other
@@ -2387,10 +2986,32 @@ fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool)> {
     Some((summary.ecx, summary.edx))
 }
 
+/// What each modeled call of a lifted function takes, with its address.
+fn modeled_calls(ir: &crate::ir::FunctionIr) -> Vec<(u64, Takes)> {
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| {
+            let call = instruction.effects.iter().find_map(|effect| match effect {
+                Effect::AbiCall {
+                    convention: CallConvention::I386(call),
+                    ..
+                } => Some(call),
+                _ => None,
+            })?;
+            let import = instruction
+                .pe_import
+                .as_ref()
+                .and_then(|import| import_evidence(&import.target).ok());
+            Some((instruction.address, Takes::modeled(call, import.as_ref())))
+        })
+        .collect()
+}
+
 /// The instructions of a lifted function as the graph the summary walk
 /// reads: the same blocks, successors and bytes, with no imports (a call to
 /// an import is opaque to the walk, as it is to an unknown callee).
-fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
+pub(crate) fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
     let mut blocks = Vec::with_capacity(ir.blocks.len());
     for block in &ir.blocks {
         let mut instructions = Vec::with_capacity(block.instructions.len());

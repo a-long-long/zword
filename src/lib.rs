@@ -67,6 +67,7 @@ pub mod apfs_file;
 pub mod apple_archive;
 pub mod ar_archive;
 mod arm32;
+mod arm32_plt;
 pub mod artifact;
 pub mod batch_pack;
 pub mod callee_effects;
@@ -119,7 +120,9 @@ pub mod dyld_sparse;
 pub mod dyld_symbols;
 pub mod dyld_view;
 mod dyld_warm;
+mod elf_aps2;
 pub mod elf_rel;
+mod elf_relr;
 pub mod fileset_view;
 pub mod function_definitions;
 pub mod function_index;
@@ -137,6 +140,8 @@ pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
 pub mod firmware_base;
+mod i386_jump_table;
+mod i386_plt;
 pub mod i64;
 pub mod iboot;
 pub mod iboot_symbols;
@@ -190,6 +195,12 @@ pub mod annotations;
 pub mod classes;
 pub mod data_refs;
 pub mod emulate;
+pub mod gba;
+mod gba_flow;
+mod gba_frame;
+mod gba_ir;
+mod gba_rom;
+mod gba_view;
 pub mod macho_meta;
 pub mod macho_meta_query;
 pub mod macho_slice_view;
@@ -242,15 +253,18 @@ pub mod thread_starts;
 mod thumb_it;
 pub mod trustcache;
 mod unwind_fragments;
+pub mod vita;
 pub mod wasm;
 mod wasm_pseudocode;
 mod wasm_scalar;
 pub mod wasm_store;
 pub mod wasm_sweep;
+pub mod wiiu_rpx;
 // The principal rules and the operator override compile everywhere; the
 // checks themselves are Windows only.
 pub mod windows_path_trust;
 pub mod x86_32_abi;
+pub mod x86_32_results;
 pub mod xbe;
 pub mod xdvdfs;
 pub mod xnu_plist;
@@ -270,6 +284,7 @@ pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
 mod power_ir;
+mod power_plt;
 
 // Patching a binary (batch 10b, patch track).
 // Uses FFI the standard library does not cover (SUP-A1).

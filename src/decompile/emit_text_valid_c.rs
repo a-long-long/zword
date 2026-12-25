@@ -106,9 +106,11 @@ impl Printer<'_> {
 
     /// The operand of a division or multiplication as an expression of
     /// `bits` bits, through `source_operand` without its `src=` label.
+    #[allow(clippy::too_many_arguments)]
     fn typed_source(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         source: &IrValue,
         bits: u16,
         signed: bool,
@@ -116,7 +118,7 @@ impl Printer<'_> {
         args: &[ValueId],
     ) -> bool {
         let _ = write!(line.text, "({}int{bits}_t)(", if signed { "" } else { "u" });
-        let printed = self.source_operand_as(line, source, bits, reads, args, false, "");
+        let printed = self.source_operand_as(line, id, source, bits, reads, args, false, "");
         line.text.push(')');
         printed
     }
@@ -330,6 +332,7 @@ impl Printer<'_> {
     pub(super) fn exact_x86_effect(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         effect: &Effect,
         reads: &[crate::decompile::hir::VarId],
         args: &[ValueId],
@@ -338,9 +341,18 @@ impl Printer<'_> {
         if !self.valid_c {
             return false;
         }
-        let Some(low) = self.input_of(reads, args, "rax") else {
+        let (Effect::X86Divide { ia32, .. } | Effect::X86WideMultiply { ia32, .. }) = *effect
+        else {
             return false;
         };
+        let (rax, rdx) = (X86Implicit::A.root(ia32), X86Implicit::D.root(ia32));
+        let Some(low) = self.input_of(reads, args, rax) else {
+            return false;
+        };
+        let is_low = result == rax;
+        if !is_low && result != rdx {
+            return false;
+        }
         let start = line.text.len();
         let tokens = line.tokens.len();
         let printed = match *effect {
@@ -348,22 +360,19 @@ impl Printer<'_> {
                 ref divisor,
                 bits: bits @ (32 | 64),
                 signed,
+                ..
             } => {
-                let Some(high) = self.input_of(reads, args, "rdx") else {
+                let Some(high) = self.input_of(reads, args, rdx) else {
                     return false;
                 };
-                let operator = match result {
-                    "rax" => " / ",
-                    "rdx" => " % ",
-                    _ => return false,
-                };
+                let operator = if is_low { " / " } else { " % " };
                 if !self.extends_dividend(low, high, bits, signed) {
                     return false;
                 }
                 let _ = write!(line.text, "(uint{bits}_t)(");
                 self.typed_low(line, low, bits, signed);
                 line.text.push_str(operator);
-                let printed = self.typed_source(line, divisor, bits, signed, reads, args);
+                let printed = self.typed_source(line, id, divisor, bits, signed, reads, args);
                 line.text.push(')');
                 printed
             }
@@ -371,19 +380,20 @@ impl Printer<'_> {
                 ref multiplier,
                 bits,
                 signed,
-            } => match (result, bits) {
+                ..
+            } => match (is_low, bits) {
                 // The low half: the product modulo 2^bits.
-                ("rax", 32 | 64) => {
+                (true, 32 | 64) => {
                     let _ = write!(line.text, "(uint{bits}_t)(");
                     self.typed_low(line, low, bits, false);
                     line.text.push_str(" * ");
-                    let printed = self.typed_source(line, multiplier, bits, false, reads, args);
+                    let printed = self.typed_source(line, id, multiplier, bits, false, reads, args);
                     line.text.push(')');
                     printed
                 }
                 // The high half: the product in the next wider type,
                 // shifted down by the width.
-                ("rdx", 32 | 64) => {
+                (false, 32 | 64) => {
                     let (wide, narrow) = match (bits, signed) {
                         (64, false) => ("unsigned __int128", "uint64_t"),
                         (64, true) => ("__int128", "int64_t"),
@@ -393,7 +403,8 @@ impl Printer<'_> {
                     let _ = write!(line.text, "(uint{bits}_t)((({wide})({narrow})");
                     self.operand(line, low, UNARY);
                     let _ = write!(line.text, " * ({wide})");
-                    let printed = self.typed_source(line, multiplier, bits, signed, reads, args);
+                    let printed =
+                        self.typed_source(line, id, multiplier, bits, signed, reads, args);
                     let _ = write!(line.text, ") >> {bits})");
                     printed
                 }

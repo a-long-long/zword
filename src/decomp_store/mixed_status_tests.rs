@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::analysis::{FunctionGraph, InstructionDecoder, InstructionSet, RecordBytes};
+use crate::decompile::ReasonCode;
 use crate::decompile::calls::{CalleeSource, NoCallees};
 use crate::decompile::pipeline;
 
@@ -101,6 +102,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             profile::current().id,
             PREVIOUS
                 | STATUS_BIT
+                | (1 << 60)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
@@ -130,21 +132,53 @@ fn compare_elf(graph: &FunctionGraph, old: &Run, fresh: &Run, demoted: bool) -> 
     );
     compare(old, &status, demoted)?;
     let (before, after) = (&status.output, &fresh.output);
-    // Bits 93, 94, 96, 98 and 106 to 108 all select these graphs.
+    // Bits 60, 93, 94, 96, 98 and 106 to 108 all select these graphs.
     assert_eq!(
         before.profile.id ^ after.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
     assert_eq!(status.log.encode(ENTRY)?, fresh.log.encode(ENTRY)?);
     assert_eq!(
         serde_json::to_vec(&before.ir)?,
         serde_json::to_vec(&after.ir)?
     );
+    // Bit 60 gives the reason a code, which the comparison leaves out.
+    let mut coded = after.decompilation.clone();
+    for unknown in &mut coded.unknowns {
+        let code = (unknown.reason == REASON).then_some(ReasonCode::ParameterOrder);
+        assert_eq!(unknown.code.take(), code, "{}", unknown.reason);
+    }
+    assert_eq!(before.ssa.status(), after.ssa.status());
+    // Bit 60 also shows 0 for the register a conversion only keeps the upper
+    // part of (`condense_demand::drop_kept_entry_values`).
+    let (old, new) = (before.decompilation.text(), coded.text());
+    if old != new {
+        let converted = |name: &str, kept: &str| format!("{name}={kept}, src=(uint32_t)");
+        let shown = ["xmm0", "xmm1"].iter().fold(old, |text, name| {
+            text.replace(&converted(name, name), &converted(name, "0"))
+        });
+        assert_eq!(shown, new);
+        assert_eq!(before.decompilation.status, coded.status);
+        assert_eq!(
+            serde_json::to_vec(&before.decompilation.unknowns)?,
+            serde_json::to_vec(&coded.unknowns)?
+        );
+        let [before, after] = [before, after].map(|output| output.provenance.as_ref().unwrap());
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.summary, after.summary);
+        return Ok(());
+    }
     assert_eq!(
         serde_json::to_vec(&before.decompilation)?,
-        serde_json::to_vec(&after.decompilation)?
+        serde_json::to_vec(&coded)?
     );
-    assert_eq!(before.ssa.status(), after.ssa.status());
     assert_eq!(before.provenance, after.provenance);
     Ok(())
 }
@@ -255,7 +289,15 @@ fn prior_dispatcher_replays_the_original_complete_document() -> Result<()> {
     );
     for layout in [Layout::Direct, Layout::Sweep, Layout::Batch] {
         let root = TestStore::new()?;
-        let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+        // The graph as 0.2.4 saved it, under its analyzer name.
+        let graph_id = crate::store::stage_function(
+            &root.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::PreOutputs025,
+        )?
+        .publish()?
+        .artifact_id;
         let id = publish(&root.0, &graph_id, &old, layout)?;
         verify(&root.0, &id, &old, layout)?;
         assert_eq!(

@@ -128,3 +128,43 @@ fn a_register_only_a_later_call_could_take_is_not_a_result() {
     assert!(!printed.contains("unknown"), "{printed}");
     assert!(printed.contains("sub_9000(1);"), "{printed}");
 }
+
+/// `*at = -half(*at)` with the result in D1: `fneg d1, d0` takes the upper half
+/// of the register over in a mode of the processor alone. `half` leaves nothing
+/// there, and the text needs no name for it. An operand of an addition is
+/// another matter.
+#[test]
+fn a_register_that_an_operation_only_merges_into_is_not_read() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::entry_registers_tests::{AARCH64, Piece, Program};
+    use crate::decompile::profile;
+    use Piece::{Call, Code};
+    // stp x29, x30, [sp, #-32]!; str x19, [sp, #16]; mov x19, x0; ldr d0, [x0]
+    let saves = Code(&[
+        253, 123, 190, 169, 243, 11, 0, 249, 243, 3, 0, 170, 0, 0, 64, 253,
+    ]);
+    // str d1, [x19]; ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
+    let ends = Code(&[
+        97, 2, 0, 253, 243, 11, 64, 249, 253, 123, 194, 168, 192, 3, 95, 214,
+    ]);
+    // fneg d1, d0, and fadd d1, d1, d0
+    let negates = [saves, Call(2), Code(&[1, 64, 97, 30]), ends];
+    let adds = [saves, Call(2), Code(&[33, 40, 96, 30]), ends];
+    // fadd d0, d0, d0; ret
+    let half = [Code(&[0, 40, 96, 30, 192, 3, 95, 214])];
+    let program = Program::new(AARCH64, &[&negates, &adds, &half]);
+    let answer = |number| {
+        let answer = program.answer(number, profile::current());
+        (answer.status, answer.text())
+    };
+    let (status, text) = answer(0);
+    assert_eq!(status, DecompilationStatus::Complete, "{text}");
+    assert!(text.contains("_negate__v1(fpcr=fpcr, v0="), "{text}");
+    assert!(
+        !text.contains("v1=") && !text.contains("__result_v1"),
+        "{text}"
+    );
+    let (status, text) = answer(1);
+    assert_eq!(status, DecompilationStatus::Partial, "{text}");
+    assert!(text.contains("src1=unknown_v1_"), "{text}");
+}

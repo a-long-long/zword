@@ -39,6 +39,9 @@ pub(super) mod arm32_output;
 mod arm32_s0;
 
 #[cfg(test)]
+#[path = "arm32_part_reads_tests.rs"]
+mod arm32_part_reads_tests;
+#[cfg(test)]
 #[path = "arm32_s0_tests.rs"]
 mod arm32_s0_tests;
 
@@ -59,12 +62,12 @@ use serde::Serialize;
 
 use crate::ir::{
     BinaryOp, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value as IrValue,
-    X86BitCountOp,
+    X86_MEMORY_OPERAND, X86BitCountOp, X86Implicit,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
 
-use super::calls::{ArgPlace, CallTable, CalleeKind, FloatLane, RecoveredCall, Source};
+use super::calls::{ArgPlace, CallTable, CalleeKind, CarriedAs, FloatLane, RecoveredCall, Source};
 use super::condense;
 use super::confidence::Confidence;
 use super::emit::{self, Cond, EmitError, Kind, Node, Stmt, SwitchCase, Tree, TreeStats, VarIx};
@@ -129,6 +132,41 @@ pub struct EmitStats {
     pub calls_with_arguments: u32,
     pub low_confidence_arguments: u32,
     pub tokens: u32,
+    /// The text says that the function's result is not decided
+    /// (`shared_results`).
+    pub undecided_result: bool,
+    /// With `undecided_result`: the value is the function's own, not what a
+    /// call left.
+    pub undecided_value: bool,
+    /// The call behind which a caller uses the function's result, where that
+    /// is what says it returns one (`Function::result_read`). With
+    /// `undecided_result` it does not say so: the function leaves the register
+    /// as received.
+    pub result_read: Option<u64>,
+    /// The prototype the function's symbol names says that it returns a
+    /// result (`Function::result_declared`).
+    pub result_declared: bool,
+    /// The function's code does not show that the value in the integer result
+    /// register is for the caller (`Function::integer_left`).
+    pub integer_left: Option<super::hir::LeftInteger>,
+    /// The function may return a floating-point value the text leaves out
+    /// (`Function::float_result_jump`).
+    pub float_result_jump: Option<u64>,
+    /// The calls that say the result is the floating-point one, where there
+    /// can be others (`Function::float_result_calls`).
+    pub float_result_calls: Option<u32>,
+    /// The result shown is what a call through a pointer left, and may be the
+    /// wrong register (`Function::result_of_pointer`).
+    pub result_of_pointer: Option<super::hir::PointerResult>,
+    /// The floating-point return register only cleared memory
+    /// (`Function::float_leftover`).
+    pub float_leftover: Option<u64>,
+    /// The integer return register may hold a second result
+    /// (`Function::integer_beside`).
+    pub integer_beside: bool,
+    /// The text says that whether the function returns the floating-point
+    /// result of this call is not decided (`Function::float_result_left`).
+    pub float_result_left: Option<(u64, super::hir::LeftFloat)>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +279,12 @@ impl Returned {
     fn var(self) -> VarIx {
         match self {
             Self::Operand(var, _) | Self::Operation(var, _) => var,
+        }
+    }
+
+    fn source(self) -> ValueId {
+        match self {
+            Self::Operand(_, source) | Self::Operation(_, source) => source,
         }
     }
 }
@@ -358,6 +402,11 @@ fn is_standard(bits: u16) -> bool {
     matches!(bits, 8 | 16 | 32 | 64)
 }
 
+/// What a function rests on that uses a VFP argument or result register, in
+/// a file that does not declare its floating-point convention.
+const ASSUMED_FLOATS: &str = "floating-point arguments and results are in VFP registers, which the \
+     file does not declare";
+
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
         u128::MAX
@@ -425,17 +474,27 @@ pub(crate) fn signed_literal(constant: u128, bits: u16) -> ShortText {
 }
 
 /// The explicit operand of an x86 one-operand multiply or divide, its
-/// width, and whether the instruction also reads RDX implicitly: DX:AX,
+/// width, and the registers the instruction reads implicitly: DX:AX,
 /// EDX:EAX and RDX:RAX are a divide's dividend; a multiply reads only the
 /// accumulator, but at 16 bits it keeps the upper bits of RDX it writes.
-fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, bool)> {
-    match effect {
+fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, [Option<&'static str>; 2])> {
+    let (operand, bits, high, ia32) = match effect {
         Effect::X86WideMultiply {
-            multiplier, bits, ..
-        } => Some((multiplier, *bits, *bits == 16)),
-        Effect::X86Divide { divisor, bits, .. } => Some((divisor, *bits, *bits != 8)),
-        _ => None,
-    }
+            multiplier,
+            bits,
+            ia32,
+            ..
+        } => (multiplier, *bits, *bits == 16, *ia32),
+        Effect::X86Divide {
+            divisor,
+            bits,
+            ia32,
+            ..
+        } => (divisor, *bits, *bits != 8, *ia32),
+        _ => return None,
+    };
+    let high = high.then(|| X86Implicit::D.root(ia32));
+    Some((operand, bits, [Some(X86Implicit::A.root(ia32)), high]))
 }
 
 /// A short name for an operation from the scalar fields of its serialized
@@ -446,8 +505,12 @@ fn label<T: Serialize>(value: &T) -> String {
         if let Some(serde_json::Value::String(kind)) = map.get("kind") {
             text.push_str(kind);
         }
-        let mut fields: Vec<(&String, &serde_json::Value)> =
-            map.iter().filter(|(key, _)| *key != "kind").collect();
+        let mut fields: Vec<(&String, &serde_json::Value)> = map
+            .iter()
+            // The registers that 32-bit code uses instead are named as
+            // operands and results.
+            .filter(|(key, _)| !matches!(key.as_str(), "kind" | "ia32"))
+            .collect();
         fields.sort_by_key(|(key, _)| *key);
         for (key, field) in fields {
             match field {
@@ -493,6 +556,33 @@ fn snake(text: &str) -> String {
         out.push(c.to_ascii_lowercase());
     }
     out
+}
+
+/// The register that a scalar floating-point instruction of AArch64 writes and
+/// takes the upper half of its result from, where it is no operand as well.
+/// `FNEG D1, D0` does so only while FPCR.NEP is set, and AAPCS64 wants that bit
+/// clear wherever a function is called or returns.
+pub(super) fn merged_register(effect: &Effect) -> Option<&str> {
+    let (operands, merged) = match effect {
+        Effect::Aarch64Float {
+            operands,
+            merge_from: Some(merged),
+            ..
+        } => (operands.as_slice(), merged),
+        Effect::Aarch64FloatFixed {
+            source,
+            merge_from: Some(merged),
+            ..
+        } => (std::slice::from_ref(source.as_ref()), merged),
+        _ => return None,
+    };
+    let other = |operand: &IrValue| match operand {
+        IrValue::Read { location } => {
+            matches!(location.as_ref(), Location::Register { slice } if slice.root != merged.root)
+        }
+        operand => matches!(operand, IrValue::Constant { .. }),
+    };
+    operands.iter().all(other).then_some(&*merged.root)
 }
 
 /// The A64 condition `code` names (`al` and `nv` for 14 and 15, which
@@ -545,7 +635,13 @@ struct Printer<'a> {
     qualified_abi_header: bool,
     /// Printed number of each variable, or zero.
     names: Vec<u32>,
-    next_name: u32,
+    numbers: Numbers,
+    /// The numbers `n` of the registers called `v<n>` that label an operand
+    /// (`v1=`), which is no token of its own.
+    labels: Vec<u32>,
+    /// Whether a token that is no variable begins like the name of one.
+    /// Until then no such name can clash (`clashing_numbers`).
+    other_numbered: bool,
     /// Semantic bit 93: the loop counters printed by name (`counters`).
     counters: &'a [(VarIx, &'static str)],
     declared: Vec<bool>,
@@ -604,6 +700,14 @@ struct Printer<'a> {
     // Keep the cast in the body even when an applied signature later
     // replaces the inferred type in the header.
     arm_output: Option<(super::hir::VarId, super::inferred_types::Decl)>,
+    /// The 0.2.5 outputs of big-endian code (`target_order`): each store
+    /// has a swap of its own, and a run of stores names the value under it.
+    target_order: bool,
+    /// The swaps of `target_order` that have a variable: a store too long
+    /// for one expression, or one behind an assignment to what it stores.
+    /// Nothing but stores reads the variable (`target_order::stored_alone`),
+    /// and it holds the value under the swap.
+    held_swaps: Vec<ValueId>,
     /// The readable-structure layer (`structure_merge`): an arithmetic
     /// right shift by a constant prints as C's `>>` of the signed type.
     readable_structure: bool,
@@ -628,6 +732,8 @@ struct Printer<'a> {
     return_dest: Dest,
     /// Which named frame slots and globals the text printed.
     named_used: Vec<bool>,
+    /// The registers of `emit::Tree::entry_names` the text printed.
+    entry_names_used: Vec<super::hir::VarId>,
     /// Which arrays at fixed addresses the text printed (array-types).
     arrays_used: Vec<bool>,
     /// The array-types layer: a library field is read only through a
@@ -657,6 +763,8 @@ struct Printer<'a> {
     /// prints as a comment, never as `?`, and multi-register intrinsics
     /// print without member access.
     valid_c: bool,
+    /// The 0.2.5 outputs (`PassSet::OUTPUTS_025_LATER`).
+    outputs_025: bool,
     /// Reload a named frame slot from its local even when the result
     /// (but not the slot itself) is a typed pointer.
     frame_pointer_loads: bool,
@@ -679,7 +787,7 @@ struct Printer<'a> {
     /// The operands of an AArch64 floating-point comparison in the
     /// instruction's order (`PassSet::FLOAT_COMPARE_OPERANDS`).
     float_compare_operands: bool,
-    /// Scalar conversion and rounding names in AArch64 ELF and Mach-O text.
+    /// Scalar conversion and rounding names in AArch64 text.
     aarch64_conversion_names: bool,
     /// The operand-roles layer (`PassSet::OPERAND_ROLES`).
     operand_roles: bool,
@@ -969,6 +1077,9 @@ impl Printer<'_> {
         entity: Option<EntityRef>,
         assumption: Option<AssumptionId>,
     ) {
+        if kind != TokenKind::Local && matches!(text.as_bytes(), [b'v', b'1'..=b'9', ..]) {
+            self.other_numbered = true;
+        }
         line.tokens.push(Token {
             start: line.text.len() as u32,
             len: text.len().min(usize::from(u16::MAX)) as u16,
@@ -992,6 +1103,8 @@ impl Printer<'_> {
         basis: Basis,
     ) {
         let len: usize = parts.iter().map(|part| part.len()).sum();
+        let first = parts.iter().find(|part| !part.is_empty());
+        self.other_numbered |= first.is_some_and(|part| part.starts_with('v'));
         line.tokens.push(Token {
             start: line.text.len() as u32,
             len: len.min(usize::from(u16::MAX)) as u16,
@@ -1113,10 +1226,62 @@ impl Printer<'_> {
     fn number(&mut self, var: VarIx) -> u32 {
         let slot = var as usize;
         if self.names[slot] == 0 {
-            self.next_name += 1;
-            self.names[slot] = self.next_name;
+            self.names[slot] = self.numbers.free();
         }
         self.names[slot]
+    }
+
+    /// The numbers of the names `v<n>` the text prints for something that is
+    /// no variable of it, when a variable has one of them: a register the
+    /// function reads as it received it (`v1` of AArch64), an operand's
+    /// label, a parameter of a documented signature, a function or a global
+    /// of that name. Empty when each name has one meaning.
+    ///
+    /// The tokens are read again only when one of them was printed for
+    /// such a thing. It may be in a line that was dropped or changed since,
+    /// so what the text has now decides.
+    fn clashing_numbers(&self) -> Vec<u32> {
+        if !self.other_numbered && self.labels.is_empty() {
+            debug_assert!(self.other_numbers().is_empty());
+            return Vec::new();
+        }
+        #[cfg(test)]
+        TEXTS_READ_AGAIN.set(TEXTS_READ_AGAIN.get() + 1);
+        let mut numbers = self.other_numbers();
+        let taken = |name: &u32| numbers.binary_search(name).is_ok();
+        if !self.names.iter().any(taken) {
+            numbers.clear();
+        }
+        numbers
+    }
+
+    /// The numbers of all names `v<n>` in the text that are no variable of
+    /// it, in ascending order.
+    fn other_numbers(&self) -> Vec<u32> {
+        let mut numbers = self.labels.clone();
+        for line in &self.lines {
+            for token in &line.tokens {
+                if token.kind == TokenKind::Local {
+                    continue;
+                }
+                let start = token.start as usize;
+                let text = line
+                    .text
+                    .as_bytes()
+                    .get(start..start + usize::from(token.len));
+                numbers.extend(text.and_then(variable_number));
+            }
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+    }
+
+    /// The register an operand of an effect or a call stands for: `v1=`.
+    fn operand_label(&mut self, line: &mut Line, register: &str) {
+        self.labels.extend(variable_number(register.as_bytes()));
+        line.text.push_str(register);
+        line.text.push('=');
     }
 
     fn var_name(&mut self, var: VarIx) -> ShortText {
@@ -1358,6 +1523,26 @@ impl Printer<'_> {
             })
     }
 
+    /// Whether the last instruction of `block` is a BIOS call of a Game Boy
+    /// Advance ROM that never returns.
+    #[cold]
+    #[inline(never)]
+    fn ends_in_reset(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        block.insn_count > 0
+            && super::original_instruction(
+                self.ir,
+                self.function,
+                block.first_insn + block.insn_count - 1,
+            )
+            .is_some_and(|instruction| {
+                instruction.effects.iter().any(|effect| {
+                    matches!(effect, Effect::Arm32System { name, .. }
+                        if crate::gba::is_reset_effect(name))
+                })
+            })
+    }
+
     /// The use-types layer's structure return: the structure every return
     /// of the function gives a pointer to, when each return shows a
     /// variable the struct-types layer declares a pointer to it, or the
@@ -1440,7 +1625,7 @@ impl Printer<'_> {
         match &value.op {
             Op::Const(constant) => {
                 // A constant address printed as what it points at (`literals`).
-                if let Some(shown) = calls.constants.get(id) {
+                if let Some(shown) = calls.constants.printed(id) {
                     let (kind, entity) = super::literals::token_of(shown);
                     self.token_with(
                         line,
@@ -1462,13 +1647,13 @@ impl Printer<'_> {
                     .types
                     .and_then(|types| types.param_name(*var))
                     .map_or_else(|| function.var_name_ref(*var), std::borrow::Cow::Borrowed);
-                let parameter = self
-                    .summary
-                    .params
-                    .iter()
-                    .any(|param| param.place == ParamPlace::Register(*var));
-                let kind = if parameter {
+                let kind = if self.summary.declares(*var) {
                     TokenKind::Param
+                } else if self.tree.entry_names.contains(var) {
+                    if !self.entry_names_used.contains(var) {
+                        self.entry_names_used.push(*var);
+                    }
+                    TokenKind::Local
                 } else {
                     TokenKind::Global
                 };
@@ -1625,10 +1810,43 @@ impl Printer<'_> {
         line.text.push_str("*/ ");
     }
 
+    /// The register the convention returns a floating-point value in.
+    fn float_register(&self) -> &'static str {
+        use crate::ir::CallConvention::*;
+        // Those whose text shows none name it all the same.
+        match self.summary.convention {
+            Some(Mips32O32 | Mips32O32Be | MipsN32 | MipsN32Be | MipsN64 | MipsN64Be) => {
+                return "f0";
+            }
+            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2) => return "f1",
+            Some(Sparc64) => return "d0",
+            _ => {}
+        }
+        self.summary
+            .convention
+            .and_then(super::xmm_results::FloatConvention::of)
+            .map_or("xmm0", |convention| convention.return_register())
+    }
+
+    /// The register the convention returns an integer in.
+    fn integer_register(&self) -> &'static str {
+        use crate::ir::CallConvention::*;
+        match self.summary.convention {
+            Some(Aapcs64) => "x0",
+            Some(Aapcs32Vfp) => "arm_r0",
+            Some(Mips32O32 | Mips32O32Be | MipsN32 | MipsN32Be | MipsN64 | MipsN64Be) => "v0",
+            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2) => "r3",
+            Some(Sparc64) => "o0",
+            _ => "rax",
+        }
+    }
+
     /// The lane of a floating-point value: `id` itself when it is the
     /// lane or the lane is not known, its low bits otherwise.
     fn float_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
-        if lane != FloatLane::Register && self.bits(id) > lane.bits() {
+        // A constant whose lane is known fits it (`Function::float_moves`).
+        let named = super::left_floats::constant_lane(self.function, id) == Some(lane);
+        if lane != FloatLane::Register && self.bits(id) > lane.bits() && !named {
             self.cast(line, id, &type_name(lane.bits()));
             self.operand(line, id, UNARY);
         } else {
@@ -3653,7 +3871,9 @@ impl Printer<'_> {
         };
         let (target, name) = match statement {
             Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => (FoldTarget::Var(*var), None),
-            Stmt::Effect { value, .. } if self.inferred() => {
+            Stmt::Effect { value, .. }
+                if self.inferred() && self.function.memory_order(*value).is_none() =>
+            {
                 let Op::Store { addr, v, .. } = self.function.value(*value).op else {
                     return None;
                 };
@@ -4015,6 +4235,39 @@ impl Printer<'_> {
         ))
     }
 
+    /// A call whose integer result is printed in its place. One that returns a
+    /// floating-point value in core registers gives the bits of it, which the
+    /// text takes out of its representation (`arm32_float_results`).
+    fn call_result(
+        &mut self,
+        line: &mut Line,
+        call: &RecoveredCall,
+        (id, target): (ValueId, Target),
+        further: &[(ValueId, VarIx)],
+        min: u8,
+    ) {
+        let origin = self.function.value(id).origin;
+        let Some(bits) = call.float_bits else {
+            return self.call_with(line, call, origin, target, further);
+        };
+        let whole = bits == 32;
+        let bracket = !whole && min > UNARY;
+        if bracket {
+            line.text.push('(');
+        }
+        if !whole {
+            self.cast(line, id, "uint32_t");
+        }
+        let helper = if whole { "zw_bits32" } else { "zw_bits64" };
+        self.token(line, helper, TokenKind::Intrinsic, origin, Basis::Assumed);
+        line.text.push('(');
+        self.call_with(line, call, origin, target, further);
+        line.text.push(')');
+        if bracket {
+            line.text.push(')');
+        }
+    }
+
     /// `name(args)` of a recovered call, or `(*target)(args)`.
     fn call(
         &mut self,
@@ -4042,7 +4295,14 @@ impl Printer<'_> {
             self.stats.named_calls += 1;
         }
         let args = call.displayed_arguments();
-        if !args.is_empty() {
+        // The address of the result stands in front of the arguments, as in
+        // the declaration of the callee, and counts as none of them.
+        // The bracket in front of it names the value.
+        let address = call.result_address();
+        let ahead = usize::from(address.is_some());
+        let result = address.map(|address| EntityRef::Value { id: address.value });
+        let bare = args.is_empty() && address.is_none() && !call.address_unknown;
+        if !bare {
             self.stats.calls_with_arguments += 1;
         }
         let function = self.function;
@@ -4076,7 +4336,9 @@ impl Printer<'_> {
         // through the target the dispatcher is handed, not of the
         // dispatcher; the dispatcher is named in a note after the call.
         let dispatched = call.carried.filter(|_| call.cfg_dispatch);
-        let carried = call.carried.filter(|_| !call.cfg_dispatch);
+        let carried = call
+            .carried
+            .filter(|_| !call.cfg_dispatch && address.is_none());
         match (&call.name, target) {
             (Some(_), _) if dispatched.is_some() => {
                 let Some(target) = dispatched else {
@@ -4091,7 +4353,7 @@ impl Printer<'_> {
                     TokenKind::Punct,
                     site_origin,
                     assumed,
-                    None,
+                    result,
                     call.assumption,
                 );
             }
@@ -4109,7 +4371,7 @@ impl Printer<'_> {
                     TokenKind::Punct,
                     origin,
                     assumed,
-                    None,
+                    result,
                     call.assumption,
                 );
             }
@@ -4131,7 +4393,7 @@ impl Printer<'_> {
                     TokenKind::Punct,
                     site_origin,
                     assumed,
-                    None,
+                    result,
                     call.assumption,
                 );
             }
@@ -4145,14 +4407,26 @@ impl Printer<'_> {
                     TokenKind::Punct,
                     site_origin,
                     assumed,
-                    None,
+                    result,
                     call.assumption,
                 );
             }
             (None, Target::Direct { address }) => {
                 let name = format!("sub_{address:x}");
                 self.token_with(line, &name, kind, site_origin, basis, entity, None);
-                line.text.push('(');
+                if result.is_some() {
+                    self.token_with(
+                        line,
+                        "(",
+                        TokenKind::Punct,
+                        site_origin,
+                        assumed,
+                        result,
+                        call.assumption,
+                    );
+                } else {
+                    line.text.push('(');
+                }
             }
         }
         let unknown_arguments = self.explicit_call_arguments
@@ -4162,13 +4436,58 @@ impl Printer<'_> {
                 || (call.arity == Source::Heuristic
                     && args.is_empty()
                     && !(self.valid_c && call.inferred_arity)));
-        for (index, arg) in args.iter().enumerate() {
-            if index > 0 {
+        if call.address_unknown {
+            // Without it every argument would stand one place in front of the
+            // parameter it belongs to.
+            let address = function.insns.get(call.instruction as usize);
+            let address = address.map_or(0, |insn| insn.address);
+            let name = format!("unknown_{}_{address:x}", super::result_addresses::REGISTER);
+            self.stats.live_unknowns += 1;
+            let kind = TokenKind::Unknown;
+            self.token(line, &name, kind, site_origin, Basis::Unknown);
+        }
+        // Where 32-bit ARM code leaves R1 out of an inferred list, the comma in
+        // front of what is in R2 names that value: the text alone does not say
+        // which registers three words are in.
+        let behind_empty = call.leaves_second_out(function);
+        for (place, arg) in address.iter().chain(args).enumerate() {
+            if place == 1 && behind_empty {
+                let entity = Some(EntityRef::Value { id: arg.value });
+                let kind = TokenKind::Punct;
+                self.token_with(line, ",", kind, site_origin, assumed, entity, None);
+                line.text.push(' ');
+            } else if place > 0 || call.address_unknown {
                 line.text.push_str(", ");
             }
+            // The position the notes on the arguments go by; past them all
+            // for the address of the result.
+            let index = place.wrapping_sub(ahead);
             if arg.confidence == Confidence::Low {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
+            }
+            // What the function wrote is not what the declaration says the
+            // position holds: the register is named as an unknown of the
+            // call.
+            if let (true, Some(lane)) = (arg.unknown, arg.float) {
+                let name = match arg.place {
+                    ArgPlace::Register(var) => function.var_name(var),
+                    ArgPlace::Stack { offset } => format!("stack_{offset:x}"),
+                };
+                let address = function
+                    .insns
+                    .get(call.instruction as usize)
+                    .map_or(0, |insn| insn.address);
+                self.float_label(line, lane, &name, site_origin, call.assumption);
+                self.stats.live_unknowns += 1;
+                self.token(
+                    line,
+                    &format!("unknown_{name}_{address:x}"),
+                    TokenKind::Unknown,
+                    site_origin,
+                    Basis::Unknown,
+                );
+                continue;
             }
             // A floating-point argument: its lane, under the type the
             // width of the instruction that wrote it gives.
@@ -4271,6 +4590,15 @@ impl Printer<'_> {
             if index == 0 && call.show_objc_receiver {
                 line.text.push_str(" /* inferred receiver */");
             }
+            // The part of the argument the function did not write.
+            if let Some((_, var)) = call.narrowed.iter().find(|(place, _)| *place == arg.place) {
+                let _ = write!(
+                    line.text,
+                    " /* upper {} bits: {} at entry */",
+                    32 - function.value(arg.value).bits.min(32),
+                    function.var_name(*var)
+                );
+            }
             // The data object a symbol table names at a constant argument.
             if let Some((_, name)) = call
                 .arg_symbols
@@ -4292,17 +4620,17 @@ impl Printer<'_> {
         if unknown_arguments && self.valid_c {
             // Valid C: the arguments the text does not know are a comment,
             // and the list holds only the ones it shows.
-            if !args.is_empty() {
+            if !bare {
                 line.text.push(' ');
             }
-            let text = match (call.hide_arguments, args.is_empty()) {
+            let text = match (call.hide_arguments, bare) {
                 (true, _) => "/* ... argument count unknown */",
                 (false, true) => "/* unknown arguments */",
                 (false, false) => "/* , more arguments unknown */",
             };
             self.token(line, text, TokenKind::Unknown, site_origin, Basis::Unknown);
         } else if unknown_arguments {
-            if !args.is_empty() {
+            if !bare {
                 line.text.push_str(", ");
             }
             if call.hide_arguments {
@@ -4312,22 +4640,31 @@ impl Printer<'_> {
                 self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
             }
         }
-        let has_arguments = !args.is_empty() || unknown_arguments;
+        let has_arguments = !bare || unknown_arguments;
         // Under the valid-C layer an unknown list is a comment: what
         // follows it needs no comma unless an argument is shown.
-        let listed = !args.is_empty() || (unknown_arguments && !self.valid_c);
-        // The return register is no argument of the convention: it is
-        // shown under its name, after the arguments.
-        if let Some(carried) = carried {
-            if listed {
-                line.text.push_str(", ");
+        let listed = !bare || (unknown_arguments && !self.valid_c);
+        // The return register, or another one the callee reads, is no
+        // argument of the convention: it is shown under its name, after the
+        // arguments.
+        let mut first = !listed;
+        // With bit 60 a blank stands behind the comment of an unknown list.
+        let behind = if unknown_arguments && self.outputs_025 {
+            " "
+        } else {
+            ""
+        };
+        let mut separate = |line: &mut Line| {
+            let first = std::mem::replace(&mut first, false);
+            line.text.push_str(if first { behind } else { ", " });
+        };
+        for input in carried.iter().chain(&call.inputs) {
+            separate(line);
+            if let ArgPlace::Register(var) = input.place {
+                self.operand_label(line, &function.var_name(var));
             }
-            if let ArgPlace::Register(var) = carried.place {
-                let _ = write!(line.text, "{}=", function.var_name(var));
-            }
-            self.operand(line, carried.value, TERNARY + 1);
+            self.operand(line, input.value, TERNARY + 1);
         }
-        let mut first = !listed && carried.is_none();
         for &(bind, var) in further {
             let Op::CallResult {
                 loc: RetLoc::Live(register),
@@ -4336,13 +4673,17 @@ impl Printer<'_> {
             else {
                 continue;
             };
-            if !std::mem::replace(&mut first, false) {
-                line.text.push_str(", ");
-            }
-            let _ = write!(line.text, "&{}=", function.var_name(register));
+            separate(line);
+            line.text.push('&');
+            self.operand_label(line, &function.var_name(register));
             self.var_read(line, var, bind, TOP);
         }
-        if call.tail && !has_arguments && carried.is_none() {
+        if call.tail
+            && !has_arguments
+            && carried.is_none()
+            && call.inputs.is_empty()
+            && !super::calls::i386::takes_nothing(call)
+        {
             line.text.push_str("/* forwarded */");
         }
         self.token_with(
@@ -4389,6 +4730,19 @@ impl Printer<'_> {
         }
     }
 
+    /// A fence, as a call without arguments (`memory_order`).
+    #[cold]
+    fn fence_call(&mut self, line: &mut Line, id: ValueId) {
+        let Some(fence) = self.function.fence(id) else {
+            line.text.push_str("__invalid_intrinsic()");
+            return;
+        };
+        let value = self.function.value(id);
+        let text = fence.intrinsic();
+        self.token(line, text, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push_str("()");
+    }
+
     /// `__effect(reg=value, ...)` of an effect intrinsic: with `.reg` for
     /// one result, or `&reg=var` arguments for several. `folded` is the
     /// precedence the reader needs when the one result is printed in place
@@ -4413,7 +4767,7 @@ impl Printer<'_> {
             ..
         }) = function.intrinsics.get(*name as usize)
         else {
-            line.text.push_str("__invalid_intrinsic()");
+            self.fence_call(line, id);
             return;
         };
         let written = |bind: ValueId| {
@@ -4442,7 +4796,7 @@ impl Printer<'_> {
         // names its results instead of selecting them from the call.
         let names: Vec<String> = results.iter().map(|&(bind, _)| written(bind)).collect();
         if let [result] = names.as_slice()
-            && (self.exact_x86_effect(line, effect, reads, args, result)
+            && (self.exact_x86_effect(line, id, effect, reads, args, result)
                 || (self.exact_division
                     && self.exact_arm_division(
                         line,
@@ -4567,15 +4921,15 @@ impl Printer<'_> {
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
                 }
-                let _ = write!(line.text, "{name}=");
+                self.operand_label(line, &name);
                 self.operand(line, arg, TERNARY + 1);
             }
             let source_bits = op.source_bits(*bits, *integer_bits).unwrap_or(*bits);
-            if self.source_operand(line, source, source_bits, reads, args, !first) {
+            if self.source_operand(line, id, source, source_bits, reads, args, !first) {
                 first = false;
             }
         } else if self.explicit_operands
-            && let Some((source, bits, reads_rdx)) = wide_operand(effect.as_ref())
+            && let Some((source, bits, implicit)) = wide_operand(effect.as_ref())
         {
             // An x86 one-operand multiply or divide: the registers the
             // instruction reads implicitly by name (RAX, and RDX where it
@@ -4591,16 +4945,16 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                if !(name == "rax" || (reads_rdx && name == "rdx")) {
+                if !implicit.contains(&Some(name.as_str())) {
                     continue;
                 }
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
                 }
-                let _ = write!(line.text, "{name}=");
+                self.operand_label(line, &name);
                 self.operand(line, arg, TERNARY + 1);
             }
-            if self.source_operand(line, source, bits, reads, args, !first) {
+            if self.source_operand(line, id, source, bits, reads, args, !first) {
                 first = false;
             }
         } else if let Effect::Arm32System { op, name, .. } = effect.as_ref()
@@ -4696,14 +5050,18 @@ impl Printer<'_> {
             {
                 first = false;
             } else {
+                let merged = merged_register(effect.as_ref()).filter(|_| self.outputs_025);
                 for (&var, &arg) in reads.iter().zip(args.iter()) {
-                    if function.value(arg).class == Class::Mem || status_only(var) {
+                    if function.value(arg).class == Class::Mem
+                        || status_only(var)
+                        || merged.is_some_and(|root| function.var_is(var, root))
+                    {
                         continue;
                     }
                     if !std::mem::replace(&mut first, false) {
                         line.text.push_str(", ");
                     }
-                    let _ = write!(line.text, "{}=", function.var_name(var));
+                    self.operand_label(line, &function.var_name(var));
                     self.operand(line, arg, TERNARY + 1);
                 }
             }
@@ -4889,7 +5247,7 @@ impl Printer<'_> {
         let register = |slice: &RegisterSlice| Variable::Register {
             root: slice.root.as_str().to_owned(),
         };
-        let mut first = !self.source_operand(line, source, bits, reads, args, false);
+        let mut first = !self.source_operand(line, id, source, bits, reads, args, false);
         if bits == 16
             && let Some(prior) = read_of(&register(destination))
         {
@@ -4908,16 +5266,18 @@ impl Printer<'_> {
     /// be printed as a plain memory read (a segment override, a 16- or
     /// 32-bit address); the operation's input is then not in the text.
     /// Returns whether `src=` was printed.
+    #[allow(clippy::too_many_arguments)]
     fn source_operand(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         source: &IrValue,
         bits: u16,
         reads: &[super::hir::VarId],
         args: &[ValueId],
         separate: bool,
     ) -> bool {
-        self.source_operand_as(line, source, bits, reads, args, separate, "src=")
+        self.source_operand_as(line, id, source, bits, reads, args, separate, "src=")
     }
 
     /// `source_operand` with `label` before the operand in place of `src=`.
@@ -4925,6 +5285,7 @@ impl Printer<'_> {
     fn source_operand_as(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         source: &IrValue,
         bits: u16,
         reads: &[super::hir::VarId],
@@ -4955,7 +5316,8 @@ impl Printer<'_> {
                             line.text.push_str(", ");
                         }
                         line.text.push_str(label);
-                        if bits < 64 || self.bits(arg) > bits {
+                        let loaded = slice.root == X86_MEMORY_OPERAND && self.bits(arg) == bits;
+                        if !loaded && (bits < 64 || self.bits(arg) > bits) {
                             // The register as a zero-extension printed in
                             // place: its low bits are the extended value's
                             // when that value is no wider than the count.
@@ -5007,7 +5369,13 @@ impl Printer<'_> {
                         }
                         line.text.push_str(label);
                         let name = self.decls.named_name(named);
-                        line.text.push_str(&name);
+                        // The document of an older plan has no token here.
+                        if self.outputs_025 {
+                            let effect = function.value(id);
+                            self.token(line, &name, TokenKind::Local, effect.origin, effect.basis);
+                        } else {
+                            line.text.push_str(&name);
+                        }
                         self.named_used[slot] = true;
                         first = false;
                     } else if !matches!(base, Some(None)) && !matches!(index, Some(None)) {
@@ -5072,7 +5440,7 @@ impl Printer<'_> {
         let value = self.function.value(id);
         match &value.op {
             Op::Call(site) => match self.calls.of_value(id) {
-                Some(call) => self.call(line, call, value.origin, site.target),
+                Some(call) => self.call_result(line, call, (id, site.target), &[], min),
                 None => {
                     self.record_unrecovered_call_site(line, value.origin, site.target, false);
                     self.token(
@@ -5117,13 +5485,11 @@ impl Printer<'_> {
                 if big_endian {
                     // Big-endian code stores the swap of the value; a store
                     // of anything else keeps the little-endian order.
-                    match emit::whole_byte_swap(function, *v)
-                        .filter(|&inner| self.stored_swap_readable(*v, inner))
-                    {
-                        Some(inner) => {
+                    match self.stored_value(*v) {
+                        Some(shown) => {
                             self.dereference(&mut line, id, bits, *addr);
                             line.text.push_str(" = ");
-                            self.operand(&mut line, inner, TERNARY);
+                            self.operand(&mut line, shown, TERNARY);
                         }
                         None => {
                             let name = format!("__store_le{bits}");
@@ -5279,7 +5645,8 @@ impl Printer<'_> {
                         self.push(declaration);
                     }
                 }
-                if let Some(&(result, var)) = results.iter().find(|&&(bind, _)| !further(bind)) {
+                let first = results.iter().find(|&&(bind, _)| !further(bind));
+                if let Some(&(result, var)) = first {
                     let source = function.value(result);
                     self.var_write(&mut line, var, source.origin, source.basis);
                     line.text.push_str(" = ");
@@ -5298,6 +5665,9 @@ impl Printer<'_> {
                     }
                 }
                 match self.calls.of_value(id) {
+                    Some(call) if first.is_some() => {
+                        self.call_result(&mut line, call, (id, site.target), &others, TOP)
+                    }
                     Some(call) => {
                         self.call_with(&mut line, call, value.origin, site.target, &others)
                     }
@@ -5349,7 +5719,8 @@ impl Printer<'_> {
                 );
             }
             Op::Intrinsic { name, .. } => {
-                let Some(IntrinsicDef::Effect { .. }) = function.intrinsics.get(*name as usize)
+                let Some(IntrinsicDef::Effect { .. } | IntrinsicDef::Fence { .. }) =
+                    function.intrinsics.get(*name as usize)
                 else {
                     self.token(
                         &mut line,
@@ -5418,6 +5789,45 @@ impl Printer<'_> {
             line.text.push(';');
             self.push(line);
         }
+    }
+
+    /// What a return or a tail call leaves for the caller in registers of no
+    /// result, behind the statement: those of the 68000 family that hold a
+    /// value the function wrote (`m68k_results`), and those that this function
+    /// sets for its caller (`left_registers`).
+    fn left_for_the_caller(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
+        let function = self.function;
+        let left = super::m68k_results::left_at(function, values);
+        if left.is_empty() {
+            return;
+        }
+        // The values of the other families are known.
+        let may = super::left_registers::shown(function, values)
+            .next()
+            .is_none();
+        let mut names = Vec::with_capacity(left.len());
+        for (register, value) in left {
+            let mut note = self.line(0);
+            self.operand(&mut note, value, TOP);
+            let shown = note.text.replace("/*", "(").replace("*/", ")");
+            names.push(format!("{register} = {shown}"));
+        }
+        // A value some paths did not write has no expression here; the
+        // register is named alone.
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name: String| match name.split_once(" = ") {
+                Some((register, shown)) if shown.contains("__invalid_operand") => {
+                    format!("{register} (written on some paths)")
+                }
+                _ => name,
+            })
+            .collect();
+        line.text.push_str(&format!(
+            " /* {}: left for the caller{} */",
+            names.join(", "),
+            if may { ", may be a result" } else { "" }
+        ));
     }
 
     /// The function's last top-level node and its block, when it is a
@@ -5524,13 +5934,21 @@ impl Printer<'_> {
         }
     }
 
-    /// 68000 family: whether a big-endian store of the swap `swap` may
-    /// print the value it wraps in place. A swap held in a variable was
-    /// computed where the variable is assigned; printing the wrapped
-    /// expression again at the store would evaluate it a second time,
-    /// later. It is printed there only when it is itself a variable, a
-    /// constant or an entry value.
+    /// Whether a big-endian store of the swap `swap` may print the value it
+    /// wraps in place. A swap held in a variable was computed where the
+    /// variable is assigned; printing the wrapped expression again at the
+    /// store would evaluate it a second time, later. It is printed there only
+    /// when it is itself a variable, a constant or an entry value.
     fn stored_swap_readable(&self, swap: ValueId, inner: ValueId) -> bool {
+        if self.target_order {
+            // Every store has its own swap (`target_order`), but in a
+            // function too large for it.
+            return self.tree.var(swap).is_none()
+                || match self.tree.var(inner) {
+                    Some(var) => !self.tree.vars[var as usize].web,
+                    None => self.function.value(inner).op.is_leaf(),
+                };
+        }
         self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
             || self.tree.var(swap).is_none()
             || self.tree.var(inner).is_some()
@@ -5540,10 +5958,34 @@ impl Printer<'_> {
             )
     }
 
+    /// What the text of a big-endian store of the whole value `v` shows for
+    /// it: the value under the swap `v` is, or the variable of a held swap,
+    /// which has that value. `None` for a store in the other order.
+    fn stored_value(&self, v: ValueId) -> Option<ValueId> {
+        let inner = emit::whole_byte_swap(self.function, v)?;
+        if self.stored_swap_readable(v, inner) {
+            Some(inner)
+        } else {
+            self.held_swap(v).map(|_| v)
+        }
+    }
+
+    /// The value the variable of the swap `value` holds, when it is one of
+    /// [`Self::held_swaps`].
+    fn held_swap(&self, value: ValueId) -> Option<ValueId> {
+        self.held_swaps.binary_search(&value).ok()?;
+        emit::whole_byte_swap(self.function, value)
+    }
+
     /// 68000 family: an assignment of a byte swap that only big-endian
     /// stores read. Each of them prints the wrapped value
     /// ([`Self::stored_swap_readable`]), so no text reads the variable.
     fn unread_stored_swap(&self, value: ValueId) -> bool {
+        if self.target_order {
+            return self
+                .held_swap(value)
+                .is_some_and(|inner| self.stored_swap_readable(value, inner));
+        }
         let function = self.function;
         if self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
             || function.value(value).bits <= 8
@@ -5603,7 +6045,10 @@ impl Printer<'_> {
                 self.var_write(&mut line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
-                self.give(&mut line, *value, dest, TERNARY, true);
+                match self.held_swap(*value) {
+                    Some(inner) => self.give(&mut line, inner, dest, TERNARY, false),
+                    None => self.give(&mut line, *value, dest, TERNARY, true),
+                }
                 line.text.push(';');
                 self.push(line);
             }
@@ -5669,6 +6114,24 @@ impl Printer<'_> {
         match &function.blocks[block as usize].term {
             Terminator::Return { target, values, .. } => {
                 let target = emit::pac_lr_return_target(function, *target);
+                // One return can be laid out at several places, each with the
+                // value of its own path.
+                let here = returned.and_then(|returned| {
+                    let value = emit::returned(function, values)?;
+                    (self.tree.var(value) == Some(returned.var())).then(|| returned.source())
+                });
+                let left = (!self.void_return && !matches!(self.summary.returns, Returns::Nothing))
+                    .then(|| {
+                        super::void_callees::left_at_copy(
+                            function,
+                            values,
+                            here,
+                            function.explicit_returns && function.explicit_entry_returns,
+                        )
+                    })
+                    .flatten();
+                // Nothing of the function is in the register at this place.
+                let nothing_here = here.is_some() && left.as_ref().is_some_and(|left| !left.joined);
                 if let Some(target) = target {
                     // The symbolic transfer keeps the authenticated address
                     // separate from the function's data return value.
@@ -5684,7 +6147,7 @@ impl Printer<'_> {
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
-                if let Some(value) = emit::returned(function, values)
+                if let Some(value) = emit::float_returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
                     // The floating-point register's value, under the type
@@ -5693,12 +6156,47 @@ impl Printer<'_> {
                         emit::float_returned_register(function, values).unwrap_or_default();
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
+                    // The call right before that made the value.
+                    let handed = emit::handed_float(function, value).and_then(|bind| {
+                        self.folded
+                            .iter()
+                            .position(|&(_, _, folded)| folded == bind)
+                    });
                     if self.scalar.is_some() {
                         self.operand(line, value, TOP);
+                    } else if let Some(position) = handed {
+                        self.float_label(line, lane, &register, origin, None);
+                        let (_, call, bind) = self.folded.remove(position);
+                        self.effect_expression(line, call, bind, TOP);
                     } else {
                         self.float_label(line, lane, &register, origin, None);
-                        self.float_operand(line, value, lane, TOP);
+                        // A constant of the noted width needs no cast.
+                        if function.float_width.is_some()
+                            && self.tree.var(value).is_none()
+                            && matches!(function.value(value).op,
+                                Op::Const(number) if u64::try_from(number.get()).is_ok())
+                        {
+                            self.operand(line, value, TOP);
+                        } else {
+                            self.float_operand(line, value, lane, TOP);
+                        }
                     }
+                } else if let Some((low, high)) = emit::shown_pair(function, values)
+                    && self.bits(low) == 32
+                {
+                    // The halves are two registers of 32-bit code.
+                    line.text
+                        .push_str(if target.is_some() { ", " } else { " " });
+                    if !matches!(function.value(high).op, Op::Const(value) if value.get() == 0) {
+                        self.cast(line, high, "uint64_t");
+                        self.operand(line, high, UNARY);
+                        line.text.push_str(" << 32 | ");
+                    } else {
+                        self.cite(line, high);
+                    }
+                    // C extends a signed operand by its sign.
+                    self.cast(line, low, "uint32_t");
+                    self.operand(line, low, UNARY);
                 } else if let Some((low, high)) = emit::shown_pair(function, values) {
                     // The pair-results layer: both halves of a 16-byte
                     // result, low first (`zw_pair` in include/zword.h).
@@ -5716,9 +6214,16 @@ impl Printer<'_> {
                     line.text.push_str(", ");
                     self.operand(line, high, TERNARY + 1);
                     line.text.push(')');
-                } else if let Some(value) = emit::returned(function, values) {
+                } else if let Some(value) =
+                    emit::returned(function, values).filter(|_| !nothing_here)
+                {
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
+                    if let Some(lane) = emit::float_returned_lane(function, values) {
+                        // The call that made it, whose result it is.
+                        let register = self.float_register();
+                        self.float_label(line, lane, register, origin, None);
+                    }
                     // The exact-casts layer: a constant just put into the
                     // variable whose unsigned extension is returned is the
                     // constant, which C converts to the return type.
@@ -5726,9 +6231,7 @@ impl Printer<'_> {
                         && let Some(returned) = returned
                         && let Some(constant) = self.returned_constant(value, returned)
                     {
-                        let source = match returned {
-                            Returned::Operand(_, source) | Returned::Operation(_, source) => source,
-                        };
+                        let source = returned.source();
                         self.cite(line, value);
                         if let Op::Ext { v: cut, .. } = function.value(value).op
                             && self.tree.var(cut).is_none()
@@ -5789,6 +6292,13 @@ impl Printer<'_> {
                         function.var_name_ref(var)
                     ));
                 }
+                // A path that gives no result where another one does.
+                if let Some(left) = left
+                    && let Some(register) = self.summary.return_register.as_deref()
+                {
+                    line.text
+                        .push_str(&format!(" /* {} */", left.note(register)));
+                }
                 // The pair-results layer: a value the function left in the
                 // second integer return register, not proven a result.
                 if let Some((high, register)) = emit::unproven_second(function, values) {
@@ -5802,41 +6312,23 @@ impl Printer<'_> {
                         " /* {register} = {shown}: may be the second half of the result */"
                     ));
                 }
-                // 68000 family: what the function leaves for its caller
-                // outside D0 (`m68k_results`).
-                let left = super::m68k_results::left_at(function, values);
-                if !left.is_empty() {
-                    let mut names = Vec::with_capacity(left.len());
-                    for (register, value) in left {
-                        let mut note = self.line(0);
-                        self.operand(&mut note, value, TOP);
-                        let shown = note.text.replace("/*", "(").replace("*/", ")");
-                        names.push(format!("{register} = {shown}"));
-                    }
-                    // A value some paths did not write has no expression
-                    // here; the register is named alone.
-                    let names: Vec<String> = names
-                        .into_iter()
-                        .map(|name: String| match name.split_once(" = ") {
-                            Some((register, shown)) if shown.contains("__invalid_operand") => {
-                                format!("{register} (written on some paths)")
-                            }
-                            _ => name,
-                        })
-                        .collect();
-                    line.text.push_str(&format!(
-                        " /* {}: left for the caller, may be a result */",
-                        names.join(", ")
-                    ));
-                }
+                self.left_for_the_caller(line, values);
             }
-            Terminator::TailCall { site, .. } => {
+            Terminator::TailCall { site, values, .. } => {
                 // In a `void` function (readable-declarations layer) the
                 // call is a statement and `return;` follows it.
                 let statement = self.void_tail_calls;
                 if !statement {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                     line.text.push(' ');
+                    // What this callee returns, or what all of them do.
+                    let mut tails = function.float_tails.iter();
+                    let lane = tails.find(|(at, _)| *at == block).map(|&(_, lane)| lane);
+                    let width = lane.filter(|&lane| lane != FloatLane::Register);
+                    if let Some(lane) = width.or(function.float_tail).or(lane) {
+                        let register = self.float_register();
+                        self.float_label(line, lane, register, origin, None);
+                    }
                 }
                 match self.calls.of_block(block) {
                     // A call through a pointer is bracketed whole, so that
@@ -5845,6 +6337,19 @@ impl Printer<'_> {
                         if call.name.is_none()
                             && matches!(site.target, Target::Indirect { .. }) =>
                     {
+                        line.text.push('(');
+                        self.call(line, call, origin, site.target);
+                        line.text.push(')');
+                    }
+                    // The bits of a `float` in R0 (`arm32_float_results`).
+                    Some(call) if call.float_bits == Some(32) && !statement => {
+                        self.token(
+                            line,
+                            "zw_bits32",
+                            TokenKind::Intrinsic,
+                            origin,
+                            Basis::Assumed,
+                        );
                         line.text.push('(');
                         self.call(line, call, origin, site.target);
                         line.text.push(')');
@@ -5861,9 +6366,12 @@ impl Printer<'_> {
                 }
                 line.text.push_str(if self.thunk_note {
                     "; /* tail call: thunk; every register, floating-point included, passes through unchanged */"
+                } else if self.calls.of_block(block).is_some_and(|call| call.float_result) {
+                    "; /* tail call: the result handed on is floating point, not an integer */"
                 } else {
                     "; /* tail call */"
                 });
+                self.left_for_the_caller(line, values);
             }
             Terminator::IndirectJump {
                 target, targets, ..
@@ -5958,6 +6466,17 @@ impl Printer<'_> {
                     Basis::Derived,
                 );
                 line.text.push_str("(); /* inferred after call */");
+            }
+            // A BIOS call that restarts the console.
+            Terminator::NoReturn if self.ends_in_reset(block) => {
+                self.token(
+                    line,
+                    "__no_fallthrough",
+                    TokenKind::Keyword,
+                    EMPTY_ORIGIN,
+                    Basis::Derived,
+                );
+                line.text.push_str("(); /* the console restarts */");
             }
             Terminator::NoReturn => {
                 self.token(line, "__trap", TokenKind::Keyword, origin, Basis::Derived);
@@ -8110,14 +8629,22 @@ impl Printer<'_> {
     /// width to bytes that do not overlap, at constant offsets from one
     /// base that cannot change in between: printed as one chained
     /// assignment. C does not order the stores of `a = b = v`; with
-    /// disjoint bytes the order does not matter. Returns the end of the run.
+    /// disjoint bytes the order does not matter, unless one of the stores
+    /// orders the others (`memory_order`): it stands alone. Returns the end
+    /// of the run.
     fn store_chain(&self, nodes: &[Node], start: usize) -> Option<usize> {
         let store = |node: &Node| match node {
-            Node::Stmt(Stmt::Effect { value, .. }) if !self.condensed.is_quiet(*value) => {
+            Node::Stmt(Stmt::Effect { value, .. })
+                if !self.condensed.is_quiet(*value)
+                    && self.function.memory_order(*value).is_none() =>
+            {
                 match self.function.value(*value).op {
                     Op::Store { addr, v, .. } => {
                         let bits = self.bits(v);
-                        (is_standard(bits) || bits == 128).then_some((addr, v, bits))
+                        (is_standard(bits) || bits == 128)
+                            .then(|| self.run_value(v))
+                            .flatten()
+                            .map(|v| (addr, v, bits))
                     }
                     _ => None,
                 }
@@ -8125,6 +8652,10 @@ impl Printer<'_> {
             _ => None,
         };
         let (addr, first, bits) = store(nodes.get(start)?)?;
+        // A device sees the order: `a = b = v` would write `b` first.
+        if self.function.observed_store(addr) {
+            return None;
+        }
         // A field that points to a recovered structure is given its value
         // on its own line (`effect`), and so is any other pointer.
         let pointer = |address: ValueId, bits: u16| {
@@ -8190,6 +8721,18 @@ impl Printer<'_> {
         (end - start >= 2).then_some(end)
     }
 
+    /// The value the text gives a store of `v` in a run. In big-endian code
+    /// it is the value under the swap the store writes, as for a store on
+    /// its own line; a store of anything else (`stwbrx`) is in no run, since
+    /// it writes its bytes in the other order.
+    fn run_value(&self, v: ValueId) -> Option<ValueId> {
+        let bits = self.bits(v);
+        if self.target_order && bits > 8 && is_standard(bits) {
+            return self.stored_value(v);
+        }
+        Some(v)
+    }
+
     /// Print a run of stores that `store_chain` found as one line.
     fn chained_stores(&mut self, indent: usize, run: &[Node]) {
         let mut line = self.line(indent);
@@ -8200,7 +8743,7 @@ impl Printer<'_> {
             {
                 self.dereference(&mut line, *value, self.bits(v), addr);
                 line.text.push_str(" = ");
-                last = Some(v);
+                last = self.run_value(v);
             }
         }
         if let Some(v) = last {
@@ -8418,6 +8961,9 @@ impl Printer<'_> {
                 identified.join(", ")
             ));
         }
+        if self.calls.assumed_floats {
+            parts.push(ASSUMED_FLOATS.to_owned());
+        }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let register_of = |call: &RecoveredCall| {
             call.convention
@@ -8434,6 +8980,7 @@ impl Printer<'_> {
             .filter(|call| {
                 call.carried
                     .is_some_and(|carried| carried.confidence == Confidence::Low)
+                    && call.carried_as == CarriedAs::ReturnRegister
             })
             .collect();
         if let Some(first) = carried.first() {
@@ -8444,6 +8991,29 @@ impl Printer<'_> {
                 plural(carried.len())
             ));
         }
+        // What X8 is taken for, at the calls and in the function itself.
+        let void = self.void_return || matches!(self.summary.returns, Returns::Nothing);
+        let params = self.summary.params.iter();
+        let mut params = params.chain(&self.summary.inputs);
+        let declared = params.any(|param| param.name == super::result_addresses::REGISTER);
+        if let Some(found) = &self.calls.result_addresses {
+            parts.extend(found.assumptions(void, declared));
+        }
+        // The other registers in which the convention passes nothing.
+        parts.extend(super::entry_registers::assumptions(
+            function,
+            self.calls,
+            self.summary.convention,
+            |root| {
+                let mut entry_names = self.tree.entry_names.iter();
+                root == super::result_addresses::REGISTER
+                    || self.summary.inputs.iter().any(|input| input.name == root)
+                    // The body declares these and says what they are.
+                    || entry_names.any(|&var| function.var_is(var, root))
+            },
+            |id| self.tree.kind.get(id as usize) == Some(&Kind::HiddenSave),
+        ));
+        parts.extend(super::left_registers::assumptions(self.calls));
         let checks: Vec<&RecoveredCall> = self
             .calls
             .calls
@@ -8472,15 +9042,19 @@ impl Printer<'_> {
                 plural(self.condensed.quiet_argument_stores)
             ));
         }
-        if self.condensed.quiet_canary_stores > 0 {
+        if self.condensed.quiet_canary_stores > 0 || self.condensed.shown_canary_store {
             // The use-types layer: Darwin's guard is a variable of libSystem.
             let guard = if self.condensed.quiet_darwin_canary {
                 "__stack_chk_guard"
             } else {
                 "at fs:0x28"
             };
+            let left_out = match self.condensed.quiet_canary_stores {
+                0 => "its checks are",
+                _ => "its copy in the frame and its checks are",
+            };
             parts.push(format!(
-                "the stack canary {guard} is intact: its copy in the frame and its checks are not shown"
+                "the stack canary {guard} is intact: {left_out} not shown"
             ));
         }
         let quiet = self.condensed.quiet_checks;
@@ -8534,6 +9108,20 @@ impl Printer<'_> {
                 self.tree.hidden_pushes.join(", ")
             ));
         }
+        match self.tree.room_pushes {
+            0 => {}
+            1 => parts.push("1 push that only makes room not shown".to_owned()),
+            pushes => parts.push(format!("{pushes} pushes that only make room not shown")),
+        }
+        // The 0.2.5 outputs: such a push stored a register that carries
+        // arguments, and its pop left the value in RAX (`made_room`).
+        let popped = function.popped_for_no_result();
+        if !popped.is_empty() {
+            parts.push(format!(
+                "what pop rax leaves at the return ({}) is taken for no result",
+                popped.join(", ")
+            ));
+        }
         // The return-types layer dropped the function's result because every
         // caller in the image ignores it: the text says the value is not
         // shown, with the evidence, as `docs/pseudocode-semantics.md`
@@ -8551,6 +9139,176 @@ impl Printer<'_> {
                     unread.handed_on_clause()
                 ),
             });
+        }
+        // The shared-results layer: nothing in the body says whether what
+        // a call left in the return register, or a value the code also
+        // uses, is this function's result.
+        if self.stats.undecided_result {
+            let register = self
+                .summary
+                .return_register
+                .as_deref()
+                .unwrap_or("the result register");
+            let convention = self.summary.convention;
+            let second = convention.and_then(super::shared_results::second_argument);
+            parts.push(if let Some(call) = self.stats.result_read {
+                match second {
+                    Some(second) => format!(
+                        "whether it returns its arguments is not decided: {register} is left as received, and the code after the call at 0x{call:x} uses {second}, the second register of a 64-bit result"
+                    ),
+                    None => format!(
+                        "whether it returns its argument is not decided: {register} is left as received, and the code after the call at 0x{call:x} uses it"
+                    ),
+                }
+            } else {
+                let other = if self.stats.undecided_value {
+                    "nothing shows whether the value another path leaves there is for the caller"
+                } else {
+                    "what is left there otherwise can be a leftover"
+                };
+                format!(
+                    "whether it returns a result is not decided: a path leaves {register} as received, and {other}"
+                )
+            });
+        } else if let Some(left) = self.stats.integer_left {
+            use super::hir::LeftInteger;
+            let register = self.summary.return_register.as_deref();
+            let register = register.unwrap_or("the result register");
+            let value = match left {
+                LeftInteger::Call => "what the function called last left",
+                LeftInteger::Used => "a value that the code itself reads and left",
+                LeftInteger::Either => {
+                    "a value that the code itself reads, or what the function called last left,"
+                }
+            };
+            parts.push(format!(
+                "the result is {value} in {register}: {}",
+                if self.stats.result_declared {
+                    "the declaration known for its name has one"
+                } else {
+                    "nothing shows that it is for the caller"
+                }
+            ));
+        } else if let Some((call, shown)) = self.stats.float_result_left {
+            use super::hir::LeftFloat;
+            parts.push(match shown {
+                // Only the hard-float variant has the two in two registers.
+                LeftFloat::Shown => format!(
+                    "whether it returns the floating-point result of the call at 0x{call:x} is not decided: nothing uses the value, and it is still in arm_d0 at a return, but arm_r0 holds one there too, which the code reads as well"
+                ),
+                LeftFloat::Integer => format!(
+                    "whether the value in arm_r0 is the result is not decided: the code reads it as well, and the floating-point result of the call at 0x{call:x} is still in arm_d0 at a return"
+                ),
+                LeftFloat::Used => format!(
+                    "whether it returns a result is not decided: the floating-point result of the call at 0x{call:x}, which the function itself uses, is still in the result register at a return"
+                ),
+            });
+        }
+        // The result is a part of the register, and what stands above it is
+        // taken for a leftover.
+        if let Some(result) = function.narrow_result {
+            let register = self.summary.return_register.as_deref().unwrap_or("rax");
+            let less = result.computed && result.bits == 16;
+            let part = match result.bits {
+                8 => "al",
+                _ if less => "ax, or al alone",
+                _ => "ax",
+            };
+            if result.assumed {
+                parts.push(format!(
+                    "the result is {part}: what stands above it in {register} is left over from earlier code"
+                ));
+            } else if less {
+                parts.push(format!("the result is {part}"));
+            }
+        }
+        // It was not decided by the body either, but a caller uses the
+        // register.
+        let shown = self
+            .stats
+            .result_read
+            .filter(|_| !self.stats.undecided_result);
+        let evidence = match shown {
+            Some(call) => Some(format!("the code after the call at 0x{call:x} uses it")),
+            None => self
+                .stats
+                .result_declared
+                .then_some(())
+                .filter(|()| self.stats.integer_left.is_none())
+                .map(|()| "the declaration known for its name has one".to_owned()),
+        };
+        if let Some(evidence) = evidence {
+            let register = self
+                .summary
+                .return_register
+                .as_deref()
+                .unwrap_or("the result register");
+            parts.push(format!(
+                "{register} is its result although a path leaves it as received: {evidence}"
+            ));
+        }
+        // No direct call reads the floating-point return register, but
+        // another function enters this one by a jump.
+        if let Some(jump) = self.stats.float_result_jump {
+            parts.push(format!(
+                "xmm0 may hold a floating-point result, which is not shown: every direct call in the image overwrites it before reading it, but the jump at 0x{jump:x} enters from another function, whose callers were not checked"
+            ));
+        }
+        // The hard-float AAPCS32: no return statement can show D0 where a
+        // path leaves it as received.
+        if self.function.issues.iter().any(|issue| {
+            issue.kind == super::hir::IssueKind::FloatLeft(super::hir::FloatRegister::D0)
+        }) {
+            parts.push(
+                "whether it returns a floating-point result is not decided: a path leaves a value in d0, which the return does not show"
+                    .to_owned(),
+            );
+        }
+        // The callers in the image read XMM0 and not RAX, and the function
+        // can have others.
+        if let Some(calls) = self.stats.float_result_calls {
+            let calls = calls as usize;
+            let float = self.float_register();
+            let integer = self.integer_register();
+            parts.push(format!(
+                "the return value is the one in {float} by {calls} known call{}, after which {float} is read and {integer} is not; the function can have other callers",
+                plural(calls)
+            ));
+        }
+        // Nothing in the image says in which register a function that is
+        // called through a pointer, or not followed to its end, returns.
+        if let Some(from) = self.stats.result_of_pointer {
+            use super::hir::ResultOf;
+            let float = self.float_register();
+            let integer = self.integer_register();
+            let call = match from.from {
+                ResultOf::Pointer => "the call through a pointer left",
+                ResultOf::Passed => "a call through a pointer, in a function called last, left",
+                ResultOf::Callee => {
+                    "a function called last, whose code was not followed to every return, left"
+                }
+            };
+            let open = if from.all {
+                ""
+            } else {
+                ", and not every caller was followed"
+            };
+            parts.push(format!(
+                "the result is what {call} in {integer}; a floating-point result in {float} would not be shown{open}"
+            ));
+        }
+        // The same instructions can return zero as well.
+        if let Some(cleared) = self.stats.float_leftover {
+            parts.push(format!(
+                "what is in the floating-point return register is no result: it was set to zero at 0x{cleared:x} and then only cleared memory"
+            ));
+        }
+        // The same instructions can return the two of them.
+        if self.stats.integer_beside {
+            parts.push(
+                "rax holds a value the function has read; an integer returned beside the floating-point result would not be shown"
+                    .to_owned(),
+            );
         }
         // Only the ELF i386 word proof supplies incoming names without
         // assuming a calling convention.
@@ -8600,7 +9358,8 @@ impl Printer<'_> {
             self.push(line);
         }
         let mut line = self.line(0);
-        let scalar_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
+        // What an integer register holds.
+        let register_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
             "uint16_t"
         } else if matches!(
             self.summary.convention,
@@ -8622,6 +9381,12 @@ impl Printer<'_> {
         } else {
             "uint64_t"
         };
+        let narrow = function.narrow_result.map(|result| result.bits);
+        let scalar_type = match narrow {
+            Some(8) => "uint8_t",
+            Some(_) => "uint16_t",
+            None => register_type,
+        };
         let typed_return = self.types.and_then(|types| types.return_type());
         // The use-types layer: a function whose every return gives one
         // structure pointer variable (or 0) returns that pointer type.
@@ -8634,11 +9399,15 @@ impl Printer<'_> {
             self.decls
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
+        // The pair-results layer: a return shows the second integer return
+        // register's value beside the first, the two halves of a 16-byte
+        // result, or of an 8-byte one of 32-bit code.
+        let pair = match self.summary.returns {
+            Returns::Value | Returns::Sometimes => emit::returned_pair_type(function),
+            _ => None,
+        };
         let returns = match self.summary.returns {
-            // The pair-results layer: a return shows the second integer
-            // return register's value beside the first, the two halves of
-            // a 16-byte result.
-            Returns::Value | Returns::Sometimes if emit::returns_pair(function) => "uint128_t",
+            _ if pair.is_some() => pair.unwrap_or_default(),
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return => "void",
@@ -8646,13 +9415,24 @@ impl Printer<'_> {
                 .as_deref()
                 .or(struct_spelling.as_deref())
                 .unwrap_or(scalar_type),
+            // The shared-results layer: a result no return showed before.
+            // Callers that use its low half only declare no more.
+            Returns::Nothing
+                if function.shared_result
+                    && function.result_read.is_some_and(|read| read.low_half) =>
+            {
+                "uint32_t"
+            }
+            Returns::Nothing if function.shared_result => scalar_type,
             Returns::Nothing | Returns::NoReturn => "void",
         };
         // Returns that show XMM0: the function returns its lane when every
         // return that shows a value does. The lane is the scalar one the
         // returns agree on; a return that hands the register on whole says
-        // nothing against it.
-        let mut float_lanes: Vec<FloatLane> = Vec::new();
+        // nothing against it. A tail call whose callee returns such a value
+        // counts as one of them.
+        let mut float_lanes: Vec<FloatLane> =
+            function.float_tails.iter().map(|&(_, lane)| lane).collect();
         let mut integer_returns = false;
         for block in &function.blocks {
             if let Terminator::Return { values, .. } = &block.term {
@@ -8662,6 +9442,7 @@ impl Printer<'_> {
                 }
             }
         }
+        float_lanes.extend(function.float_tail);
         let returns = match float_lanes.first() {
             Some(&first) if !integer_returns && returns != "void" => {
                 let scalar = float_lanes
@@ -8677,13 +9458,7 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
-                // The convention's own return register: `xmm0` for the
-                // Microsoft x64 and System V AMD64 rows, `v0` for AAPCS64.
-                let register = self
-                    .summary
-                    .convention
-                    .and_then(super::xmm_results::FloatConvention::of)
-                    .map_or("xmm0", |convention| convention.return_register());
+                let register = self.float_register();
                 if let Some(plan) = self.scalar {
                     plan.ty()
                 } else {
@@ -8691,6 +9466,9 @@ impl Printer<'_> {
                     match lane {
                         FloatLane::Float => "uint32_t",
                         FloatLane::Double => "uint64_t",
+                        FloatLane::Register if self.outputs_025 && register == "arm_d0" => {
+                            "uint64_t"
+                        }
                         FloatLane::Register => "uint128_t",
                     }
                 }
@@ -8714,6 +9492,9 @@ impl Printer<'_> {
                     match returns {
                         "uint64_t" => Dest::Unsigned(64),
                         "uint32_t" => Dest::Unsigned(32),
+                        _ if Some(returns) == narrow.map(|_| scalar_type) => {
+                            Dest::Unsigned(narrow.unwrap_or(64))
+                        }
                         _ => Dest::Other,
                     }
                 };
@@ -8747,14 +9528,25 @@ impl Printer<'_> {
             None,
         );
         line.text.push('(');
-        let params = self.summary.params.clone();
-        for (index, param) in params.iter().enumerate() {
-            if index > 0 {
+        // The registers the function reads beside its arguments come last.
+        let summary = self.summary;
+        let inputs = summary.inputs.iter().map(|input| (None, input));
+        let listed = summary.header_params();
+        let first_input = listed.len();
+        for (at, (index, param)) in listed.into_iter().chain(inputs).enumerate() {
+            if at > 0 {
                 line.text.push_str(", ");
             }
+            let input = at >= first_input;
+            // One the function is not proven to take, as in a call.
+            if index.is_none() && !input {
+                line.text.push_str("/*?*/ ");
+            }
             // Only a proven scalar lane can replace a whole XMM argument.
-            let float = matches!(param.place, ParamPlace::Register(_))
-                && float_parameter(self.summary.convention, &param.name);
+            let whole = matches!(param.place, ParamPlace::Register(_))
+                .then(|| float_register(self.summary.convention, &param.name))
+                .flatten();
+            let float = whole.is_some();
             let (typed, renamed) = match (self.types, param.place) {
                 (Some(types), ParamPlace::Register(var)) if !float => {
                     (types.param_type(var), types.param_name(var))
@@ -8808,11 +9600,12 @@ impl Printer<'_> {
                     EMPTY_ORIGIN,
                     Basis::Assumed,
                 );
-            } else if let Some(ty) = self
-                .scalar
-                .and_then(|plan| plan.param(param.place))
-                // AAPCS32 VFP uses S0 for this scalar.
-                .or_else(|| self.arm32_s0.map(|_| "float"))
+            } else if let Some(index) = index
+                && let Some(ty) = self
+                    .scalar
+                    .and_then(|plan| plan.param(param.place))
+                    // AAPCS32 VFP uses S0 for this scalar.
+                    .or_else(|| self.arm32_s0.map(|_| "float"))
             {
                 self.token(&mut line, ty, TokenKind::Type, EMPTY_ORIGIN, Basis::Assumed);
                 if index < u8::BITS as usize {
@@ -8826,18 +9619,19 @@ impl Printer<'_> {
                     };
                 }
             } else {
-                line.text
-                    .push_str(if float && param.name.starts_with("arm_d") {
-                        "uint64_t"
-                    } else if float {
-                        "uint128_t"
-                    } else {
-                        typed
-                            .or(inferred.as_deref())
-                            .or(stack.as_deref())
-                            .or(argument.as_deref())
-                            .unwrap_or(scalar_type)
-                    });
+                line.text.push_str(if let Some(whole) = whole {
+                    whole
+                } else {
+                    typed
+                        .or(inferred.as_deref())
+                        .or(stack.as_deref())
+                        .or(argument.as_deref())
+                        .unwrap_or(if input && super::entry_registers::is_i386(&param.name) {
+                            "uint32_t"
+                        } else {
+                            register_type
+                        })
+                });
             }
             if !line.text.ends_with('*') {
                 line.text.push(' ');
@@ -8945,6 +9739,27 @@ impl Printer<'_> {
             }
         }
         let mut lines = Vec::new();
+        // The registers that only pushes for room show (`i386_pushes`).
+        for var in self.entry_names_used.clone() {
+            let mut line = self.line(1);
+            self.token(
+                &mut line,
+                &type_name(32),
+                TokenKind::Type,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            line.text.push(' ');
+            self.token(
+                &mut line,
+                &self.function.var_name(var),
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            line.text.push_str("; /* value at entry, no parameter */");
+            lines.push(line);
+        }
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
@@ -9656,13 +10471,27 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
     labels.join(" ")
 }
 
-/// Whether `name` is an argument register of `convention` the text shows as
-/// a floating-point value (semantic rows 74 and 83).
-fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+/// The type of the whole register `name` if it is a floating-point argument
+/// register of `convention` (semantic rows 74 and 83, and the 0.2.5
+/// outputs).
+fn float_register(
+    convention: Option<crate::ir::CallConvention>,
+    name: &str,
+) -> Option<&'static str> {
     convention
-        .and_then(super::xmm_results::FloatConvention::of)
-        .and_then(|convention| super::xmm_results::argument_register(convention, name))
-        .is_some()
+        .and_then(super::float_arguments::FloatArguments::of)
+        .filter(|floats| floats.contains(name))
+        .map(|floats| match floats.bits {
+            32 => "uint32_t",
+            64 => "uint64_t",
+            _ => "uint128_t",
+        })
+}
+
+/// Whether `name` is an argument register of `convention` the text shows as
+/// a floating-point value.
+fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+    float_register(convention, name).is_some()
 }
 
 /// Both proofs select one precision per function. In an unambiguous
@@ -9933,11 +10762,61 @@ fn counter_name_taken(
             .any(|named| decls.named_name(named) == name)
         || decls.argument_slots.iter().any(|slot| slot.name == name)
         || stack_params.iter().any(|param| param.name == name)
-        || summary.params.iter().any(|param| {
+        || summary.header_params().into_iter().any(|(_, param)| {
             param.name == name
                 || matches!(param.place, ParamPlace::Register(var)
                 if rendered.and_then(|types| types.param_name(var)) == Some(name))
         })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: whether a fold of the next text counts as one that did not
+    /// print, and how many times this thread has printed a text.
+    pub(super) static PRINTINGS: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((false, 0)) };
+    /// For tests: the taken numbers this thread looked at to find free ones.
+    pub(super) static NUMBERS_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests: how many texts this thread read again for such numbers.
+    pub(super) static TEXTS_READ_AGAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The numbers the variables get: 1, 2 and so on, but for the taken ones.
+#[derive(Default)]
+struct Numbers {
+    /// The numbers `n`, in ascending order, that a variable does not get
+    /// because the text prints `v<n>` for something else (bit 60,
+    /// [`Printer::clashing_numbers`]).
+    taken: Vec<u32>,
+    /// How many of them are at most `last`.
+    passed: usize,
+    last: u32,
+}
+
+impl Numbers {
+    /// The next number. A symbol table can call any number of functions
+    /// `v<n>`, so each of them is looked at once for all the variables.
+    fn free(&mut self) -> u32 {
+        self.last += 1;
+        while let Some(&taken) = self.taken.get(self.passed)
+            && taken <= self.last
+        {
+            #[cfg(test)]
+            NUMBERS_PASSED.set(NUMBERS_PASSED.get() + 1);
+            self.passed += 1;
+            self.last += u32::from(taken == self.last);
+        }
+        self.last
+    }
+}
+
+/// The `n` of a text that is exactly `v<n>`, as the variables are printed.
+#[inline]
+pub(crate) fn variable_number(text: &[u8]) -> Option<u32> {
+    let digits = text.strip_prefix(b"v")?;
+    if digits.is_empty() || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// The reports' names of the loop counters, as the text prints them.
@@ -9981,7 +10860,7 @@ fn frame_names_available(
             .any(|call| call.name.as_deref().is_some_and(frame_name))
         && !decls.symbols.values().any(|name| frame_name(name))
         && !calls.constants.names_with_prefix("var_")
-        && !summary.params.iter().any(|param| {
+        && !summary.header_params().into_iter().any(|(_, param)| {
             frame_name(&param.name)
                 || matches!(param.place, ParamPlace::Register(var)
                 if rendered.and_then(|types| types.param_name(var)).is_some_and(frame_name))
@@ -10027,15 +10906,24 @@ fn emit_with(
     let source_returns = profile.has_source_returns()
         && emit::source_returns::unoptimized_frame(ir, summary.convention, &params);
     // The floats-and-saves layer: what lets `hide_saves` hide the saves of
-    // XMM6-XMM15 and alignment pushes (`float_calls`).
-    let saves = (profile.has_floats_and_saves()
-        && matches!(
-            summary.convention,
-            Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
-        ))
+    // XMM6-XMM15 and alignment pushes (`float_calls`). The pushes of ARM32
+    // code are those of `made_room`, a pass of the 0.2.5 outputs.
+    let x64 = matches!(
+        summary.convention,
+        Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
+    );
+    let saves = (if x64 {
+        profile.has_floats_and_saves()
+    } else {
+        !function.made_room.is_empty()
+    })
     .then(|| {
-        let pushes = super::float_calls::pushes(ir, function);
-        let stack_arguments = if pushes.is_empty() {
+        let pushes = if x64 {
+            super::float_calls::pushes(ir, function)
+        } else {
+            Vec::new()
+        };
+        let stack_arguments = if pushes.is_empty() && function.made_room.is_empty() {
             Vec::new()
         } else {
             calls
@@ -10050,7 +10938,20 @@ fn emit_with(
             unwound: summary.saved_vectors,
             pushes,
             stack_arguments,
+            volatile_pushes: Vec::new(),
         }
+    });
+    // The pushes of 32-bit x86 code that only make room, and the registers
+    // that are shown and no parameter (`i386_pushes`).
+    let saves = saves.or_else(|| {
+        if !profile.has_outputs_025_later() {
+            return None;
+        }
+        let volatile_pushes = super::i386_pushes::pushes(ir, function);
+        super::i386_pushes::may_show(calls, &volatile_pushes).then(|| emit::FrameSaves {
+            volatile_pushes,
+            ..emit::FrameSaves::default()
+        })
     });
     let mut tree = emit::build_shaped(
         function,
@@ -10082,12 +10983,13 @@ fn emit_with(
         super::structure_loops::entry_tests(function, var_of, nodes, label_used);
     }
     let void_return = types
-        .filter(|_| profile.has_readable_declarations())
+        .filter(|_| profile.has_readable_declarations() || function.leftovers.is_some())
         .and_then(|types| {
             super::readable_declarations::void_return(function, summary, types.void_exits())
         });
-    let void_tail_calls = profile.has_readable_declarations()
-        && (void_return.is_some() || matches!(summary.returns, Returns::Nothing));
+    let void_tail_calls = !function.shared_result
+        && (void_return.is_some()
+            || profile.has_readable_declarations() && matches!(summary.returns, Returns::Nothing));
     if profile.has_arm_shared_void_exit()
         && matches!(
             summary.convention,
@@ -10095,6 +10997,7 @@ fn emit_with(
         )
         && !source_returns
         && matches!(summary.returns, Returns::Nothing)
+        && !function.shared_result
     {
         super::structure_merge::hoist_shared_void_exit(&mut tree.nodes, function, &tree.label_used);
     }
@@ -10125,6 +11028,7 @@ fn emit_with(
         summary.convention,
         profile.has_use_types(),
         profile.has_lane_loads(),
+        profile.has_shown_stores(),
     );
     let rendered = types.map(|types| {
         types.for_tree_with_plt(
@@ -10287,6 +11191,7 @@ fn emit_with(
                     .has_slot_types()
                     .then_some(&library_slot as &dyn Fn(i64) -> Option<_>),
                 effect_operands: profile.has_frame_effect_operands(),
+                whole_places: profile.has_outputs_025_later(),
             }),
             profile.has_exact_casts(),
             // The struct-types layer names its structures after the entry.
@@ -10507,6 +11412,8 @@ fn emit_with(
     } else {
         None
     };
+    let target_order =
+        profile.has_outputs_025_later() && emit::big_endian_memory(summary.convention);
     // Semantic bit 93: the counters of counting loops, by the names the
     // rest of the text leaves free.
     let counters = if profile.has_loop_counter_names() {
@@ -10523,7 +11430,14 @@ fn emit_with(
     } else {
         Vec::new()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
+    let integer_left = function.integer_left.filter(|_| {
+        !matches!(summary.returns, Returns::Nothing | Returns::NoReturn)
+            && void_return.is_none()
+            && dropped_return.is_none()
+    });
+    let print = |hoisted: Vec<bool>, condensed: condense::Plan, taken: Vec<u32>| {
+        #[cfg(test)]
+        PRINTINGS.set((PRINTINGS.get().0, PRINTINGS.get().1 + 1));
         let mut printer = Printer {
             ir,
             function,
@@ -10542,7 +11456,12 @@ fn emit_with(
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
-            next_name: 0,
+            numbers: Numbers {
+                taken,
+                ..Numbers::default()
+            },
+            labels: Vec::new(),
+            other_numbered: false,
             counters: &counters,
             declared: vec![false; tree.vars.len()],
             hoisted,
@@ -10552,10 +11471,31 @@ fn emit_with(
             declared_in: vec![0; tree.vars.len()],
             escaped: vec![false; tree.vars.len()],
             cited: vec![false; function.insns.len()],
-            unknown_seen: vec![false; function.values.len()],
+            // What a callee without a result left on a path that returns none
+            // is no gap of the text.
+            unknown_seen: super::void_callees::only_returned(function),
             substitute: None,
             stats: EmitStats {
                 tree: tree.stats,
+                undecided_value: function.undecided_value,
+                result_read: function.result_read.map(|read| read.call),
+                result_declared: function.result_declared && integer_left == function.integer_left,
+                integer_left,
+                float_result_jump: function.float_result_jump,
+                float_result_calls: function.float_result_calls,
+                result_of_pointer: function
+                    .result_of_pointer
+                    .filter(|_| void_return.is_none() && dropped_return.is_none()),
+                float_leftover: function.float_leftover,
+                integer_beside: function.integer_beside,
+                float_result_left: function
+                    .float_result_left
+                    .filter(|_| void_return.is_none() && dropped_return.is_none()),
+                // A callee that keeps its argument in the register does not
+                // decide what the function leaves there.
+                undecided_result: function.undecided_result
+                    && (void_return.is_none() || super::void_callees::a_jump_keeps(function))
+                    && dropped_return.is_none(),
                 ..EmitStats::default()
             },
             record,
@@ -10574,6 +11514,12 @@ fn emit_with(
             scales_pointer_steps: profile.scales_typed_pointer_steps(),
             decls: &decls,
             arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
+            target_order,
+            held_swaps: if target_order {
+                super::target_order::stored_alone(function, calls, |id| tree.var(id).is_some())
+            } else {
+                Vec::new()
+            },
             readable_structure: profile.has_readable_structure(),
             exact_casts: profile.has_readable_text()
                 && profile.has_inferred_types()
@@ -10591,6 +11537,7 @@ fn emit_with(
                 && profile.has_exact_casts()
                 && profile.has_propagated_types(),
             named_used: vec![false; decls.named.len()],
+            entry_names_used: Vec::new(),
             arrays_used: vec![false; decls.global_arrays.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
@@ -10614,6 +11561,7 @@ fn emit_with(
                 .and_then(|rendered| rendered.cast_pointer_bits())
                 .unwrap_or_default(),
             valid_c: profile.has_valid_c(),
+            outputs_025: profile.has_outputs_025_later(),
             // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
             // same effect, under the operand-roles layer.
             exact_division: profile.has_exact_division()
@@ -10622,11 +11570,15 @@ fn emit_with(
             division_blocks: None,
             float_compare_operands: profile.has_float_compare_operands(),
             // Bit 117 only on a selected AArch64 graph. The dispatcher
-            // still requests both ARM layers before graph selection.
+            // still requests both ARM layers before graph selection. ELF
+            // and Mach-O graphs select it; bit 60 has the names in PE and
+            // raw code too, where a conversion did not say its sign, nor
+            // a rounding which one it is.
             aarch64_conversion_names: calls.aarch64
                 && profile.has_valid_c()
-                && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
-                    == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+                && (profile.has_outputs_025_later()
+                    || profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
+                        == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET),
             operand_roles: profile.has_operand_roles(),
             explicit_operands: profile.has_explicit_operands(),
             source_expressions: profile.has_source_expressions(),
@@ -10681,21 +11633,40 @@ fn emit_with(
             *quiet = true;
         }
     }
-    let mut printer = print(vec![false; tree.vars.len()], condensed);
+    let mut printer = print(vec![false; tree.vars.len()], condensed, Vec::new());
+    #[cfg(test)]
+    if PRINTINGS.get().0 {
+        printer.fold_failed = true;
+    }
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
         let mut plain = std::mem::take(&mut printer.condensed);
         drop(printer);
         plain.fold.fill(false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        printer = print(vec![false; tree.vars.len()], plain, Vec::new());
     }
-    if printer.escaped.contains(&true) {
+    // Bit 60: a variable whose name the text prints for something else gets
+    // another number. The first printing says which names those are, and
+    // the one below prints the same ones.
+    //
+    // It is the last: no text is printed more than three times (as planned,
+    // without its folds, and here). Each printing starts its lines, tokens
+    // and bytes at zero, so the text that is kept stands under the limits
+    // of one, and each of them ends at those limits.
+    let taken = if profile.has_outputs_025_later() {
+        printer.clashing_numbers()
+    } else {
+        Vec::new()
+    };
+    if printer.escaped.contains(&true) || !taken.is_empty() {
         // The rest of the first printing ends with this block.
         let (hoisted, plan) = {
             let first = printer;
             (first.escaped, first.condensed)
         };
-        printer = print(hoisted, plan);
+        let clashed = !taken.is_empty();
+        printer = print(hoisted, plan, taken);
+        debug_assert!(!clashed || printer.clashing_numbers().is_empty());
     }
     let Printer {
         mut lines,
@@ -10941,11 +11912,13 @@ fn emit_with(
     // `void` callees whose tail calls end the function or whose leftover
     // results its returns would have shown, and its own prototype.
     let forgotten = types
-        .filter(|_| profile.has_readable_declarations())
+        .filter(|_| profile.has_readable_declarations() || function.leftovers.is_some())
         .map(|types| types.void_exits().forgotten.clone())
         .unwrap_or_default();
     let void_header = void_return.is_some()
-        || (!forgotten.is_empty() && matches!(summary.returns, Returns::Nothing));
+        || (!forgotten.is_empty()
+            && matches!(summary.returns, Returns::Nothing)
+            && !function.shared_result);
     if void_header {
         let mut via: Vec<super::library_types::VoidCallee> = forgotten;
         if let Some(void) = &void_return {
@@ -11028,7 +12001,13 @@ fn emit_with(
     for issue in &function.issues {
         // An assumed convention is an assumption, counted on its own axis.
         if issue.kind != IssueKind::InferredCallAbi {
-            result.unknown(issue.address, issue_reason(issue.kind));
+            match issue.kind {
+                kind if super::result_addresses::KINDS.contains(&kind) => result.unknown(
+                    issue.address,
+                    super::result_addresses::reason(function, calls, kind, issue.address),
+                ),
+                kind => result.unknown(issue.address, issue_reason(kind)),
+            }
         }
     }
     if function.omitted_issues > 0 {

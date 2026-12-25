@@ -1689,6 +1689,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
             op: crate::ir::X86StringOp::Move,
             element_bits: 8,
             repeat: crate::ir::X86Repeat::Count,
+            ia32: false,
         }],
     )]);
     assert_eq!(
@@ -1781,10 +1782,11 @@ fn constant(value: u64, bits: u16) -> Value {
 }
 
 fn set(root: &str, value: u64) -> (LiftStatus, Vec<Effect>) {
-    (
-        LiftStatus::Exact,
-        vec![write(register(root, 0, 64), constant(value, 64), false)],
-    )
+    (LiftStatus::Exact, {
+        let bits = root_bits(root);
+        let whole = register(root, 0, bits as u8);
+        vec![write(whole, constant(value, bits), false)]
+    })
 }
 
 fn exact(effects: Vec<Effect>) -> (LiftStatus, Vec<Effect>) {
@@ -1812,6 +1814,66 @@ fn nzcv_of(trace: &IrTrace) -> FlagsValue {
     flags
 }
 
+/// The same effects of 32-bit code, whose IR names the registers EAX and EDX.
+#[test]
+fn implicit_operands_of_32_bit_code_are_its_own_registers() {
+    let divide = |bits, signed, divisor| {
+        exact(vec![Effect::X86Divide {
+            divisor: constant(divisor, bits),
+            bits,
+            signed,
+            ia32: true,
+        }])
+    };
+    let multiply = |bits, signed, multiplier| {
+        exact(vec![Effect::X86WideMultiply {
+            multiplier: constant(multiplier, bits),
+            bits,
+            signed,
+            ia32: true,
+        }])
+    };
+    for (edx, eax, instruction, results) in [
+        // 2^32 + 5 = 2 * 2147483650 + 1.
+        (1, 5, divide(32, false, 2), (0x8000_0002, 1)),
+        // -7 / 2 = -3 remainder -1.
+        (
+            0xffff_ffff,
+            0xffff_fff9,
+            divide(32, true, 2),
+            (0xffff_fffd, 0xffff_ffff),
+        ),
+        (
+            0xabcd_0000,
+            0x1234_0064,
+            divide(16, false, 7),
+            (0x1234_000e, 0xabcd_0002),
+        ),
+        (7, 0x1234_0064, divide(8, false, 7), (0x1234_020e, 7)),
+        (7, 0x8000_0000, multiply(32, false, 4), (0, 2)),
+        (
+            7,
+            0xffff_ffff,
+            multiply(32, true, 4),
+            (0xffff_fffc, 0xffff_ffff),
+        ),
+        (
+            0xabcd_0000,
+            0x1234_8000,
+            multiply(16, false, 4),
+            (0x1234_0000, 0xabcd_0002),
+        ),
+        (7, 0x1234_0080, multiply(8, false, 4), (0x1234_0200, 7)),
+    ] {
+        let trace = run_program(vec![set("edx", edx), set("eax", eax), instruction]);
+        let got = |root| trace.machine.register(root);
+        assert_eq!((got("eax"), got("edx")), (Some(results.0), Some(results.1)));
+        // The registers of 64-bit code keep what they held at the start.
+        let kept = |root| got(root) == Some(initial_register(3, root));
+        assert!(kept("rax") && kept("rdx"));
+    }
+}
+
 #[test]
 fn x86_division_follows_the_manual_and_faults_before_writing() {
     let divide = |bits, signed, divisor| {
@@ -1819,6 +1881,7 @@ fn x86_division_follows_the_manual_and_faults_before_writing() {
             divisor: constant(divisor, bits),
             bits,
             signed,
+            ia32: false,
         }])
     };
     // DIV r64: 100 / 7 = 14 remainder 2.
@@ -1898,6 +1961,7 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
         destination: register("rbx", 0, 64),
         source: read(register("rcx", 0, 64)),
         bits: 64,
+        ia32: false,
     }]);
     // Equal: the destination takes the source and ZF is set.
     let trace = run_program(vec![
@@ -1977,9 +2041,48 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
             right: constant(2, 8),
             bits: 8,
         }]),
-        exact(vec![Effect::X86LoadAh]),
+        exact(vec![Effect::X86LoadAh { ia32: false }]),
     ]);
     assert_eq!(trace.machine.register("rax"), Some(0x9700));
+}
+
+/// The same of 32-bit code: its registers, and addresses that wrap at 32 bits.
+#[test]
+fn string_instructions_of_32_bit_code_use_its_registers() {
+    use crate::ir::{X86Repeat, X86StringOp};
+    let direction = |update| {
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update,
+        }])
+    };
+    let string = |op, element_bits| {
+        exact(vec![Effect::X86String {
+            op,
+            element_bits,
+            repeat: X86Repeat::Count,
+            ia32: true,
+        }])
+    };
+    let trace = run_program(vec![
+        direction(X86BitUpdate::Reset),
+        set("edi", 0xffff_fffe),
+        set("ecx", 4),
+        set("eax", 0xab),
+        string(X86StringOp::Store, 8),
+        set("esi", 1),
+        set("edi", 0x2003),
+        set("ecx", 3),
+        direction(X86BitUpdate::Set),
+        string(X86StringOp::Move, 8),
+    ]);
+    // STOSB wrote 0xfffffffe, 0xffffffff, 0 and 1. MOVSB read 1, 0 and
+    // 0xffffffff.
+    assert_eq!(trace.machine.load(0x2001, 16), Some(0xabab));
+    assert_eq!(trace.machine.load(0x2003, 8), Some(0xab));
+    let got = |root| trace.machine.register(root);
+    assert_eq!(got("esi"), Some(0xffff_fffe));
+    assert_eq!((got("edi"), got("ecx")), (Some(0x2000), Some(0)));
 }
 
 #[test]
@@ -1999,6 +2102,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Store,
             element_bits: 8,
             repeat: X86Repeat::Count,
+            ia32: false,
         }]),
     ]);
     assert_eq!(
@@ -2031,6 +2135,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Compare,
             element_bits: 8,
             repeat: X86Repeat::WhileEqual,
+            ia32: false,
         }]),
     ]);
     assert_eq!(trace.machine.register("rcx"), Some(1));

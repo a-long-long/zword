@@ -29,7 +29,7 @@ const ARITHMETIC_FLAGS: u32 = RflagsBits::OF
 
 pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
     if let Some((op, element_bits)) = string_operation(instruction.code()) {
-        return match lift_string(instruction, op, element_bits) {
+        return match lift_string(instruction, op, element_bits, false) {
             Some(effect) => (LiftStatus::Exact, vec![effect]),
             None => bounded_opaque(instruction, "string instruction form is not modeled"),
         };
@@ -173,7 +173,7 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Cmc => flag(X86Flag::Carry, X86BitUpdate::Complement),
         Cld => flag(X86Flag::Direction, X86BitUpdate::Reset),
         Std => flag(X86Flag::Direction, X86BitUpdate::Set),
-        Lahf => Some(vec![Effect::X86LoadAh]),
+        Lahf => Some(vec![Effect::X86LoadAh { ia32: false }]),
         Sahf => Some(vec![Effect::Flags {
             op: BinaryOp::Or,
             rule: FlagRule::X86StoreAh,
@@ -451,6 +451,7 @@ fn lift_compare_exchange(instruction: &Instruction) -> Option<Vec<Effect>> {
         destination,
         source,
         bits,
+        ia32: false,
     }])
 }
 
@@ -783,7 +784,7 @@ fn lift_syscall() -> (LiftStatus, Vec<Effect>) {
     )
 }
 
-fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
+pub(super) fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
     use Code::*;
     use X86StringOp::*;
     Some(match code {
@@ -811,13 +812,23 @@ fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
     })
 }
 
-fn lift_string(instruction: &Instruction, op: X86StringOp, element_bits: u16) -> Option<Effect> {
-    // Only the 64-bit index registers and flat segments are modeled.
+/// With `ia32`, of 32-bit code.
+pub(super) fn lift_string(
+    instruction: &Instruction,
+    op: X86StringOp,
+    element_bits: u16,
+    ia32: bool,
+) -> Option<Effect> {
+    // Only the index registers of the code's own width and flat segments
+    // are modeled.
     for operand in 0..instruction.op_count() {
-        if !matches!(
-            instruction.op_kind(operand),
-            OpKind::Register | OpKind::MemorySegRSI | OpKind::MemoryESRDI
-        ) {
+        let modeled = match instruction.op_kind(operand) {
+            OpKind::Register => true,
+            OpKind::MemorySegRSI | OpKind::MemoryESRDI => !ia32,
+            OpKind::MemorySegESI | OpKind::MemoryESEDI => ia32,
+            _ => false,
+        };
+        if !modeled {
             return None;
         }
     }
@@ -841,6 +852,7 @@ fn lift_string(instruction: &Instruction, op: X86StringOp, element_bits: u16) ->
         op,
         element_bits,
         repeat,
+        ia32,
     })
 }
 
@@ -1279,7 +1291,14 @@ mod tests {
             ),
             (
                 |record, enabled| {
-                    x86_32_ir::lift_record_with_leavew(record, I386_IR_SCHEMA_VERSION, enabled)
+                    x86_32_ir::lift_record_with_layers(
+                        record,
+                        I386_IR_SCHEMA_VERSION,
+                        x86_32_ir::Layers {
+                            leavew: enabled,
+                            ..x86_32_ir::Layers::default()
+                        },
+                    )
                 },
                 "ebp",
                 "esp",
@@ -1959,6 +1978,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                ia32: false,
             }]
         );
     }

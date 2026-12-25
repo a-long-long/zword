@@ -21,7 +21,7 @@ The egui fallback faces come from epaint_default_fonts 0.38.0. Hack uses the cre
 Run from `gui` on Windows with the Windows GNU Rust toolchain, its rust-docs component, the GNU linker on PATH and the locked dependencies already in the Cargo cache. The output must be a new absolute directory under an existing owner-controlled directory.
 
 ```powershell
-$output = Join-Path $env:LOCALAPPDATA 'Zword-Windows-Preview-0.2.4'
+$output = Join-Path $env:LOCALAPPDATA 'Zword-Windows-Preview-0.2.5'
 cargo +stable-x86_64-pc-windows-gnu run -j 4 --release --locked --offline --example notices -- $output
 ```
 

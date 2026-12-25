@@ -635,7 +635,12 @@ impl<'a> Promoter<'a> {
             }
         }
         let name = name.filter(|name| is_identifier(name) && !super::is_generated(name));
-        let mut value = store::signature_to_json(name.as_deref(), &signature, store::IMPORTED);
+        let mut value = store::signature_to_json_for(
+            name.as_deref(),
+            &signature,
+            store::IMPORTED,
+            self.target.abi.pointer_size,
+        );
         value["abi"] = json!(self.target.abi.name);
         value["from"] = json!(self.from);
         value["origin"] = self.origin.clone();

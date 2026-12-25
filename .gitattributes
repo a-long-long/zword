@@ -3,3 +3,4 @@
 LICENSE text eol=lf
 build-commit.txt export-subst
 tests/fixtures/arm32_kmod/store-before-layout/* -text
+tests/fixtures/vita/store-before-layout/* -text

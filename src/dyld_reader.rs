@@ -119,7 +119,7 @@ pub const HEADER_BYTES: usize = 552;
 /// Bytes one VM read may request. Larger callers page.
 pub const MAX_VM_READ: usize = 64 << 20;
 pub(crate) const INCOMPLETE_COMPANIONS: &str = "not every referenced subcache was supplied";
-const MAX_CSTRING: usize = 4096;
+pub(crate) const MAX_CSTRING: usize = 4096;
 /// Bytes of image install names the inventory keeps for the life of an
 /// opened cache. A path may be 4,095 bytes and the table a million rows,
 /// and rows may share one path string, so the row limit alone allowed

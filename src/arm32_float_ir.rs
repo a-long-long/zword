@@ -139,6 +139,21 @@ pub(super) fn lift(
     })
 }
 
+/// The effects a VFP instruction has without its condition.
+pub(super) fn unconditional(mode: ArmMode, bytes: &[u8], address: u64) -> Option<Vec<Effect>> {
+    let mut bytes: [u8; 4] = bytes.try_into().ok()?;
+    if mode == ArmMode::Arm {
+        if bytes[3] >> 4 == 15 {
+            return None;
+        }
+        bytes[3] = bytes[3] & 0x0f | AL << 4;
+    }
+    match lift(mode, &bytes, address, None)? {
+        (LiftStatus::Exact, effects) => Some(effects),
+        _ => None,
+    }
+}
+
 /// Coprocessor 10 or 11 in the extension register load/store and 64-bit
 /// transfer space (`cond 110x`) or the data-processing and 8, 16 and
 /// 32-bit transfer space (`cond 1110`). `VPUSH` and `VPOP` are lifted

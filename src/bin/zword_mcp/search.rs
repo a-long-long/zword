@@ -200,7 +200,3 @@ pub(super) fn const_search(
     }));
     Ok((search, arguments))
 }
-
-/// A memo key that keeps search answers out of the result cache: a scan
-/// bounded by time can stop at a different place on each call.
-pub(super) const UNCACHED: &str = "search";

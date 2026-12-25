@@ -338,7 +338,14 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
     assert_eq!(status.profile.id ^ slots.profile.id, 1 << 105);
     assert_eq!(
         new.profile.id ^ status.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
     assert_eq!(status.decompilation.text(), new.decompilation.text());
     assert_eq!(slots.decompilation.text(), text);

@@ -462,6 +462,7 @@ pub(super) fn read(reader: &mut Reader<'_>, layout: &Layout, mach: &Mach) -> Res
         partial: false,
         budget: reader.budget,
         budget_spent: reader.budget_spent,
+        packed_relocations: None,
         keep_bytes: MAX_LINKAGE_NAME_BYTES,
         full: None,
         underscored: true,

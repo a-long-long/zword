@@ -15,7 +15,7 @@ use crate::analysis::{
 use crate::pe_import_calls::PeImportTransfer;
 
 #[path = "r5900_ir.rs"]
-mod r5900_ir;
+pub(crate) mod r5900_ir;
 
 #[path = "aarch64_intrinsic.rs"]
 pub(crate) mod aarch64_intrinsic;
@@ -29,7 +29,7 @@ pub use aarch64_intrinsic::{
 pub(crate) use aarch64_system_ir::TINDEX;
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
-mod mips_delay;
+pub(crate) mod mips_delay;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
@@ -248,6 +248,32 @@ pub(crate) fn graph_has_aarch64_system(graph: &FunctionGraph, earlier_schema: u3
     )
 }
 
+/// The most frequent words of these classes, which every schema from
+/// [`NATIVE_COVERAGE_IR_SCHEMA_VERSION`] on lifts: branches, loads and stores
+/// of general registers at an offset, and additions, subtractions and logical
+/// operations of two of them.
+fn is_plain_aarch64(word: u32) -> bool {
+    // B and BL.
+    word & 0x7c00_0000 == 0x1400_0000
+        // LDR and STR, LDRB and STRB, LDRH and STRH (immediate, unsigned
+        // offset).
+        || word & 0x3f80_0000 == 0x3900_0000
+        // B.cond.
+        || word & 0xff00_0010 == 0x5400_0000
+        // CBZ and CBNZ, TBZ and TBNZ.
+        || word & 0x7c00_0000 == 0x3400_0000
+        // STP (signed offset) of X registers, and LDP of two different ones.
+        || word & 0xffc0_0000 == 0xa900_0000
+        || word & 0xffc0_0000 == 0xa940_0000 && word & 31 != word >> 10 & 31
+        // BR, BLR and RET.
+        || matches!(word & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000 | 0xd65f_0000)
+        // LDUR and STUR and their forms for bytes and halfwords.
+        || word & 0x3fa0_0c00 == 0x3800_0000
+        // AND, ORR, EOR and ANDS, ADD, ADDS, SUB and SUBS (shifted register)
+        // without a shift.
+        || matches!(word & 0x1fe0_fc00, 0x0a00_0000 | 0x0b00_0000)
+}
+
 fn read_graph_has_aarch64_system(graph: &FunctionGraph, earlier_schema: u32) -> bool {
     crate::aarch64::is_aarch64(&graph.architecture)
         && earlier_schema < AARCH64_SYSTEM_IR_SCHEMA_VERSION
@@ -262,15 +288,27 @@ fn read_graph_has_aarch64_system(graph: &FunctionGraph, earlier_schema: u32) -> 
                 // crypto and floating point. Other words are not lifted twice.
                 aarch64_system_word(record).is_some_and(|word| {
                     let op0 = (word >> 25) & 0xf;
-                    matches!(op0, 0b1010 | 0b1011)
+                    (matches!(op0, 0b1010 | 0b1011)
                         || op0 & 0b0101 == 0b0100
                         || op0 & 0b0111 == 0b0101
-                        || op0 & 0b0111 == 0b0111
+                        || op0 & 0b0111 == 0b0111)
+                        && !(earlier_schema >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
+                            && is_plain_aarch64(word))
                 }) && lift_aarch64_record(graph, record, earlier_schema).status
                     == LiftStatus::Opaque
                     && lift_aarch64_record(graph, record, AARCH64_SYSTEM_IR_SCHEMA_VERSION).status
                         != LiftStatus::Opaque
             })
+}
+
+/// The effects of an A64 word some formats and profiles leave opaque: the
+/// layers of schema 60 and of semantic profile bits 69 and 74, for a reader
+/// that shows no text (`decompile::arm_vectors`).
+pub(crate) fn lift_aarch64_gap(word: u32) -> Option<Vec<Effect>> {
+    aarch64_ir::lift_pe_gaps(word)
+        .or_else(|| aarch64_ir::lift_conditional_compare(word))
+        .or_else(|| aarch64_ir::lift_simd_conversion(word))
+        .map(|(_, effects)| effects)
 }
 
 /// One A64 record at a schema, as `lift_function_for_schema` lifts it.
@@ -1168,6 +1206,43 @@ impl RegisterSlice {
 }
 
 pub(crate) fn register_root_bits(root: &str) -> u8 {
+    // The general registers of x86-64 and AArch64 first: most lifted
+    // operands name one, and the names of the other sets are many.
+    if let [b'x', b'0'..=b'9'] | [b'x', b'1'..=b'3', b'0'..=b'9'] = root.as_bytes() {
+        return 64;
+    }
+    if matches!(
+        root,
+        "rax"
+            | "rbx"
+            | "rcx"
+            | "rdx"
+            | "rsp"
+            | "rbp"
+            | "rsi"
+            | "rdi"
+            | "r8"
+            | "r9"
+            | "r10"
+            | "r11"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+    ) {
+        return 64;
+    }
+    named_root_bits(root)
+}
+
+/// The register of an effect that stands for its memory operand where that is
+/// loaded as a value of its own (`BuildOptions::x86_memory_operands`), and
+/// the name it prints under (`src=`, `.src`). No register is called this, and no
+/// lifted instruction names it. An operand has at most 128 bits.
+pub(crate) const X86_MEMORY_OPERAND: &str = "src";
+
+/// [`register_root_bits`] by the name's set.
+fn named_root_bits(root: &str) -> u8 {
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
@@ -1180,6 +1255,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
+        || root == X86_MEMORY_OPERAND
         || aarch64_vector_index(root).is_some()
     {
         128
@@ -1672,6 +1748,10 @@ pub enum FlagRule {
     /// 0 for `LSL` and `LSR` and the sign bit for `ASR` (the same shifts by
     /// the low byte of a register, schema 61), as the Arm ARM's `Shift_C`.
     Arm32ShiftCarry,
+    /// N and Z describe the left operand, the result of an operation whose
+    /// second operand the shifter shifted. C is set unless the right operand,
+    /// the last bit the shifter put out, is 0. V stays.
+    Arm32Shifter,
 }
 
 impl FlagRule {
@@ -1684,6 +1764,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32Shifter
         )
     }
 
@@ -1703,6 +1784,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32Shifter
         )
     }
 
@@ -1735,6 +1817,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32Shifter
         )
     }
 }
@@ -1902,7 +1985,7 @@ pub enum CallConvention {
 }
 
 impl CallConvention {
-    fn for_image(format: &str, architecture: &str) -> Option<Self> {
+    pub(crate) fn for_image(format: &str, architecture: &str) -> Option<Self> {
         match (format, architecture) {
             ("elf" | "macho", "x86_64") => Some(Self::SysvAmd64),
             ("pe", "x86_64") => Some(Self::MicrosoftX64),
@@ -2327,7 +2410,9 @@ impl CallConvention {
             // are callee-saved ("Argument passing and naming conventions",
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            // The control fields of MXCSR as on x86-64: no compiler loads
+            // them again after a call.
+            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr"),
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
@@ -2998,6 +3083,14 @@ impl Arm32FloatOp {
         }
     }
 
+    /// The low bits of the operand that a conversion from a fixed-point
+    /// number of `fixed_bits` reads, where the register is wider.
+    pub(crate) fn part_read(self, bits: u16, fixed_bits: Option<u8>) -> Option<u16> {
+        let read = fixed_bits.map(u16::from)?;
+        let from = matches!(self, Self::FromSignedFixed | Self::FromUnsignedFixed);
+        (from && read < bits).then_some(read)
+    }
+
     /// The width of the destination for floating-point width `bits`.
     pub(crate) fn destination_bits(self, bits: u16) -> u16 {
         match self {
@@ -3151,10 +3244,13 @@ pub enum Effect {
     /// A 32-bit result clears the upper half of each destination root.
     /// Zero divisor or quotient overflow raises #DE before any writes.
     /// On success CF, OF, SF, ZF, AF, and PF become undefined.
+    /// With `ia32` the registers are those of 32-bit code ([`X86Implicit`]).
     X86Divide {
         divisor: Value,
         bits: u16,
         signed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ia32: bool,
     },
     /// Select a bit with the index reduced modulo the operand width. CF
     /// receives the original bit and ZF is preserved. OF/SF/AF/PF are undefined.
@@ -3179,10 +3275,13 @@ pub enum Effect {
     /// Write both halves to AX, DX:AX, EDX:EAX, or RDX:RAX. CF and OF
     /// indicate that the full product does not fit in the operand width,
     /// interpreted as signed for IMUL. SF/ZF/AF/PF are undefined.
+    /// With `ia32` the registers are those of 32-bit code ([`X86Implicit`]).
     X86WideMultiply {
         multiplier: Value,
         bits: u16,
         signed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ia32: bool,
     },
     /// An x86 SSE scalar floating-point operation on the successful path
     /// (IR schema 33). `bits` is the width of the floating-point value the
@@ -3392,7 +3491,10 @@ pub enum Effect {
     },
     /// LAHF: AH receives SF:ZF:0:AF:0:PF:1:CF. Other RAX bits and all
     /// flags are preserved.
-    X86LoadAh,
+    X86LoadAh {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ia32: bool,
+    },
     /// RCL (`left`) or RCR: rotate the destination through CF. The count
     /// is masked to 6 bits for a 64-bit operand and 5 bits otherwise, then
     /// reduced modulo 9 or 17 for 8- and 16-bit operands. The value and CF
@@ -3431,10 +3533,13 @@ pub enum Effect {
     /// with a 32-bit load clearing the upper half of RAX, and a memory
     /// destination is rewritten with its old value. All inputs come from
     /// the pre-instruction state.
+    /// With `ia32` the accumulator is that of 32-bit code ([`X86Implicit`]).
     X86CompareExchange {
         destination: Location,
         source: Value,
         bits: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ia32: bool,
     },
     /// JRCXZ, JECXZ, LOOP, LOOPE or LOOPNE. Without `decrement` the branch
     /// is taken when the pre-instruction counter is zero. With `decrement`
@@ -3457,10 +3562,14 @@ pub enum Effect {
     /// from the last iteration; zero iterations preserve the flags. A
     /// 32-bit load clears the upper half of RAX. Faults and interruption
     /// between iterations are outside this successful-execution model.
+    /// With `ia32` the registers and addresses are those of 32-bit code
+    /// ([`X86Implicit`]), and an element has at most 32 bits.
     X86String {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ia32: bool,
     },
     X86System {
         op: X86SystemOp,
@@ -3672,6 +3781,16 @@ impl Arm32SystemOp {
         }
     }
 
+    /// As [`Self::reads`], for an effect of this name: a Game Boy Advance
+    /// BIOS call (`crate::gba`) reads only the arguments its function takes.
+    pub(crate) fn reads_as(self, name: &str) -> &'static [&'static str] {
+        let reads = self.reads();
+        match crate::gba::bios_effect_arguments(name) {
+            Some(count) => &reads[..count.min(reads.len())],
+            None => reads,
+        }
+    }
+
     /// The registers a supervisor call may read besides [`Self::reads`],
     /// under semantic profile bit 86: R4 to R7 and R12. Linux takes the
     /// call number in R7 and up to seven arguments in R0 to R6 (EABI; the
@@ -3690,6 +3809,10 @@ impl Arm32SystemOp {
     /// The registers that receive values the IR does not determine.
     pub(crate) fn results(self, name: &str) -> &'static [&'static str] {
         match self {
+            // The BIOS of a Game Boy Advance keeps every other register.
+            Self::SupervisorCall if crate::gba::bios_effect_arguments(name).is_some() => {
+                &["arm_r0", "arm_r1", "arm_r3"]
+            }
             Self::SupervisorCall => &["arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_r12", "arm_r14"],
             Self::WriteRegister if matches!(name, "msp" | "psp" | "control") => &["arm_r13"],
             _ => &[],
@@ -4036,6 +4159,15 @@ impl InstructionBytes {
                 std::str::from_utf8(&text[..usize::from(*len)]).unwrap_or_default()
             }
             InstructionText::Long(text) => text,
+        }
+    }
+
+    /// The hexadecimal digits of [`as_str`](Self::as_str), for a look at
+    /// every instruction: nothing checks here that they are text.
+    pub(crate) fn digits(&self) -> &[u8] {
+        match &self.0 {
+            InstructionText::Inline { len, text } => &text[..usize::from(*len)],
+            InstructionText::Long(text) => text.as_bytes(),
         }
     }
 }
@@ -4464,7 +4596,10 @@ pub(crate) fn aapcs32_graph(graph: &FunctionGraph, schema_version: u32) -> bool 
     schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
         && graph.architecture == "arm"
         && graph.arm_mode.is_some()
-        && matches!(graph.format.as_str(), "elf" | "raw_firmware" | "macho")
+        && matches!(
+            graph.format.as_str(),
+            "elf" | "raw_firmware" | "macho" | crate::gba::FORMAT
+        )
 }
 
 pub fn lift_function(graph: &FunctionGraph) -> FunctionIr {
@@ -4545,6 +4680,31 @@ pub(crate) fn lift_function_for_schema_x1(
         false,
         false,
         false,
+        false,
+        false,
+        None,
+    )
+}
+
+/// [`lift_function_for_schema`] with the instructions of `arm32_apcs_ir`,
+/// `movt` among them: the constants in front of a call
+/// (`analysis::exiting_error`).
+pub(crate) fn lift_function_with_apcs_frames(
+    graph: &FunctionGraph,
+    schema_version: u32,
+) -> FunctionIr {
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
         None,
     )
 }
@@ -4566,6 +4726,8 @@ pub(crate) fn lift_function_for_schema_thumb_coprocessors(
         false,
         false,
         true,
+        false,
+        false,
         false,
         None,
     )
@@ -4664,6 +4826,16 @@ fn read_graph_has_arm32_apcs_frames(graph: &FunctionGraph, schema_version: u32) 
             })
 }
 
+/// The effects a predicated ARM32 VFP instruction has where its condition
+/// holds.
+pub(crate) fn arm32_float_unconditional(
+    mode: crate::arm32::ArmMode,
+    bytes: &[u8],
+    address: u64,
+) -> Option<Vec<Effect>> {
+    arm32_ir::unconditional_float(mode, bytes, address)
+}
+
 /// Whether the graph is ARM32 Thumb code that holds a 32-bit word of the
 /// coprocessor, floating-point and Advanced SIMD space (first halfword
 /// 0xEC00 to 0xEFFF): the words the Thumb coprocessor layer lifts
@@ -4708,6 +4880,8 @@ pub(crate) fn lift_function_for_profile(
         profile.has_simd_conversions(),
         profile.has_thumb_coprocessors(),
         profile.has_arm32_apcs_frames(),
+        profile.has_arm32_predicated_effects(),
+        profile.has_outputs_025_later(),
         tag_schema,
     );
     if profile.has_darwin_exit() {
@@ -4904,6 +5078,8 @@ fn lift_function_with_leavew(
         false,
         false,
         false,
+        false,
+        false,
         None,
     )
 }
@@ -4918,6 +5094,8 @@ fn lift_function_with_layers(
     simd_conversions: bool,
     thumb_coprocessors: bool,
     apcs_frames: bool,
+    predicated_effects: bool,
+    outputs_025: bool,
     ldg_schema: Option<u32>,
 ) -> FunctionIr {
     // Profile bit 97: the calls the graph names profiling calls.
@@ -4926,7 +5104,30 @@ fn lift_function_with_layers(
     } else {
         Vec::new()
     };
+    let register_calls = if graph.format == crate::gba::FORMAT {
+        graph
+            .warnings
+            .iter()
+            .filter_map(|warning| crate::gba_flow::parse_register_call(warning))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let foreign_pops = crate::gba_frame::foreign_pops(graph);
     let apcs_prologue = apcs_frames && opens_arm32_apcs_frame(graph);
+    // A32 and Thumb code of the formats these layers are proven on.
+    let arm32_effects = predicated_effects
+        && schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
+        && graph.architecture == "arm"
+        && matches!(
+            graph.format.as_str(),
+            "elf" | "raw_firmware" | crate::gba::FORMAT
+        );
+    let predicated_effects = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Arm);
+    let thumb_carry = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb);
+    // Per block, the instructions whose effects run under a branch on their
+    // condition (`arm32_ir::predicated`).
+    let mut guarded_effects = vec![Vec::new(); graph.blocks.len()];
     // Keep every non-tag lift, call summary and coverage decision on the
     // original schema. Only publishing a verified LDG changes the document.
     let mut document_schema = schema_version;
@@ -4945,6 +5146,7 @@ fn lift_function_with_layers(
                     | "cell_ppu"
                     | "cell_spu"
                     | crate::power::PPC32_ARCHITECTURE
+                    | crate::power::ESPRESSO_ARCHITECTURE
                     | crate::power::PPC64_ARCHITECTURE
                     | crate::power::PPC64LE_ARCHITECTURE
                     | crate::sparc::SPARC32_ARCHITECTURE
@@ -4982,7 +5184,8 @@ fn lift_function_with_layers(
     let mut blocks: Vec<IrBlock> = graph
         .blocks
         .iter()
-        .map(|block| {
+        .zip(&mut guarded_effects)
+        .map(|(block, guarded_effects)| {
             let mut mips = mips_image
                 .as_ref()
                 .map(|image| mips_delay::lift_block(image, block, schema_version).into_iter());
@@ -5018,6 +5221,7 @@ fn lift_function_with_layers(
                 .map(|variant| {
                     crate::mips64_ir::lift_block(block, variant, mips64_entry).into_iter()
                 });
+            let mut lr_pushed = false;
             let instructions = block
                 .instructions
                 .iter()
@@ -5025,6 +5229,7 @@ fn lift_function_with_layers(
                     // The x86-64 lift decodes the record once and keeps its
                     // mnemonic for the coverage count.
                     let mut decoded_mnemonic = None;
+                    let mut guarded = false;
                     let mut lifted = if let Some(instructions) = &mut mips {
                         instructions.next().expect("one lift per graph instruction")
                     } else if let Some(instructions) = &mut r5900 {
@@ -5095,6 +5300,9 @@ fn lift_function_with_layers(
                         let (mut lifted, mnemonic) =
                             lift_record_with_mnemonic(record, schema_version, leavew);
                         decoded_mnemonic = Some(mnemonic);
+                        if outputs_025 && lifted.status == LiftStatus::Opaque {
+                            name_zero_count(mnemonic, &mut lifted.effects);
+                        }
                         // INT 29h is a Windows service, so only a PE image
                         // gives it a meaning beyond a software interrupt.
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -5131,8 +5339,14 @@ fn lift_function_with_layers(
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
-                        let mut lifted =
-                            x86_32_ir::lift_record_with_leavew(record, schema_version, leavew);
+                        let mut lifted = x86_32_ir::lift_record_with_layers(
+                            record,
+                            schema_version,
+                            x86_32_ir::Layers {
+                                leavew,
+                                outputs_025,
+                            },
+                        );
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
@@ -5152,11 +5366,12 @@ fn lift_function_with_layers(
                     } else if schema_version >= ARM32_IR_SCHEMA_VERSION
                         && graph.architecture == "arm"
                         && let Some(mode) = graph.arm_mode
-                        && (matches!(graph.format.as_str(), "elf" | "raw_firmware")
-                            || graph.format == "macho"
-                                && graph.schema_version
-                                    == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
-                                && mode == crate::arm32::ArmMode::Thumb)
+                        && (matches!(
+                            graph.format.as_str(),
+                            "elf" | "raw_firmware" | crate::gba::FORMAT
+                        ) || graph.format == "macho"
+                            && graph.schema_version == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
+                            && mode == crate::arm32::ArmMode::Thumb)
                     {
                         if let Some((_, entry)) = profiling
                             .iter()
@@ -5171,15 +5386,60 @@ fn lift_function_with_layers(
                                 effects,
                                 pe_import: None,
                             }
+                        } else if foreign_pops.contains(&record.address) {
+                            opaque(record, crate::gba_frame::FOREIGN_POP)
+                        } else if let Some(bios) = (graph.format == crate::gba::FORMAT)
+                            .then(|| crate::gba_ir::lift(record, mode, &register_calls))
+                            .flatten()
+                        {
+                            bios
+                        } else if let Some(bios) = (predicated_effects
+                            && graph.format == crate::gba::FORMAT)
+                            .then(|| crate::gba_ir::lift_guarded(record, mode))
+                            .flatten()
+                        {
+                            guarded = true;
+                            bios
                         } else {
-                            arm32_ir::lift_record_with(
+                            let apcs_frames = apcs_frames
+                                && (apcs_prologue || !arm32_ir::apcs_frame_restore(record));
+                            let lifted = arm32_ir::lift_record_with(
                                 record,
                                 mode,
                                 schema_version,
                                 thumb_coprocessors,
-                                apcs_frames
-                                    && (apcs_prologue || !arm32_ir::apcs_frame_restore(record)),
-                            )
+                                apcs_frames,
+                            );
+                            let last = block
+                                .instructions
+                                .last()
+                                .is_some_and(|last| last.address == record.address);
+                            let after_lr_push = std::mem::replace(
+                                &mut lr_pushed,
+                                apcs_prologue && arm32_ir::predicated::pushes_lr(record),
+                            );
+                            match predicated_effects
+                                .then(|| {
+                                    arm32_ir::predicated::lift(
+                                        record,
+                                        &lifted,
+                                        last.then_some(&block.successors[..]),
+                                        after_lr_push,
+                                        schema_version,
+                                        apcs_frames,
+                                    )
+                                })
+                                .flatten()
+                            {
+                                Some(predicated) => {
+                                    guarded = predicated.guarded;
+                                    predicated.ir
+                                }
+                                None => thumb_carry
+                                    .then(|| arm32_ir::carry::lift(record, mode, &lifted))
+                                    .flatten()
+                                    .unwrap_or(lifted),
+                            }
                         }
                     } else {
                         opaque(record, "unsupported instruction architecture")
@@ -5228,6 +5488,9 @@ fn lift_function_with_layers(
                             LiftStatus::Opaque => 2,
                         }] += 1;
                     }
+                    if predicated_effects {
+                        guarded_effects.push(guarded);
+                    }
                     lifted
                 })
                 .collect();
@@ -5238,6 +5501,26 @@ fn lift_function_with_layers(
             }
         })
         .collect();
+    if predicated_effects {
+        blocks = blocks
+            .into_iter()
+            .zip(&graph.blocks)
+            .zip(&guarded_effects)
+            .flat_map(|((block, source), guarded)| {
+                if guarded.contains(&true) {
+                    arm32_ir::predicated::split_block(
+                        &source.instructions,
+                        block,
+                        guarded,
+                        schema_version,
+                        apcs_frames,
+                    )
+                } else {
+                    vec![block]
+                }
+            })
+            .collect();
+    }
     if schema_version >= I386_ABI_IR_SCHEMA_VERSION && graph.architecture == "i386" {
         // Calls to frame helpers become exact composed effects.
         let exact = crate::x86_32_abi::model_calls(graph, &mut blocks, schema_version);
@@ -5451,15 +5734,10 @@ pub(crate) fn lift_i386_record(record: &InstructionRecord, schema_version: u32) 
 }
 
 fn vex_extract_candidate(record: &InstructionRecord) -> bool {
-    let hex = record.bytes.as_str();
-    let bytes = hex.as_bytes();
-    record.flow == "next"
-        && matches!(
-            (record.size, bytes),
-            (4, [b'c' | b'C', b'5', ..]) | (5, [b'c' | b'C', b'4', ..])
-        )
-        && bytes.len() == record.size as usize * 2
-        && bytes[bytes.len() - 4..bytes.len() - 2].eq_ignore_ascii_case(b"7e")
+    let bytes = record.bytes.as_slice();
+    matches!(bytes, [0xc5, _, 0x7e, _] | [0xc4, _, _, 0x7e, _])
+        && bytes.len() == record.size as usize
+        && record.flow == "next"
 }
 
 pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
@@ -5548,21 +5826,12 @@ fn is_x86_leavew(record: &InstructionRecord, instruction: &Instruction) -> bool 
 /// Whether the record's bytes hold, within their first six, the opcode pair
 /// of a legacy packed conversion: `0F 5A`, `0F 5B` or `0F E6`.
 fn packed_convert_candidate(record: &InstructionRecord) -> bool {
-    let hex = record.bytes.as_str();
-    let bytes = hex.as_bytes();
-    if record.flow != "next" || bytes.len() != record.size as usize * 2 || bytes.len() < 6 {
-        return false;
-    }
-    bytes
-        .chunks_exact(2)
-        .zip(bytes.chunks_exact(2).skip(1))
-        .take(5)
-        .any(|(first, second)| {
-            first.eq_ignore_ascii_case(b"0f")
-                && (second.eq_ignore_ascii_case(b"5a")
-                    || second.eq_ignore_ascii_case(b"5b")
-                    || second.eq_ignore_ascii_case(b"e6"))
-        })
+    let bytes = record.bytes.as_slice();
+    let mut pairs = bytes.windows(2).take(5);
+    pairs.any(|pair| matches!(pair, [0x0f, 0x5a | 0x5b | 0xe6]))
+        && bytes.len() == record.size as usize
+        && bytes.len() >= 3
+        && record.flow == "next"
 }
 
 /// Whether IR schema 48 lifts a packed conversion of this graph that the
@@ -5633,8 +5902,11 @@ fn read_graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
             .iter()
             .flat_map(|block| &block.instructions)
             .any(|record| {
-                // No such instruction is shorter than three bytes.
+                // No such instruction is shorter than three bytes, and each
+                // has the escape byte or a VEX, EVEX or XOP prefix.
+                let mut bytes = record.bytes.as_slice().iter();
                 if record.size < 3
+                    || !bytes.any(|byte| matches!(byte, 0x0f | 0x62 | 0x8f | 0xc4 | 0xc5))
                     || record.flow == "invalid"
                     || record.bytes.byte_len() != record.size as usize
                 {
@@ -6246,6 +6518,35 @@ fn lift_neg_not(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
     (LiftStatus::Exact, effects)
 }
 
+/// A register that an x86 effect uses without naming it as an operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X86Implicit {
+    A,
+    C,
+    D,
+    Si,
+    Di,
+}
+
+impl X86Implicit {
+    /// The name of its root: `rax` in 64-bit code, and with `ia32` the 32-bit
+    /// register, which is the root in the IR of 32-bit code.
+    pub(crate) const fn root(self, ia32: bool) -> &'static str {
+        match (self, ia32) {
+            (Self::A, false) => "rax",
+            (Self::C, false) => "rcx",
+            (Self::D, false) => "rdx",
+            (Self::Si, false) => "rsi",
+            (Self::Di, false) => "rdi",
+            (Self::A, true) => "eax",
+            (Self::C, true) => "ecx",
+            (Self::D, true) => "edx",
+            (Self::Si, true) => "esi",
+            (Self::Di, true) => "edi",
+        }
+    }
+}
+
 fn lift_divide(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
     let Some(divisor) = operand_location(instruction, 0) else {
         return unsupported("divide operand is not modeled");
@@ -6257,6 +6558,7 @@ fn lift_divide(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             divisor: read(divisor),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Idiv,
+            ia32: false,
         }],
     )
 }
@@ -6273,6 +6575,7 @@ fn lift_wide_multiply(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             multiplier: read(multiplier),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Imul,
+            ia32: false,
         }],
     )
 }
@@ -6675,6 +6978,19 @@ fn zero_extends(location: &Location) -> bool {
         if slice.bits == 32 && slice.low_bit == 0 && slice.root_bits() == 64)
 }
 
+/// The reason a rotate or a double shift of memory is not lifted, in place
+/// of the general one: by CL, or by an immediate of zero, the store depends
+/// on the count, as for a shift.
+fn name_zero_count(mnemonic: Option<Mnemonic>, effects: &mut [Effect]) {
+    use Mnemonic::{Rcl, Rcr, Rol, Ror, Shld, Shrd};
+    if matches!(mnemonic, Some(Rcl | Rcr | Rol | Ror | Shld | Shrd))
+        && let [Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. }] = effects
+        && *reason == "instruction semantics are not implemented"
+    {
+        *reason = "a zero shift count may suppress a memory write".into();
+    }
+}
+
 fn unsupported(reason: &str) -> (LiftStatus, Vec<Effect>) {
     (
         LiftStatus::Opaque,
@@ -6870,6 +7186,23 @@ mod tests {
         // Text that ends inside the space held in place does not read the
         // rest of it.
         assert_ne!(InstructionBytes::from("90"), InstructionBytes::from("90\0"));
+    }
+
+    #[test]
+    fn general_registers_have_the_width_their_set_gives() {
+        let x86 = ["rax", "rbx", "rcx", "rdx", "rsp", "rbp", "rsi", "rdi"];
+        let names = x86
+            .into_iter()
+            .map(str::to_owned)
+            .chain((8..16).map(|number| format!("r{number}")))
+            .chain((0..32).map(|number| format!("x{number}")));
+        for name in names {
+            assert_eq!(super::named_root_bits(&name), 64, "{name}");
+            assert_eq!(super::register_root_bits(&name), 64, "{name}");
+        }
+        for (name, bits) in [("xmm1", 128), ("xt_a1", 32), ("eax", 32), ("v3", 128)] {
+            assert_eq!(super::register_root_bits(name), bits, "{name}");
+        }
     }
 
     #[test]
@@ -7135,6 +7468,7 @@ mod tests {
                     multiplier: Value::Read { location },
                     bits: width,
                     signed: is_signed,
+                    ia32: false,
                 },
             ] = instruction.effects.as_slice()
             else {
@@ -7265,6 +7599,7 @@ mod tests {
                     }),
                     bits,
                     signed,
+                    ia32: false,
                 }],
             );
             assert_eq!(
@@ -7277,7 +7612,7 @@ mod tests {
         assert_eq!(ir.status, LiftStatus::Exact);
         assert!(matches!(
             ir.effects.as_slice(),
-            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true }]
+            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true, ia32: false }]
                 if matches!(location.as_ref(), Location::Memory { address, bits: 64 }
                     if address.segment.as_deref() == Some("fs")
                         && address.base.as_ref().is_some_and(|base| base.root == "rax")
@@ -8931,6 +9266,55 @@ pub(crate) mod arm64e_x1_tests {
             AARCH64_SYSTEM_IR_SCHEMA_VERSION,
             x1,
         )
+    }
+
+    /// `read_graph_has_aarch64_system` leaves them out.
+    #[test]
+    fn every_schema_of_the_native_rows_lifts_the_plain_words() {
+        let registers = [0, 1, 15, 29, 30, 31];
+        let mut words = Vec::new();
+        for (to, from) in registers
+            .iter()
+            .flat_map(|to| registers.map(|from| (*to, from)))
+        {
+            for size_and_kind in (0..8).map(|kind| kind >> 1 << 30 | (kind & 1) << 22) {
+                let named = size_and_kind | from << 5 | to;
+                words.extend([0, 1, 0xfff].map(|by| 0x3900_0000 | by << 10 | named));
+                words.extend([0, 1, 0x100, 0x1ff].map(|by| 0x3800_0000 | by << 12 | named));
+            }
+            for other in registers {
+                let named = other << 10 | from << 5 | to;
+                words.extend([0, 1, 0x40, 0x7f].map(|by| 0xa900_0000 | by << 15 | named));
+                if other != to {
+                    words.extend([0, 1, 0x40, 0x7f].map(|by| 0xa940_0000 | by << 15 | named));
+                }
+                for operation in 0..8 {
+                    let kind = operation << 29;
+                    let named = kind | other << 16 | from << 5 | to;
+                    words.extend([0x0a00_0000 | named, 0x0b00_0000 | named]);
+                }
+            }
+        }
+        for register in 0..32 {
+            words.extend([0xd61f_0000, 0xd63f_0000, 0xd65f_0000].map(|kind| kind | register << 5));
+            for by in [0, 1, 0x1fff, 0x2000, 0x3fff] {
+                let kinds = (0..8).map(|kind| kind >> 2 << 31 | (kind & 3) << 24);
+                words.extend(kinds.map(|kind| 0x3400_0000 | kind | by << 5 | register));
+            }
+        }
+        for by in [0, 1, 0x1ff_ffff, 0x200_0000, 0x3ff_ffff] {
+            words.extend([0x1400_0000 | by, 0x9400_0000 | by]);
+            words.extend((0..16).map(|code| 0x5400_0000 | (by & 0x7ffff) << 5 | code));
+        }
+        let schemas = NATIVE_COVERAGE_IR_SCHEMA_VERSION..AARCH64_SYSTEM_IR_SCHEMA_VERSION;
+        for schema in schemas.filter(|&schema| supports_schema(schema)) {
+            for &word in &words {
+                assert!(is_plain_aarch64(word), "{word:#010x}");
+                let graph = graph(word, 0x1000, "next");
+                let ir = lift_aarch64_record(&graph, &graph.blocks[0].instructions[0], schema);
+                assert_ne!(ir.status, LiftStatus::Opaque, "{schema} {word:#010x}");
+            }
+        }
     }
 
     fn x(number: u32, bits: u8) -> Value {

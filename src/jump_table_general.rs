@@ -48,9 +48,9 @@ use crate::analysis::{FunctionGraph, InstructionRecord};
 use crate::image::Image;
 
 /// Largest table this recovery reads. The guard's bound gives the count.
-const MAX_ENTRIES: u64 = 512;
+pub(crate) const MAX_ENTRIES: u64 = 512;
 /// Longest dispatch block, in instructions, between the guard and the jump.
-const MAX_DISPATCH_INSTRUCTIONS: usize = 12;
+pub(crate) const MAX_DISPATCH_INSTRUCTIONS: usize = 12;
 /// Allows a short prologue between the bounds check and table load.
 const MAX_PROSPERO_DISPATCH_INSTRUCTIONS: usize = 16;
 /// Bound on data-flow block visits per block.

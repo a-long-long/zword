@@ -415,7 +415,7 @@ fn import_directory_inner(
     drop(output);
     let id = format!("{:x}", hash.finalize());
     let path = directory_access(&destination_file, &destination).join(&id);
-    match fs::hard_link(&staged, &path) {
+    match crate::store::publish_new(&staged, &path) {
         Ok(()) => {
             let _ = destination_file.sync_all();
         }

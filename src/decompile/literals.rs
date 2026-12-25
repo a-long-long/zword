@@ -169,6 +169,17 @@ pub trait LiteralSource {
     fn read_only_value(&self, _address: u64, _bits: u16) -> Option<u128> {
         None
     }
+    /// Whether the image's addresses are 32 bits wide, so that a 32-bit
+    /// constant used as the address of a load or store is one.
+    fn narrow_addresses(&self) -> bool {
+        false
+    }
+    /// The word in the literal pool of code at `address`, for a load the
+    /// code makes relative to the PC. Answered for a Game Boy Advance image
+    /// only (`crate::gba_rom`).
+    fn literal_pool_word(&self, _address: u64) -> Option<u32> {
+        None
+    }
 }
 
 /// An import a pointer slot is bound to (`LiteralSource::import_pointer`).
@@ -230,6 +241,9 @@ pub struct Constants {
     pub stats: Stats,
     /// The constants a later layer's rule printed (`Hook`).
     hooked: IdSet<ValueId>,
+    /// Constants that are printed as this where the text has them as a value
+    /// of their own; every rule sees them as plain ones.
+    bare: IdMap<ValueId, Shown>,
     /// Addresses a later layer names only where the text reads or writes
     /// through them (`*(T *)&g_X`): no other rule sees them as printed.
     places: IdMap<ValueId, Shown>,
@@ -307,6 +321,29 @@ impl Constants {
     /// How a constant the text reads or writes through prints there.
     pub fn place(&self, value: ValueId) -> Option<&Shown> {
         self.places.get(&value)
+    }
+
+    /// What the text has for a constant: [`Self::get`], or the name of one
+    /// that no rule has given a place of its own.
+    pub(super) fn printed(&self, value: ValueId) -> Option<&Shown> {
+        self.get(value).or_else(|| self.bare.get(&value))
+    }
+
+    /// Print the constant `id` as `text`, which names what is at `address`.
+    /// One that is only `accessed` is still taken for a global.
+    pub(super) fn show_name(&mut self, id: ValueId, address: u64, text: String, accessed: bool) {
+        self.stats.names += 1;
+        let shown = Shown {
+            text,
+            shape: Shape::Name,
+            address,
+            comment: format!(" /* {address:#x} */"),
+        };
+        if accessed {
+            self.bare.insert(id, shown);
+        } else {
+            self.shown.insert(id, shown);
+        }
     }
 
     pub(crate) fn set_places(&mut self, places: IdMap<ValueId, Shown>) {
@@ -557,12 +594,16 @@ pub(crate) fn resolve_layered(
     let code_addresses = names.is_some_and(|p| p.has_code_addresses());
     let users = users(function);
     let reserved = Reserved::new(function);
+    let narrow_addresses = source.narrow_addresses();
     for id in candidates {
         let Some(address) = candidate(function, id) else {
             continue;
         };
-        let uses = classify(function, &users, id);
-        if uses.other {
+        let whole = narrow_addresses || function.value(id).bits != 32;
+        let uses = classify_as(function, &users, id, whole);
+        // A 32-bit number is taken as an address only where it is used as
+        // one.
+        if uses.other || narrow_addresses && !(uses.address || uses.offset) {
             continue;
         }
         if out.stats.examined as usize >= MAX_CONSTANTS
@@ -785,8 +826,14 @@ fn users(function: &Function) -> ByValue<User> {
 /// How the uses of the constant `id`, followed through phis, selects and
 /// zero extensions, read it.
 fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
+    classify_as(function, users, id, function.value(id).bits != 32)
+}
+
+/// As [`classify`], for a constant that is as wide as an address (`whole`)
+/// or must be extended to be one.
+fn classify_as(function: &Function, users: &ByValue<User>, id: ValueId, whole: bool) -> Uses {
     let mut uses = Uses::default();
-    let narrow = function.value(id).bits == 32;
+    let narrow = !whole;
     // (value, widened to 64 bits, read straight from the constant)
     let mut stack: smallvec::SmallVec<[(ValueId, bool, bool); 8]> =
         smallvec::smallvec![(id, !narrow, true)];
@@ -858,7 +905,7 @@ fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
                         Terminator::Return { .. } | Terminator::Unrecovered { .. } => {
                             uses.value = true;
                         }
-                        Terminator::TailCall { site, values } => {
+                        Terminator::TailCall { site, values, .. } => {
                             if matches!(site.target, Target::Indirect { value } if value == current)
                             {
                                 uses.other = true;

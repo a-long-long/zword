@@ -94,7 +94,13 @@ const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf
 /// v13 names the import slots of a PE32 i386 image (its 4-byte import
 /// address table, ordinary and delay-load rows), which v6 left unnamed
 /// (tester report H6). A v6 file of such an image is not reused.
-const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// Superseded by v26.
+const PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// v26 is v13 with the start of a hot-patchable function at its `mov edi,
+/// edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). A v13 index has many of
+/// these two bytes late, so it is built again. (v22 to v25 name the profiles
+/// of other images.)
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v26-pe-i386-hotpatch-starts";
 /// A PE32+ x64 image whose exception directory is larger than the readers of
 /// sweep v124 read in full (`Image::pe_x64_large_exception_directory`):
 /// discovery reads every row of it, as sweep v129 does, under the discovery
@@ -111,7 +117,11 @@ const ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-arm32-el
 /// that leaves the function it lies in starts a function at its target, in
 /// the branch's mode (`CandidateEvidence::TailJump`). An ARM32 index under
 /// v15 lacks those starts, so it is built again.
-const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// Superseded by v22.
+const ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// v22 is v18 with the import stubs of the image named after the import
+/// (`arm32_plt`), as an AArch64 image's are.
+const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v22-arm32-elf-import-stubs";
 /// An ELF image with PLT stubs that discovery named `<symbol>@plt`
 /// (x86-64 `.plt.sec` and `.plt.got` entries, Orbis PLT entries): each stub
 /// also answers to the bare `<symbol>`, as an import thunk (PR #35). An
@@ -130,8 +140,19 @@ const ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v17-arm32-elf-core-plt-aliases";
 /// v18 and v16 together, as v17 was v15 and v16: an ARM32 ELF with branch
 /// starts whose `<symbol>@plt` stubs also answer to the bare `<symbol>`.
-const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+/// Superseded by v23.
+const ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v19-arm32-elf-branch-starts-plt-aliases";
+/// v22 and v16 together.
+const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+    "function-index-v23-arm32-elf-import-stubs-plt-aliases";
+/// v24 names the import stubs of an i386 ELF image after the import
+/// (`i386_plt`), as v22 does those of an ARM32 one, and has v16's rule for
+/// stubs that are named `<symbol>@plt`. An i386 index under v6 or v16 is
+/// built again.
+const I386_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v24-i386-elf-import-stubs";
+/// v25 does the same for a PowerPC (`power_plt`) or RV32 ELF image.
+const POWER_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v25-power-elf-import-stubs";
 /// Kernel symbol analysis v4 changes the kmod_info names and starts of a
 /// collection. Older indexes of thin kernels (v11 on arm64, v6 on x86-64)
 /// and fileset members (v6) can lack them even when they have no kernel
@@ -140,11 +161,20 @@ const KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v20-kernel-symbols";
 /// v21 adds the verified member instruction sections of a thin split
 /// kernelcache to discovery and to the bounds of inferred extents.
 const SPLIT_KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-split-kernel";
+/// A MIPS or SPARC ELF image, with the starts of the functions nothing in
+/// its code reaches directly ([`crate::discovery::searches_frame_starts`])
+/// and the names of v16. An index such an image was given under v6 or v16
+/// lacks most functions of a program without symbols, so it is built again.
+/// (v22 to v26 name the profiles of other images.)
+const FRAME_STARTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v27-elf-frame-starts";
 /// The name the PLT-alias profile had on the branch of PR #35 before it was
 /// merged with the ARM32 one, which also took v15. An index saved under it
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
 /// that build did not have.
 const UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-elf-plt-aliases";
+/// Of a stored index of an ELF image whose input the store no longer holds.
+const NO_INPUT_WARNING: &str = "the store no longer holds the input file, so it is not known \
+     whether this index was built with the import slots of Android's packed relocations";
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -319,6 +349,18 @@ pub struct FunctionIndexHeader {
     /// not reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_definitions: Option<String>,
+    /// The version of the reader of Android's older packed relocations
+    /// (`elf_aps2`) the import slots were read with; only for an ELF image
+    /// that declares such a table. An index of one without it lacks the
+    /// slots that table binds, and is built again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_aps2: Option<u32>,
+    /// Set from 0.2.5 on where no function starts behind a call that only
+    /// reads its own address (`analysis::only_reads_own_address`), for the
+    /// images of `analysis::knows_own_address_reads`. An index of such an
+    /// image without it is built again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_address_reads: bool,
 }
 
 /// Union sizes within the image's file-backed executable virtual mappings.
@@ -579,6 +621,30 @@ impl FunctionIndex {
                 plt_stub_symbol(name.name, name.kind, thunk).is_some()
             })
         })
+    }
+
+    /// Whether this index, at `path`, lists the file header of an ELF image
+    /// as a function (`discovery::elf_header`), as every build up to 0.2.4
+    /// did for a library without an entry point that maps its header with
+    /// its code. It is built again; an index the store holds no input for
+    /// keeps its rows.
+    fn lists_elf_header(&self, path: &Path) -> bool {
+        // Few indexes have such a row: one bit test per function.
+        self.header.format == "elf"
+            && (0..self.len())
+                .map(|ordinal| self.function(ordinal))
+                .filter(|function| function.has_evidence(evidence::RANGE_START))
+                .any(|function| {
+                    path.parent()
+                        .and_then(|directory| {
+                            crate::elf_relr::of_stored_input(
+                                directory,
+                                crate::discovery::elf_header::earlier_start,
+                            )
+                        })
+                        .flatten()
+                        == Some(function.address)
+                })
     }
 
     /// Ordinals of the names that start with `prefix`, by binary search.
@@ -1007,8 +1073,22 @@ fn profile_for_format(format: &str) -> &'static str {
     }
 }
 
-fn is_pe_i386(format: &str, architecture: &str) -> bool {
+pub(crate) fn is_pe_i386(format: &str, architecture: &str) -> bool {
     format == "pe" && architecture == "i386"
+}
+
+/// The index profile of an ELF image whose import stubs are named from 0.2.5
+/// on only (`analysis::has_later_elf_calls`): v24 or v25. Those of an RV64
+/// image had their names before.
+fn later_elf_profile(format: &str, architecture: &str) -> Option<&'static str> {
+    if !crate::analysis::has_later_elf_calls(format, architecture) {
+        return None;
+    }
+    match architecture {
+        "i386" => Some(I386_ELF_FUNCTION_INDEX_PROFILE),
+        crate::riscv::RV64_ARCHITECTURE => None,
+        _ => Some(POWER_ELF_FUNCTION_INDEX_PROFILE),
+    }
 }
 
 fn is_arm64_macho(format: &str, architecture: &str) -> bool {
@@ -1028,29 +1108,55 @@ fn is_macho64(header: &FunctionIndexHeader) -> bool {
 /// The index profile of an ELF image whose PLT stubs answer to their bare
 /// symbol: v19 for a linked ARM32 ELF, which also keeps v18's rules (its
 /// declared Thumb-only core is mode evidence, and a branch that leaves its
-/// function starts one), and v16 for every other architecture.
+/// function starts one), v24 or v25 for one of [`later_elf_profile`], and v16
+/// for every other architecture.
 fn plt_alias_profile(architecture: &str) -> &'static str {
-    if architecture == "arm" {
-        ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
-    } else {
-        ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    match architecture {
+        "arm" => ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+        _ => later_elf_profile("elf", architecture).unwrap_or(ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE),
     }
 }
 
 /// Whether an index of this profile was built with the bare-symbol names of
-/// its PLT stubs: v16 and v19. ARM32's v18 was not, so an ARM32 index under
-/// v18 whose stubs are named `<symbol>@plt` is built again, under v19. (A
-/// v17 index is built again whatever its stubs: `superseded_arm32_profile`.)
+/// its PLT stubs: v16, v23, v24, v25 and v27. ARM32's v22 was not, so an ARM32
+/// index under v22 whose stubs are named `<symbol>@plt` is built again, under
+/// v23. (An older one is built again whatever its stubs:
+/// `superseded_arm32_profile`.)
 fn is_plt_alias_profile(profile: &str) -> bool {
-    profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
-        || profile == ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    matches!(
+        profile,
+        ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | I386_ELF_FUNCTION_INDEX_PROFILE
+            | POWER_ELF_FUNCTION_INDEX_PROFILE
+            | FRAME_STARTS_FUNCTION_INDEX_PROFILE
+    )
+}
+
+/// An index of an ELF image of [`later_elf_profile`] built before its import
+/// stubs were named: v6 or v16.
+fn superseded_later_elf_index(header: &FunctionIndexHeader) -> bool {
+    later_elf_profile(&header.format, &header.architecture)
+        .is_some_and(|profile| header.profile != profile)
+}
+
+/// Whether an index of a MIPS or SPARC ELF image was built before v27.
+fn lacks_frame_starts(header: &FunctionIndexHeader) -> bool {
+    header.profile != FRAME_STARTS_FUNCTION_INDEX_PROFILE
+        && crate::discovery::searches_frame_starts(&header.format, &header.architecture)
 }
 
 /// The ARM32 ELF profiles an index is built again from: v15 and v17, which
-/// predate the branch starts of v18 and v19.
+/// predate the branch starts of v18 and v19, and those two, which predate
+/// the import stub names of v22 and v23.
 fn superseded_arm32_profile(profile: &str) -> bool {
-    profile == ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
-        || profile == ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    matches!(
+        profile,
+        ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    )
 }
 
 fn plt_stub_symbol(name: &str, kind: NameKind, thunk: bool) -> Option<&str> {
@@ -1086,7 +1192,10 @@ fn open(
         ) && ((header.profile == profile_for_format(&header.format)
             && !is_pe_i386(&header.format, &header.architecture))
             || (is_pe_i386(&header.format, &header.architecture)
-                && header.profile == PE_I386_FUNCTION_INDEX_PROFILE)
+                && matches!(
+                    header.profile.as_str(),
+                    PE_I386_FUNCTION_INDEX_PROFILE | PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE
+                ))
             || (header.format == "elf"
                 && header.architecture == "x86_64"
                 && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
@@ -1113,12 +1222,16 @@ fn open(
             || (header.format == "elf"
                 && header.architecture != "arm"
                 && header.profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
+            || later_elf_profile(&header.format, &header.architecture)
+                .is_some_and(|profile| header.profile == profile)
             || (header.format == "elf"
                 && header.architecture == "arm"
                 && header.profile == ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
                 && header.architecture == "arm"
                 && superseded_arm32_profile(&header.profile))
+            || (crate::discovery::searches_frame_starts(&header.format, &header.architecture)
+                && header.profile == FRAME_STARTS_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
                 && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)),
         "function index has another schema or profile"
@@ -1222,21 +1335,63 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             // Built from an ARM32 relocatable object as it is stored,
             // before such objects were laid out.
             Ok(index) if unlaid_arm32_object_index(&path, &index.header) => Stored::Absent,
+            // Likewise from a PlayStation Vita module as it is stored.
+            Ok(index) if unlaid_vita_index(&path, &index.header) => Stored::Absent,
             // Built by a build of PR #35 that named the alias profile v15.
             Ok(index) if index.header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE => {
                 Stored::Absent
             }
             // An ARM32 index built before direct branches that leave their
-            // function started one (v15, v17).
+            // function started one (v15, v17), or before import stubs were
+            // named (v18, v19).
             Ok(index) if superseded_arm32_profile(&index.header.profile) => Stored::Absent,
+            Ok(index) if superseded_later_elf_index(&index.header) => Stored::Absent,
+            // Built when the code behind `call $+5` was taken for a function.
+            Ok(index)
+                if !index.header.own_address_reads
+                    && crate::analysis::knows_own_address_reads(
+                        &index.header.format,
+                        &index.header.architecture,
+                    ) =>
+            {
+                Stored::Absent
+            }
+            // Built before functions of MIPS and SPARC programs were found by
+            // the instructions that open them (v6, v16).
+            Ok(index) if lacks_frame_starts(&index.header) => Stored::Absent,
+            // Built when the file header of an ELF image could be a function.
+            Ok(index) if index.lists_elf_header(&path) => Stored::Absent,
+            // A PE i386 index built before hot-patchable functions started
+            // at their first instruction (v13).
+            Ok(index) if index.header.profile == PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE => {
+                Stored::Absent
+            }
             // Built before ELF PLT stubs answered to their bare symbol (v15).
             Ok(index) if index.lacks_plt_stub_aliases() => Stored::Absent,
             // Built when the detail of a C++ name was its name-only
             // decoding (schema 1).
             Ok(index) if index.stored_with_name_only_details(root, &path) => Stored::Absent,
+            Ok(index) if lacks_large_pe_imports(root, binary_id, &index.header) => Stored::Absent,
             // Built before the user's function definitions last changed.
             Ok(index) if !definitions_current(root, binary_id, &index.header)? => Stored::Absent,
             Ok(mut index) => {
+                if index.header.format == "elf"
+                    && index.header.elf_aps2 != Some(crate::elf_aps2::VERSION)
+                {
+                    let declares = path
+                        .parent()
+                        .and_then(crate::elf_relr::stored_input_has_older_packing);
+                    match declares {
+                        Some(true) => return Ok(Stored::Absent),
+                        Some(false) => {}
+                        // The index can answer now, and says what it may
+                        // lack; it must be checked when the input is back.
+                        None => {
+                            index.unchecked_backing = true;
+                            index.header.warnings.push(NO_INPUT_WARNING.to_owned());
+                        }
+                    }
+                }
                 if index.header.profile == KERNEL_FUNCTION_INDEX_PROFILE {
                     // v20 did not distinguish split kernels. A detached
                     // index can answer now but must be checked on restore.
@@ -1366,6 +1521,40 @@ fn unlaid_arm32_object_index(path: &Path, header: &FunctionIndexHeader) -> bool 
         && crate::elf_rel::relocatable_architecture(&head) == Some("arm")
 }
 
+/// Built when an image with larger import tables than releases up to 0.2.4
+/// read had no import names (`store::large_pe_imports`). An index built
+/// since never has this warning for such an image: its tables are read, in
+/// part if need be.
+pub(crate) fn lacks_large_pe_imports(
+    root: &Path,
+    binary_id: &str,
+    header: &FunctionIndexHeader,
+) -> bool {
+    header.format == "pe"
+        && header
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("PE imports were not read: "))
+        && crate::store::large_pe_imports(root, binary_id)
+}
+
+/// As [`unlaid_arm32_object_index`], for an SCE ELF. Its own symbols can be
+/// in such an index.
+fn unlaid_vita_index(path: &Path, header: &FunctionIndexHeader) -> bool {
+    header.format == "elf"
+        && header.architecture == "arm"
+        && !header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("laid out by zword"))
+        && path.parent().is_some_and(|directory| {
+            matches!(
+                crate::vita::probe_file(&directory.join("input.bin")),
+                Ok(Some(_))
+            )
+        })
+}
+
 fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
     let Some(directory) = path
         .parent()
@@ -1408,6 +1597,9 @@ fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
             crate::cell_decode::CellIsa::for_elf_file(&directory.join("input.bin")).is_some()
                 || (header.architecture == "machine_21" && is_power_elf_file(&input))
         }
+        // An index built from a Wii U RPX/RPL as it is stored, before it
+        // was laid out.
+        crate::power::PPC32_ARCHITECTURE => crate::wiiu_rpx::is_rpx_file(&input),
         // An index built before PowerPC images were decoded.
         "machine_20" => is_power_elf_file(&input),
         // An index built before SPARC images were decoded.
@@ -1664,7 +1856,7 @@ pub(crate) fn pointer_data_ranges(root: &Path, snapshot: &Path, image: &Image) -
                         .map(|end| (section.address, end))
                 }));
             }
-            nav_format::Details::Elf(_) => {}
+            nav_format::Details::Elf(_) | nav_format::Details::Gba => {}
             nav_format::Details::Pe | nav_format::Details::Mach(_) => {
                 ranges.extend(layout.sections.iter().filter_map(|section| {
                     let start = section.address?;
@@ -1708,6 +1900,10 @@ impl<'a> CodeWindow<'a> {
             start: 0,
             bytes: Vec::new(),
         }
+    }
+
+    pub fn image(&self) -> &'a Image {
+        self.image
     }
 
     /// Up to `want` bytes at `address`. Shorter at the end of a mapping.
@@ -1772,7 +1968,7 @@ fn helper_signatures(
     }
 }
 
-/// The import slot an x86 or AArch64 thunk at `bytes` jumps through.
+/// The import slot an x86, ARM or RISC-V thunk at `bytes` jumps through.
 fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
     match isa {
         InstructionSet::X86 | InstructionSet::X86_32 => {
@@ -1855,14 +2051,11 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
         // A RISC-V PLT entry: `auipc t3, hi`, `ld t3, lo(t3)`,
         // `jalr t1, t3` (any link and base register accepted as long as the
         // three agree).
-        InstructionSet::Riscv(crate::riscv::Xlen::Rv64) => {
-            crate::riscv::plt_entry_slot(address, bytes)
-        }
-        InstructionSet::Arm32(_)
-        | InstructionSet::MipsI
+        InstructionSet::Riscv(xlen) => crate::riscv::plt_entry_slot(xlen, address, bytes),
+        InstructionSet::Arm32(_) => crate::arm32_plt::stub_slot(address, bytes),
+        InstructionSet::MipsI
         | InstructionSet::R5900
         | InstructionSet::Cell(_)
-        | InstructionSet::Riscv(_)
         | InstructionSet::Power(_)
         | InstructionSet::Sparc(_)
         | InstructionSet::Avr
@@ -2063,6 +2256,7 @@ fn build_index(
     let mut warnings: Vec<String> = Vec::new();
     // What decoding the C++ names of this index may cost in all.
     let mut name_work = symbols::NameWork::for_index();
+    let mut imports_partial = false;
     let mut functions: BTreeMap<u64, PendingFunction> = BTreeMap::new();
     let mut names: Vec<PendingName> = Vec::new();
     let candidates_truncated = discovery.candidates.len() >= discovery.limits.max_candidates;
@@ -2309,19 +2503,26 @@ fn build_index(
         };
         match imports {
             Ok(Some(imports)) => {
-                for (slot, target) in imports {
+                if let Some(reason) = imports.incomplete() {
+                    imports_partial = true;
+                    warnings.push(format!(
+                        "{}{reason}",
+                        crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX
+                    ));
+                }
+                for (slot, target) in imports.iter() {
                     let name = match (&target.name, target.ordinal) {
                         (Some(name), _) => bounded_name(&name.text),
                         (None, Some(ordinal)) => Some(format!("ordinal#{ordinal}")),
                         (None, None) => None,
                     };
                     let Some(name) = name else { continue };
-                    import_slots.entry(*slot).or_insert(names.len());
+                    import_slots.entry(slot).or_insert(names.len());
                     names.push(PendingName {
                         name,
                         detail: bounded_name(&target.library.text),
                         inferred_from: None,
-                        address: *slot,
+                        address: slot,
                         kind: NameKind::Import,
                     });
                 }
@@ -2421,6 +2622,46 @@ fn build_index(
         }
     }
 
+    // A slot of an ARM32 ELF image, or of one of `later_elf_profile`, is an
+    // import's where the loader's own tables say so: the image may have no
+    // sections, and a slot two rows write has no name.
+    let later_elf = later_elf_profile(&image.info.format, &image.info.architecture);
+    if arm || later_elf.is_some() {
+        if let Some(reason) = image.import_stubs_unread() {
+            imports_partial = true;
+            warnings.push(format!(
+                "{}{reason}",
+                crate::image::loader_slots::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+        import_slots.clear();
+        let mut listed: HashMap<u64, usize> = HashMap::new();
+        for (ordinal, row) in names.iter().enumerate() {
+            if row.kind == NameKind::Import {
+                listed.entry(row.address).or_insert(ordinal);
+            }
+        }
+        for (&slot, symbol) in image.loader_slots() {
+            let Some(name) = bounded_name(symbol) else {
+                continue;
+            };
+            let listed = listed
+                .get(&slot)
+                .copied()
+                .filter(|&ordinal| names[ordinal].name == name);
+            import_slots.insert(slot, listed.unwrap_or(names.len()));
+            if listed.is_none() {
+                names.push(PendingName {
+                    name,
+                    detail: None,
+                    inferred_from: None,
+                    address: slot,
+                    kind: NameKind::Import,
+                });
+            }
+        }
+    }
+
     // Names inferred from the code of functions no table names: a function
     // whose body is one jump through a named import slot, and a compiler
     // runtime helper recognized by its exact leading bytes.
@@ -2441,7 +2682,16 @@ fn build_index(
                 continue;
             }
             let bytes = window.get(address, MAX_HELPER_SIGNATURE_BYTES);
-            if let Some(slot) = thunk_slot(isa, address, bytes)
+            let slot = match isa {
+                InstructionSet::X86_32 if later_elf.is_some() => {
+                    crate::i386_plt::stub_slot(bytes, image.loader_got())
+                }
+                InstructionSet::Power(_) if later_elf.is_some() => {
+                    image.power_stubs().get(&address).copied()
+                }
+                _ => thunk_slot(isa, address, bytes),
+            };
+            if let Some(slot) = slot
                 && let Some(&import) = import_slots.get(&slot)
             {
                 function.evidence |= evidence::IMPORT_THUNK;
@@ -2803,6 +3053,7 @@ fn build_index(
         IndexStatus::Unsupported
     } else if discovery.status == DiscoveryStatus::Complete
         && !kernel_names_failed
+        && !imports_partial
         && invalid_split_starts == 0
         && !candidates_truncated
         && matches!(symbol_tables, "read" | "not_applicable")
@@ -2813,12 +3064,19 @@ fn build_index(
     };
     let header = FunctionIndexHeader {
         schema_version: FUNCTION_INDEX_SCHEMA_VERSION,
-        profile: if plt_aliased {
+        profile: if crate::discovery::searches_frame_starts(
+            &image.info.format,
+            &image.info.architecture,
+        ) {
+            FRAME_STARTS_FUNCTION_INDEX_PROFILE
+        } else if plt_aliased {
             plt_alias_profile(&image.info.architecture)
         } else if image.info.format == "elf" && image.info.architecture == "aarch64" {
             AARCH64_ELF_FUNCTION_INDEX_PROFILE
         } else if image.info.format == "elf" && image.info.architecture == "arm" {
             ARM32_ELF_FUNCTION_INDEX_PROFILE
+        } else if let Some(profile) = later_elf {
+            profile
         } else if is_pe_i386(&image.info.format, &image.info.architecture) {
             PE_I386_FUNCTION_INDEX_PROFILE
         } else if image.pe_x64_large_exception_directory() {
@@ -2866,6 +3124,12 @@ fn build_index(
         decoded_instructions: discovery.decoded_instructions,
         unexplored_bytes,
         user_definitions,
+        elf_aps2: (image.info.format == "elf" && crate::elf_relr::file_has_older_packing(snapshot))
+            .then_some(crate::elf_aps2::VERSION),
+        own_address_reads: crate::analysis::knows_own_address_reads(
+            &image.info.format,
+            &image.info.architecture,
+        ),
         discovery_scope: discovery.scope,
         extent_coverage: extent_coverage_unsupported
             .is_none()
@@ -2891,6 +3155,14 @@ fn build_index(
 #[cfg(test)]
 #[path = "../tests/kernel_fixture.rs"]
 mod kernel_fixture;
+
+#[cfg(test)]
+#[path = "../tests/common/i386_elf.rs"]
+pub(crate) mod i386_elf;
+
+#[cfg(test)]
+#[path = "../tests/common/cpu_clock.rs"]
+mod cpu_clock;
 
 #[cfg(test)]
 mod tests {
@@ -3241,6 +3513,52 @@ mod tests {
             KEXT_ID,
             va(KMOD_START),
         );
+    }
+
+    /// A MIPS or SPARC program without symbols lists the functions only a
+    /// register reaches, and an index built before that is built again.
+    #[test]
+    fn mips_and_sparc_indexes_have_the_functions_found_by_their_opening() {
+        use crate::discovery::frame_starts_tests::{mips, sparc64};
+
+        let programs = [
+            mips(&[0x03e0_0008, 0, 0x27bd_ffe0, 0xafbf_001c, 0x03e0_0008, 0]),
+            sparc64(&[
+                0x81c3_e008,
+                0x0100_0000,
+                0x9de3_bf50,
+                0x81c7_e008,
+                0x81e8_0000,
+            ]),
+        ];
+        for bytes in programs {
+            let (scratch, binary_id, index) = built("fnidx-frame-starts", &bytes);
+            assert_eq!(index.header.profile, FRAME_STARTS_FUNCTION_INDEX_PROFILE);
+            assert!(is_plt_alias_profile(&index.header.profile));
+            assert_eq!(index.len(), 2);
+            let found = index.at_entry(0x40_0008).unwrap();
+            assert!(found.has_evidence(evidence::PROLOGUE_PATTERN));
+            for old in [FUNCTION_INDEX_PROFILE, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE] {
+                publish_empty(&scratch.0, &index, old);
+                assert!(matches!(
+                    load(&scratch.0, &binary_id).unwrap(),
+                    Stored::Absent
+                ));
+                let again = build_stored(&scratch.0, &binary_id);
+                assert_eq!(again.index_id(), index.index_id());
+                assert!(matches!(
+                    load(&scratch.0, &binary_id).unwrap(),
+                    Stored::Ready(_)
+                ));
+            }
+        }
+        // No other image takes the profile.
+        for (format, architecture) in [("elf", "arm"), ("elf", "mips"), ("pe", "mips32le")] {
+            assert!(!crate::discovery::searches_frame_starts(
+                format,
+                architecture
+            ));
+        }
     }
 
     #[test]
@@ -3758,6 +4076,11 @@ mod tests {
     fn twenty_thousand_costly_names_are_indexed_within_a_fixed_bound_on_work() {
         use crate::classes::demangle::units_done;
         use symbols::NameWork;
+        // Of this thread alone, so that other tests and programs do not
+        // count. An unoptimized build takes 2.5 s for the longest of the
+        // loops it holds for, and 44 s for 200,000 of the refused names
+        // when nothing ends their work.
+        const CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
         // The name of the review: a conversion operator whose arguments
         // were read ahead 2^16 times (2.8 ms a name; 20,000 of them did
         // not finish in five minutes). And names that stay costly: one the
@@ -3781,11 +4104,20 @@ mod tests {
             for names in [20_000_u64, 200_000] {
                 let mut work = NameWork::for_index();
                 let before = units_done();
-                let started = std::time::Instant::now();
+                let (started, cpu) = (std::time::Instant::now(), cpu_clock::thread_cpu_time());
                 for _ in 0..names {
                     let _ = demangled(name, false, &mut work);
                 }
                 let done = units_done() - before;
+                // The time ends with the work. The reviewed name is cheap
+                // and always read, so ten times the names take ten times
+                // as long.
+                if costly || names == 20_000 {
+                    match cpu_clock::cpu_since(cpu) {
+                        Some(used) => assert!(used < CPU_LIMIT, "{names} names used {used:?}"),
+                        None => assert!(started.elapsed() < std::time::Duration::from_secs(60)),
+                    }
+                }
                 // Never more than the build's own units and the names'
                 // allowances, whatever the names are.
                 assert!(
@@ -3793,7 +4125,6 @@ mod tests {
                     "{name}: {done} units for {names} names"
                 );
                 assert_eq!(work.limited(), costly, "{name}");
-                assert!(started.elapsed() < std::time::Duration::from_secs(60));
                 spent.push(done);
             }
             if costly {
@@ -3818,6 +4149,50 @@ mod tests {
             let _ = work.decoder();
         }
         assert_eq!(work.left(), NameWork::INDEX + NameWork::INDEX_GRANTS);
+    }
+
+    /// A library that maps its file header with its code: the header is no
+    /// function, and an index that lists it is built again.
+    #[test]
+    fn an_index_that_lists_an_elf_header_is_built_again() {
+        use crate::discovery::elf_header::tests::{CODE, library};
+
+        let file = library(0, 0x40_0000, &CODE);
+        let (scratch, binary_id, index) = built("fnidx-elf-header", &file);
+        assert!(index.at_entry(0x40_0000).is_none());
+        assert!(index.at_entry(0x40_0080).is_some());
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Ready(_)
+        ));
+
+        // The same index with a row for the header, as 0.2.4 wrote it.
+        let mut rows = index.loaded.section(1).to_vec();
+        let mut row = rows[..FUNCTION_BYTES].to_vec();
+        row[..8].copy_from_slice(&0x40_0000_u64.to_le_bytes());
+        row[8..16].copy_from_slice(&0x40_0080_u64.to_le_bytes());
+        let flags = u32_at(&row, 20) & 0xff | evidence::RANGE_START << 8;
+        row[20..24].copy_from_slice(&flags.to_le_bytes());
+        rows.splice(..0, row);
+        let mut header = index.header.clone();
+        header.function_count += 1;
+        let header = serde_json::to_vec(&header).unwrap();
+        let sections = [
+            &header[..],
+            &rows,
+            index.loaded.section(2),
+            index.loaded.section(3),
+        ];
+        let loaded = nav_file::pack(MAGIC, &sections, MAX_INDEX_BYTES).unwrap();
+        let old = open(loaded, &binary_id, || None).unwrap();
+        assert_eq!(old.function(0).evidence(), ["executable_range_start"]);
+        publish(&scratch.0, &binary_id, old).unwrap();
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Absent
+        ));
+        let again = build_stored(&scratch.0, &binary_id);
+        assert_eq!(again.index_id(), index.index_id());
     }
 
     /// The same sections under the schema that stored name-only details.
@@ -4329,6 +4704,158 @@ mod tests {
         }
     }
 
+    /// An i386 ELF index names the import stubs, and has no function behind
+    /// a call that only reads its own address. One saved under v6 or v16 has
+    /// neither rule, and is built again, to the same index.
+    #[test]
+    fn i386_import_stubs_are_named_and_older_indexes_are_rebuilt() {
+        use i386_elf::{Linkage, Starts, stub_address};
+        const CODE: [i386_elf::Function; 2] = [
+            // call puts; ret
+            ("calls", &|code| {
+                code.call_import("puts").put(&[0xc3]);
+            }),
+            // call +0; pop ebx; ret
+            ("reads_itself", &|code| {
+                code.put(&[0xe8, 0, 0, 0, 0, 0x5b, 0xc3]);
+            }),
+        ];
+        for linkage in [Linkage::Fixed, Linkage::Independent] {
+            let bytes = i386_elf::image(linkage, false, Starts::Both, &CODE);
+            let (scratch, binary_id, index) = built("fnidx-i386-stubs", &bytes);
+            assert_eq!(index.header.profile, I386_ELF_FUNCTION_INDEX_PROFILE);
+            let stub = u64::from(stub_address(linkage, "puts"));
+            let thunk = |index: &FunctionIndex| {
+                let mut named = index.names_exact("puts").map(|name| index.name(name));
+                named.any(|name| name.kind == NameKind::ImportThunk && name.address == stub)
+            };
+            assert!(thunk(&index), "{linkage:?}");
+            let start = u64::from(i386_elf::addresses(linkage, &CODE)[1]);
+            let starts = |address: u64| {
+                (0..index.len()).any(|ordinal| index.function(ordinal).address == address)
+            };
+            assert!(starts(start) && !starts(start + 5), "{linkage:?}");
+            let snapshot = open_snapshot(&scratch.0, &binary_id).unwrap();
+            let image = Image::open(&snapshot).unwrap();
+            for older in [FUNCTION_INDEX_PROFILE, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE] {
+                let mut header = index.header.clone();
+                header.profile = older.to_owned();
+                let header = serde_json::to_vec(&header).unwrap();
+                let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+                let parts: [&[u8]; 4] = [&header, functions, names, text];
+                let loaded = nav_file::pack(MAGIC, &parts, MAX_INDEX_BYTES).unwrap();
+                let older = open(loaded, &binary_id, || None).unwrap();
+                publish(&scratch.0, &binary_id, older).unwrap();
+                let stored = || load(&scratch.0, &binary_id).unwrap();
+                assert!(matches!(stored(), Stored::Absent), "{linkage:?}");
+                let again = build(&scratch.0, &binary_id, &snapshot, &image).unwrap();
+                assert_eq!(again.index_id(), index.index_id());
+                let Stored::Ready(stored) = stored() else {
+                    panic!("{linkage:?}: the rebuilt index is reused");
+                };
+                assert!(thunk(&stored));
+            }
+        }
+    }
+
+    /// No function of an x86-64 ELF or PE index starts behind a call that
+    /// only reads its own address. An index saved before that was known does
+    /// not say so, and is built again, to the same index.
+    #[test]
+    fn x86_64_own_address_reads_start_no_function_and_older_indexes_are_rebuilt() {
+        let elf = &include_bytes!("../tests/fixtures/own_address/x86_64.elf")[..];
+        let pe = &include_bytes!("../tests/fixtures/own_address/x86_64.exe")[..];
+        for (bytes, starts, behind) in [
+            (elf, [0x40_1000, 0x40_1040], 5),
+            (pe, [0x1_4000_1000, 0x1_4000_1050], 9),
+        ] {
+            let (scratch, binary_id, index) = built("fnidx-own-address", bytes);
+            assert!(index.header.own_address_reads);
+            let listed = |address: u64| {
+                (0..index.len()).any(|ordinal| index.function(ordinal).address == address)
+            };
+            for start in starts {
+                assert!(listed(start) && !listed(start + behind), "0x{start:x}");
+            }
+            let mut header = index.header.clone();
+            header.own_address_reads = false;
+            let header = serde_json::to_vec(&header).unwrap();
+            assert!(!String::from_utf8_lossy(&header).contains("own_address_reads"));
+            let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+            let parts: [&[u8]; 4] = [&header, functions, names, text];
+            let loaded = nav_file::pack(MAGIC, &parts, MAX_INDEX_BYTES).unwrap();
+            let older = open(loaded, &binary_id, || None).unwrap();
+            publish(&scratch.0, &binary_id, older).unwrap();
+            let stored = || load(&scratch.0, &binary_id).unwrap();
+            assert!(matches!(stored(), Stored::Absent));
+            let snapshot = open_snapshot(&scratch.0, &binary_id).unwrap();
+            let image = Image::open(&snapshot).unwrap();
+            let again = build(&scratch.0, &binary_id, &snapshot, &image).unwrap();
+            assert_eq!(again.index_id(), index.index_id());
+            let Stored::Ready(stored) = stored() else {
+                panic!("the rebuilt index is reused");
+            };
+            assert_eq!(stored.index_id(), index.index_id());
+        }
+    }
+
+    /// The import slots of Android's older packed relocations are names of
+    /// the index. One stored before they were read is built again; without
+    /// the input it answers and says what it may lack.
+    #[test]
+    fn an_index_from_before_the_older_packing_is_rebuilt() {
+        let older = include_bytes!("../tests/fixtures/elf_relr/x86_64-lld-imports-older.so");
+        let plain = include_bytes!("../tests/fixtures/elf_relr/x86_64-lld-imports-plain.so");
+        for (bytes, has_table) in [(&older[..], true), (&plain[..], false)] {
+            let (scratch, binary_id, index) = built("fnidx-aps2", bytes);
+            assert_eq!(index.header.elf_aps2.is_some(), has_table);
+            // `counter` is bound by that table alone.
+            assert!(
+                index
+                    .names_exact("counter")
+                    .any(|ordinal| index.name(ordinal).kind == NameKind::Import)
+            );
+            let current = index.index_id().to_owned();
+            let mut header = index.header.clone();
+            header.elf_aps2 = None;
+            let header = serde_json::to_vec(&header).unwrap();
+            assert!(!String::from_utf8_lossy(&header).contains("elf_aps2"));
+            let sections = [1, 2, 3].map(|section| index.loaded.section(section).to_vec());
+            let [functions, names, text] = &sections;
+            let stored = || load(&scratch.0, &binary_id).unwrap();
+            let input = object_directory(&scratch.0, &binary_id, false)
+                .unwrap()
+                .join("input.bin");
+            let aside = scratch.0.join("aside");
+            let warned = |index: &FunctionIndex| {
+                index
+                    .header
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == NO_INPUT_WARNING)
+            };
+            std::fs::rename(&input, &aside).unwrap();
+            let Stored::Ready(detached) = stored() else {
+                panic!("the index of this build is found without its input");
+            };
+            // Only the marked index shows that it has those names.
+            assert_eq!(warned(&detached), !has_table);
+            assert_eq!(detached.unchecked_backing, !has_table);
+
+            let loaded =
+                nav_file::pack(MAGIC, &[&header, functions, names, text], MAX_INDEX_BYTES).unwrap();
+            let old = open(loaded, &binary_id, || None).unwrap();
+            publish(&scratch.0, &binary_id, old).unwrap();
+            let Stored::Ready(detached) = stored() else {
+                panic!("an old index answers without its input");
+            };
+            assert!(warned(&detached) && detached.unchecked_backing);
+            std::fs::rename(&aside, &input).unwrap();
+            assert_eq!(matches!(stored(), Stored::Absent), has_table);
+            assert_eq!(build_stored(&scratch.0, &binary_id).index_id(), current);
+        }
+    }
+
     /// PR #35: a PLT stub that discovery named `<symbol>@plt` also answers
     /// to `<symbol>`, as an import thunk, under profile v15. An index of such
     /// an image written under an earlier profile (0.2.0 wrote v6) is built
@@ -4449,10 +4976,11 @@ mod tests {
         assert_eq!(again.index_id(), index.index_id());
         assert_eq!(again.header.profile, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE);
 
-        // An ARM32 ELF with such stubs needs both rules: v19. ARM32's v18
-        // has the core and branch-start rules only, so a v18 index with
-        // such stubs is built again; v16 and v19 have the names. v15 and
-        // v17 predate the branch starts and are built again.
+        // An ARM32 ELF with such stubs needs both rules: v23. ARM32's v22
+        // lacks the alias rule, so a v22 index with such stubs is built
+        // again; v16 and v23 have the names. v15 and v17 predate the branch
+        // starts, v18 and v19 the import stub names: all four are built
+        // again.
         assert_eq!(
             plt_alias_profile("arm"),
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
@@ -4473,6 +5001,8 @@ mod tests {
         for profile in [
             ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
         ] {
             assert!(superseded_arm32_profile(profile), "{profile}");
         }
@@ -4488,8 +5018,12 @@ mod tests {
             ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             LARGE_PE_X64_FUNCTION_INDEX_PROFILE,
+            I386_ELF_FUNCTION_INDEX_PROFILE,
+            FRAME_STARTS_FUNCTION_INDEX_PROFILE,
         ];
         for (i, a) in profiles.iter().enumerate() {
             assert!(profiles[i + 1..].iter().all(|b| a != b), "{a}");

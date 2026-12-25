@@ -55,6 +55,10 @@ pub enum ArtifactKind {
     Elf,
     Pe,
     PsxExe,
+    /// A flat Game Boy Advance cartridge image (`gba`).
+    Gba,
+    /// A PlayStation Vita SELF (`eboot.bin`, `.self`, `.suprx`, `.skprx`).
+    VitaSelf,
     PsTim,
     PsVag,
     Xbe,
@@ -202,8 +206,13 @@ pub struct ArtifactInfo {
     pub iso9660: Option<DiscPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xdvdfs: Option<xdvdfs::DiscPage>,
+    /// A PlayStation Vita SELF or SCE ELF module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vita: Option<crate::vita::inspect::Page>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xbe: Option<XbePage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gba: Option<Box<crate::gba::GbaReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r5900_elf: Option<R5900ElfPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,6 +240,9 @@ pub struct ArtifactInfo {
     /// How a relocatable object (ELF `ET_REL`, COFF object) is analyzed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocatable: Option<RelocatableNote>,
+    /// Headers and tables of a Wii U executable or library.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiiu_rpx: Option<crate::wiiu_rpx::RpxInfo>,
     /// Set for a resource-only PE image (such as a `.mui` file): it has no
     /// code to analyse, and the message names the resources command.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -657,7 +669,14 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
     let mut head = [0_u8; 36];
     let n = file.read(&mut head)?;
     let bytes = &head[..n];
-    let kind = if bytes.starts_with(b"\x7fELF") {
+    // Before the signatures of two bytes: the first word of a ROM is a
+    // branch, whose displacement may spell one.
+    let gba = bytes.get(3) == Some(&crate::gba::ENTRY_OPCODE)
+        && crate::gba::probe(file, length)?.is_some();
+    file.seek(SeekFrom::Start(n as u64))?;
+    let kind = if gba {
+        ArtifactKind::Gba
+    } else if bytes.starts_with(b"\x7fELF") {
         ArtifactKind::Elf
     } else if bytes.starts_with(b"MZ") {
         use crate::pe_header::legacy::{self, LegacyFormat};
@@ -669,6 +688,8 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
         }
     } else if bytes.starts_with(psx::MAGIC) {
         ArtifactKind::PsxExe
+    } else if crate::vita::probe(bytes) == Some(crate::vita::Kind::SelfFile) {
+        ArtifactKind::VitaSelf
     } else if bytes.starts_with(xbe::MAGIC) {
         ArtifactKind::Xbe
     } else if bytes.starts_with(b"\0asm") {
@@ -926,11 +947,18 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         None
     };
     let mut xbe = None;
+    let mut gba = None;
     let mut r5900_elf = None;
     let mut ps3_ppu_elf = None;
     let mut ps3_spu_elf = None;
     let mut pe_hybrid = None;
     let image = match kind {
+        ArtifactKind::Gba => {
+            let header = crate::gba::probe(&mut file, file_len)?
+                .context("the GBA ROM header changed during inspection")?;
+            gba = Some(Box::new(crate::gba::report(&mut file, header, file_len)?));
+            Some(crate::gba::image_info(file_len))
+        }
         ArtifactKind::Xbe => {
             let mut file = File::open(path)?;
             match xbe::parse(&mut file, metadata.len()) {
@@ -1163,6 +1191,31 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         None
     };
     let relocatable = relocatable_note(path, kind)?;
+    let vita = if matches!(kind, ArtifactKind::VitaSelf | ArtifactKind::Elf) {
+        crate::vita::inspect::inspect(path, offset, limit)?
+    } else {
+        None
+    };
+    // The entry field of an SCE ELF locates the module information; it is not
+    // a code address.
+    let image = image.map(|mut image| {
+        image.entry = image.entry.filter(|_| vita.is_none());
+        image
+    });
+    // Whether the segments of an SCE ELF can be read as those of a plain ELF
+    // says nothing: a module is analyzed through its laid-out image.
+    if let Some(page) = &vita {
+        image_status = page.reason.as_ref().map(|reason| ImageUnavailable {
+            status: page.status,
+            reason: reason.clone(),
+        });
+    }
+    let wiiu_rpx = if kind == ArtifactKind::Elf {
+        let mut file = File::open(path)?;
+        crate::wiiu_rpx::inspect(&mut file, metadata.len())?
+    } else {
+        None
+    };
     let legacy_executable = match kind {
         ArtifactKind::Ne | ArtifactKind::Le | ArtifactKind::Lx => {
             let mut file = File::open(path)?;
@@ -1222,7 +1275,9 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         apfs,
         iso9660,
         xdvdfs,
+        vita,
         xbe,
+        gba,
         r5900_elf,
         ps3_ppu_elf,
         ps3_spu_elf,
@@ -1235,6 +1290,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         clr,
         ar_archive,
         relocatable,
+        wiiu_rpx,
         resource_only: (kind == ArtifactKind::Pe
             && crate::pe_resources::code_presence(path)
                 == Some(crate::pe_resources::CodePresence::ResourceOnly))
@@ -2359,7 +2415,7 @@ pub(crate) fn persist_generated<T>(
             temporary_pin.verify()?;
             crate::windows_path_trust::windows_profile::verify_private_file(&file)?;
         }
-        match fs::hard_link(&temporary, &final_path) {
+        match crate::store::publish_new(&temporary, &final_path) {
             Ok(()) => verify_published_inode(&file, &final_path, size, &sha256),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 verify_materialized_after_publish(&final_path, size, &sha256)

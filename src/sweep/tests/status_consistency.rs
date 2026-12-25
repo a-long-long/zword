@@ -29,6 +29,16 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         assert!(semantic_profile_of(Some(&fresh)).has_ssa_provenance());
         let listed = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert_eq!(listed[0], fresh);
+        // Bit 60 heads every list here, over bit 99 where the key has it,
+        // with one key for each CPU whose plans take the name.
+        let outputs = outputs_025_cpus(name).len();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|key| key.semantic_profile & (1 << 60) != 0)
+                .count(),
+            outputs
+        );
         // Bit 99 heads the lists of the ARM32 ELF and ELF AArch64 keys and
         // no other.
         let returned = semantic_profile_of(Some(&fresh)).has_explicit_returns();
@@ -45,18 +55,22 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
                 .iter()
                 .filter(|key| key.semantic_profile & (1 << 99) != 0)
                 .count(),
-            usize::from(returned)
+            if returned { 1 + outputs } else { 0 }
         );
         let all = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
         assert_eq!(current_rendering(all[0].clone()), fresh);
-        // The list of the key that takes bit 98 comes back below that
-        // key, which was checked; any other list comes back whole, and its
-        // bit 99 key, where it has one, is checked here.
+        // The list comes back below its bit 60 keys, but for the ARM32 ELF
+        // one, and below the key that takes bit 98: those were checked. The
+        // bit 99 key, where there is one, is checked here.
         let all = if name == ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE {
-            assert_eq!(all[..], listed[1..]);
+            assert_eq!(all[..], listed[outputs + 1..]);
             &all[..]
         } else {
-            assert_eq!(all, listed);
+            if name == ARM32_ELF_CORE_SWEEP_PROFILE {
+                assert_eq!(all, listed);
+            } else {
+                assert_eq!(all[..], listed[outputs..]);
+            }
             if returned {
                 check_explicit_return_prefix(&all)
             } else {
@@ -76,9 +90,12 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         } else {
             assert_eq!(all[0], expected);
             if returned {
-                assert_eq!(fresh, with_explicit_returns(expected.clone()));
+                assert_eq!(
+                    fresh,
+                    with_outputs_025(with_explicit_returns(expected.clone()))
+                );
             } else {
-                assert_eq!(fresh, expected);
+                assert_eq!(fresh, with_outputs_025(expected.clone()));
             }
             all
         };
@@ -109,6 +126,7 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         (Other, MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE),
         (Other, RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE),
         (Other, RAW_ARM32_INDIRECT_SWEEP_PROFILE),
+        (Other, GBA_SWEEP_PROFILE),
         (
             SnapshotCpu::FilesetX1,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
@@ -172,14 +190,20 @@ fn detached_pe_x64_plans_keep_leaf_pins_without_the_call_layer() -> Result<()> {
     let old = prepare_prior(&fixture, prior)?;
     assert_eq!(detached()?.sweep_id, old.sweep_id);
     let before = read(&old)?;
+    // An older plan keeps the pin from before the analyzer of call cycles.
+    assert_eq!(
+        before.0,
+        "a4caf157ecaaa680d4abbee1d89808009c2afacbe4658d996a7f5f8ccd486ea3"
+    );
     assert_eq!(before.2 & STATUS, 0);
     let fresh = fixture.prepare();
     assert_ne!(old.sweep_id, fresh.sweep_id);
     assert_eq!(detached()?.sweep_id, fresh.sweep_id);
     let after = read(&fresh)?;
-    assert_eq!(after.0, before.0);
+    fixture.assert_only_the_analyzer_differs(entry, &before.0, &after.0)?;
     assert_ne!(after.1, before.1);
-    assert_eq!(after.2, before.2 | STATUS);
+    // Bit 60 stands over the status bit.
+    assert_eq!(after.2, before.2 | STATUS | (1 << 60));
     assert_eq!(read(&old)?, before);
     Ok(())
 }
@@ -235,6 +259,9 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
     assert_eq!(marked, frames_thumb_calls_key());
     // And the explicit returns of bit 99 over those.
     let marked = with_explicit_returns(marked);
+    assert_eq!(marked, returns_thumb_calls_key());
+    // And the 0.2.5 outputs of bit 60 over those.
+    let marked = with_outputs_025(marked);
     assert_eq!(marked, thumb_calls_key());
     let fresh = fixture.prepare();
     assert_eq!(fresh.candidate_count, 3);
@@ -292,18 +319,30 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
             let after = run(&fresh)?;
             (run(&old)?, after)
         };
-        assert_eq!(before.0, after.0);
+        fixture.assert_only_the_analyzer_differs(0x1000, &before.0, &after.0)?;
         assert_ne!(before.1, after.1);
         assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
         let stored = |pin| decomp_store::stored_semantic_profile(root, id, 0x1000, pin);
         let status = run(&status_plan)?;
-        assert_eq!(status.0, after.0);
+        assert_eq!(status.0, before.0);
+        // An older plan keeps the pin from before the analyzer of call cycles.
+        assert_eq!(
+            before.0,
+            "0d25743e8fb943733616e9f080b4af33f93358910ed84401cd885bf08e230733"
+        );
         assert_ne!(status.1, before.1);
         assert_ne!(status.1, after.1);
         assert_eq!(stored(&before.1)? ^ stored(&status.1)?, STATUS);
         assert_eq!(
             stored(&status.1)? ^ stored(&after.1)?,
-            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 96)
+                | (1 << 98)
+                | (1 << 106)
+                | (1 << 107)
+                | (1 << 108)
         );
         assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
         let read = |pin: &str, doc| -> Result<_> {
@@ -320,17 +359,33 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
             Ok(STANDARD.decode(page.data_base64)?)
         };
         assert_eq!(read(&status.1, Ir)?, read(&after.1, Ir)?);
-        assert_eq!(read(&status.1, Ssa)?, read(&after.1, Ssa)?);
+        // The outputs of bit 60 have a value of their own for the result.
+        let counted = |pin| -> Result<_> {
+            let ssa = String::from_utf8(read(pin, Ssa)?)?;
+            assert!(ssa.contains(r#""values":8,"#) || ssa.contains(r#""values":9,"#));
+            Ok(ssa.replacen(r#""values":9,"#, r#""values":8,"#, 1))
+        };
+        assert_eq!(counted(&status.1)?, counted(&after.1)?);
         assert_eq!(read(&before.1, Ir)?, read(&after.1, Ir)?);
         let previous = String::from_utf8(read(&before.1, Ssa)?)?;
         let expected = previous.replacen(r#""status":"complete""#, r#""status":"partial""#, 1);
         assert_ne!(previous, expected);
-        assert_eq!(read(&after.1, Ssa)?, expected.as_bytes());
-        let text = |pin| decomp_store::read_decompilation_page(root, id, 0x1000, pin, 0, 128);
+        assert_eq!(counted(&after.1)?, expected);
+        // From bit 60 on the upper half of XMM1, which the conversion keeps
+        // and nothing reads, is no entry value; the tokens behind it move.
+        let text = |pin: &str| -> Result<_> {
+            let mut page = decomp_store::read_decompilation_page(root, id, 0x1000, pin, 0, 128)?;
+            let line = page.lines[1].text.replace("xmm1=xmm1", "xmm1=0");
+            assert_eq!(line != page.lines[1].text, pin != after.1);
+            page.lines[1].text = line;
+            page.lines[1].tokens = Default::default();
+            Ok(page)
+        };
         let mut old_text = text(&before.1)?;
         let new_text = text(&after.1)?;
         let mut intermediate = text(&status.1)?;
         intermediate.artifact.artifact_id.clone_from(&after.1);
+        intermediate.artifact.graph_artifact_id.clone_from(&after.0);
         assert_eq!(
             serde_json::to_value(intermediate)?,
             serde_json::to_value(&new_text)?
@@ -338,6 +393,7 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
         assert_eq!(old_text.next_offset, None);
         assert_eq!(old_text.artifact.ssa_status, crate::ssa::SsaStatus::Partial);
         old_text.artifact.artifact_id = after.1;
+        old_text.artifact.graph_artifact_id = after.0;
         assert_eq!(
             serde_json::to_value(old_text)?,
             serde_json::to_value(new_text)?

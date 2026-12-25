@@ -37,6 +37,13 @@
 use super::*;
 use crate::decompile::inferred_types::{Decl, Step};
 
+/// One operand of an operation with two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
 /// The C type of a printed expression, as far as the layer needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CTy {
@@ -1002,6 +1009,7 @@ impl Printer<'_> {
         let passed = self.calls.calls.iter().any(|call| {
             call.args.iter().any(|arg| arg.value == id)
                 || call.carried.is_some_and(|arg| arg.value == id)
+                || call.inputs.iter().any(|arg| arg.value == id)
         });
         read && !passed
     }
@@ -1293,19 +1301,27 @@ impl Printer<'_> {
             return false;
         }
         let whole = |side: ValueId| self.printed_type(side, false) == CTy::U(bits);
-        let dropped = match (self.widened(left.0, bits), self.widened(right.0, bits)) {
+        // One side only: `x * x` has the same operand on both, and without a
+        // cast C computes it in the narrower type. Text from before 0.2.5 has
+        // none there.
+        let both = !self.outputs_025 && left.0 == right.0;
+        let (dropped, inner) = match (self.widened(left.0, bits), self.widened(right.0, bits)) {
             (Some(inner), _) if whole(right.0) && !self.pointer_expression(right.0) => {
-                (left.0, inner)
+                (Side::Left, inner)
             }
             (_, Some(inner)) if whole(left.0) && !self.pointer_expression(left.0) => {
-                (right.0, inner)
+                (Side::Right, inner)
             }
             _ => return false,
         };
         let value = self.function.value(id);
-        let side = |this: &mut Self, line: &mut Line, (operand, min): (ValueId, u8)| {
-            if operand == dropped.0 {
-                let (inner, signed) = dropped.1;
+        let side = |this: &mut Self, line: &mut Line, at: Side| {
+            let (operand, min) = match at {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            if at == dropped || both {
+                let (inner, signed) = inner;
                 this.cite(line, operand);
                 if let Some((into, _)) = this.zero_insert(operand).filter(|_| this.casts()) {
                     this.cite(line, into);
@@ -1325,11 +1341,11 @@ impl Printer<'_> {
                 this.operand(line, operand, min);
             }
         };
-        side(self, line, left);
+        side(self, line, Side::Left);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
-        side(self, line, right);
+        side(self, line, Side::Right);
         true
     }
 

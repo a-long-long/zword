@@ -158,9 +158,15 @@ For a clear ARMv7 Mach-O, an `armv7_macho_entry` record identifies the observed 
 
 For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` page their respective tables with original file offsets. An export that is not a forwarder also gives its virtual address, `target_address`. For an ARM64X, ARM64EC or x86 CHPE hybrid image, `inspect` includes a `pe_hybrid` section containing the code map with each range's architecture (ARM64, ARM64EC, x64, x86) and file offset, the entry-point ranges, redirections, auxiliary IATs, the extra x64 runtime functions and the x64 view that the ARM64X dynamic relocations describe, with `partial_reasons` for rows that do not check. Sweeps of ARM64X images from profile v121, `analyze`, `decompile` and `instructions-at` decode each range with its own instruction set and label candidates with `code_architecture`. Delay imports include both the encoded lookup and address table values. Exports include aliases and forwarder strings. The managed `cil-control-flow` command pages transfers and target validation for one method.
 
+For PlayStation Vita SELF and SCE ELF files, `inspect` reports a `vita` object: headers, segments, relocations, and a page of imports and exports by library and NID. See [PlayStation Vita modules](playstation-vita.md).
+
 For 16-bit NE images (Windows 3.x and OS/2 1.x), `inspect` reports the NE layout and the segment table. The module goes through the native pipeline with architecture `x86_16`: the entry point and segment offsets linearize to `(segment << 16) | offset` addresses, which `decompile` and the sweep commands accept. Far calls and jumps whose far pointer a relocation record patches go to the internal target, or name the import like a PE import (`KERNEL_ordinal_91`) with an `NE import` provenance comment. `xrefs` lists relocation-patched internal far pointers as data references. LE and LX stay unsupported. The [16-bit NE notes](ne-16bit.md) describe the addressing, the lifting rules and what stays unsupported.
 
 Use `apfs-directory` to page catalog entries from the selected live APFS checkpoint. Pass a regular file's inode to `apfs-file-extents` to page verified catalog mappings or to `materialize-apfs-file` to stream its data fork to a content-addressed child. Extraction supports empty files and ordinary fragmented files up to 64 MiB. Encrypted, compressed, sparse, and shared forks have explicit unsupported states.
+
+### Wii U executables and libraries
+
+For Wii U executables and libraries (`.rpx`, `.rpl`), `inspect` reports `wiiu_rpx`: the module kind, FILEINFO fields, import modules and export count. Every analysis command takes the file and reads the image Zword lays out from it; file offsets then count in that image, which `file_offset_base: "wiiu_rpx_layout"` says. See [Wii U](wiiu.md) for what is applied, synthesized and missing.
 
 ### Mach-O fileset members
 
@@ -181,6 +187,7 @@ zword firmware inspect <flash.bin> --arch cortex-m --base <address>
 zword firmware select <flash.bin> --arch cortex-m --base <address> [--store DIR]
 zword firmware select <image.bin> --arch m68k|m68020 --base <address> [--entry <address>]... [--vectors] [--abi none|gcc] [--store DIR]
 zword firmware select <megadrive.bin> [--abi none|gcc] [--store DIR]
+zword firmware select <game.gba> [--arch gba] [--base 0x2000000] [--map ROM:RAM:SIZE]... [--entry <address>[:arm|:thumb]]... [--store DIR]
 zword apple <path> <operation> [--member NAME] [--aea-key KEY] [--aea-private-key PEM] ...
 ```
 
@@ -214,6 +221,13 @@ arguments, result in D0, D2-D7 and A2-A6 preserved); the default, `none`,
 assumes nothing and names every value a function leaves outside D0. See
 [Motorola 68000 family](m68k.md) for what is supported.
 
+A Game Boy Advance ROM opens directly with `inspect`, `decompile` and the sweep
+commands. Use `firmware select` to map code the program copies to work RAM
+(`--map`), to name code the sweep does not find (`--entry`), to map a multiboot
+program at 0x02000000 (`--base`), or to open a file whose header is not
+recognized (`--arch gba`). See
+[Game Boy Advance ROMs](gba.md).
+
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
 
 ## One-call questions
@@ -234,7 +248,7 @@ zword prepare <path-or-id> [--wait] [--no-strings]
 
 The seven question commands print a brief answer by default: the whole answer, its `status`, `partial` (the incomplete sources of a partial answer), `inferred` (the keys whose content is inferred), and `binary_id` when the target was a path. `--detail full` prints the same answer with its provenance: index summaries and IDs, artifact pins, coverage, function extents and evidence, every call or string site, the `input` record of a path, and the notes. Every key of a brief answer has the same value in the full answer. `decompile --text` prints the pseudocode alone either way. The CLI also offers [C export](#export-one-native-function-as-c). See [brief and full answers](agent-workflow.md#brief-and-full-answers).
 
-On a linked i386 ELF, `zword decompile sample.elf probe --text` can show `uint32_t stack_4` for the word four bytes above ESP at entry. If you saved a prototype, zword withholds it because the words may not correspond to its parameters, even when the counts match. The JSON reply for the page containing the header then reports `status: "partial"` and gives the reason in `types.signature.withheld`. Use `--no-types` to see the underlying decompilation.
+On a linked i386 ELF, `zword decompile sample.elf probe --text` can show `uint32_t stack_4` for the word four bytes above ESP at entry. If you saved a prototype, zword withholds it because the words may not correspond to its parameters, even when the counts match. A prototype from the file's DWARF is shown when the words match its parameters (see [the agent workflow](agent-workflow.md#types-and-debug-info)), and withheld otherwise. The JSON reply for the page containing the header then reports `status: "partial"` and gives the reason in `types.signature.withheld`. Use `--no-types` to see the underlying decompilation.
 
 Each command prepares what it needs inside the call: a function index from discovery and the image's name tables, a quick reference index from one linear decode of the indexed functions, and a string index. Preparation checks `--budget-ms` (default 2000) between stages; a stage already started can finish after the budget, so this is not a strict wall-clock deadline. A result with `status: "preparing"` carries a progress fraction and is continued by running the same command again. `decompile` returns the whole function, and pages only when it exceeds `--max-bytes`. Function starts found by decoding, extents without a declared size, and reference rows are inferred, and results say which is which. The MCP tools `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees`, and `find_string` are the same operations. On a kernelcache, `--kext BUNDLE_ID` answers for one kext; on a dyld shared cache path, `--image` answers for one cached image by index, install name or basename (the two cannot be combined). See [the agent workflow](agent-workflow.md#one-call-tools).
 
@@ -252,6 +266,8 @@ In a full answer to a call that named a path, `input.imported` is `true` when th
 `zword sweep-run <binary-id> <sweep-id> --all [--workers N] [--time-budget S] [--candidate-deadline-ms N]` runs a prepared sweep to completion in one process and can be interrupted and resumed. The MCP server runs the same sweep as a background job with `start_sweep`, `sweep_job_status`, and `cancel_sweep`.
 
 `sweep-export` prepares or resumes the native sweep and exports its saved pseudocode through the same verified store readers used by MCP. The destination must be a new path in an existing directory on a filesystem with hard-link support. The TSV has no header. Each row contains the hexadecimal candidate address, sweep result status, standard base64 of the UTF-8 pseudocode, and a JSON object with artifact pins and any text metadata. A row with no pseudocode has an empty third field. The command prints a JSON summary with the sweep ID, discovery and result counts, and the number of rows exported. Unsupported or failed discovery and interrupted runs that leave pending work have `exported: null`. Retry with the same store and discovery options to resume.
+
+The first `sweep-export` of a binary writes the rows while the sweep runs. It cannot always do that to the end, for example when an earlier run stored part of the results, or when more rows are finished than it may keep back while one before them is still analyzed. It then writes the file from the store after the sweep. Standard error has a line for that, `{"event":"export_from_store","reason":"…","candidate_count":N}`, and about once a second a line `{"event":"export_progress","written":N,"candidate_count":N,"elapsed_ms":N}`. A later export of a finished sweep prints the progress lines as well. The rows are the same either way.
 
 For AArch64 register-width evidence, read the pinned decompilation's `ir` document with `read-semantic-document` or the MCP tool `read_semantic_document`. Base64-decode each `data_base64` page, concatenate bytes in order using `next_offset`, then parse the JSON. For a simple local witness, look for an exact `write` to the register slice `{"root":"x0","low_bit":0,"bits":32}` with `zero_extend_upper:true` immediately before an exact `register_return` in the same block. The instruction records include the original addresses and bytes. That write clears X0 bits 63–32 at the observed return. A write to the 64-bit slice supplies no such witness by itself.
 
@@ -276,6 +292,7 @@ Select a function by name or address, the image entry with `--entry`, or a PE ex
 - Check the exit code before using redirected output. Exit 0 can still mean partial analysis. Read both `status` and `analysis_status` in the [opening comment](pseudocode-semantics.md#c-export). To inspect unresolved effects, pass `binary_id`, `address` and `decompilation.artifact_id` from the full JSON reply to `zword read-decompilation-diagnostics`.
 - If `types.pointer_steps.unresolved` in the full JSON reply lists any steps, export stops. C scales pointer offsets by element size, so a step left in bytes could change the address. Try `--emit-c --no-types` to export the underlying text without applied types.
 - Keep each export in a separate C file. The header can define macros for [inferred addresses](pseudocode-semantics.md#c-export) such as `&g_3000`. The macros remain in effect after the function. They supply no storage or relocation information.
+- A register that a call reads beside its arguments, `f(x0, x8=v1)`, is written as a comment, `f(x0 /* x8 = v1 */)`. C cannot pass it, so the call in the exported file lacks it.
 - Warnings and errors go to stderr. On `preparing`, repeat the command or increase `--budget-ms`. The exporter checks for truncated text, unsupported syntax and failed or unsupported analysis before writing any C. A write error can leave a partial file.
 
 Treat the output as untrusted text. Keep it out of automatic builds. It may fail to compile on its own or behave differently from the original program.

@@ -536,3 +536,27 @@ mod aarch64_structures;
 mod i386_abi;
 
 mod limits;
+
+/// A run applies the packed relative relocations, and a table it cannot
+/// read whole is named beside the result.
+#[test]
+fn packed_relocations_are_applied_or_reported() {
+    use crate::elf_relr::tests::{CODE as ENTRY, DATA as SLOTS, Elf};
+
+    // mov rax, [rip + 0xff9] (the word at 0x2000); ret
+    let code = u64::from_le_bytes([0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, 0xc3]);
+    for (table, note) in [
+        (vec![SLOTS], false),
+        (vec![SLOTS, SLOTS + 8, SLOTS + 8], true),
+    ] {
+        let elf = Elf::packed(&table).word(ENTRY, code).word(SLOTS, 0x1010);
+        let fixture = open("emu-relr", &elf.bytes());
+        let (status, body) = go(&fixture, &request(ENTRY, &[]));
+        assert_eq!(status, "complete", "{body:?}");
+        assert_eq!(body["return"]["rax"], "0x1010");
+        let text = serde_json::to_string(&body).unwrap();
+        let reported = text.contains("not all relative relocations are applied");
+        assert_eq!(reported, note, "{text}");
+        assert!(!text.contains("only the first"), "{text}");
+    }
+}

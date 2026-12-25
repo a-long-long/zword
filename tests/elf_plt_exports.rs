@@ -11,6 +11,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -27,7 +31,7 @@ fn zword(scratch: &fixtures::Scratch, arguments: &[&str]) -> String {
         .args(arguments)
         .arg("--store")
         .arg(scratch.0.join("store"))
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),
@@ -41,6 +45,57 @@ fn answer(scratch: &fixtures::Scratch, command: &str, file: &str, subject: &str)
     let path = fixture(file);
     let answer = zword(scratch, &[command, path.to_str().unwrap(), subject]);
     serde_json::from_str(&answer).expect("JSON output")
+}
+
+/// A call through the PLT takes what the declaration of the library's own
+/// function says. A declaration with the name of an import says nothing about
+/// the import.
+#[test]
+fn a_plt_call_is_compared_with_the_declaration_of_the_librarys_own_function() {
+    for file in FILES {
+        let scratch = fixtures::Scratch::new(&format!("plt-declared-{file}"));
+        let path = fixture(file);
+        let path = path.to_str().unwrap();
+        let address = |name: &str| answer(&scratch, "decompile", file, name)["address"].clone();
+        let declare = |name: &str, declaration: &str| {
+            let address = address(name);
+            let address = address.as_str().unwrap();
+            let apply = ["types-apply", path, "--address", address];
+            let applied = zword(
+                &scratch,
+                &[&apply[..], &["--signature", declaration]].concat(),
+            );
+            let applied: Value = serde_json::from_str(&applied).expect("JSON output");
+            assert_eq!(applied["stored"], true, "{file}: {applied}");
+        };
+        let caller = |status: &str| {
+            let reply = answer(&scratch, "decompile", file, "obj_new");
+            assert_eq!(reply["status"], status, "{file}: {reply}");
+            reply["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let inferred = " obj_release(v1) /* arguments inferred */;";
+        assert!(caller("complete").contains(inferred), "{file}");
+
+        declare("obj_release", "void obj_release(void *o)");
+        let text = caller("complete");
+        assert!(text.contains(" obj_release(v1);"), "{file}:\n{text}");
+
+        // The code ends in a jump to `free`, which could read `why`.
+        declare("obj_release", "void obj_release(void *o, long why)");
+        let text = caller("partial");
+        assert!(text.contains(inferred), "{file}:\n{text}");
+
+        declare("obj_release", "void obj_release(void)");
+        let text = caller("complete");
+        assert!(text.contains(" obj_release();"), "{file}:\n{text}");
+
+        let strdup = |text: &str| {
+            let line = text.lines().find(|line| line.contains("strdup("));
+            line.unwrap().to_owned()
+        };
+        declare("obj_rename", "void strdup(void)");
+        assert_eq!(strdup(&caller("complete")), strdup(&text), "{file}");
+    }
 }
 
 /// The call prints under the symbol's name, like the imports beside it, and
@@ -61,7 +116,11 @@ fn a_plt_call_of_the_librarys_own_export_is_named() {
         // The tail jump of obj_rename goes through the same stub.
         let obj_rename = answer(&scratch, "decompile", file, "obj_rename");
         let text = obj_rename["pseudocode"].as_str().expect("pseudocode");
-        assert!(text.contains("return obj_release("), "{file}:\n{text}");
+        assert!(text.contains("void obj_rename("), "{file}:\n{text}");
+        assert!(
+            text.contains("obj_release(") && text.contains("/* tail call */"),
+            "{file}:\n{text}"
+        );
         assert!(!text.contains("sub_"), "{file}:\n{text}");
 
         let definition = answer(&scratch, "decompile", file, "obj_release")["address"]

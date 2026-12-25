@@ -7,6 +7,10 @@
 //! file, report the image's address mapping, and refuse to analyse a cache
 //! file that changed or moved after selection.
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "dyld_builder/mod.rs"]
 mod dyld_builder;
 
@@ -56,7 +60,7 @@ fn run(store: &Path, arguments: &[&str]) -> (bool, Value, String) {
         .args(arguments)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let value = text

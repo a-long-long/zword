@@ -195,7 +195,7 @@ impl Printer<'_> {
                 continue;
             }
             line.text.push_str(", ");
-            let _ = write!(line.text, "{}=", function.var_name(var));
+            self.operand_label(line, &function.var_name(var));
             self.operand(line, arg, TERNARY + 1);
         }
         true

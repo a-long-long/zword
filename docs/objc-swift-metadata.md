@@ -20,7 +20,7 @@ Every record carries `complete`, `partial`, `failed` or `unsupported` and a boun
 
 ## Bounds
 
-Sections copied: at most 32 MiB each and 192 MiB together, and only when the image has an `__objc_*` or `__swift5_*` section. Lists: 65,536 entries per method / ivar / property / field list, 262,144 classes, categories, protocols or Swift records per section, 2,000,000 methods in all. Superclass chains: 64 links with a visited set. Swift parent chains: 32 links. Demangling: 4,096-byte names, 16,384 nodes, print depth 96. Every read is a slice of a copied section, so a hostile offset can only miss.
+Sections copied: at most 32 MiB each and 192 MiB together, and only when the image has an `__objc_*` or `__swift5_*` section. Lists: 65,536 entries per method / ivar / property / field list, 262,144 classes, categories, protocols or Swift records per section, 2,000,000 methods in all. Superclass chains: 64 links with a visited set. Swift parent chains: 32 links. Demangling: 4,096-byte names, 16,384 nodes, print depth 96. Every read is a slice of a copied section, so a hostile offset can only miss. An image of a dyld shared cache also points outside of its sections; those reads go to the files of the view, are bounded in the same way, and miss when no file holds the address ([shared caches](dyld-shared-cache.md)).
 
 ## Names
 

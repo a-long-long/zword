@@ -8,6 +8,10 @@ use std::{path::Path, process::Command};
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -18,7 +22,7 @@ fn decompile(code: &[u8], label: &str) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(["decompile", image.to_str().unwrap(), "0x1000", "--store"])
         .arg(Path::new(&store))
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

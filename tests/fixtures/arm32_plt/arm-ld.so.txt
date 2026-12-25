@@ -1,0 +1,84 @@
+
+arm-ld.so:     file format elf32-littlearm
+
+
+Disassembly of section .plt:
+
+0000026c <.plt>:
+ 26c:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 270:	e59fe004 	ldr	lr, [pc, #4]	@ 27c <.plt+0x10>
+ 274:	e08fe00e 	add	lr, pc, lr
+ 278:	e5bef008 	ldr	pc, [lr, #8]!
+ 27c:	00001d84 	.word	0x00001d84
+
+00000280 <puts@plt>:
+ 280:	e28fc600 	add	ip, pc, #0, 12
+ 284:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 288:	e5bcfd84 	ldr	pc, [ip, #3460]!	@ 0xd84
+
+0000028c <abort@plt>:
+ 28c:	e28fc600 	add	ip, pc, #0, 12
+ 290:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 294:	e5bcfd7c 	ldr	pc, [ip, #3452]!	@ 0xd7c
+
+00000298 <exit@plt>:
+ 298:	e28fc600 	add	ip, pc, #0, 12
+ 29c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 2a0:	e5bcfd74 	ldr	pc, [ip, #3444]!	@ 0xd74
+
+000002a4 <private_import@plt>:
+ 2a4:	e28fc600 	add	ip, pc, #0, 12
+ 2a8:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 2ac:	e5bcfd6c 	ldr	pc, [ip, #3436]!	@ 0xd6c
+
+000002b0 <strlen@plt>:
+ 2b0:	e28fc600 	add	ip, pc, #0, 12
+ 2b4:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 2b8:	e5bcfd64 	ldr	pc, [ip, #3428]!	@ 0xd64
+
+Disassembly of section .text:
+
+000002bc <ends>:
+ 2bc:	e3500000 	cmp	r0, #0
+ 2c0:	e92d4010 	push	{r4, lr}
+ 2c4:	ba000005 	blt	2e0 <ends+0x24>
+ 2c8:	e3500003 	cmp	r0, #3
+ 2cc:	0a000001 	beq	2d8 <ends+0x1c>
+ 2d0:	e2800001 	add	r0, r0, #1
+ 2d4:	e8bd8010 	pop	{r4, pc}
+ 2d8:	e3a00004 	mov	r0, #4
+ 2dc:	ebffffed 	bl	298 <exit@plt>
+ 2e0:	ebffffe9 	bl	28c <abort@plt>
+
+000002e4 <length>:
+ 2e4:	e1a00001 	mov	r0, r1
+ 2e8:	e92d4010 	push	{r4, lr}
+ 2ec:	ebffffef 	bl	2b0 <strlen@plt>
+ 2f0:	e2800001 	add	r0, r0, #1
+ 2f4:	e8bd8010 	pop	{r4, pc}
+
+000002f8 <unknown>:
+ 2f8:	e3a01007 	mov	r1, #7
+ 2fc:	e92d4010 	push	{r4, lr}
+ 300:	ebffffe7 	bl	2a4 <private_import@plt>
+ 304:	e2800001 	add	r0, r0, #1
+ 308:	e8bd8010 	pop	{r4, pc}
+
+0000030c <last>:
+ 30c:	eaffffdb 	b	280 <puts@plt>
+
+00000310 <conditional>:
+ 310:	e92d4010 	push	{r4, lr}
+ 314:	e1a04001 	mov	r4, r1
+ 318:	e3500000 	cmp	r0, #0
+ 31c:	1bffffda 	blne	28c <abort@plt>
+ 320:	e2840001 	add	r0, r4, #1
+ 324:	e8bd8010 	pop	{r4, pc}
+
+Relocation section '.rel.plt' at offset 0x244 contains 5 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+0000200c  00000116 R_ARM_JUMP_SLOT        00000000   puts
+00002010  00000216 R_ARM_JUMP_SLOT        00000000   abort
+00002014  00000316 R_ARM_JUMP_SLOT        00000000   exit
+00002018  00000416 R_ARM_JUMP_SLOT        00000000   private_import
+0000201c  00000516 R_ARM_JUMP_SLOT        00000000   strlen

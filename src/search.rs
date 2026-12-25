@@ -384,9 +384,17 @@ impl Input {
         }
     }
 
+    fn file_offset_base(&self) -> Option<&'static str> {
+        match self.origin {
+            ViewOrigin::LaidOut(base) => Some(base),
+            _ => None,
+        }
+    }
+
     fn origin_json(&self) -> Value {
         match self.origin {
             ViewOrigin::Binary => json!({"offsets": "file"}),
+            ViewOrigin::LaidOut(base) => json!({"offsets": base}),
             ViewOrigin::MachoSliceParent { index } => json!({
                 "offsets": "slice",
                 "slice_index": index,
@@ -762,6 +770,8 @@ struct Reply<'a> {
     query: Value,
     scope: Value,
     source: Value,
+    /// What offsets count in, when it is an image zword laid out.
+    file_offset_base: Option<&'static str>,
     functions: Value,
     note: &'static str,
     observed: &'static [&'static str],
@@ -794,6 +804,10 @@ impl Reply<'_> {
             answer["partial"] = json!(partial);
         }
         answer["inferred"] = json!(self.inferred);
+        // In a brief answer too: `scope.origin` is only in a full one.
+        if let Some(base) = self.file_offset_base {
+            answer["file_offset_base"] = json!(base);
+        }
         if self.detail == Detail::Full {
             answer["tool"] = json!(self.tool);
             answer["query"] = self.query;
@@ -909,6 +923,7 @@ pub fn search_bytes(session: &Session<'_>, search: &ByteSearch) -> Result<Value>
     let total_bytes: u64 = ranges.iter().map(|range| range.size).sum();
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_bytes",
         detail: search.paging.detail,
         fingerprint,
@@ -1337,6 +1352,7 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
     let partial = code_partial(&chosen, &stats);
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_instructions",
         detail: search.paging.detail,
         fingerprint,
@@ -1840,6 +1856,7 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
         .collect();
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_constants",
         detail: search.paging.detail,
         fingerprint,

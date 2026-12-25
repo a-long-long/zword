@@ -235,8 +235,16 @@ fn arm32_relocatable_objects_are_laid_out_and_decompile_whole() {
         let fill = text("fill");
         assert!(fill.contains("uint8_t arm_r2)"), "{name}: {fill}");
         let locals = text("locals");
+        // Optimized code calls with a and b where they came in. In an object
+        // nothing says what `ext_sink` takes, and what stands in the
+        // registers may be left over from the computations: marked.
+        let call = if optimized {
+            "ext_sink(/*?*/ arm_r0, /*?*/ arm_r1, /*?*/ arm_r2, /*?*/ v1)"
+        } else {
+            "ext_sink(arm_r0, arm_r1, arm_r0, v1)"
+        };
         assert!(
-            locals.contains("ext_sink(arm_r0, arm_r1") && locals.contains('^'),
+            locals.contains(call) && locals.contains('^'),
             "{name}: {locals}"
         );
         let classify = decompile(&root, &input, "classify");
@@ -323,6 +331,9 @@ fn a_user_function_named_mcount_stays_a_call_with_its_argument() {
     let text = complete(&reply);
     assert!(text.contains("mcount(arm_r0"), "{text}");
     assert!(text.contains("ext_sink(arm_r1, 1"), "{text}");
+    // `mcount` writes no R1, where the compiler keeps the other sum: it is
+    // no second result of `mcount`.
+    assert!(!text.contains("__result_arm_r1"), "{text}");
 
     let reply = decompile(&root, &input, "with_nc");
     let text = complete(&reply);
@@ -333,11 +344,18 @@ fn a_user_function_named_mcount_stays_a_call_with_its_argument() {
         "{text}"
     );
 
-    // `blne mcount`, `blne __gnu_mcount_nc`: partial, never dropped.
-    for function in ["cond_plain", "cond_nc"] {
-        let reply = decompile(&root, &input, function);
-        assert_eq!(reply["status"], "partial", "{function}: {reply}");
-    }
+    // `blne mcount`: a call under its condition, never dropped.
+    let reply = decompile(&root, &input, "cond_plain");
+    let text = complete(&reply);
+    assert!(
+        text.contains("if (arm_r1 == 0) return arm_r0 + 1;"),
+        "{text}"
+    );
+    assert!(text.contains("return mcount("), "{text}");
+    // `push {lr}; blne __gnu_mcount_nc`: the entry pops the word, so this is
+    // no ordinary call: partial, never dropped.
+    let reply = decompile(&root, &input, "cond_nc");
+    assert_eq!(reply["status"], "partial", "{reply}");
 
     let reply = decompile(&root, &input, "reads_pc_word");
     assert_eq!(reply["status"], "partial", "{reply}");

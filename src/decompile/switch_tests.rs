@@ -830,6 +830,32 @@ fn a_selector_read_again_from_the_compared_memory_is_a_switch_under_its_layer() 
     assert!(!source.contains("switch ("), "{source}");
 }
 
+/// `mfence` between the comparison and the second read: another thread may
+/// have written the variable, so the value that passed the guard is not
+/// known to be the one the jump uses. `sfence` orders no load.
+#[test]
+fn a_selector_read_again_behind_a_fence_is_not_the_compared_one() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let shown = |bytes: &str| {
+        let mut ir = reloaded_dispatch();
+        ir.blocks[1] = block(
+            3,
+            &[0x10, 0x20, 0x30],
+            vec![Effect::Nop, write("rax", frame_variable()), dispatch("rax")],
+        );
+        ir.blocks[1].instructions[0].bytes = bytes.into();
+        let side = pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]));
+        text(&run_profile(&ir, Some(side), profile::current()))
+    };
+    let source = shown("0faef8");
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("__sfence();"), "{source}");
+    let source = shown("0faef0");
+    assert!(!source.contains("switch ("), "{source}");
+    assert!(source.contains("__jump_indirect"), "{source}");
+}
+
 /// Clang's unoptimized form: the guard's block stores the selector to a
 /// frame slot, tests the register, and the dispatch reads the slot.
 ///

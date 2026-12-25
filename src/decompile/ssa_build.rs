@@ -24,8 +24,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode, Aarch64VectorFloatOp,
     Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule,
     FunctionIr, InstructionIr, IrBlock, LiftStatus, Location, RegisterSlice, SelectCondition,
-    Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
-    r5900_gpr_slice, supports_schema,
+    Value, X86_MEMORY_OPERAND, X86BitUpdate, X86Flag, X86Implicit, X86Repeat, X86StringOp,
+    X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
 };
 use crate::ssa::Variable;
 
@@ -34,8 +34,8 @@ use super::dom::{self, DomTree};
 use super::eval::{mask, right_is_count, root_bits};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, Block, BlockId, BlockKind, CallSite, Class, CondCode,
-    Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
-    RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
+    Declared, Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES,
+    Op, Pred, RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
 };
 use super::id_hash::{IdMap, InputMap};
 use super::limits::{
@@ -43,8 +43,12 @@ use super::limits::{
     MAX_INSTRUCTIONS, MAX_VALUES, MAX_VARIABLES, Stage, WORK_BUDGET,
 };
 use super::liveness::{self, BitMatrix, iter_bits};
+use super::memory_order::{Cpu, Fence, Point};
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId, OriginTable};
 use super::xmm_results::Sites as FloatSites;
+
+mod side_asks;
+pub(super) use side_asks::Asks;
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -69,6 +73,141 @@ pub struct BuildOptions {
     /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
     /// of the call number to R7 before `svc 0` is an input of the call.
     pub arm32_svc_registers: bool,
+    /// An ARM32 conversion from a fixed-point number reads the bits of its
+    /// register the number has, and no others (0.2.5 outputs,
+    /// `PassSet::OUTPUTS_025_LATER`).
+    pub arm32_part_reads: bool,
+    /// Keep a join of registers in which every path brings what a
+    /// Microsoft x64 call left in XMM0, or another known value, as a join
+    /// (0.2.5 outputs, `PassSet::WIN64_XMM0_JOINS`). Without it a join of
+    /// call results alone is one unknown of several causes, which is no
+    /// call's result.
+    pub win64_xmm0_joins: bool,
+    /// Tell apart the instructions of this processor that order the memory
+    /// accesses around them, and keep its fences as values (`memory_order`).
+    /// Without it nothing says that an access is more than a plain one.
+    pub memory_order: Option<Cpu>,
+    /// [`Function::late_float_results`], and at a return under the hard-float
+    /// AAPCS32 the entry value of another argument register in D1 to D3 is a
+    /// value the function moved there, and the issue names the register
+    /// (0.2.5 outputs, `left_floats`).
+    pub late_float_results: bool,
+    /// Load the memory operand of a 32-bit x86 divide, one-operand
+    /// multiply, bit count or SSE scalar operation as a value of its own,
+    /// which the operation reads as `X86_MEMORY_OPERAND` (0.2.5 outputs).
+    /// It is then a load like any other: it declares the stack argument it
+    /// reads and prints by the name of its slot. The memory destination of
+    /// a rotate through carry or a double shift, of 64-bit code too, is
+    /// loaded in the same way, and the result is stored to the same
+    /// address. Without it the text shows no operand at all.
+    pub x86_memory_operands: bool,
+}
+
+/// An x86 effect whose explicit memory operand is a value of its own.
+struct MemoryOperand {
+    /// The effect with the register `X86_MEMORY_OPERAND` as that operand.
+    effect: Effect,
+    address: EffectiveAddress,
+    bits: u16,
+}
+
+/// `effect` with the memory it rotates, shifts or tests a bit of, or else
+/// with the memory operand it reads, as a value.
+fn memory_operand(effect: &Effect) -> Option<MemoryOperand> {
+    let (Effect::X86RotateCarry {
+        destination: Location::Memory { address, bits },
+        ..
+    }
+    | Effect::X86DoubleShift {
+        destination: Location::Memory { address, bits },
+        ..
+    }
+    | Effect::X86BitTest {
+        target: Location::Memory { address, bits },
+        update: None,
+        ..
+    }) = effect
+    else {
+        return read_memory_operand(effect);
+    };
+    let loaded = loaded_operand(*bits)?;
+    let (address, bits) = (address.clone(), *bits);
+    let mut effect = effect.clone();
+    match &mut effect {
+        Effect::X86RotateCarry { destination, .. }
+        | Effect::X86DoubleShift { destination, .. }
+        | Effect::X86BitTest {
+            target: destination,
+            ..
+        } => *destination = loaded,
+        _ => return None,
+    }
+    Some(MemoryOperand {
+        effect,
+        address,
+        bits,
+    })
+}
+
+/// The register `X86_MEMORY_OPERAND` at the operand's width.
+fn loaded_operand(bits: u16) -> Option<Location> {
+    Some(Location::Register {
+        slice: RegisterSlice {
+            root: X86_MEMORY_OPERAND.into(),
+            low_bit: 0,
+            bits: u8::try_from(bits).ok()?,
+        },
+    })
+}
+
+/// [`memory_operand`] of an operand that is only read. Only for an address
+/// made of the registers of 32-bit code: the text of 64-bit code shows it.
+fn read_memory_operand(effect: &Effect) -> Option<MemoryOperand> {
+    let (Effect::X86Divide {
+        divisor: operand, ..
+    }
+    | Effect::X86WideMultiply {
+        multiplier: operand,
+        ..
+    }
+    | Effect::X86BitCount {
+        source: operand, ..
+    }
+    | Effect::X86Float {
+        source: operand, ..
+    }) = effect
+    else {
+        return None;
+    };
+    let Value::Read { location } = operand else {
+        return None;
+    };
+    let Location::Memory { address, bits } = location.as_ref() else {
+        return None;
+    };
+    let wide = |slice: &RegisterSlice| root_bits(&slice.root) != 32;
+    if address.address_bits == 64
+        || address.base.as_ref().is_some_and(wide)
+        || address.index.as_ref().is_some_and(wide)
+    {
+        return None;
+    }
+    let loaded = Value::Read {
+        location: Box::new(loaded_operand(*bits)?),
+    };
+    let (address, bits) = (address.clone(), *bits);
+    let mut effect = effect.clone();
+    match &mut effect {
+        Effect::X86Divide { divisor, .. } => *divisor = loaded,
+        Effect::X86WideMultiply { multiplier, .. } => *multiplier = loaded,
+        Effect::X86BitCount { source, .. } | Effect::X86Float { source, .. } => *source = loaded,
+        _ => return None,
+    }
+    Some(MemoryOperand {
+        effect,
+        address,
+        bits,
+    })
 }
 
 impl Default for BuildOptions {
@@ -80,6 +219,11 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
+            arm32_part_reads: false,
+            win64_xmm0_joins: false,
+            memory_order: None,
+            late_float_results: false,
+            x86_memory_operands: false,
         }
     }
 }
@@ -153,6 +297,8 @@ pub struct Build {
     pub function: Function,
     pub stats: BuildStats,
     pub bindings: Option<Bindings>,
+    /// Under [`FloatSites::asks_beside`].
+    pub(super) asks: Asks,
 }
 
 pub fn build(ir: &FunctionIr, options: &BuildOptions) -> Result<Build, BuildError> {
@@ -187,14 +333,17 @@ pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xm
 /// The XMM argument registers a call under `convention` may list
 /// (`FloatSites`): Microsoft x64's by position (semantic row 74), and
 /// System V AMD64's by class, which only the floats-and-saves layer's sites
-/// name at a call (`calls::sysv_float_arguments`).
+/// name at a call (`calls::sysv_float_arguments`); and those of AAPCS64,
+/// Go on arm64 and the hard-float AAPCS32, which only `FloatSites::needed`
+/// names.
 pub(crate) fn float_argument_registers(
     convention: CallConvention,
 ) -> Option<&'static [&'static str]> {
     match convention {
         CallConvention::MicrosoftX64 => Some(&MICROSOFT_X64_FLOAT_ARGUMENTS),
         CallConvention::SysvAmd64 => Some(&super::calls::SYSV_VECTOR_ARGUMENTS),
-        _ => None,
+        // `FloatSites` has a bit for each of the first eight.
+        _ => super::arm_vectors::registers(convention).map(|names| &names[..8]),
     }
 }
 
@@ -216,11 +365,97 @@ pub(super) fn build_with_float_sites(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
 ) -> Result<Build, BuildError> {
-    if !supports_schema(ir.schema_version) {
-        return Err(BuildError::UnsupportedSchema);
+    build_outlined(
+        Outline::of(ir, options)?,
+        options,
+        objc_arc_calls,
+        darwin_stack_checks,
+        keeps_darwin_stack_check_x12,
+        callee_overwrites_preserved,
+        float_sites,
+    )
+}
+
+/// The blocks of a function as [`build`] cuts and joins them, without the
+/// values. [`Self::build`] goes on from here.
+pub(crate) struct Outline<'a> {
+    ir: &'a FunctionIr,
+    cfg: Cfg,
+    budget: Budget,
+}
+
+impl<'a> Outline<'a> {
+    pub(crate) fn of(ir: &'a FunctionIr, options: &BuildOptions) -> Result<Self, BuildError> {
+        if !supports_schema(ir.schema_version) {
+            return Err(BuildError::UnsupportedSchema);
+        }
+        let mut budget = Budget::new(options.work_budget);
+        let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+        Ok(Self { ir, cfg, budget })
     }
-    let mut budget = Budget::new(options.work_budget);
-    let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+
+    /// [`build`] with the options of [`Self::of`].
+    pub(crate) fn build(self, options: &BuildOptions) -> Result<Build, BuildError> {
+        let none = &BTreeMap::new();
+        build_outlined(
+            self,
+            options,
+            none,
+            &BTreeMap::new(),
+            false,
+            &[],
+            &NO_FLOAT_SITES,
+        )
+    }
+
+    /// Whether a block that the entry reaches leaves the function other than
+    /// by a return, or goes on where it is not known: its terminator will be a
+    /// [`Terminator::Unrecovered`], or a [`Terminator::IndirectJump`], which
+    /// counts unless it has targets and `recovered_jumps` is set.
+    pub(crate) fn leaves(&self, recovered_jumps: bool) -> bool {
+        self.cfg.nodes.iter().any(|node| match &node.exit {
+            NodeExit::Jump { node: None, .. }
+            | NodeExit::Leave { .. }
+            | NodeExit::Unresolved { .. } => true,
+            NodeExit::Indirect { targets } => !recovered_jumps || targets.is_empty(),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn schema_version(&self) -> u32 {
+        self.ir.schema_version
+    }
+
+    /// The blocks that end in a [`Terminator::Return`].
+    pub(crate) fn returns(&self) -> impl Iterator<Item = usize> + '_ {
+        let nodes = self.cfg.nodes.iter().enumerate();
+        nodes.filter_map(|(index, node)| (node.exit == NodeExit::Return).then_some(index))
+    }
+
+    /// The instructions of a block.
+    pub(crate) fn code(&self, block: usize) -> &'a [InstructionIr] {
+        self.cfg.nodes[block].segment.map_or(&[], |segment| {
+            let segment = &self.cfg.segments[segment as usize];
+            let block = &self.ir.blocks[segment.ir_block as usize];
+            &block.instructions[segment.first as usize..segment.end as usize]
+        })
+    }
+
+    /// The blocks that go on in `block`.
+    pub(crate) fn before(&self, block: usize) -> &[u32] {
+        &self.cfg.predecessors[block]
+    }
+}
+
+fn build_outlined(
+    Outline { ir, cfg, budget }: Outline<'_>,
+    options: &BuildOptions,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    darwin_stack_checks: &BTreeMap<u64, u64>,
+    keeps_darwin_stack_check_x12: bool,
+    callee_overwrites_preserved: &[(u64, Vec<String>)],
+    float_sites: &FloatSites,
+) -> Result<Build, BuildError> {
     let mut builder = Builder::new(
         ir,
         options,
@@ -233,6 +468,9 @@ pub(super) fn build_with_float_sites(
     );
     builder.float_sites = float_sites;
     builder.collect().map_err(stop_error)?;
+    if let Some(cpu) = options.memory_order {
+        builder.order_points(cpu);
+    }
     builder.solve().map_err(BuildError::Limit)?;
     builder.place_phis().map_err(BuildError::Limit)?;
     builder.rename().map_err(stop_error)?;
@@ -669,6 +907,9 @@ impl Cfg {
                                     name,
                                     ..
                                 } if crate::ir::is_linux_exit_call(name) || name == "darwin_exit"
+                            ) || matches!(
+                                effect,
+                                Effect::Arm32System { name, .. } if crate::gba::is_reset_effect(name)
                             )
                         })
                     });
@@ -836,6 +1077,17 @@ impl Cfg {
     }
 }
 
+/// Whether `instruction` returns through R0 to R3, as ARMv4T code does with
+/// `BX` (`crate::gba_ir`). Every other ARM32 return goes through LR or the
+/// stack.
+fn returns_through_argument(instruction: &InstructionIr) -> bool {
+    instruction.effects.iter().any(|effect| {
+        matches!(effect, Effect::Arm32Return { target: Value::Read { location } }
+            if matches!(&**location, Location::Register { slice }
+                if matches!(&*slice.root, "arm_r0" | "arm_r1" | "arm_r2" | "arm_r3")))
+    })
+}
+
 /// Distinct successors in terminator order.
 fn exit_successors(exit: &NodeExit) -> Vec<u32> {
     exit_edges(exit).to_vec()
@@ -903,8 +1155,12 @@ trait Sink {
     fn defer_store(&mut self, effect: usize, address: Val, value: Val) -> Result<(), Stop>;
     /// Emit the staged stores, in order, as one new memory state.
     fn flush_stores(&mut self) -> Result<(), Stop>;
-    /// Candidate argument registers of a call under a convention.
-    fn call_args(&mut self, convention: CallConvention) -> Result<Vec<Arg>, Stop>;
+    /// Candidate argument registers of a call to `target` under a convention.
+    fn call_args(
+        &mut self,
+        convention: CallConvention,
+        target: &ControlTarget,
+    ) -> Result<Vec<Arg>, Stop>;
     fn intrinsic(&mut self, def: impl FnOnce() -> IntrinsicDef) -> IntrinsicId;
     fn symbol(&mut self, text: &str) -> Symbol;
     fn assumption(&mut self, kind: AssumptionKind) -> AssumptionId;
@@ -920,6 +1176,14 @@ fn var_type(variable: &Variable) -> (u16, Class) {
         Variable::Memory => (0, Class::Mem),
         Variable::DirectionFlag => (1, Class::Int),
     }
+}
+
+/// A load reads whole bytes, 16 at most.
+fn check_load_width(bits: u16) -> Result<(), Stop> {
+    if bits == 0 || !bits.is_multiple_of(8) || bits > 128 {
+        return Err(Stop::Malformed);
+    }
+    Ok(())
 }
 
 fn register(root: &str) -> Variable {
@@ -984,6 +1248,10 @@ struct Lower<'s, S: Sink> {
     ccmp_flags: bool,
     /// `BuildOptions::arm32_svc_registers`.
     svc_registers: bool,
+    /// `BuildOptions::x86_memory_operands`.
+    x86_memory_operands: bool,
+    /// `BuildOptions::arm32_part_reads`.
+    part_reads: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1275,6 +1543,7 @@ impl<S: Sink> Lower<'_, S> {
         destination: &Location,
         source: &Value,
         bits: u16,
+        ia32: bool,
     ) -> Result<bool, Stop> {
         let Location::Memory {
             address,
@@ -1283,14 +1552,15 @@ impl<S: Sink> Lower<'_, S> {
         else {
             return Ok(false);
         };
-        if !matches!(bits, 8 | 16 | 32 | 64) || *width != bits {
+        if !valid_implicit_width(bits, ia32) || *width != bits {
             return Err(Stop::Malformed);
         }
         let whole = RegisterSlice {
-            root: "rax".into(),
+            root: X86Implicit::A.root(ia32).into(),
             low_bit: 0,
-            bits: 64,
+            bits: if ia32 { 32 } else { 64 },
         };
+        let whole_bits = u16::from(whole.bits);
         let rax = self.read_slice(&whole)?;
         let accumulator = self.fit(rax, bits)?;
         let new = self.value(source, 0)?;
@@ -1339,7 +1609,7 @@ impl<S: Sink> Lower<'_, S> {
             Basis::Derived,
         )?;
         let loaded = if bits >= 32 {
-            self.fit(old, 64)?
+            self.fit(old, whole_bits)?
         } else {
             self.sink.emit(
                 Op::Insert {
@@ -1347,7 +1617,7 @@ impl<S: Sink> Lower<'_, S> {
                     into: rax.id,
                     v: old.id,
                 },
-                64,
+                whole_bits,
                 Class::Int,
                 Basis::Derived,
             )?
@@ -1358,7 +1628,7 @@ impl<S: Sink> Lower<'_, S> {
                 t: rax.id,
                 f: loaded.id,
             },
-            64,
+            whole_bits,
             Class::Int,
             Basis::Derived,
         )?;
@@ -1453,9 +1723,7 @@ impl<S: Sink> Lower<'_, S> {
     }
 
     fn load(&mut self, address: &EffectiveAddress, bits: u16) -> Result<Val, Stop> {
-        if bits == 0 || bits % 8 != 0 || bits > 128 {
-            return Err(Stop::Malformed);
-        }
+        check_load_width(bits)?;
         let address = self.address(address)?;
         self.load_at(address, bits)
     }
@@ -1970,6 +2238,7 @@ impl<S: Sink> Lower<'_, S> {
         link_address: Option<u64>,
         exact_link: bool,
     ) -> Result<(), Stop> {
+        let through = target;
         let target = match target {
             ControlTarget::Direct { address } => Target::Direct { address: *address },
             ControlTarget::Indirect { value } => {
@@ -1988,13 +2257,15 @@ impl<S: Sink> Lower<'_, S> {
             (Some(CallConvention::Aapcs64), Some(root)) => {
                 let var = self.sink.register(root)?;
                 vec![Arg {
+                    declared: Declared::No,
                     loc: ArgLoc::Register(var),
                     value: self.sink.read(var)?.id,
                     written: false,
                     spare: false,
+                    pointer: false,
                 }]
             }
-            (Some(convention), _) => self.sink.call_args(convention)?,
+            (Some(convention), _) => self.sink.call_args(convention, through)?,
             (None, _) => Vec::new(),
         };
         let memory = if convention == Some(CallConvention::MipsO32) {
@@ -2322,9 +2593,41 @@ impl<S: Sink> Lower<'_, S> {
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
     fn intrinsic_effect(&mut self, effect: &Effect) -> Result<(), Stop> {
+        let operand = if self.x86_memory_operands {
+            memory_operand(effect)
+        } else {
+            None
+        };
+        match operand {
+            Some(operand) => {
+                let loaded = self.load_operand(&operand)?;
+                self.intrinsic_effect_with(&operand.effect, Some(loaded))
+            }
+            None => self.intrinsic_effect_with(effect, None),
+        }
+    }
+
+    /// The address of a memory operand and what it holds: the address is
+    /// computed once, also where the effect writes the operand.
+    fn load_operand(&mut self, operand: &MemoryOperand) -> Result<(Val, Val), Stop> {
+        check_load_width(operand.bits)?;
+        let address = self.address(&operand.address)?;
+        let value = self.load_at(address, operand.bits)?;
+        Ok((address, value))
+    }
+
+    /// [`Self::intrinsic_effect`] of an effect whose memory operand, if it
+    /// has one, is `loaded` from its address.
+    fn intrinsic_effect_with(
+        &mut self,
+        effect: &Effect,
+        loaded: Option<(Val, Val)>,
+    ) -> Result<(), Stop> {
+        let is_operand = |variable: &Variable| *variable == register(X86_MEMORY_OPERAND);
         let (mut reads, writes) = effect_access(effect)?;
         if self.svc_registers
-            && let Effect::Arm32System { op, .. } = effect
+            && let Effect::Arm32System { op, name, .. } = effect
+            && crate::gba::bios_effect_arguments(name).is_none()
         {
             reads.extend(op.more_reads().iter().map(|root| Variable::Register {
                 root: (*root).to_owned(),
@@ -2335,7 +2638,10 @@ impl<S: Sink> Lower<'_, S> {
         let mut args = Vec::with_capacity(retained_reads);
         for variable in &reads {
             let var = self.sink.var(variable)?;
-            let arg = self.sink.read(var)?.id;
+            let arg = match loaded {
+                Some((_, value)) if is_operand(variable) => value.id,
+                _ => self.sink.read(var)?.id,
+            };
             if S::KEEPS_INTRINSICS {
                 read_vars.push(var);
                 args.push(arg);
@@ -2382,7 +2688,11 @@ impl<S: Sink> Lower<'_, S> {
             basis,
         )?;
         for (index, (var, variable)) in write_vars.into_iter().zip(&writes).enumerate() {
-            let (bits, class) = var_type(variable);
+            let stored = loaded.filter(|_| is_operand(variable));
+            let (bits, class) = match stored {
+                Some((_, value)) => (value.bits, value.class),
+                None => var_type(variable),
+            };
             let result = self.sink.emit(
                 Op::Result {
                     of: tuple.id,
@@ -2392,7 +2702,10 @@ impl<S: Sink> Lower<'_, S> {
                 class,
                 basis,
             )?;
-            self.sink.write(var, result)?;
+            match stored {
+                Some((address, _)) => self.store(address, result)?,
+                None => self.sink.write(var, result)?,
+            }
         }
         Ok(())
     }
@@ -2415,27 +2728,37 @@ impl<S: Sink> Lower<'_, S> {
         if !matches!(bits, 16 | 32 | 64) {
             return Err(Stop::Malformed);
         }
-        self.intrinsic_effect(&Effect::X86BitTest {
+        let test = Effect::X86BitTest {
             target: target.clone(),
             index: index.clone(),
             update: None,
             bits,
-        })?;
+        };
+        // One load of a word in memory, for the test and for the update.
+        let operand = if self.x86_memory_operands {
+            memory_operand(&test)
+        } else {
+            None
+        };
+        let loaded = match &operand {
+            Some(operand) => Some(self.load_operand(operand)?),
+            None => None,
+        };
+        let test = operand.as_ref().map_or(&test, |operand| &operand.effect);
+        self.intrinsic_effect_with(test, loaded)?;
         let old = match target {
+            Location::Memory { bits: width, .. } if *width != bits => {
+                return Err(Stop::Malformed);
+            }
+            Location::Memory { address, .. } => match loaded {
+                Some((_, value)) => value,
+                None => self.load(address, bits)?,
+            },
             Location::Register { slice } => {
                 if u16::from(slice.bits) != bits {
                     return Err(Stop::Malformed);
                 }
                 self.read_slice(slice)?
-            }
-            Location::Memory {
-                address,
-                bits: width,
-            } => {
-                if *width != bits {
-                    return Err(Stop::Malformed);
-                }
-                self.load(address, bits)?
             }
         };
         let position = self.value(index, 0)?;
@@ -2457,7 +2780,10 @@ impl<S: Sink> Lower<'_, S> {
         match target {
             Location::Register { slice } => self.write_slice(slice, new, bits == 32),
             Location::Memory { address, .. } => {
-                let address = self.address(address)?;
+                let address = match loaded {
+                    Some((address, _)) => address,
+                    None => self.address(address)?,
+                };
                 self.store(address, new)
             }
         }
@@ -2637,8 +2963,9 @@ impl<S: Sink> Lower<'_, S> {
                 destination,
                 source,
                 bits,
+                ia32,
             } => {
-                if self.compare_exchange(destination, source, *bits)? {
+                if self.compare_exchange(destination, source, *bits, *ia32)? {
                     Ok(())
                 } else {
                     self.intrinsic_effect(effect)
@@ -2712,7 +3039,15 @@ impl<S: Sink> Lower<'_, S> {
         let mut args = Vec::with_capacity(operands.len() + 1);
         for operand in operands {
             let value = self.value(operand, 0)?;
-            args.push(self.fit(value, op.operand_bits(bits))?);
+            let width = op.operand_bits(bits);
+            let mut value = self.fit(value, width)?;
+            if self.part_reads
+                && let Some(read) = op.part_read(bits, fixed_bits)
+            {
+                let part = self.fit(value, read)?;
+                value = self.fit(part, width)?;
+            }
+            args.push(value);
         }
         let control = self.sink.register(ARM32_FPSCR)?;
         args.push(self.sink.read(control)?);
@@ -3036,6 +3371,18 @@ pub(crate) fn x86_float_valid(
     widths && integer && register
 }
 
+/// Whether a one-operand multiply or a divide has the width of a general
+/// register of its code.
+fn valid_implicit_width(bits: u16, ia32: bool) -> bool {
+    matches!(bits, 8 | 16 | 32) || bits == 64 && !ia32
+}
+
+/// The variables an effect reads and writes; `None` for one that violates
+/// the IR's invariants.
+pub(super) fn registers_of(effect: &Effect) -> Option<(BTreeSet<Variable>, Vec<Variable>)> {
+    effect_access(effect).ok()
+}
+
 fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
     let mut reads = BTreeSet::new();
     let mut writes = Vec::new();
@@ -3072,16 +3419,23 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(Variable::Memory);
             writes.push(Variable::Memory);
         }
-        Effect::X86Divide { divisor, bits, .. } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) {
+        Effect::X86Divide {
+            divisor,
+            bits,
+            ia32,
+            ..
+        } => {
+            if !valid_implicit_width(*bits, *ia32) {
                 return Err(Stop::Malformed);
             }
             value_reads([divisor], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            let rax = register(X86Implicit::A.root(*ia32));
+            reads.insert(rax.clone());
+            writes.push(rax);
             if *bits != 8 {
-                reads.insert(register("rdx"));
-                writes.push(register("rdx"));
+                let rdx = register(X86Implicit::D.root(*ia32));
+                reads.insert(rdx.clone());
+                writes.push(rdx);
             }
             writes.push(Variable::Flags);
         }
@@ -3137,19 +3491,24 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             writes.push(register("mxcsr_status"));
         }
         Effect::X86WideMultiply {
-            multiplier, bits, ..
+            multiplier,
+            bits,
+            ia32,
+            ..
         } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) {
+            if !valid_implicit_width(*bits, *ia32) {
                 return Err(Stop::Malformed);
             }
             value_reads([multiplier], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            let rax = register(X86Implicit::A.root(*ia32));
+            reads.insert(rax.clone());
+            writes.push(rax);
             if *bits != 8 {
+                let rdx = register(X86Implicit::D.root(*ia32));
                 if *bits == 16 {
-                    reads.insert(register("rdx"));
+                    reads.insert(rdx.clone());
                 }
-                writes.push(register("rdx"));
+                writes.push(rdx);
             }
             writes.push(Variable::Flags);
         }
@@ -3374,10 +3733,11 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(variable.clone());
             writes.push(variable);
         }
-        Effect::X86LoadAh => {
+        Effect::X86LoadAh { ia32 } => {
+            let rax = register(X86Implicit::A.root(*ia32));
             reads.insert(Variable::Flags);
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(rax.clone());
+            writes.push(rax);
         }
         Effect::X86RotateCarry {
             destination,
@@ -3414,13 +3774,14 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             destination,
             source,
             bits,
+            ia32,
         } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) || !width_matches(destination, *bits) {
+            if !valid_implicit_width(*bits, *ia32) || !width_matches(destination, *bits) {
                 return Err(Stop::Malformed);
             }
             value_reads([source], &mut reads)?;
             let target = location_variable(destination, &mut reads);
-            let rax = register("rax");
+            let rax = register(X86Implicit::A.root(*ia32));
             reads.insert(target.clone());
             reads.insert(rax.clone());
             if target != rax {
@@ -3432,8 +3793,9 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            ia32,
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            if !valid_implicit_width(*element_bits, *ia32) || !repeat.valid_for(*op) {
                 return Err(Stop::Malformed);
             }
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
@@ -3446,18 +3808,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(X86Implicit::Si.root(*ia32), &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(X86Implicit::Di.root(*ia32), &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(X86Implicit::C.root(*ia32), &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(X86Implicit::A.root(*ia32), &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(X86Implicit::A.root(*ia32)));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -3653,7 +4015,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if let Some(source) = source {
                 value_reads([source], &mut reads)?;
             }
-            for root in op.reads() {
+            for root in op.reads_as(name) {
                 reads.insert(register(root));
             }
             if op.writes_memory() {
@@ -4051,6 +4413,9 @@ struct Recorder<'a> {
     /// The XMM registers (bit N for XMM N) a Microsoft x64 call at this
     /// instruction lists as candidate arguments (`FloatSites`).
     float_arguments: u8,
+    /// The registers the callee of this instruction reads beside its
+    /// arguments (`FloatSites::entry_inputs`).
+    entry_inputs: &'a [&'static str],
 }
 
 impl Recorder<'_> {
@@ -4141,7 +4506,11 @@ impl Sink for Recorder<'_> {
         Ok(())
     }
 
-    fn call_args(&mut self, convention: CallConvention) -> Result<Vec<Arg>, Stop> {
+    fn call_args(
+        &mut self,
+        convention: CallConvention,
+        _: &ControlTarget,
+    ) -> Result<Vec<Arg>, Stop> {
         if is_go_internal(convention) {
             // A possible argument does not become a tracked variable
             // without a signature. The tracked ones are added once every
@@ -4168,16 +4537,22 @@ impl Sink for Recorder<'_> {
                     self.read(var)?;
                 }
             }
-            if self.float_arguments != 0
-                && let Some(registers) = float_argument_registers(convention)
-            {
-                for (index, root) in registers.iter().enumerate() {
-                    if self.float_arguments & (1 << index) != 0 {
-                        let var = self.register(root)?;
-                        self.read(var)?;
-                    }
+        }
+        // `FloatSites` names a register on evidence, under Go's convention
+        // too.
+        if self.float_arguments != 0
+            && let Some(registers) = float_argument_registers(convention)
+        {
+            for (index, root) in registers.iter().enumerate() {
+                if self.float_arguments & (1 << index) != 0 {
+                    let var = self.register(root)?;
+                    self.read(var)?;
                 }
             }
+        }
+        for root in self.entry_inputs {
+            let var = self.register(root)?;
+            self.read(var)?;
         }
         Ok(Vec::new())
     }
@@ -4215,6 +4590,9 @@ struct Builder<'a> {
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
     go_calls: Vec<(InsnIx, CallConvention)>,
+    /// The instructions that only order the memory accesses around them, in
+    /// rising order (`BuildOptions::memory_order`).
+    fences: Vec<(InsnIx, Fence)>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -4281,6 +4659,7 @@ impl<'a> Builder<'a> {
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
             go_calls: Vec::new(),
+            fences: Vec::new(),
             uses: BitMatrix::new(0, 0),
             defs: BitMatrix::new(0, 0),
             any_reads: BitMatrix::new(0, 0),
@@ -4305,9 +4684,36 @@ impl<'a> Builder<'a> {
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
                 function_ends: Vec::new(),
+                memory_orders: Vec::new(),
                 explicit_returns: false,
+                upper_part_dropped: false,
                 explicit_entry_returns: false,
+                shared_result: false,
+                undecided_result: false,
+                undecided_value: false,
+                result_read: None,
+                result_declared: false,
+                integer_left: None,
+                float_result_jump: None,
+                float_result_left: None,
+                narrow_result: None,
+                late_float_results: options.late_float_results,
+                float_moves: Vec::new(),
+                float_tail: None,
+                float_result_calls: None,
+                result_of_pointer: None,
+                pair_high_first: false,
+                float_leftover: None,
+                integer_beside: false,
+                result_in_d0: None,
+                float_width: None,
+                float_tails: Vec::new(),
+                float_handed: Vec::new(),
+                joined_lanes: false,
                 void_leftovers: Vec::new(),
+                device_memory: false,
+                leftovers: None,
+                made_room: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: Default::default(),
@@ -4355,6 +4761,45 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The second result register of a function whose calls pass 8 bytes in two
+    /// registers (`calls::passes_pairs`), under the 0.2.5 outputs.
+    fn second_word(&self) -> Option<VarId> {
+        let mut roots = ["arm_r1", "ppc32_r4"].iter();
+        self.float_sites.moved_results.then_some(())?;
+        roots.find_map(|root| self.vars.lookup_register(root))
+    }
+
+    /// Whether the argument register `var` holds what an earlier call left in
+    /// its second result register, and the function used that: it moved it there
+    /// (`mr r5, r4` hands on the low word of an 8-byte result, `mov r3, r1` the
+    /// high one), or read it where it is.
+    fn holds_second_result(&self, var: VarId) -> bool {
+        let Some(second) = self.second_word() else {
+            return false;
+        };
+        match self.stacks[usize::from(var)].last() {
+            Some(&Reach::Lazy { cause, var: from }) if from == second => {
+                var != second || self.unknown_values.contains_key(&(cause, second))
+            }
+            _ => false,
+        }
+    }
+
+    /// The instructions in front of the one at `address` in its block.
+    fn in_front(&self, address: u64) -> &'a [InstructionIr] {
+        let ir: &'a FunctionIr = self.ir;
+        ir.blocks
+            .iter()
+            .find_map(|block| {
+                let at = block
+                    .instructions
+                    .binary_search_by_key(&address, |instruction| instruction.address)
+                    .ok()?;
+                Some(&block.instructions[..at])
+            })
+            .unwrap_or_default()
+    }
+
     fn add_issue(&mut self, kind: IssueKind, address: Option<u64>) {
         let issue = Issue { kind, address };
         if self.function.issues.contains(&issue) {
@@ -4365,6 +4810,49 @@ impl<'a> Builder<'a> {
         } else {
             self.function.omitted_issues += 1;
         }
+    }
+
+    /// List the reachable instructions that order the memory accesses around
+    /// them (`memory_order`). A walk of its own, so that the passes over every
+    /// instruction ask nothing for the few there are.
+    #[inline(never)]
+    fn order_points(&mut self, cpu: Cpu) {
+        for block in 0..self.cfg.nodes.len() {
+            let first = self.block_first[block];
+            for (offset, instruction) in self.instructions(block).iter().enumerate() {
+                let index = first + offset as InsnIx;
+                match cpu.point(instruction) {
+                    Some(Point::Access(order)) => self.function.memory_orders.push((index, order)),
+                    Some(Point::Fence(fence)) => self.fences.push((index, fence)),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// The fate of the current instruction, which left nothing in the block:
+    /// a fence is a value there, which keeps its place and is printed.
+    #[cold]
+    fn fence_or_nothing(&mut self) -> Result<Fate, Stop> {
+        let found = self
+            .fences
+            .binary_search_by_key(&self.current, |&(index, _)| index);
+        let Ok(at) = found else {
+            return Ok(Fate::NoEffect);
+        };
+        let fence = self.fences[at].1;
+        let name = Sink::intrinsic(self, || IntrinsicDef::Fence { fence });
+        Builder::emit(
+            self,
+            Op::Intrinsic {
+                name,
+                args: Box::default(),
+            },
+            0,
+            Class::Tuple,
+            Basis::Derived,
+        )?;
+        Ok(Fate::Lowered)
     }
 
     /// First pass over every reachable instruction.
@@ -4412,7 +4900,12 @@ impl<'a> Builder<'a> {
                     go_call: false,
                     store_effect: None,
                     call_results: self.options.call_results,
-                    float_arguments: self.float_sites.shown(instruction.address),
+                    float_arguments: self.float_sites.listed(instruction.address),
+                    entry_inputs: self
+                        .float_sites
+                        .entry_inputs
+                        .get(&instruction.address)
+                        .map_or(&[], Vec::as_slice),
                 };
                 let mut unknowns = shape;
                 // Go's stack-growth call (`bl runtime.morestack*; b entry`)
@@ -4439,6 +4932,8 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: plan.darwin_stack_check,
                         ccmp_flags: self.options.aarch64_ccmp_flags,
                         svc_registers: self.options.arm32_svc_registers,
+                        x86_memory_operands: self.options.x86_memory_operands,
+                        part_reads: self.options.arm32_part_reads,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -4468,6 +4963,8 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: None,
                         ccmp_flags: false,
                         svc_registers: false,
+                        x86_memory_operands: false,
+                        part_reads: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -4509,6 +5006,17 @@ impl<'a> Builder<'a> {
             }
         }
         self.block_first.push(self.insns.len() as InsnIx);
+        if let Some(root) = self.float_sites.float_alone.register {
+            self.vars.intern_register(root, &self.budget)?;
+        }
+        if let Some(root) = self.float_sites.received {
+            self.vars.intern_register(root, &self.budget)?;
+        }
+        // Also where no instruction names one: behind a call such a register
+        // holds what that call left there (`Self::handed_by_jump`).
+        for root in &self.float_sites.jump_inputs {
+            self.vars.intern_register(root, &self.budget)?;
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }
@@ -4575,7 +5083,7 @@ impl<'a> Builder<'a> {
                             }
                         }
                     }
-                    Some(Unknowns::Call(convention)) if convention == CallConvention::Aapcs64 => {
+                    Some(Unknowns::Call(convention)) => {
                         if !self.callee_overwrites_preserved.is_empty()
                             && let Some(address) =
                                 instruction.effects.iter().find_map(|effect| match effect {
@@ -4597,7 +5105,8 @@ impl<'a> Builder<'a> {
                             }));
                         }
                         for root in ["v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15"] {
-                            if let Some(var) = self.vars.lookup_register(root)
+                            if convention == CallConvention::Aapcs64
+                                && let Some(var) = self.vars.lookup_register(root)
                                 && !plan.uses.contains(&var)
                             {
                                 plan.uses.push(var);
@@ -4755,37 +5264,52 @@ impl<'a> Builder<'a> {
                         .or_else(|| lookup("mips64_r2"))
                         .or_else(|| lookup("m68k_d0")),
                 };
-                if let Some(var) = integer {
+                // Where the code leaves the result in the floating-point
+                // register alone, the integer ones hold leftovers
+                // (`float_returns`).
+                let float_alone = self
+                    .instructions(block)
+                    .last()
+                    .is_some_and(|last| self.float_sites.float_alone.alone.contains(&last.address));
+                if let Some(var) = integer.filter(|_| !float_alone) {
                     result.push((RetLoc::Integer(var), var));
                 }
                 // The second integer return register at a return of a
                 // function that leaves a value it wrote there (the
                 // pair-results layer, `pair_results`).
-                let second = match kind {
-                    ReturnKind::X86 => Some("rdx"),
-                    ReturnKind::Register => Some("x1"),
-                    _ => None,
+                let second: &[&str] = match kind {
+                    ReturnKind::X86 => &["rdx", "edx"],
+                    ReturnKind::Register => &["x1", "ppc32_r4", "mips32_r3"],
+                    ReturnKind::Mips => &["mips_r3"],
+                    ReturnKind::Arm32 => &["arm_r1"],
                 };
-                if let Some(root) = second
+                if !float_alone
                     && self
                         .instructions(block)
                         .last()
                         .is_some_and(|last| self.float_sites.second_returns.contains(&last.address))
-                    && let Some(var) = lookup(root)
+                    && let Some(var) = second.iter().find_map(|root| lookup(root))
                     && !result.iter().any(|(_, seen)| *seen == var)
                 {
                     result.push((RetLoc::Second(var), var));
                 }
                 // 68000 family: the registers and condition codes a return
                 // is reached with holding a value the function wrote
-                // (`m68k_results`).
+                // (`m68k_results`). AArch64: those made for the caller
+                // (`left_registers`).
                 if let Some(roots) = self
                     .instructions(block)
                     .last()
                     .and_then(|last| self.float_sites.left_returns.get(&last.address))
                 {
                     for root in roots {
-                        if let Some(var) = lookup(root)
+                        let flags = *root == super::left_registers::FLAGS_NAME;
+                        let var = if flags {
+                            self.vars.lookup(&Variable::Nzcv)
+                        } else {
+                            lookup(root)
+                        };
+                        if let Some(var) = var
                             && !result.iter().any(|(_, seen)| *seen == var)
                         {
                             result.push((RetLoc::Left(var), var));
@@ -4838,6 +5362,15 @@ impl<'a> Builder<'a> {
                         {
                             result.push((RetLoc::Live(var), var));
                         }
+                    }
+                }
+                // The registers of a floating-point result no text of this
+                // CPU shows (`left_floats`).
+                for root in self.float_sites.left_floats {
+                    if let Some(var) = lookup(root)
+                        && !result.iter().any(|(_, seen)| *seen == var)
+                    {
+                        result.push((RetLoc::Live(var), var));
                     }
                 }
                 // XMM0 at a return it reaches with a value nothing else
@@ -5141,8 +5674,15 @@ impl<'a> Builder<'a> {
         };
         // Go's register ABI returns further integer results in the
         // registers after the first: a read of one after the call reads a
-        // result of the call, not an unknown.
+        // result of the call, not an unknown. So does one of R1 after a call
+        // that leaves a `double` in R0 and R1 (`FloatSites::words`).
+        let two_words = !self.float_sites.words.is_empty()
+            && self
+                .insns
+                .get(self.current as usize)
+                .is_some_and(|insn| self.float_sites.words.contains(&insn.address));
         let further_results: &[&str] = match (unknowns, results) {
+            (Unknowns::Call(CallConvention::Aapcs32), Some(_)) if two_words => &["arm_r1"],
             (Unknowns::Call(convention), Some(_)) => go_further_result_registers(convention),
             _ => &[],
         };
@@ -5181,10 +5721,15 @@ impl<'a> Builder<'a> {
             // Both x86-64 conventions return with the direction flag clear
             // (System V ABI 3.2.1 and Microsoft x64 "Caller/callee saved
             // registers": DF must be clear on function entry and return),
-            // so under the assumed convention the call leaves DF zero.
+            // and so do the 32-bit ones of Windows, so under the assumed
+            // convention the call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::I386(_)
+                )
             ) && !restarts
                 && self.var_list()[var].variable == Variable::DirectionFlag
             {
@@ -5272,7 +5817,9 @@ impl<'a> Builder<'a> {
     /// shown as the result. A return it reaches with a value an instruction
     /// of the function wrote (not the entry value or what a call left) is
     /// reported, as `xmm_results` reports one for the conventions it knows,
-    /// so the function is not presented as complete.
+    /// so the function is not presented as complete. What a return leaves
+    /// in D0 under the hard-float variant is judged later, when it is known
+    /// what the text shows (`left_floats`).
     fn arm32_vfp_result(&mut self, block: usize, values: &[(RetLoc, ValueId)]) {
         let Some(last) = self.instructions(block).last() else {
             return;
@@ -5283,29 +5830,65 @@ impl<'a> Builder<'a> {
             return;
         }
         let address = last.address;
-        let written = values.iter().any(|&(loc, value)| {
-            matches!(loc, RetLoc::Live(var)
-                if ARM32_VFP_RESULTS.iter().any(|root| self.function.var_is(var, root)))
-                && !matches!(
-                    self.function.values[value as usize].op,
-                    Op::LiveIn(_) | Op::Unknown { .. }
-                )
-        });
-        if written {
-            self.add_issue(IssueKind::FloatReturnNotRendered, Some(address));
+        // Under the hard-float AAPCS32 the registers are the convention's,
+        // and what another argument register held at entry is a value the
+        // function moved: the registers are compared, not only the kind of
+        // the value.
+        let named = self.options.late_float_results && self.float_sites.returns.contains(&address);
+        for &(loc, value) in values {
+            let RetLoc::Live(var) = loc else {
+                continue;
+            };
+            let name = self.function.var_name(var);
+            if !ARM32_VFP_RESULTS.contains(&name.as_str()) {
+                continue;
+            }
+            let written = match self.function.values[value as usize].op {
+                Op::Unknown { .. } => false,
+                Op::LiveIn(source) => named && source != var,
+                _ => true,
+            };
+            if written {
+                let kind = super::left_floats::register(&name)
+                    .filter(|_| named)
+                    .map_or(IssueKind::FloatReturnNotRendered, IssueKind::FloatLeft);
+                self.add_issue(kind, Some(address));
+            }
+        }
+    }
+
+    /// Whether the jump at `address` hands `var` to a callee known to read it
+    /// (`FloatSites::jump_inputs`).
+    fn handed_by_jump(&self, address: Option<u64>, var: VarId) -> bool {
+        let sites = self.float_sites;
+        let Some(address) = address.filter(|_| !sites.jump_inputs.is_empty()) else {
+            return false;
+        };
+        match &self.var_list()[usize::from(var)].variable {
+            Variable::Register { root } => {
+                sites.jump_inputs.iter().any(|name| *name == root.as_str())
+                    && sites.declared_as(address, root) != Declared::No
+            }
+            _ => false,
         }
     }
 
     fn observed(&mut self, block: usize) -> Result<Vec<(RetLoc, ValueId)>, Stop> {
         let mut values = Vec::new();
+        let last = self.instructions(block).last().map(|last| last.address);
         for (loc, var) in self.exit_observations(block) {
             let lazy = matches!(
                 self.stacks[usize::from(var)].last(),
                 Some(Reach::Lazy { .. })
             );
             // Candidate state left unknown by a call or an unmodeled
-            // instruction is not created just to be listed.
-            if lazy && matches!(loc, RetLoc::Live(_)) && !self.options.observe_all_exits {
+            // instruction is not created just to be listed, but for the
+            // callee that reads it.
+            if lazy
+                && matches!(loc, RetLoc::Live(_))
+                && !self.options.observe_all_exits
+                && !self.handed_by_jump(last, var)
+            {
                 if let Some(reach @ Reach::Lazy { .. }) =
                     self.stacks[usize::from(var)].last().copied()
                     && let Some(bindings) = &mut self.bindings
@@ -5367,6 +5950,8 @@ impl<'a> Builder<'a> {
             );
             let ccmp_flags = self.options.aarch64_ccmp_flags;
             let svc_registers = self.options.arm32_svc_registers;
+            let x86_memory_operands = self.options.x86_memory_operands;
+            let part_reads = self.options.arm32_part_reads;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -5377,6 +5962,8 @@ impl<'a> Builder<'a> {
                     darwin_stack_check,
                     ccmp_flags,
                     svc_registers,
+                    x86_memory_operands,
+                    part_reads,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -5389,6 +5976,8 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_memory_operands: false,
+                    part_reads: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -5402,6 +5991,8 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_memory_operands: false,
+                    part_reads: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };
@@ -5422,7 +6013,11 @@ impl<'a> Builder<'a> {
                     && self.pending.is_empty()
                     && control_of(instruction) == Control::None =>
                 {
-                    Fate::NoEffect
+                    if self.fences.is_empty() {
+                        Fate::NoEffect
+                    } else {
+                        self.fence_or_nothing()?
+                    }
                 }
                 _ => Fate::Lowered,
             };
@@ -5473,9 +6068,19 @@ impl<'a> Builder<'a> {
             // stack probe, `super::pe_stack_probe`): every register it
             // keeps is left as it was, not written with its own value, so
             // a later call does not find it set.
-            let keeps_unwritten = unknowns == Unknowns::Call(CallConvention::MicrosoftX64)
-                && crate::callee_effects::kept_call(&instruction.effects).is_some()
-                && crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax");
+            // The same holds for the second result register of a 32-bit ARM
+            // call (`super::second_registers`).
+            let keeps_unwritten = match unknowns {
+                Unknowns::Call(CallConvention::MicrosoftX64) => {
+                    crate::callee_effects::kept_call(&instruction.effects).is_some()
+                        && crate::callee_effects::kept_registers(&instruction.effects)
+                            .contains(&"rax")
+                }
+                Unknowns::Call(CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp) => {
+                    crate::callee_effects::kept_call(&instruction.effects).is_some()
+                }
+                _ => false,
+            };
             self.commit(
                 block,
                 unknowns,
@@ -5558,7 +6163,15 @@ impl<'a> Builder<'a> {
                 }
             }
             NodeExit::Return => {
-                let values = self.observed(block)?;
+                let mut values = self.observed(block)?;
+                // `POP {R0}; BX R0`, the return of a Game Boy Advance
+                // function without a result (`crate::gba_ir`): the register
+                // holds the return address.
+                if let Some(target) = &control.return_target
+                    && instructions.last().is_some_and(returns_through_argument)
+                {
+                    values.retain(|&(_, value)| value != target.id);
+                }
                 self.arm32_vfp_result(block, &values);
                 if self.return_assumption.is_none() {
                     let id = self.function.assumptions.len() as AssumptionId;
@@ -5666,12 +6279,12 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &IdMap<ValueId, bool>) -> bool {
+    fn input_is_unknown(&self, reach: Reach, merged: &[bool]) -> bool {
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
                 Op::Unknown { .. } => true,
-                Op::Phi { .. } => merged.get(&id).copied().unwrap_or(false),
+                Op::Phi { .. } => merged[id as usize],
                 _ => false,
             },
         }
@@ -5689,34 +6302,56 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: IdMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        let mut merged = vec![false; self.function.values.len()];
+        for &phi in &phis {
+            merged[phi as usize] = true;
+        }
+        // The phis still assumed so, in order.
+        let mut open = phis.clone();
+        // The work of the last round, which looked at what stays merged.
+        let mut round;
         loop {
             let mut changed = false;
-            for &phi in &phis {
-                if !merged[&phi] {
-                    continue;
-                }
+            round = 0;
+            let mut kept = 0;
+            for at in 0..open.len() {
+                let phi = open[at];
                 let inputs = self
                     .phi_inputs
                     .get(&phi)
                     .map_or(&[][..], |inputs| inputs.as_slice());
-                self.budget.spend(inputs.len() as u64 + 1)?;
+                let work = inputs.len() as u64 + 1;
+                round += work;
+                self.budget.spend(work)?;
                 if inputs
                     .iter()
                     .any(|&(_, reach)| !self.input_is_unknown(reach, &merged))
                 {
-                    merged.insert(phi, false);
+                    merged[phi as usize] = false;
                     changed = true;
+                } else {
+                    open[kept] = phi;
+                    kept += 1;
                 }
             }
+            open.truncate(kept);
             if !changed {
                 break;
             }
         }
+        // A join of another register may hold a copy of XMM0; in a function
+        // that never names XMM0 none does.
+        let floats = self.options.win64_xmm0_joins && self.vars.lookup_register("xmm0").is_some();
+        if floats || !self.float_sites.left_behind.is_empty() {
+            self.keep_result_joins(&phis, &open, &mut merged)?;
+        } else if self.options.win64_xmm0_joins {
+            // What it spends to find that there is none.
+            self.budget.spend(round)?;
+        }
         // The causes behind each merged phi, through other merged phis.
         let mut stamp = vec![ValueId::MAX; self.function.values.len()];
-        for &phi in &phis {
-            if !merged[&phi] {
+        for &phi in &open {
+            if !merged[phi as usize] {
                 continue;
             }
             let mut causes = BTreeSet::new();
@@ -5759,7 +6394,7 @@ impl<'a> Builder<'a> {
             // A phi reached only around a cycle of merged phis has no cause
             // of its own; it is unreachable state and stays a phi.
             let Some(&cause) = causes.first() else {
-                merged.insert(phi, false);
+                merged[phi as usize] = false;
                 continue;
             };
             let value = &mut self.function.values[phi as usize];
@@ -5777,7 +6412,7 @@ impl<'a> Builder<'a> {
             for phi in listed {
                 self.budget.spend(preds.len() as u64 + 1)?;
                 let mut inputs = self.phi_inputs.remove(&phi).unwrap_or_default();
-                if merged[&phi] {
+                if merged[phi as usize] {
                     continue;
                 }
                 kept.push(phi);
@@ -5818,9 +6453,178 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Take back from `merged` every join that something reads and in which
+    /// each path brings a known value, at least two of them what different
+    /// Microsoft x64 calls left in XMM0, or what two functions called set for
+    /// their caller in another register (`left_registers`). A call result is named after
+    /// construction (`call_results`), so until then it is an unknown of one
+    /// cause; one unknown of several causes is no call's. The path of each
+    /// value stays with its input, so no value is credited to another
+    /// call, and a path that wrote the register brings what it wrote. A
+    /// join with an unknown on some path is still one unknown. `open` are
+    /// the phis of `phis` that `merged` holds.
+    fn keep_result_joins(
+        &mut self,
+        phis: &[ValueId],
+        open: &[ValueId],
+        merged: &mut [bool],
+    ) -> Result<(), LimitHit> {
+        // The one call an input is such a result of.
+        let result_of = |builder: &Self, reach: Reach| {
+            let (cause, var) = match reach {
+                Reach::Lazy { cause, var } => (cause, var),
+                Reach::Dropped(_) => return None,
+                Reach::Value(id) => match builder.function.values[id as usize].op {
+                    Op::Unknown { cause, var } => (cause, var),
+                    _ => return None,
+                },
+            };
+            let float = builder.options.win64_xmm0_joins
+                && builder.function.var_is(var, "xmm0")
+                && builder.plans[cause as usize].unknowns
+                    == Some(Unknowns::Call(CallConvention::MicrosoftX64));
+            let left = || {
+                let insn = builder.function.insns.get(cause as usize)?;
+                let left = builder.float_sites.left_behind.get(&insn.address)?;
+                left.iter()
+                    .any(|root| builder.function.var_is(var, root))
+                    .then_some(cause)
+            };
+            if float { Some(cause) } else { left() }
+        };
+        // The merged joins with a call result on every path, directly or
+        // through another such join: a greatest fixed point.
+        let mut candidates: Vec<ValueId> = Vec::new();
+        let mut any = false;
+        for &phi in open {
+            let inputs = self.phi_inputs.get(&phi).map_or(&[][..], |inputs| inputs);
+            self.budget.spend(inputs.len() as u64 + 1)?;
+            let mut results = 0;
+            let holds = inputs.iter().all(|&(_, reach)| {
+                let result = result_of(self, reach).is_some();
+                results += usize::from(result);
+                result
+                    || matches!(reach, Reach::Value(id)
+                        if matches!(self.function.values[id as usize].op, Op::Phi { .. }))
+            });
+            if holds {
+                candidates.push(phi);
+                any |= results > 0;
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        let mut known = vec![false; self.function.values.len()];
+        for &phi in &candidates {
+            known[phi as usize] = true;
+        }
+        loop {
+            let mut changed = false;
+            let mut kept = 0;
+            for at in 0..candidates.len() {
+                let phi = candidates[at];
+                let inputs = self.phi_inputs.get(&phi).map_or(&[][..], |inputs| inputs);
+                self.budget.spend(inputs.len() as u64 + 1)?;
+                let holds = inputs.iter().all(|&(_, reach)| match reach {
+                    Reach::Value(id)
+                        if matches!(self.function.values[id as usize].op, Op::Phi { .. }) =>
+                    {
+                        known[id as usize]
+                    }
+                    _ => true,
+                });
+                if holds {
+                    candidates[kept] = phi;
+                    kept += 1;
+                } else {
+                    known[phi as usize] = false;
+                    changed = true;
+                }
+            }
+            candidates.truncate(kept);
+            if !changed {
+                break;
+            }
+        }
+        // Of those, the ones that bring the results of two calls together.
+        let mut joins: Vec<ValueId> = Vec::new();
+        for &phi in &candidates {
+            let mut seen = vec![phi];
+            let mut next = 0;
+            let mut first = None;
+            let mut several = false;
+            while let Some(&at) = seen.get(next)
+                && !several
+            {
+                next += 1;
+                let inputs = self.phi_inputs.get(&at).map_or(&[][..], |inputs| inputs);
+                self.budget.spend((inputs.len() * seen.len()) as u64 + 1)?;
+                for &(_, reach) in inputs {
+                    match (result_of(self, reach), reach) {
+                        (Some(cause), _) => several |= *first.get_or_insert(cause) != cause,
+                        (None, Reach::Value(id)) if !seen.contains(&id) => seen.push(id),
+                        _ => {}
+                    }
+                }
+            }
+            if several {
+                joins.push(phi);
+            }
+        }
+        if joins.is_empty() {
+            return Ok(());
+        }
+        // A join only a candidate argument list holds is not read: the
+        // list ends at it, as at any unknown.
+        self.budget.spend(self.function.values.len() as u64)?;
+        let mut read =
+            super::call_results::really_read(&self.function, self.float_sites.moved_results);
+        // A round costs the inputs of every phi read so far; those of an
+        // earlier round have nothing left to mark.
+        let mut unread = phis.to_vec();
+        let mut marked = 0;
+        loop {
+            let mut changed = false;
+            self.budget.spend(marked)?;
+            let mut kept = 0;
+            for at in 0..unread.len() {
+                let phi = unread[at];
+                if !read[phi as usize] {
+                    unread[kept] = phi;
+                    kept += 1;
+                    continue;
+                }
+                let inputs = self.phi_inputs.get(&phi).map_or(&[][..], |inputs| inputs);
+                let work = inputs.len() as u64 + 1;
+                marked += work;
+                self.budget.spend(work)?;
+                for &(_, reach) in inputs {
+                    if let Reach::Value(id) = reach
+                        && !read[id as usize]
+                    {
+                        read[id as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            unread.truncate(kept);
+            if !changed {
+                break;
+            }
+        }
+        for phi in joins {
+            if read[phi as usize] {
+                merged[phi as usize] = false;
+            }
+        }
+        Ok(())
+    }
+
     /// A call's speculative arguments and the registers a leaving edge may
     /// pass on are listed only where they hold a value. A proved ARC input
-    /// is a real read even when its value is unknown.
+    /// is a real read even when its value is unknown, and so is a register
+    /// a callee is known to read (`Self::handed_by_jump`).
     fn drop_unread_unknowns(&mut self) -> Result<(), LimitHit> {
         let unknown: Vec<bool> = self
             .function
@@ -5828,7 +6632,53 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|value| matches!(value.op, Op::Unknown { .. }))
             .collect();
+        // What a call left in its second result register: where the function
+        // moved it to another one for a later call, or reads it itself, that
+        // call may take it (`Self::holds_second_result`).
+        let second = self.second_word();
+        let left: Vec<bool> = match second {
+            Some(second) => {
+                let left = |op: &Op| matches!(op, Op::Unknown { var, .. } if *var == second);
+                let values = self.function.values.iter();
+                values.map(|value| left(&value.op)).collect()
+            }
+            None => Vec::new(),
+        };
+        let stays = |arg: &Arg| {
+            let ArgLoc::Register(register) = arg.loc;
+            second == Some(register) && left[arg.value as usize]
+        };
+        let mut read = Vec::new();
+        if self.function.values.iter().any(|value| match &value.op {
+            Op::Call(site) => site.args.iter().any(stays),
+            _ => false,
+        }) {
+            self.budget.spend(self.function.values.len() as u64)?;
+            read = super::call_results::really_read(&self.function, true);
+        }
         let keep_all = self.options.observe_all_exits;
+        let mut handed: Vec<(usize, VarId)> = Vec::new();
+        if !self.float_sites.jump_inputs.is_empty() {
+            for (index, block) in self.function.blocks.iter().enumerate() {
+                let (Terminator::IndirectJump { values, .. }
+                | Terminator::Unrecovered { values, .. }) = &block.term
+                else {
+                    continue;
+                };
+                let last = block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| self.function.insns.get((block.first_insn + last) as usize))
+                    .map(|insn| insn.address);
+                handed.extend(
+                    values
+                        .iter()
+                        .map(|(loc, _)| loc.var())
+                        .filter(|&var| self.handed_by_jump(last, var))
+                        .map(|var| (index, var)),
+                );
+            }
+        }
         let assumptions = &self.function.assumptions;
         for value in &mut self.function.values {
             if let Op::Call(site) = &mut value.op {
@@ -5847,17 +6697,28 @@ impl<'a> Builder<'a> {
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
                 if !proved {
-                    site.args.retain(|arg| !unknown[arg.value as usize]);
+                    site.args.retain(|arg| {
+                        let ArgLoc::Register(register) = arg.loc;
+                        !unknown[arg.value as usize]
+                            || !arg.declared.is_no()
+                            || second.is_some_and(|second| {
+                                left[arg.value as usize]
+                                    && (register != second || read[arg.value as usize])
+                            })
+                    });
                 }
             }
         }
-        for block in &mut self.function.blocks {
+        for (index, block) in self.function.blocks.iter_mut().enumerate() {
             if let Terminator::Return { values, .. }
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
             {
                 values.retain(|(loc, value)| {
-                    keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[*value as usize]
+                    keep_all
+                        || !matches!(loc, RetLoc::Live(_))
+                        || !unknown[*value as usize]
+                        || handed.contains(&(index, loc.var()))
                 });
             }
         }
@@ -6007,10 +6868,13 @@ impl<'a> Builder<'a> {
         self.stats.phis = self.function.phi_count();
         self.stats.unknowns = self.function.unknown_count();
         self.stats.work = self.options.work_budget - self.budget.remaining();
+        let asks = self.float_sites.asks_beside;
+        let asks = asks.map_or_else(Asks::default, |convention| self.side_asks(convention));
         Ok(Build {
             function: self.function,
             stats: self.stats,
             bindings: self.bindings,
+            asks,
         })
     }
 
@@ -6230,7 +7094,11 @@ impl Sink for Builder<'_> {
         self.write(var, memory)
     }
 
-    fn call_args(&mut self, convention: CallConvention) -> Result<Vec<Arg>, Stop> {
+    fn call_args(
+        &mut self,
+        convention: CallConvention,
+        target: &ControlTarget,
+    ) -> Result<Vec<Arg>, Stop> {
         // A convention that passes nothing in its return register still
         // meets callees that read it or leave it in place: a stack probe,
         // a stack-cookie check, an indirect-call guard that is handed its
@@ -6244,9 +7112,20 @@ impl Sink for Builder<'_> {
         // The XMM registers that hold a floating-point argument nothing
         // else shows, at a Microsoft x64 call (`FloatSites`).
         let float_registers = float_argument_registers(convention).unwrap_or(&[]);
+        let site = self
+            .insns
+            .get(self.current as usize)
+            .map_or(0, |insn| insn.address);
+        let declared = match convention {
+            CallConvention::MicrosoftX64 => self.float_sites.declared(site),
+            CallConvention::SysvAmd64 => {
+                self.float_sites.declared(site) | u16::from(self.float_sites.read_by_callee(site))
+            }
+            _ => u16::from(self.float_sites.read_by_callee(site)),
+        };
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
             Some(insn) if !float_registers.is_empty() => (
-                self.float_sites.shown(insn.address),
+                self.float_sites.listed(insn.address),
                 self.float_sites
                     .spare
                     .get(&insn.address)
@@ -6260,6 +7139,11 @@ impl Sink for Builder<'_> {
             .enumerate()
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
             .map(|(_, root)| root);
+        let through = self
+            .float_sites
+            .pointers
+            .then(|| super::calls::called_through(target, || self.in_front(site)))
+            .flatten();
         // At most one argument per register looked at.
         let mut args = Vec::with_capacity(
             convention.input_registers().len()
@@ -6280,10 +7164,12 @@ impl Sink for Builder<'_> {
             {
                 let value = self.read_after_slot(var)?;
                 args.push(Arg {
+                    declared: Declared::No,
                     loc: ArgLoc::Register(var),
                     value: value.id,
                     written: true,
                     spare: false,
+                    pointer: false,
                 });
                 continue;
             }
@@ -6301,12 +7187,48 @@ impl Sink for Builder<'_> {
                     .iter()
                     .position(|name| name == root)
                     .is_some_and(|index| float_spare & (1 << index) != 0);
-            if let Some(value) = self.peek(var)? {
+            let declared = match declared {
+                0 => Declared::No,
+                _ => self.float_sites.declared_as(site, root),
+            };
+            // What the declaration or the body of the callee reads is read,
+            // also when it is unknown.
+            let value = match declared {
+                Declared::No if self.holds_second_result(var) => Some(self.read(var)?),
+                Declared::No => self.peek(var)?,
+                _ => Some(self.read(var)?),
+            };
+            if let Some(value) = value {
                 args.push(Arg {
+                    declared,
                     loc: ArgLoc::Register(var),
                     value: value.id,
                     written,
                     spare,
+                    pointer: through.is_some_and(|through| **through == **root),
+                });
+            }
+        }
+        // What the callee reads beside its arguments is read, also when it is
+        // unknown.
+        for root in self
+            .float_sites
+            .entry_inputs
+            .get(&site)
+            .into_iter()
+            .flatten()
+        {
+            let Some(var) = self.vars.lookup_register(root) else {
+                continue;
+            };
+            if !args.iter().any(|arg| arg.loc == ArgLoc::Register(var)) {
+                args.push(Arg {
+                    declared: Declared::Only,
+                    loc: ArgLoc::Register(var),
+                    value: self.read(var)?.id,
+                    written: false,
+                    spare: false,
+                    pointer: false,
                 });
             }
         }

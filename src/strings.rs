@@ -1167,7 +1167,23 @@ pub(crate) fn build_with_limits(
     // fileset view holds the collection's strings at their true addresses,
     // with file offsets into the collection. A relocatable object is listed
     // as it is stored (observed section offsets), not through its layout.
-    let source = nav_format::resolve_observed(root, snapshot)?;
+    let source = match nav_format::resolve_observed(root, snapshot) {
+        Ok(source) => source,
+        Err(error) => {
+            return match nav_format::observed_unsupported(error)? {
+                Opened::Unsupported(message) => Ok(unsupported(binary_id, message)),
+                Opened::Image(..) => unreachable!("an error is no image"),
+            };
+        }
+    };
+    // A PlayStation Vita module is read through its derived image: offsets
+    // are offsets there, and what zword appended is not listed.
+    let derived_end = match &source {
+        crate::native_view::ImageSource::Native(path) if path != snapshot => {
+            crate::vita::layout::input_bytes_end(path, binary_id)
+        }
+        _ => None,
+    };
     if matches!(source, crate::native_view::ImageSource::FilesetX1 { .. }) {
         // Indexing the parent would otherwise skip the V2 eligibility check.
         source.open()?.verify_fileset_x1_view(binary_id)?;
@@ -1187,7 +1203,7 @@ pub(crate) fn build_with_limits(
         layout,
         warnings,
         regions,
-        scan,
+        mut scan,
     }) = scan_image(&mut source, limits)?
     else {
         return Ok(unsupported(
@@ -1196,6 +1212,9 @@ pub(crate) fn build_with_limits(
              containers, materialize a member first.",
         ));
     };
+    if let Some(end) = derived_end {
+        scan.rows.retain(|row| row.file_offset < end);
+    }
     let rows = scan.rows;
     let budget_limited = !scan.bounded_by.is_empty();
     let mut coverage = StringCoverage {
@@ -1255,6 +1274,7 @@ pub(crate) fn build_with_limits(
         file_offset_base: match origin {
             ViewOrigin::Binary => "binary",
             ViewOrigin::MachoSliceParent { .. } => "universal_parent",
+            ViewOrigin::LaidOut(base) => base,
         }
         .to_owned(),
         coverage,
@@ -1401,7 +1421,7 @@ fn publish(root: &Path, mut manifest: Manifest, rows: &[Row]) -> Result<StringIn
     output.get_ref().sync_all()?;
     drop(output);
     let path = index_path(&directory, &index_id);
-    match fs::hard_link(&temporary, &path) {
+    match crate::store::publish_new(&temporary, &path) {
         Ok(()) => {
             if let Ok(directory) = File::open(&directory) {
                 let _ = directory.sync_all();
@@ -1542,6 +1562,20 @@ pub fn find_index(root: &Path, binary_id: &str) -> Result<Option<StringIndex>> {
         ) else {
             continue;
         };
+        // Built from a Wii U RPX/RPL as it is stored, before it was laid out.
+        if manifest.metadata.architecture == crate::power::PPC32_ARCHITECTURE
+            && crate::wiiu_rpx::is_rpx_file(&directory.join("input.bin"))
+        {
+            continue;
+        }
+        // Built from a PlayStation Vita module as it is stored, before it was
+        // laid out. (A module that cannot be is still listed as stored.)
+        if manifest.metadata.file_offset_base == "binary"
+            && manifest.metadata.architecture == "arm"
+            && crate::vita::is_laid_out_input(root, binary_id, &directory.join("input.bin"))
+        {
+            continue;
+        }
         if manifest.metadata.profile == STRING_PROFILE
             && found.as_ref().is_none_or(|best| index_id < best.index_id)
         {
@@ -1998,8 +2032,11 @@ pub struct ReferenceIndexSummary {
 pub enum StringReferenceState {
     /// At least one indexed instruction encodes this string's first address.
     Found,
-    /// The index has no instruction that encodes the first address.
+    /// No instruction encodes the first address, by an index of all code.
     None,
+    /// The index has no such instruction, but it is not complete: code it does
+    /// not cover may have one.
+    Partial,
     /// The string has no preferred virtual address, so code cannot address it.
     Unmapped,
     /// No data-reference index was available to search.
@@ -2038,6 +2075,10 @@ pub struct StringReferencePage {
     pub total: usize,
     pub next_offset: Option<usize>,
     pub strings: Vec<StringReferences>,
+    /// What an index that is not complete leaves out. More references may
+    /// exist, also of a string that has some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references_note: Option<String>,
     pub note: &'static str,
 }
 
@@ -2049,22 +2090,62 @@ const BUILD_REFERENCES: &str = "Run prepare_sweep, then run_sweep_slice until pe
 /// index it chose before it could be opened.
 const REPLACED_INDEX_RETRIES: usize = 3;
 
-const UNSUPPORTED_REFERENCES: &str = "The reference index records data references for x86-64 and \
-     AArch64 code only, so the users of a string in this image cannot be listed. Look for the \
-     string's address in the pseudocode or instructions of candidate functions (decompile_at, \
-     read_function).";
+const UNSUPPORTED_REFERENCES: &str = "The reference index records data references for x86-64, \
+     AArch64 and RISC-V code only, so the users of a string in this image cannot be listed. Look \
+     for the string's address in the pseudocode or instructions of candidate functions \
+     (decompile_at, read_function).";
 
-/// Architectures, as named in the string index, whose graphs produce no data
-/// references: the reference index skips i386, ARM32 and PowerPC operands
-/// (PowerPC data uses are found by the quick reference scan behind the
-/// one-call tools instead).
-fn lacks_data_references(architecture: &str) -> bool {
-    matches!(architecture, "i386" | "arm")
-        || crate::power::Variant::for_architecture(architecture).is_some()
-        || crate::sparc::Variant::for_architecture(architecture).is_some()
-        || architecture == crate::avr::ARCHITECTURE
-        || crate::xtensa::is_xtensa(architecture)
-        || crate::m68k::is_m68k(architecture)
+/// Whether the reference index has no data references for the code of an
+/// image, by its format and architecture as the string index names them. The
+/// quick reference scan behind the one-call tools has them for more
+/// instruction sets.
+fn lacks_data_references(format: &str, architecture: &str) -> bool {
+    !crate::analysis::InstructionSet::for_format(format, architecture)
+        .is_some_and(references::reads_data_references)
+}
+
+/// What an index that is not complete says of the strings of a page, with what
+/// it leaves out.
+fn partial_references_note(coverage: &references::ReferenceCoverage) -> String {
+    let mut missing = Vec::new();
+    let mut count = |number: u64, what: &str| {
+        if number != 0 {
+            missing.push(format!("{number} {what}"));
+        }
+    };
+    count(
+        coverage
+            .candidate_count
+            .saturating_sub(coverage.graphs_indexed) as u64,
+        "functions that are not in it",
+    );
+    count(
+        coverage.partial_graphs as u64,
+        "functions that are in it in part",
+    );
+    count(
+        coverage.unexplored_bytes,
+        "bytes of code outside every function",
+    );
+    count(
+        coverage
+            .indirect_sites
+            .saturating_sub(coverage.resolved_table_sites) as u64,
+        "indirect jumps and calls whose targets it does not know",
+    );
+    count(
+        coverage.unresolved_direct_sites as u64,
+        "direct jumps and calls it could not follow",
+    );
+    let missing = if missing.is_empty() {
+        "the search for functions was not complete".to_owned()
+    } else {
+        missing.join(", ")
+    };
+    format!(
+        "The reference index is partial ({missing}): more references may exist, and \
+         reference_total 0 does not say that no code uses a string."
+    )
 }
 
 /// Choose the data-reference index that covers the most graphs, among every
@@ -2143,7 +2224,10 @@ pub fn references_to_strings(
          string's list with read_references_to (CLI: xref-to)."
     );
     let strings = page(root, binary_id, string_index_id, query, offset, limit)?;
-    let unsupported = lacks_data_references(&strings.index.metadata.architecture);
+    let unsupported = lacks_data_references(
+        &strings.index.metadata.format,
+        &strings.index.metadata.architecture,
+    );
     let mut summary = match reference_index_id {
         _ if unsupported => ReferenceIndexSummary {
             state: ReferenceIndexState::UnsupportedArchitecture,
@@ -2201,6 +2285,9 @@ pub fn references_to_strings(
         .index
         .as_ref()
         .filter(|_| summary.state == ReferenceIndexState::Ready);
+    let is_complete = ready.is_some_and(|index| {
+        matches!(index.metadata.status, references::ReferenceStatus::Complete)
+    });
     let mut rows = Vec::with_capacity(strings.strings.len());
     for string in strings.strings {
         let mut entry = StringReferences {
@@ -2225,10 +2312,10 @@ pub fn references_to_strings(
                     let found = reader.page(address, 0, max_references)?;
                     entry.reference_total = found.total;
                     entry.references_next_offset = found.next_offset;
-                    entry.references_state = if found.total == 0 {
-                        StringReferenceState::None
-                    } else {
-                        StringReferenceState::Found
+                    entry.references_state = match (found.total, is_complete) {
+                        (0, true) => StringReferenceState::None,
+                        (0, false) => StringReferenceState::Partial,
+                        _ => StringReferenceState::Found,
                     };
                     entry.references = found
                         .references
@@ -2261,6 +2348,9 @@ pub fn references_to_strings(
         }
     }
     Ok(StringReferencePage {
+        references_note: ready
+            .filter(|_| !is_complete)
+            .map(|index| partial_references_note(&index.metadata.coverage)),
         status: match ready {
             Some(index) => serde_json::to_value(index.metadata.status)?
                 .as_str()
@@ -2298,6 +2388,32 @@ pub(crate) fn import_fixture(root: &Path, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_directories_of_tests_are_taken_for_left_over() {
+        let time = 1_798_000_000_000_000_000;
+        for (name, old) in [
+            (
+                "zword-nav-mcp-reply-once-99128-1797999999999999999-82",
+                true,
+            ),
+            (
+                "zword-nav-mcp-reply-once-99128-1798000000000000000-82",
+                false,
+            ),
+            ("zword-mcp-children-99128-1797999999999999999", true),
+            ("zword-mcp-children-99128-1798031786107054900", false),
+            // What a user may have there.
+            ("zword-mcp-1797999999999999999", false),
+            ("zword-mcp-store", false),
+            ("zword-mcp-store-2026-12", false),
+            ("zword-nav-1797999999999999999-1", false),
+            ("zword-1-1797999999999999999", false),
+            ("zword", false),
+        ] {
+            assert_eq!(fixtures::made_before(name, time), old, "{name}");
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -3019,6 +3135,14 @@ mod tests {
         assert_eq!(user.reference.bytes, "488d05f9002000");
         assert_eq!(user.function_name.as_deref(), Some("main"));
 
+        // Bytes of the code segment are outside every function (the file
+        // header, for one), so also a string with a user may have others.
+        let note = joined.references_note.as_deref().unwrap();
+        assert!(
+            note.contains(" bytes of code outside every function"),
+            "{note}"
+        );
+
         // A mapped string that no instruction addresses, and an unmapped one.
         let unused = references_to_strings(
             root,
@@ -3036,8 +3160,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             unused.strings[0].references_state,
-            StringReferenceState::None
+            StringReferenceState::Partial
         );
+        assert_eq!(unused.references_note.as_deref(), Some(note));
         let unmapped = references_to_strings(
             root,
             &binary_id,
@@ -3056,6 +3181,97 @@ mod tests {
             unmapped.strings[0].references_state,
             StringReferenceState::Unmapped
         );
+    }
+
+    /// The same image with a code segment of which every byte is decoded: a
+    /// string no instruction addresses has no user, and nothing is left out.
+    #[test]
+    fn a_string_has_no_user_under_a_complete_reference_index() {
+        use crate::{discovery::DiscoveryLimits, sweep};
+
+        let scratch = fixtures::Scratch::new("strings-xref-complete");
+        let root = &scratch.0;
+        let mut bytes = fixtures::elf64();
+        bytes[0x107..0x13f].fill(0x90);
+        bytes[0x13f] = 0xc3;
+        // The first program header: only the code section is loaded.
+        for (at, value) in [
+            (0x48, 0x100_u64),
+            (0x50, 0x40_0100),
+            (0x58, 0x40_0100),
+            (0x60, 0x40),
+            (0x68, 0x40),
+        ] {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let (binary_id, index) = built(root, &bytes);
+        let prepared = sweep::prepare_sweep(root, &binary_id, DiscoveryLimits::default()).unwrap();
+        while sweep::run_sweep_slice(root, &binary_id, &prepared.sweep_id, 8)
+            .unwrap()
+            .pending
+            > 0
+        {}
+        references::build_with_options(root, &binary_id, &prepared.sweep_id, true).unwrap();
+        for (text, state) in [
+            ("rw-string", StringReferenceState::None),
+            ("Hello, zword!", StringReferenceState::Found),
+        ] {
+            let query = StringQuery {
+                contains: Some(text.to_owned()),
+                ..StringQuery::default()
+            };
+            let page =
+                references_to_strings(root, &binary_id, &index.index_id, None, &query, 0, 4, 8)
+                    .unwrap();
+            assert_eq!(page.status, "complete");
+            assert_eq!(page.strings[0].references_state, state);
+            assert_eq!(page.references_note, None);
+        }
+    }
+
+    /// Every instruction set whose graphs give the index no data reference: an
+    /// answer of `none` would say something no index can know.
+    #[test]
+    fn instruction_sets_without_data_references_are_told_from_the_others() {
+        for (format, architecture) in [
+            ("elf", "x86_64"),
+            ("pe", "x86_64"),
+            ("macho", "x86_64"),
+            ("elf", "aarch64"),
+            ("macho", "aarch64"),
+            ("elf", "riscv64"),
+            ("elf", "riscv32"),
+        ] {
+            assert!(
+                !lacks_data_references(format, architecture),
+                "{architecture}"
+            );
+        }
+        for (format, architecture) in [
+            ("elf", "i386"),
+            ("pe", "i386"),
+            (crate::ne::FORMAT, "x86_16"),
+            ("elf", "arm"),
+            ("raw_firmware", "arm"),
+            ("elf", "mipsel"),
+            ("elf", "mips-r5900"),
+            ("elf", "mips32"),
+            ("elf", "mips64le"),
+            ("elf", "cell_ppu"),
+            ("elf", "cell_spu"),
+            ("elf", "ppc"),
+            ("elf", "ppc64le"),
+            ("elf", "sparcv9"),
+            ("elf", "avr"),
+            ("elf", "xtensa"),
+            ("raw_firmware", "m68k"),
+            ("unknown", "unknown"),
+        ] {
+            assert!(
+                lacks_data_references(format, architecture),
+                "{architecture}"
+            );
+        }
     }
 
     #[test]
@@ -3229,6 +3445,31 @@ mod tests {
             StringReferenceState::Unsupported
         );
         assert!(after.strings[0].references.is_empty());
+        assert_eq!(after.references_note, None);
+
+        // MIPS code has none either. The answer does not ask for an index that
+        // could not hold any.
+        let mut mips = fixtures::elf32();
+        mips[18] = 8; // EM_MIPS
+        let scratch = fixtures::Scratch::new("strings-xref-mips");
+        let (binary_id, index) = built(&scratch.0, &mips);
+        assert!(index.metadata.architecture.starts_with("mips"));
+        let page = references_to_strings(
+            &scratch.0,
+            &binary_id,
+            &index.index_id,
+            None,
+            &query,
+            0,
+            4,
+            8,
+        )
+        .unwrap();
+        assert_eq!(page.status, "unsupported");
+        assert_eq!(
+            page.strings[0].references_state,
+            StringReferenceState::Unsupported
+        );
     }
 
     #[test]

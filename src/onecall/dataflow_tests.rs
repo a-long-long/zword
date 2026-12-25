@@ -117,33 +117,42 @@ fn arm32_dataflow_tracks_definition_edits_and_saved_graphs() -> Result<()> {
         assert_eq!(edit["defined"], 1, "{edit}");
         Ok(())
     };
-    let decompile =
-        || onecall::decompile(&new_session(), &Subject::Address(SLOT), Default::default());
-    let origin = |at| value_origin(&new_session(), at, &OriginWhat::Return, Detail::Full);
-    let uses = |at| value_uses(&new_session(), at, UsesWhat::Param(1), 0, 4, Detail::Full);
+    let decompile = || {
+        onecall::answered(&new_session(), |session| {
+            onecall::decompile(session, &Subject::Address(SLOT), Default::default())
+        })
+    };
+    let origin = |at| {
+        onecall::answered(&new_session(), |session| {
+            value_origin(session, at, &OriginWhat::Return, Detail::Full)
+        })
+    };
+    let uses = |at| {
+        onecall::answered(&new_session(), |session| {
+            value_uses(session, at, UsesWhat::Param(1), 0, 4, Detail::Full)
+        })
+    };
 
     define(Arm)?;
-    let arm = decompile()?;
+    let arm = decompile();
     define(Thumb)?;
-    let thumb = decompile()?;
-    assert_ne!(arm["graph"]["artifact_id"], thumb["graph"]["artifact_id"]);
+    let thumb = decompile();
+    assert_ne!(
+        arm["graph"]["artifact_id"], thumb["graph"]["artifact_id"],
+        "{arm} {thumb}"
+    );
 
     // First SSA lookup, with both saved graphs present and A32 longer.
-    let first = origin(SLOT)?;
+    let first = origin(SLOT);
     assert_eq!(
         first["analysis"]["graph_artifact_id"], thumb["graph"]["artifact_id"],
         "{first}"
     );
     assert_eq!(first["returns"], json!([hex(SLOT)]));
     define(Arm)?;
-    let callers = caller_args(
-        &new_session(),
-        &Subject::Address(0x100a8),
-        1,
-        0,
-        8,
-        Detail::Full,
-    )?;
+    let callers = onecall::answered(&new_session(), |session| {
+        caller_args(session, &Subject::Address(0x100a8), 1, 0, 8, Detail::Full)
+    });
     assert_eq!(
         callers["call_sites"][0]["call_site"],
         hex(SLOT + 8),
@@ -153,7 +162,7 @@ fn arm32_dataflow_tracks_definition_edits_and_saved_graphs() -> Result<()> {
         callers["call_sites"][0]["sources"][0]["value"], "0x7",
         "{callers}"
     );
-    for answer in [origin(SLOT + 4)?, uses(SLOT + 4)?] {
+    for answer in [origin(SLOT + 4), uses(SLOT + 4)] {
         assert_eq!(
             answer["analysis"]["graph_artifact_id"], arm["graph"]["artifact_id"],
             "{answer}"
@@ -162,12 +171,12 @@ fn arm32_dataflow_tracks_definition_edits_and_saved_graphs() -> Result<()> {
 
     // Both SSA graphs have been prepared in this process. Only A32 owns +4.
     define(Thumb)?;
-    for answer in [origin(SLOT + 4)?, uses(SLOT + 4)?] {
+    for answer in [origin(SLOT + 4), uses(SLOT + 4)] {
         assert_eq!(answer["status"], "not_found", "{answer}");
         assert_eq!(answer["reason"], "not_in_recovered_graph", "{answer}");
     }
     assert_eq!(
-        origin(SLOT)?["analysis"]["decompilation_artifact_id"],
+        origin(SLOT)["analysis"]["decompilation_artifact_id"],
         thumb["decompilation"]["artifact_id"]
     );
     Ok(())

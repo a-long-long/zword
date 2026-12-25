@@ -47,7 +47,7 @@ use crate::ssa::Variable;
 
 use super::calls::{sp_entry_offset, stack_pointer};
 use super::hir::{ArgLoc, BlockId, Function, IntrinsicDef, Op, RetLoc, ValueId, VarId};
-use super::structure_tail::{entry_offset, link_register, register};
+use super::structure_tail::{constant, entry_offset, link_register, register};
 
 /// `value` as an offset from the entry value of the stack pointer `sp`:
 /// [`entry_offset`] reads 64-bit values and folds their constants, and
@@ -70,6 +70,20 @@ enum Form {
     Low64,
 }
 
+/// What the judgement takes into account since 0.2.5 (semantic bit 60).
+///
+/// A constant in two instructions is one too: a frame of 4 KiB or more is
+/// made by `lui t0; addi t0; add sp, sp, t0` in RISC-V code, and that gives
+/// no address of the stack away.
+#[derive(Clone, Copy)]
+pub(crate) struct Later {
+    /// What the function puts into r2 at its ELFv2 global entry point
+    /// (`GraphSideInfo::toc_set_at_entry`). A caller that enters there does
+    /// not expect its own r2 back, and one that enters behind it had this
+    /// value there: it is as good as the one at entry.
+    pub(crate) toc: Option<u64>,
+}
+
 /// The judgement of one function as the builder left it.
 pub(crate) struct EntryState<'a> {
     function: &'a Function,
@@ -83,6 +97,7 @@ pub(crate) struct EntryState<'a> {
     escaped: OnceCell<BTreeSet<i128>>,
     /// The blocks with an instruction the IR does not model.
     unmodeled: OnceCell<Vec<BlockId>>,
+    later: Option<Later>,
 }
 
 impl<'a> EntryState<'a> {
@@ -97,7 +112,12 @@ impl<'a> EntryState<'a> {
             sp,
             escaped: OnceCell::new(),
             unmodeled: OnceCell::new(),
+            later: None,
         }
+    }
+
+    pub(crate) fn with_later(self, later: Option<Later>) -> Self {
+        Self { later, ..self }
     }
 
     /// Whether the function has no frame: no instruction names the stack
@@ -161,6 +181,7 @@ impl<'a> EntryState<'a> {
             }
             if preserves.preserves_register(root) {
                 self.kept(values, var, Form::Whole, false)
+                    || (root == "ppc_r2" && self.holds_toc(values, var))
             } else if vectors
                 && matches!(
                     root.as_ref(),
@@ -171,6 +192,20 @@ impl<'a> EntryState<'a> {
             } else {
                 true
             }
+        })
+    }
+
+    /// Whether `var` holds the TOC pointer the function set at its entry at
+    /// a jump with `values`. The convention does not say whether it is ELFv2
+    /// code: that of a big-endian image is ELFv1's, whatever ABI it was built
+    /// for. The code does: an ELFv1 function takes `r2` from its caller.
+    fn holds_toc(&self, values: &[(RetLoc, ValueId)], var: VarId) -> bool {
+        self.later.and_then(|later| later.toc).is_some_and(|toc| {
+            values.iter().any(|&(loc, value)| {
+                !matches!(loc, RetLoc::Memory(_))
+                    && loc.var() == var
+                    && constant(self.function, value, 0) == Some(u128::from(toc))
+            })
         })
     }
 
@@ -268,7 +303,9 @@ impl<'a> EntryState<'a> {
         if self.unmodeled_before(load) {
             return None;
         }
-        let escaped = self.escaped.get_or_init(|| escaped(function, sp));
+        let escaped = self
+            .escaped
+            .get_or_init(|| escaped(function, sp, self.later.is_some()));
         if escaped.range(slot..slot + width).next().is_some() {
             return None;
         }
@@ -486,7 +523,8 @@ impl<'a> EntryState<'a> {
 /// of a load or a store, a constant step from one stack address to
 /// another, and the flags and comparisons of a stack address (`sub rsp,
 /// 0x10` sets flags from the old stack pointer) put no address anywhere.
-fn escaped(function: &Function, sp: VarId) -> BTreeSet<i128> {
+/// With `folded` the step may be a computation of constants.
+fn escaped(function: &Function, sp: VarId, folded: bool) -> BTreeSet<i128> {
     let mut found = BTreeSet::new();
     let mut escape = |id: ValueId| {
         if !matches!(function.value(id).op, Op::LiveIn(_))
@@ -494,6 +532,10 @@ fn escaped(function: &Function, sp: VarId) -> BTreeSet<i128> {
         {
             found.insert(offset);
         }
+    };
+    let step = |id: ValueId| {
+        matches!(function.value(id).op, Op::Const(_))
+            || (folded && constant(function, id, 0).is_some())
     };
     for value in &function.values {
         match &value.op {
@@ -507,9 +549,7 @@ fn escaped(function: &Function, sp: VarId) -> BTreeSet<i128> {
                     }
                 }
             }
-            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
-                if matches!(function.value(*b).op, Op::Const(_))
-                    || matches!(function.value(*a).op, Op::Const(_)) => {}
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) if step(*b) || step(*a) => {}
             op => op.for_each_operand(&mut escape),
         }
     }

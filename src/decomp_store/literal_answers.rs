@@ -465,7 +465,10 @@ mod tests {
         let selected = profile::for_graph_with_callees(profile::current(), &graph, &Image);
         assert_eq!(base_profile_id(selected.id), SYSTEM_FLOAT_VALUES_PROFILE);
         assert!(selected.has_scalar_floats() && selected.renders_constant_literals());
-        assert_eq!(selected.id ^ old.id, SSA_PROVENANCE_PROFILE_OFFSET);
+        assert_eq!(
+            selected.id ^ old.id,
+            SSA_PROVENANCE_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
+        );
 
         let ask = |source: &dyn CalleeSource| {
             let literals = source.constant_literals().unwrap();

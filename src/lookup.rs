@@ -550,6 +550,10 @@ pub struct QuickGraph {
     /// left relocation sites of this function unapplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unapplied_relocations: Option<String>,
+    /// The transfers of a PE graph through slots that its image's import table
+    /// may name in a part that was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_imports: Option<String>,
 }
 
 /// What a one-call decompilation returns when the image cannot be analyzed.
@@ -584,7 +588,10 @@ pub fn open_image(
         | ArtifactKind::Pe
         | ArtifactKind::Ne
         | ArtifactKind::PsxExe
+        | ArtifactKind::Gba
         | ArtifactKind::Xbe
+        // A Vita SELF is analyzed through its derived image (vita).
+        | ArtifactKind::VitaSelf
         // A COFF object is analyzed through its laid-out image (coff_obj).
         | ArtifactKind::CoffObject
         | ArtifactKind::MachOSliceView
@@ -1218,6 +1225,7 @@ fn decompile_at_keeping_with_entry_sync(
             block_count: saved.block_count,
             cached: graph_cached,
             unapplied_relocations: saved.unapplied_relocations,
+            unread_imports: saved.unread_imports,
         },
         decompilation: page,
         decompilation_cached,
@@ -1971,11 +1979,11 @@ mod tests {
                 Ok(())
             };
             let decompile = |root: &Path| {
-                onecall::decompile(
-                    &Session::new(root, &binary, &|| open(root)),
-                    &Subject::Address(ARM_SLOT),
-                    Default::default(),
-                )
+                let opener = || open(root);
+                let mut session = Session::new(root, &binary, &opener);
+                // Asked again, a cold decompile would find the graph it saved.
+                session.budget = onecall::Budget::unbounded();
+                onecall::decompile(&session, &Subject::Address(ARM_SLOT), Default::default())
             };
             let mode_of = |pin: &str| -> Result<_> {
                 Ok(
@@ -1990,7 +1998,9 @@ mod tests {
                     let mut session = Session::new(root, &binary, &opener);
                     session.cache = kept;
                     // A32 owns the return at +4. T32 returns at the first halfword.
-                    let at = onecall::function_at(&session, ARM_SLOT + 4)?;
+                    let at = onecall::answered(&session, |session| {
+                        onecall::function_at(session, ARM_SLOT + 4)
+                    });
                     assert_eq!(
                         at["match"],
                         if mode == Arm { "body" } else { "unresolved" },
@@ -2035,9 +2045,11 @@ mod tests {
             assert!(page.next_offset.is_none());
 
             let cold = decompile(root)?;
-            let graph = cold["graph"]["artifact_id"].as_str().unwrap();
+            let graph = cold["graph"]["artifact_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no graph in {cold}"));
             assert_eq!(mode_of(graph)?, Some(current));
-            assert_eq!(cold["graph"]["cached"], false);
+            assert_eq!(cold["graph"]["cached"], false, "{cold}");
             let reference = fixtures::Scratch::new("lookup-arm-mode-reference");
             assert_eq!(arm32_slot(&reference.0, thumb), binary);
             define(&reference.0, current)?;
@@ -2054,7 +2066,7 @@ mod tests {
                 }
                 probe(mode)?;
                 let warm = decompile(root)?;
-                assert_eq!(warm["graph"]["cached"], true);
+                assert_eq!(warm["graph"]["cached"], true, "{warm}");
                 assert_eq!(warm["graph"]["artifact_id"], pin);
                 assert_eq!(warm["decompilation"]["graph_artifact_id"], pin);
                 assert_eq!(warm["decompilation"]["cached"], true);
@@ -2225,7 +2237,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-elf-unguarded-tables-v1")
+                .ends_with("+reachable-disassembly-call-cycles-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")
@@ -2335,7 +2347,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-pe-signed-dispatch-v1")
+                .ends_with("+reachable-disassembly-call-cycles-v1")
         );
         let text: Vec<&str> = direct
             .decompilation

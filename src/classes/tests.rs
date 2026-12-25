@@ -430,6 +430,7 @@ fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
         merged: Vec::new(),
         code: vec![(base + 0x1000, base + 0x1020)],
         complete: true,
+        unread: None,
     };
     let (found, truncated) = itanium::defined_typeinfos(&data);
     assert!(!truncated);
@@ -488,6 +489,7 @@ fn static_mingw_typeinfos_report_a_name_scan_bound() {
         merged: Vec::new(),
         code: Vec::new(),
         complete: true,
+        unread: None,
     };
     let (found, truncated) = itanium::defined_typeinfos(&data);
     assert!(found.is_empty());
@@ -819,6 +821,7 @@ fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
         merged: Vec::new(),
         code: vec![(start, start + 15)],
         complete: true,
+        unread: None,
     };
     let symbols = Symbols {
         data: HashMap::new(),
@@ -852,5 +855,40 @@ fn pe32_exception_type_tables_are_not_vtables() {
             .collect();
         assert_eq!(tables, [0x40_2108]);
         assert!(!model.by_address.contains_key(&0x40_2408));
+    }
+}
+
+/// A slot of Android's older packed table that `DT_RELA` names as well holds
+/// what `DT_RELA` says, a symbol or a value.
+#[test]
+fn a_rela_row_decides_a_class_slot_of_the_older_packing() {
+    use crate::elf_relr::tests::{CODE, DATA, Elf, SYMBOL};
+    let (symbols, strings) = (DATA + 0x200, DATA + 0x300);
+    // Symbol 1 is `old`, symbol 2 is `new`; both are imports.
+    let base = Elf::unpacked(&[])
+        .tag(6, symbols)
+        .tag(5, strings)
+        .tag(10, 9)
+        .word(symbols + 24, 1)
+        .word(symbols + 48, 5)
+        .word(strings, u64::from_le_bytes(*b"\0old\0new"));
+    let new = 2 << 32 | 6;
+    let scratch = crate::strings::fixtures::Scratch::new("class-aps2-slots");
+    for (older, rela, name, pointer) in [
+        ((DATA, SYMBOL, 0), None, Some("old"), None),
+        ((DATA, SYMBOL, 0), Some((new, 0)), Some("new"), None),
+        ((DATA, SYMBOL, 0), Some((8, CODE)), None, Some(CODE)),
+        ((DATA, 8, CODE + 16), Some((new, 0)), Some("new"), None),
+        ((DATA, 8, CODE + 16), Some((8, CODE)), None, Some(CODE)),
+    ] {
+        let mut elf = base.clone().older_rows(&[older]);
+        if let Some((info, addend)) = rela {
+            elf = elf.rela(DATA, info, addend);
+        }
+        let path = crate::strings::fixtures::write(&scratch.0, &elf.bytes());
+        let data = Data::read(&crate::image::Image::open(&path).unwrap());
+        assert_eq!(data.bound(DATA), name, "{older:x?} {rela:x?}");
+        assert_eq!(data.pointer(DATA), pointer, "{older:x?} {rela:x?}");
+        assert_eq!(data.unread, None);
     }
 }

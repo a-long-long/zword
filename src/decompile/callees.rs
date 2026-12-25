@@ -47,11 +47,12 @@ use crate::{
     nav_format::{self, Source, ViewOrigin},
 };
 
-use super::abi::{AbiId, AssignStatus, Place};
+use super::abi::{AbiId, AssignStatus, Assignment, Place};
 use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::id_hash::InputMap;
 use super::protos::{self, Family};
+use super::void_callees::{Left, NoResult};
 
 /// Names the name sources and their rules. A change to either is a new
 /// version, and a new digest. v4 was taken by three separate batch 5
@@ -152,6 +153,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let forwarded = semantic.has_forwarded_pointers();
     // Bit 98 asks `CalleeSource::itanium_name`.
     let itanium = semantic.has_itanium_names();
+    // Bit 60 asks `CalleeSource::fixed_prototype` where the row shows XMM
+    // values.
+    let fixed = semantic.has_win64_declared_floats();
+    // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
+    let arm_stubs = semantic.names_arm32_import_stubs();
     if !coverage
         && !evidence
         && !code_addresses
@@ -169,10 +175,12 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !extended
         && !forwarded
         && !itanium
+        && !fixed
+        && !arm_stubs
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 19]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -201,6 +209,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 extended,
                 forwarded,
                 itanium,
+                fixed,
+                arm_stubs,
             ],
         ))
         .or_insert_with(|| {
@@ -246,6 +256,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 // name of its own. The bit is not released: v1 to v5
                 // were never in a published build.
                 (itanium, "\0itanium-names/v6"),
+                (fixed, "\0win64-fixed-prototypes/v1"),
+                (arm_stubs, "\0arm32-import-stubs/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -788,6 +800,16 @@ struct Entry {
 }
 
 impl Entry {
+    /// The library and symbol of the import this entry reaches, where the
+    /// tables name the library.
+    fn bound_import(&self) -> Option<(&str, &str)> {
+        matches!(
+            self.source,
+            NameSource::ImportStub | NameSource::ImportSlot | NameSource::JumpThunk
+        )
+        .then(|| self.library.as_deref().map(|library| (library, self.raw())))?
+    }
+
     fn new(name: &str, raw: &str, library: Option<Box<str>>, source: NameSource) -> Self {
         let mut text = String::with_capacity(name.len() + raw.len());
         text.push_str(name);
@@ -812,6 +834,58 @@ impl Entry {
     }
 }
 
+/// What the prototype tables declare for one import of a PE image, or, as
+/// to [`Self::fixed`], of an x86-64 ELF or Mach-O image.
+#[derive(Debug, Clone, Copy)]
+struct ImportRow {
+    /// [`CalleeNames::prototype_for`].
+    prototype: Option<Prototype>,
+    /// The declaration that fixes the place of every parameter, and whether
+    /// one of them is in an XMM register (`calls::x64::fixed`).
+    fixed: Option<(Prototype, bool)>,
+}
+
+/// The most rows [`ImportRows`] holds. An import past them is looked up
+/// each time it is asked about.
+const MAX_IMPORT_ROWS: usize = 1 << 14;
+
+/// The rows of the imports asked about so far, by library and symbol: every
+/// call of an import asks several times. A row depends on its key and the
+/// image's format and architecture alone, so the order of the questions
+/// changes no answer.
+#[derive(Debug, Default)]
+struct ImportRows {
+    libraries: InputMap<Box<str>, InputMap<Box<str>, ImportRow>>,
+    held: usize,
+}
+
+impl ImportRows {
+    fn insert(&mut self, library: &str, symbol: &str, row: ImportRow) {
+        // The tables have no name longer than the first bound.
+        if symbol.len().max(library.len()) <= protos::MAX_SYMBOL_BYTES
+            && self.held < MAX_IMPORT_ROWS
+        {
+            let symbols = self.libraries.entry(library.into()).or_default();
+            symbols.insert(symbol.into(), row);
+            self.held += 1;
+        }
+    }
+}
+
+/// What the names in one image say returns nothing, each list ascending.
+#[derive(Debug, Default)]
+struct VoidNames {
+    /// Imports, exports of Windows libraries, and `operator delete`: a name of
+    /// one of these is that of the declared function
+    /// (`CalleeSource::declared_void`).
+    functions: Vec<u64>,
+    slots: Vec<u64>,
+    /// Functions of the image that have the name of a library function. It can
+    /// be another function: many programs have an `error` that returns a
+    /// number.
+    own: Vec<u64>,
+}
+
 /// The names of one image's call targets.
 #[derive(Debug, Default)]
 pub struct CalleeNames {
@@ -820,9 +894,15 @@ pub struct CalleeNames {
     /// The image is a linked ARM ELF that declares the hard-float AAPCS32
     /// (`Image::arm32_vfp_arguments`).
     arm32_vfp_arguments: bool,
+    /// The image is one that says it passes numbers in the core registers
+    /// (`Image::arm32_float_abi`).
+    arm32_core_numbers: bool,
     /// Verified on the same image as the VFP declaration. A later
     /// callee-body lookup need not be able to reopen the snapshot.
     arm32_output_layout: bool,
+    /// What zword gave the laid-out image of a PlayStation Vita module
+    /// (`CalleeSource::names_globals`).
+    vita: Option<Arc<crate::vita::layout::Given>>,
     /// The separate symbol reader lost access to the opened i386 image.
     /// A malformed or unsupported table is an ordinary negative answer.
     elf_i386_symbols_unavailable: bool,
@@ -855,8 +935,9 @@ pub struct CalleeNames {
     /// answers from it.
     forwarded_evidence: OnceLock<super::return_uses::call_pointers::Answers>,
     /// Bits 116 and 117: the same of ARM32 and AArch64 code, for the
-    /// functions asked so far.
-    arm_evidence: super::return_uses::call_pointers::arm::Cache,
+    /// functions asked so far: for the sweep plans of an earlier analyzer,
+    /// and for every other question (`callee_reads::analyzes_as_current`).
+    arm_evidence: [super::return_uses::call_pointers::arm::Cache; 2],
     /// The bytes of the image's read-only string sections, for
     /// `CalleeSource::string_at`.
     strings: StringSections,
@@ -877,6 +958,8 @@ pub struct CalleeNames {
     /// Whether the tables print some mangled Itanium name decoded
     /// already (`Self::released_symbol`): read once.
     itanium_released: OnceLock<bool>,
+    /// Read once, when the first is asked for.
+    void_names: OnceLock<VoidNames>,
     /// Bit 98: the import slots of an ELF x86-64 image that are bound to
     /// a symbol the image itself defines, with the address of the
     /// definition and the symbol as the relocation spells it, by slot. No
@@ -891,6 +974,12 @@ pub struct CalleeNames {
     /// Bit 98: the PLT stubs of an ELF x86-64 image and the slot each
     /// jumps through, by stub (`ItaniumCensus::stub_names`).
     plt_stubs: Vec<(u64, u64)>,
+    /// The stubs of `plt_stubs` that lead to an export of the image, by the
+    /// export: `(definition, stub)`, built on first use.
+    own_stubs: OnceLock<Vec<(u64, u64)>>,
+    /// Another ELF image: its import slots and stubs that lead to an export
+    /// of its own. They name nothing.
+    own_exports: OwnExports,
     /// The store and binary the census of a stored image is kept in
     /// (`census_store`).
     census_store: Option<(PathBuf, String)>,
@@ -898,6 +987,9 @@ pub struct CalleeNames {
     /// resolved through it so far.
     dyld: Option<DyldView>,
     dyld_resolved: Mutex<HashMap<u64, Option<String>>>,
+    /// The declarations of the imports calls of a PE image asked about so
+    /// far.
+    import_rows: Mutex<ImportRows>,
     /// The `crate::libid` rule that named each identified routine.
     identified: InputMap<u64, &'static str>,
     /// MSVC delay-load tail-merge routines (see `Builder::pe_delay_thunks`):
@@ -965,6 +1057,8 @@ pub struct CalleeNames {
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
+    /// The cartridge of a Game Boy Advance image.
+    gba_rom: Option<crate::gba_rom::RomReader>,
 }
 
 /// Bytes of constant data kept per image.
@@ -1762,6 +1856,7 @@ impl CalleeNames {
     /// slot)`) and these import slots bound to symbols the image itself
     /// defines (`(slot, definition, symbol)`).
     pub(crate) fn with_plt(mut self, stubs: &[(u64, u64)], exports: &[(u64, u64, &str)]) -> Self {
+        self.own_stubs = OnceLock::new();
         self.plt_stubs = stubs.to_vec();
         self.plt_stubs.sort_unstable();
         self.export_slots = exports
@@ -2911,6 +3006,57 @@ impl CalleeNames {
             .collect()
     }
 
+    /// The import stubs whose slot is bound to the export defined at `entry`.
+    fn stubs_of(&self, entry: u64) -> Vec<u64> {
+        let stubs = self.own_stubs.get_or_init(|| {
+            let mut stubs: Vec<(u64, u64)> = self
+                .plt_stubs
+                .iter()
+                .filter_map(|&(stub, slot)| Some((self.slot_definition(slot)?, stub)))
+                .chain(self.own_exports.stubs.iter().map(|&(stub, to)| (to, stub)))
+                .collect();
+            stubs.sort_unstable();
+            stubs.shrink_to_fit();
+            stubs
+        });
+        let from = stubs.partition_point(|&(definition, _)| definition < entry);
+        stubs[from..]
+            .iter()
+            .take_while(|&&(definition, _)| definition == entry)
+            .map(|&(_, stub)| stub)
+            .collect()
+    }
+
+    /// The export the image binds this slot of its own to.
+    fn slot_definition(&self, slot: u64) -> Option<u64> {
+        let at = self.export_slots.partition_point(|row| row.0 < slot);
+        let row = self.export_slots.get(at)?;
+        (row.0 == slot).then_some(row.1)
+    }
+
+    /// The export that a PLT stub or a slot of the image leads to.
+    fn own_definition(&self, callee: &Callee<'_>) -> Option<u64> {
+        let led = |rows: &[(u64, u64)], from: u64| {
+            let at = rows.binary_search_by_key(&from, |row| row.0).ok()?;
+            Some(rows[at].1)
+        };
+        let slot = match *callee {
+            Callee::Slot(slot) => match led(&self.own_exports.slots, slot) {
+                Some(definition) => return Some(definition),
+                None => slot,
+            },
+            Callee::Address(stub) => {
+                if let Some(definition) = led(&self.own_exports.stubs, stub) {
+                    return Some(definition);
+                }
+                let at = self.plt_stubs.partition_point(|row| row.0 < stub);
+                self.plt_stubs.get(at).filter(|row| row.0 == stub)?.1
+            }
+            _ => return None,
+        };
+        self.slot_definition(slot)
+    }
+
     /// Every stub of an export of the image: the stub, the symbol its
     /// slot is bound to (without a version) and the symbol's definition.
     #[cfg(test)]
@@ -2924,6 +3070,18 @@ impl CalleeNames {
                 Some((stub, symbol.to_owned(), slots[index].1))
             })
             .collect()
+    }
+
+    /// Whether a table of the image gives the function at `address` a mangled
+    /// name of Swift, of any version of the mangling.
+    fn is_swift(&self, address: u64) -> bool {
+        self.functions.get(&address).is_some_and(|entry| {
+            let symbol = table_name(entry.raw(), &self.format);
+            // The oldest prefix is `_T0`: a C function may be called `T0`.
+            !entry.source.inferred()
+                && !symbol.starts_with("T0")
+                && crate::demangle_swift::is_swift_symbol(symbol)
+        })
     }
 
     /// The table spelling of a function or slot entry whose printed name
@@ -3205,9 +3363,16 @@ impl CalleeNames {
                 Some(tables) => {
                     builder.symbols(image, tables);
                     builder.library_routines(image);
+                    builder.loader_stubs(image);
                 }
                 None => builder.partial = true,
             },
+            crate::gba::FORMAT => {
+                for (address, size, name) in crate::gba::data_names() {
+                    builder.data.push((address, name));
+                    builder.data_sizes.push((address, size));
+                }
+            }
             _ => {}
         }
         // Objective-C metadata names method IMPs and msgSend stubs that a
@@ -3255,6 +3420,7 @@ impl CalleeNames {
         if image.info.format == "macho" && tables.is_some() {
             (names.import_pointers, names.constant_data) = macho_layer_facts(image);
         }
+        names.gba_rom = crate::gba_rom::RomReader::new(image);
         names.forwarded_entry = names
             .entry_signature
             .filter(|(_, row)| *row == super::library_types::DRIVER_ENTRY_ROW)
@@ -3290,16 +3456,156 @@ impl CalleeNames {
         result
     }
 
-    fn library_prototype(&self, entry: &Entry) -> Option<Prototype> {
-        let library_call = match entry.source {
+    fn void_names(&self) -> &VoidNames {
+        use super::void_callees::{is_declared, is_operator_delete};
+        self.void_names.get_or_init(|| {
+            let family = Family::for_format(&self.format);
+            let mut names = VoidNames::default();
+            let symbol = |entry: &Entry| -> String {
+                let raw = entry.raw();
+                let bare = raw.strip_prefix('_').filter(|_| self.format == "macho");
+                bare.unwrap_or(raw).to_owned()
+            };
+            for (&address, entry) in &self.functions {
+                let library = match entry.source {
+                    NameSource::ImportStub => true,
+                    NameSource::JumpThunk => entry.library.is_some(),
+                    NameSource::Export => self.format == "pe",
+                    NameSource::Symbol | NameSource::LocalSymbol => false,
+                    // Inferred, or not the names of functions.
+                    _ => continue,
+                };
+                let symbol = symbol(entry);
+                if is_operator_delete(&symbol)
+                    || library && is_declared(family, entry.library.as_deref(), &symbol)
+                {
+                    names.functions.push(address);
+                } else if !library
+                    && let Some(row) =
+                        family.and_then(|family| protos::lookup_exact(family, &symbol))
+                    && !row.is_unprototyped()
+                    && row.return_type().is_void()
+                {
+                    names.own.push(address);
+                }
+            }
+            for (&slot, entry) in &self.slots {
+                if entry.source == NameSource::ImportSlot
+                    && is_declared(family, entry.library.as_deref(), &symbol(entry))
+                {
+                    names.slots.push(slot);
+                }
+            }
+            for list in [&mut names.functions, &mut names.slots, &mut names.own] {
+                list.sort_unstable();
+                list.shrink_to_fit();
+            }
+            names
+        })
+    }
+
+    /// Whether an import stub that is not in the table of names
+    /// (`CalleeSource::pe32_import_thunk`) leads to a function declared without
+    /// a result.
+    fn stub_declared_void(&self, address: u64) -> bool {
+        let family = Family::for_format(&self.format);
+        self.pe32_import_thunk(address).is_some_and(|stub| {
+            // An ELF file names no library.
+            let library = Some(stub.library.as_str()).filter(|library| !library.is_empty());
+            let name = stub.name.as_deref();
+            name.is_some_and(|name| super::void_callees::is_declared(family, library, name))
+        })
+    }
+
+    /// What the function at `address` leaves in the integer result register, by
+    /// its code (`void_callees::resolve`).
+    fn left_by(&self, address: u64) -> Left {
+        use super::void_callees::Place;
+        let declared = |place| {
+            self.declared_void(&match place {
+                Place::Address(address) => Callee::Address(address),
+                Place::Slot(slot) => Callee::Slot(slot),
+            })
+        };
+        let named = |address: u64| self.void_names().own.binary_search(&address).is_ok();
+        // The result of such a function is in the memory of its caller.
+        let stores = |address| {
+            self.result_address(address, true).is_some_and(|answer| {
+                answer.address == super::result_addresses::ResultAddress::Stores
+                    && !answer.result_read
+                    && !answer.swift
+            })
+        };
+        let reads = self.reads.as_ref();
+        reads.map_or(Left::Unknown, |reads| {
+            reads.left_by(address, declared, named, stores, |address| {
+                self.shows_argument(address)
+            })
+        })
+    }
+
+    /// Whether the function at `address`, which leaves its first argument in the
+    /// result register and no value of its own, has a result all the same: by the
+    /// declaration of its name, or because a caller uses the register behind a
+    /// call and nothing says that the value is the caller's own
+    /// (`shared_results`).
+    fn shows_argument(&self, address: u64) -> bool {
+        use super::library_types::{OwnResult, own_symbol_result};
+        use super::pair_results::ResultUse;
+        // As `shared_results` asks for the function itself.
+        let convention = calls::convention_for_image(&self.format, &self.architecture);
+        let wide =
+            convention.is_some_and(|convention| calls::stack_argument_slot_bytes(convention) == 8);
+        if let Some(declared) = own_symbol_result(self, &self.format, wide, address) {
+            return declared != OwnResult::Void;
+        }
+        let read = CalleeSource::result_read(self, address);
+        read.is_some_and(|read| !read.kept && read.by != ResultUse::KeptWithOthers)
+    }
+
+    /// Whether an entry is a function of a library.
+    fn library_call(&self, entry: &Entry) -> bool {
+        match entry.source {
             NameSource::ImportStub | NameSource::ImportSlot => true,
             NameSource::JumpThunk => entry.library.is_some(),
             // A DLL's exports are the documented entry points of a system
             // library; other images' own symbols may reuse a library name.
             NameSource::Export => self.format == "pe",
             _ => false,
+        }
+    }
+
+    /// The declaration of the import `callee` names, whatever registers its
+    /// parameters are in ([`convert`] has none for a parameter outside the
+    /// integer registers). In a PE image the import table has to bind the
+    /// name to a library that exports it.
+    fn declaration(&self, callee: &Callee<'_>) -> Option<protos::Prototype> {
+        let (library, symbol) = match *callee {
+            Callee::Import { library, name, .. } => (Some(library), name?),
+            Callee::Address(_) | Callee::Slot(_) => {
+                let entry = match callee {
+                    Callee::Address(address) => self.functions.get(address)?,
+                    Callee::Slot(slot) => self.slots.get(slot)?,
+                    Callee::Import { .. } => return None,
+                };
+                if !self.library_call(entry) {
+                    return None;
+                }
+                (entry.library.as_deref(), entry.raw())
+            }
         };
-        if !library_call {
+        let symbol = match self.format.as_str() {
+            "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
+            _ => symbol,
+        };
+        let family = Family::for_format(&self.format)?;
+        let found = protos::lookup(family, library, symbol)?;
+        let bound = self.format != "pe" || found.basis == protos::MatchBasis::LibrarySymbol;
+        (bound && found.name.stack_bytes_agree != Some(false)).then_some(found.prototype)
+    }
+
+    fn library_prototype(&self, entry: &Entry) -> Option<Prototype> {
+        if !self.library_call(entry) {
             return None;
         }
         let contract = || {
@@ -3316,19 +3622,241 @@ impl CalleeNames {
         }
     }
 
+    /// The platform convention of an AArch64 or hard-float ARM32 image.
+    fn arm_abi(&self) -> Option<AbiId> {
+        if !matches!(self.architecture.as_str(), "aarch64" | "arm") {
+            return None;
+        }
+        calls::arm::platform(&self.format, &self.architecture, self.arm32_vfp_arguments)
+    }
+
+    /// What the declaration of the import the stub at `stub` reaches says
+    /// of its vector registers.
+    fn declared_vector_reads(
+        &self,
+        stub: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        // No declaration describes a Go function.
+        if convention == crate::ir::CallConvention::GoInternalArm64 {
+            return None;
+        }
+        let abi = match convention {
+            crate::ir::CallConvention::SysvAmd64 => AbiId::SysvAmd64,
+            _ => self.arm_abi()?,
+        };
+        let callee = self.stub_callee(stub);
+        let prototype = self
+            .fixed_prototype(&callee, None)
+            .or_else(|| self.prototype(&callee))?;
+        match abi {
+            AbiId::SysvAmd64 => calls::x64::declared_reads(prototype),
+            abi => calls::arm::declared_reads(prototype, abi),
+        }
+    }
+
+    /// The import the stub at `address` of an AArch64 PE image jumps to
+    /// (`analysis::import_stub_slot`). The stub is read when a call of it is
+    /// shown; `Pe32ImportThunks` says which profiles ask.
+    fn arm64_pe_stub(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
+        if self.format != "pe" || self.architecture != "aarch64" {
+            return None;
+        }
+        let image = self.reads.as_ref()?.image()?;
+        let slot = crate::analysis::import_stub_slot(image, address)?;
+        let target = image.pe_import_index().ok().flatten()?.get(&slot)?;
+        image
+            .capture_failure()
+            .is_none()
+            .then(|| calls::Pe32ImportThunk {
+                slot,
+                library: target.library.text.clone(),
+                name: target
+                    .name
+                    .map(|name| name.text)
+                    .filter(|name| !name.is_empty()),
+                ordinal: target.ordinal,
+            })
+    }
+
+    /// The import stub at `address`, as its declaration is asked for: an
+    /// AArch64 PE image names the slot, not the stub, and an ARM32 ELF image
+    /// the import alone (`loader_stubs`).
+    fn stub_callee(&self, address: u64) -> Callee<'_> {
+        if self.format == "elf"
+            && self.architecture == "arm"
+            && let Some(import) = self.pe32_thunks.get(&address)
+        {
+            return import.callee();
+        }
+        match self.arm64_pe_stub(address) {
+            Some(import) => Callee::Slot(import.slot),
+            None => Callee::Address(address),
+        }
+    }
+
+    /// The integer argument registers that the declaration of the import the
+    /// stub at `stub` reaches puts something in, as a mask over
+    /// [`calls::argument_registers`], where [`CalleeSource::prototype`] has no
+    /// answer because a parameter is a floating-point number. `pow` reads none
+    /// of them, and `ldexp` the one its `int` is in.
+    fn integer_parameters(&self, stub: u64, convention: crate::ir::CallConvention) -> Option<u32> {
+        use crate::ir::CallConvention::{GoInternalAmd64, GoInternalArm64};
+        // No declaration describes a Go function.
+        if matches!(convention, GoInternalAmd64 | GoInternalArm64) {
+            return None;
+        }
+        // The convention of the file, whatever the question is asked under:
+        // the lift gives the calls of a hard-float file the base variant.
+        let abi = match self.architecture.as_str() {
+            "arm" if self.arm32_core_numbers => AbiId::Aapcs32,
+            "arm" | "aarch64" => self.arm_abi()?,
+            _ => AbiId::default_for(&self.format, &self.architecture)?,
+        };
+        let declared = self.fixed_prototype(&self.stub_callee(stub), None)?;
+        let row = protos::by_row_id(protos::RowId(declared.row))?;
+        integer_registers(row, abi, calls::argument_registers(convention))
+    }
+
+    /// The argument registers of `convention` that the import the stub at
+    /// `stub` reaches may read, by its declaration. What an import takes behind
+    /// its named parameters is not known.
+    fn import_reads(&self, stub: u64, convention: crate::ir::CallConvention) -> Option<u32> {
+        let Some(prototype) = self.prototype(&self.stub_callee(stub)) else {
+            return self.integer_parameters(stub, convention);
+        };
+        match prototype.parameters {
+            _ if prototype.variadic => None,
+            count @ 0..=31 => Some((1u32 << count) - 1),
+            _ => Some(u32::MAX),
+        }
+    }
+
+    /// The declaration of the library function an import names, when it
+    /// passes a parameter in a vector register (`calls::arm::declared`).
+    fn arm_declaration(&self, entry: &Entry, abi: AbiId) -> Option<Prototype> {
+        let import = match entry.source {
+            NameSource::ImportStub | NameSource::ImportSlot => true,
+            NameSource::JumpThunk => entry.library.is_some(),
+            _ => false,
+        };
+        if !import {
+            return None;
+        }
+        self.arm_row(entry.library.as_deref(), entry.raw(), abi)
+    }
+
+    /// [`Self::arm_declaration`] of the import `name` of `library`.
+    fn arm_row(&self, library: Option<&str>, name: &str, abi: AbiId) -> Option<Prototype> {
+        let symbol = match self.format.as_str() {
+            "macho" => name.strip_prefix('_').unwrap_or(name),
+            _ => name,
+        };
+        let family = Family::for_format(&self.format)?;
+        let found = protos::lookup(family, library, symbol)?;
+        calls::arm::declared(found.prototype, abi)
+    }
+
     fn prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
+        if self.format == "pe"
+            && let Some(library) = library
+        {
+            return self.import_row(library, symbol).prototype;
+        }
         let family = Family::for_format(&self.format)?;
         let symbol = match self.format.as_str() {
             "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
             _ => symbol,
         };
-        let found = protos::lookup(family, library, symbol)?;
+        self.declared(&protos::lookup(family, library, symbol)?)
+    }
+
+    fn declared(&self, found: &protos::Lookup) -> Option<Prototype> {
         // A `name@N` decoration whose byte count contradicts the row says
         // the row is not this function's declaration.
         if found.name.stack_bytes_agree == Some(false) {
             return None;
         }
         convert(found.prototype, &self.format, &self.architecture)
+    }
+
+    /// The declaration of the library function an import of an x86-64 ELF
+    /// or Mach-O image names, when it fixes the place of every parameter,
+    /// and whether one of them is in an XMM register. It is taken on the
+    /// terms of [`Self::library_prototype`], which has no answer for one
+    /// with a floating-point parameter.
+    fn import_declaration(&self, entry: &Entry) -> Option<(Prototype, bool)> {
+        let import = match entry.source {
+            NameSource::ImportStub | NameSource::ImportSlot => true,
+            NameSource::JumpThunk => entry.library.is_some(),
+            _ => false,
+        };
+        if !import {
+            return None;
+        }
+        self.declared_import(entry.library.as_deref(), entry.raw())
+    }
+
+    /// [`Self::import_declaration`] of the import `name` of `library`.
+    fn declared_import(&self, library: Option<&str>, name: &str) -> Option<(Prototype, bool)> {
+        let mut rows = self
+            .import_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = rows.libraries.get(library.unwrap_or_default());
+        if let Some(row) = held.and_then(|symbols| symbols.get(name)) {
+            return row.fixed;
+        }
+        let symbol = match self.format.as_str() {
+            "macho" => name.strip_prefix('_').unwrap_or(name),
+            _ => name,
+        };
+        let convention = calls::convention_for_image(&self.format, &self.architecture)?;
+        let family = Family::for_format(&self.format)?;
+        let fixed = protos::lookup(family, library, symbol)
+            .filter(|found| found.name.stack_bytes_agree != Some(false))
+            .and_then(|found| calls::x64::fixed_and_floats(found.prototype, convention));
+        rows.insert(
+            library.unwrap_or_default(),
+            name,
+            ImportRow {
+                prototype: None,
+                fixed,
+            },
+        );
+        fixed
+    }
+
+    /// The row of the function `symbol` of `library`, in a PE image.
+    fn import_row(&self, library: &str, symbol: &str) -> ImportRow {
+        let mut rows = self
+            .import_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = rows.libraries.get(library);
+        if let Some(row) = held.and_then(|symbols| symbols.get(symbol)) {
+            return *row;
+        }
+        let found = protos::lookup(Family::Windows, Some(library), symbol);
+        let row = ImportRow {
+            prototype: found.as_ref().and_then(|found| self.declared(found)),
+            // The import table binds the name to a library whose export
+            // list has it. Any other match is by name alone.
+            fixed: found
+                .filter(|found| {
+                    self.architecture == "x86_64"
+                        && found.basis == protos::MatchBasis::LibrarySymbol
+                        && found.name.stack_bytes_agree != Some(false)
+                })
+                .and_then(|found| {
+                    calls::x64::fixed_and_floats(
+                        found.prototype,
+                        crate::ir::CallConvention::MicrosoftX64,
+                    )
+                }),
+        };
+        rows.insert(library, symbol, row);
+        row
     }
 }
 
@@ -3397,6 +3925,31 @@ fn darwin_runtime_prototype(library: Option<&str>, symbol: &str) -> Option<Proto
     })
 }
 
+/// How many parameters the function `name` of the C++ runtime has, each a
+/// pointer or a `size_t`. The Itanium C++ ABI declares them, and the exception
+/// handling ABI of ARM32 the same way. A compiler makes the calls, mostly in
+/// landing pads, so nothing else says what they take. Only the name is asked
+/// for, of an import and of a function of the image alike: both are reserved
+/// for the runtime. Read under `PassSet::OUTPUTS_025_LATER` (`calls`), after
+/// every other declaration.
+///
+/// https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html
+/// https://github.com/ARM-software/abi-aa/blob/main/ehabi32/ehabi32.rst
+pub(super) fn cxx_runtime_parameters(name: &str) -> Option<u8> {
+    if let Some(unwinder) = name.strip_prefix("_Unwind_") {
+        return match unwinder {
+            "Resume" | "Resume_or_Rethrow" | "DeleteException" => Some(1),
+            _ => None,
+        };
+    }
+    match name.strip_prefix("__cxa_")? {
+        "end_catch" | "rethrow" => Some(0),
+        "allocate_exception" | "begin_catch" | "free_exception" => Some(1),
+        "throw" => Some(3),
+        _ => None,
+    }
+}
+
 /// Clang ARC specifies `void objc_release(id)`. Restrict that fact to the
 /// same exact libobjc import binding used for ARC argument prototypes.
 fn objc_arc_runtime_returns_void(library: Option<&str>, symbol: &str) -> bool {
@@ -3438,8 +3991,82 @@ pub fn convert(
     }
     let abi = AbiId::default_for(format, architecture)?;
     let convention = calls::convention_for_image(format, architecture)?;
-    let registers = calls::argument_registers(convention);
     let assignment = prototype.assign(abi)?;
+    placed(
+        prototype,
+        &assignment,
+        calls::argument_registers(convention),
+    )
+}
+
+/// The declaration of an import that an ARM32 ELF image calls through a
+/// stub. Its image may be built for either variant of AAPCS32: the hard-float
+/// one leaves no floating-point parameter in a core register, and without
+/// such a parameter both place all of them alike. A parameter of two words,
+/// in registers or on the stack, has no place in the argument walk.
+fn convert_arm32_import(prototype: protos::Prototype) -> Option<Prototype> {
+    if prototype.is_unprototyped() {
+        return None;
+    }
+    let abi = AbiId::Aapcs32Vfp;
+    // The model's names of the core registers; a call has them as `arm_r0`.
+    let registers = abi.model().int_args;
+    let assignment = prototype.assign(abi)?;
+    let words = assignment
+        .params
+        .iter()
+        .enumerate()
+        .all(|(index, loc)| match &loc.place {
+            Place::Stack(slot) => {
+                slot.bytes == 4
+                    && index
+                        .checked_sub(registers.len())
+                        .is_some_and(|word| slot.call_sp_offset == word as i32 * 4)
+            }
+            _ => true,
+        });
+    if !words {
+        return None;
+    }
+    placed(prototype, &assignment, registers)
+}
+
+/// Which of `registers` the parameters of `prototype` are in under `abi`, or
+/// the address of its result, as a mask.
+fn integer_registers(prototype: protos::Prototype, abi: AbiId, registers: &[&str]) -> Option<u32> {
+    let assignment = prototype.assign(abi)?;
+    if assignment.status != AssignStatus::Complete {
+        return None;
+    }
+    let result = assignment.results.iter().filter_map(|result| match result {
+        super::abi::RetLoc::Memory { pointer, .. } => Some(pointer),
+        _ => None,
+    });
+    let places = assignment.params.iter().map(|param| &param.place);
+    let mut mask = 0;
+    for place in places.chain(result) {
+        let names = match place {
+            Place::Duplicated { int, .. } => std::slice::from_ref(int),
+            place => place.registers(),
+        };
+        for name in names {
+            // A call has the core registers of ARM32 as `arm_r0`.
+            let found = registers
+                .iter()
+                .position(|root| root == name || root.strip_prefix("arm_") == Some(name));
+            mask |= found.map_or(0, |index| 1 << index);
+        }
+    }
+    Some(mask)
+}
+
+/// `prototype`, when each parameter has the place the argument walk gives
+/// its position.
+fn placed(
+    prototype: protos::Prototype,
+    assignment: &Assignment,
+    registers: &[&str],
+) -> Option<Prototype> {
     if assignment.status != AssignStatus::Complete || assignment.params.len() > 255 {
         return None;
     }
@@ -3532,6 +4159,21 @@ impl CalleeSource for CalleeNames {
         self.arm32_output_layout
     }
 
+    fn names_globals(&self) -> bool {
+        self.vita.is_some()
+    }
+
+    fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+        let (name, _, offset) = self.vita.as_ref()?.variables.at(address)?;
+        Some((name.to_owned(), offset))
+    }
+
+    fn assumes_vfp_arguments(&self) -> bool {
+        self.vita
+            .as_ref()
+            .is_some_and(|given| given.assumed_float_convention)
+    }
+
     fn name(&self, address: u64) -> Option<String> {
         self.functions
             .get(&address)
@@ -3568,7 +4210,10 @@ impl CalleeSource for CalleeNames {
     }
 
     fn pe32_import_thunk(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
-        self.pe32_thunks.get(&address).cloned()
+        self.pe32_thunks
+            .get(&address)
+            .cloned()
+            .or_else(|| self.arm64_pe_stub(address))
     }
 
     fn msvc_x64_helper(&self, address: u64) -> Option<calls::MsvcX64Helper> {
@@ -3682,6 +4327,10 @@ impl CalleeSource for CalleeNames {
             .unwind_entry_with(entry, x64_evidence, branch_owner)
     }
 
+    fn unwind_entry_later(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.reads.as_ref()?.unwind_entry_later(entry)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.reads.as_ref()?.unwind_owner(address)
     }
@@ -3723,6 +4372,16 @@ impl CalleeSource for CalleeNames {
             .stack_argument_widths(address, convention)
     }
 
+    fn stack_arguments_end(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u8> {
+        self.reads
+            .as_ref()?
+            .stack_arguments_end(address, convention)
+    }
+
     fn float_argument_reads(
         &self,
         address: u64,
@@ -3733,8 +4392,53 @@ impl CalleeSource for CalleeNames {
             .float_argument_reads(address, convention)
     }
 
+    fn vector_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        self.reads
+            .as_ref()?
+            .vector_argument_reads(address, convention, &mut |stub| {
+                self.declared_vector_reads(stub, convention)
+            })
+    }
+
+    fn passes_floats(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        self.reads.as_ref().is_some_and(|reads| {
+            reads.passes_floats(address, convention, &mut |stub| {
+                self.declared_vector_reads(stub, convention)
+            })
+        })
+    }
+
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
         self.reads.as_ref()?.saved_vector_registers(entry)
+    }
+
+    fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
+        let name = |entry| self.name(entry);
+        let declared = |entry| {
+            let callee = Callee::Address(entry);
+            super::result_addresses::declared_without(self, &callee, self.name(entry).as_deref())
+        };
+        let mut answer = self
+            .reads
+            .as_ref()?
+            .result_address(address, own, declared, name)?;
+        answer.swift = answer.address == super::result_addresses::ResultAddress::Stores
+            && self.is_swift(address);
+        Some(answer)
+    }
+
+    fn side_registers(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::entry_registers::SideRegisters> {
+        let mut answer = self.reads.as_ref()?.side_registers(address, convention)?;
+        answer.swift = answer.may_be_swift(convention) && self.is_swift(address);
+        Some(answer)
     }
 
     fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
@@ -3783,6 +4487,16 @@ impl CalleeSource for CalleeNames {
                 name: Some(name),
                 ..
             } => {
+                // The stubs of an ARM32 ELF image name no library; no other
+                // question reaches a declaration for that architecture.
+                if self.format == "elf" && self.architecture == "arm" {
+                    let family = Family::for_format(&self.format)?;
+                    return library
+                        .is_empty()
+                        .then(|| protos::lookup(family, None, name))
+                        .flatten()
+                        .and_then(|found| convert_arm32_import(found.prototype));
+                }
                 // An import use can transfer through its bound slot without
                 // going through a separately indexed stub or slot entry.
                 // Its library and raw name are still the observed binding.
@@ -3840,6 +4554,67 @@ impl CalleeSource for CalleeNames {
         }
     }
 
+    fn fixed_prototype(
+        &self,
+        callee: &Callee<'_>,
+        floats: Option<crate::ir::CallConvention>,
+    ) -> Option<Prototype> {
+        if self.arm32_core_numbers {
+            // The stubs of an ARM32 ELF image name no library.
+            let Callee::Import {
+                library: "",
+                name: Some(name),
+                ..
+            } = *callee
+            else {
+                return None;
+            };
+            let found = protos::lookup(Family::for_format(&self.format)?, None, name)?;
+            return calls::arm::core_words(found.prototype);
+        }
+        if let Some(abi) = self.arm_abi() {
+            let entry = match *callee {
+                Callee::Address(address) => self.functions.get(&address)?,
+                Callee::Slot(slot) => self.slots.get(&slot)?,
+                // A transfer through a bound slot. An ELF file does not say
+                // which library a symbol comes from.
+                Callee::Import { library, name, .. } => {
+                    let library = Some(library).filter(|library| !library.is_empty());
+                    return self.arm_row(library, name?, abi);
+                }
+            };
+            return self.arm_declaration(entry, abi);
+        }
+        if self.architecture != "x86_64" {
+            return None;
+        }
+        if self.format != "pe" {
+            let (prototype, in_xmm) = match *callee {
+                Callee::Address(address) => {
+                    self.import_declaration(self.functions.get(&address)?)?
+                }
+                Callee::Slot(slot) => self.import_declaration(self.slots.get(&slot)?)?,
+                Callee::Import { library, name, .. } => {
+                    let library = Some(library).filter(|library| !library.is_empty());
+                    self.declared_import(library, name?)?
+                }
+            };
+            return (floats.is_none() || in_xmm).then_some(prototype);
+        }
+        let (library, symbol) = match *callee {
+            Callee::Import {
+                library,
+                name: Some(name),
+                ..
+            } => (library, name),
+            Callee::Import { .. } => return None,
+            Callee::Address(address) => self.functions.get(&address)?.bound_import()?,
+            Callee::Slot(slot) => self.slots.get(&slot)?.bound_import()?,
+        };
+        let (prototype, in_xmm) = self.import_row(library, symbol).fixed?;
+        (floats.is_none() || in_xmm).then_some(prototype)
+    }
+
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
         let entry = match *callee {
             Callee::Address(address) => self.functions.get(&address),
@@ -3852,6 +4627,32 @@ impl CalleeSource for CalleeNames {
                 NameSource::ImportStub | NameSource::ImportSlot
             ) && objc_arc_runtime_returns_void(entry.library.as_deref(), entry.raw())
         })
+    }
+
+    fn declared_void(&self, callee: &Callee<'_>) -> bool {
+        let names = self.void_names();
+        match *callee {
+            Callee::Address(address) => {
+                names.functions.binary_search(&address).is_ok() || self.stub_declared_void(address)
+            }
+            Callee::Slot(slot) => names.slots.binary_search(&slot).is_ok(),
+            Callee::Import { .. } => false,
+        }
+    }
+
+    fn no_result(&self, address: u64) -> Option<NoResult> {
+        match self.left_by(address) {
+            Left::Nothing => Some(NoResult::Leftover),
+            Left::Kept => {
+                // What is in another register is no value of the callee, whoever
+                // uses it.
+                let argument = calls::convention_for_image(&self.format, &self.architecture)
+                    .is_none_or(super::void_callees::passes_argument);
+                (!argument || !self.shows_argument(address)).then_some(NoResult::Kept)
+            }
+            Left::Argument => (!self.shows_argument(address)).then_some(NoResult::Leftover),
+            Left::Value | Left::Unknown => None,
+        }
     }
 
     fn objc_selector(&self, slot: u64) -> Option<String> {
@@ -3868,6 +4669,47 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.argument_reads(address, convention)
     }
 
+    fn reads_argument_from(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        place: usize,
+    ) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.reads_argument_from(address, convention, place))
+    }
+
+    fn guarded_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<(u32, bool)> {
+        let import_reads = |stub| self.import_reads(stub, convention);
+        self.reads
+            .as_ref()?
+            .guarded_reads(address, convention, import_reads)
+    }
+
+    fn used_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::calls::UsedReads> {
+        self.reads.as_ref()?.used_reads(address, convention)
+    }
+
+    fn argument_reads_at_most(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        let import_reads = |stub| self.import_reads(stub, convention);
+        self.reads
+            .as_ref()?
+            .argument_reads_at_most(address, convention, import_reads)
+    }
+
     fn closed_argument_reads(
         &self,
         address: u64,
@@ -3878,7 +4720,12 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .closed_argument_reads(address, convention, |thunk| {
-                let prototype = self.prototype(&super::calls::Callee::Address(thunk))?;
+                let Some(prototype) = self.prototype(&super::calls::Callee::Address(thunk)) else {
+                    // Earlier profiles have no answer.
+                    return super::callee_reads::takes_reads()
+                        .then(|| self.integer_parameters(thunk, convention))
+                        .flatten();
+                };
                 Some(match prototype.parameters {
                     0 => 0,
                     count @ 1..=31 => (1u32 << count) - 1,
@@ -3973,6 +4820,132 @@ impl CalleeSource for CalleeNames {
         super::return_uses::visible_unread_result(answer, view)
     }
 
+    fn result_read(&self, address: u64) -> Option<super::pair_results::ResultRead> {
+        self.reads.as_ref()?.result_read(address)
+    }
+
+    fn float_result(
+        &self,
+        address: u64,
+        shown: super::return_uses::float_results::Shown,
+    ) -> Option<super::return_uses::float_results::FloatResult> {
+        use super::float_look::{Code, Last};
+        use super::return_uses::float_results::{Links, Shown, returns_float, takes_float};
+        let pe = self.format == "pe";
+        let x86 = self.architecture == "x86_64";
+        let reads = self.reads.as_ref()?;
+        let image = reads.image()?;
+        // ARM32 code is named with its instruction set in bit 0.
+        let arm32 = self.architecture == "arm";
+        let plain = |entry: u64| if arm32 { entry & !1 } else { entry };
+        fn bare<'a>(names: &'a CalleeNames, callee: &Callee<'a>) -> Callee<'a> {
+            match *callee {
+                Callee::Address(entry) if names.architecture == "arm" => {
+                    names.stub_callee(entry & !1)
+                }
+                callee => callee,
+            }
+        }
+        let own = |callee: &Callee<'_>| {
+            let own = self.own_definition(&match *callee {
+                Callee::Address(entry) => Callee::Address(plain(entry)),
+                callee => callee,
+            })?;
+            if arm32 {
+                reads.arm32_place(own)
+            } else {
+                Some(own)
+            }
+        };
+        let named = |callee: &Callee<'_>| match bare(self, callee) {
+            Callee::Address(entry) => self.functions.contains_key(&entry),
+            Callee::Slot(slot) => self.slots.contains_key(&slot),
+            Callee::Import { name, .. } => name.is_some(),
+        };
+        // What the function or slot at an address is: code of the image, or an
+        // import, for whose declaration `floats` answers.
+        let look = Code::of_image(image);
+        let goes =
+            |at: u64,
+             code: Code,
+             floats: &dyn Fn(Option<super::protos::Prototype>) -> Option<bool>| {
+                let callee = if image.is_executable_address(at) {
+                    Callee::Address(at)
+                } else {
+                    Callee::Slot(at)
+                };
+                let found = reads.code_at(image, at, || {
+                    if let Some(own) = own(&callee) {
+                        return Some(plain(own));
+                    }
+                    let stub = crate::analysis::import_stub_slot(image, at).is_some()
+                        || arm32 && super::callee_reads::is_arm32_plt_entry(image, at);
+                    (matches!(callee, Callee::Address(_)) && !stub).then_some(at)
+                });
+                if let Some(found) = found {
+                    return Last::Code(found);
+                }
+                let declared = self.declaration(&bare(self, &callee));
+                Last::of_import(code, floats(declared), named(&callee))
+            };
+        let takes = |declared, passes| takes_float(declared, !(pe && x86), passes);
+        let links = Links {
+            pairs: !(pe && x86),
+            exported: &|entry| self.exported_entry(plain(entry)),
+            stubs: &|entry| {
+                let mut stubs = self.stubs_of(plain(entry));
+                if arm32 {
+                    stubs = stubs.iter().flat_map(|&stub| [stub, stub | 1]).collect();
+                }
+                stubs
+            },
+            takes: &|callee, passes| takes(self.declaration(&bare(self, callee))?, passes),
+            returns: &|callee| returns_float(self.declaration(&bare(self, callee))?),
+            own: &own,
+            leaves: &|entry, jump| !x86 || reads.leaves_by_pointer(entry, jump),
+            named: &named,
+            untaken: &|entry, calls, passed| {
+                look.is_some_and(|code| {
+                    // One without a declaration is not known to take any. One
+                    // of the functions on the way may call a variadic one with
+                    // such a value.
+                    let takes = |declared: Option<_>| {
+                        Some(declared.is_some_and(|declared| takes(declared, true).is_some()))
+                    };
+                    let within = (calls, passed);
+                    !reads.may_take_float(entry, within, &mut |at| goes(at, code, &takes))
+                })
+            },
+        };
+        // The instructions of most functions show that they leave nothing there.
+        if shown != Shown::Float
+            && let Some(code) = look
+        {
+            let returns =
+                |declared: Option<_>| declared.map(|declared| returns_float(declared).is_some());
+            if !reads.may_leave_float(plain(address), &mut |at| goes(at, code, &returns)) {
+                return None;
+            }
+        }
+        if x86 {
+            return reads.caller_index()?.float_result(address, shown, &links);
+        }
+        // Their callers are not read for this question, only what they call.
+        (shown == Shown::TailCall)
+            .then(|| reads.float_result_handed_on(address, &links))
+            .flatten()
+    }
+
+    fn second_register(
+        &self,
+        address: u64,
+        mode: crate::arm32::ArmMode,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::second_registers::SecondRegister> {
+        let reads = self.reads.as_ref()?;
+        reads.second_register((address, mode), convention)
+    }
+
     fn second_result(
         &self,
         address: u64,
@@ -4014,7 +4987,12 @@ impl CalleeSource for CalleeNames {
     }
 
     fn data_name(&self, address: u64) -> Option<String> {
-        self.data.get(&address).map(|name| name.to_string())
+        // An address zword made up is a place of its variable, and nothing
+        // else reads as one (`imported_place`, `callee_log`).
+        let name = self.data.get(&address)?.to_string();
+        let made_up = self.vita.is_some()
+            && (self.imported_place(address).is_some() || calls::read_place(&name).is_some());
+        (!made_up).then_some(name)
     }
 
     fn itanium_name(&self, which: calls::TableName, shown: &str) -> Option<String> {
@@ -4124,7 +5102,8 @@ impl CalleeNames {
         let Some((image, calls)) = image.and_then(calls) else {
             return (0, 0);
         };
-        self.arm_evidence.answer(self, image, &calls, start)
+        let current = usize::from(super::callee_reads::analyzes_as_current());
+        self.arm_evidence[current].answer(self, image, &calls, start)
     }
 
     /// The callee-types layer's stored reader of this image's function
@@ -4281,7 +5260,18 @@ impl super::literals::LiteralSource for CalleeNames {
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
-        self.constant_data.value(address, bits)
+        match &self.gba_rom {
+            Some(rom) => rom.value(address, bits),
+            None => self.constant_data.value(address, bits),
+        }
+    }
+
+    fn narrow_addresses(&self) -> bool {
+        self.gba_rom.is_some()
+    }
+
+    fn literal_pool_word(&self, address: u64) -> Option<u32> {
+        self.gba_rom.as_ref()?.pool_word(address)
     }
 }
 
@@ -4294,11 +5284,23 @@ fn scan_windows(
     start: u64,
     length: u64,
     scanned: &mut usize,
+    visit: impl FnMut(u64, &[u8]),
+) -> bool {
+    scan_windows_within(MAX_THUNK_SCAN_BYTES, image, start, length, scanned, visit)
+}
+
+/// [`scan_windows`] with another bound.
+fn scan_windows_within(
+    bound: usize,
+    image: &Image,
+    start: u64,
+    length: u64,
+    scanned: &mut usize,
     mut visit: impl FnMut(u64, &[u8]),
 ) -> bool {
     let mut offset = 0_u64;
     while offset < length {
-        if *scanned >= MAX_THUNK_SCAN_BYTES {
+        if *scanned >= bound {
             return false;
         }
         let want = (length - offset).min(SCAN_WINDOW as u64) as usize;
@@ -5075,6 +6077,35 @@ fn first_row_names<T>(
         .collect()
 }
 
+/// The import slots and stubs of an image that lead to an export it defines
+/// itself, each with the address of the definition, ascending.
+#[derive(Debug, Default)]
+struct OwnExports {
+    slots: Vec<(u64, u64)>,
+    stubs: Vec<(u64, u64)>,
+}
+
+impl OwnExports {
+    /// `stubs`: the import stubs of the image and the slot each jumps through.
+    fn new(image: &Image, stubs: &[(u64, u64)]) -> Self {
+        if stubs.is_empty() {
+            return Self::default();
+        }
+        let definitions = image.elf_slot_definitions();
+        let slots = definitions.iter().map(|(&slot, to)| (slot, to.address));
+        let mut stubs: Vec<(u64, u64)> = stubs
+            .iter()
+            .filter_map(|&(stub, slot)| Some((stub, definitions.get(&slot)?.address)))
+            .collect();
+        stubs.sort_unstable();
+        stubs.dedup_by_key(|row| row.0);
+        Self {
+            slots: slots.collect(),
+            stubs,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Builder {
     format: String,
@@ -5087,6 +6118,8 @@ struct Builder {
     /// Every decoded entry of an ELF x86-64 image's PLT sections and the
     /// slot it jumps through (`CalleeNames::plt_stubs`).
     plt_stubs: Vec<(u64, u64)>,
+    /// The same of another ELF image (`CalleeNames::own_exports`).
+    other_stubs: Vec<(u64, u64)>,
     slots: Vec<(u64, String, Option<String>)>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -5342,6 +6375,15 @@ impl Builder {
         }
     }
 
+    fn warn_partial_imports(&mut self, imports: &crate::pe_metadata::PeImportIndex) {
+        if let Some(reason) = imports.incomplete() {
+            self.warn(format!(
+                "{}{reason}",
+                crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+    }
+
     fn go(&mut self, image: &Image) {
         let Some(go) = image.go_call_index() else {
             return;
@@ -5389,7 +6431,8 @@ impl Builder {
                 return;
             }
         };
-        for (&slot, target) in imports {
+        self.warn_partial_imports(imports);
+        for (slot, target) in imports.iter() {
             let name = match (&target.name, target.ordinal) {
                 (Some(name), _) if !name.text.is_empty() => name.text.clone(),
                 (_, Some(ordinal)) => {
@@ -5617,6 +6660,7 @@ impl Builder {
         let Ok(Some(imports)) = image.read_pe32_import_index() else {
             return;
         };
+        self.warn_partial_imports(&imports);
         let ranges: Vec<(u64, u64)> = image
             .info
             .segments
@@ -5667,6 +6711,77 @@ impl Builder {
                 },
             ));
         }
+    }
+
+    /// The import stubs of an ARM32, i386, RV32 or PowerPC ELF image
+    /// (`crate::arm32_plt`, `crate::i386_plt`, `riscv::plt_entry_slot`,
+    /// `Image::power_stubs`), found in its executable segments: only the
+    /// relocation of the slot a stub jumps through names it, not the section
+    /// it lies in. Kept apart from the names every profile reads, as the PE32
+    /// thunks are.
+    fn loader_stubs(&mut self, image: &Image) {
+        const MAX_BYTES: usize = crate::image::loader_slots::MAX_STUB_CODE as usize;
+        if let Some(reason) = image.import_stubs_unread() {
+            self.warn(format!(
+                "{}{reason}",
+                crate::image::loader_slots::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+        let slots = image.loader_slots();
+        if slots.is_empty() {
+            return;
+        }
+        if crate::power::Variant::for_architecture(&image.info.architecture).is_some() {
+            self.name_loader_stubs(slots, image.power_stubs());
+            return;
+        }
+        let i386 = image.info.architecture == "i386";
+        let riscv = crate::riscv::Xlen::for_architecture(&image.info.architecture);
+        let alignment = if i386 { crate::i386_plt::ALIGNMENT } else { 4 };
+        let slot_of = |address: u64, bytes: &[u8]| {
+            if i386 {
+                crate::i386_plt::stub_slot(bytes, image.loader_got())
+            } else if let Some(xlen) = riscv {
+                crate::riscv::plt_entry_slot(xlen, address, bytes)
+            } else {
+                crate::arm32_plt::stub_slot(address, bytes)
+            }
+        };
+        let mut scanned = 0_usize;
+        let mut stubs: BTreeMap<u64, u64> = BTreeMap::new();
+        for segment in image.info.segments.iter().filter(|part| part.executable) {
+            let length = segment.file_size.min(segment.memory_size);
+            let start = segment.address;
+            let mut visit = |address: u64, bytes: &[u8]| {
+                let first = (address.wrapping_neg() % alignment) as usize;
+                for at in (first..bytes.len()).step_by(alignment as usize) {
+                    let here = address + at as u64;
+                    if let Some(slot) = slot_of(here, &bytes[at..])
+                        && slots.contains_key(&slot)
+                    {
+                        stubs.insert(here, slot);
+                    }
+                }
+            };
+            // The warning above tells of a larger image.
+            if !scan_windows_within(MAX_BYTES, image, start, length, &mut scanned, &mut visit) {
+                break;
+            }
+        }
+        self.name_loader_stubs(slots, &stubs);
+    }
+
+    /// Name each of `stubs`, a stub with its slot, by the symbol of its slot.
+    fn name_loader_stubs(&mut self, slots: &BTreeMap<u64, String>, stubs: &BTreeMap<u64, u64>) {
+        self.pe32_thunks.extend(stubs.iter().map(|(&stub, &slot)| {
+            let import = calls::Pe32ImportThunk {
+                slot,
+                library: String::new(),
+                name: Some(display_name(&slots[&slot], "elf")),
+                ordinal: None,
+            };
+            (stub, import)
+        }));
     }
 
     /// PE import thunks: `jmp [rip+disp32]` (FF 25), optionally with REX.W
@@ -6337,8 +7452,8 @@ impl Builder {
                         .push((slot, name.to_owned(), library.map(str::to_owned)));
                 }
             }
-        } else if let CalleeTables::Stored(root, snapshot) = tables {
-            self.elf_stubs(image, root, snapshot);
+        } else {
+            self.elf_stubs(image, tables);
             self.elf_main(image);
         }
     }
@@ -6455,7 +7570,7 @@ impl Builder {
 
     /// PLT entries: the first jump of an entry in `.plt`, `.plt.sec` or
     /// `.plt.got` goes through the slot its relocation names.
-    fn elf_stubs(&mut self, image: &Image, root: &Path, snapshot: &Path) {
+    fn elf_stubs(&mut self, image: &Image, tables: CalleeTables<'_>) {
         let named: HashMap<u64, String> = self
             .slots
             .iter()
@@ -6464,10 +7579,13 @@ impl Builder {
         if named.is_empty() {
             return;
         }
-        let Ok(crate::nav_format::Opened::Image(mut source, _)) =
-            crate::nav_format::open_analysis(root, snapshot)
-        else {
-            return;
+        let mut source = match tables {
+            CalleeTables::Stored(root, snapshot) => match nav_format::open_analysis(root, snapshot)
+            {
+                Ok(nav_format::Opened::Image(source, _)) => source,
+                _ => return,
+            },
+            CalleeTables::Compact(bytes) => Source::from_owned(Arc::clone(bytes)),
         };
         let Ok(Some(layout)) = crate::nav_format::parse(&mut source) else {
             return;
@@ -6499,8 +7617,12 @@ impl Builder {
                     } else if riscv {
                         found.extend((0..bytes.len()).step_by(4).filter_map(|offset| {
                             let here = base + offset as u64;
-                            crate::riscv::plt_entry_slot(here, &bytes[offset..])
-                                .map(|slot| (here, slot))
+                            crate::riscv::plt_entry_slot(
+                                crate::riscv::Xlen::Rv64,
+                                here,
+                                &bytes[offset..],
+                            )
+                            .map(|slot| (here, slot))
                         }));
                     }
                 },
@@ -6512,6 +7634,8 @@ impl Builder {
         }
         if x86 && super::itanium_names::printed_for(&self.format, &image.info.architecture) {
             self.plt_stubs.clone_from(&found);
+        } else if !x86 {
+            self.other_stubs.clone_from(&found);
         }
         for (entry, slot) in found {
             if let Some(name) = named.get(&slot) {
@@ -6704,6 +7828,7 @@ impl Builder {
             plt_stubs.dedup_by_key(|stub| stub.0);
             plt_stubs.shrink_to_fit();
         }
+        let own_exports = OwnExports::new(image, &self.other_stubs);
         let itanium_aliases = itanium_aliases(&functions, &export_slots, &format);
         let arm32_vfp_arguments = image.arm32_vfp_arguments();
         let arm32_output_layout = arm32_vfp_arguments
@@ -6716,7 +7841,9 @@ impl Builder {
             format: image.info.format.clone(),
             architecture: image.info.architecture.clone(),
             arm32_vfp_arguments,
+            arm32_core_numbers: image.arm32_float_abi() == Some(false),
             arm32_output_layout,
+            vita: image.vita_layout().cloned(),
             elf_i386_symbols_unavailable: self.elf_i386_symbols_unavailable,
             functions,
             exact_starts,
@@ -6737,14 +7864,18 @@ impl Builder {
             log_strings: StringSections::default(),
             dyld: None,
             dyld_resolved: Mutex::default(),
+            import_rows: Mutex::default(),
             data: named(self.data, data_names),
             itanium_data_changed,
             itanium_data_slots_changed,
             itanium_census: OnceLock::new(),
             itanium_released: OnceLock::new(),
+            void_names: OnceLock::new(),
             export_slots,
             itanium_aliases,
             plt_stubs,
+            own_stubs: OnceLock::new(),
+            own_exports,
             census_store: None,
             identified: self.identified.into_iter().collect(),
             delay_merges: self.delay_merges.into_iter().collect(),
@@ -6766,6 +7897,7 @@ impl Builder {
             address_book: super::names::AddressBook::default(),
             import_pointers: InputMap::default(),
             constant_data: ConstantData::default(),
+            gba_rom: None,
         }
     }
 }

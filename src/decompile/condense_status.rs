@@ -86,7 +86,7 @@ fn run_once(function: &mut Function) -> bool {
                             .last()
                             .is_some_and(|&var| is_status_var(function, var))
                 }
-                IntrinsicDef::Value { .. } => false,
+                IntrinsicDef::Value { .. } | IntrinsicDef::Fence { .. } => false,
             }),
         Some(Op::Phi { var, .. } | Op::LiveIn(var) | Op::Unknown { var, .. }) => {
             is_status_var(function, *var)

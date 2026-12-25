@@ -57,6 +57,7 @@ hostile! {
     go_pclntab_survives_hostile_mutation => "go_pclntab",
     pe_images_survive_hostile_mutation => "pe",
     managed_pe_metadata_survives_hostile_mutation => "managed_pe",
+    gba_images_survive_hostile_mutation => "gba",
     macho_thin_images_survive_hostile_mutation => "macho",
     fat_macho_survives_hostile_mutation => "fat_macho",
     macho_fileset_survives_hostile_mutation => "macho_fileset",
@@ -1518,4 +1519,45 @@ fn arm32_relocatable_objects_survive_hostile_mutation() {
         opened.map_err(|error| format!("the laid-out image does not open: {error:#}"))?;
         Ok(common::Outcome::Accepted)
     });
+}
+
+/// The CPU time in the harness reports is that of the worker thread: waiting
+/// does not add to it, computing does. Nothing is checked where the system
+/// does not report it.
+#[test]
+fn thread_cpu_time_counts_work_and_not_waiting() {
+    use std::time::{Duration, Instant};
+
+    let before = common::thread_cpu_time();
+    std::thread::sleep(Duration::from_millis(400));
+    let Some(waited) = common::cpu_since(before) else {
+        eprintln!("the CPU time of a thread is not observable on this host");
+        return;
+    };
+    assert!(waited < Duration::from_millis(200), "{waited:?}");
+
+    // However busy the machine is, the work ends when it was given the time.
+    let (started, before) = (Instant::now(), common::thread_cpu_time());
+    let mut value = 1_u64;
+    let worked = loop {
+        for _ in 0..100_000 {
+            value = std::hint::black_box(value.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1);
+        }
+        match common::cpu_since(before) {
+            Some(worked) if worked < Duration::from_millis(300) => {}
+            worked => break worked,
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "computing did not count as CPU time"
+        );
+    };
+    // Within two clock ticks, a thread has no more CPU time than passed.
+    if let Some(worked) = worked {
+        assert!(
+            worked <= started.elapsed() + Duration::from_millis(50),
+            "{worked:?} in {:?}",
+            started.elapsed()
+        );
+    }
 }

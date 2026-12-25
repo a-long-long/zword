@@ -148,6 +148,9 @@ pub struct MappedBytePage<'a> {
     pub address: String,
     pub source_index: u32,
     pub file_offset: u64,
+    /// What `file_offset` counts in, when it is not the binary itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset_base: Option<&'static str>,
     pub data_base64: String,
 }
 
@@ -192,7 +195,8 @@ impl ImageSource {
 
     /// As [`Self::resolve`], but a relocatable object stays the object as it
     /// is stored: readers of observed tables (symbol and string listings)
-    /// report its section offsets, not the synthetic layout.
+    /// report its section offsets, not the synthetic layout. A PlayStation
+    /// Vita module resolves to its derived image here too.
     pub fn resolve_observed(
         path: &Path,
         mut resolve: impl FnMut(&str) -> Result<PathBuf>,
@@ -276,6 +280,33 @@ impl ImageSource {
                         symbols,
                     },
                 });
+            }
+            // A stored Wii U RPX/RPL is read through its laid-out image
+            // (wiiu_rpx) in every mode: as it is stored its code, strings and
+            // names are compressed. The image's header and report say that
+            // its bytes and offsets are derived.
+            if prefix.starts_with(b"\x7fELF")
+                && let Some(layout) = crate::image::rpx_layout_snapshot(path, &mut resolve)?
+            {
+                return Ok(Self::Native(layout));
+            }
+            // So is a PlayStation Vita module: the segments of a SELF have no
+            // other readable form, and a module may be placed at other
+            // addresses than its headers give.
+            if prefix.starts_with(b"SCE\0") || prefix.starts_with(b"\x7fELF") {
+                match crate::image::vita_layout_snapshot(path, &mut resolve) {
+                    Ok(None) => {}
+                    Ok(Some(layout)) => return Ok(Self::Native(layout)),
+                    // The tables of an SCE ELF that cannot be laid out are
+                    // still those of an ELF file, and are listed as stored.
+                    Err(error)
+                        if !layout
+                            && prefix.starts_with(b"\x7fELF")
+                            && error
+                                .downcast_ref::<crate::image::ObjectLayoutFailed>()
+                                .is_some() => {}
+                    Err(error) => return Err(error),
+                }
             }
             // A stored relocatable object is analyzed through its laid-out
             // image (elf_rel, coff_obj), made on first use.
@@ -489,6 +520,7 @@ impl ImageSource {
             address: format!("0x{:x}", bytes.address),
             source_index: bytes.source_index,
             file_offset: bytes.file_offset,
+            file_offset_base: image.file_offset_base(),
             data_base64: STANDARD.encode(bytes.bytes),
         })
     }

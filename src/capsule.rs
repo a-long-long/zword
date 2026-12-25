@@ -981,7 +981,7 @@ impl SyncedOutput<'_> {
             ),
             "capsule temporary file changed before publication"
         );
-        fs::hard_link(&temporary.path, &destination.path)
+        crate::store::publish_new(&temporary.path, &destination.path)
             .with_context(|| format!("publishing {}", destination.path.display()))?;
         drop(temporary);
         let link = Interval::since(origin, link_started);

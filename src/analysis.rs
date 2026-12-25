@@ -11,13 +11,15 @@ use yaxpeax_arm::armv8::a64::{DecodeError as ArmDecodeError, Instruction as ArmI
 use crate::aarch64;
 use crate::arm32::{self, ArmLocation, ArmMode, DecodeProfile};
 use crate::go_pclntab::GoPclnLayout;
-use crate::image::{GoImageFunctions, Image, PeUnwindRule};
+use crate::image::{ElfSlotDefinition, GoImageFunctions, Image, PeUnwindRule};
 use crate::pe_import_calls::{self, PeImportTransfer};
 pub use crate::thumb_it::ThumbItSlot;
 use crate::thumb_it::{ThumbItState, ThumbItStep};
 
 #[path = "analysis_arm_unapplied.rs"]
 mod arm_unapplied;
+#[path = "analysis_wiiu.rs"]
+mod wiiu;
 
 const READ_CHUNK: usize = 16 * 1024;
 const MAX_CACHED_WINDOWS: usize = 4;
@@ -26,6 +28,8 @@ const MAX_INSTRUCTIONS_PER_BLOCK: usize = 256;
 const HARD_MAX_INSTRUCTIONS: usize = 250_000;
 const HARD_MAX_BLOCKS: usize = 20_000;
 const MAX_WARNINGS: usize = 128;
+/// The last warning of a graph that had more.
+pub(crate) const WARNINGS_OMITTED: &str = "additional warnings omitted after limit";
 /// Prefix of the warning that records why a call has no fallthrough edge.
 pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
 /// The evidence of a Linux system call that does not return to the next
@@ -56,10 +60,18 @@ pub const UNAPPLIED_RELOCATION_WARNING_PREFIX: &str = "unapplied relocations: ";
 /// or ELF class its image has, so this warning is what tells the profile
 /// selection of a one-function request to leave the layer out as the
 /// image's sweep does (`decompile::profile::select_rendering`).
-pub const BARE_RETURNS_WARNING: &str = "returns: a path that leaves the result register as the \
-     function received it prints `return;`, as in a sweep of this image: the text that states \
+///
+/// Since 0.2.5 such an image states the returns that leave the register as
+/// received like any other (`decompile::shared_results`), in both texts;
+/// what is left is a return that shows an unknown. Graphs made before say
+/// more in this warning and are known by its first words
+/// ([`BARE_RETURNS_WARNING_PREFIX`]).
+pub const BARE_RETURNS_WARNING: &str = "returns: a path that leaves an unknown value in the \
+     result register can print `return;`, as in a sweep of this image: the text that states \
      the register at every return is made for little-endian ELF64 AArch64 and little-endian \
      ELF32 ARM images only";
+/// The first words of [`BARE_RETURNS_WARNING`] in every release.
+pub const BARE_RETURNS_WARNING_PREFIX: &str = "returns: a path that leaves ";
 /// Bounds of the traversal that looks for a return path in a callee.
 const NORETURN_PROOF_LIMITS: Limits = Limits {
     max_instructions: 256,
@@ -277,7 +289,9 @@ impl InstructionSet {
             // A 16-bit NE module is 16-bit x86 code, segmented.
             crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
-            "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
+            "arm" if matches!(format, "elf" | "raw_firmware" | crate::gba::FORMAT) => {
+                Some(Self::Arm32(ArmMode::Arm))
+            }
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
             crate::mips::R5900_ARCHITECTURE if format == "elf" => Some(Self::R5900),
             architecture if aarch64::is_aarch64(architecture) => Some(Self::Aarch64),
@@ -287,6 +301,7 @@ impl InstructionSet {
                 crate::riscv::Xlen::for_architecture(architecture).map(Self::Riscv)
             }
             crate::power::PPC32_ARCHITECTURE
+            | crate::power::ESPRESSO_ARCHITECTURE
             | crate::power::PPC64_ARCHITECTURE
             | crate::power::PPC64LE_ARCHITECTURE
                 if format == "elf" =>
@@ -420,6 +435,25 @@ fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64
             compact.variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020
         })
         .map(|index| address.wrapping_add(4 * (index as u64 + 1)))
+}
+
+/// The `bnectr+` at the end of an import stub that is bound lazily: its
+/// taken path jumps through CTR exactly as executing a `bctr` does, and one
+/// stands for it ([`Image::power_lazy_jump`]), as a `blr` does for a
+/// conditional return ([`power_return_site`]). Any other conditional jump
+/// through CTR has no such site: the `bctr` of a function can have the cases
+/// of a `switch`, which are not those of another jump.
+fn power_lazy_jump_site(
+    image: &Image,
+    instruction: &DecodedInstruction,
+    address: u64,
+) -> Option<u64> {
+    let DecodedInstruction::Power(compact) = instruction else {
+        return None;
+    };
+    (compact.words[0] == crate::power_plt::BNECTR && settles_later_elf_calls(image))
+        .then(|| image.power_lazy_jump(address))
+        .flatten()
 }
 
 /// The ARM32 mode the image's own metadata gives `address`: mapping and
@@ -812,6 +846,8 @@ pub(crate) enum InstructionDecoder<'a> {
         position: usize,
         mode: ArmMode,
         profile: DecodeProfile,
+        /// See [`InstructionDecoder::set_arm32_extra_loads`].
+        extra_loads: bool,
     },
 }
 
@@ -844,6 +880,15 @@ impl<'a> InstructionDecoder<'a> {
             *extensions = decoder;
         }
         self
+    }
+
+    /// [`Self::with_arm64e_x1`] in place, for a decoder made for one
+    /// instruction.
+    #[inline]
+    pub(crate) fn set_arm64e_x1(&mut self, arm64e_x1: bool) {
+        if let Self::Aarch64 { extensions, .. } = self {
+            *extensions = arm64e_x1.then_some(aarch64::X1Decoder::Original);
+        }
     }
 
     /// Sets, for an A64 decoder, the extension encodings it reads (see
@@ -943,8 +988,54 @@ impl<'a> InstructionDecoder<'a> {
                 position: 0,
                 mode,
                 profile,
+                extra_loads: false,
             },
         }
+    }
+
+    /// Read the A32 extra loads and the corrected operands of
+    /// `arm32::decode_with_extra_loads` when `read` is set. Nothing changes
+    /// in another decoder, which is large and made anew for every code
+    /// window: set in place, not moved.
+    #[inline]
+    pub(crate) fn set_arm32_extra_loads(&mut self, read: bool) {
+        if let Self::Arm32 { extra_loads, .. } = self {
+            *extra_loads = read;
+        }
+    }
+
+    /// Read the jump of a RISC-V PLT entry as one when `read` is set
+    /// (`riscv::Pairing`). Nothing changes in another decoder.
+    #[inline]
+    pub(crate) fn set_riscv_plt_jumps(&mut self, read: bool) {
+        if let Self::Riscv { pairing, .. } = self {
+            *pairing = pairing.with_plt_jumps(read);
+        }
+    }
+
+    /// The decoder of a listing of `image` (`instruction_window`): it reads
+    /// each instruction as the current analysis of the image does, which for
+    /// ARM32 ELF code is `DecodeProfile::Hints` (`analyze_function_as`). A
+    /// function with an APCS frame decodes with `DecodeProfile::Frames`,
+    /// which reads the same instructions and differs in the flow alone.
+    /// The operands of ARM32 instructions are the corrected ones for every
+    /// format.
+    pub(crate) fn for_listing(
+        image: &Image,
+        isa: InstructionSet,
+        bytes: &'a [u8],
+        ip: u64,
+    ) -> Self {
+        let profile = if image.info.format == "elf" {
+            DecodeProfile::Hints
+        } else {
+            DecodeProfile::Parallel
+        };
+        let mut decoder = Self::with_arm32_profile(isa, bytes, ip, profile)
+            .with_x1_decoder(aarch64::X1Decoder::for_image(image));
+        decoder.set_arm32_extra_loads(true);
+        decoder.set_riscv_plt_jumps(true);
+        decoder
     }
 
     fn can_decode(&self) -> bool {
@@ -1159,8 +1250,10 @@ impl<'a> InstructionDecoder<'a> {
                 position,
                 mode,
                 profile,
+                extra_loads,
             } => {
-                let decoded = arm32::decode_with_profile(*mode, remaining, *ip, *profile);
+                let decoded =
+                    arm32::decode_with_extra_loads(*mode, remaining, *ip, *profile, *extra_loads);
                 let len = decoded.len();
                 *remaining = &remaining[len..];
                 *position += len;
@@ -1171,7 +1264,7 @@ impl<'a> InstructionDecoder<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Limits {
     pub max_instructions: usize,
     pub max_blocks: usize,
@@ -1353,10 +1446,14 @@ mod hybrid_scope;
 mod record_fields;
 pub(crate) use record_fields::HexArg;
 pub use record_fields::{Flow, HexText, RecordBytes, Successors};
+mod caller_frame;
 mod darwin_ends;
+mod exiting_error;
 mod macho_cleanup;
 mod mips_delay;
 mod noreturn_closure;
+mod own_names;
+mod pe32_handlers;
 mod pe_seh;
 mod slot_targets;
 mod sparc_delay;
@@ -1374,8 +1471,8 @@ pub(crate) use mips_delay::{
 };
 #[cfg(test)]
 pub(crate) use pe_seh::HANDLER_KINDS_IN_CURRENT;
-pub(crate) use pe_seh::HANDLER_PROVENANCE_PREFIX;
 pub(crate) use pe_seh::{CONTINUATION_ENTRY_WARNING, DETACHED_WARNING_PREFIX};
+pub(crate) use pe_seh::{HANDLER_PROVENANCE_PREFIX, rethrowing_catches};
 pub(crate) use sparc_delay::{BEFORE_SLOT as SPARC_BEFORE_SLOT, SLOT_END as SPARC_SLOT_END};
 
 /// Whether the analysis of an ARM32 ELF function runs under the current
@@ -1466,6 +1563,65 @@ mod arm32_apcs {
 
     pub(super) fn active() -> bool {
         super::arm32_elf_current::active() && !BEFORE.with(Cell::get)
+    }
+}
+
+/// Whether the analysis reads the A32 extra loads and stores the
+/// instruction decoder refuses although they are valid
+/// (`arm32::decode_with_extra_loads`): `AnalysisProfile::Current` of ARM32
+/// ELF images and raw views from 0.2.5 on. Set for one
+/// `analyze_whole_function` call, on the analysing thread.
+mod arm32_extra_loads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            ACTIVE.with(|active| active.set(previous));
+        }
+    }
+
+    pub(super) fn enter(read: bool) -> Guard {
+        Guard(ACTIVE.with(|active| active.replace(read)))
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+}
+
+/// Whether the analysis ends the path at the jump of a RISC-V PLT entry
+/// (`riscv::Pairing`): `AnalysisProfile::Current` of ELF images from 0.2.5
+/// on. Set for one `analyze_whole_function` call, on the analysing thread.
+mod riscv_plt_jumps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(super) fn enter(read: bool) -> Guard {
+        Guard(ACTIVE.replace(read))
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.get()
     }
 }
 
@@ -1979,6 +2135,66 @@ pub const REGISTER_BRANCH_WARNING_PREFIX: &str = "register branch: ";
 /// chained fixup rebases it to the image's own code ([`slot_calls`]).
 pub const SLOT_CALL_WARNING_PREFIX: &str = "slot call: ";
 
+/// Whether the no-return closure settles call cycles to the end, by the
+/// rule of 0.2.5 ([`noreturn_closure`]): set for one `analyze_whole_function`
+/// call, on the analysing thread, under `AnalysisProfile::Current` itself.
+/// Earlier profiles stop after a fixed number of rounds and let the code
+/// after a call count for the caller. An ELF i386 image has a closure only
+/// under this rule ([`settles_i386_calls`]).
+pub(crate) mod call_cycles {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(crate) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
+/// Whether the analysis running on this thread follows the jump tables of an
+/// i386 ELF or PE image ([`crate::i386_jump_table`]):
+/// `AnalysisProfile::Current` itself, and what it asks about the callees of a
+/// PE image ([`crate::x86_32_abi`]). No earlier plan follows one.
+pub(crate) mod i386_table_scope {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(crate) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
 pub(crate) mod closure_limits {
     use std::cell::Cell;
 
@@ -2117,9 +2333,31 @@ trait CodeSource {
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
         None
     }
+
+    /// Whether the instruction `bytes` before `next` calls the function laid
+    /// out right behind it, though the decoder says a jump
+    /// ([`calls_function_behind`]).
+    fn calls_function_behind(&self, _isa: InstructionSet, _bytes: &[u8], _next: u64) -> bool {
+        false
+    }
+
+    /// Where the taken path of the conditional jump `instruction` at
+    /// `address` goes, if it ends a lazily bound import stub
+    /// ([`power_lazy_jump_site`]).
+    fn lazy_jump_site(&self, _instruction: &DecodedInstruction, _address: u64) -> Option<u64> {
+        None
+    }
 }
 
 impl CodeSource for Image {
+    fn calls_function_behind(&self, isa: InstructionSet, bytes: &[u8], next: u64) -> bool {
+        calls_function_behind(self, isa, bytes, next)
+    }
+
+    fn lazy_jump_site(&self, instruction: &DecodedInstruction, address: u64) -> Option<u64> {
+        power_lazy_jump_site(self, instruction, address)
+    }
+
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
     }
@@ -2428,6 +2666,25 @@ pub(crate) enum AnalysisProfile {
     /// every other format and architecture; keeps analyzer
     /// `+reachable-disassembly-arm32-elf-core-v1`.
     PreArm32ApcsFrames,
+    /// `Current` as sweeps and one-function commands before 0.2.5 saved it.
+    /// Plans whose semantic key lacks bit 60 arrive here.
+    ///
+    /// - In ARM32 ELF and raw ARM32 images the valid A32 `LDRSB`, `LDRSH`,
+    ///   `LDRD` and `STRD` words the instruction decoder refuses have no
+    ///   flow and end their path (`arm32_extra_loads`), and the listing
+    ///   states the operands it reads wrongly (`arm32::texts`).
+    /// - In the images whose calls the no-return closure settles (ELF
+    ///   x86-64 and AArch64, PE x64, Mach-O arm64) a cycle of calls is
+    ///   given up after a fixed number of rounds, and the code after a call
+    ///   can count for the caller (`call_cycles`).
+    /// - In Mach-O x86-64 images no jump table is read: every `switch` that
+    ///   uses one stays an unresolved jump (`reads_intel_macho_tables`).
+    /// - In PE i386 images a path goes on behind the call of an import that
+    ///   does not return (`pe_import_calls::pe32_ends`).
+    ///
+    /// Identical to `Current` for every other format and architecture;
+    /// these keep the analyzer names they had.
+    PreOutputs025,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2518,7 +2775,7 @@ pub(crate) enum AnalysisProfile {
     /// forms of [`dispatch_forms`] are recovered on every PE x64 image, a
     /// large directory's included (analyzer
     /// `+reachable-disassembly-pe-tolerant-directory-v1`).
-    /// A PE i386 function is analyzed as under `I386CallerCleanup`.
+    /// A PE i386 function is analyzed as under `I386Outputs025`.
     Current,
     /// Sweeps v120 and v128 for PE i386 inputs: the graphs of v70
     /// (`PreXbeKernelImports`) with import slots and callee stack evidence
@@ -2527,13 +2784,24 @@ pub(crate) enum AnalysisProfile {
     /// Sweep v187 on PE i386: `I386Abi` with
     /// inferred return cleanup when a nested call hides the stack depth.
     I386Returns,
-    /// Sweep v188 and one-function commands on PE i386 distinguish
-    /// caller cleanup from a conditional plain return and bound nested
+    /// Sweep v188 without semantic bit 60 on PE i386 distinguishes
+    /// caller cleanup from a conditional plain return and bounds nested
     /// return inference.
     I386CallerCleanup,
+    /// One-function commands and sweep v188 with semantic bit 60 on PE i386
+    /// (both ask for `Current`): `I386CallerCleanup` with the changes of
+    /// 0.2.5, the newer form of MSVC's cookie check
+    /// (`x86_32_abi::cookie_check`).
+    I386Outputs025,
 }
 
 impl AnalysisProfile {
+    /// Whether a PE i386 graph of this profile tells caller cleanup from a
+    /// conditional plain return (`x86_32_abi`).
+    pub(crate) fn tells_i386_caller_cleanup(self) -> bool {
+        matches!(self, Self::I386CallerCleanup | Self::I386Outputs025)
+    }
+
     /// Whether this profile classifies boundaries, follows evidence of
     /// calls that do not return, and accepts a table guard in any block.
     pub(crate) fn recovers_function_bounds(self) -> bool {
@@ -2563,6 +2831,7 @@ impl AnalysisProfile {
                 | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
                 | Self::PreArm32ApcsFrames
+                | Self::PreOutputs025
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2605,6 +2874,7 @@ impl AnalysisProfile {
             | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
             | Self::PreArm32ApcsFrames
+            | Self::PreOutputs025
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -2650,10 +2920,13 @@ impl AnalysisProfile {
     /// so and every other one as v124 does; sweep v124 arrives as
     /// `PrePeAnySizeDirectory` and keeps the limits its plans were saved
     /// with. On an image of at most `LEGACY_DIRECTORY_ROWS` rows with no
-    /// such row the rules read the same rows.
+    /// such row the rules read the same rows. `PreOutputs025` is `Current`
+    /// here: a sweep asks before its profile is resolved
+    /// (`sweep::analyze_candidate`).
     pub(crate) fn pe_unwind_rule(self, image: &Image) -> PeUnwindRule {
         match self {
             Self::Current
+            | Self::PreOutputs025
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
@@ -2943,6 +3216,24 @@ pub(crate) mod limit_use {
                 && self.leaders <= smaller.max_blocks
                 && self.blocks <= smaller.max_blocks
         }
+
+        /// The same for limits that may be larger as well: where no check
+        /// stopped, a larger bound stops none either.
+        pub(crate) fn same_under(&self, limits: Limits) -> bool {
+            let larger = limits.max_instructions >= self.limits.max_instructions
+                && limits.max_blocks >= self.limits.max_blocks;
+            self.fits(limits) || larger && self.seen && !self.other && !self.stopped()
+        }
+
+        /// Whether a traversal under the tracked limits stopped at one. The
+        /// graph itself does not say so of one that was given up: a jump table
+        /// whose targets are too many is left out, and its jump is then
+        /// unresolved like any other.
+        pub(crate) fn stopped(&self) -> bool {
+            self.instructions >= self.limits.max_instructions
+                || self.leaders > self.limits.max_blocks
+                || self.blocks > self.limits.max_blocks
+        }
     }
 
     thread_local! {
@@ -2989,15 +3280,12 @@ pub(crate) mod limit_use {
     }
 
     /// One traversal under `limits` decoded `instructions` and queued
-    /// `leaders` block starts. A repaired Thumb IT block may have removed
-    /// instructions after a check read them: such a traversal is not
-    /// tracked.
-    pub(super) fn traversed(limits: Limits, instructions: usize, leaders: usize, repaired: bool) {
+    /// `leaders` block starts.
+    pub(super) fn traversed(limits: Limits, instructions: usize, leaders: usize) {
         note(limits, |used| {
             used.instructions = used.instructions.max(instructions);
             used.leaders = used.leaders.max(leaders);
             used.seen = true;
-            used.other |= repaired;
         });
     }
 
@@ -3017,7 +3305,7 @@ pub(crate) mod limit_use {
     }
 
     /// Run `analyze` with the traversals under `limits` tracked.
-    pub(super) fn track<T>(limits: Limits, analyze: impl FnOnce() -> T) -> (T, LimitUse) {
+    pub(crate) fn track<T>(limits: Limits, analyze: impl FnOnce() -> T) -> (T, LimitUse) {
         struct Reset(Option<LimitUse>);
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -3066,8 +3354,74 @@ pub(crate) fn analyze_function_with_profile(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    analyze_function_for(image, entry, limits, profile, inferred_arm_mode, false)
+}
+
+/// The graph of a callee whose code is only lifted to see what it does. On
+/// x86-64, i386 and AArch64 it is the graph of [`analyze_function_with_profile`]
+/// but for two things the lifter does not look at: its records have no
+/// assembly text, and its warnings say nothing about its own callees (which
+/// registers they keep, write or overwrite, and which calls go through a slot
+/// of the image).
+///
+/// Such a graph is never stored or shown, and no cache holds one. It is a
+/// type of its own, lent and never handed over, so that it cannot stand for a
+/// whole graph.
+pub(crate) struct CalleeCode(FunctionGraph);
+
+impl CalleeCode {
+    /// The graph, for a lifter.
+    pub(crate) fn to_lift(&self) -> &FunctionGraph {
+        &self.0
+    }
+
+    /// The block of a graph with one block, with its text. `None` for
+    /// AArch64, whose text nobody asks for.
+    pub(crate) fn only_block(&mut self) -> Option<&Block> {
+        let graph = &mut self.0;
+        (graph.blocks.len() == 1 && graph.architecture != "aarch64" && render_text(graph))
+            .then(|| &self.0.blocks[0])
+    }
+}
+
+/// A whole graph shows a callee's code as well.
+impl From<FunctionGraph> for CalleeCode {
+    fn from(graph: FunctionGraph) -> Self {
+        Self(graph)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`analyze_callee_code`] gives whole graphs, to compare what is
+    /// found with them.
+    pub(crate) static WHOLE_CALLEES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// As [`analyze_function_with_profile`], for a callee ([`CalleeCode`]).
+pub(crate) fn analyze_callee_code(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+) -> Result<CalleeCode> {
+    #[cfg(test)]
+    if WHOLE_CALLEES.get() {
+        return analyze_function_with_profile(image, entry, limits, profile, None).map(CalleeCode);
+    }
+    analyze_function_for(image, entry, limits, profile, None, true).map(CalleeCode)
+}
+
+fn analyze_function_for(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    inferred_arm_mode: Option<ArmMode>,
+    code_only: bool,
+) -> Result<FunctionGraph> {
     let mut graph = limit_use::whole(|| {
-        analyze_whole_function(image, entry, limits, profile, inferred_arm_mode)
+        analyze_whole_function(image, entry, limits, profile, inferred_arm_mode, code_only)
     })?;
     // Keep every target during refinement. Once the graph is final its
     // status must agree with the pack, even for a direct analysis whose
@@ -3083,12 +3437,16 @@ pub(crate) fn analyze_function_with_profile(
         graph.status = AnalysisStatus::Partial;
         push_reason(&mut graph.warnings, warning);
     }
+    wiiu::annotate(image, &mut graph);
     // The graphs of one-function requests only, which ask for `Current`: a
     // sweep of such an image plans a key without the explicit-returns layer
     // and asks for an earlier profile (`PreXbeKernelImports`, which
     // analyzes it as `Current` does), so its graphs keep their bytes.
-    if profile == AnalysisProfile::Current
-        && graph.format == "elf"
+    // `PreOutputs025` is what `Current` was before 0.2.5.
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreOutputs025
+    ) && graph.format == "elf"
         && matches!(graph.architecture.as_str(), "aarch64" | "arm")
         && !image.elf_sweep_states_returns()
         && crate::decompile::explicit_returns::has_two_returns(&graph)
@@ -3104,6 +3462,7 @@ fn analyze_whole_function(
     limits: Limits,
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
+    code_only: bool,
 ) -> Result<FunctionGraph> {
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
@@ -3115,8 +3474,60 @@ fn analyze_whole_function(
     // `PreArm32ApcsFrames`, which is `Current` without them.
     let apcs_before = profile == AnalysisProfile::PreArm32ApcsFrames;
     let _apcs_scope = arm32_apcs::enter(apcs_before);
+    // Only `Current` itself reads the A32 extra loads the instruction
+    // decoder refuses, on the images whose sweep keys carry semantic bit 60.
+    let _extra_scope = arm32_extra_loads::enter(
+        image.info.architecture == "arm"
+            && match image.info.format.as_str() {
+                "elf" => profile == AnalysisProfile::Current,
+                // `PreArm32ApcsFrames` is `Current` here.
+                "raw_firmware" => matches!(
+                    profile,
+                    AnalysisProfile::Current | AnalysisProfile::PreArm32ApcsFrames
+                ),
+                crate::gba::FORMAT => true,
+                _ => false,
+            },
+    );
+    // Only `Current` itself settles call cycles to the end. Plans without
+    // semantic bit 60 arrive as `PreOutputs025`.
+    let _cycles_scope = call_cycles::enter(profile == AnalysisProfile::Current);
+    // Nor does any other end a path at the jump of a RISC-V PLT entry.
+    let _plt_scope =
+        riscv_plt_jumps::enter(profile == AnalysisProfile::Current && image.info.format == "elf");
+    // 32-bit PE code ends at the calls of imports that do not return under
+    // `Current` itself, which goes on as `I386Outputs025`, and so do the graphs
+    // its callees' stack evidence is read from, which ask for
+    // `PreXbeKernelImports`.
+    let pe32_ends = image.info.format == "pe"
+        && image.info.architecture == "i386"
+        && match profile {
+            AnalysisProfile::Current | AnalysisProfile::I386Outputs025 => true,
+            AnalysisProfile::PreXbeKernelImports => pe_import_calls::pe32_ends::active(),
+            _ => false,
+        };
+    let _pe32_scope = pe_import_calls::pe32_ends::enter(pe32_ends);
+    let intel_macho_tables = reads_intel_macho_tables(image, profile);
+    // PE i386 code has a profile of its own for what only `Current` does.
+    let i386_calls = match profile {
+        AnalysisProfile::Current => AnalysisProfile::I386Outputs025,
+        _ => AnalysisProfile::I386CallerCleanup,
+    };
+    // Nor does any other follow i386 jump tables. `I386Outputs025` goes on
+    // under `PreXbeKernelImports`, whose own plans follow none.
+    let _tables_scope = i386_table_scope::enter(
+        image.info.architecture == "i386"
+            && matches!(image.info.format.as_str(), "elf" | "pe")
+            && match profile {
+                AnalysisProfile::Current | AnalysisProfile::I386Outputs025 => true,
+                AnalysisProfile::PreXbeKernelImports => i386_table_scope::active(),
+                _ => false,
+            },
+    );
     let profile = match profile {
-        AnalysisProfile::PreArm32ApcsFrames => AnalysisProfile::Current,
+        AnalysisProfile::PreArm32ApcsFrames | AnalysisProfile::PreOutputs025 => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     let unguarded_tables = profile == AnalysisProfile::Current;
@@ -3319,10 +3730,12 @@ fn analyze_whole_function(
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
         clamped: clamped_tables,
         legacy_shifted_immediates,
-        unguarded: unguarded_tables
-            && image.info.format == "elf"
-            && image.info.architecture == "x86_64",
-        ..dispatch_forms(image, profile)
+        unguarded: intel_macho_tables
+            || (unguarded_tables
+                && image.info.format == "elf"
+                && image.info.architecture == "x86_64"),
+        macho: intel_macho_tables,
+        ..dispatch_forms(image, profile, intel_macho_tables)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
     // return over the direct-call graph ([`settles_pe_noreturn_closure`]).
@@ -3341,14 +3754,19 @@ fn analyze_whole_function(
     // (issue #25), for the images of [`settles_noreturn_closure`]. Sweeps
     // v130 and v131 arrive as `PreElfPltExports` and keep every other rule
     // of `Current`.
-    let plt_exports =
-        matches!(profile, AnalysisProfile::Current) && settles_noreturn_closure(image);
+    // Those of [`settles_later_elf_calls`] and [`settles_arm32_calls`] have such
+    // stubs named since 0.2.5.
+    let plt_exports = matches!(profile, AnalysisProfile::Current)
+        && (settles_noreturn_closure(image)
+            || settles_later_elf_calls(image)
+            || settles_arm32_calls(image));
     let profile = match profile {
         AnalysisProfile::PreElfPltExports => AnalysisProfile::Current,
         profile => profile,
     };
-    // One-function commands use v188's callee stack evidence. Sweeps
-    // v120, v128 and v187 ask for their own annotations directly.
+    // One-function commands, and sweep v188 with semantic bit 60, use the
+    // callee stack evidence of 0.2.5. Sweeps v120, v128 and v187, and v188
+    // without that bit, ask for their own annotations directly.
     if matches!(
         profile,
         AnalysisProfile::Current
@@ -3363,8 +3781,9 @@ fn analyze_whole_function(
             image,
             entry,
             limits,
-            AnalysisProfile::I386CallerCleanup,
+            i386_calls,
             inferred_arm_mode,
+            code_only,
         );
     }
     // Only `Current` and its two any-size directory profiles read PE x64
@@ -3378,9 +3797,12 @@ fn analyze_whole_function(
     // Sweeps before v130 and v131 arrive as `PreXbeKernelImports` and keep
     // the bounded proof; so do the PE x64 profiles of sweeps v124 and v129,
     // which no ELF input plans.
+    // ELF i386, RISC-V, PowerPC and ARM32 images have both from 0.2.5 on.
     let noreturn_closure = (matches!(profile, AnalysisProfile::Current)
         && (settles_noreturn_closure(image) || pe_noreturn_closure))
-        || macho_noreturn;
+        || macho_noreturn
+        || settles_later_elf_calls(image)
+        || settles_arm32_calls(image);
     // Only `Current` itself (one-function commands, sweep v134 for ARM32
     // ELF) reads the Thumb-only core a linked ARM ELF declares in its own
     // metadata. ARM32 ELF sweeps v70 and earlier arrive under older
@@ -3417,6 +3839,7 @@ fn analyze_whole_function(
         linux_syscalls,
         macho_unwind_rows,
         darwin_syscalls,
+        code_only,
     )?;
     if plt_exports {
         annotate_plt_exports(image, &mut graph);
@@ -3443,10 +3866,13 @@ fn analyze_whole_function(
 ///   on every image. Sweep v138 (`AnalysisProfile::PrePeTolerantDirectory`)
 ///   reads them except on an image whose exception directory is larger than
 ///   the readers of sweep v124 read in full: it analyzed such an image as
-///   sweep v129 does, and its graphs are saved under v129's analyzer.
+///   sweep v129 does, and its graphs are saved under v129's analyzer;
+/// * on Mach-O x86-64 (`intel_macho`, [`reads_intel_macho_tables`]), the
+///   forms of ELF x86-64.
 pub(crate) fn dispatch_forms(
     image: &Image,
     profile: AnalysisProfile,
+    intel_macho: bool,
 ) -> crate::jump_table::DispatchForms {
     let x64 = image.info.architecture == "x86_64";
     let current = matches!(
@@ -3462,15 +3888,30 @@ pub(crate) fn dispatch_forms(
             _ => false,
         };
     crate::jump_table::DispatchForms {
-        unoptimized: elf || pe,
+        unoptimized: elf || pe || intel_macho,
         masked: pe,
-        shifted: matches!(profile, AnalysisProfile::Current) && (elf || pe),
+        shifted: intel_macho || matches!(profile, AnalysisProfile::Current) && (elf || pe),
         legacy_shifted_immediates: false,
         clamped: false,
         // Only `Current` itself reads them, decided before the profiles
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
+        macho: false,
     }
+}
+
+/// Whether an analysis under `profile` reads the jump tables of `image`, a
+/// Mach-O x86-64 file: `AnalysisProfile::Current` itself from 0.2.5 on
+/// (`PreOutputs025` is `Current` without them), and the profile of images
+/// with early stack-failure slots, whose plans are all of this release. A
+/// member of a fileset or a dyld cache keeps its jumps unresolved
+/// (`Image::read_static_dispatch_table`).
+fn reads_intel_macho_tables(image: &Image, profile: AnalysisProfile) -> bool {
+    matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::MachoEarlyStackFailure
+    ) && image.info.format == "macho"
+        && image.info.architecture == "x86_64"
 }
 
 /// Prefix of the warning that says a direct call or jump of the function
@@ -3513,15 +3954,33 @@ pub(crate) fn parse_plt_export(warning: &str) -> Option<PltExport<'_>> {
 /// `stub`: the stub jumps through an import slot whose relocation names a
 /// function this image defines (see [`annotate_plt_exports`]). The call is a
 /// call to the symbol; another object's definition may answer it at run
-/// time. `None` for any other address.
+/// time. `None` for any other address, and where the definition is code that
+/// chooses the function (`STT_GNU_IFUNC`): its body says nothing of the call.
 pub(crate) fn plt_export_definition(image: &Image, stub: u64) -> Option<u64> {
+    plt_own_definition(image, stub)
+        .filter(|definition| !definition.ifunc)
+        .map(|definition| definition.address)
+}
+
+/// [`plt_export_definition`], with what the symbol's row says of it. For the
+/// questions about a callee: on the CPUs whose stubs graphs know since 0.2.5
+/// only, a plan made before knows none here either.
+pub(crate) fn plt_own_definition(
+    image: &Image,
+    stub: u64,
+) -> Option<&crate::image::ElfSlotDefinition> {
     let definitions = image.elf_slot_definitions();
     if definitions.is_empty() {
         return None;
     }
     let isa = InstructionSet::for_image(image)?;
+    let current = crate::decompile::callee_reads::analyzes_as_current();
+    let _scopes = (
+        call_cycles::enter(current),
+        arm32_extra_loads::enter(current),
+    );
     let slot = stub_slot(image, stub, isa)?;
-    definitions.get(&slot).map(|definition| definition.address)
+    definitions.get(&slot)
 }
 
 /// Record, for every direct call or jump of `graph` to a PLT stub of one of
@@ -3537,8 +3996,10 @@ fn annotate_plt_exports(image: &Image, graph: &mut FunctionGraph) {
     if definitions.is_empty() {
         return;
     }
-    let Some(isa) = InstructionSet::for_image(image) else {
-        return;
+    let isa = match (InstructionSet::for_image(image), graph.arm_mode) {
+        (Some(InstructionSet::Arm32(_)), Some(mode)) => InstructionSet::Arm32(mode),
+        (Some(isa), _) => isa,
+        (None, _) => return,
     };
     let mut targets: Vec<u64> = graph
         .blocks
@@ -3584,18 +4045,102 @@ pub(crate) fn settles_noreturn_closure(image: &Image) -> bool {
     noreturn_closure_applies(&image.info.format, &image.info.architecture)
 }
 
+/// Whether the analysis running on this thread reads the calls of an ELF
+/// i386 image as 0.2.5 does: a call or jump to an import stub is known by the
+/// relocation of the slot the stub jumps through ([`stub_slot`]), and calls
+/// that do not return are settled over the direct-call graph as in
+/// [`settles_noreturn_closure`]. Only `AnalysisProfile::Current` itself reads
+/// them so ([`call_cycles`]). No earlier graph of such an image has a call
+/// that ends its path for either reason, so the code of every function that
+/// ends in a call of `abort` or `__stack_chk_fail` ran on into the next one.
+fn settles_i386_calls(image: &Image) -> bool {
+    settles_later_elf_calls(image) && image.info.architecture == "i386"
+}
+
+/// [`settles_i386_calls`] for an ARM32 ELF image, whose graphs know the names
+/// of import stubs under a setting of their own ([`arm32_extra_loads`]).
+fn settles_arm32_calls(image: &Image) -> bool {
+    arm32_extra_loads::active()
+        && call_cycles::active()
+        && image.info.format == "elf"
+        && image.is_arm32_elf()
+}
+
+/// [`settles_i386_calls`] for every ELF image whose graphs had neither the
+/// names of import stubs nor the no-return closure before 0.2.5
+/// ([`has_later_elf_calls`]).
+fn settles_later_elf_calls(image: &Image) -> bool {
+    call_cycles::active() && has_later_elf_calls(&image.info.format, &image.info.architecture)
+}
+
+/// Whether the calls of such an image are settled by the names of its import
+/// stubs and over the direct-call graph from 0.2.5 on only: i386, RISC-V and
+/// PowerPC ELF, but for the console formats of the latter. Its graphs have an
+/// analyzer id of their own since then (`store::OUTPUTS_025_ANALYZER`).
+pub(crate) fn has_later_elf_calls(format: &str, architecture: &str) -> bool {
+    format == "elf"
+        && matches!(
+            architecture,
+            "i386"
+                | crate::riscv::RV64_ARCHITECTURE
+                | crate::riscv::RV32_ARCHITECTURE
+                | crate::power::PPC32_ARCHITECTURE
+                | crate::power::PPC64_ARCHITECTURE
+                | crate::power::PPC64LE_ARCHITECTURE
+        )
+}
+
+/// Whether call cycles of such an image are settled to the end from 0.2.5 on
+/// (`store::CALL_CYCLES_ANALYZER`); what else its graphs settle they did
+/// before.
+pub(crate) fn settles_call_cycles(format: &str, architecture: &str) -> bool {
+    matches!(
+        (format, architecture),
+        ("elf", "x86_64" | "aarch64") | ("pe", "x86_64") | ("macho", "aarch64")
+    )
+}
+
+/// Whether a call that only reads its own address ([`only_reads_own_address`])
+/// enters no function in the current graphs of such an image, and starts none
+/// in its indexes and sweeps. PowerPC is not among them: its decoder takes a
+/// branch to the next instruction for no call, whatever it does with the link
+/// register.
+pub(crate) fn knows_own_address_reads(format: &str, architecture: &str) -> bool {
+    matches!(
+        (format, architecture),
+        ("elf" | "pe", "x86_64")
+            | (
+                "elf",
+                "i386" | crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE
+            )
+    )
+}
+
+/// The declared function starts of `image` with the ends declared for them,
+/// by the address of the code. Graphs from before 0.2.5 know an ELFv1 PowerPC
+/// function by the descriptor its symbol names, where no code is.
+fn declared_extents(image: &Image) -> &BTreeMap<u64, Option<u64>> {
+    if settles_later_elf_calls(image) {
+        image.code_extents()
+    } else {
+        image.function_extents()
+    }
+}
+
 /// Whether `AnalysisProfile::Current` analyzes `image` with rules that
 /// `PrePeUnwindInCode` and `PreXbeKernelImports` (`Current` outside PE,
 /// Xbe and Mach-O images) do not apply: the jump tables of unoptimized
 /// ELF x86-64 code (one-function commands and sweep v137), the no-return
-/// closure and the PLT export evidence of [`settles_noreturn_closure`], and
-/// the Thumb-only core a linked ARM32 ELF declares. A graph of such an
-/// image under `Current` (or `PreUnoptimizedDispatch`, sweep v132) may
-/// differ from theirs.
+/// closure and the PLT export evidence of [`settles_noreturn_closure`], the
+/// calls of an ELF i386 image ([`settles_i386_calls`]), the Thumb-only core
+/// a linked ARM32 ELF declares, and the jumps of RISC-V PLT entries. A graph
+/// of such an image under `Current` (or `PreUnoptimizedDispatch`, sweep
+/// v132) may differ from theirs.
 pub(crate) fn current_adds_rules(image: &Image) -> bool {
     image.info.format == "elf"
         && (settles_noreturn_closure(image)
-            || InstructionSet::for_image(image).is_some_and(|isa| isa.arm_mode().is_some()))
+            || InstructionSet::for_image(image).is_some_and(|isa| isa.arm_mode().is_some())
+            || has_later_elf_calls(&image.info.format, &image.info.architecture))
 }
 
 /// The images whose `AnalysisProfile::Current` graphs also settle calls that
@@ -3640,6 +4185,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         crate::macho_unwind::RowOrder::Libunwind,
         true,
+        false,
     )
 }
 
@@ -3659,12 +4205,14 @@ fn analyze_function_as(
     linux_syscalls: bool,
     macho_unwind_rows: crate::macho_unwind::RowOrder,
     darwin_syscalls: bool,
+    code_only: bool,
 ) -> Result<FunctionGraph> {
     if matches!(
         profile,
         AnalysisProfile::I386Abi
             | AnalysisProfile::I386Returns
             | AnalysisProfile::I386CallerCleanup
+            | AnalysisProfile::I386Outputs025
     ) {
         let mut graph = analyze_function_as(
             image,
@@ -3681,8 +4229,12 @@ fn analyze_function_as(
             linux_syscalls,
             macho_unwind_rows,
             darwin_syscalls,
+            code_only,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph, profile);
+        if profile == AnalysisProfile::I386Outputs025 {
+            pe32_handlers::note(image, &mut graph);
+        }
         return Ok(graph);
     }
     let profile = match profile {
@@ -3770,7 +4322,12 @@ fn analyze_function_as(
         _ => isa,
     };
     let _elf_current_scope = arm32_elf_current::enter(
-        arm32_elf_core && image.info.format == "elf" && isa.arm_mode().is_some(),
+        arm32_elf_core
+            && matches!(image.info.format.as_str(), "elf" | crate::gba::FORMAT)
+            && isa.arm_mode().is_some(),
+    );
+    let _gba_flow_scope = crate::gba_flow::enter(
+        arm32_elf_current::active() && image.info.format == crate::gba::FORMAT,
     );
     let linux_syscalls =
         linux_syscalls && image.info.format == "elf" && isa == InstructionSet::Aarch64;
@@ -3781,6 +4338,12 @@ fn analyze_function_as(
     let _darwin_syscall_scope = darwin_syscalls::enter(
         darwin_syscalls && image.info.format == "macho" && isa == InstructionSet::Aarch64,
     );
+    if image.info.format == crate::gba::FORMAT
+        && inferred_arm_mode.is_some()
+        && !image.is_executable_address(entry)
+    {
+        image.read_mapped_prefix(entry, 1)?;
+    }
     let isa = if isa.arm_mode().is_some() {
         let observed = observed_arm_mode_with(image, entry, arm32_elf_core);
         if image.arm32_location(entry) == Some(ArmLocation::Data)
@@ -3790,12 +4353,34 @@ fn analyze_function_as(
             bail!("0x{entry:x} conflicts with verified ARM32 code mode");
         }
         let Some(mode) = observed.or(inferred_arm_mode) else {
+            if image.info.format == crate::gba::FORMAT {
+                // No state helps where the file has no code.
+                if !image.is_executable_address(entry) {
+                    image.read_mapped_prefix(entry, 1)?;
+                    bail!(
+                        "0x{entry:x} is in the header or in a range that --map copies to work \
+                         RAM: the ROM's program does not run it there"
+                    );
+                }
+                bail!(
+                    "0x{entry:x} has no verified ARM32 code mode: no code or pointer found in \
+                     the ROM says whether it is ARM or Thumb code. For Thumb code, assume the \
+                     entry 0x{:x} (bit 0 set, as in a pointer to it); for either, name it in a \
+                     view: firmware select FILE --entry 0x{entry:x}:thumb or 0x{entry:x}:arm",
+                    entry | 1
+                );
+            }
             bail!("0x{entry:x} has no verified ARM32 code mode");
         };
         InstructionSet::Arm32(mode)
     } else {
         isa
     };
+    let code_only = code_only
+        && matches!(
+            isa,
+            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::Aarch64
+        );
     if matches!(
         isa,
         InstructionSet::Mips(_)
@@ -3938,13 +4523,25 @@ fn analyze_function_as(
         // below, the only consumer of the assembly. Defer just the text:
         // the full traversal's branch and instruction rules still apply.
         let summary_only = isa == InstructionSet::Aarch64 && callee_keeps::in_summary();
-        let mut graph = analyze(defer_x86_text || summary_only)?;
-        if defer_x86_text && !render_retained_x86_text(&mut graph) {
+        let mut graph = analyze(defer_x86_text || summary_only || code_only)?;
+        if defer_x86_text && !code_only && !render_text(&mut graph) {
             graph = analyze(false)?;
         }
         graph
     } else {
-        analyze_with_isa(image, entry, limits, isa, None, go, decode_profile)?
+        let none = BTreeMap::new();
+        traverse_for_refinement(
+            image,
+            entry,
+            limits,
+            isa,
+            &[],
+            &none,
+            go,
+            decode_profile,
+            code_only,
+            None,
+        )?
     };
     // Function-bounds profiles already infer dispatches during refinement.
     // The entry-only inference is used by the older profiles.
@@ -4008,6 +4605,8 @@ fn analyze_function_as(
         graph.architecture = "x86_64".to_owned();
     }
     graph.arm_mode = isa.arm_mode();
+    drop_own_address_reads(image, isa, &mut graph);
+    note_unread_stubs(image, isa, &mut graph);
     if function_bounds {
         graph.boundary_confidence = boundary_confidence(image, &graph);
     }
@@ -4066,7 +4665,7 @@ fn analyze_function_as(
     }
     // The analysis of a callee for its own summary (`callee_keeps`) records
     // none of its callees' summaries.
-    if function_bounds && !callee_keeps::in_summary() {
+    if function_bounds && !code_only && !callee_keeps::in_summary() {
         annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes);
     }
     if matches!(
@@ -4858,6 +5457,7 @@ pub(crate) fn ne_relocation_transfer(
 }
 
 fn annotate_pe_imports(image: &Image, graph: &mut FunctionGraph, isa: InstructionSet) {
+    let mut unread = Vec::new();
     for block in &mut graph.blocks {
         for index in 0..block.instructions.len() {
             if !matches!(
@@ -4881,12 +5481,17 @@ fn annotate_pe_imports(image: &Image, graph: &mut FunctionGraph, isa: Instructio
                 }
             };
             if let Some(target) = imports.get(&use_site.slot_address) {
-                block.instructions[index].pe_import = Some(Box::new(PeImportTransfer {
-                    use_site,
-                    target: target.clone(),
-                }));
+                block.instructions[index].pe_import =
+                    Some(Box::new(PeImportTransfer { use_site, target }));
+            } else if imports.unread(use_site.slot_address) {
+                unread.push((block.instructions[index].address, use_site.slot_address));
             }
         }
+    }
+    if let Ok(Some(imports)) = image.pe_import_index()
+        && let Some(warning) = imports.unread_warning(&unread)
+    {
+        push_warning(&mut graph.warnings, warning);
     }
 }
 
@@ -4948,7 +5553,23 @@ fn refine(
     ) && image.info.format == "pe"
         && isa == InstructionSet::X86)
         .then_some((image, pe_unwind));
-    let mut noreturn = BTreeMap::new();
+    let mut noreturn: BTreeMap<u64, String> = BTreeMap::new();
+    // Calls that ended their path by what the code before them sets up, until
+    // a path was found that comes to them without it, or by a constant behind
+    // them, until no code was left that loads it.
+    let mut withdrawn: BTreeSet<u64> = BTreeSet::new();
+    let withdraw = |graph: &FunctionGraph,
+                    noreturn: &mut BTreeMap<u64, String>,
+                    withdrawn: &mut BTreeSet<u64>| {
+        let ends = noreturn
+            .iter()
+            .map(|(&address, evidence)| (address, &**evidence));
+        let found = ends_without_ground(image, graph, isa, ends);
+        noreturn.retain(|address, _| !found.contains(address));
+        let any = !found.is_empty();
+        withdrawn.extend(found);
+        any
+    };
     let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
     let mut proposals = TableProposals::default();
     // Mach-O arm64 under `Current` itself follows a `BR` to the address an
@@ -4961,14 +5582,19 @@ fn refine(
             .is_some_and(|setting| setting.profile == AnalysisProfile::Current);
     let _register_branches = register_branches.then(register_branches::enter);
     for _ in 0..MAX_REFINEMENTS {
-        let mut changed = false;
+        let mut changed = withdraw(&graph, &mut noreturn, &mut withdrawn);
+        if changed {
+            graph = analyze(&tables, &noreturn)?;
+        }
         let found = if closure {
             noreturn_closure::calls(image, &graph, isa)
         } else {
             noreturn_calls(image, &graph, isa, depth)
         };
         for (address, evidence) in found {
-            changed |= noreturn.insert(address, evidence).is_none();
+            if !withdrawn.contains(&address) {
+                changed |= noreturn.insert(address, evidence).is_none();
+            }
         }
         // Mach-O arm64 settles its calls over the closure but does not end
         // a path at a call that is not proven.
@@ -4976,6 +5602,9 @@ fn refine(
             // After the calls proved not to return: a call whose callee is
             // not proven, and whose fallthrough is another function's.
             for (address, evidence) in function_end_calls(image, &graph, isa) {
+                if withdrawn.contains(&address) && rests_on_a_constant(isa, &evidence) {
+                    continue;
+                }
                 if let std::collections::btree_map::Entry::Vacant(entry) = noreturn.entry(address) {
                     entry.insert(evidence);
                     changed = true;
@@ -4998,6 +5627,7 @@ fn refine(
                 go.is_some(),
                 pe_unwind,
                 unoptimized_dispatch,
+                false,
             )
         };
         for dispatch in inferred {
@@ -5044,6 +5674,17 @@ fn refine(
             break;
         }
     }
+    // The rounds can run out before such a call was looked at again.
+    let unsettled = withdraw(&graph, &mut noreturn, &mut withdrawn);
+    if unsettled {
+        graph = analyze(&tables, &noreturn)?;
+        if withdraw(&graph, &mut noreturn, &mut withdrawn) {
+            noreturn.retain(|_, evidence| {
+                !read_at_the_call(evidence) && !rests_on_a_constant(isa, evidence)
+            });
+            graph = analyze(&tables, &noreturn)?;
+        }
+    }
     // Each table was inferred on a graph that did not yet contain its own
     // destinations, nor those of tables added after it. Those paths may
     // reach the guard or the dispatch again with other register contents
@@ -5065,10 +5706,23 @@ fn refine(
             go.is_some(),
             pe_unwind,
             unoptimized_dispatch,
+            true,
         );
         let mut changed = false;
-        tables.retain_mut(
-            |table| match current.iter().find(|again| same_dispatch(again, table)) {
+        tables.retain_mut(|table| {
+            // A case of an i386 table may lead back to its jump through a
+            // bound of its own, which the evidence then names too.
+            if let Some(again) = current
+                .iter()
+                .find(|again| crate::i386_jump_table::same_rows(again, table))
+            {
+                if again.evidence != table.evidence {
+                    *table = again.clone();
+                    changed = true;
+                }
+                return true;
+            }
+            match current.iter().find(|again| same_dispatch(again, table)) {
                 Some(again) => {
                     if again.evidence.assumptions != table.evidence.assumptions {
                         table.evidence.assumptions = again.evidence.assumptions.clone();
@@ -5080,8 +5734,8 @@ fn refine(
                     changed = true;
                     false
                 }
-            },
-        );
+            }
+        });
         if changed {
             graph = analyze(&tables, &noreturn)?;
         }
@@ -5159,18 +5813,57 @@ fn refine(
         // the unrefined traversal, with its unresolved branch evidence.
         graph = analyze(&[], &BTreeMap::new())?;
     }
+    if i386_table_scope::active() {
+        for (jump, reason) in crate::i386_jump_table::refusals(image, &graph) {
+            let unresolved = format!("unresolved indirect branch at 0x{jump:x}");
+            let mut warnings = graph.warnings.iter_mut();
+            if let Some(warning) = warnings.find(|warning| **warning == unresolved) {
+                *warning = format!("{unresolved}: {reason}");
+            }
+        }
+    }
     // Last, on the graph that is returned: the checks above read the
     // warnings of the graphs they verify.
     if let Some(warning) = proposals.warning() {
         push_warning(&mut graph.warnings, warning);
     }
     // A path cut where it leaves the function is a gap of the graph: what
-    // runs after the call, if anything does, is not in it.
-    if noreturn
-        .values()
-        .any(|evidence| evidence.starts_with(FUNCTION_END_WARNING_PREFIX))
-    {
+    // runs after the call, if anything does, is not in it. The first round can
+    // find such a call in code that runs on into another function, behind a
+    // call that turns out not to return. This graph does not have it.
+    let shown = |address: u64| {
+        let has = |block: &Block| {
+            let records = &block.instructions;
+            let found = records.binary_search_by_key(&address, |record| record.address);
+            found.is_ok()
+        };
+        !call_cycles::active() || graph.blocks.iter().any(has)
+    };
+    if noreturn.iter().any(|(&address, evidence)| {
+        evidence.starts_with(FUNCTION_END_WARNING_PREFIX) && shown(address)
+    }) {
         graph.status = AnalysisStatus::Partial;
+    }
+    if unsettled {
+        graph.status = AnalysisStatus::Partial;
+        push_kept(
+            &mut graph.warnings,
+            format!(
+                "which calls do not return was not settled in {MAX_REFINEMENTS} rounds: code \
+                 behind some of them may be missing"
+            ),
+        );
+    }
+    let open = noreturn.iter().find(|(address, evidence)| {
+        evidence.ends_with(own_names::OPEN) && graph.noreturn_calls().contains(address)
+    });
+    if let Some((address, evidence)) = open {
+        let reason = evidence.rsplit(": ").next().unwrap_or(evidence);
+        let warning = format!(
+            "the code behind the call at 0x{address:x} is not shown, and may be reached: {reason}"
+        );
+        graph.status = AnalysisStatus::Partial;
+        push_kept(&mut graph.warnings, warning);
     }
     Ok(graph)
 }
@@ -5187,6 +5880,9 @@ fn refine(
 /// - no executable byte is mapped after the call;
 /// - a table declares a function start there, or after alignment padding
 ///   (a symbol, an unwind row, Go's function table);
+/// - in ARM32 code, a mapping symbol (`$d`) declares data there, or this
+///   function loads a constant from there ([`Literals`]);
+/// - the traceback table of a 64-bit PowerPC function starts there;
 /// - the range a table declares around the call (a symbol's size, an
 ///   unwind row's range) ends with the call;
 /// - the address after the call, or after alignment padding, is one this
@@ -5198,7 +5894,7 @@ fn function_end_calls(
     graph: &FunctionGraph,
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
-    let extents = image.function_extents();
+    let extents = declared_extents(image);
     let cover = image.unwind_cover();
     // On PE x64 a row of the exception directory may continue the function
     // of the row before it (`UNW_FLAG_CHAININFO`, as a compiler splits one
@@ -5212,10 +5908,15 @@ fn function_end_calls(
     };
     let starts_function =
         |start: u64| !pe || pe_cover.is_some_and(|pe_cover| !pe_cover.continuing.contains(&start));
+    let literals = Literals::default();
     let mut found = Vec::new();
     for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
         if !matches!(record.flow.as_str(), "call" | "indirect_call") || record.successors.is_empty()
         {
+            continue;
+        }
+        // Where its condition does not hold, control goes on after it.
+        if is_conditional_arm_call(isa, record) {
             continue;
         }
         let address = record.address;
@@ -5231,8 +5932,16 @@ fn function_end_calls(
             Some(AfterCall::DeclaredStart(start)) => Some(format!(
                 "a declared function starts at 0x{start:x}, after it"
             )),
+            Some(AfterCall::Traceback(table)) => Some(format!(
+                "the function's traceback table follows it at 0x{table:x}"
+            )),
+            Some(AfterCall::Data(data)) => Some(format!("data follows it at 0x{data:x}")),
             None => None,
         }
+        .or_else(|| {
+            let constant = literals.behind(image, graph, isa, record)?;
+            Some(format!("{CONSTANT_FOLLOWS}{constant:x}"))
+        })
         .or_else(|| {
             let (&start, &end) = extents.range(..=address).next_back()?;
             let end = end.filter(|&end| address < end && end <= next && starts_function(end))?;
@@ -5310,9 +6019,12 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
     found
 }
 
-/// Unconditional direct jumps of an x86-64 graph to the start of another
+/// Unconditional direct jumps of an x86-64 graph, or of an ELF i386, RISC-V
+/// or PowerPC one ([`settles_later_elf_calls`]), to the start of another
 /// function the image declares (an exception-directory row, a symbol, an
-/// unwind index row), with the evidence as the warning text. Such a jump
+/// unwind index row), with the evidence as the warning text. In RISC-V and
+/// PowerPC code an import stub is one too, and the link register has to hold
+/// the address this function returns to. Such a jump
 /// leaves the function: the target's code belongs to the declared function.
 /// From a PE leaf function, a padded and aligned target is inferred to be
 /// another leaf function's start, and so is the target of a function whose
@@ -5323,24 +6035,65 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
-    if isa != InstructionSet::X86 {
+    if isa != InstructionSet::X86 && !settles_later_elf_calls(image) {
         return Vec::new();
     }
-    select_tail_jumps(
+    let extents = declared_extents(image);
+    let start = |target: u64| {
+        // A jump goes to the local entry point of an ELFv2 function too.
+        let start = match isa {
+            InstructionSet::Power(variant) => crate::power::call_target(image, variant, target),
+            _ => target,
+        };
+        if extents.contains_key(&start) {
+            return Some((start, DECLARED_START));
+        }
+        (matches!(isa, InstructionSet::Riscv(_) | InstructionSet::Power(_))
+            && stub_slot(image, target, isa).is_some())
+        .then_some((target, "an import stub"))
+    };
+    select_tail_jumps_to(
         graph,
-        image.function_extents(),
+        extents,
+        start,
         image.info.format == "pe",
         |address| image.read_code(address, 1).ok(),
+        |record, target| record_reads_own_address(image, record, target),
         isa,
     )
 }
 
+const DECLARED_START: &str = "a function start the image declares";
+
 /// `tail_jumps` over the image's declared extents and a byte reader.
+#[cfg(test)]
 fn select_tail_jumps(
     graph: &FunctionGraph,
     extents: &BTreeMap<u64, Option<u64>>,
     pe: bool,
     read: impl Fn(u64) -> Option<Vec<u8>>,
+    isa: InstructionSet,
+) -> Vec<(u64, String)> {
+    let start = |target: u64| {
+        extents
+            .contains_key(&target)
+            .then_some((target, DECLARED_START))
+    };
+    let behind = |record: &InstructionRecord| record.address + u64::from(record.size);
+    let own_address = |record: &InstructionRecord, target| target == behind(record);
+    select_tail_jumps_to(graph, extents, start, pe, read, own_address, isa)
+}
+
+/// `select_tail_jumps`, where `start_at` gives the start of the function a
+/// jump to an address enters, and what says so, and `own_address` is
+/// [`record_reads_own_address`].
+fn select_tail_jumps_to(
+    graph: &FunctionGraph,
+    extents: &BTreeMap<u64, Option<u64>>,
+    start_at: impl Fn(u64) -> Option<(u64, &'static str)>,
+    pe: bool,
+    read: impl Fn(u64) -> Option<Vec<u8>>,
+    own_address: impl Fn(&InstructionRecord, u64) -> bool,
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
     let range_of = |start: u64| {
@@ -5382,31 +6135,36 @@ fn select_tail_jumps(
         let [target] = record.successors[..] else {
             continue;
         };
-        let declared = extents.contains_key(&target);
+        if record.flow != "branch" || target == graph.entry || own.contains(&target) {
+            continue;
+        }
+        let declared = start_at(target);
         // A function whose first instruction jumps below its entry is a
         // jump thunk: its body is elsewhere, in another function.
         let thunk = record.address == graph.entry && target < graph.entry;
-        if record.flow != "branch"
-            || target == graph.entry
-            || own.contains(&target)
-            || !(declared || thunk || (pe_leaf && padded_start(target)))
+        if !(declared.is_some() || thunk || (pe_leaf && padded_start(target)))
             || offsets
-                .get_or_insert_with(|| x86_stack_offsets(graph))
+                .get_or_insert_with(|| match isa {
+                    InstructionSet::X86 | InstructionSet::X86_32 => {
+                        x86_stack_offsets(graph, &own_address, isa)
+                    }
+                    _ => caller_frame::offsets(graph, isa),
+                })
                 .get(&record.address)
                 != Some(&0)
             || direct_record_target(isa, record) != Some(target)
         {
             continue;
         }
-        let range = range_of(target);
+        let range = range_of(declared.map_or(target, |(start, _)| start));
         let entered_otherwise = records().any(|other| {
-            other.flow != "branch"
+            other.successors.contains(&target)
+                && other.flow != "branch"
                 && !range.contains(&other.address)
-                && other.successors.contains(&target)
         });
         if !entered_otherwise {
-            let evidence = if declared {
-                "a function start the image declares"
+            let evidence = if let Some((_, evidence)) = declared {
+                evidence
             } else if thunk {
                 "inferred: the function's first instruction jumps below its entry"
             } else {
@@ -5429,23 +6187,49 @@ fn select_tail_jumps(
 /// 16 of them.
 const MAX_STACK_REVISITS: usize = 16;
 
-/// The x86-64 stack pointer before each instruction of `graph` that every
+/// The x86-64 stack pointer before each jump of `graph` that every
 /// path reaches with one known value, as an offset from its value at
 /// entry. Each 64-bit general register that holds the entry stack pointer
 /// plus a constant is followed through pushes, pops, constant additions
 /// and subtractions, register copies, `lea r, [base + d]` and `leave`
 /// (MSVC restores it with `lea r11, [rsp + d]; mov rsp, r11`, GCC with
 /// `leave`); a call returns with the stack pointer unchanged and keeps
-/// only the registers both x86-64 conventions preserve. Any other write
-/// makes a register unknown, and so do paths that disagree.
-fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
+/// only the registers both x86-64 conventions preserve. One that only reads
+/// its own address (`own_address`) leaves it on the stack, for
+/// the `pop` behind. Any other write makes a register unknown, and so do
+/// paths that disagree.
+///
+/// With [`InstructionSet::X86_32`] the same of the 32-bit registers, with
+/// those the System V convention preserves. A callee that removes a stack word
+/// of its caller (`ret 4`, the hidden pointer of a returned structure) is not
+/// looked for: behind such a call the offsets are too low by it, and a jump
+/// that leaves is not seen to.
+fn x86_stack_offsets(
+    graph: &FunctionGraph,
+    own_address: impl Fn(&InstructionRecord, u64) -> bool,
+    isa: InstructionSet,
+) -> BTreeMap<u64, i64> {
     use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    let wide = isa == InstructionSet::X86;
+    let word = if wide { 8 } else { 4 };
     type State = [Option<i64>; 16];
     const SP: usize = 4;
     const BP: usize = 5;
-    // rbx, rbp, r12-r15: preserved by both the SysV and Microsoft x64 calls.
-    const PRESERVED: [usize; 6] = [3, 5, 12, 13, 14, 15];
-    let gpr = |register: Register| register.is_gpr64().then(|| register.number());
+    // rbx, rbp, r12-r15: preserved by both the SysV and Microsoft x64 calls;
+    // ebx, ebp, esi, edi by a System V i386 one.
+    let preserved: &[usize] = if wide {
+        &[3, 5, 12, 13, 14, 15]
+    } else {
+        &[3, 5, 6, 7]
+    };
+    let gpr = |register: Register| {
+        let whole = if wide {
+            register.is_gpr64()
+        } else {
+            register.is_gpr32()
+        };
+        whole.then(|| register.number())
+    };
     let index: BTreeMap<u64, usize> = graph
         .blocks
         .iter()
@@ -5478,13 +6262,15 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
             continue;
         };
         for record in &graph.blocks[at].instructions {
-            match state[SP] {
-                Some(offset) => offsets.insert(record.address, offset),
-                None => offsets.remove(&record.address),
-            };
+            if record.flow == "branch" {
+                match state[SP] {
+                    Some(offset) => offsets.insert(record.address, offset),
+                    None => offsets.remove(&record.address),
+                };
+            }
             let mut buffer = [0; 15];
             let instruction = match record_bytes(record, &mut buffer) {
-                Some(bytes) => decode_x86(64, bytes, record.address),
+                Some(bytes) => decode_x86(word * 8, bytes, record.address),
                 None => iced_x86::Instruction::default(),
             };
             if instruction.is_invalid() {
@@ -5501,6 +6287,9 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                 OpKind::Immediate8to64 | OpKind::Immediate32to64 => {
                     Some(instruction.immediate(1) as i64)
                 }
+                OpKind::Immediate8to32 | OpKind::Immediate32 if !wide => {
+                    Some(i64::from(instruction.immediate(1) as i32))
+                }
                 _ => None,
             };
             let before = state;
@@ -5514,21 +6303,28 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                         | OpAccess::CondWrite
                         | OpAccess::ReadWrite
                         | OpAccess::ReadCondWrite
-                ) && let Some(number) = gpr(used.register().full_register())
-                {
+                ) && let Some(number) = gpr(if wide {
+                    used.register().full_register()
+                } else {
+                    used.register().full_register32()
+                }) {
                     state[number] = None;
                 }
             }
             match (instruction.mnemonic(), to, from, immediate) {
+                (Mnemonic::Call, ..) if own_address(record, instruction.near_branch_target()) => {
+                    state = before;
+                    state[SP] = before[SP].and_then(|sp| sp.checked_sub(i64::from(word)));
+                }
                 (Mnemonic::Call, ..) => {
                     state = [None; 16];
                     state[SP] = before[SP];
-                    for number in PRESERVED {
+                    for &number in preserved {
                         state[number] = before[number];
                     }
                 }
                 (Mnemonic::Leave, ..) => {
-                    state[SP] = before[BP].and_then(|bp| bp.checked_add(8));
+                    state[SP] = before[BP].and_then(|bp| bp.checked_add(i64::from(word)));
                 }
                 (Mnemonic::Add, Some(to), _, Some(value)) => {
                     state[to] = before[to].and_then(|old| old.checked_add(value));
@@ -5543,12 +6339,22 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                         .then_some(base)
                         .flatten()
                         .and_then(|base| {
-                            base.checked_add(instruction.memory_displacement64() as i64)
+                            base.checked_add(if wide {
+                                instruction.memory_displacement64() as i64
+                            } else {
+                                i64::from(instruction.memory_displacement32() as i32)
+                            })
                         });
                 }
-                (Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushfq | Mnemonic::Popfq, ..)
-                    if to != Some(SP) =>
-                {
+                (
+                    Mnemonic::Push
+                    | Mnemonic::Pop
+                    | Mnemonic::Pushfq
+                    | Mnemonic::Popfq
+                    | Mnemonic::Pushfd
+                    | Mnemonic::Popfd,
+                    ..,
+                ) if to != Some(SP) => {
                     let increment = i64::from(instruction.stack_pointer_increment());
                     state[SP] = before[SP].and_then(|sp| sp.checked_add(increment));
                 }
@@ -5581,6 +6387,7 @@ fn infer_dispatches(
     has_go_table: bool,
     pe_unwind: PeUnwindRule,
     unoptimized_dispatch: crate::jump_table::DispatchForms,
+    finished: bool,
 ) -> Vec<crate::jump_table::Dispatch> {
     let extended = matches!(
         profile,
@@ -5594,7 +6401,7 @@ fn infer_dispatches(
     let bounded_dispatch =
         has_go_table && (extended || matches!(profile, AnalysisProfile::PreExtendedDispatch));
     match (image.info.format.as_str(), image.info.architecture.as_str()) {
-        ("elf" | "pe", "x86_64") => {
+        ("elf" | "pe" | "macho", "x86_64") => {
             use crate::jump_table::PeSwitchProfile;
             let pe_profile = match profile {
                 AnalysisProfile::Current | AnalysisProfile::PrePeFh4 => PeSwitchProfile::Bounds,
@@ -5632,6 +6439,10 @@ fn infer_dispatches(
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
+        }
+        (crate::gba::FORMAT, _) => crate::gba_flow::infer_all(image, graph),
+        ("elf" | "pe", "i386") if i386_table_scope::active() => {
+            crate::i386_jump_table::infer_all(image, graph, finished)
         }
         _ => Vec::new(),
     }
@@ -5676,6 +6487,189 @@ fn direct_record_target(isa: InstructionSet, record: &InstructionRecord) -> Opti
         .direct_target(record.address)
 }
 
+/// Whether a direct call of `size` bytes at `address` only reads its own
+/// address, in an image of which that is known ([`knows_own_address_reads`]):
+/// its target is the instruction right behind it (`call $+5; pop ebx` where
+/// Clang writes position-independent code for i386, `call $+5; pop rax` in
+/// written x86-64 code, `jal ra,.+4` on RISC-V), and the image declares no
+/// function there. Such a call starts no function, and the path
+/// goes on there whatever the code behind it does.
+///
+/// A function whose last instruction calls the one laid out right behind it
+/// has the same bytes: `call die` with `die` at the next address. Only a
+/// declared start tells the two apart, a symbol or an unwind row. In a
+/// stripped image without an unwind table such a call is taken for one that
+/// reads its own address.
+///
+/// Discovery, the code index and the quick reference index ask this too, each
+/// for the plans and indexes that know such calls.
+pub(crate) fn only_reads_own_address(image: &Image, address: u64, size: u64, target: u64) -> bool {
+    address.checked_add(size) == Some(target)
+        && knows_own_address_reads(&image.info.format, &image.info.architecture)
+        && !image.code_extents().contains_key(&target)
+}
+
+/// Whether the PowerPC instruction `bytes` before `next` is `bl .+4` in an
+/// image that declares a function at `next`: a call, as the last instruction
+/// of a function, of the one laid out right behind it. The decoder takes this
+/// form for the jump `bcl 20,31,.+4`, with which code reads its own address.
+/// Compilers write that one alone, which no processor predicts as a call.
+fn calls_function_behind(image: &Image, isa: InstructionSet, bytes: &[u8], next: u64) -> bool {
+    let InstructionSet::Power(variant) = isa else {
+        return false;
+    };
+    <[u8; 4]>::try_from(bytes).is_ok_and(|bytes| variant.word(bytes) == crate::power::BL_NEXT)
+        && settles_later_elf_calls(image)
+        && image.code_extents().contains_key(&next)
+}
+
+/// [`only_reads_own_address`] for a call of a graph, under the profiles whose
+/// graphs know such calls.
+fn record_reads_own_address(image: &Image, record: &InstructionRecord, target: u64) -> bool {
+    only_reads_own_address(image, record.address, u64::from(record.size), target)
+        && call_cycles::active()
+}
+
+/// The start of the function a direct call enters, none for a call that only
+/// reads its own address, in an analysis that takes such a call for what it
+/// is ([`call_cycles`]).
+fn called_function(image: &Image, isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
+    direct_record_target(isa, record)
+        .filter(|&target| !record_reads_own_address(image, record, target))
+}
+
+/// Whether the function that the direct call `record` enters runs in the
+/// caller's instruction set. An ARM32 call that changes it (`BLX`) enters
+/// code the traversals of a proof, which are made for one, do not read.
+fn stays_in_isa(isa: InstructionSet, record: &InstructionRecord) -> bool {
+    let InstructionSet::Arm32(mode) = isa else {
+        return true;
+    };
+    let mut buffer = [0; 15];
+    record_bytes(record, &mut buffer)
+        .and_then(|bytes| arm32::direct_call(mode, bytes, record.address))
+        .is_some_and(|(_, entered)| entered == mode)
+}
+
+/// Say it where `graph` calls or jumps to an import stub and the image's
+/// stubs are not all known ([`Image::import_stubs_unread`]), or this one is
+/// not ([`Image::power_stubs_without_slot`]): the function behind it may be
+/// one that does not return, and what follows the call would not be this
+/// function's.
+fn note_unread_stubs(image: &Image, isa: InstructionSet, graph: &mut FunctionGraph) {
+    let asks = match isa {
+        InstructionSet::Arm32(_) => arm32_extra_loads::active(),
+        _ => settles_later_elf_calls(image),
+    };
+    if !asks {
+        return;
+    }
+    let unread = image.import_stubs_unread();
+    let none = BTreeSet::new();
+    let without_slot = match isa {
+        InstructionSet::Power(_) => image.power_stubs_without_slot(),
+        _ => &none,
+    };
+    if unread.is_none() && without_slot.is_empty() {
+        return;
+    }
+    let named = |target| {
+        stub_slot(image, target, isa).is_some_and(|slot| image.loader_slots().contains_key(&slot))
+    };
+    let is_stub = |target: u64| match isa {
+        InstructionSet::Power(variant) => image.has_power_stub_form(variant, target),
+        InstructionSet::X86_32 => {
+            let mut buffer = [0; crate::arm32_plt::MAX_STUB_BYTES];
+            let got = image.loader_got().unwrap_or(0);
+            image
+                .read_code_into(target, &mut buffer)
+                .is_ok_and(|bytes| crate::i386_plt::stub_slot(bytes, Some(got)).is_some())
+        }
+        _ => stub_slot(image, target, isa).is_some(),
+    };
+    let unknown = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| matches!(record.flow.as_str(), "call" | "branch"))
+        .find_map(|record| {
+            let target = direct_record_target(isa, record)?;
+            let reason = if without_slot.contains(&target) {
+                "its slot is not known, as it counts from a register whose value no caller shows, \
+                 or two show differently"
+            } else {
+                unread
+                    .as_deref()
+                    .filter(|_| is_stub(target) && !named(target))?
+            };
+            Some((record.address, target, reason))
+        });
+    if let Some((address, target, reason)) = unknown {
+        graph.status = AnalysisStatus::Partial;
+        push_kept(
+            &mut graph.warnings,
+            format!(
+                "0x{address:x} enters the import stub 0x{target:x}, and {reason}: which function \
+                 that is, and whether it returns, is not known"
+            ),
+        );
+    }
+}
+
+/// Take the addresses that only such calls lead to out of the functions
+/// `graph` says it calls.
+fn drop_own_address_reads(image: &Image, isa: InstructionSet, graph: &mut FunctionGraph) {
+    if graph.call_targets.is_empty()
+        || !call_cycles::active()
+        || !knows_own_address_reads(&image.info.format, &image.info.architecture)
+    {
+        return;
+    }
+    // Such an address lies in the function or right behind it. Few graphs
+    // call one, and only those are walked. Blocks and targets are sorted, and
+    // no two blocks share bytes.
+    let Some((first, last)) = graph.blocks.first().zip(graph.blocks.last()) else {
+        return;
+    };
+    let end = last.instructions.last().map_or(last.start, |record| {
+        record.address.saturating_add(u64::from(record.size))
+    });
+    let behind = graph
+        .call_targets
+        .partition_point(|&target| target <= first.start);
+    if graph
+        .call_targets
+        .get(behind)
+        .is_none_or(|&target| target > end)
+    {
+        return;
+    }
+    let calls = || {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|record| record.flow == "call")
+    };
+    let read: BTreeSet<u64> = calls()
+        .filter_map(|record| {
+            let next = record.address.checked_add(u64::from(record.size))?;
+            graph.call_targets.binary_search(&next).ok()?;
+            let target = direct_record_target(isa, record)?;
+            record_reads_own_address(image, record, target).then_some(target)
+        })
+        .collect();
+    if read.is_empty() {
+        return;
+    }
+    let called: BTreeSet<u64> = calls()
+        .filter_map(|record| called_function(image, isa, record))
+        .collect();
+    graph
+        .call_targets
+        .retain(|target| !read.contains(target) || called.contains(target));
+}
+
 /// Calls in `graph` that evidence says do not return, with the evidence as
 /// the text of the warning the refined graph carries.
 fn noreturn_calls(
@@ -5699,14 +6693,19 @@ fn noreturn_calls_with_strength(
     isa: InstructionSet,
     depth: u32,
 ) -> Vec<(u64, String, bool)> {
-    noreturn_calls_by(image, graph, isa, true, &mut |target| {
+    noreturn_calls_by(image, graph, isa, true, &mut |target, _| {
         noreturn_target(image, target, isa, depth)
     })
 }
 
+/// Why a call to a target does not return, and whether that also needs
+/// evidence at the call site.
+type TargetEvidence = (String, bool);
+
 /// [`noreturn_calls_with_strength`] with the evidence about a direct
-/// call's target answered by `target_evidence`: why a call to it does not
-/// return, and whether that also needs evidence at the call site. With
+/// call's target answered by `target_evidence`, which is also given the
+/// call: why a call to that target does not return, and whether that also
+/// needs evidence at the call site. With
 /// `catchable_weak`, evidence that names a routine that raises something a
 /// handler may catch never stands alone ([`raises_catchable`]); a caller
 /// that judges a graph no handler covers passes `false`, as what such a
@@ -5716,8 +6715,9 @@ fn noreturn_calls_by(
     graph: &FunctionGraph,
     isa: InstructionSet,
     catchable_weak: bool,
-    target_evidence: &mut dyn FnMut(u64) -> Option<(String, bool)>,
+    target_evidence: &mut dyn FnMut(u64, &InstructionRecord) -> Option<TargetEvidence>,
 ) -> Vec<(u64, String, bool)> {
+    let literals = Literals::default();
     let mut found = Vec::new();
     for block in &graph.blocks {
         for (index, record) in block.instructions.iter().enumerate() {
@@ -5725,10 +6725,14 @@ fn noreturn_calls_by(
                 continue;
             }
             let address = record.address;
+            if arm32_extra_loads::active() && is_conditional_arm_call(isa, record) {
+                continue;
+            }
             let evidence = match record.flow.as_str() {
                 "call" => {
-                    direct_record_target(isa, record).and_then(|target| {
-                        if let Some(reason) = exiting_error_call(image, block, index, target, isa)
+                    called_function(image, isa, record).and_then(|target| {
+                        if let Some(reason) =
+                            exiting_error::reason(image, graph, block, index, target, isa)
                         {
                             return Some((
                                 format!(
@@ -5737,12 +6741,11 @@ fn noreturn_calls_by(
                                 true,
                             ));
                         }
-                        let (reason, needs_call_site) = target_evidence(target)?;
+                        let (reason, needs_call_site) = target_evidence(target, record)?;
                         let evidence = if needs_call_site {
-                            let next = address.checked_add(u64::from(record.size))?;
                             format!(
                                 "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and {}",
-                                dead_fallthrough(image, isa, next)?
+                                literals.dead_site(image, graph, isa, record)?
                             )
                         } else {
                             format!(
@@ -5752,17 +6755,20 @@ fn noreturn_calls_by(
                         Some((evidence, !needs_call_site))
                     })
                 }
-                "indirect_call" => {
+                // Graphs of 32-bit code made before 0.2.5 go on behind it.
+                "indirect_call"
+                    if isa != InstructionSet::X86_32 || pe_import_calls::pe32_ends::active() =>
+                {
                     pe_import_calls::find_slot(isa, block, index).and_then(|slot| {
-                        image.noreturn_slot_name(slot.slot_address).map(|name| {
-                            (
-                                format!(
-                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} through import slot 0x{:x}: {name} does not return",
-                                    slot.slot_address
-                                ),
-                                true,
-                            )
-                        })
+                        let name = image.noreturn_slot_name(slot.slot_address)?;
+                        let reason = noreturn_slot_reason(image, slot.slot_address, &name, isa)?;
+                        Some((
+                            format!(
+                                "{NORETURN_WARNING_PREFIX}call at 0x{address:x}{SLOT_CALL}{:x}: {reason}",
+                                slot.slot_address
+                            ),
+                            true,
+                        ))
                     })
                 }
                 _ => None,
@@ -5771,15 +6777,83 @@ fn noreturn_calls_by(
                 // A callee that throws or unwinds may be caught in the very
                 // function that calls it, which then returns: such evidence
                 // never stands for that function on its own. The evidence
-                // is spelled with its warning prefix in one allocation.
+                // is spelled with its warning prefix in one allocation. Nor
+                // does the name of a function that may return.
                 let strong = strong
                     && !(catchable_weak
-                        && raises_catchable(&evidence[NORETURN_WARNING_PREFIX.len()..]));
+                        && raises_catchable(&evidence[NORETURN_WARNING_PREFIX.len()..]))
+                    && !evidence.ends_with(own_names::OPEN);
                 found.push((address, evidence, strong));
             }
         }
     }
     found
+}
+
+/// Between the address of a call and that of the import slot it goes through,
+/// in the evidence that it does not return.
+const SLOT_CALL: &str = " through import slot 0x";
+
+/// Whether the evidence of a call that does not return is what the code before
+/// the call in its block sets up: the status of an `error`
+/// ([`exiting_error`]), or the slot a register was loaded from.
+fn read_at_the_call(evidence: &str) -> bool {
+    evidence.ends_with(exiting_error::ENDS) || evidence.contains(SLOT_CALL)
+}
+
+/// The calls among `ends`, by address and evidence, whose evidence does not
+/// hold in `graph`. One that is [`read_at_the_call`] stands on the block of
+/// the call, which every path to it runs through. A path that a jump table
+/// adds later can enter that block in its middle. One that
+/// [`rests_on_a_constant`] stands on an instruction that loads it, which may
+/// have been a word behind a call that turned out not to return.
+fn ends_without_ground<'a>(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    ends: impl Iterator<Item = (u64, &'a str)>,
+) -> Vec<u64> {
+    if !call_cycles::active() {
+        return Vec::new();
+    }
+    let literals = Literals::default();
+    ends.filter(|(_, evidence)| read_at_the_call(evidence) || rests_on_a_constant(isa, evidence))
+        .filter(|&(address, evidence)| {
+            let at = graph.blocks.partition_point(|block| block.start <= address);
+            let Some(block) = at.checked_sub(1).map(|at| &graph.blocks[at]) else {
+                return false;
+            };
+            let index = |record: &InstructionRecord| record.address == address;
+            // None where the graph no longer reaches the call.
+            let Some(index) = block.instructions.iter().position(index) else {
+                return false;
+            };
+            let record = &block.instructions[index];
+            if rests_on_a_constant(isa, evidence) {
+                return !literals.still_behind(image, graph, isa, record);
+            }
+            if record.flow == "indirect_call" {
+                return pe_import_calls::find_slot(isa, block, index).is_none();
+            }
+            called_function(image, isa, record)
+                .and_then(|target| exiting_error::reason(image, graph, block, index, target, isa))
+                .is_none()
+        })
+        .map(|(address, _)| address)
+        .collect()
+}
+
+/// Whether an ARM32 call runs only under a condition (`BLNE`, or in an IT
+/// block): the path goes on after it whatever the callee does. The flow of
+/// such a call is that of a plain one.
+fn is_conditional_arm_call(isa: InstructionSet, record: &InstructionRecord) -> bool {
+    match isa {
+        InstructionSet::Arm32(ArmMode::Arm) => {
+            matches!(record.bytes.as_slice(), [_, _, _, high] if high >> 4 < 0xe)
+        }
+        InstructionSet::Arm32(_) => record.thumb_it.is_some(),
+        _ => false,
+    }
 }
 
 /// Whether noreturn evidence names a routine that raises something a
@@ -5818,28 +6892,78 @@ fn noreturn_target(
     if depth == 0 {
         return None;
     }
-    proves_no_return(image, target, isa, depth - 1).map(proof_evidence)
+    proves_no_return(image, target, isa, depth - 1).map(|proof| proof_evidence(image, proof))
 }
 
 /// The evidence a well-known name gives that a call to `target` does not
-/// return: the name of the function there, or of the import its stub jumps
-/// to. It stands without the call site.
+/// return: the name of the function there, or of the import its stub jumps to.
+/// Where the image defines that function, its own code can say otherwise
+/// ([`own_names`]). It stands without the call site.
 fn named_noreturn_target(
     image: &Image,
     target: u64,
     isa: InstructionSet,
 ) -> Option<(String, bool)> {
-    if let Some(name) = image.noreturn_names().entries.get(&target) {
-        return Some((format!("{name} does not return"), false));
+    let name = match isa {
+        InstructionSet::Power(variant) if settles_later_elf_calls(image) => {
+            image.power_noreturn_name(variant, target)
+        }
+        _ => image
+            .noreturn_names()
+            .entries
+            .get(&target)
+            .map(String::as_str),
+    };
+    if let Some(name) = name {
+        return own_names::reason(image, target, name, isa).map(|reason| (reason, false));
     }
-    import_stub(image, target, isa).map(|(slot, name)| (noreturn_import_reason(slot, &name), false))
+    let (slot, name) = import_stub(image, target, isa)?;
+    let reason = noreturn_slot_reason(image, slot, &name, isa)?;
+    Some((
+        format!("it is the import stub of slot 0x{slot:x}, and {reason}"),
+        false,
+    ))
+}
+
+/// Why a call through the import slot `slot`, which is bound to the `name` of
+/// a function that does not return, does not. Where the image itself defines
+/// the symbol, that is asked of its code, as for a direct call.
+fn noreturn_slot_reason(
+    image: &Image,
+    slot: u64,
+    name: &str,
+    isa: InstructionSet,
+) -> Option<String> {
+    match own_slot_definition(image, slot).filter(|_| call_cycles::active()) {
+        // `err` and its like say nothing of a function of the image.
+        Some(_) if !is_noreturn_name(name, true) => None,
+        Some(own) => own_names::reason(image, own.address, name, isa),
+        None => Some(format!("{name} does not return")),
+    }
+}
+
+/// The definition in the image itself of the symbol an ELF import slot is
+/// bound to, for every architecture whose slots are read.
+fn own_slot_definition(image: &Image, slot: u64) -> Option<&ElfSlotDefinition> {
+    image.elf_slot_definitions().get(&slot)
+}
+
+/// All of [`own_slot_definition`].
+fn own_slot_definitions(image: &Image) -> impl Iterator<Item = &ElfSlotDefinition> {
+    image.elf_slot_definitions().values()
 }
 
 /// Whether a well-known name says that a direct call to `target` does not
 /// return, as it says so to the graph of a function that makes the call
 /// ([`named_noreturn_target`]): the name of the function there, or of the
-/// import its stub jumps to.
-pub(crate) fn has_noreturn_name(image: &Image, target: u64) -> bool {
+/// import its stub jumps to. `current` is whether that graph is one of
+/// `AnalysisProfile::Current` itself; the rules of 0.2.5 are not those of an
+/// earlier one.
+pub(crate) fn has_noreturn_name(image: &Image, target: u64, current: bool) -> bool {
+    let _cycles_scope = call_cycles::enter(current);
+    let _extra_scope = arm32_extra_loads::enter(
+        current && image.info.architecture == "arm" && image.info.format == "elf",
+    );
     match InstructionSet::for_image(image) {
         Some(isa) => named_noreturn_target(image, target, isa).is_some(),
         None => image.noreturn_names().entries.contains_key(&target),
@@ -5848,10 +6972,16 @@ pub(crate) fn has_noreturn_name(image: &Image, target: u64) -> bool {
 
 /// The evidence a callee's proof gives, and whether it also needs the call
 /// site to show that nothing continues after the call.
-fn proof_evidence(proof: NoReturnProof) -> (String, bool) {
+fn proof_evidence(image: &Image, proof: NoReturnProof) -> (String, bool) {
     let reason = if !proof.call_free && proof.grounded {
+        // What the tables of a Mach-O image say ([`Image::macho_handler_free`]).
+        let tables = if image.info.format == "macho" {
+            "; LC_FUNCTION_STARTS lists it, and its compact unwind rows name no exception table"
+        } else {
+            ""
+        };
         format!(
-            "every path of the {} instructions reachable from it ends in a call that does not return",
+            "every path of the {} instructions reachable from it ends in a call that does not return{tables}",
             proof.instructions
         )
     } else {
@@ -5907,17 +7037,26 @@ impl NoReturnProof {
 /// Evidence at a call site that the bytes after the call, at `next`, are not
 /// a continuation of the calling function: no executable byte is there, or
 /// a table of the image declares a function start there, or a trap is
-/// there. Alignment padding (NOPs) before the start or the trap is skipped.
+/// there. Alignment padding before the start or the trap is skipped: NOPs,
+/// and what stands for them in i386 code ([`is_i386_padding`]).
 fn dead_fallthrough(image: &Image, isa: InstructionSet, next: u64) -> Option<String> {
-    let extents = image.function_extents();
-    let declared = |start: u64| extents.contains_key(&start);
-    Some(match after_call(image, isa, next, &declared)? {
+    Some(match nothing_continues(image, isa, next)? {
         AfterCall::NotExecutable => format!("no executable byte follows the call at 0x{next:x}"),
         AfterCall::DeclaredStart(start) => {
             format!("a declared function starts at 0x{start:x}, after the call")
         }
         AfterCall::Trap(trap) => format!("a trap follows the call at 0x{trap:x}"),
+        AfterCall::Traceback(table) => {
+            format!("the function's traceback table follows the call at 0x{table:x}")
+        }
+        AfterCall::Data(data) => format!("data follows the call at 0x{data:x}"),
     })
+}
+
+/// The evidence of [`dead_fallthrough`].
+fn nothing_continues(image: &Image, isa: InstructionSet, next: u64) -> Option<AfterCall> {
+    let extents = declared_extents(image);
+    after_call(image, isa, next, &|start| extents.contains_key(&start))
 }
 
 /// What [`after_call`] found at the address after a call.
@@ -5929,6 +7068,259 @@ enum AfterCall {
     DeclaredStart(u64),
     /// A trap is there, or after alignment padding.
     Trap(u64),
+    /// The word of zeros with which the traceback table of a 64-bit PowerPC
+    /// function starts is there, or after what a caller runs behind a call.
+    /// The table stands behind the last instruction of the function (64-bit
+    /// PowerPC ELF ABI Supplement 1.9, "Traceback Tables"), and the word is
+    /// no instruction in any version of the architecture.
+    Traceback(u64),
+    /// A mapping symbol of an ARM32 image (`$d`) declares data there, or after
+    /// alignment padding.
+    Data(u64),
+}
+
+/// The constants the ARM32 code of one graph loads from beside itself. Read
+/// when first asked, and only where calls are settled
+/// ([`settles_arm32_calls`]).
+///
+/// A compiler places them behind the last instruction of the function, or
+/// between two blocks behind a jump. What the function loads as a constant is
+/// no code of its own, so nothing continues at a constant that stands right
+/// behind a call.
+///
+/// A graph that still runs on behind such a call has the words of the constant
+/// for instructions, and one of them may look like a load. So a call ends its
+/// path by a constant only if certain code loads it: code that is reached
+/// without running on behind any call that may end by one.
+#[derive(Default)]
+struct Literals(std::cell::OnceCell<LoadedConstants>);
+
+/// The constants by address, each with the lowest address of an instruction
+/// that loads it.
+#[derive(Default)]
+struct LoadedConstants {
+    /// By any instruction of the graph.
+    all: BTreeMap<u64, u64>,
+    /// By an instruction of certain code.
+    certain: BTreeMap<u64, u64>,
+}
+
+impl LoadedConstants {
+    fn of(image: &Image, graph: &FunctionGraph, mode: ArmMode) -> Self {
+        let loaded = |counts: &dyn Fn(u64) -> bool| {
+            let mut constants = BTreeMap::new();
+            for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
+                let mut buffer = [0; 15];
+                let constant = record_bytes(record, &mut buffer)
+                    .and_then(|bytes| arm32::literal_address(mode, bytes, record.address));
+                if let Some(constant) = constant.filter(|_| counts(record.address)) {
+                    let first = constants.entry(constant).or_insert(record.address);
+                    *first = (*first).min(record.address);
+                }
+            }
+            constants
+        };
+        let all = loaded(&|_| true);
+        let ends: BTreeSet<u64> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+            .filter(|record| !record.successors.is_empty())
+            .filter(|record| constant_behind(image, mode, &all, record).is_some())
+            .map(|record| record.address)
+            .collect();
+        if ends.is_empty() {
+            // No call runs on into a constant.
+            let certain = all.clone();
+            return Self { all, certain };
+        }
+        let reached = reached_without(graph, &ends);
+        let certain = loaded(&|address| reached.contains(&address));
+        Self { all, certain }
+    }
+}
+
+/// The addresses of the instructions of `graph` that are reached without
+/// running on behind a call in `ends`: from the entry, and from every block
+/// that nothing in the graph leads to, which an exception may enter.
+fn reached_without(graph: &FunctionGraph, ends: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let records: BTreeMap<u64, &InstructionRecord> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|record| (record.address, record))
+        .collect();
+    let led_to: BTreeSet<u64> = records
+        .values()
+        .flat_map(|record| record.successors.iter().copied())
+        .collect();
+    let mut open: Vec<u64> = graph
+        .blocks
+        .iter()
+        .map(|block| block.start)
+        .filter(|start| *start == graph.entry || !led_to.contains(start))
+        .collect();
+    let mut reached = BTreeSet::new();
+    while let Some(address) = open.pop() {
+        let Some(record) = records.get(&address) else {
+            continue;
+        };
+        if reached.insert(address) && !ends.contains(&address) {
+            open.extend(record.successors.iter().copied());
+        }
+    }
+    reached
+}
+
+/// The address among `constants` that stands behind the call `record`, past
+/// what aligns it. Only one that an instruction before the call loads counts:
+/// what stands behind the call may be no code.
+fn constant_behind(
+    image: &Image,
+    mode: ArmMode,
+    constants: &BTreeMap<u64, u64>,
+    record: &InstructionRecord,
+) -> Option<u64> {
+    /// Doubles are aligned to eight bytes.
+    const MAX_PADDING: u64 = 6;
+    let next = record.address.checked_add(u64::from(record.size))?;
+    let last = next.checked_add(MAX_PADDING)?;
+    constants.range(next..=last).next()?;
+    let mut buffer = [0; MAX_PADDING as usize + 4];
+    let bytes = image.read_code_into(next, &mut buffer).ok()?;
+    let mut offset = 0;
+    while offset <= MAX_PADDING {
+        let cursor = next.checked_add(offset)?;
+        if constants
+            .get(&cursor)
+            .is_some_and(|&first| first < record.address)
+        {
+            return Some(cursor);
+        }
+        let rest = bytes.get(offset as usize..)?;
+        offset += arm32_padding(mode, rest)?;
+    }
+    None
+}
+
+/// In the evidence of a call that ends its path by a constant of the function
+/// behind it, whose callee is not proven, and is only likely, not to return.
+const CONSTANT_FOLLOWS: &str = "a constant that this function loads follows it at 0x";
+const CONSTANT_FOLLOWS_CALL: &str = "a constant that the function loads follows the call at 0x";
+
+/// Whether `evidence` of a call that ends its path is, or needs, a constant
+/// behind the call ([`Literals`]).
+///
+/// Only ARM32 code has such calls; the evidence of the others is not searched.
+fn rests_on_a_constant(isa: InstructionSet, evidence: &str) -> bool {
+    matches!(isa, InstructionSet::Arm32(_))
+        && (evidence.contains(CONSTANT_FOLLOWS) || evidence.contains(CONSTANT_FOLLOWS_CALL))
+}
+
+impl Literals {
+    fn loaded(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+    ) -> Option<(ArmMode, &LoadedConstants)> {
+        let InstructionSet::Arm32(mode) = isa else {
+            return None;
+        };
+        settles_arm32_calls(image).then(|| {
+            let read = || LoadedConstants::of(image, graph, mode);
+            (mode, self.0.get_or_init(read))
+        })
+    }
+
+    /// Whether any instruction of `graph` still loads a constant behind the
+    /// call `record`.
+    fn still_behind(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+        record: &InstructionRecord,
+    ) -> bool {
+        self.loaded(image, graph, isa)
+            .and_then(|(mode, loaded)| constant_behind(image, mode, &loaded.all, record))
+            .is_some()
+    }
+
+    /// The constant behind the call `record` that certain code loads.
+    fn behind(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+        record: &InstructionRecord,
+    ) -> Option<u64> {
+        let (mode, loaded) = self.loaded(image, graph, isa)?;
+        constant_behind(image, mode, &loaded.certain, record)
+    }
+
+    /// Why nothing continues after the call `record` of `graph`
+    /// ([`dead_fallthrough`]).
+    fn dead_site(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+        record: &InstructionRecord,
+    ) -> Option<String> {
+        let next = record.address.checked_add(u64::from(record.size))?;
+        dead_fallthrough(image, isa, next).or_else(|| {
+            let constant = self.behind(image, graph, isa, record)?;
+            Some(format!("{CONSTANT_FOLLOWS_CALL}{constant:x}"))
+        })
+    }
+
+    /// Whether code goes on after the call `record` of `graph`, as far as
+    /// [`Self::dead_site`] can tell.
+    fn continues_after(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+        record: &InstructionRecord,
+    ) -> bool {
+        record
+            .address
+            .checked_add(u64::from(record.size))
+            .is_some_and(|next| nothing_continues(image, isa, next).is_none())
+            && self.behind(image, graph, isa, record).is_none()
+    }
+}
+
+/// The length of the ARM32 instruction at the start of `bytes` if it only
+/// fills space behind a call: `NOP`, what assemblers write for it where the
+/// processor may lack it (`MOV R0, R0` in A32 code, `MOV R8, R8` in Thumb
+/// code), and in Thumb code a halfword of zeros (`MOVS R0, R0`), with which
+/// linkers and Clang align what follows where nothing runs into it.
+fn arm32_padding(mode: ArmMode, bytes: &[u8]) -> Option<u64> {
+    match (mode, bytes) {
+        (ArmMode::Arm, [0x00, 0xf0, 0x20, 0xe3, ..] | [0x00, 0x00, 0xa0, 0xe1, ..]) => Some(4),
+        (ArmMode::Thumb, [0xaf, 0xf3, 0x00, 0x80, ..]) => Some(4),
+        (ArmMode::Thumb, [0x00, 0xbf, ..] | [0xc0, 0x46, ..] | [0x00, 0x00, ..]) => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `bytes`, one ARM32 instruction, are the permanently undefined one
+/// (`UDF`) with which GCC and Clang end a path that cannot be reached
+/// (`__builtin_trap`). Others are breakpoints of a debugger or of the Linux
+/// kernel, which can be continued. In the layout of an object file one can
+/// stand for a branch whose target is not known (`elf_rel_arm`), so none of
+/// them counts there.
+fn is_arm32_trap(image: &Image, mode: ArmMode, bytes: &[u8]) -> bool {
+    if image.is_laid_out_object() {
+        return false;
+    }
+    match mode {
+        ArmMode::Arm => matches!(bytes, [0xf0, 0x00, 0xf0, 0xe7] | [0xfe, 0xde, 0xff, 0xe7]),
+        ArmMode::Thumb => matches!(bytes, [0xff | 0xfe, 0xde]),
+    }
 }
 
 /// The bytes at `next`, the address after a call, when they are not a
@@ -5966,6 +7358,9 @@ fn after_call(
                         return Some(AfterCall::Trap(cursor));
                     }
                     Mnemonic::Nop if instruction.len() != 0 => offset += instruction.len() as u64,
+                    _ if settles_i386_calls(image) && is_i386_padding(&instruction) => {
+                        offset += instruction.len() as u64;
+                    }
                     _ => return None,
                 }
             }
@@ -5986,12 +7381,49 @@ fn after_call(
                 if word == 0x7fe0_0008 {
                     return Some(AfterCall::Trap(cursor));
                 }
+                if word == 0 && variant.wide() && settles_later_elf_calls(image) {
+                    return Some(AfterCall::Traceback(cursor));
+                }
                 // The TOC restore slot after a 64-bit call: nop, or
                 // ld r2,24(r1) (ELFv2) or ld r2,40(r1) (ELFv1).
                 if !matches!(word, 0x6000_0000 | 0xe841_0018 | 0xe841_0028) {
                     return None;
                 }
                 offset += 4;
+            }
+            InstructionSet::Riscv(_) if settles_later_elf_calls(image) => {
+                let half = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+                let word = rest
+                    .get(..4)
+                    .map(|raw| u32::from_le_bytes(raw.try_into().expect("four bytes")));
+                offset += match (half, word) {
+                    // `unimp` in two and in four bytes.
+                    (0, _) | (_, Some(0xc000_1073)) => return Some(AfterCall::Trap(cursor)),
+                    // `nop` likewise.
+                    (0x0001, _) => 2,
+                    (_, Some(0x0000_0013)) => 4,
+                    _ => return None,
+                };
+            }
+            InstructionSet::Arm32(mode) if settles_arm32_calls(image) => {
+                if image.arm32_location(cursor) == Some(ArmLocation::Data) {
+                    return Some(AfterCall::Data(cursor));
+                }
+                // Every row of the exception index starts at a function.
+                if image
+                    .unwind_cover()
+                    .is_some_and(|cover| cover.starts_at(cursor))
+                {
+                    return Some(AfterCall::DeclaredStart(cursor));
+                }
+                let length = match mode {
+                    ArmMode::Arm => 4,
+                    ArmMode::Thumb => 2,
+                };
+                if is_arm32_trap(image, mode, rest.get(..length)?) {
+                    return Some(AfterCall::Trap(cursor));
+                }
+                offset += arm32_padding(mode, rest)?;
             }
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI
@@ -6010,6 +7442,30 @@ fn after_call(
     None
 }
 
+/// Whether an i386 instruction does nothing but fill space. Assemblers pad
+/// code for a processor that may lack the long NOPs with instructions that
+/// give a register its own value: `lea esi, [esi]` with a displacement of
+/// zero in one or four bytes, with or without an index of none, `lea edi,
+/// [edi]` alike, and `mov esi, esi`.
+fn is_i386_padding(instruction: &iced_x86::Instruction) -> bool {
+    use iced_x86::Register;
+    let to = instruction.op0_register();
+    if instruction.op0_kind() != OpKind::Register || !matches!(to, Register::ESI | Register::EDI) {
+        return false;
+    }
+    match instruction.code() {
+        Code::Lea_r32_m => {
+            instruction.memory_base() == to
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement32() == 0
+        }
+        Code::Mov_r32_rm32 | Code::Mov_rm32_r32 => {
+            instruction.op1_kind() == OpKind::Register && instruction.op1_register() == to
+        }
+        _ => false,
+    }
+}
+
 /// The import slot a stub at `target` jumps through, when that slot is
 /// bound to a well-known noreturn name.
 fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, String)> {
@@ -6019,88 +7475,87 @@ fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, 
         .map(|name| (slot, name))
 }
 
-/// Why a call at `block.instructions[index]` to `target` does not return
-/// when the callee is glibc's `error` or `error_at_line` (an ELF or Mach-O
-/// import stub of that name) and the block sets the first argument, the
-/// status, to a nonzero constant before the call: with a nonzero status
-/// both call `exit` (glibc manual, "Error Messages"). x86-64 only.
-fn exiting_error_call(
-    image: &Image,
-    block: &Block,
-    index: usize,
-    target: u64,
-    isa: InstructionSet,
-) -> Option<String> {
-    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
-    if isa != InstructionSet::X86 || !matches!(image.info.format.as_str(), "elf" | "macho") {
-        return None;
-    }
-    let slot = stub_slot(image, target, isa)?;
-    let (name, _) = image.import_slots().get(&slot)?.name.as_ref()?;
-    let name = name.split('@').next().unwrap_or(name);
-    let name = name
-        .strip_prefix('_')
-        .filter(|_| image.info.format == "macho")
-        .unwrap_or(name);
-    if !matches!(name, "error" | "error_at_line") {
-        return None;
-    }
-    let mut factory = InstructionInfoFactory::new();
-    for record in block.instructions[..index].iter().rev() {
-        if matches!(record.flow.as_str(), "call" | "indirect_call") {
-            return None;
-        }
-        let mut buffer = [0; 15];
-        let bytes = record_bytes(record, &mut buffer)?;
-        let DecodedInstruction::X86(instruction) =
-            InstructionDecoder::new(isa, bytes, record.address).decode()
-        else {
-            return None;
-        };
-        let writes_rdi = factory
-            .info(&instruction)
-            .used_registers()
-            .iter()
-            .any(|used| {
-                used.register().full_register() == Register::RDI
-                    && !matches!(
-                        used.access(),
-                        OpAccess::Read | OpAccess::CondRead | OpAccess::None
-                    )
-            });
-        if !writes_rdi {
-            continue;
-        }
-        let constant = (instruction.mnemonic() == Mnemonic::Mov
-            && instruction.op0_kind() == OpKind::Register
-            && matches!(instruction.op0_register(), Register::EDI | Register::RDI)
-            && matches!(
-                instruction.op1_kind(),
-                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-            ))
-        .then(|| instruction.immediate(1) as u32)?;
-        return (constant != 0).then(|| {
-            format!("{name} with the nonzero status {constant} does not return (it calls exit)")
-        });
-    }
-    None
-}
-
 /// The import slot the code at `address` jumps through, when its first
 /// instructions are a PLT entry or an import stub of the image's
-/// instruction set.
+/// instruction set, as the current analysis reads them.
+///
+/// The graph rules ask [`stub_slot`], which knows no import stub of an
+/// AArch64 PE image: the graphs of such an image, and what is saved under
+/// their analyzer ids, stay as they were.
 pub(crate) fn import_stub_slot(image: &Image, address: u64) -> Option<u64> {
-    stub_slot(image, address, InstructionSet::for_image(image)?)
+    let isa = InstructionSet::for_image(image)?;
+    if isa == InstructionSet::Aarch64 && image.info.format == "pe" {
+        return arm64_pe_stub_slot(image, address);
+    }
+    let _scopes = (call_cycles::enter(true), arm32_extra_loads::enter(true));
+    stub_slot(image, address, isa)
+}
+
+/// The import slot an AArch64 PE import stub at `address` jumps through:
+/// `adrp x16, page`, `ldr x16, [x16, #offset]`, `br x16`, which a linker
+/// adds for an import called without `__declspec(dllimport)`. Nothing in the
+/// file marks such code, so all three instructions must be there and the
+/// slot must be one of the file's import slots, delay-loaded ones included.
+///
+/// Not recognized: the four-instruction stub that GNU dlltool makes, `adrp
+/// x16`, `add x16, x16, #offset`, `ldr x16, [x16]`, `br x16`. No sample has it.
+fn arm64_pe_stub_slot(image: &Image, address: u64) -> Option<u64> {
+    if address & 3 != 0
+        || !(0..3).all(|index| image.is_executable_address(address.wrapping_add(index * 4)))
+    {
+        return None;
+    }
+    let mut buffer = [0; 12];
+    let bytes = image.read_code_into(address, &mut buffer).ok()?;
+    let word = |index: usize| {
+        bytes
+            .get(index * 4..index * 4 + 4)
+            .map(|raw| u32::from_le_bytes(raw.try_into().expect("four bytes")))
+    };
+    let (adrp, load, jump) = (word(0)?, word(1)?, word(2)?);
+    if adrp & 0x9f00_001f != 0x9000_0010 || load & 0xffc0_03ff != 0xf940_0210 || jump != 0xd61f_0200
+    {
+        return None;
+    }
+    let immediate = (((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+    let pages = i64::from(((immediate << 11) as i32) >> 11);
+    let slot = (address & !0xfff)
+        .checked_add_signed(pages << 12)?
+        .checked_add(u64::from((load >> 10) & 0xfff) * 8)?;
+    let imports = image.pe_import_index().ok().flatten()?;
+    imports.contains_key(&slot).then_some(slot)
 }
 
 /// The import slot a stub at `target` jumps through.
 fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
+    // What stands in x86-64 code says it all, whatever the graphs settle.
+    if isa != InstructionSet::X86 {
+        return read_stub_slot(image, target, isa);
+    }
+    image.known_stub_slot(target).unwrap_or_else(|| {
+        let slot = read_stub_slot(image, target, isa);
+        image.keep_stub_slot(target, slot);
+        slot
+    })
+}
+
+fn read_stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
     if !image.is_executable_address(target) {
         return None;
     }
-    let mut buffer = [0; 20];
+    // One whose slot depends on more than its own bytes is in a table.
+    if let InstructionSet::Power(_) = isa {
+        return settles_later_elf_calls(image)
+            .then(|| image.power_stubs().get(&target).copied())
+            .flatten();
+    }
+    let mut buffer = [0; crate::arm32_plt::MAX_STUB_BYTES];
     let bytes = image.read_code_into(target, &mut buffer).ok()?;
     let slot = match isa {
+        // Graphs of plans made before 0.2.5 end no path at such a stub.
+        InstructionSet::Arm32(_) if arm32_extra_loads::active() => {
+            crate::arm32_plt::stub_slot(target, bytes)?
+        }
         InstructionSet::X86 => {
             let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
             let mut instruction = decoder.decode();
@@ -6111,6 +7566,16 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.is_ip_rel_memory_operand())
             .then(|| instruction.ip_rel_memory_address())?
+        }
+        InstructionSet::X86_32 if pe_import_calls::pe32_ends::active() => {
+            pe_import_calls::x86_32_thunk_slot(target, bytes)?
+        }
+        // Nor does an i386 graph of such a plan.
+        InstructionSet::X86_32 if settles_i386_calls(image) => {
+            crate::i386_plt::stub_slot(bytes, image.loader_got())?
+        }
+        InstructionSet::Riscv(xlen) if settles_later_elf_calls(image) => {
+            crate::riscv::plt_entry_slot(xlen, target, bytes)?
         }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {
@@ -6171,6 +7636,11 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
 /// - Under [`linux_syscalls`] an ELF AArch64 `svc #0` can continue
 ///   (bit 27). The OS ABI selecting syscall numbers belongs to the image.
 /// - Under [`arm32_apcs`] an A32 APCS frame load returns (bit 26).
+/// - Under [`call_cycles`] a program's own `abort` can return
+///   ([`own_names`]), a call that reads its own address calls nothing, and
+///   `error` ends a path outside x86-64 ([`exiting_error`]) (bit 25).
+/// - Under [`pe_import_calls::pe32_ends`] a call of 32-bit PE code through
+///   the slot of `ExitProcess` does not return (bit 24).
 ///
 /// [`tindex_changes`] does not reach proof graphs: it only decodes in the
 /// rendered traversal. [`closure_limits`] does not change a bounded proof;
@@ -6192,6 +7662,12 @@ fn proof_key(isa: InstructionSet, depth: u32) -> u32 {
     if linux_syscalls::active() {
         key |= 1 << 27;
     }
+    if call_cycles::active() {
+        key |= 1 << 25;
+    }
+    if pe_import_calls::pe32_ends::active() {
+        key |= 1 << 24;
+    }
     key
 }
 
@@ -6212,12 +7688,26 @@ fn proves_no_return(
         }
         let graph = proof_graph(image, target, isa, &BTreeMap::new()).ok()?;
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
-        examine_no_return(image, target, isa, &graph, strengths, false, |_| {
-            image.unwind_facts().without_handlers.contains(&target)
-        })
+        examine_no_return(
+            image,
+            target,
+            isa,
+            &graph,
+            false,
+            strengths,
+            false,
+            false,
+            |_| image.unwind_facts().without_handlers.contains(&target),
+        )
     })();
     image.record_noreturn_proof(target, key, proof);
     proof
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Traversals [`proof_graph`] made on this thread.
+    static PROOF_GRAPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The graph a no-return proof inspects: the code reachable from `target`
@@ -6230,6 +7720,8 @@ fn proof_graph(
     isa: InstructionSet,
     noreturn: &BTreeMap<u64, String>,
 ) -> Result<FunctionGraph> {
+    #[cfg(test)]
+    PROOF_GRAPHS.with(|count| count.set(count.get() + 1));
     analyze_seeded_with_text::<false, false>(
         image,
         target,
@@ -6247,26 +7739,36 @@ fn proof_graph(
 /// Whether nothing reachable from `target` returns, given `first`, its
 /// [`proof_graph`] with every call falling through, and `strengths`, the
 /// calls of that graph that do not return with whether the evidence of each
-/// stands without its call site. `handler_free` says, of the graph that is
+/// stands without its call site. With `ended` it ends at all of them already,
+/// so that it is the graph to judge. `handler_free` says, of the graph that is
 /// judged, that no exception handler covers the function (see
 /// [`NoReturnProof::grounded`]). `darwin_ends` also ends a path at the
 /// Darwin proof ends of [`darwin_ends`].
+///
+/// With `by_site` a proof is grounded only by the function's own code. A
+/// call whose site shows that nothing continues ([`dead_fallthrough`]) ends
+/// its path there, whatever is known about the callee: the proof is grounded
+/// if that call's evidence stands alone, and not otherwise. Only calls that
+/// a path still reaches count, with evidence for or against. Without it, as
+/// before 0.2.5, a call not yet proven is followed into the function after
+/// it, whose calls then count as this one's.
 fn examine_no_return(
     image: &Image,
     target: u64,
     isa: InstructionSet,
     first: &FunctionGraph,
-    strengths: Vec<(u64, String, bool)>,
+    ended: bool,
+    mut strengths: Vec<(u64, String, bool)>,
+    by_site: bool,
     darwin_ends: bool,
     handler_free: impl FnOnce(&FunctionGraph) -> bool,
 ) -> Option<NoReturnProof> {
-    let all_strong = strengths.iter().all(|(_, _, strong)| *strong);
     let noreturn: BTreeMap<u64, String> = strengths
-        .into_iter()
-        .map(|(address, evidence, _)| (address, evidence))
+        .iter_mut()
+        .map(|(address, evidence, _)| (*address, std::mem::take(evidence)))
         .collect();
     let cut;
-    let graph = if noreturn.is_empty() {
+    let graph = if ended || noreturn.is_empty() {
         first
     } else {
         cut = proof_graph(image, target, isa, &noreturn).ok()?;
@@ -6305,9 +7807,13 @@ fn examine_no_return(
                     InstructionSet::Aarch64 => {
                         record.bytes == "200020d4" || record.bytes.as_str().ends_with("0000")
                     }
+                    InstructionSet::Arm32(mode) => {
+                        let mut buffer = [0; 15];
+                        record_bytes(record, &mut buffer)
+                            .is_some_and(|bytes| is_arm32_trap(image, mode, bytes))
+                    }
                     // A MIPS `break` can be continued by its handler.
-                    InstructionSet::Arm32(_)
-                    | InstructionSet::MipsI
+                    InstructionSet::MipsI
                     | InstructionSet::R5900
                     | InstructionSet::Cell(_)
                     | InstructionSet::Sparc(_) => false,
@@ -6335,6 +7841,11 @@ fn examine_no_return(
             }
         })
     });
+    // Most functions examined return. How strong a proof would be is of no
+    // use for them.
+    if !explained || !closed || graph.instruction_count == 0 {
+        return None;
+    }
     let call_free = graph
         .blocks
         .iter()
@@ -6349,9 +7860,21 @@ fn examine_no_return(
     // catch what a call on its way raises and return, and a Go function
     // that defers a recovering function returns after a panic through
     // its own deferred return. None of that is in the graph.
-    let grounded = all_strong
-        && !noreturn.is_empty()
-        && image.go_call_index().is_none()
+    let go = image.go_call_index().is_some();
+    if by_site && !go && !strengths.is_empty() {
+        let reached: BTreeSet<u64> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+            .map(|record| record.address)
+            .collect();
+        strengths.retain(|(address, ..)| reached.contains(address));
+    }
+    let literals = Literals::default();
+    let grounded = strengths.iter().all(|(_, _, strong)| *strong)
+        && !strengths.is_empty()
+        && !go
         && handler_free(graph)
         && graph
             .blocks
@@ -6362,8 +7885,20 @@ fn examine_no_return(
                     record.flow.as_str(),
                     "next" | "call" | "indirect_call" | "conditional_branch" | "branch"
                 )
-            });
-    (explained && closed && graph.instruction_count != 0).then_some(NoReturnProof {
+            })
+        && (!by_site
+            || graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+                .all(|record| {
+                    strengths
+                        .iter()
+                        .any(|(address, ..)| *address == record.address)
+                        || literals.continues_after(image, graph, isa, record)
+                }));
+    Some(NoReturnProof {
         instructions: graph.instruction_count,
         call_free,
         grounded,
@@ -6473,6 +8008,7 @@ fn verified_dispatch(
                 warning.starts_with(NORETURN_WARNING_PREFIX)
                     || warning.starts_with(FUNCTION_END_WARNING_PREFIX)
                     || warning.starts_with("unresolved indirect call at")
+                    || warning.starts_with(crate::gba_flow::REGISTER_CALL_PREFIX)
                     || warning.starts_with("unresolved indirect branch at")
                     || warning.starts_with("interrupt or exception at")
             }));
@@ -6525,6 +8061,7 @@ fn verified_dispatch(
                     || alternate_entry == Some((record.address, target))
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
+                        || crate::i386_jump_table::starts_range(dispatch, record.address)
                         || protected.contains(&record.address))
                         && record.address.checked_add(u64::from(record.size)) == Some(target))
                 {
@@ -6610,12 +8147,16 @@ fn analyze_with_isa(
     )
 }
 
-/// Render valid deferred records from their exact original bytes and
+/// Render valid deferred x86 records from their exact original bytes and
 /// address. Invalid and truncated decodes already have their eager text.
-fn render_retained_x86_text(graph: &mut FunctionGraph) -> bool {
+fn render_text(graph: &mut FunctionGraph) -> bool {
     let mut formatter = None;
     let mut scratch = String::new();
     let mut buffer = [0; 15];
+    let isa = match graph.architecture.as_str() {
+        "x86_64" => InstructionSet::X86,
+        _ => InstructionSet::X86_32,
+    };
     for record in graph
         .blocks
         .iter_mut()
@@ -6625,7 +8166,7 @@ fn render_retained_x86_text(graph: &mut FunctionGraph) -> bool {
         let Some(bytes) = record_bytes(record, &mut buffer) else {
             return false;
         };
-        let mut decoder = InstructionDecoder::new(InstructionSet::X86, bytes, record.address);
+        let mut decoder = InstructionDecoder::new(isa, bytes, record.address);
         let instruction = decoder.decode();
         if instruction.flow().is_none() || instruction.len() != bytes.len() {
             return false;
@@ -6775,18 +8316,26 @@ impl Slots {
         }
     }
 
-    /// Adds `address` at `slot`, or returns the slot it already has.
-    fn insert_new(&mut self, address: u64, slot: usize) -> Option<usize> {
+    /// Adds `address` at `slot`, or returns the slot it already has. `near` is
+    /// where the one added last is, or anything.
+    fn insert_new(&mut self, address: u64, slot: usize, near: &mut usize) -> Option<usize> {
         match self {
             Self::Sorted(sorted) => {
-                // Decoding mostly appends in address order.
+                // Decoding mostly goes on behind the last one.
+                let behind = *near + 1;
                 let at = match sorted.last() {
                     Some(&(last, _)) if last < address => sorted.len(),
+                    _ if sorted.get(*near).is_some_and(|&(key, _)| key < address)
+                        && sorted.get(behind).is_some_and(|&(key, _)| address < key) =>
+                    {
+                        behind
+                    }
                     _ => match sorted.binary_search_by_key(&address, |&(key, _)| key) {
                         Ok(index) => return Some(sorted[index].1),
                         Err(index) => index,
                     },
                 };
+                *near = at;
                 if sorted.len() < SORTED_SLOTS_LIMIT {
                     sorted.insert(at, (address, slot));
                     return None;
@@ -6818,6 +8367,13 @@ impl Slots {
             }
             Self::Tree(tree) => tree.range(start..end).next().map(|(&key, _)| key),
         }
+    }
+
+    /// The lowest address above `address`.
+    fn next_after(&self, address: u64) -> Option<u64> {
+        address
+            .checked_add(1)
+            .and_then(|start| self.first_in(start, u64::MAX))
     }
 
     /// The highest address at or below `address`, and its slot.
@@ -6865,6 +8421,8 @@ impl Slots {
 struct DecodedInstructions {
     slots: Slots,
     records: Vec<Option<InstructionRecord>>,
+    /// See [`Slots::insert_new`].
+    near: usize,
 }
 
 impl Default for DecodedInstructions {
@@ -6873,13 +8431,16 @@ impl Default for DecodedInstructions {
         Self {
             slots: Slots::Sorted(sorted),
             records,
+            near: 0,
         }
     }
 }
 
 impl DecodedInstructions {
+    #[inline]
     fn insert(&mut self, record: InstructionRecord) {
-        match self.slots.insert_new(record.address, self.records.len()) {
+        let slot = self.records.len();
+        match self.slots.insert_new(record.address, slot, &mut self.near) {
             Some(slot) => self.records[slot] = Some(record),
             None => self.records.push(Some(record)),
         }
@@ -6888,7 +8449,9 @@ impl DecodedInstructions {
     /// Moves the records into blocks, in address order, and returns the
     /// buffers to the pool.
     fn into_blocks(self, leaders: &BTreeSet<u64>) -> Vec<Block> {
-        let Self { slots, mut records } = self;
+        let Self {
+            slots, mut records, ..
+        } = self;
         let lengths = block_lengths(
             slots.iter().map(|(address, slot)| {
                 (
@@ -6943,6 +8506,62 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
     profile: AnalysisProfile,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
 ) -> Result<FunctionGraph> {
+    if crate::gba_flow::active() {
+        // Again for each jump found to be reached past the instruction that
+        // explains it. One found after the last round has its warning, and
+        // the graph is partial.
+        const ROUNDS: usize = 4;
+        let mut round = 1;
+        loop {
+            let graph = seeded_graph::<RENDER_TEXT, DEFER_TEXT, true>(
+                source,
+                entry,
+                extra_entries,
+                limits,
+                isa,
+                tables,
+                noreturn,
+                go,
+                profile,
+                early_stack_failure,
+            )?;
+            if !crate::gba_flow::take_shared() || round == ROUNDS {
+                return Ok(graph);
+            }
+            round += 1;
+        }
+    } else {
+        seeded_graph::<RENDER_TEXT, DEFER_TEXT, false>(
+            source,
+            entry,
+            extra_entries,
+            limits,
+            isa,
+            tables,
+            noreturn,
+            go,
+            profile,
+            early_stack_failure,
+        )
+    }
+}
+
+/// `GBA`: the code is of a Game Boy Advance ROM. The rules for it are asked
+/// for every instruction, so code of every other format is compiled without
+/// them.
+#[allow(clippy::too_many_arguments)]
+fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool>(
+    source: &impl CodeSource,
+    entry: u64,
+    extra_entries: &[u64],
+    limits: Limits,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+    noreturn: &BTreeMap<u64, String>,
+    go: Option<&GoImageFunctions>,
+    profile: AnalysisProfile,
+    early_stack_failure: Option<&BTreeMap<u64, u64>>,
+) -> Result<FunctionGraph> {
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
     }
@@ -6985,6 +8604,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
     let mut linux_exit_calls = Vec::new();
     // Darwin `exit` system calls ended as calls that do not return.
     let mut exit_calls = Vec::new();
+    // Jumps of a Game Boy Advance ROM, each after the first of the
+    // instructions before it that tell what it is.
+    let mut explained_jumps = Vec::new();
     // Iced initializes its x86 formatting tables on first use.
     let mut formatter = None;
     let mut text_scratch = String::new();
@@ -7003,12 +8625,16 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
         None
     };
     let arm_mode = isa.arm_mode();
+    let gba_mode = if GBA { arm_mode } else { None };
+    // Where its last instruction goes, when that is code of another function.
+    let mut switched = None;
     let arm64e_x1 = source.arm64e_x1_decoder();
     // Only the rendered traversal: a no-return proof and the closure's
     // graphs keep the earlier decoding, so that the answers the image
     // remembers (`Image::noreturn_proof`, `Image::noreturn_closure_proof`)
     // stay a function of the image and the target alone.
     let tindex_changes = RENDER_TEXT && tindex_changes::active();
+    let is_power = matches!(isa, InstructionSet::Power(_));
     let enable_thumb_it = arm_mode == Some(ArmMode::Thumb)
         && matches!(
             profile,
@@ -7043,6 +8669,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
         AnalysisProfile::PreArm32Parallel => DecodeProfile::Transfers,
         _ => DecodeProfile::Legacy,
     };
+    let arm32_extra_loads = arm32_extra_loads::active();
+    let riscv_plt_jumps = riscv_plt_jumps::active();
     let mut saw_thumb_it = false;
 
     'work: while let Some(start) = queue.pop_front() {
@@ -7076,6 +8704,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
 
         let mut cursor = start;
         let mut thumb_it = ThumbItState::default();
+        // Where the next record above this path begins, once one below the
+        // highest was looked for. The path itself adds none behind it.
+        let mut free_until = 0;
         loop {
             if source.already_decoded(cursor) {
                 break;
@@ -7175,6 +8806,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
             let bytes = &bytes[..(bytes.len() as u64).min(read_end - cursor) as usize];
             let mut decoder =
                 InstructionDecoder::with_arm32_profile(isa, bytes, cursor, arm32_profile);
+            decoder.set_arm32_extra_loads(arm32_extra_loads);
+            decoder.set_riscv_plt_jumps(riscv_plt_jumps);
             decoder.set_aarch64_extensions(arm64e_x1, tindex_changes);
             let mut advanced = false;
             let mut stop_path = false;
@@ -7198,7 +8831,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                     stop_path = true;
                     break;
                 }
-                if current <= highest_decoded_byte {
+                if current <= highest_decoded_byte && current >= free_until {
                     if decoded.slots.contains_key(&current) {
                         if let Some(slot) = thumb_it.slot_at(current) {
                             mark_thumb_it_conflict(
@@ -7224,6 +8857,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                         stop_path = true;
                         break;
                     }
+                    free_until = decoded.slots.next_after(current).unwrap_or(u64::MAX);
                 }
                 if decoded.slots.len() >= limits.max_instructions {
                     partial = true;
@@ -7244,6 +8878,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 }
                 if current < highest_decoded_byte
                     && length > 1
+                    && current.saturating_add(length as u64) > free_until
                     && let Some(owner) = decoded.slots.first_in(
                         current.saturating_add(1),
                         current.saturating_add(length as u64),
@@ -7267,18 +8902,99 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                     break;
                 }
                 let next = instruction.next_ip(current);
-                let original_flow = instruction.flow();
                 let source_bytes = &bytes[position..position + length];
-                let (slot, flow, it_start, invalid_it) = if enable_thumb_it {
-                    let expected_slot = thumb_it.slot_at(current);
-                    match thumb_it.step(current, source_bytes, original_flow) {
-                        ThumbItStep::Instruction {
-                            slot,
-                            flow,
-                            it_start,
-                        } => (slot, flow, it_start, false),
-                        ThumbItStep::Invalid => (expected_slot, None, false, true),
+                let original_flow =
+                    if is_power && source.calls_function_behind(isa, source_bytes, next) {
+                        Some(FlowControl::Call)
+                    } else {
+                        instruction.flow()
+                    };
+                let (slot, flow, it_start, invalid_it) = if enable_thumb_it || gba_mode.is_some() {
+                    let original_flow = match gba_mode {
+                        Some(mode) => original_flow
+                            .or_else(|| {
+                                crate::gba::is_conditional_swi(source_bytes)
+                                    .then_some(FlowControl::Exception)
+                            })
+                            .or_else(|| crate::gba_flow::missing_flow(mode, source_bytes))
+                            .filter(|_| crate::gba_flow::on_arm7tdmi(mode, source_bytes)),
+                        None => original_flow,
+                    };
+                    let (slot, mut flow, it_start, invalid_it) = if enable_thumb_it {
+                        let expected_slot = thumb_it.slot_at(current);
+                        match thumb_it.step(current, source_bytes, original_flow) {
+                            ThumbItStep::Instruction {
+                                slot,
+                                flow,
+                                it_start,
+                            } => (slot, flow, it_start, false),
+                            ThumbItStep::Invalid => (expected_slot, None, false, true),
+                        }
+                    } else {
+                        (None, original_flow, false, false)
+                    };
+                    if let Some(mode) = gba_mode {
+                        let read = |address, size| source.read_code(address, size).ok();
+                        let target = instruction.direct_target(current);
+                        let explained = flow.filter(|_| target.is_none()).and_then(|flow| {
+                            crate::gba_flow::look_back(mode, source_bytes, current, flow, &read)
+                        });
+                        explained_jumps.extend(explained.map(|first| (first, current)));
+                        // Nothing before such a jump counts.
+                        let shared = explained.is_some() && crate::gba_flow::is_shared(current);
+                        let start = if shared { current } else { start };
+                        switched = if shared {
+                            None
+                        } else {
+                            crate::gba_flow::state_change(mode, source_bytes, start, current, &read)
+                        };
+                        flow = if switched.is_some() {
+                            Some(FlowControl::UnconditionalBranch)
+                        } else {
+                            flow.map(|flow| {
+                                crate::gba_flow::with_far(|far| {
+                                    crate::gba_flow::refine(
+                                        mode,
+                                        source_bytes,
+                                        start,
+                                        current,
+                                        target,
+                                        flow,
+                                        far,
+                                        &read,
+                                    )
+                                })
+                            })
+                        };
+                        // BX LR, where ADD LR, Rn may come before it.
+                        if shared && flow == Some(FlowControl::Return) {
+                            flow = Some(FlowControl::IndirectBranch);
+                        }
+                        if flow == Some(FlowControl::Call)
+                            && mode == ArmMode::Thumb
+                            && let Some(target) = target
+                            && crate::gba_flow::with_far(|far| far.classify(current, target, &read))
+                                == Some(crate::gba_flow::FarBranch::Undecided)
+                        {
+                            partial = true;
+                            push_warning(
+                                &mut warnings,
+                                crate::gba_flow::undecided_warning(current, target),
+                            );
+                        }
+                        if flow == Some(FlowControl::IndirectCall)
+                            && let Some(routine) = target
+                            && let Some(register) = read(routine, 2).and_then(|code| {
+                                crate::gba_flow::register_routine(code.first_chunk()?)
+                            })
+                        {
+                            push_warning(
+                                &mut warnings,
+                                crate::gba_flow::register_call_warning(current, register, routine),
+                            );
+                        }
                     }
+                    (slot, flow, it_start, invalid_it)
                 } else {
                     (None, original_flow, false, false)
                 };
@@ -7374,6 +9090,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 .or_else(|| {
                                     power_return_site(&instruction, &bytes[position..], current)
                                 })
+                                .or_else(|| source.lazy_jump_site(&instruction, current))
                                 .or_else(|| {
                                     arm32_return_site(source, &instruction, current, read_end)
                                 })
@@ -7391,7 +9108,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             "conditional_branch"
                         }
                         FlowControl::UnconditionalBranch => {
-                            if let Some(target) = instruction.direct_target(current) {
+                            let switched_to = switched.map(|(target, _)| target);
+                            if let Some(target) = instruction.direct_target(current).or(switched_to)
+                            {
                                 successors.push(target);
                             } else {
                                 partial = true;
@@ -7399,6 +9118,21 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                     &mut warnings,
                                     format!("unrepresentable branch target at 0x{current:x}"),
                                 );
+                            }
+                            if let Some((target, mode)) = switched {
+                                let state = if arm_mode == Some(mode) {
+                                    "whose address follows it"
+                                } else {
+                                    "in the other instruction set"
+                                };
+                                push_warning(
+                                    &mut warnings,
+                                    format!(
+                                        "{TAIL_JUMP_WARNING_PREFIX}jump at 0x{current:x} to \
+                                         0x{target:x}, {state}"
+                                    ),
+                                );
+                                leaves = true;
                             }
                             // A tail jump keeps its target as the
                             // instruction's successor, but the other
@@ -7461,6 +9195,32 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 && isa == InstructionSet::X86
                                 && source.windows_system_services()
                                 && source_bytes == [0xcd, 0x2e] =>
+                        {
+                            successors.push(next);
+                            "next"
+                        }
+                        // A BIOS call of a Game Boy Advance ROM that restarts
+                        // the console: nothing after it runs.
+                        FlowControl::Exception
+                            if gba_mode.is_some()
+                                && arm32_elf_current::is_svc(isa, source_bytes)
+                                && crate::gba::is_reset(source_bytes) =>
+                        {
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "{NORETURN_WARNING_PREFIX}BIOS call at 0x{current:x}: a \
+                                     reset does not return"
+                                ),
+                            );
+                            stop = true;
+                            "trap"
+                        }
+                        // One under a condition goes on when it fails, and
+                        // after every BIOS call that returns.
+                        FlowControl::Exception
+                            if gba_mode.is_some()
+                                && crate::gba::is_conditional_swi(source_bytes) =>
                         {
                             successors.push(next);
                             "next"
@@ -7602,7 +9362,14 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                         } else {
                             push_warning(
                                 &mut warnings,
-                                format!("invalid or truncated instruction at 0x{current:x}"),
+                                if instruction.flow().is_some() && gba_mode.is_some() {
+                                    format!(
+                                        "the instruction at 0x{current:x} does not exist on the \
+                                         console's ARM7TDMI"
+                                    )
+                                } else {
+                                    format!("invalid or truncated instruction at 0x{current:x}")
+                                },
                             );
                             "invalid"
                         }
@@ -7717,6 +9484,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
         }
     }
 
+    // The repair of a Thumb IT block takes instructions out again that the
+    // limit checks above have counted.
+    let counted = decoded.slots.len();
     if saw_thumb_it {
         partial |= remove_illegal_it_entries(entry, &mut decoded, &mut calls, &mut warnings);
     }
@@ -7747,10 +9517,24 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
             );
         }
     }
+    // A jump some branch reaches past the instruction that tells what it is,
+    // whichever of the two was read first.
+    for (first, address) in explained_jumps {
+        if decoded.slots.contains_key(&first)
+            && (crate::gba_flow::is_shared(address)
+                || leaders.range(first + 1..=address).next().is_some())
+        {
+            crate::gba_flow::share(address);
+            partial = true;
+            push_warning(
+                &mut warnings,
+                crate::gba_flow::shared_warning(address, first),
+            );
+        }
+    }
     // Every limit check above read a count no larger than these: neither
-    // set shrinks during the traversal (a Thumb IT repair may, see
-    // `limit_use`).
-    limit_use::traversed(limits, decoded.slots.len(), leaders.len(), saw_thumb_it);
+    // set shrinks during the traversal.
+    limit_use::traversed(limits, counted, leaders.len());
     recycle_code_windows(windows);
     let blocks = decoded.into_blocks(&leaders);
     Ok(finish_graph(
@@ -7900,10 +9684,15 @@ fn block_lengths<'a>(
     let mut lengths = Vec::new();
     let mut current = 0_u32;
     let mut expected_next = None;
+    // The leaders are in the order of the records.
+    let mut leaders = leaders.iter().peekable();
+    let mut leads = |address: u64| {
+        while leaders.next_if(|leader| **leader < address).is_some() {}
+        leaders.peek().is_some_and(|leader| **leader == address)
+    };
 
     for (address, record) in records {
-        let starts_new =
-            current != 0 && (leaders.contains(&address) || expected_next != Some(address));
+        let starts_new = current != 0 && (expected_next != Some(address) || leads(address));
         if starts_new {
             lengths.push(current);
             current = 0;
@@ -8441,7 +10230,7 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
     } else if warnings.len() == MAX_WARNINGS {
-        warnings.push("additional warnings omitted after limit".to_owned());
+        warnings.push(WARNINGS_OMITTED.to_owned());
     }
 }
 
@@ -8489,6 +10278,22 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
     graph.format = "elf".to_owned();
     graph
 }
+
+#[cfg(test)]
+mod grown_elf;
+#[cfg(test)]
+#[path = "../tests/common/later_elf.rs"]
+pub(crate) mod later_elf;
+#[cfg(test)]
+mod later_elf_tests;
+#[cfg(test)]
+mod own_address_tests;
+#[cfg(test)]
+mod pe32_ends_tests;
+#[cfg(test)]
+mod pe32_handlers_tests;
+#[cfg(test)]
+mod riscv_plt_tests;
 
 #[cfg(test)]
 mod proof_cache_tests {
@@ -9493,6 +11298,105 @@ mod tests {
         !found.is_empty()
     }
 
+    /// [`tail_jump_after`] for i386 code.
+    fn i386_tail_jump_after(code: &[u8]) -> bool {
+        const ISA: InstructionSet = InstructionSet::X86_32;
+        let mut bytes = vec![0xcc; 0x48];
+        bytes[..code.len()].copy_from_slice(code);
+        let jump = 0x1000 + code.len() as u64;
+        bytes[code.len()] = 0xe9;
+        bytes[code.len() + 1..code.len() + 5]
+            .copy_from_slice(&((0x1040 - (jump + 5)) as u32).to_le_bytes());
+        bytes[0x40] = 0xc3;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let code = TestCode(bytes);
+        let current = AnalysisProfile::Current;
+        let none = BTreeMap::new();
+        let graph = analyze_refined(&code, 0x1000, limits, ISA, &[], &none, None, current).unwrap();
+        let declared = BTreeMap::from([(0x1000, Some(jump + 5)), (0x1040, Some(0x1041))]);
+        let found = select_tail_jumps(&graph, &declared, false, |_| None, ISA);
+        assert!(found.iter().all(|(address, _)| *address == jump));
+        !found.is_empty()
+    }
+
+    /// The same of i386 code, whose stack words have four bytes and whose
+    /// calls keep `esi` and `edi` too.
+    #[test]
+    fn an_i386_tail_jump_leaves_with_the_stack_pointer_as_at_entry() {
+        assert!(i386_tail_jump_after(&[]));
+        // push ebx ; sub esp, 8 ; and with add esp, 8 ; and with pop ebx
+        assert!(!i386_tail_jump_after(&[0x53, 0x83, 0xec, 8]));
+        assert!(!i386_tail_jump_after(&[0x53, 0x83, 0xec, 8, 0x83, 0xc4, 8]));
+        assert!(i386_tail_jump_after(&[
+            0x53, 0x83, 0xec, 8, 0x83, 0xc4, 8, 0x5b
+        ]));
+        // sub esp, 0x100 ; add esp, 0x100
+        let wide = [0x81, 0xec, 0, 1, 0, 0, 0x81, 0xc4, 0, 1, 0, 0];
+        assert!(i386_tail_jump_after(&wide));
+        // sub esp, 8 ; lea esp, [esp + 8]
+        assert!(i386_tail_jump_after(&[0x83, 0xec, 8, 0x8d, 0x64, 0x24, 8]));
+        // push ebp ; mov ebp, esp ; sub esp, 8 ; leave
+        assert!(i386_tail_jump_after(&[
+            0x55, 0x89, 0xe5, 0x83, 0xec, 8, 0xc9
+        ]));
+        // push ebp ; mov ebp, esp ; push ebx ; lea esp, [ebp - 4] ;
+        // pop ebx ; pop ebp
+        assert!(i386_tail_jump_after(&[
+            0x55, 0x89, 0xe5, 0x53, 0x8d, 0x65, 0xfc, 0x5b, 0x5d
+        ]));
+        // mov esi, esp ; push eax ; call 0x1046 ; mov esp, esi: the callee
+        // keeps esi, and of eax (mov eax, esp ; mov esp, eax) nothing is
+        // known.
+        for (first, last, kept) in [(0xe6, 0xf4, true), (0xe0, 0xc4, false)] {
+            let code = [0x89, first, 0x50, 0xe8, 0x3e, 0, 0, 0, 0x89, last];
+            assert_eq!(i386_tail_jump_after(&code), kept);
+        }
+        // call +0 pushes the address pop ecx takes; without the pop the word
+        // stays.
+        assert!(i386_tail_jump_after(&[0xe8, 0, 0, 0, 0, 0x59]));
+        assert!(!i386_tail_jump_after(&[0xe8, 0, 0, 0, 0]));
+        // and esp, -16: the pointer is not known.
+        assert!(!i386_tail_jump_after(&[0x83, 0xe4, 0xf0]));
+    }
+
+    /// What GNU as fills the space between i386 functions with, one to eight
+    /// bytes long, and instructions that look like it.
+    #[test]
+    fn i386_padding_gives_a_register_its_own_value() {
+        let padding = |bytes: &[u8]| {
+            let instruction = decode_x86(32, bytes, 0x1000);
+            assert_eq!(instruction.len(), bytes.len(), "{bytes:x?}");
+            is_i386_padding(&instruction)
+        };
+        for bytes in [
+            &[0x89, 0xf6][..],
+            &[0x8d, 0x76, 0],
+            &[0x8d, 0x74, 0x26, 0],
+            &[0x8d, 0xb6, 0, 0, 0, 0],
+            &[0x8d, 0xb4, 0x26, 0, 0, 0, 0],
+            &[0x8d, 0x7f, 0],
+            &[0x8d, 0xbc, 0x27, 0, 0, 0, 0],
+        ] {
+            assert!(padding(bytes), "{bytes:x?}");
+        }
+        for bytes in [
+            // mov esi, edi ; lea esi, [esi + 1] ; lea esi, [edi] ;
+            // lea esi, [esi + eax] ; mov eax, eax ; add esi, 0 ; lea si, [esi]
+            &[0x89, 0xfe][..],
+            &[0x8d, 0x76, 1],
+            &[0x8d, 0x77, 0],
+            &[0x8d, 0x74, 0x06, 0],
+            &[0x89, 0xc0],
+            &[0x83, 0xc6, 0],
+            &[0x66, 0x8d, 0x76, 0],
+        ] {
+            assert!(!padding(bytes), "{bytes:x?}");
+        }
+    }
+
     #[test]
     fn only_a_jump_with_the_stack_pointer_as_at_entry_is_a_tail_jump() {
         // With this function's frame still allocated, the code at the
@@ -9722,9 +11626,9 @@ mod tests {
         let mut inconsistent = deferred.clone();
         inconsistent.blocks[0].instructions[0].bytes =
             crate::analysis::RecordBytes::from_hex("00").unwrap();
-        assert!(!render_retained_x86_text(&mut inconsistent));
+        assert!(!render_text(&mut inconsistent));
 
-        assert!(render_retained_x86_text(&mut deferred));
+        assert!(render_text(&mut deferred));
         assert_eq!(
             serde_json::to_vec(&deferred).unwrap(),
             serde_json::to_vec(&eager).unwrap()
@@ -11169,7 +13073,6 @@ pub(crate) mod pe_noreturn_closure_tests {
             bytes[at..at + value.len()].copy_from_slice(value);
         };
         const SUB: [u8; 4] = [0x48, 0x83, 0xec, 0x28];
-        const IAT: u32 = 0x2150;
         // leave
         put(&mut text, 0x00, &SUB);
         put(&mut text, 0x04, &[0xff, 0x15]);
@@ -11192,7 +13095,33 @@ pub(crate) mod pe_noreturn_closure_tests {
         put(&mut text, 0x5d, &[0xb8, 0xff, 0xff, 0xff, 0xff]);
         put(&mut text, 0x62, &[0x48, 0x83, 0xc4, 0x28, 0xc3]);
         put(&mut text, 0x70, &[0x31, 0xc0, 0xc3]);
+        let rows = [
+            (0x1000_u32, 0x100b_u32),
+            (0x1010, 0x101f),
+            (0x1020, 0x102a),
+            (0x1030, 0x103a),
+            (0x1040, 0x104a),
+            (0x1050, 0x1067),
+        ];
+        image_of(&text, &rows, handler_at, library, name)
+    }
 
+    /// The RVA of the one import slot of [`image_of`].
+    pub(crate) const IAT: u32 = 0x2150;
+
+    /// [`image`] with `text` for its code (at most 0x1000 bytes) and `rows`
+    /// (at most 18, ascending) for its exception directory.
+    pub(crate) fn image_of(
+        text: &[u8],
+        rows: &[(u32, u32)],
+        handler_at: Option<u64>,
+        library: &str,
+        name: &str,
+    ) -> Vec<u8> {
+        assert!(text.len() <= 0x1000 && rows.len() <= 18);
+        let put = |bytes: &mut Vec<u8>, at: usize, value: &[u8]| {
+            bytes[at..at + value.len()].copy_from_slice(value);
+        };
         let mut rdata = vec![0_u8; 0x200];
         // UNWIND_INFO: version 1, prolog 4, one code: UWOP_ALLOC_SMALL 0x28.
         put(
@@ -11207,15 +13136,7 @@ pub(crate) mod pe_noreturn_closure_tests {
             &[0x09, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00],
         );
         put(&mut rdata, 0x18, &0x1070_u32.to_le_bytes());
-        let rows = [
-            (0x1000_u32, 0x100b_u32),
-            (0x1010, 0x101f),
-            (0x1020, 0x102a),
-            (0x1030, 0x103a),
-            (0x1040, 0x104a),
-            (0x1050, 0x1067),
-        ];
-        for (index, (start, end)) in rows.into_iter().enumerate() {
+        for (index, &(start, end)) in rows.iter().enumerate() {
             let unwind = if handler_at == Some(BASE + u64::from(start)) {
                 0x2010_u32
             } else {
@@ -11235,7 +13156,7 @@ pub(crate) mod pe_noreturn_closure_tests {
         put(&mut rdata, 0x162, name.as_bytes());
         put(&mut rdata, 0x1a0, library.as_bytes());
 
-        let mut bytes = fixtures::pe64_sections(&text, &rdata);
+        let mut bytes = fixtures::pe64_sections(text, &rdata);
         let directories = 0x98 + 112;
         let mut directory = |index: usize, rva: u32, size: u32| {
             let at = directories + 8 * index;

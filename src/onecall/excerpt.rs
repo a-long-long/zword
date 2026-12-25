@@ -129,6 +129,7 @@ fn rendered_page(
     session: &Session<'_>,
     entry: u64,
     artifact: &str,
+    line_count: usize,
     offset: usize,
     lines: &[SourceLine],
     annotated: bool,
@@ -145,7 +146,7 @@ fn rendered_page(
     let page = json!({
         "status": "complete",
         "address": hex(entry),
-        "decompilation": {"artifact_id": artifact},
+        "decompilation": {"artifact_id": artifact, "line_count": line_count},
         "offset": offset,
         "lines_returned": lines.len(),
         "pseudocode": text,
@@ -228,7 +229,9 @@ fn around_uses(
                     continue;
                 }
                 let strings = rendered.get_or_insert_with(|| {
-                    rendered_page(session, entry, artifact, offset, &page, annotated)
+                    rendered_page(
+                        session, entry, artifact, line_count, offset, &page, annotated,
+                    )
                 });
                 let Some((from, to)) = window(strings, index, shown_through, bytes - text.len())
                 else {

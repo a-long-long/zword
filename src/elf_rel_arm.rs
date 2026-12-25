@@ -93,14 +93,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    ExternSymbol, ForeignRows, LAYOUT_BASE, LAYOUT_VERSION, LaidOutSection, LayoutReport,
-    MARKER_BYTES, MAX_ALIGN, MAX_LOADED_SECTIONS, MAX_OBJECT_BYTES, MAX_RELOCATIONS, MAX_SECTIONS,
-    MAX_SYMBOLS, ObjectLayout, PAGE, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_ABS, SHN_COMMON,
-    SHN_LORESERVE, SHN_UNDEF, SHN_XINDEX, SHT_DYNAMIC, SHT_DYNSYM, SHT_NOBITS, SHT_REL, SHT_RELA,
-    SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_LOCAL, STT_FILE, STT_FUNC, STT_OBJECT,
-    STT_SECTION, STT_TLS, Section, SectionHeader, Symbol, UNRESOLVED_MARKER, Unapplied, align_up,
-    append_trailer, bounded_report_json_with, flags_of, layout_budget, name_at, name_budget,
-    name_sections, section_bytes, u16_at, u32_at,
+    Class, ExternSymbol, ForeignRows, LAYOUT_BASE, LAYOUT_VERSION, LaidOutSection, LayoutReport,
+    MARKER_BYTES, MAX_ALIGN, MAX_LOADED_SECTIONS, MAX_OBJECT_BYTES, MAX_RELOCATIONS, MAX_SYMBOLS,
+    ObjectLayout, PAGE, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
+    SHN_UNDEF, SHT_DYNAMIC, SHT_DYNSYM, SHT_NOBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB,
+    STB_LOCAL, STT_FILE, STT_FUNC, STT_OBJECT, STT_SECTION, STT_TLS, Section, SectionHeader,
+    Symbol, UNRESOLVED_MARKER, Unapplied, align_up, allocated_sections, bounded_report_json_with,
+    extended_indices, flags_of, layout_budget, name_at, name_budget, name_sections, place_commons,
+    read_sections, relocation_row, section_bytes, section_group, symbol_row,
 };
 
 pub(super) const EM_ARM: u16 = 40;
@@ -403,7 +403,7 @@ pub(super) fn is_arm_object(header: &[u8]) -> bool {
 
 /// The instruction set of the code an address names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
+pub(crate) enum Mode {
     Arm,
     Thumb,
 }
@@ -413,9 +413,9 @@ enum Mode {
 /// object and an untyped label have none: a branch to them keeps the
 /// instruction set of the branch (the ABI's T is 0).
 #[derive(Clone, Copy)]
-struct Resolved {
-    address: u64,
-    mode: Option<Mode>,
+pub(crate) struct Resolved {
+    pub(crate) address: u64,
+    pub(crate) mode: Option<Mode>,
 }
 
 impl Resolved {
@@ -425,7 +425,12 @@ impl Resolved {
 }
 
 fn is_function(symbol: &Symbol) -> bool {
-    matches!(symbol.kind(), STT_FUNC | STT_GNU_IFUNC)
+    is_function_type(symbol.kind())
+}
+
+/// Whether bit 0 of the value of a symbol of this type is the Thumb bit.
+pub(super) fn is_function_type(kind: u8) -> bool {
+    matches!(kind, STT_FUNC | STT_GNU_IFUNC)
 }
 
 /// Whether a section name is one zword synthesizes ([`RESERVED_SECTIONS`],
@@ -532,7 +537,7 @@ fn is_t16_compare_jump(first: u16) -> bool {
 
 /// The addend a `SHT_REL` relocation of `kind` stores at its site.
 /// `None` for a type this module does not apply.
-fn implicit_addend(kind: u32, field: &[u8]) -> Option<i64> {
+pub(crate) fn implicit_addend(kind: u32, field: &[u8]) -> Option<i64> {
     let word = word_of(field);
     let (first, second) = halves(field);
     Some(match kind {
@@ -596,12 +601,12 @@ fn implicit_addend(kind: u32, field: &[u8]) -> Option<i64> {
 
 /// What a relocation formula reads: the symbol's address S and instruction
 /// set, the addend A, the place P, the symbol's GOT slot and the GOT origin.
-struct Formula {
-    symbol: Resolved,
-    a: i64,
-    p: u64,
-    slot: Option<u64>,
-    got: u64,
+pub(crate) struct Formula {
+    pub(crate) symbol: Resolved,
+    pub(crate) a: i64,
+    pub(crate) p: u64,
+    pub(crate) slot: Option<u64>,
+    pub(crate) got: u64,
 }
 
 impl Formula {
@@ -649,7 +654,7 @@ fn t32_branch_halves(first: u16, second: u16, value: i64) -> (u16, u16) {
 /// the type must match. The formulas are those of ELF for the Arm
 /// Architecture, table 4-9 (static data), 4-10 to 4-13 (A32 and T32
 /// instructions).
-fn apply(kind: u32, c: &Formula, stored: &[u8], field: &mut [u8]) -> Result<(), String> {
+pub(crate) fn apply(kind: u32, c: &Formula, stored: &[u8], field: &mut [u8]) -> Result<(), String> {
     let word = word_of(stored);
     let (first, second) = halves(stored);
     let p = c.p as i64;
@@ -863,7 +868,7 @@ fn apply(kind: u32, c: &Formula, stored: &[u8], field: &mut [u8]) -> Result<(), 
 /// What to do with a branch whose relocation was not applied: its stored
 /// displacement would read as a branch to a real address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Unresolved {
+pub(crate) enum Unresolved {
     /// Point an A32 `B`/`BL`/`BLX` or a T32 `BL`/`BLX` at the marker.
     Point,
     /// A T32 `B.W` or `B<cond>.W` cannot reach the A32 marker: trap.
@@ -880,7 +885,11 @@ enum Unresolved {
 /// (`mapping`: `a` or `t` at the site), and without one the site is left
 /// as stored, since nothing says whether it is A32 or T32 (it is still
 /// listed as an unapplied site).
-fn unresolved_branch(kind: u32, stored: &[u8], mapping: Option<u8>) -> Option<(u32, Unresolved)> {
+pub(crate) fn unresolved_branch(
+    kind: u32,
+    stored: &[u8],
+    mapping: Option<u8>,
+) -> Option<(u32, Unresolved)> {
     let (first, second) = halves(stored);
     let a32 = || is_a32_branch(word_of(stored)).then_some((R_ARM_CALL, Unresolved::Point));
     let wide = || {
@@ -915,7 +924,7 @@ fn unresolved_branch(kind: u32, stored: &[u8], mapping: Option<u8>) -> Option<(u
 
 /// Point the branch of `kind` at `place` to the A32 marker. False, with the
 /// bytes unchanged, when it is out of reach.
-fn point_at_marker(kind: u32, field: &mut [u8], place: u64, marker: u64) -> bool {
+pub(crate) fn point_at_marker(kind: u32, field: &mut [u8], place: u64, marker: u64) -> bool {
     if kind == R_ARM_THM_CALL {
         // BLX reads PC as the place + 4, aligned down to 4.
         let value = marker as i64 - (place & !3) as i64 - 4;
@@ -943,7 +952,7 @@ fn point_at_marker(kind: u32, field: &mut [u8], place: u64, marker: u64) -> bool
 
 /// Replace the branch of `kind` at `field` (two bytes of a 16-bit branch,
 /// four of any other) by `udf #0` of the same length.
-fn trap(kind: u32, field: &mut [u8]) {
+pub(crate) fn trap(kind: u32, field: &mut [u8]) {
     match kind {
         R_ARM_THM_JUMP11 => field[..2].copy_from_slice(&T16_UDF.to_le_bytes()),
         R_ARM_THM_CALL | R_ARM_THM_JUMP24 | R_ARM_THM_JUMP19 => {
@@ -1118,7 +1127,7 @@ fn called_literals(
 }
 
 /// The 12 bytes of an import stub at `stub` that jumps through `slot`.
-fn stub_code(mode: Mode, stub: u64, slot: u64) -> Result<[u8; STUB_BYTES as usize]> {
+pub(crate) fn stub_code(mode: Mode, stub: u64, slot: u64) -> Result<[u8; STUB_BYTES as usize]> {
     let mut code = [0u8; STUB_BYTES as usize];
     match mode {
         Mode::Arm => {
@@ -1171,15 +1180,15 @@ fn stored_bytes(bytes: &[u8], section: &Section, offset: u64) -> Option<([u8; 4]
 /// there. At most [`MAX_UNAPPLIED_SITES`] are kept: the lowest addresses,
 /// in whatever order the tables name them.
 #[derive(Default)]
-struct UnappliedSites {
-    sites: BTreeMap<u32, u32>,
+pub(crate) struct UnappliedSites {
+    pub(crate) sites: BTreeMap<u32, u32>,
     /// There are sites that are not kept: more than
     /// [`MAX_UNAPPLIED_SITES`], or rows the layout did not visit.
-    overflow: bool,
+    pub(crate) overflow: bool,
 }
 
 impl UnappliedSites {
-    fn note(&mut self, address: u64, kind: u32) {
+    pub(crate) fn note(&mut self, address: u64, kind: u32) {
         let Ok(address) = u32::try_from(address) else {
             return;
         };
@@ -1201,7 +1210,7 @@ impl UnappliedSites {
     }
 
     /// The rows of [`UNAPPLIED_SECTION`].
-    fn rows(&self) -> Vec<u8> {
+    pub(crate) fn rows(&self) -> Vec<u8> {
         let mut rows = Vec::with_capacity(8 * (self.sites.len() + 1));
         for (&address, &kind) in &self.sites {
             rows.extend_from_slice(&address.to_le_bytes());
@@ -1215,7 +1224,7 @@ impl UnappliedSites {
 }
 
 /// The first `limit` names, each cut to 64 characters, for a warning.
-fn first_names(names: &[&str], limit: usize) -> String {
+pub(crate) fn first_names(names: &[&str], limit: usize) -> String {
     let mut text = names
         .iter()
         .take(limit)
@@ -1230,7 +1239,7 @@ fn first_names(names: &[&str], limit: usize) -> String {
 
 /// The warnings in the order given, within [`WARNING_SLOTS`]: when there
 /// are more, the last slot counts the rest and gives the start of each.
-fn fold_warnings(mut warnings: Vec<String>) -> Vec<String> {
+pub(crate) fn fold_warnings(mut warnings: Vec<String>) -> Vec<String> {
     if warnings.len() <= WARNING_SLOTS {
         return warnings;
     }
@@ -1264,61 +1273,7 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
         is_arm_object(bytes),
         "not a little-endian ELF32 ARM relocatable object"
     );
-    ensure!(bytes.len() >= 52, "ELF32 header is truncated");
-    let section_offset = u64::from(u32_at(bytes, 32)?);
-    let section_entry = u16_at(bytes, 46)?;
-    let mut section_count = u64::from(u16_at(bytes, 48)?);
-    let mut names_index = u32::from(u16_at(bytes, 50)?);
-    ensure!(
-        section_offset != 0 && section_entry == 40,
-        "relocatable object has no ELF32 section header table"
-    );
-    let header_at = |index: u64| -> Result<usize> {
-        let at = section_offset
-            .checked_add(index.checked_mul(40).context("section index overflow")?)
-            .context("section header offset overflow")?;
-        let at = usize::try_from(at)?;
-        ensure!(
-            at.checked_add(40).is_some_and(|end| end <= bytes.len()),
-            "section header {index} lies past the end of the object"
-        );
-        Ok(at)
-    };
-    if section_count == 0 {
-        section_count = u64::from(u32_at(bytes, header_at(0)? + 20)?);
-    }
-    if names_index == u32::from(SHN_XINDEX) {
-        names_index = u32_at(bytes, header_at(0)? + 24)?;
-    }
-    ensure!(
-        (1..=MAX_SECTIONS as u64).contains(&section_count),
-        "relocatable object declares {section_count} sections"
-    );
-    let mut sections = Vec::with_capacity(section_count as usize);
-    for index in 0..section_count {
-        let at = header_at(index)?;
-        let section = Section {
-            name: u32_at(bytes, at)?.to_string(),
-            kind: u32_at(bytes, at + 4)?,
-            flags: u64::from(u32_at(bytes, at + 8)?),
-            offset: u64::from(u32_at(bytes, at + 16)?),
-            size: u64::from(u32_at(bytes, at + 20)?),
-            link: u32_at(bytes, at + 24)?,
-            info: u32_at(bytes, at + 28)?,
-            align: u64::from(u32_at(bytes, at + 32)?),
-            entry_size: u64::from(u32_at(bytes, at + 36)?),
-        };
-        if section.kind != SHT_NOBITS && section.kind != 0 {
-            section_bytes(bytes, &section)?;
-        }
-        sections.push(section);
-    }
-    let names = sections
-        .get(names_index as usize)
-        .filter(|table| table.kind == SHT_STRTAB)
-        .map(|table| section_bytes(bytes, table))
-        .transpose()?
-        .unwrap_or_default();
+    let (mut sections, names) = read_sections(bytes, Class::Elf32)?;
     let mut section_name_bytes = name_sections(&mut sections, names, bytes.len())?;
 
     // Notes of lesser weight than the summaries written at the end; they
@@ -1376,25 +1331,8 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
 
     // Allocated sections: code, then read-only data, then writable data,
     // then zero-fill, each group in section-table order on a fresh page.
-    let group = |index: &usize| -> u8 {
-        let section = &sections[*index];
-        if section.kind == SHT_NOBITS {
-            3
-        } else if section.flags & SHF_EXECINSTR != 0 {
-            0
-        } else if section.flags & SHF_WRITE == 0 {
-            1
-        } else {
-            2
-        }
-    };
-    let mut ordered: Vec<usize> = (0..sections.len())
-        .filter(|&index| {
-            let section = &sections[index];
-            section.flags & SHF_ALLOC != 0 && section.size != 0 && section.kind != 0
-        })
-        .collect();
-    ordered.sort_by_key(|index| (group(index), *index));
+    let group = |index: &usize| section_group(&sections[*index]);
+    let mut ordered = allocated_sections(&sections);
     if ordered.len() > MAX_LOADED_SECTIONS {
         notes.push(format!(
             "{} of {} allocated sections were laid out: the image reader maps at most \
@@ -1441,11 +1379,7 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
             .map(|strings| section_bytes(bytes, strings))
             .transpose()?
             .unwrap_or_default();
-        let extended = sections
-            .iter()
-            .find(|section| {
-                section.kind == SHT_SYMTAB_SHNDX && section.link as usize == symtab_index
-            })
+        let extended = extended_indices(&sections, symtab_index)
             .map(|section| section_bytes(bytes, section))
             .transpose()?;
         symbols.reserve(count);
@@ -1457,14 +1391,9 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
         let name_budget = name_budget(bytes.len());
         let mut name_bytes = 0u64;
         for index in 0..count {
-            let row = &raw[index * 16..index * 16 + 16];
-            let mut shndx = u32::from(u16::from_le_bytes([row[14], row[15]]));
-            if shndx == u32::from(SHN_XINDEX) {
-                shndx = extended
-                    .and_then(|table| u32_at(table, index * 4).ok())
-                    .unwrap_or(u32::MAX);
-            }
-            let mut name = name_at(strings, u32::from_le_bytes(row[0..4].try_into()?));
+            let row = symbol_row(raw, index, Class::Elf32, extended)
+                .context("read past the end of the symbol table")?;
+            let mut name = name_at(strings, row.name);
             if name.starts_with(RESERVED_SYMBOL_PREFIX) {
                 if renamed_symbols.len() < 8 {
                     renamed_symbols.push(name.chars().take(64).collect());
@@ -1480,11 +1409,11 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
             );
             symbols.push(Symbol {
                 name,
-                info: row[12],
-                other: row[13],
-                shndx,
-                value: u64::from(u32::from_le_bytes(row[4..8].try_into()?)),
-                size: u64::from(u32::from_le_bytes(row[8..12].try_into()?)),
+                info: row.info,
+                other: row.other,
+                shndx: row.shndx,
+                value: row.value,
+                size: row.size,
             });
         }
         if renamed_symbol_count != 0 {
@@ -1617,16 +1546,13 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
     }
     // (offset in the target section, symbol, type, the row's addend).
     let row_of = |table: &Table, row: usize| -> Result<(u64, usize, u32, Option<i64>)> {
-        let width = if table.rela { 12 } else { 8 };
+        let width = Class::Elf32.relocation_bytes(table.rela);
         let at = table.offset + row * width;
-        let offset = u64::from(u32_at(bytes, at)?);
-        let info = u32_at(bytes, at + 4)?;
-        let addend = if table.rela {
-            Some(i64::from(u32_at(bytes, at + 8)? as i32))
-        } else {
-            None
-        };
-        Ok((offset, (info >> 8) as usize, info & 0xff, addend))
+        let raw = bytes
+            .get(at..at + width)
+            .context("read past the end of the object")?;
+        let row = relocation_row(raw, Class::Elf32, table.rela)?;
+        Ok((row.offset, row.symbol, row.kind, row.addend))
     };
     let stored_site =
         |table: &Table, offset: u64| stored_bytes(bytes, &sections[table.target], offset);
@@ -1994,25 +1920,15 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
     }
 
     // Common symbols get zero-fill space after the sections.
-    let mut common: HashMap<usize, u64> = HashMap::new();
-    let mut common_start = None;
-    let mut common_end = cursor;
-    for (index, symbol) in symbols.iter().enumerate() {
-        if symbol.shndx != u32::from(SHN_COMMON) || symbol.size == 0 {
-            continue;
-        }
-        if common_start.is_none() {
-            common_end = align_up(common_end, PAGE)?;
-            common_start = Some(common_end);
-        }
-        common_end = align_up(common_end, symbol.value.max(1))?;
-        common.insert(index, common_end);
-        common_end = within(
-            common_end
-                .checked_add(symbol.size)
-                .context("common symbol overflow")?,
-        )?;
-    }
+    let (common, common_start, common_end) = place_commons(
+        symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.shndx == u32::from(SHN_COMMON))
+            .map(|(index, symbol)| (index, symbol.value, symbol.size)),
+        cursor,
+    )?;
+    let common_end = within(common_end)?;
     cursor = common_end;
     let dynamic_start = within(align_up(cursor, PAGE)?)?;
     let stub_address = |index: usize| stub_start + STUB_BYTES * index as u64;
@@ -3089,22 +3005,22 @@ pub(super) fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> 
         all.push(note);
         *stored = fold_warnings(all);
     })?;
-    let bytes = writer.finish(&report_json)?;
+    let bytes = writer.finish(&report_json, LAYOUT_VERSION)?;
     Ok(ObjectLayout { bytes, report })
 }
 
 /// Appends synthesized regions, section headers and program headers to the
 /// object's ELF32 header and rewrites it as a linked image (the ELF32
 /// counterpart of the parent module's writer).
-struct Writer {
-    bytes: Vec<u8>,
-    sections: Vec<SectionHeader>,
+pub(crate) struct Writer {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sections: Vec<SectionHeader>,
     /// (type, flags, offset, address, file size, memory size)
-    programs: Vec<(u32, u32, u64, u64, u64, u64)>,
+    pub(crate) programs: Vec<(u32, u32, u64, u64, u64, u64)>,
 }
 
 impl Writer {
-    fn new(bytes: Vec<u8>) -> Self {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
             sections: vec![SectionHeader {
@@ -3123,26 +3039,33 @@ impl Writer {
         }
     }
 
-    fn next_index(&self) -> u32 {
+    pub(crate) fn next_index(&self) -> u32 {
         self.sections.len() as u32
     }
 
-    fn section(&mut self, header: SectionHeader) -> u32 {
+    pub(crate) fn section(&mut self, header: SectionHeader) -> u32 {
         self.sections.push(header);
         self.sections.len() as u32 - 1
     }
 
-    fn load(&mut self, offset: u64, address: u64, file_size: u64, memory_size: u64, flags: u32) {
+    pub(crate) fn load(
+        &mut self,
+        offset: u64,
+        address: u64,
+        file_size: u64,
+        memory_size: u64,
+        flags: u32,
+    ) {
         self.programs
             .push((1, flags, offset, address, file_size, memory_size));
     }
 
-    fn dynamic(&mut self, offset: u64, address: u64, size: u64) {
+    pub(crate) fn dynamic(&mut self, offset: u64, address: u64, size: u64) {
         self.programs.push((2, 6, offset, address, size, size));
     }
 
     /// Append `data` at the next multiple of `align` and return its offset.
-    fn append(&mut self, data: &[u8], align: usize) -> u64 {
+    pub(crate) fn append(&mut self, data: &[u8], align: usize) -> u64 {
         let align = align.max(1);
         let padded = self.bytes.len().div_ceil(align) * align;
         self.bytes.resize(padded, 0);
@@ -3150,7 +3073,7 @@ impl Writer {
         padded as u64
     }
 
-    fn finish(mut self, report: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn finish(mut self, report: &[u8], version: u32) -> Result<Vec<u8>> {
         let mut shstrtab = vec![0u8];
         let mut name_offsets = Vec::with_capacity(self.sections.len() + 1);
         for section in &self.sections {
@@ -3231,7 +3154,9 @@ impl Writer {
         header[46..48].copy_from_slice(&40u16.to_le_bytes());
         header[48..50].copy_from_slice(&(self.sections.len() as u16).to_le_bytes());
         header[50..52].copy_from_slice(&((self.sections.len() - 1) as u16).to_le_bytes());
-        Ok(append_trailer(self.bytes, report))
+        Ok(super::append_trailer_of_version(
+            self.bytes, report, version,
+        ))
     }
 }
 

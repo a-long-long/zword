@@ -1,8 +1,8 @@
-# Zword desktop 0.2.4 preview
+# Zword desktop 0.2.5 preview
 
 Zword's desktop preview is an optional egui client for static analysis.
 On Windows, download the unsigned desktop preview and the matching
-0.2.4 engine from the release. Keep `zword-gui.exe`, `zword-mcp.exe` and
+0.2.5 engine from the release. Keep `zword-gui.exe`, `zword-mcp.exe` and
 their notices together. Double-click `zword-gui.exe` to start. SmartScreen
 will warn you. If you trust the download, select **More info** and then
 **Run anyway**.
@@ -15,7 +15,7 @@ $trial = Join-Path $env:LOCALAPPDATA 'ZwordTrial'
 ```
 
 The engine is the **zword-mcp** executable from the Zword engine release
-or its source build. Use the matching 0.2.4 release. Versions before 0.2.2 lack
+or its source build. Use the matching 0.2.5 release. Versions before 0.2.2 lack
 the required session support. The desktop starts it over stdio or attaches
 to an existing session under the same user account. Choose an absolute path
 in **File → Settings** to override discovery. Otherwise the desktop looks
@@ -37,7 +37,7 @@ Without a store override, Windows uses `%LOCALAPPDATA%\zword\store`. Other clien
 
 ## Build from source
 
-Run these commands from the root of the 0.2.4 source tree. The engine
+Run these commands from the root of the 0.2.5 source tree. The engine
 and GUI use separate Cargo workspaces and lock files. Both commands put
 their executables in `gui/target/release` so the GUI can find the server.
 

@@ -687,7 +687,8 @@ impl Evidence {
             };
             // The evidence a graph of the image has that a call does not
             // return, when that evidence is a name.
-            let ends = |target| crate::analysis::has_noreturn_name(image, target);
+            let current = crate::decompile::callee_reads::analyzes_as_current();
+            let ends = |target| crate::analysis::has_noreturn_name(image, target, current);
             let settled = self.explore(isa, callees, &read, calls, &ends, start);
             if image.capture_failure().is_some() {
                 // Rows cut short by a failed read are not kept.

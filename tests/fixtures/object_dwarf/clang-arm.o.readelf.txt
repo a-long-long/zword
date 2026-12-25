@@ -1,0 +1,91 @@
+There are 32 section headers, starting at offset 0x5080:
+
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        00000000 000034 0000a8 00  AX  0   0  4
+  [ 2] .rel.text         REL             00000000 004004 000028 08   I 29   1  4
+  [ 3] .ARM.exidx        ARM_EXIDX       00000000 0000dc 000028 00  AL  1   0  4
+  [ 4] .rel.ARM.exidx    REL             00000000 00402c 000028 08   I 29   3  4
+  [ 5] .tdata            PROGBITS        00000000 000104 000004 00 WAT  0   0  4
+  [ 6] .data             PROGBITS        00000000 000108 000024 00  WA  0   0  4
+  [ 7] .rel.data         REL             00000000 004054 000008 08   I 29   6  4
+  [ 8] .bss              NOBITS          00000000 00012c 000004 00  WA  0   0  4
+  [ 9] .comment          PROGBITS        00000000 00012c 000050 01  MS  0   0  1
+  [10] .note.GNU-stack   PROGBITS        00000000 00017c 000000 00      0   0  1
+  [11] .ARM.attributes   ARM_ATTRIBUTES  00000000 00017c 00003a 00      0   0  1
+  [12] .llvm_addrsig     LOOS+0xfff4c03  00000000 0001b6 000002 00   E  0   0  1
+  [13] .debug_info       PROGBITS        00000000 0001b8 0001f4 00      0   0  1
+  [14] .rel.debug_info   REL             00000000 00405c 000060 08   I 29  13  4
+  [15] .debug_abbrev     PROGBITS        00000000 0003ac 00019c 00      0   0  1
+  [16] .debug_line       PROGBITS        00000000 000548 00011e 00      0   0  1
+  [17] .rel.debug_line   REL             00000000 0040bc 000030 08   I 29  16  4
+  [18] .debug_frame      PROGBITS        00000000 000668 000080 00      0   0  4
+  [19] .rel.debug_frame  REL             00000000 0040ec 000050 08   I 29  18  4
+  [20] .debug_str        PROGBITS        00000000 0006e8 0027cf 01  MS  0   0  1
+  [21] .debug_addr       PROGBITS        00000000 002eb7 00003c 00      0   0  1
+  [22] .rel.debug_addr   REL             00000000 00413c 000058 08   I 29  21  4
+  [23] .debug_line_str   PROGBITS        00000000 002ef3 000013 01  MS  0   0  1
+  [24] .debug_loclists   PROGBITS        00000000 002f06 000092 00      0   0  1
+  [25] .debug_macro      PROGBITS        00000000 002f98 0005da 00      0   0  1
+  [26] .rel.debug_macro  REL             00000000 004194 000008 08   I 29  25  4
+  [27] .debug_str_offsets PROGBITS        00000000 003572 0006f0 00      0   0  1
+  [28] .rel.debug_str_offsets REL             00000000 00419c 000dc0 08   I 29  27  4
+  [29] .symtab           SYMTAB          00000000 003c64 0002f0 10     30  36  4
+  [30] .strtab           STRTAB          00000000 003f54 0000ad 00      0   0  1
+  [31] .shstrtab         STRTAB          00000000 004f5c 000123 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), y (purecode), p (processor specific)
+
+Symbol table '.symtab' contains 47 entries:
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+     0: 00000000     0 NOTYPE  LOCAL  DEFAULT  UND 
+     1: 00000000     0 SECTION LOCAL  DEFAULT    1 .text
+     2: 00000000     0 SECTION LOCAL  DEFAULT    3 .ARM.exidx
+     3: 00000000     0 SECTION LOCAL  DEFAULT    5 .tdata
+     4: 00000000     0 SECTION LOCAL  DEFAULT    6 .data
+     5: 00000000     0 SECTION LOCAL  DEFAULT    8 .bss
+     6: 00000000     0 SECTION LOCAL  DEFAULT    9 .comment
+     7: 00000000     0 SECTION LOCAL  DEFAULT   10 .note.GNU-stack
+     8: 00000000     0 SECTION LOCAL  DEFAULT   11 .ARM.attributes
+     9: 00000000     0 SECTION LOCAL  DEFAULT   12 .llvm_addrsig
+    10: 00000000     0 SECTION LOCAL  DEFAULT   13 .debug_info
+    11: 00000000     0 SECTION LOCAL  DEFAULT   15 .debug_abbrev
+    12: 00000000     0 SECTION LOCAL  DEFAULT   16 .debug_line
+    13: 00000000     0 SECTION LOCAL  DEFAULT   18 .debug_frame
+    14: 00000000     0 SECTION LOCAL  DEFAULT   20 .debug_str
+    15: 00000000     0 SECTION LOCAL  DEFAULT   21 .debug_addr
+    16: 00000000     0 SECTION LOCAL  DEFAULT   23 .debug_line_str
+    17: 00000000     0 SECTION LOCAL  DEFAULT   24 .debug_loclists
+    18: 00000000     0 SECTION LOCAL  DEFAULT   25 .debug_macro
+    19: 00000000     0 SECTION LOCAL  DEFAULT   27 .debug_str_offsets
+    20: 00000000     0 FILE    LOCAL  DEFAULT  ABS gears.c
+    21: 00000000     0 NOTYPE  LOCAL  DEFAULT    1 $a.0
+    22: 00000014     0 NOTYPE  LOCAL  DEFAULT    1 $d.1
+    23: 00000018     0 NOTYPE  LOCAL  DEFAULT    1 $a.2
+    24: 00000004    12 OBJECT  LOCAL  DEFAULT    6 spare
+    25: 00000000     0 FILE    LOCAL  DEFAULT  ABS axle.c
+    26: 00000048     0 NOTYPE  LOCAL  DEFAULT    1 $a.0
+    27: 0000006c     0 NOTYPE  LOCAL  DEFAULT    1 $d.1
+    28: 00000074     0 NOTYPE  LOCAL  DEFAULT    1 $a.2
+    29: 0000008c     0 NOTYPE  LOCAL  DEFAULT    1 $d.3
+    30: 00000090     0 NOTYPE  LOCAL  DEFAULT    1 $a.4
+    31: 00000000     0 NOTYPE  LOCAL  DEFAULT    3 $d
+    32: 00000000     0 NOTYPE  LOCAL  DEFAULT    6 $d
+    33: 00000010     0 NOTYPE  LOCAL  DEFAULT    3 $d
+    34: 00000014     0 NOTYPE  LOCAL  DEFAULT    6 $d
+    35: 00000000     0 NOTYPE  LOCAL  DEFAULT    5 $d
+    36: 00000000     4 OBJECT  GLOBAL DEFAULT    8 axle_total
+    37: 00000014    16 OBJECT  GLOBAL DEFAULT    6 axle_mark
+    38: 00000048    44 FUNC    GLOBAL DEFAULT    1 axle_weigh
+    39: 00000090    24 FUNC    GLOBAL DEFAULT    1 axle_check
+    40: 00000000     4 TLS     GLOBAL DEFAULT    5 axle_spin
+    41: 00000074    28 FUNC    GLOBAL DEFAULT    1 axle_label
+    42: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND axle_break
+    43: 00000000     4 OBJECT  GLOBAL DEFAULT    6 wheel_limit
+    44: 00000018    48 FUNC    GLOBAL DEFAULT    1 wheel_count
+    45: 00000000    24 FUNC    GLOBAL DEFAULT    1 wheel_turns
+    46: 00000010     4 OBJECT  GLOBAL DEFAULT    6 wheel_first

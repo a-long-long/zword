@@ -11,15 +11,19 @@
 //! for a machine known to be busy: the test then checks that the signal is
 //! truthful and repeats the call a bounded number of times. It must not be
 //! set in CI or in the release checks. Calls that set a 1 ms budget on
-//! purpose assert the signal either way.
+//! purpose assert the signal either way. Other tests ask such a call again
+//! (`common/ask_again.rs`).
 
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -29,13 +33,24 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The answer of `zword`, asked for until it is one.
 fn zword(store: &Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-        .args(args)
-        .arg("--store")
-        .arg(store)
-        .output()
-        .expect("running zword");
+    reply(args, command(store, args).answer())
+}
+
+/// The reply of `zword` to one call, whatever it says of its budget.
+fn zword_once(store: &Path, args: &[&str]) -> Value {
+    reply(args, command(store, args).output())
+}
+
+fn command(store: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
+    command.args(args).arg("--store").arg(store);
+    command
+}
+
+fn reply(args: &[&str], output: std::io::Result<Output>) -> Value {
+    let output = output.expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
@@ -1066,7 +1081,7 @@ fn a_spent_budget_keeps_the_first_decompile_answer() {
     let found = zword(&store, &["find-function", path, "use_shape"]);
     let address = found["matches"][0]["address"].as_str().unwrap().to_owned();
     std::fs::remove_dir_all(&store).unwrap();
-    let first = zword(&store, &["decompile", path, &address, "--budget-ms", "1"]);
+    let first = zword_once(&store, &["decompile", path, &address, "--budget-ms", "1"]);
     assert_eq!(first["status"], "complete", "{first}");
     assert!(first.get("function").is_none(), "{first}");
     assert!(first["classes"]["signature"].is_null(), "{first}");
@@ -1110,7 +1125,7 @@ fn a_spent_budget_keeps_the_first_decompile_answer() {
         message.contains("Repeat the same call") && message.contains("budget_ms"),
         "{first}"
     );
-    let later = zword(&store, &["decompile", path, &address]);
+    let later = zword_once(&store, &["decompile", path, &address]);
     assert!(later.get("refinement").is_none(), "{later}");
     assert_eq!(later["status"], "complete", "{later}");
     assert_eq!(later["function"]["named_by"], serde_json::json!(["symbol"]));

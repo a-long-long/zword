@@ -234,9 +234,13 @@ fn summaries(callees: &[(u64, FunctionGraph)]) -> Vec<(u64, crate::x86_32_abi::C
         .map(|(address, graph)| {
             (
                 *address,
-                crate::x86_32_abi::summarize_graph(graph, &|_| false, &|_| None, &mut |_| {
-                    Default::default()
-                }),
+                crate::x86_32_abi::summarize_graph(
+                    crate::x86_32_abi::ReadRule::Outputs025,
+                    graph,
+                    &|_| false,
+                    &|_| None,
+                    &mut |_| Default::default(),
+                ),
             )
         })
         .collect()

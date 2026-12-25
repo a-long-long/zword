@@ -18,7 +18,11 @@ use crate::image::{
 };
 use crate::thumb_it::{ThumbItState, ThumbItStep};
 
+pub(crate) mod elf_header;
 pub(crate) mod elf_plt;
+mod frame_starts;
+mod gba;
+pub(crate) use gba::PoolRegisters;
 mod hybrid_code;
 mod macho_inline_data;
 pub(crate) mod prelinked;
@@ -633,6 +637,14 @@ pub(crate) struct DiscoveryPolicy {
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
     pub arm32_elf_core: bool,
+    /// Read the valid A32 extra loads and stores the instruction decoder
+    /// refuses (`arm32::decode_with_extra_loads`), as the current analysis
+    /// of ARM32 ELF images and raw views does.
+    pub arm32_extra_loads: bool,
+    /// Take no function start from a call that only reads its own address
+    /// (`analysis::only_reads_own_address`), as the current analysis of the
+    /// images of `analysis::knows_own_address_reads` does.
+    pub own_address_reads: bool,
     /// v197 sweep discovery only. Function and code indexes retain v134.
     pub arm32_thumb_calls: bool,
     /// Follow ARM32 literal pool pointers in raw firmware (sweep v146).
@@ -697,6 +709,24 @@ pub(crate) struct DiscoveryPolicy {
     /// counts the patterns left out. Off in [`DiscoveryPolicy::CURRENT`]
     /// too: the function and code indexes keep the candidates they have.
     pub elf_unwind_row_interiors: bool,
+    /// Look in the code of a MIPS or SPARC ELF image that nothing has
+    /// reached for the instructions that open a function
+    /// ([`frame_starts`]). These programs often have no unwind table (sweeps
+    /// v105 and v107 with the 0.2.5 outputs, function index v27, code index
+    /// v5).
+    pub frame_starts: bool,
+    /// Take the file header of an ELF image without an entry point for a
+    /// function where an executable segment maps it, as the start of its
+    /// range ([`elf_header`]). Only sweep plans without the 0.2.5 outputs do.
+    pub elf_header_starts: bool,
+    /// In PE i386 code, take `mov edi, edi` in front of a `push ebp; mov
+    /// ebp, esp` prologue as the start of the function. Microsoft's compiler
+    /// opens each function of a hot-patchable image with these two bytes
+    /// (`/hotpatch`); without the rule the prologue pattern gives a start two
+    /// bytes late (sweep v188 with the 0.2.5 outputs, function index v26).
+    /// Two bytes in front of a multiple of 16 they are alignment, unless the
+    /// room for the patch stands before them.
+    pub pe_i386_hotpatch_starts: bool,
 }
 
 impl DiscoveryPolicy {
@@ -712,6 +742,8 @@ impl DiscoveryPolicy {
         pe_tolerant_runtime_table: false,
         pe_bounded_guard_config: false,
         arm32_elf_core: true,
+        arm32_extra_loads: true,
+        own_address_reads: true,
         arm32_thumb_calls: false,
         arm32_literal_pools: false,
         arm32_raw_tables: false,
@@ -721,6 +753,9 @@ impl DiscoveryPolicy {
         macho_prelinked_sections: false,
         fileset_starts: None,
         elf_unwind_row_interiors: false,
+        frame_starts: true,
+        elf_header_starts: false,
+        pe_i386_hotpatch_starts: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -731,6 +766,16 @@ impl DiscoveryPolicy {
             crate::macho_unwind::RowOrder::Strict
         }
     }
+}
+
+/// Whether discovery looks for the instructions that open a function in the
+/// code of an image of this format and architecture
+/// ([`DiscoveryPolicy::frame_starts`]). An index built without that lacks
+/// functions.
+pub(crate) fn searches_frame_starts(format: &str, architecture: &str) -> bool {
+    format == "elf"
+        && (crate::mips64::Variant::for_architecture(architecture).is_some()
+            || crate::sparc::Variant::for_architecture(architecture).is_some())
 }
 
 /// Only the split kernel profile needs the checked code ranges again:
@@ -1031,6 +1076,8 @@ fn discover_core(
     } else {
         None
     };
+    let frame_starts =
+        policy.frame_starts && image.info.format == "elf" && frame_starts::searches(isa);
     let mut state = Traversal {
         image,
         isa,
@@ -1072,6 +1119,13 @@ fn discover_core(
         jump_references: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        frame_starts,
+        code_sections: frame_starts
+            .then(|| image.elf_code_sections().unwrap_or_default())
+            .flatten(),
+        hotpatch_starts: policy.pe_i386_hotpatch_starts
+            && isa == InstructionSet::X86_32
+            && image.info.format == "pe",
         unwind_row_interiors: policy.elf_unwind_row_interiors
             && isa == InstructionSet::X86
             && image.info.format == "elf",
@@ -1080,11 +1134,23 @@ fn discover_core(
         plt_sections: Vec::new(),
         macho_unwind_rows: policy.macho_unwind_rows(),
         arm32_elf_core: policy.arm32_elf_core,
+        arm32_extra_loads: policy.arm32_extra_loads
+            && matches!(
+                image.info.format.as_str(),
+                "elf" | "raw_firmware" | crate::gba::FORMAT
+            ),
+        own_address_reads: policy.own_address_reads,
         arm32_literal_pools: policy.arm32_literal_pools
             && image.info.format == "raw_firmware"
-            && isa.arm_mode().is_some(),
+            && isa.arm_mode().is_some()
+            || image.info.format == crate::gba::FORMAT,
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
+        gba: image.info.format == crate::gba::FORMAT && isa.arm_mode().is_some(),
+        gba_code: Vec::new(),
+        gba_data: BTreeSet::new(),
+        gba_pointers: Vec::new(),
+        gba_scan: gba::Scan::new(limits.max_scan_bytes),
     };
     if state.unwind_row_interiors {
         state.plt_sections = image
@@ -1119,6 +1185,15 @@ fn discover_core(
     // Exception vectors of a raw 68000-family image, and the addresses its
     // user named: entries the processor (or the user) starts execution at.
     for &address in image.vector_entries() {
+        if let Some(mode) = image.arm32_core_mode(address) {
+            state.candidate_in_mode(
+                address,
+                CandidateConfidence::User,
+                CandidateEvidence::UserDefinition,
+                InstructionSet::Arm32(mode),
+            );
+            continue;
+        }
         if isa.is_aligned(address) && state.is_code_address(address) {
             state.candidate(
                 address,
@@ -1591,7 +1666,9 @@ fn discover_core(
         && (image.fileset_header_range().is_none() || state.candidates.is_empty())
     {
         for range in &ranges {
-            if !state.decoded.is_start(range.start) {
+            if !state.decoded.is_start(range.start)
+                && (policy.elf_header_starts || !elf_header::is_at(image, range.start))
+            {
                 state.candidate(
                     range.start,
                     CandidateConfidence::Speculative,
@@ -1666,6 +1743,10 @@ fn discover_core(
         }
     }
     state.traverse();
+    if limits.max_scan_bytes > 0 && !overlaps && state.frame_starts {
+        state.seed_stored_addresses();
+        state.traverse();
+    }
     // A raw Cortex-M image reaches some functions only through a computed call,
     // in neither a table nor a pool. Scan the gaps left after the walk for a
     // Thumb prologue that decodes cleanly to a return, and re-walk: each new
@@ -1693,6 +1774,18 @@ fn discover_core(
             if scanned >= budget {
                 break;
             }
+        }
+    }
+    if state.gba && !overlaps {
+        let (scanned, stopped) = state.discover_gba(&ranges);
+        discovery.scanned_bytes += scanned;
+        if stopped {
+            discovery
+                .limits_reached
+                .push(DiscoveryLimitReached::GapScanBytes);
+            discovery
+                .warnings
+                .push("the scan for functions in the ROM reached its byte limit".to_owned());
         }
     }
     if limits.max_scan_bytes > 0
@@ -2074,6 +2167,12 @@ struct Traversal<'a> {
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// [`DiscoveryPolicy::frame_starts`], for an image it applies to.
+    frame_starts: bool,
+    /// What the section table of such an image calls code, if it has one.
+    code_sections: Option<Vec<std::ops::Range<u64>>>,
+    /// [`DiscoveryPolicy::pe_i386_hotpatch_starts`], for a PE i386 image.
+    hotpatch_starts: bool,
     /// [`DiscoveryPolicy::elf_unwind_row_interiors`], for an x86-64 ELF
     /// image.
     unwind_row_interiors: bool,
@@ -2090,6 +2189,10 @@ struct Traversal<'a> {
     macho_unwind_rows: crate::macho_unwind::RowOrder,
     /// [`DiscoveryPolicy::arm32_elf_core`].
     arm32_elf_core: bool,
+    /// [`DiscoveryPolicy::arm32_extra_loads`], for an image it applies to.
+    arm32_extra_loads: bool,
+    /// [`DiscoveryPolicy::own_address_reads`].
+    own_address_reads: bool,
     arm32_literal_pools: bool,
     /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
     /// as (branch, target, mode of the code), in traversal order, for
@@ -2100,6 +2203,18 @@ struct Traversal<'a> {
     /// after it fell through a call (without a pop of LR since), whose own
     /// runs start the same way. A function seed is taken out.
     arm32_after_call: BTreeSet<u64>,
+    /// The image is a Game Boy Advance ROM (`gba`), whatever the policy.
+    gba: bool,
+    /// Of a GBA ROM, the bytes of the instruction decoded last.
+    gba_code: Vec<u8>,
+    /// Of a GBA ROM, halfwords that are data: literal pools and
+    /// jump tables of its code.
+    gba_data: BTreeSet<u64>,
+    /// Of a GBA ROM, `(load, slot, target)` of odd literal pool words that
+    /// name code: judged when the walk has read what surer evidence names.
+    gba_pointers: Vec<(u64, u64, u64)>,
+    /// Of a GBA ROM, what its scans may read and have learned.
+    gba_scan: gba::Scan,
 }
 
 impl Traversal<'_> {
@@ -2318,7 +2433,10 @@ impl Traversal<'_> {
             // discovery reads a direct branch after it as a tail call.
             let mut restored_link = false;
             let arm32_tail_calls =
-                self.arm32_elf_core && isa.arm_mode().is_some() && self.image.info.format == "elf";
+                self.arm32_elf_core && isa.arm_mode().is_some() && self.image.info.format == "elf"
+                    || self.gba;
+            let mut gba_registers = gba::PoolRegisters::default();
+            let run_start = cursor;
             // v134 ARM32 ELF discovery: this run fell through a call (or
             // starts where a run that had did branch to) and has not
             // popped LR since. A call may not return, and the bytes after
@@ -2344,6 +2462,9 @@ impl Traversal<'_> {
                         })
                     {
                         return Some(cursor);
+                    }
+                    if self.gba && cursor != run_start {
+                        self.gba_join(&mut gba_registers, isa, run_start, cursor, confidence);
                     }
                     break;
                 }
@@ -2430,6 +2551,18 @@ impl Traversal<'_> {
                     && let Some(pool) = literal_pool
                 {
                     self.seed_arm32_literal_pointer(cursor, pool);
+                }
+                if self.gba {
+                    flow = self.gba_step(
+                        &mut gba_registers,
+                        isa,
+                        run_start,
+                        cursor,
+                        literal_pool,
+                        instruction.direct_target(cursor),
+                        flow,
+                        confidence,
+                    );
                 }
                 let slot = instruction.has_delay_slot().then_some(next);
                 if let Some(slot) = slot {
@@ -2528,6 +2661,17 @@ impl Traversal<'_> {
                     flow
                 };
                 match discovery_flow {
+                    // The path goes on there, and no function starts there.
+                    FlowControl::Call
+                        if self.own_address_reads
+                            && direct_target.is_some_and(|target| {
+                                crate::analysis::only_reads_own_address(
+                                    self.image,
+                                    cursor,
+                                    instruction.len() as u64,
+                                    target,
+                                )
+                            }) => {}
                     FlowControl::Call => {
                         // An ELFv2 call to a local entry point starts the
                         // function at its global entry (inferred from the
@@ -2736,7 +2880,7 @@ impl Traversal<'_> {
         address: u64,
         isa: InstructionSet,
     ) -> Option<(u64, ArmMode, u64)> {
-        if !self.arm32_elf_core || self.image.info.format != "elf" {
+        if !self.gba && (!self.arm32_elf_core || self.image.info.format != "elf") {
             return None;
         }
         let mode = isa.arm_mode()?;
@@ -3112,13 +3256,16 @@ impl Traversal<'_> {
             return;
         }
         self.decode_read_bytes += WORD_BYTES;
-        let Ok(word) = self.image.read_mapped_bytes(slot, WORD_BYTES) else {
+        let pointer = if self.gba {
+            // Through the cache of what the ROM's scans read last.
+            self.gba_word(slot)
+        } else {
+            let word = self.image.read_mapped_bytes(slot, WORD_BYTES).ok();
+            word.and_then(|word| Some(u32::from_le_bytes(word.bytes.try_into().ok()?)))
+        };
+        let Some(pointer) = pointer else {
             return;
         };
-        let Ok(bytes) = word.bytes.as_slice().try_into() else {
-            return;
-        };
-        let pointer = u32::from_le_bytes(bytes);
         let target = u64::from(pointer & !1);
         if pointer == 0
             || !self.is_code_address(target)
@@ -3129,6 +3276,10 @@ impl Traversal<'_> {
         }
         let mode = if pointer & 1 != 0 {
             if !self.is_code_address(target + 1) || self.thumb_it_slots.contains(&target) {
+                return;
+            }
+            if self.gba {
+                self.gba_pointers.push((source, slot, target));
                 return;
             }
             ArmMode::Thumb
@@ -3183,11 +3334,25 @@ impl Traversal<'_> {
     fn seed_arm32_crossing_branches(&mut self) {
         let branches = std::mem::take(&mut self.arm32_branches);
         let starts: Vec<u64> = self.candidates.keys().copied().collect();
+        if self.gba {
+            self.gba_note_conditions(&branches);
+        }
         for (source, target, mode) in branches {
             if self.candidates.contains_key(&target) || !self.decoded.is_start(target) {
                 continue;
             }
-            let Some(section) = self.image.arm32_code_section(source) else {
+            let section = if self.gba {
+                // The mapped range the branch lies in: the ROM, or a copy.
+                self.image
+                    .info
+                    .segments
+                    .iter()
+                    .map(|segment| segment.address..segment.address + segment.file_size)
+                    .find(|range| range.contains(&source))
+            } else {
+                self.image.arm32_code_section(source)
+            };
+            let Some(section) = section else {
                 continue;
             };
             let after = starts.partition_point(|&start| start <= source);
@@ -3202,6 +3367,11 @@ impl Traversal<'_> {
                 .get(after)
                 .map_or(section.end, |&next| next.min(section.end));
             if (owner..end).contains(&target) {
+                continue;
+            }
+            if self.gba && self.gba_shared_tail(target, &starts) {
+                // Asked again when more starts are known.
+                self.arm32_branches.push((source, target, mode));
                 continue;
             }
             self.inferred_arm_candidate(target, mode, CandidateEvidence::TailJump { source });
@@ -3413,15 +3583,16 @@ impl Traversal<'_> {
         let end = offset + bytes_to_boundary.min(bytes[offset..].len() as u64) as usize;
         // v134 discovery of an ARM32 ELF decodes A32 as the current analysis
         // does (`DecodeProfile::System`).
-        let profile = if self.arm32_elf_core && self.image.info.format == "elf" {
+        let profile = if self.arm32_elf_core && self.image.info.format == "elf" || self.gba {
             crate::arm32::DecodeProfile::System
         } else {
             crate::arm32::DecodeProfile::Parallel
         };
-        let instruction =
-            InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile)
-                .with_arm64e_x1(self.image.uses_arm64e_x1_decoder())
-                .decode();
+        let mut decoder =
+            InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile);
+        decoder.set_arm64e_x1(self.image.uses_arm64e_x1_decoder());
+        decoder.set_arm32_extra_loads(self.arm32_extra_loads);
+        let instruction = decoder.decode();
         let mut flow = instruction.flow();
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
             if thumb_it.slot_at(address).is_some() && instruction.len() == 4 {
@@ -3440,6 +3611,16 @@ impl Traversal<'_> {
                 }
             }
         }
+        let flow = flow.or_else(|| {
+            (self.gba
+                && isa.arm_mode() == Some(crate::arm32::ArmMode::Arm)
+                && crate::gba::is_conditional_swi(&bytes[offset..offset + instruction.len()]))
+            .then_some(FlowControl::Next)
+        });
+        let flow = flow.or_else(|| {
+            let mode = isa.arm_mode().filter(|_| self.gba)?;
+            crate::gba_flow::missing_flow(mode, &bytes[offset..offset + instruction.len()])
+        });
         let Some(flow) = flow else {
             let warning = if instruction.unknown_flow() {
                 "reachable instruction has unsupported control flow"
@@ -3450,6 +3631,31 @@ impl Traversal<'_> {
             return None;
         };
         // Use the accepted instruction's bytes in the decode window.
+        let mut flow = flow;
+        if self.gba {
+            let code = &bytes[offset..offset + instruction.len()];
+            let mode = isa.arm_mode().unwrap_or(crate::arm32::ArmMode::Thumb);
+            if !crate::gba_flow::on_arm7tdmi(mode, code) {
+                self.warnings
+                    .insert("reachable instruction does not exist on the ARM7TDMI");
+                return None;
+            }
+            // The BIOS returns to the next instruction, but for a reset
+            // that always runs, after which nothing does.
+            let (bios_call, always) = match *code {
+                [_, high] => (high == 0xdf, true),
+                [.., high] => (high & 0x0f == 0x0f, high >> 4 == 14),
+                [] => (false, false),
+            };
+            if bios_call && flow == FlowControl::Exception {
+                flow = if always && crate::gba::is_reset(code) {
+                    FlowControl::Return
+                } else {
+                    FlowControl::Next
+                };
+            }
+            self.gba_code = code.to_vec();
+        }
         let literal_pool = if self.arm32_literal_pools {
             isa.arm_mode().and_then(|mode| {
                 crate::quick_refs::arm32_literal_pool(
@@ -3936,9 +4142,31 @@ impl Traversal<'_> {
         (!header).then_some(start)
     }
 
+    /// Whether five equal filler bytes stand in front of `address`, the room
+    /// for a long jump in front of a hot-patchable function. An assembler
+    /// also writes `mov edi, edi` as two bytes of alignment, right behind
+    /// the code before an aligned function.
+    fn follows_patch_room(&self, address: u64) -> bool {
+        let mut room = [0; 5];
+        address
+            .checked_sub(room.len() as u64)
+            .and_then(|start| self.image.read_code_into(start, &mut room).ok())
+            .is_some_and(|bytes| {
+                [[0xcc; 5], [0x90; 5], [0; 5]]
+                    .iter()
+                    .any(|fill| bytes == fill)
+            })
+    }
+
     fn scan(&mut self, gaps: &[ExecutableRange], plt_got: Option<u64>) -> usize {
+        if self.frame_starts {
+            return self.scan_frame_starts(gaps);
+        }
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
+            // `mov edi, edi; push ebp; mov ebp, esp` has five bytes, one more
+            // than the longest pattern of the other policies.
+            InstructionSet::X86_32 if self.hotpatch_starts => 4,
             InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => 3,
             InstructionSet::Aarch64 => 15,
             InstructionSet::Arm32(_)
@@ -3968,6 +4196,8 @@ impl Traversal<'_> {
         };
         for gap in gaps {
             let mut cursor = gap.start;
+            // The address behind the ENDBR or `mov edi, edi` that opens a
+            // function: a prologue there is not another one.
             let mut last_endbr = None;
             let mut last_frame = None;
             // Consecutive INT3 padding bytes seen just before the cursor.
@@ -4127,10 +4357,16 @@ impl Traversal<'_> {
                                 || suffix.starts_with(&[0x55, 0x48, 0x8b, 0xec]),
                         )
                     };
+                    let hotpatch = self.hotpatch_starts
+                        && (suffix.starts_with(&[0x8b, 0xff, 0x55, 0x8b, 0xec])
+                            || suffix.starts_with(&[0x8b, 0xff, 0x55, 0x89, 0xe5]))
+                        && (address % 16 != 14 || self.follows_patch_room(address));
                     if endbr {
                         last_endbr = address.checked_add(4);
+                    } else if hotpatch {
+                        last_endbr = address.checked_add(2);
                     }
-                    if endbr || (frame && last_endbr != Some(address)) {
+                    if endbr || hotpatch || (frame && last_endbr != Some(address)) {
                         if self.unwind_row_interiors
                             && let Some(row) = self.inside_unwind_row(address, plt_got)
                         {
@@ -4688,11 +4924,15 @@ impl CodeChunks {
 
 #[cfg(test)]
 #[path = "discovery/padding_tests.rs"]
-mod padding_tests;
+pub(crate) mod padding_tests;
 
 #[cfg(test)]
 #[path = "discovery/pe_any_size_tests.rs"]
 mod pe_any_size_tests;
+
+#[cfg(test)]
+#[path = "discovery/frame_starts_tests.rs"]
+pub(crate) mod frame_starts_tests;
 
 #[cfg(test)]
 #[path = "discovery/unwind_row_tests.rs"]
@@ -5815,6 +6055,7 @@ mod tests {
             }],
             entries: Vec::new(),
             abi: None,
+            platform: None,
         };
         let image = Image::open_raw_firmware(&path, &view).unwrap();
         fs::remove_file(&path).unwrap();
@@ -6097,6 +6338,7 @@ mod tests {
             }],
             entries: Vec::new(),
             abi: None,
+            platform: None,
         };
         let image = Image::open_raw_firmware(&path, &view).unwrap();
         fs::remove_file(&path).unwrap();

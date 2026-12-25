@@ -53,7 +53,7 @@ pub(crate) fn forget_void_results(
         })
         .map(|(id, callee)| (*id, callee))
         .collect();
-    if candidates.is_empty() {
+    if candidates.is_empty() || !is_handed_on(function, &candidates) {
         return Vec::new();
     }
     let users = Users::new(function);
@@ -168,7 +168,11 @@ pub(crate) fn void_return(
     summary: &FunctionSummary,
     exits: &VoidExits,
 ) -> Option<VoidReturn> {
-    if !matches!(summary.returns, Returns::Value | Returns::Sometimes) {
+    // The code of what it ends in says more than a declaration read from a
+    // text without the result.
+    if !matches!(summary.returns, Returns::Value | Returns::Sometimes)
+        || function.float_tail.is_some()
+    {
         return None;
     }
     let mut via: Vec<VoidCallee> = Vec::new();
@@ -213,19 +217,35 @@ pub(crate) fn void_return(
     })
 }
 
-/// The values that read each value, in block order: one list for the whole
-/// function instead of a list per value read.
-struct Users {
+/// Whether a return lists one of `candidates` or a join takes one: without
+/// either no return can show it.
+fn is_handed_on(function: &Function, candidates: &[(ValueId, &VoidCallee)]) -> bool {
+    let known = |value: ValueId| candidates.iter().any(|&(id, _)| id == value);
+    function.blocks.iter().any(|block| {
+        let returned = match &block.term {
+            Terminator::Return { values, .. } => values.iter().any(|&(_, value)| known(value)),
+            _ => false,
+        };
+        returned
+            || block.phis.iter().any(|&phi| match &function.value(phi).op {
+                Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| known(input)),
+                _ => false,
+            })
+    })
+}
+
+/// What reads each value: one list for the whole function instead of a list per
+/// value read.
+pub(super) struct Users {
     /// Where the users of value `v` start in `list`; `v + 1` ends them.
     starts: Vec<u32>,
-    list: Vec<ValueId>,
+    list: Vec<u32>,
 }
 
 impl Users {
-    fn new(function: &Function) -> Self {
-        let count = function.values.len();
-        let mut starts = vec![0u32; count + 1];
-        let each_use = |visit: &mut dyn FnMut(ValueId, ValueId)| {
+    /// The values that read each value, in block order.
+    pub(super) fn new(function: &Function) -> Self {
+        Self::index(function.values.len(), |visit| {
             for block in &function.blocks {
                 for &id in block.phis.iter().chain(&block.body) {
                     function
@@ -234,7 +254,31 @@ impl Users {
                         .for_each_operand(|operand| visit(operand, id));
                 }
             }
-        };
+        })
+    }
+
+    /// The blocks whose end reads each value, in order and each once.
+    pub(super) fn ends(function: &Function) -> Self {
+        let count = function.values.len();
+        Self::index(count, |visit| {
+            // The last block that was listed for each value, plus one.
+            let mut listed = vec![0u32; count];
+            for (at, block) in (0u32..).zip(&function.blocks) {
+                block.term.for_each_operand(|operand| {
+                    if let Some(last) = listed.get_mut(operand as usize)
+                        && std::mem::replace(last, at + 1) != at + 1
+                    {
+                        visit(operand, at);
+                    }
+                });
+            }
+        })
+    }
+
+    /// `each_use` gives every value below `count` with every user of it, the
+    /// same ones in the same order each time.
+    fn index(count: usize, each_use: impl Fn(&mut dyn FnMut(ValueId, u32))) -> Self {
+        let mut starts = vec![0u32; count + 1];
         each_use(&mut |operand, _| {
             if let Some(slot) = starts.get_mut(operand as usize + 1) {
                 *slot += 1;
@@ -255,7 +299,7 @@ impl Users {
         Self { starts, list }
     }
 
-    fn of(&self, value: ValueId) -> &[ValueId] {
+    pub(super) fn of(&self, value: ValueId) -> &[u32] {
         let value = value as usize;
         match (self.starts.get(value), self.starts.get(value + 1)) {
             (Some(&start), Some(&end)) => &self.list[start as usize..end as usize],

@@ -123,6 +123,17 @@ impl Compared {
             .collect()
     }
 
+    /// The rows that are partial, for a message.
+    fn partial(&self) -> String {
+        self.rows
+            .iter()
+            .filter(|(_, sweep, _)| sweep.status == "partial")
+            .map(|(address, sweep, _)| {
+                format!("{address}\n{}\n", sweep.text.as_deref().unwrap_or_default())
+            })
+            .collect()
+    }
+
     fn statuses(&self) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();
         for (_, sweep, _) in &self.rows {
@@ -287,7 +298,8 @@ fn macho_arm64_sweep_rows_equal_one_function_answers() {
         assert_eq!(
             compared.statuses().get("partial").copied().unwrap_or(0),
             partial,
-            "{fixture}"
+            "{fixture}\n{}",
+            compared.partial()
         );
     }
 }
@@ -321,14 +333,73 @@ fn raw_arm32_sweep_rows_equal_one_function_answers() {
     );
 }
 
+/// New raw AArch64 sweeps plan v212: the dispatcher, the layers and the
+/// analysis of a one-function command. The image is written here: an entry
+/// that calls a function with one shared return, one with two returns, and
+/// one that hands its argument back behind a call.
+#[test]
+fn raw_aarch64_sweep_rows_equal_one_function_answers() {
+    let store = Store::new("raw-a64");
+    let words = [
+        // entry: stp x29, x30, [sp, #-16]!; bl shared; bl two; bl back;
+        // ldp x29, x30, [sp], #16; ret
+        0xa9bf_7bfd_u32,
+        0x9400_0005,
+        0x9400_0007,
+        0x9400_000a,
+        0xa8c1_7bfd,
+        0xd65f_03c0,
+        // shared: cbz x0, 1f; ldr x0, [x0]; 1: ret
+        0xb400_0040,
+        0xf940_0000,
+        0xd65f_03c0,
+        // two: cbz x0, 1f; ldr x0, [x0]; ret; 1: ret
+        0xb400_0060,
+        0xf940_0000,
+        0xd65f_03c0,
+        0xd65f_03c0,
+        // back: stp x19, x30, [sp, #-16]!; mov x19, x0; bl shared;
+        // mov x0, x19; ldp x19, x30, [sp], #16; ret
+        0xa9bf_7bf3,
+        0xaa00_03f3,
+        0x97ff_fff7,
+        0xaa13_03e0,
+        0xa8c1_7bf3,
+        0xd65f_03c0,
+    ];
+    let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    bytes.resize(0x1000, 0);
+    let path = store.root.join("code.bin");
+    fs::write(&path, bytes).unwrap();
+    let selected = store.run(&[
+        "firmware",
+        "select",
+        path.to_str().unwrap(),
+        "--arch",
+        "aarch64",
+        "--base",
+        "0x10000",
+    ]);
+    assert!(selected["binary_id"].is_string(), "{selected}");
+    let compared = compare(&store, selected["binary_id"].as_str().unwrap());
+    assert!(compared.profile.ends_with("+image-sweep-v212"));
+    assert_eq!(compared.rows.len(), 4);
+    for (address, row, _) in &compared.rows[1..] {
+        let text = row.text.as_deref().unwrap();
+        assert!(!text.contains("return;"), "{address}: {text}");
+    }
+    assert_same("raw aarch64", &compared);
+}
+
 /// New sweeps of PE AArch64 images and AArch64 COFF objects plan v204:
 /// the row-83 dispatcher and the status layer over the key of v121, so a
 /// function that leaves a `double` in `v0` is `partial` in the sweep as it
-/// is for a one-function command.
+/// is for a one-function command. The entry function of `ta64.exe` passes
+/// one there, which its call shows.
 #[test]
 fn pe_aarch64_sweep_rows_equal_one_function_answers() {
     for (fixture, rows, partial) in [
-        ("types/pdb/ta64.exe", 4, 2),
+        ("types/pdb/ta64.exe", 4, 1),
         ("relocatable/demo-msvc-arm64.obj", 10, 1),
     ] {
         let store = Store::new("pe-a64");
@@ -340,7 +411,8 @@ fn pe_aarch64_sweep_rows_equal_one_function_answers() {
         assert_eq!(
             compared.statuses().get("partial").copied().unwrap_or(0),
             partial,
-            "{fixture}"
+            "{fixture}\n{}",
+            compared.partial()
         );
     }
 }
@@ -398,6 +470,29 @@ fn m68k_sweep_rows_equal_one_function_answers() {
     assert_same("m68k/rom.bin", &compared);
 }
 
+/// PlayStation Vita modules (v210): the image derived from the module, whose
+/// readers do not share one capture of the input. Each round is a new store,
+/// because a row that depended on the order of the workers showed in some.
+#[test]
+fn vita_module_rows_match_one_function_commands() {
+    for fixture in ["vita/module.velf", "vita/module.self", "vita/exec.velf"] {
+        let mut first = None;
+        for _ in 0..4 {
+            let store = Store::new("vita");
+            let id = import(&store, fixture);
+            let compared = compare(&store, &id);
+            assert!(compared.profile.ends_with("+image-sweep-v210"), "{fixture}");
+            assert_same(fixture, &compared);
+            let rows = format!("{:?}", compared.statuses());
+            assert_eq!(
+                *first.get_or_insert_with(|| rows.clone()),
+                rows,
+                "{fixture}"
+            );
+        }
+    }
+}
+
 /// The same comparison over one fixture of each other format the tests
 /// cover. A format listed with `false` still differs somewhere (its sweep
 /// plans an earlier dispatcher than a one-function command uses); the
@@ -445,5 +540,11 @@ const GUARDED: &[(&str, bool)] = &[
     ("float_calls/saves_win.dll", true),
     ("float_calls/floats.so", true),
     ("types/pdb/t32.exe", true),
+    // Floating-point arguments of AArch64 and hard-float ARM32 calls.
+    ("arm_float_arguments/a64-O2.elf", true),
+    ("arm_float_arguments/a32-O2.elf", true),
+    ("arm_float_arguments/t32-O0.elf", true),
+    ("arm_float_arguments/apple-O2.dylib", true),
+    ("arm_float_arguments/windows-O2.dll", true),
     // No format with a code fixture is known to differ.
 ];

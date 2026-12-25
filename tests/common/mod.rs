@@ -23,6 +23,9 @@
 
 pub mod checks;
 pub mod corpus;
+mod cpu_clock;
+
+pub use cpu_clock::{cpu_since, thread_cpu_time};
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -608,6 +611,9 @@ pub struct Stats {
     pub accepted: u64,
     pub rejected: u64,
     pub slowest: Duration,
+    /// The most CPU time any input took on the worker thread, when the
+    /// system reports it. Not always that of the slowest input.
+    pub slowest_cpu: Option<Duration>,
 }
 
 struct Progress {
@@ -754,11 +760,14 @@ where
                 }
                 let started = Instant::now();
                 WINDOW_LARGEST.store(0, Ordering::Relaxed);
+                let cpu_before = thread_cpu_time();
                 let verdict = guarded(|| check(bytes));
+                let cpu = cpu_since(cpu_before);
                 let elapsed = started.elapsed();
                 let largest = WINDOW_LARGEST.load(Ordering::Relaxed);
                 stats.inputs += 1;
                 stats.slowest = stats.slowest.max(elapsed);
+                stats.slowest_cpu = stats.slowest_cpu.max(cpu);
                 let problem = match verdict {
                     Ok(Ok(Outcome::Accepted)) => {
                         stats.accepted += 1;
@@ -773,7 +782,13 @@ where
                 };
                 let problem = problem.or_else(|| {
                     (elapsed > bound).then(|| {
-                        format!("input took {elapsed:?}, above the {bound:?} per-input bound")
+                        let cpu = cpu.map_or_else(
+                            || "thread CPU unknown".to_owned(),
+                            |cpu| format!("thread CPU {cpu:?}"),
+                        );
+                        format!(
+                            "input took {elapsed:?} ({cpu}), above the {bound:?} per-input bound"
+                        )
                     })
                 });
                 let problem = problem.or_else(|| {
@@ -939,11 +954,14 @@ fn record(name: &str, stats: &Stats, failures: usize) {
         },
     );
     let line = format!(
-        "hostile target={name} inputs={} accepted={} rejected={} slowest_ms={} process_peak_mib={peak} {heap} defects={failures} seed={:#x} scale={}",
+        "hostile target={name} inputs={} accepted={} rejected={} slowest_ms={} slowest_cpu_ms={} process_peak_mib={peak} {heap} defects={failures} seed={:#x} scale={}",
         stats.inputs,
         stats.accepted,
         stats.rejected,
         stats.slowest.as_millis(),
+        stats
+            .slowest_cpu
+            .map_or_else(|| "unknown".to_owned(), |cpu| cpu.as_millis().to_string()),
         base_seed(),
         scale(),
     );

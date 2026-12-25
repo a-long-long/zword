@@ -639,7 +639,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         });
     let (module, exports) = handler_exports(image, &reader, export_directory, exports);
     // An image without an import directory names no handler by import.
-    let no_imports = crate::pe_metadata::PeImportIndex::new();
+    let no_imports = PeImportIndex::default();
     let imports = match imports {
         Ok(Some(imports)) => Some(imports),
         Ok(None) => Some(&no_imports),

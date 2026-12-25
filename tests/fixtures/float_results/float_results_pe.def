@@ -1,0 +1,6 @@
+LIBRARY support.dll
+EXPORTS
+    fail
+    convert
+    __stack_chk_fail
+    __stack_chk_guard DATA

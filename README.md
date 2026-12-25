@@ -38,7 +38,7 @@ The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an 
 
 **🔍 Answers you can trust.** Every answer says what was read directly from the file and what was inferred. Each function carries an explicit `complete` or `partial` status, and pseudocode cites the original instructions. On every gate run, more than 300 decompiled functions are recompiled and executed against the original binaries.
 
-**📖 Pseudocode people actually read.** Measured function by function against Ghidra 12.2, Zword's output wins **66 to 17**, with 21 ties. It has 15% fewer `goto`s, 83% fewer unknown values and no `DAT_` placeholder names. It names imports, strings and globals, prints recovered struct definitions, and infers `void` returns.
+**📖 Pseudocode people actually read.** Measured function by function against Ghidra 12.2, Zword's output wins **63 to 17**, with 24 ties. It has 15% fewer `goto`s, 84% fewer unknown values and no `DAT_` placeholder names. It names imports, strings and globals, prints recovered struct definitions, and infers `void` returns.
 
 **📦 Goes where the code lives.** Zword works inside IPSWs, kernelcaches, dyld shared caches, APKs, IPAs, disk images and console packages. It keeps each piece's original coordinates, so every answer points back to the exact bytes.
 
@@ -49,71 +49,71 @@ The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an 
 ### Accuracy: highest DecBench Union score among traditional decompilers
 
 <p align="center">
-  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores with Zword 0.2.4 scored from C alone. Sample set — Zword 38.4%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%. Unoptimized — Zword 60.0%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%. Optimized — Zword 41.1%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%." width="900">
+  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores with Zword 0.2.5 scored from C alone. Sample set — Zword 38.4%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%. Unoptimized — Zword 60.4%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%. Optimized — Zword 41.4%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%." width="900">
 </p>
 
 [DecBench](https://decbench.com) compares decompiled functions with their known source. It checks control flow, variable types against debug information, and whether the C recompiles to the same bytes. A function counts toward the **Union** score if it matches perfectly on at least one of those checks.
 
-Zword 0.2.4 has the highest Union score on all three sets among the six traditional decompilers compared. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code, Zword scored **60.0%** against IDA Pro's 49.1% and Ghidra's 37.5%. Other entries, AI agents among them, score higher where DecBench ran them: up to 62.4% on the sample set and 72.1% on optimized code.
+Zword 0.2.5 has the highest Union score on all three sets among the six traditional decompilers compared. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code, Zword scored **60.4%** against IDA Pro's 49.1% and Ghidra's 37.5%. Other entries, AI agents among them, score higher where DecBench ran them: up to 62.4% on the sample set and 72.1% on optimized code.
 
-We compared Zword 0.2.3 and 0.2.4 using only their stored C output. Union scores rose from 38.0% to **38.4%** on the 250-function sample, from 58.8% to **60.0%** on 34,260 eligible unoptimized functions and from 40.7% to **41.1%** on 35,173 eligible optimized functions.
+We compared Zword 0.2.4 and 0.2.5 using only their stored C output. Union scores rose from 60.0% to **60.4%** on 34,260 eligible unoptimized functions and from 41.1% to **41.4%** on 35,173 eligible optimized functions, and stayed at **38.4%** on the 250-function sample. Exact type matches fell slightly, from 3,981 to 3,974 on unoptimized code and from 2,116 to 2,112 on optimized code; the results page says why.
 
-This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, on Type for the sample set and on Byte for optimized code, and shares the Byte lead on the sample set with angr. angr leads on Type and Byte for unoptimized code, and Binary Ninja on Type for optimized code. See the [full tables and method](benchmarks/results/decbench-0.2.4/README.md).
+This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, on Type for the sample set and on Byte for optimized code, and shares the Byte lead on the sample set with angr. angr leads on Type and Byte for unoptimized code, and Binary Ninja on Type for optimized code. See the [full tables and method](benchmarks/results/decbench-0.2.5/README.md).
 
 *Corrected 14 December 2026: the 0.2.2 scores first published here were up to 3.6 points too high (40.8%, 60.9% and 41.8%). The other tools' published scores were made with DecBench's September and October 2026 scoring rules; Zword had been scored with newer ones, which count `while (true)` as `for (;;)` and leave inlined callees' variables out of the type check. All tools are now compared under the same rules; no ranking among the six changed.*
 
 ### Speed: decompiling every function
 
 <p align="center">
-  <img src="docs/assets/zword-vs-ghidra.png" alt="Zword 0.2.2 vs Kuna 1.1017, Borer 0.3 and Ghidra 12.2, decompiling every function in eight binaries: Zword is 42 times faster than Ghidra and 5.3 times faster than Borer, with 41 times less CPU time and 44 times less memory than Ghidra and 4.7 times less memory than Borer; 1,203 of 1,600 of Zword's decompiled functions run correctly, against 988 for Ghidra, 922 for Borer and 779 for Kuna" width="900">
+  <img src="docs/assets/zword-vs-ghidra.png" alt="Zword 0.2.5 vs Kuna 1.1017, Borer 0.3 and Ghidra 12.2, decompiling every function in eight binaries: Zword is 39 times faster than Ghidra and 5.2 times faster than Borer, with 42 times less CPU time and 36 times less memory than Ghidra and 3.9 times less memory than Borer; 1,229 of 1,600 of Zword's decompiled functions run correctly, against 988 for Ghidra, 922 for Borer and 779 for Kuna" width="900">
 </p>
 
-The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword 0.2.2 finished all of them in **56 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**, Kuna 1.1017 **62 minutes** and Borer 0.3 **4.9 minutes**. That makes Zword **42 times faster than Ghidra**, with 41 times less CPU time and 44 times less memory. Zword never needed more than 69 MiB of memory; Ghidra peaked at 5.0 GiB. Every tool ran on the same machine, sandboxed and pinned to one CPU core. Zword and Borer were measured on 13 December 2026 with the [profile-guided 0.2.2 build `3ca0b8743`](benchmarks/results/whole-binary-0.2.2/README.md). Ghidra was measured with the same harness on 9 December and Kuna on 10 December, when the machine was busier; neither was rerun ([their tables](benchmarks/results/kuna-compare-0.2.1/README.md)).
+The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword 0.2.5 finished all of them in **60 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**, Kuna 1.1017 **62 minutes** and Borer 0.3 **5.2 minutes**. That makes Zword **39 times faster than Ghidra**, with 42 times less CPU time and 36 times less memory. Zword never needed more than 83 MiB of memory; Ghidra peaked at 5.0 GiB. Every tool ran on the same machine, sandboxed and pinned to one CPU core. Zword and Borer were measured on 26 December 2026 with the [profile-guided 0.2.5 build `674ace3f9`](benchmarks/results/whole-binary-0.2.5/README.md). Ghidra was measured with the same harness on 9 December and Kuna on 10 December, when the machine was busier; neither was rerun ([their tables](benchmarks/results/kuna-compare-0.2.1/README.md)).
 
-When decompiled functions are recompiled and run against the original machine code, **1,203 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 9.6 to 31 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured (Zword 0.2.1 took 78 seconds that day and 61.7 seconds on 13 December), so part of the gap to Kuna comes from the day.
+When decompiled functions are recompiled and run against the original machine code, **1,229 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 7.7 to 30 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured, so part of the gap to Kuna comes from the day.
 
-The released 0.2.1 CLI took **61.7 seconds** in the same session as the 0.2.2 run (**55.65 seconds**). Median wall time, CPU time and peak memory fell on every binary. The November 2026 launch build `3a7c67b8` took 61 seconds and was 39 times faster than Ghidra ([benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md)). The chart shows 0.2.2. Measured in one session on 21 December, 0.2.4 used 6.8% less wall time and 7.5% less CPU time than 0.2.3, with 4.1% less summed peak memory ([0.2.4 results](benchmarks/results/whole-binary-0.2.4/README.md)); 0.2.3 had used 1.8% less wall time than 0.2.2 on 15 December ([0.2.3 results](benchmarks/results/whole-binary-0.2.3/README.md)).
+0.2.5 is slower than 0.2.4, which took **54.9 seconds** in the same session: it reads the body of each called function to show the right arguments and results. That costs 10% more time and 28% more memory. The results of earlier releases are in their own folders ([0.2.4](benchmarks/results/whole-binary-0.2.4/README.md), [0.2.3](benchmarks/results/whole-binary-0.2.3/README.md), [0.2.2](benchmarks/results/whole-binary-0.2.2/README.md)).
 
 The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword 0.1.0 took 0.4 to 20 seconds on the same binaries, measured on 26 November 2026 ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
 
 ### What this changes in a real engagement
 
-- **Triage a whole target before your coffee cools.** shell32.dll has 34,000 functions. Zword decompiles all of them in 19 seconds; Ghidra takes 11 minutes. Your first look at a new firmware image, app or malware family starts with every function already readable.
+- **Triage a whole target before your coffee cools.** shell32.dll has 34,000 functions. Zword decompiles all of them in 20 seconds; Ghidra takes 11 minutes. Your first look at a new firmware image, app or malware family starts with every function already readable.
 - **Answers while you're still thinking.** Zword answers its first question on a fresh binary in about a tenth of a second, with no project to create and no auto-analysis to wait for. An agent can ask hundreds of questions in the time a GUI tool spends loading.
-- **Run it anywhere, many at once.** At about 60 MB a binary, a laptop runs dozens of analyses side by side, and a standard CI runner can check every build. Ghidra needs gigabytes for each one: it peaked at 5.0 GiB in our eight-binary run.
+- **Run it anywhere, many at once.** At 30 to 85 MB a binary, a laptop runs dozens of analyses side by side, and a standard CI runner can check every build. Ghidra needs gigabytes for each one: it peaked at 5.0 GiB in our eight-binary run.
 - **Diff every release, not just the big ones.** Re-decompiling a new version takes seconds, so patch diffing and regression hunting can cover every build.
-- **Lower bills at scale.** 41 times less CPU time means 41 times fewer machine-hours when you sweep thousands of samples in the cloud.
+- **Lower bills at scale.** 42 times less CPU time means 42 times fewer machine-hours when you sweep thousands of samples in the cloud.
 
 **Pseudocode readability against Ghidra 12.2.** The test set is 105 functions from five real binaries: GNU tar, Python 3.12, notepad.exe, ntdll.dll and an Apple arm64 Mach-O. Each function is scored on lines, `goto`s, casts, untyped declarations, raw addresses and unknown values.
 
 | | Zword | Ghidra 12.2 |
 | --- | ---: | ---: |
-| **Functions won** | **66** | 17 |
-| Ties | 21 | 21 |
+| **Functions won** | **63** | 17 |
+| Ties | 24 | 24 |
 | `goto` statements | **121** | 142 |
 | Labels | **42** | 100 |
-| Unknown values | **17** | 102 |
+| Unknown values | **16** | 102 |
 | `DAT_` placeholder names | **0** | 248 |
-| Total nesting depth | **171** | 244 |
+| Total nesting depth | **170** | 244 |
 | Median function length (lines) | **15** | 21.5 |
 
-**Whole-binary decompilation.** Every function, one command, timed end to end:
+**Whole-binary decompilation.** Every function of the same five binaries, timed end to end on one CPU core:
 
 | Binary | Functions | Time | Failed |
 | --- | ---: | ---: | ---: |
-| GNU tar (ELF x64) | 1,038 | 0.98 s | 0 |
-| notepad.exe (PE x64) | 522 | 0.51 s | 0 |
-| ntdll.dll (PE x64) | 6,351 | 4.85 s | 0 |
-| Python 3.12 (ELF x64, stripped) | 12,247 | 8.96 s | 0 |
-| Apple Mach-O (arm64) | 13,905 | 7.53 s | 0 |
+| GNU tar (ELF x64) | 1,038 | 1.18 s | 0 |
+| notepad.exe (PE x64) | 522 | 0.48 s | 0 |
+| ntdll.dll (PE x64) | 6,351 | 6.48 s | 0 |
+| Python 3.12 (ELF x64, stripped) | 12,247 | 13.59 s | 0 |
+| Apple Mach-O (arm64) | 13,905 | 11.93 s | 0 |
 
-**Checked by execution.** On every gate run, decompiled functions from tar and notepad are recompiled and run against the original binaries: 339 of them pass.
+**Checked by execution.** On every gate run, decompiled functions from tar and notepad are recompiled and run against the original binaries: 338 of them pass.
 
-These numbers come from the 0.2.4 release build (commit `1ba4e3e21`, profile-guided; zword-mcp SHA-256 `44d6b277a9761d25`), measured on 21 December 2026 on Linux with 32 CPUs. Each binary was swept on a fresh store, all five at once, and its time is that sweep's own. The run is recorded in [baseline-1ba4e3e21-m4.json](benchmarks/scorecard/baseline-1ba4e3e21-m4.json). Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md). The evidence and corpus policy for published comparisons is in [Benchmarks](benchmarks/README.md).
+The readability numbers and the 338 executed functions come from the 0.2.5 release build (commit `674ace3f9`, profile-guided; zword-mcp SHA-256 `af1eaf8dadebceaa`), measured on 25 December 2026 and recorded in [baseline-674ace3f9-m4.json](benchmarks/scorecard/baseline-674ace3f9-m4.json). That run was on Linux with 32 CPUs. The whole-binary times are the medians of the [same build's speed measurement](benchmarks/results/whole-binary-0.2.5/README.md) on 26 December 2026. Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md). The evidence and corpus policy for published comparisons is in [Benchmarks](benchmarks/README.md).
 
 ## Quick start
 
-**Download a prebuilt engine package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
+**Download a prebuilt engine package.** There is one archive each for Linux and Windows on x86-64 and ARM64, and for macOS on Apple silicon, with `zword`, `zword-mcp` and the guides inside. On an Intel Mac, [build from source](docs/install.md#macos). [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
 
 ```sh
 zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor, Pi, OpenCode and Antigravity
@@ -135,15 +135,15 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.3 or earlier again](docs/release-0.2.4.md#upgrading-a-store) to use them with 0.2.4.
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.4 or earlier again](docs/release-0.2.5.md#upgrading-a-store) to use them with 0.2.5.
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Desktop preview
 
-`zword-gui` is an optional desktop client for `zword-mcp` 0.2.4. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
+`zword-gui` is an optional desktop client for `zword-mcp` 0.2.5. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
 
-**Windows.** Download the desktop preview and matching engine archive from the 0.2.4 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the desktop preview and matching engine archive from the 0.2.5 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Install the [build prerequisites](docs/install.md#desktop-preview), then build both executables from the source root.
 
@@ -238,18 +238,18 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 | Area | Supported |
 | --- | --- |
 | **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; 16-bit NE (Windows 3.x and OS/2 1.x); Mach-O thin, universal and fileset |
-| **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa, Motorola 68000 ([first milestone](docs/m68k.md)) |
+| **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC (including the Wii U's Espresso), MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa, Motorola 68000 ([first milestone](docs/m68k.md)) |
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |
-| **Consoles** | PS1, PS2 and PS3 executables, original Xbox XBE, and PlayStation 1–5 disc and package formats |
+| **Consoles** | PS1, PS2 and PS3 executables, Wii U RPX and RPL ([limits](docs/wiiu.md)), [PlayStation Vita](docs/playstation-vita.md) modules (unencrypted SELF and SCE ELF), original Xbox XBE, PlayStation 1–5 disc and package formats, and [Game Boy Advance ROMs](docs/gba.md) |
 | **Analysis** | Whole-binary function discovery; typed C pseudocode with recovered structs, arrays, switches and loops; cross-references; callers and callees; strings and their users; imports and exports; C++ classes and vtables; Go runtime tables; MSVC, Itanium, Rust and Swift demangling |
 
 [Apple platform](docs/apple-platform.md) · [Kernelcache](docs/kernelcache.md) · [dyld shared cache](docs/dyld-shared-cache.md) · [Objective-C and Swift](docs/objc-swift-metadata.md)
 
 ## Documentation
 
-[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [16-bit NE](docs/ne-16bit.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [16-bit NE](docs/ne-16bit.md) · [Game Boy Advance](docs/gba.md) · [Wii U](docs/wiiu.md) · [PlayStation Vita](docs/playstation-vita.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 

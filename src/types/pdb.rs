@@ -23,8 +23,8 @@ const MAX_DIRECTORY_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_ALIASES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, PublicFunction, Signature, Ty,
-    TypeDef, Variable,
+    MAX_ALIASES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, NO_FUNCTION_TYPE, PublicFunction,
+    Signature, THIS, Ty, TypeDef, Variable,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -203,6 +203,10 @@ const S_REGREL32: u16 = 0x1111;
 const S_GMANPROC: u16 = 0x112a;
 const S_LMANPROC: u16 = 0x112b;
 const S_SEPCODE: u16 = 0x1132;
+const S_COMPILE2: u16 = 0x1116;
+const S_COMPILE3: u16 = 0x113c;
+/// The language byte of those two for rustc.
+const CV_CFL_RUST: u8 = 0x15;
 const S_LOCAL: u16 = 0x113e;
 const S_DEFRANGE_FIRST: u16 = 0x113f;
 const S_DEFRANGE_REGISTER: u16 = 0x1141;
@@ -1051,8 +1055,17 @@ fn anon_name(kind: DefKind, idx: u32) -> String {
     format!("__anon_{}_{idx:x}", kind.keyword())
 }
 
+/// The name of a class's pointer to its table of virtual functions, as the
+/// debugger of Visual Studio shows it.
+const TABLE_POINTER: &str = "__vfptr";
+
 /// One member of a field list.
 enum Member<'a> {
+    /// The pointer to the table of virtual functions of a class that has
+    /// one of its own. The record states no offset: it is always at 0.
+    Table {
+        ty: u32,
+    },
     Data {
         ty: u32,
         offset: u64,
@@ -1456,7 +1469,11 @@ impl<'a> Conv<'a> {
                 }
                 c.cstr();
             }
-            LF_VFUNCTAB | LF_FRIENDCLS => c.skip(6)?,
+            LF_VFUNCTAB => {
+                c.skip(2)?;
+                out.push(Member::Table { ty: c.u32()? });
+            }
+            LF_FRIENDCLS => c.skip(6)?,
             LF_VFUNCOFF => c.skip(10)?,
             _ => return None,
         }
@@ -1671,6 +1688,9 @@ struct Ctx<'a> {
     bad_addresses: usize,
     items_cut: bool,
     unresolved_ids: usize,
+    /// Who compiled the module that is read.
+    rust: bool,
+    msvc: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -1752,17 +1772,64 @@ impl<'a> Ctx<'a> {
         {
             self.conv.budget = TYPE_BUDGET;
             self.conv.stack.clear();
-            if let Some(s) = self.conv.signature(leaf, body, 0) {
+            if let Some(mut s) = self.conv.signature(leaf, body, 0) {
+                if leaf == LF_MFUNCTION
+                    && let Some(this) = self.receiver(body)
+                {
+                    // Rust's `self` has a parameter record like the others.
+                    let name = if self.rust { "" } else { THIS };
+                    s.params.insert(0, (name.into(), this));
+                }
                 return (s, true);
             }
         }
+        let reason = match t {
+            0 => NO_FUNCTION_TYPE.to_owned(),
+            _ => format!("type 0x{t:x} is not a procedure type"),
+        };
         (
             Signature {
-                ret: Some(unknown(format!("type 0x{t:x} is not a procedure type"))),
+                ret: Some(unknown(reason)),
                 ..Default::default()
             },
             false,
         )
+    }
+
+    /// The type of `this` in a member function's type record; a static
+    /// member has none. A virtual function of a second base class is
+    /// entered with a pointer into the object (`thisadjust`), which is no
+    /// pointer to its class.
+    fn receiver(&mut self, body: &[u8]) -> Option<Ty> {
+        let this = u32_at(body, 8).filter(|&this| this != 0)?;
+        let mut ty = self.conv.top(this);
+        while let Ty::Qualified { ty: inner, .. } = ty {
+            ty = *inner;
+        }
+        if let Ty::Pointer { to, .. } = &mut ty
+            && u32_at(body, 20) != Some(0)
+        {
+            **to = Ty::Void;
+        }
+        Some(ty)
+    }
+
+    /// The register that holds a parameter when the function is entered:
+    /// one of its live ranges starts there.
+    fn entry_register(&self, p: &PendingLocal, low: u64) -> Option<String> {
+        p.ranges
+            .iter()
+            .filter(|(kind, _)| *kind == S_DEFRANGE_REGISTER)
+            .find_map(|&(_, body)| {
+                let mut c = Cur::new(body);
+                let register = c.u16()?;
+                c.skip(2)?;
+                let (offset, section) = (c.u32()?, c.u16()?);
+                (self.address(section, offset)? == low)
+                    .then(|| register_name(self.machine, register))
+                    .flatten()
+                    .map(str::to_owned)
+            })
     }
 
     /// Whether a CodeView live range (offset, section, length) covers the
@@ -1871,7 +1938,13 @@ impl<'a> Ctx<'a> {
     fn flush_local(&mut self, cur: &mut Option<ProcBuild>, pending: &mut Option<PendingLocal>) {
         let Some(p) = pending.take() else { return };
         let Some(pb) = cur.as_ref() else { return };
-        let loc = self.local_location(&p, pb);
+        let mut loc = self.local_location(&p, pb);
+        if p.flags & 1 != 0
+            && matches!(loc, Location::Complex { .. })
+            && let Some(name) = self.entry_register(&p, pb.func.low)
+        {
+            loc = Location::Entry { name };
+        }
         let ty = self.conv.top(p.ty);
         let rec = VarRec {
             var: Variable {
@@ -1893,11 +1966,21 @@ impl<'a> Ctx<'a> {
             scope: proc_scope,
             ..
         } = pb;
-        let n = func.signature.params.len();
         // Optimised MSVC output repeats a variable (several S_LOCAL records,
         // S_REGREL32 home slots): one variable per scope and name, flagged a
         // parameter when any record says so, with the first definite
-        // location.
+        // location. MSVC writes the S_LOCAL records of parameters without a
+        // live range last, and one home slot for each parameter in the order
+        // of the declaration. LLVM writes no home slots, and its S_LOCAL
+        // records are sorted by the number of the parameter.
+        let homes: Vec<String> = raw_vars
+            .iter()
+            .filter(|v| v.scope == proc_scope && v.param.is_none())
+            .map(|v| v.var.name.clone())
+            .collect();
+        let live = |v: &VarRec| !matches!(v.var.location, Location::None);
+        let mut records = raw_vars.iter().filter(|v| v.param == Some(true));
+        let mut unordered = self.msvc && records.clone().any(live) && !records.all(live);
         // At most `max_variables_per_function` records: a linear search.
         let mut vars: Vec<VarRec> = Vec::with_capacity(raw_vars.len());
         for v in raw_vars {
@@ -1916,6 +1999,24 @@ impl<'a> Ctx<'a> {
                 _ => vars.push(v),
             }
         }
+        // `this` is known by its name, the others are matched below.
+        let this = func
+            .signature
+            .params
+            .first()
+            .is_some_and(|(name, _)| name == THIS)
+            .then(|| {
+                let (name, ty) = func.signature.params.remove(0);
+                let record = vars
+                    .iter()
+                    .position(|v| v.scope == proc_scope && v.var.name == THIS);
+                Variable {
+                    name,
+                    ty,
+                    location: record.map_or(Location::None, |at| vars.remove(at).var.location),
+                }
+            });
+        let n = func.signature.params.len();
         let flagged = vars.iter().any(|v| v.param == Some(true));
         let mut params = Vec::new();
         let mut locals = Vec::new();
@@ -1927,12 +2028,27 @@ impl<'a> Ctx<'a> {
                     locals.push(v.var);
                 }
             }
-            if params.len() == n + 1
-                && let Some(i) = params.iter().position(|p| p.name == "this")
+            let home = |p: &Variable| {
+                let mut at = (0..homes.len()).filter(|&at| homes[at] == p.name);
+                at.next().filter(|_| at.next().is_none())
+            };
+            if params.iter().all(|p| home(p).is_some()) {
+                params.sort_by_cached_key(home);
+                unordered = false;
+            }
+            if sig_known
+                && !func.rust
+                && params.len() == n + 1
+                && let Some(i) = params.iter().position(|p| p.name == THIS)
             {
                 locals.insert(0, params.remove(i));
             }
-            if !sig_known {
+            if unordered {
+                self.info.note(format!(
+                    "{}: the order of the parameter records is not known",
+                    func.name
+                ));
+            } else if !sig_known {
                 func.signature.params = params
                     .iter()
                     .map(|p| (p.name.clone(), p.ty.clone()))
@@ -1942,7 +2058,7 @@ impl<'a> Ctx<'a> {
                     s.0 = p.name.clone();
                 }
             } else {
-                self.info.problem(format!(
+                self.info.note(format!(
                     "{}: {} parameter records but the signature has {n} parameters",
                     func.name,
                     params.len()
@@ -1975,6 +2091,11 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        if let Some(this) = this {
+            let declared = (this.name.clone(), this.ty.clone());
+            func.signature.params.insert(0, declared);
+            params.insert(0, this);
+        }
         func.params = params;
         func.locals = locals;
         if self.room() {
@@ -2004,6 +2125,7 @@ impl<'a> Ctx<'a> {
                 "{module}: unsupported symbol stream signature {sig}"
             ));
         }
+        (self.rust, self.msvc) = (false, false);
         let mut p = 4usize;
         let mut stack: Vec<(Scope, u32)> = Vec::new();
         let mut next_scope: u32 = 0;
@@ -2051,6 +2173,11 @@ impl<'a> Ctx<'a> {
             let outer = cur.as_ref().is_some_and(|pb| pb.scope == scope);
             let mut c = Cur::new(body);
             match kind {
+                S_COMPILE2 | S_COMPILE3 => {
+                    self.rust = body.first() == Some(&CV_CFL_RUST);
+                    let compiler = body.get(if kind == S_COMPILE3 { 22 } else { 18 }..);
+                    self.msvc = compiler.is_some_and(|name| name.starts_with(b"Microsoft"));
+                }
                 S_GPROC32 | S_LPROC32 | S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC
                 | S_LPROC32_DPC_ID => {
                     if stack.len() >= MAX_SCOPE_DEPTH {
@@ -2099,6 +2226,11 @@ impl<'a> Ctx<'a> {
                             params: Vec::new(),
                             locals: Vec::new(),
                             external,
+                            rust: self.rust,
+                            c: false,
+                            go: false,
+                            reordered: false,
+                            name_only: false,
                         },
                         sig_known,
                         frame_flags: None,
@@ -2513,6 +2645,8 @@ fn read_msf(
         bad_addresses: 0,
         items_cut: false,
         unresolved_ids: 0,
+        rust: false,
+        msvc: false,
     };
 
     // Scan the symbol records once.
@@ -2708,7 +2842,7 @@ fn read_msf(
 
     if ctx.bad_addresses > 0 {
         let n = ctx.bad_addresses;
-        ctx.info.problem(format!(
+        ctx.info.note(format!(
             "{n} symbols name a section the image does not have (absolute or linker-made); skipped"
         ));
     }
@@ -2839,7 +2973,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         emit.push((idx, final_name, false));
     }
     if renamed > 0 {
-        ctx.info.problem(format!(
+        ctx.info.note(format!(
             "{renamed} definitions share a kind and name with a different definition and are named name#n (e.g. {})",
             examples.join(", ")
         ));
@@ -2944,6 +3078,25 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
                             bits,
                         });
                     }
+                    Member::Table { ty } => {
+                        // Not described as a type: how many functions.
+                        let mut ty = ctx.conv.top(ty);
+                        if let Ty::Pointer { to, size, .. } = &mut ty
+                            && matches!(**to, Ty::Unknown { .. })
+                        {
+                            **to = Ty::Pointer {
+                                to: Box::new(Ty::Void),
+                                size: *size,
+                                reference: false,
+                            };
+                        }
+                        td.fields.push(Field {
+                            name: TABLE_POINTER.to_owned(),
+                            ty,
+                            offset: 0,
+                            bits: None,
+                        });
+                    }
                     Member::Base { ty, offset } => {
                         let ty = ctx.conv.top(ty);
                         td.fields.push(Field {
@@ -3007,7 +3160,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         ctx.info.types.push(td);
     }
     if renamed > 0 {
-        ctx.info.problem(format!(
+        ctx.info.note(format!(
             "{renamed} typedefs share a name with a different typedef and are named name#n (e.g. {})",
             examples.join(", ")
         ));
@@ -3067,6 +3220,7 @@ impl Fingerprinter {
                     Member::Data { ty, offset, name } => {
                         (0u8, name, offset, self.ty(conv, ty, depth + 1)).hash(&mut h)
                     }
+                    Member::Table { ty } => (3u8, self.ty(conv, ty, depth + 1)).hash(&mut h),
                     Member::Base { ty, offset } => {
                         (1u8, offset, self.ty(conv, ty, depth + 1)).hash(&mut h)
                     }
@@ -3512,6 +3666,13 @@ mod tests {
             field(derived, "inner").ty,
             named(DefKind::Struct, "Derived::Inner")
         );
+        // The table of virtual functions, at the start of the class that
+        // introduces it.
+        let base = ty(&info, DefKind::Struct, "Base");
+        let table = ptr(ptr(Ty::Void, 8), 8);
+        assert_eq!(field(base, "__vfptr").offset, 0);
+        assert_eq!(field(base, "__vfptr").ty, table);
+        assert_eq!(base.fields.len(), 2);
         let mode = ty(&info, DefKind::Enum, "Derived::Mode");
         assert_eq!(mode.size, Some(1));
         assert_eq!(mode.enumerators.len(), 2);
@@ -3540,11 +3701,19 @@ mod tests {
         ];
         assert_eq!(length.signature.params, want);
 
-        // Member function: `this` is not a parameter of the signature.
+        // Member function: `this` is the first parameter of the signature.
         let twice = func(&info, "Derived::twice");
-        assert_eq!(twice.signature.params, [("k".to_string(), int())]);
-        assert_eq!(twice.params.len(), 1);
-        assert_eq!(twice.locals[0].name, "this");
+        let object = Ty::Qualified {
+            ty: Box::new(named(DefKind::Struct, "Derived")),
+            is_const: true,
+            is_volatile: false,
+        };
+        assert_eq!(
+            twice.signature.params,
+            [(THIS.to_string(), ptr(object, 8)), ("k".to_string(), int())]
+        );
+        assert_eq!(twice.params.len(), 2);
+        assert!(twice.locals.iter().all(|local| local.name != THIS));
         assert_eq!(
             twice.linkage_name.as_deref(),
             Some("?twice@Derived@@QEBAHH@Z")
@@ -3557,6 +3726,104 @@ mod tests {
             .unwrap();
         assert_eq!(g.linkage_name.as_deref(), Some("?g_origin@ns@@3UPoint@1@A"));
         assert!(info.globals.iter().any(|g| g.name == "Derived::instances"));
+    }
+
+    /// What stands in the argument registers when a member function is
+    /// entered: `this` comes from the type of the function, the registers
+    /// from the live ranges that start there.
+    #[test]
+    fn parameters_have_the_registers_they_are_entered_in() {
+        let shown = |info: &DebugInfo, name: &str| -> Vec<String> {
+            let function = func(info, name);
+            assert_eq!(function.params.len(), function.signature.params.len());
+            function
+                .signature
+                .params
+                .iter()
+                .zip(&function.params)
+                .map(|((name, _), parameter)| match &parameter.location {
+                    Location::Register { name: register } => format!("{name}={register}"),
+                    Location::Entry { name: register } => format!("{name}>{register}"),
+                    Location::None => format!("{name}-"),
+                    _ => format!("{name}?"),
+                })
+                .collect()
+        };
+        let (info, _) = read_fixture("m64", Machine::X64);
+        for (name, params) in [
+            ("Box::area", &["this=rcx", "factor=rdx"][..]),
+            ("Box::kept", &["this=rcx", "factor=rdx", "unused=r8"]),
+            ("Box::deep", &["this=rcx"]),
+            ("Box::operator+", &["this=rcx", "more=rdx"]),
+            ("Box::ratio", &["this=rcx", "scale=xmm1", "count>r8"]),
+            ("Box::twice", &["value=rcx", "bonus=rdx"]),
+            ("Box::spread", &["value=rdx", "bonus>r8"]),
+            ("Box::scaled", &["this>rcx", "factor>r8"]),
+            ("Box::small", &["this=rcx", "factor>r8"]),
+            ("token::~token", &["this=rcx"]),
+            ("Both::second", &["this=rcx", "n=rdx"]),
+            ("ns::scale", &["value=rcx", "bonus=rdx"]),
+            ("make_token", &["source>rdx", "bonus>r8"]),
+            ("run", &["box>rcx", "source>rdx", "both>r8"]),
+        ] {
+            assert_eq!(shown(&info, name), params, "{name}");
+        }
+        // The PDB has no record of the unused parameter: the others keep no
+        // name, since it does not say which is missing.
+        let lost = func(&info, "Box::lost");
+        let names: Vec<&str> = lost.signature.params.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(names, [THIS, "", ""]);
+        // `this` of a virtual function of the second base class points into
+        // the object.
+        let object = |name: &str| func(&info, name).signature.params[0].1.clone();
+        let both = ptr(named(DefKind::Struct, "Both"), 8);
+        assert_eq!(object("Both::first"), both);
+        assert_eq!(object("Both::second"), ptr(Ty::Void, 8));
+
+        let (info, _) = read_fixture("ma64", Machine::Arm64);
+        assert_eq!(shown(&info, "Box::area"), ["this>x0", "factor=x1"]);
+        assert_eq!(shown(&info, "Box::small"), ["this>x0", "factor=x2"]);
+        assert_eq!(shown(&info, "Box::spread"), ["value=x0", "bonus=x1"]);
+        let (info, _) = read_fixture("m32", Machine::X86);
+        assert_eq!(shown(&info, "Box::deep"), ["this=ecx"]);
+        // Without optimization they are in the frame, and none is lost.
+        let (info, _) = read_fixture("m0", Machine::X64);
+        assert_eq!(shown(&info, "Box::area"), ["this?", "factor?"]);
+        assert_eq!(shown(&info, "Box::lost"), ["this?", "unused?", "factor?"]);
+        assert_eq!(shown(&info, "Box::twice"), ["value?", "bonus?"]);
+    }
+
+    /// rustc states neither its convention nor, for a parameter in two
+    /// registers, that it is one. `self` is a parameter like the others.
+    #[test]
+    fn a_rust_module_says_so_and_names_self() {
+        let names = |info: &DebugInfo, name: &str| -> Vec<String> {
+            let function = func(info, name);
+            assert!(function.rust, "{name}");
+            let params = &function.signature.params;
+            params.iter().map(|(name, _)| name.clone()).collect()
+        };
+        let (info, _) = read_fixture("r64", Machine::X64);
+        assert_eq!(names(&info, "r::Meter::area"), ["self", "factor"]);
+        assert_eq!(names(&info, "r::plain_pair"), ["source", "bonus"]);
+        // `name: &str` has no parameter record.
+        assert_eq!(names(&info, "r::text"), ["", "", ""]);
+        // The optimizer passes the field for `self`, which has no place.
+        let area = func(&info, "r::Meter::area");
+        assert_eq!(area.params[0].location, Location::None);
+        let rdx = Location::Register { name: "rdx".into() };
+        assert_eq!(area.params[1].location, rdx);
+        let (info, _) = read_fixture("r0", Machine::X64);
+        assert_eq!(
+            names(&info, "r::Meter::unused"),
+            ["self", "_spare", "factor"]
+        );
+        let area = func(&info, "r::Meter::area");
+        let meter = ptr(named(DefKind::Struct, "r::Meter"), 8);
+        assert_eq!(area.signature.params[0].1, meter);
+        assert!(matches!(area.params[0].location, Location::Frame { .. }));
+        let (info, _) = read_fixture("m64", Machine::X64);
+        assert!(!func(&info, "Box::area").rust);
     }
 
     #[test]
@@ -3659,7 +3926,7 @@ mod tests {
 
     #[test]
     fn every_prefix() {
-        for name in ["t64.pdb", "c64.pdb"] {
+        for name in ["t64.pdb", "c64.pdb", "m64.pdb"] {
             let pdb = load(&format!("{FIXTURES}{name}"));
             let mut n = 0;
             while n < pdb.len() {
@@ -3673,7 +3940,7 @@ mod tests {
     #[test]
     fn byte_flips() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for name in ["t64.pdb", "c64.pdb", "t32.pdb", "ta64.pdb"] {
+        for name in ["t64.pdb", "c64.pdb", "t32.pdb", "ta64.pdb", "m64.pdb"] {
             let pdb = load(&format!("{FIXTURES}{name}"));
             // Most flips land on non-zero bytes (the used parts).
             let used: Vec<usize> = (0..pdb.len()).filter(|&i| pdb[i] != 0).collect();
@@ -3986,6 +4253,51 @@ mod tests {
         assert_eq!(info.identity.pdb_age, Some(3));
         assert_eq!(info.identity.pdb_guid, Some([7; 16]));
         assert!(info.problems.iter().any(|p| p.contains("DBI")));
+    }
+
+    #[test]
+    fn crafted_vtable_pointers() {
+        // 0x1000 the shape, 0x1001 a pointer to it, 0x1002 the field list,
+        // 0x1003 the class.
+        let table = |to: u32| {
+            let mut b = LF_VFUNCTAB.to_le_bytes().to_vec();
+            b.extend(0u16.to_le_bytes());
+            b.extend(le32(to));
+            b
+        };
+        let list = |to: u32| {
+            let mut list = table(to);
+            list.extend(member(0x74, 8, "a"));
+            list
+        };
+        let shape = rec(LF_VTSHAPE, &[1, 0, 5, 0]);
+        let info = crafted(&[
+            shape.clone(),
+            pointer(0x1000),
+            rec(LF_FIELDLIST, &list(0x1001)),
+            structure("C", 0x1002, 16),
+        ]);
+        let class = ty(&info, DefKind::Struct, "C");
+        assert_eq!(class.fields.len(), 2);
+        assert_eq!(field(class, "__vfptr").ty, ptr(ptr(Ty::Void, 8), 8));
+        assert_eq!(field(class, "a").offset, 8);
+        // A record that names no pointer to a shape, and a cut one.
+        let info = crafted(&[
+            shape,
+            pointer(0x74),
+            rec(LF_FIELDLIST, &list(0x1001)),
+            structure("C", 0x1002, 16),
+            rec(LF_FIELDLIST, &list(0x7fff_ffff)),
+            structure("D", 0x1004, 16),
+            rec(LF_FIELDLIST, &table(0x1001)[..6]),
+            structure("E", 0x1006, 16),
+        ]);
+        let class = |name: &str| ty(&info, DefKind::Struct, name);
+        assert_eq!(field(class("C"), "__vfptr").ty, ptr(int(), 8));
+        let unknown = &field(class("D"), "__vfptr").ty;
+        assert!(matches!(unknown, Ty::Unknown { .. }), "{unknown:?}");
+        assert!(class("E").fields.is_empty());
+        assert!(info.problems.iter().any(|p| p.contains("malformed")));
     }
 
     #[test]
@@ -4380,6 +4692,90 @@ mod tests {
         assert!(!h.external);
         assert!(matches!(h.signature.ret, Some(Ty::Unknown { .. })));
         assert!(info.problems.iter().any(|p| p.contains("IPI")));
+    }
+
+    /// `int f(int module, int data, int errors)` where `module` is not used:
+    /// MSVC writes its S_LOCAL record after the others, and the home slots
+    /// in the order of the declaration.
+    #[test]
+    fn msvc_parameters_are_in_the_order_of_their_home_slots() {
+        let read = |compiler: &str, locals: &[&str], homes: &[&str]| {
+            let named = |mut body: Vec<u8>, name: &str| {
+                body.extend(name.as_bytes());
+                body.push(0);
+                body
+            };
+            let mut syms = le32(CV_SIGNATURE_C13).to_vec();
+            syms.extend(rec(S_COMPILE3, &named(vec![0; 22], compiler)));
+            let mut function = vec![0u8; 12];
+            function.extend(le32(0x40));
+            function.extend([0u8; 8]);
+            function.extend(le32(0x1001));
+            function.extend(le32(0x20));
+            function.extend([1, 0, 0]);
+            syms.extend(rec(S_GPROC32, &named(function, "f")));
+            for name in locals {
+                let mut local = le32(0x74).to_vec();
+                local.extend([1, 0]);
+                syms.extend(rec(S_LOCAL, &named(local, name)));
+                let register: u16 = match *name {
+                    "data" => 331,
+                    "errors" => 336,
+                    "more" => 337,
+                    _ => continue,
+                };
+                let mut range = register.to_le_bytes().to_vec();
+                range.extend([0, 0]);
+                range.extend(le32(0x20));
+                range.extend([1, 0, 0x40, 0]);
+                syms.extend(rec(S_DEFRANGE_REGISTER, &range));
+            }
+            for name in homes {
+                let mut home = le32(0).to_vec();
+                home.extend(le32(0x74));
+                home.extend(335u16.to_le_bytes());
+                syms.extend(rec(S_REGREL32, &named(home, name)));
+            }
+            syms.extend(rec(S_END, &[]));
+            let mut section = vec![0u8; 40];
+            section[12..16].copy_from_slice(&le32(0x1000));
+            let info = survive(&msf(&[
+                None,
+                Some(info_stream()),
+                Some(tpi(&[arglist(&[0x74, 0x74, 0x74]), procedure(0x1000, 3)])),
+                Some(dbi_stream(&module_info(5, syms.len() as u32, "m"), 1, 6)),
+                None,
+                Some(syms),
+                Some(section),
+            ]));
+            let f = func(&info, "f");
+            let names: Vec<String> = f.signature.params.iter().map(|p| p.0.clone()).collect();
+            let unordered = info.problems.iter().any(|p| p.contains("order"));
+            assert_eq!(unordered, names.iter().all(String::is_empty), "{names:?}");
+            (names.join(" "), f.params.clone())
+        };
+        let msvc = "Microsoft (R) Optimizing Compiler";
+        let written = ["data", "errors", "module"];
+        let declared = ["module", "data", "errors"];
+        let (names, params) = read(msvc, &written, &declared);
+        assert_eq!(names, "module data errors");
+        let rdx = Location::Register { name: "rdx".into() };
+        assert_eq!(
+            (params[1].name.as_str(), &params[1].location),
+            ("data", &rdx)
+        );
+        // Without a home slot for each, the order is not known.
+        for homes in [
+            &[][..],
+            &["module", "data"],
+            &["module", "data", "errors", "data"],
+        ] {
+            assert_eq!(read(msvc, &written, homes).0, "  ", "{homes:?}");
+        }
+        // Where every one is live the records are in order. So are LLVM's.
+        let live = ["data", "errors", "more"];
+        assert_eq!(read(msvc, &live, &[]).0, "data errors more");
+        assert_eq!(read("clang LLVM", &declared, &[]).0, "module data errors");
     }
 
     /// A stripped ("public") PDB: no modules and only `S_PUB32` records in

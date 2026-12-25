@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BitUpdate,
-    X86Flag, X86Repeat, X86StringOp,
+    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BitCountOp,
+    X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -203,6 +203,11 @@ impl Machine {
                 bits: 16,
                 lane_bits: 16,
             } => u64::from((self.value(value) as u16).swap_bytes()),
+            Value::ByteSwap {
+                value,
+                bits: 32,
+                lane_bits: 32,
+            } => u64::from((self.value(value) as u32).swap_bytes()),
             Value::MultiplyHigh {
                 left,
                 right,
@@ -286,7 +291,8 @@ impl Machine {
                     X86BitUpdate::Complement => Some(!target.expect("defined flag")),
                 };
             }
-            Effect::X86LoadAh => {
+            Effect::X86LoadAh { ia32 } => {
+                let root = super::X86Implicit::A.root(*ia32);
                 let flags = &self.flags;
                 let bit = |flag: Option<bool>, position: u32| {
                     u64::from(flag.expect("defined flag")) << position
@@ -297,8 +303,64 @@ impl Machine {
                     | bit(flags.pf, 2)
                     | 2
                     | bit(flags.cf, 0);
-                let rax = (self.register("rax") & !0xff00) | (ah << 8);
-                after.registers.insert("rax".to_owned(), rax);
+                let rax = (self.register(root) & !0xff00) | (ah << 8);
+                after.registers.insert(root.to_owned(), rax);
+            }
+            // The Intel SDM: CF is the bit, ZF stays, the others are undefined.
+            Effect::X86BitTest {
+                target,
+                index,
+                update,
+                bits,
+            } => {
+                let old = self.read(target);
+                let bit = 1 << (self.value(index) % u64::from(*bits));
+                after.flags = Flags {
+                    cf: Some(old & bit != 0),
+                    zf: self.flags.zf,
+                    df: self.flags.df,
+                    ..Flags::default()
+                };
+                match update {
+                    None => {}
+                    Some(X86BitUpdate::Set) => self.update(after, target, old | bit),
+                    Some(X86BitUpdate::Reset) => self.update(after, target, old & !bit),
+                    Some(X86BitUpdate::Complement) => self.update(after, target, old ^ bit),
+                }
+            }
+            Effect::X86BitCount {
+                op,
+                destination,
+                source,
+            } => {
+                let bits = Self::width(source);
+                let value = self.value(source);
+                let unused = 64 - u32::from(bits);
+                let count = match op {
+                    X86BitCountOp::Population => value.count_ones(),
+                    X86BitCountOp::LeadingZeros => value.leading_zeros() - unused,
+                    X86BitCountOp::TrailingZeros => value.trailing_zeros().min(u32::from(bits)),
+                    X86BitCountOp::ForwardScan | X86BitCountOp::ReverseScan => {
+                        panic!("a bit scan is not evaluated")
+                    }
+                };
+                let destination = Location::Register {
+                    slice: destination.clone(),
+                };
+                self.update(after, &destination, u64::from(count));
+                // POPCNT clears every flag but ZF, which tells a zero source;
+                // of LZCNT and TZCNT that is CF, and ZF tells a zero count.
+                let clear = (*op == X86BitCountOp::Population).then_some(false);
+                let empty = value == 0;
+                after.flags = Flags {
+                    cf: clear.or(Some(empty)),
+                    zf: Some(if clear.is_some() { empty } else { count == 0 }),
+                    pf: clear,
+                    af: clear,
+                    sf: clear,
+                    of: clear,
+                    df: self.flags.df,
+                };
             }
             Effect::X86RotateCarry {
                 destination,
@@ -389,8 +451,10 @@ impl Machine {
                 destination,
                 source,
                 bits,
+                ia32,
             } => {
-                let accumulator = self.register("rax") & mask(*bits);
+                let root = super::X86Implicit::A.root(*ia32);
+                let accumulator = self.register(root) & mask(*bits);
                 let old = self.read(destination);
                 after.flags = self.subtract(accumulator, old, false, *bits);
                 if accumulator == old {
@@ -399,9 +463,9 @@ impl Machine {
                     let rax = if *bits == 32 {
                         old
                     } else {
-                        (self.register("rax") & !mask(*bits)) | old
+                        (self.register(root) & !mask(*bits)) | old
                     };
-                    after.registers.insert("rax".to_owned(), rax);
+                    after.registers.insert(root.to_owned(), rax);
                     if matches!(destination, Location::Memory { .. }) {
                         self.write(after, destination, old, false);
                     }
@@ -430,6 +494,7 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
+                ia32: false,
             } => self.string(after, *op, *element_bits, *repeat),
             other => panic!("effect is not evaluated: {other:?}"),
         }

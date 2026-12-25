@@ -45,14 +45,60 @@ fn shared_frame() -> Vec<u8> {
         0x03, 0x44, 0x24, 0xf8, // add eax,[rsp-8]
         0x5b, 0xc3, // pop rbx, ret
     ]);
-    // The first .eh_frame_hdr row points at guarded's FDE. Extend its
-    // address range and the first symbol's size to the next function.
+    extend_guarded(&mut bytes);
+    bytes
+}
+
+/// Give guarded's code and its symbol the bytes up to the next function.
+fn extend_guarded(bytes: &mut [u8]) {
+    // The first .eh_frame_hdr row points at guarded's FDE.
     let fde = 0x2000 + u32::from_le_bytes(bytes[0x2010..0x2014].try_into().unwrap()) as usize;
     for at in [fde + 12, 0x2400 + 24 + 16] {
         assert_eq!(bytes[at], 0x11);
         bytes[at] = 0x20;
     }
-    bytes
+}
+
+/// guarded returns, and its pad has two ends: a trap instruction, and a call
+/// of a function that does not return.
+#[test]
+fn a_pad_shows_a_trap_only_for_a_trap_instruction() -> anyhow::Result<()> {
+    let mut bytes = elf_with_parts();
+    bytes[0x1008..0x1020].fill(0xcc);
+    bytes[0x1008..0x1018].copy_from_slice(&[
+        0x48, 0x83, 0xfa, 0x01, // cmp rdx,1
+        0x74, 0x02, // je 0x401010
+        0x0f, 0x0b, // ud2
+        0x48, 0x89, 0xc7, // mov rdi,rax
+        0xe8, 0x2c, 0x00, 0x00, 0x00, // call 0x401044
+    ]);
+    bytes[0x1044..0x1046].copy_from_slice(&[0x0f, 0x0b]); // ud2
+    extend_guarded(&mut bytes);
+    let scratch = Scratch::new("pad-trap-and-call");
+    let image = Image::open(&write(&scratch.0, &bytes))?;
+    let tables = Tables(&image, UnwindIndex::build(&image).unwrap());
+    let graph = analyze_function(&image, GUARDED, PAD_LIMITS)?;
+    let text_of = |context: &Context| {
+        let output = run_with(&graph, context, &tables);
+        let text = output.decompilation.text();
+        let (body, pad) = text
+            .split_once("landing_pad_401008(")
+            .unwrap_or_else(|| panic!("no routine:\n{text}"));
+        assert!(body.contains("return"), "{text}");
+        assert!(!body.contains("__trap()") && !body.contains("__no_fallthrough"));
+        pad.to_owned()
+    };
+    let count = |text: &str| {
+        let calls = text.matches("__no_fallthrough(); /* inferred after call */");
+        (text.matches("__trap();").count(), calls.count())
+    };
+    let pad = text_of(&Context::current());
+    assert_eq!(count(&pad), (1, 1), "{pad}");
+    // A plan of an earlier release keeps its text.
+    let prior = Context::for_profile(profile::before_individual_frame_declarations());
+    let before = text_of(&prior);
+    assert_eq!(count(&before), (2, 0), "{before}");
+    Ok(())
 }
 
 #[test]
@@ -67,7 +113,14 @@ fn a_shared_frame_keeps_both_groups_and_replays_without_the_pad_graph() -> anyho
     let current = run_with(&graph, &Context::current(), &tables);
     assert_eq!(
         old.profile.id ^ current.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
     assert!(current.profile.has_individual_frame_declarations());
     let text = current.decompilation.text();

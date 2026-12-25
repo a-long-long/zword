@@ -55,7 +55,9 @@ Each format has its own sweep tools (`prepare_*_sweep`, `run_*_sweep_slice`, `*_
 
 - ISO 9660: page `observed.iso9660.entries`; original Xbox discs: `observed.xdvdfs.entries`. Pass a member index to `materialize_member` and inspect the child.
 - A PlayStation 1 disc names its executable in `SYSTEM.CNF`: materialize it and read it with `read_artifact_bytes`.
+- A Wii U `.rpx` or `.rpl` needs no materializing: import it and sweep or `decompile` it. File offsets in answers count in the image zword lays out (`file_offset_base: "wiiu_rpx_layout"`), and imported functions are stubs zword synthesizes.
 - An Xbox XBE child reports `observed.xbe.entry`: pass it to `decompile` with `"assume_entry":true`, or sweep the child.
+- A PlayStation Vita VPK is a ZIP: materialize `eboot.bin` or a `.suprx` module and use the child like any executable. `observed.vita` lists its imports and exports by library and NID; an encrypted SELF is `unsupported`. Pass the text of a user's VitaSDK NID database (YAML) to `import_annotations` as `document` to name them.
 - `--tools core,console` (or `core,materialize_member,read_artifact_bytes,read_child_origin`) exposes these tools directly.
 
 ## Raw firmware without headers
@@ -68,3 +70,5 @@ zword firmware select flash.bin --arch cortex-m --base 0x08000000
 ```
 
 `select` prints a view whose `binary_id` and `view.entry` go to `zword analyze-id` and `zword read`. For raw Motorola 68000-family images use `--arch m68k` (or `m68020`) with `--entry` or `--vectors`; a Sega Mega Drive ROM needs no options.
+
+A Game Boy Advance ROM (`.gba`) needs no selection: import it and use `decompile`, `find_function` and the sweep tools on it. When its pseudocode calls RAM addresses such as `sub_3000000`, find the copy in the start-up code (a loop, DMA or `CpuSet` with a ROM address, a RAM address and a size) and select a view that maps it: `apple_firmware` with `{"binary_id":"…","operation":"select","map":["0x8012340:0x3000000:0x1a0"]}`, or `zword firmware select game.gba --map …`. `"arch":"gba"` opens a ROM whose header is not recognized. An answer with `load_address_warning` is about a multiboot program mapped at the wrong address: select it with `"base":"0x2000000"`.

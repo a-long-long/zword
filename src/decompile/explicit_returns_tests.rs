@@ -5,6 +5,9 @@
 //! from the C sources and the reference disassembly next to them, never
 //! from zword's output.
 
+// These tests hold bit 99 against the dispatcher it is the last layer of,
+// the one before the 0.2.5 outputs; `shared_returns_tests` holds bit 60.
+
 use crate::analysis::{AnalysisProfile, FunctionGraph, Limits, analyze_function_with_profile};
 use crate::decompile::DecompilationStatus;
 use std::sync::Arc;
@@ -92,7 +95,7 @@ fn decompile(graph: &FunctionGraph, dispatcher: &'static SemanticProfile) -> Out
 fn both(image: &Image, name: &str) -> (Output, Output) {
     let graph = graph(image, name);
     (
-        decompile(&graph, profile::current()),
+        decompile(&graph, profile::before_outputs_025()),
         decompile(&graph, profile::before_explicit_returns()),
     )
 }
@@ -132,7 +135,7 @@ impl Stored {
             )
         };
         (
-            run(profile::current()),
+            run(profile::before_outputs_025()),
             run(profile::before_explicit_returns()),
         )
     }
@@ -246,7 +249,7 @@ fn arm32_functions_whose_returns_agree_keep_their_text() {
             }
             let at = format!("{fixture} {name}");
             let graph = graph(&image, name);
-            let now = decompile(&graph, profile::current());
+            let now = decompile(&graph, profile::before_outputs_025());
             let before = decompile(&graph, profile::before_explicit_returns());
             // The bit is taken by a graph with two return instructions.
             assert_eq!(
@@ -398,7 +401,7 @@ fn every_other_function_of_the_fixtures_keeps_its_text() {
         {
             let at = format!("{cpu} {name}");
             let graph = graph(&image, name);
-            let now = decompile(&graph, profile::current());
+            let now = decompile(&graph, profile::before_outputs_025());
             let before = decompile(&graph, profile::before_explicit_returns());
             // Only the ARM graphs with two returns take the bit; an x86-64
             // graph keeps its profile.
@@ -526,7 +529,7 @@ fn a_return_behind_a_void_callee_stays_bare_and_complete() {
         )
     };
     let (now, before) = (
-        run(profile::current()),
+        run(profile::before_outputs_025()),
         run(profile::before_explicit_returns()),
     );
     assert!(now.profile.has_explicit_returns());
@@ -747,7 +750,7 @@ fn a_return_a_go_restart_reaches_keeps_its_text_and_status() {
         )
     };
     let (now, before) = (
-        run(profile::current()),
+        run(profile::before_outputs_025()),
         run(profile::before_explicit_returns()),
     );
     assert!(now.profile.has_explicit_returns());
@@ -782,7 +785,7 @@ fn a_return_a_go_restart_reaches_keeps_its_text_and_status() {
             GoTable.name(address)
         }
     }
-    let profile = profile::for_graph(profile::current(), &selecting);
+    let profile = profile::for_graph(profile::before_outputs_025(), &selecting);
     let plain = native(
         ir.clone(),
         Some(side("elf", "aarch64")),
@@ -900,11 +903,11 @@ fn a_big_endian_aarch64_graph_keeps_the_profile_of_its_sweep() {
     // The mark alone decides: the little-endian graph with it selects what
     // the big-endian one does.
     let mut graph = graph(&little.image, "scale_or_keep");
-    assert!(profile::for_graph(profile::current(), &graph).has_explicit_returns());
+    assert!(profile::for_graph(profile::before_outputs_025(), &graph).has_explicit_returns());
     graph
         .warnings
         .push(crate::analysis::BARE_RETURNS_WARNING.to_owned());
-    let selected = profile::for_graph(profile::current(), &graph);
+    let selected = profile::for_graph(profile::before_outputs_025(), &graph);
     assert!(!selected.has_explicit_returns());
     assert_eq!(
         selected.id,

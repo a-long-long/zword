@@ -12,6 +12,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -25,11 +29,15 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn zword(scratch: &fixtures::Scratch, arguments: &[&str]) -> String {
+    zword_in(&scratch.0.join("store"), arguments)
+}
+
+fn zword_in(store: &Path, arguments: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(arguments)
         .arg("--store")
-        .arg(scratch.0.join("store"))
-        .output()
+        .arg(store)
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),
@@ -249,5 +257,376 @@ fn sweep_rows_carry_the_same_statuses() {
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains(statement), "{file}:\n{text}");
         assert!(!text.contains("unrelated_next"), "{file}:\n{text}");
+    }
+}
+
+/// What a function calls is settled the same whatever is asked first: one
+/// function decompiled alone, from a store that holds nothing else, has the
+/// status and the text of its row in a sweep, on one worker and on four.
+#[test]
+fn a_function_alone_reads_as_it_does_in_a_sweep() {
+    use base64::Engine as _;
+    for file in [
+        "cycles-gcc-O1.x64",
+        "cycles-clang-O1.a64",
+        "chain-gcc-O2.x64",
+        "handlers-clang-O1.macho",
+        "arm32-thumb.so",
+        "arm32-arm.so",
+        "arm32-thumb-names.so",
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-alone-{file}"));
+        let path = fixture(file);
+        let path = path.to_str().unwrap();
+        let [rows, on_four] = ["1", "4"].map(|workers| {
+            let export = scratch.0.join(format!("{workers}.tsv"));
+            zword_in(
+                &scratch.0.join(format!("sweep-{workers}")),
+                &[
+                    "sweep-export",
+                    path,
+                    "--output",
+                    export.to_str().unwrap(),
+                    "--workers",
+                    workers,
+                ],
+            );
+            std::fs::read_to_string(&export).unwrap()
+        });
+        assert_eq!(rows, on_four, "{file}");
+        assert!(rows.lines().count() >= 5, "{file}:\n{rows}");
+        for line in rows.lines() {
+            let row: Vec<&str> = line.split('\t').collect();
+            let swept = base64::engine::general_purpose::STANDARD
+                .decode(row[2])
+                .unwrap();
+            let swept = String::from_utf8(swept).unwrap();
+            let store = scratch.0.join(format!("alone-{}", row[0]));
+            let alone: Value =
+                serde_json::from_str(&zword_in(&store, &["decompile", path, row[0]])).unwrap();
+            let at = format!("{file} {}", row[0]);
+            assert_eq!(alone["status"], row[1], "{at}");
+            assert_eq!(text(&alone).trim_end(), swept.trim_end(), "{at}");
+        }
+    }
+}
+
+/// The bytes of the Mach-O fixture with one of its two tables unusable: the
+/// size of `LC_FUNCTION_STARTS` set to 0, or the version of the
+/// compact-unwind index to 2.
+fn macho_without(table: &str) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture("handlers-clang-O1.macho")).unwrap();
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    };
+    let mut at = 32;
+    for _ in 0..word(&bytes, 16) {
+        // LC_FUNCTION_STARTS: cmd, cmdsize, dataoff, datasize.
+        if table == "starts" && word(&bytes, at) == 0x26 {
+            bytes[at + 12..at + 16].fill(0);
+            return bytes;
+        }
+        at += word(&bytes, at + 4);
+    }
+    assert_eq!(table, "unwind");
+    // `section_64`: sectname, segname, addr, size, offset.
+    let name = b"__unwind_info\0\0\0__TEXT\0";
+    let section = bytes
+        .windows(name.len())
+        .position(|window| window == name)
+        .unwrap();
+    let index = word(&bytes, section + 48);
+    assert_eq!(word(&bytes, index), 1);
+    bytes[index] = 2;
+    bytes
+}
+
+/// A call in AArch64 Mach-O code of a function that never returns ends its
+/// path wherever it stands, where the image's tables list the function and
+/// name no exception table for it. A handler may return in its place, so
+/// nothing is concluded for a function with one, nor without the tables.
+#[test]
+fn a_macho_function_without_a_handler_that_only_aborts_ends_its_callers() {
+    let file = "handlers-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("noreturn-macho");
+    let known =
+        "; LC_FUNCTION_STARTS lists it, and its compact unwind rows name no exception table";
+    for (caller, callee, result) in [
+        ("_calls", "dies(", "+ 1"),
+        ("_calls_deeper", "dies_too(", "+ 2"),
+    ] {
+        let answer = decompile(&scratch, file, caller);
+        assert_eq!(answer["status"], "complete", "{caller}: {answer}");
+        let shown = text(&answer);
+        let lines: Vec<&str> = shown.lines().map(str::trim).collect();
+        let at = lines.iter().position(|line| line.contains(callee));
+        let at = at.unwrap_or_else(|| panic!("{caller} calls {callee}:\n{shown}"));
+        assert_eq!(lines[at + 1], NO_FALLTHROUGH, "{shown}");
+        assert!(shown.contains(result), "{shown}");
+        assert!(
+            graph_warnings(&scratch, &answer)
+                .iter()
+                .any(|warning| warning.starts_with("noreturn: call at 0x")
+                    && warning.ends_with(known)),
+            "{caller}: {answer}"
+        );
+    }
+    let answer = decompile(&scratch, file, "_calls_catcher");
+    assert!(!text(&answer).contains(NO_FALLTHROUGH), "{answer}");
+    assert!(text(&answer).contains("+ 3"), "{answer}");
+
+    for table in ["starts", "unwind"] {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-macho-{table}"));
+        let path = scratch.0.join("without.macho");
+        std::fs::write(&path, macho_without(table)).unwrap();
+        for caller in ["_calls", "_calls_deeper", "_calls_catcher"] {
+            let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), caller]);
+            let answer: Value = serde_json::from_str(&answer).expect("JSON output");
+            assert!(
+                !text(&answer).contains(NO_FALLTHROUGH),
+                "{caller} without {table}: {answer}"
+            );
+        }
+    }
+}
+
+/// The images of `arm32.cpp`, and which of the two starts in [`ARM32`] is that
+/// of a function in it. Only the last has symbols for its own functions.
+const ARM32_IMAGES: [(&str, usize); 3] = [
+    ("arm32-thumb.so", 0),
+    ("arm32-arm.so", 1),
+    ("arm32-thumb-names.so", 0),
+];
+/// The functions of `arm32.cpp`: where each starts in the Thumb images and in
+/// the A32 one.
+const ARM32: [(&str, [u64; 2]); 17] = [
+    ("calls_maybe", [0x14e8, 0x14e8]),
+    ("calls_on", [0x14fc, 0x1500]),
+    ("dies", [0x150a, 0x1514]),
+    ("dies_deeper", [0x1514, 0x1520]),
+    ("calls", [0x1524, 0x1538]),
+    ("calls_deeper", [0x1544, 0x1560]),
+    ("other_dies", [0x1564, 0x1588]),
+    ("calls_other", [0x1570, 0x1594]),
+    ("calls_weak", [0x159c, 0x15c8]),
+    ("stops", [0x15bc, 0x15f0]),
+    ("calls_stops", [0x15c4, 0x15fc]),
+    ("leaves", [0x15e4, 0x1628]),
+    ("calls_leaves", [0x15ec, 0x1634]),
+    ("catches", [0x160c, 0x1660]),
+    ("calls_catcher", [0x163c, 0x1698]),
+    ("exit", [0x1656, 0x16bc]),
+    ("calls_exit", [0x165e, 0x16c8]),
+];
+
+fn arm32_start(function: &str, column: usize) -> u64 {
+    let known = ARM32.iter().find(|(name, _)| *name == function);
+    known.unwrap_or_else(|| panic!("{function}")).1[column]
+}
+
+/// The line behind the call of `callee`, by its name or by its address.
+fn line_after_call(text: &str, callee: &str, column: usize) -> String {
+    let mut calls = vec![format!("{callee}(")];
+    if ARM32.iter().any(|(name, _)| *name == callee) {
+        calls.push(format!("sub_{:x}(", arm32_start(callee, column)));
+    }
+    let word = |character: char| character.is_ascii_alphanumeric() || character == '_';
+    let mut lines = text.lines().map(str::trim);
+    lines
+        .by_ref()
+        .find(|line| {
+            calls.iter().any(|call| {
+                line.split_once(call.as_str())
+                    .is_some_and(|(before, _)| !before.ends_with(word))
+            })
+        })
+        .unwrap_or_else(|| panic!("no call of {callee}:\n{text}"));
+    lines.next().unwrap_or_default().to_owned()
+}
+
+/// 32-bit ARM code. A call whose callee is proven never to return ends its
+/// path, one behind which the constants of the function stand ends it with an
+/// open end if the callee is not proven, and all others do not. The callee is
+/// not proven where the call changes the instruction set, where only a weak
+/// symbol names it and where it ends in a call through a pointer.
+#[test]
+fn arm32_calls_end_a_path_by_proof_or_before_the_constants_of_the_function() {
+    for (file, column) in ARM32_IMAGES {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-{file}"));
+        let of = |function: &str| {
+            let start = format!("0x{:x}", arm32_start(function, column));
+            decompile(&scratch, file, &start)
+        };
+        let (behind, open) = if file.ends_with("-names.so") {
+            ("data follows the call at 0x", ": data follows it at 0x")
+        } else {
+            (
+                "a constant that the function loads follows the call at 0x",
+                ": a constant that this function loads follows it at 0x",
+            )
+        };
+        for (caller, callee, reason) in [
+            ("calls", "dies", "does not return"),
+            ("calls_deeper", "dies_deeper", "does not return"),
+            ("calls_on", "dies", "does not return"),
+            // Its last instruction may be continued by a handler of the
+            // signal it raises, so the call site has to agree.
+            ("calls_stops", "stops", behind),
+        ] {
+            let what = format!("{file} {caller}");
+            let answer = of(caller);
+            assert_eq!(answer["status"], "complete", "{what}: {answer}");
+            let after = line_after_call(text(&answer), callee, column);
+            assert_eq!(after, NO_FALLTHROUGH, "{what}: {answer}");
+            let warnings = graph_warnings(&scratch, &answer);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("noreturn: call at 0x")
+                        && warning.contains(reason)),
+                "{what}: {warnings:?}"
+            );
+            let returns = text(&answer).contains("return ");
+            assert_eq!(returns, caller != "calls_on", "{what}: {answer}");
+        }
+        for (caller, callee) in [
+            ("calls_other", "other_dies"),
+            ("calls_weak", "weak_dies"),
+            ("calls_leaves", "leaves"),
+        ] {
+            let what = format!("{file} {caller}");
+            let answer = of(caller);
+            assert_eq!(answer["status"], "partial", "{what}: {answer}");
+            let after = line_after_call(text(&answer), callee, column);
+            assert_eq!(after, FUNCTION_END, "{what}: {answer}");
+            let warnings = graph_warnings(&scratch, &answer);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("function end: call at 0x")
+                        && warning.contains(open)),
+                "{what}: {warnings:?}"
+            );
+        }
+        // A call through a pointer at the end of a function: the exception
+        // index says where the next one starts.
+        let leaves = of("leaves");
+        assert_eq!(leaves["status"], "partial", "{file}: {leaves}");
+        assert!(text(&leaves).contains(FUNCTION_END), "{file}: {leaves}");
+        // A call under a condition, one of a function that catches what its
+        // callees raise, and one of the library's own `exit`, which returns.
+        for (caller, callee) in [
+            ("calls_maybe", "dies"),
+            ("calls_catcher", "catches"),
+            ("calls_exit", "exit"),
+        ] {
+            let what = format!("{file} {caller}");
+            let answer = of(caller);
+            let shown = text(&answer);
+            // `blne` behind an `it` is not modeled in Thumb code, and the text
+            // says so where the call stands.
+            if shown.contains("Thumb IT predicated instruction effects are unsupported") {
+                assert_eq!((caller, column), ("calls_maybe", 0), "{what}: {shown}");
+                assert_eq!(answer["status"], "partial", "{what}: {answer}");
+            } else {
+                line_after_call(shown, callee, column);
+            }
+            for end in [NO_FALLTHROUGH, FUNCTION_END] {
+                assert!(!shown.contains(end), "{what}: {shown}");
+            }
+            assert!(shown.contains("return "), "{what}: {shown}");
+        }
+    }
+}
+
+/// The words behind a call that does not return are no code: what one of them
+/// loads, read as an instruction, is no constant of the function, and the path
+/// behind the next call stays.
+#[test]
+fn an_arm32_word_that_reads_as_a_load_ends_no_path() {
+    let file = "arm32-words.so";
+    let scratch = fixtures::Scratch::new("noreturn-words");
+    for (function, callee, end, status) in [
+        ("through", "*(uint32_t*)arm_r1)(", FUNCTION_END, "partial"),
+        ("direct", "sub_1cc(", NO_FALLTHROUGH, "complete"),
+    ] {
+        let answer = decompile(&scratch, file, function);
+        assert_eq!(answer["status"], status, "{function}: {answer}");
+        let shown = text(&answer);
+        let mut lines = shown.lines().map(str::trim);
+        let call = lines.by_ref().any(|line| line.contains(callee));
+        assert!(call, "{function}: {shown}");
+        assert_eq!(lines.next(), Some(end), "{function}: {shown}");
+        assert!(shown.contains(" work("), "{function}: {shown}");
+        let returned = |line: &str| line.contains("return ") && line.ends_with(" + 1;");
+        assert!(shown.lines().any(returned), "{function}: {shown}");
+    }
+}
+
+/// What the exception index of an ARM32 image says is needed for a proof that
+/// ends a path wherever the call stands: without the index a function may
+/// have a handler nobody knows of. A call behind which nothing continues ends
+/// its path all the same.
+#[test]
+fn an_arm32_proof_stands_alone_only_with_the_exception_index() {
+    for (file, column) in ARM32_IMAGES {
+        // No program header names the index, or it is not made of whole rows.
+        for (what, field, value) in [("none", 0, 0_u32), ("cut", 16, 12)] {
+            let scratch = fixtures::Scratch::new(&format!("noreturn-{what}-{file}"));
+            let mut bytes = std::fs::read(fixture(file)).unwrap();
+            let headers: Vec<usize> = (0..usize::from(bytes[44]))
+                .map(|index| 52 + 32 * index)
+                .filter(|&at| bytes[at..at + 4] == 0x7000_0001_u32.to_le_bytes())
+                .collect();
+            assert_eq!(headers.len(), 1, "{file}");
+            let at = headers[0] + field;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let path = scratch.0.join(file);
+            std::fs::write(&path, bytes).unwrap();
+            for (caller, ends) in [("calls_on", false), ("calls", true)] {
+                let start = format!("0x{:x}", arm32_start(caller, column));
+                let answer = zword(&scratch, &["decompile", path.to_str().unwrap(), &start]);
+                let answer: Value = serde_json::from_str(&answer).expect("JSON output");
+                let after = line_after_call(text(&answer), "dies", column);
+                assert_eq!(after == NO_FALLTHROUGH, ends, "{file} {what}: {answer}");
+                assert!(text(&answer).contains("return "), "{file} {what}: {answer}");
+            }
+        }
+    }
+}
+
+/// Two pairs of C++ functions that call each other. Every path of
+/// `leave_type` and `leave_error` ends in `exit`, so a call to them ends its
+/// path wherever it stands, and what its caller catches is still shown. The
+/// other pair may throw instead, so nothing is concluded for a caller that
+/// goes on after the call.
+#[test]
+fn a_cycle_that_only_exits_ends_its_callers_and_one_that_throws_does_not() {
+    for file in ["cycles-gcc-O1.x64", "cycles-clang-O1.a64"] {
+        let scratch = fixtures::Scratch::new(&format!("noreturn-{file}"));
+        let shown = |function: &str| {
+            let answer = decompile(&scratch, file, function);
+            assert_eq!(answer["status"], "complete", "{file} {function}: {answer}");
+            text(&answer).to_owned()
+        };
+        for function in ["caught_leave", "plain_leave"] {
+            let text = shown(function);
+            assert!(text.contains(NO_FALLTHROUGH), "{file}: {text}");
+            assert!(!text.contains("return 7;"), "{file}: {text}");
+        }
+        assert!(!shown("caught_leave").contains("return 1;"), "{file}");
+        assert!(shown("plain_leave").contains("return 1;"), "{file}");
+        for (function, after) in [("caught_throw", "return 1;"), ("plain_throw", "return 7;")] {
+            let text = shown(function);
+            assert!(text.contains(after), "{file}: {text}");
+        }
+        // The pads of an AArch64 ELF function are not shown.
+        if file.ends_with(".x64") {
+            for function in ["caught_leave", "caught_throw"] {
+                let text = shown(function);
+                assert!(text.contains("__cxa_begin_catch("), "{file}: {text}");
+                assert!(text.contains("return 0xffffffff;"), "{file}: {text}");
+            }
+        }
     }
 }

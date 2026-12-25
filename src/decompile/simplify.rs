@@ -104,6 +104,12 @@ pub struct Options {
     pub arm_predicated_selects: bool,
     /// Resolve an ARM32 subtraction proven zero on an equality arm.
     pub arm_subtract_zero_selects: bool,
+    /// Resolve a select inside an arm of a select on the same or the
+    /// opposite condition, whatever the arms are.
+    pub opposite_selects: bool,
+    /// Read a bitwise operation on the low part of a register as one on the
+    /// register.
+    pub low_part_operations: bool,
 }
 
 impl Default for Options {
@@ -117,6 +123,8 @@ impl Default for Options {
             mba_carry_add: false,
             arm_predicated_selects: false,
             arm_subtract_zero_selects: false,
+            opposite_selects: false,
+            low_part_operations: false,
         }
     }
 }
@@ -325,7 +333,7 @@ fn kind_index(kind: Kind) -> usize {
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
 fn rule_buckets(options: &Options) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 48] = [const { OnceLock::new() }; 48];
+    static BUCKETS: [OnceLock<RuleBuckets>; 192] = [const { OnceLock::new() }; 192];
     let conditions = options.conditions;
     let signed_add = conditions && options.aarch64_signed_add;
     let index = usize::from(conditions)
@@ -333,7 +341,9 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
         + 3 * usize::from(options.mba_add)
         + 6 * usize::from(options.mba_carry_add)
         + 12 * usize::from(options.arm_predicated_selects)
-        + 24 * usize::from(options.arm_subtract_zero_selects);
+        + 24 * usize::from(options.arm_subtract_zero_selects)
+        + 48 * usize::from(options.opposite_selects)
+        + 96 * usize::from(options.low_part_operations);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
@@ -341,6 +351,7 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
                 && (rule.id != rules::MBA_ADD || options.mba_add)
                 && (rule.id != rules::MBA_CARRY_ADD || options.mba_carry_add)
+                && (rule.id != rules::INSERT_LOW_OPERATION || options.low_part_operations)
                 && (options.arm_predicated_selects
                     || !matches!(
                         rule.id,
@@ -348,6 +359,7 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
                     ))
                 && (rule.id != rules::SELECT_EQUAL_SUBTRACT_ZERO
                     || options.arm_subtract_zero_selects)
+                && (rule.id != rules::SELECT_OPPOSITE_CONDITION || options.opposite_selects)
             {
                 buckets[kind_index(rule.kind)].push(rule);
                 if rule.kind == Kind::Bin {

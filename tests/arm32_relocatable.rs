@@ -14,6 +14,10 @@ use std::process::Command;
 use zword::elf_rel::LayoutReport;
 use zword::image::Image;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -568,6 +572,18 @@ fn unknown_relocation_types_are_reported_and_their_branches_marked() {
     );
     // The other calls of __gnu_mcount_nc still reach its stub.
     assert_eq!(a32_branch_target(&image, 0x10054), 0x12000);
+    // The marker says that the target is not known, not that the call never
+    // returns: the path goes on behind it.
+    let graph = graph_of(&image, 0x10000);
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| record.address == 0x10014),
+        "{:?}",
+        graph.warnings
+    );
 
     // A data relocation of an unknown type keeps the stored word: .rel.rodata
     // at 0xdd0, row 0 is R_ARM_ABS32 dev_open at .rodata+0 (stored 0).
@@ -978,7 +994,7 @@ fn copy_private(from: &Path, to: &Path) {
 fn zword(arguments: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(arguments)
-        .output()
+        .answer()
         .unwrap();
     // Failures are reported on standard output as a JSON reply.
     assert!(
@@ -1029,12 +1045,13 @@ fn stored_modules_sweep_and_decompile_with_kernel_symbol_names() {
         assert_eq!(progress["failed"], 0, "{object}");
         assert_eq!(progress["unsupported"], 0, "{object}");
         // Whole: zw_sum, dev_open, zw_sum16, zw_release, init_module and
-        // cleanup_module. Partial, each with its reason: dev_ioctl (a run
-        // of conditionally executed instructions, which the ARM32 lifter
-        // does not model) and the 6 synthesized stubs, whose jump through
-        // an import slot has no target in the object.
-        assert_eq!(progress["complete"], 6, "{object}: {run}");
-        assert_eq!(progress["partial"], 7, "{object}: {run}");
+        // cleanup_module, and in A32 code dev_ioctl. Partial, each with its
+        // reason: the Thumb dev_ioctl (an IT block with loads, which the
+        // lifter does not model) and the 6 synthesized stubs, whose jump
+        // through an import slot has no target in the object.
+        let a32 = object == "kmod-arm.ko";
+        assert_eq!(progress["complete"], 6 + u64::from(a32), "{object}: {run}");
+        assert_eq!(progress["partial"], 7 - u64::from(a32), "{object}: {run}");
         for name in [
             "zw_sum",
             "dev_open",
@@ -1123,11 +1140,26 @@ fn stored_modules_sweep_and_decompile_with_kernel_symbol_names() {
             release.contains("kfree(") && release.contains("tail call"),
             "{object}: {release}"
         );
-        // dev_ioctl reads jiffies (its data cell, 0x15000) and says what it
-        // does not model.
+        // dev_ioctl reads jiffies (its data cell, 0x15000). The Thumb one
+        // says what it does not model.
         let (status, ioctl) = pseudocode(store, &id, "dev_ioctl");
-        assert_eq!(status, "partial", "{object}: {ioctl}");
         assert!(ioctl.contains("g_15000"), "{object}: {ioctl}");
+        if a32 {
+            // case 1: g_buf[arg & 15] = jiffies, 0; case 2: g_buf[arg &
+            // 15]; else -25.
+            assert_eq!(status, "complete", "{object}: {ioctl}");
+            for part in [
+                "arm_r1 == 1",
+                "= g_15000;",
+                "return 0;",
+                "if (arm_r1 != 2) return 0xffffffe7;",
+                "(arm_r2 & 0xf) * 4",
+            ] {
+                assert!(ioctl.contains(part), "{object}: {part} in {ioctl}");
+            }
+        } else {
+            assert_eq!(status, "partial", "{object}: {ioctl}");
+        }
     }
 }
 

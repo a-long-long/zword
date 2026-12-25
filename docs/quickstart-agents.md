@@ -410,7 +410,7 @@ A stripped file may lack the declaration. If you know the start from a separate 
 | `preparing` | the call's `budget_ms` ran out while building an index | repeat `retry`, or repeat it with a larger `budget_ms` to wait in one call |
 | `busy` | the server is at capacity | wait `retry_after_ms` and repeat |
 
-Each index summary (`index`, `reference_index`, `function_index`) carries `completeness`, and a brief `partial` answer copies it into `partial_reasons`. `completeness.state` is one of:
+Each index summary (`index`, `reference_index`, `function_index`) carries `completeness`, and a brief `partial` answer copies it into `partial_reasons`. For a `decompile` answer, `partial_reasons` lists the gaps of the text instead: each kind of instruction or value it does not express, with the first address, and what the applied types leave open. `completeness.state` is one of:
 
 | State | Meaning |
 | --- | --- |
@@ -422,7 +422,7 @@ Each index summary (`index`, `reference_index`, `function_index`) carries `compl
 
 A call's own time bound is never reported as `partial`: it is `status: "preparing"`.
 
-A native `decompile` answer reports pseudocode coverage in `decompilation.status`, the graph in `graph.status` and the lifted instructions in `decompilation.ir_status`. It includes `decompilation.confidence` when the saved result carries it. Check `abi_assumed_calls` and `heuristic_arity_calls` before relying on calling conventions or argument counts, even when pseudocode coverage is `complete`. Full detail adds `decompilation.ssa_status` and the counts of instructions rendered exactly, partially or opaquely.
+A native `decompile` answer reports pseudocode coverage in `decompilation.status`, the graph in `graph.status` and the lifted instructions in `decompilation.ir_status`. It includes `decompilation.confidence` when the saved result carries it. Check `abi_assumed_calls` and `heuristic_arity_calls` before relying on calling conventions or argument counts, even when pseudocode coverage is `complete`. `undecided_result: true` (ARM32 and AArch64) says that the code does not show whether the function returns a result: one path leaves the result register as the function received it and what the others leave there can be a leftover of a call or, in Go code, of a reload. On ARM32 it is also set where a floating-point result of an import that the function uses is still in the result register at a return. Full detail adds `decompilation.ssa_status` and the counts of instructions rendered exactly, partially or opaquely.
 
 For the final SSA status, use `decompilation.ssa_status` in a full reply or `ssa_status` on a pinned `read_decompilation` page. When Zword cannot order integer and floating-point parameters, the final SSA and pseudocode statuses say `partial`. The schema 9 SSA provenance document says `partial` too under semantic bit 105 (0.2.4 profiles); a document saved under an earlier profile can still record `complete`. Check `read_decompilation_diagnostics` with the same artifact ID before relying on the printed argument order.
 

@@ -1725,6 +1725,56 @@ fn a_stack_cookie_check_keeps_the_return_value_under_the_microsoft_convention() 
     check_citations("cookie", &output);
 }
 
+/// The text under today's profile of a function that does `before`, sets AL to 1
+/// and returns behind a stack-cookie check.
+fn byte_in_front_of_a_check(before: Effect) -> String {
+    let ir = program(vec![
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x28), xor(load(absolute(0x5000)), read("rsp"))),
+        before,
+        Effect::Write {
+            destination: location("rax", 0, 8),
+            value: Value::Constant { value: 1, bits: 8 },
+            zero_extend_upper: false,
+        },
+        write("rcx", xor(load(based("rsp", 0x28)), read("rsp"))),
+        call(CallConvention::MicrosoftX64, None),
+        adjust("rsp", 0x38),
+        ret(),
+    ]);
+    let profile = crate::decompile::profile::current();
+    let side = Some(side("pe", "x86_64"));
+    let output = crate::decompile::emit::tests::run_profile(&ir, side, profile);
+    let text = text_of(&output);
+    assert!(
+        header(&text).contains("stack-cookie check taken to keep rax"),
+        "{text}"
+    );
+    text
+}
+
+/// `call h; mov al, 1`, then the check and the return: the byte is the result,
+/// and what `h` left stands above it, as in a function without a cookie.
+#[test]
+fn a_byte_behind_which_the_stack_cookie_is_checked_is_the_result() {
+    let text = byte_in_front_of_a_check(call(CallConvention::MicrosoftX64, None));
+    assert!(text.contains("uint8_t sub_0("), "{text}");
+    assert!(
+        text.contains("sub_9000(/* unknown arguments */);"),
+        "{text}"
+    );
+    assert!(text.contains("return 1;"), "{text}");
+}
+
+/// `mov rax, [rdx]; mov al, 1` can change the first byte of a structure. The
+/// check hands RAX on and is no reader of what stands above the byte.
+#[test]
+fn a_check_is_no_other_use_of_what_stands_above_a_byte() {
+    let text = byte_in_front_of_a_check(write("rax", load(based("rdx", 0))));
+    assert!(text.contains("uint64_t sub_0("), "{text}");
+    assert!(text.contains("& 0xffffffffffffff00) | 1;"), "{text}");
+}
+
 #[test]
 fn only_a_loaded_value_scrambled_with_the_stack_pointer_marks_a_stack_cookie_check() {
     // The same code with an argument that is a loaded value combined with
@@ -2602,6 +2652,43 @@ fn format_strings_count_the_arguments_their_conversions_take() {
     assert_eq!(scanf("%[]x]%n"), Some((2, 0)));
 }
 
+/// `printf("%lld", x)` on a 32-bit processor passes the format and two words
+/// of `x`, on ARM32 behind an empty one: counting one word for it would drop
+/// half of the number.
+#[test]
+fn a_format_that_takes_two_words_counts_nothing_on_32_bit_processors() {
+    use super::{FormatFamily, format_conversions, takes_two_words};
+    let takes = |text, word| {
+        let (_, floats) = format_conversions(text, FormatFamily::Printf).unwrap();
+        takes_two_words(text, floats, word)
+    };
+    for wide in [
+        "%lld",
+        "%d %llx",
+        "%jd",
+        "%qu",
+        "%Ld",
+        "%I64u",
+        "%-8I64d|",
+        "%f",
+        "%d %5.2f",
+        "%%%lld",
+        "100%% %*lli",
+    ] {
+        assert!(takes(wide, 4), "{wide}");
+        assert!(!takes(wide, 8), "{wide}");
+    }
+    for narrow in [
+        "%d", "%ld %lu", "%zu", "%td", "%s %p", "%hhx", "%I32d", "%%lld", "%d%%lld", "100%%", "%c",
+        "%.*s", "%5d ll",
+    ] {
+        assert!(!takes(narrow, 4), "{narrow}");
+    }
+    // AVR: a word has two bytes, and `long` four.
+    assert!(takes("%ld", 2));
+    assert!(!takes("%d %s", 2));
+}
+
 #[test]
 fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
     use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
@@ -2729,4 +2816,41 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
         image_convention(SCHEMA, &side("elf", "x86_64")),
         Some(CallConvention::SysvAmd64)
     );
+}
+
+/// A register that holds a value on one path and a leftover on the other is no
+/// argument of a callee whose whole code reads none, unless a declaration of
+/// the callee has a parameter there.
+#[test]
+fn a_declared_parameter_stays_where_the_code_of_the_callee_reads_none() {
+    struct ReadsNone;
+    impl CalleeSource for ReadsNone {
+        fn closed_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+            Some(0)
+        }
+    }
+    let arg = Arg {
+        loc: ArgLoc::Register(0),
+        value: 0,
+        written: true,
+        spare: false,
+        pointer: false,
+        declared: Default::default(),
+    };
+    let site = CallSite {
+        target: Target::Direct { address: 0x9000 },
+        convention: Some(CallConvention::Aapcs64),
+        args: Vec::new(),
+        mem: 0,
+        link_address: None,
+        assumption: None,
+    };
+    let held = |declared: usize, callees: &dyn CalleeSource| {
+        let state = vec![Some((&arg, Held::SetOrLeft)), None];
+        let state = without_leftovers(state, declared, &site, CallConvention::Aapcs64, callees);
+        state[0].map(|(_, held)| held)
+    };
+    assert_eq!(held(0, &ReadsNone), None);
+    assert_eq!(held(1, &ReadsNone), Some(Held::Set));
+    assert_eq!(held(0, &NoCallees), Some(Held::Set));
 }

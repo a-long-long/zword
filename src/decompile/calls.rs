@@ -16,24 +16,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
+use crate::ir::{
+    BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, FunctionIr, InstructionIr,
+    Location, Value as IrValue,
+};
 use crate::pe_metadata::PeImportTarget;
 use crate::ssa::Variable;
 
 use super::abi::{AbiId, MIPS_O32};
 use super::confidence::Confidence;
 use super::hir::{
-    Arg, ArgLoc, Assumption, AssumptionKind, BlockId, BlockKind, CallSite, Class, Function, Issue,
-    IssueKind, Op, RetLoc, Target, Terminator, Value, ValueId, Var, VarId,
+    Arg, ArgLoc, Assumption, AssumptionKind, BlockId, BlockKind, CallSite, Class, Declared,
+    Function, Issue, IssueKind, Op, RetLoc, Target, Terminator, Value, ValueId, Var, VarId,
 };
 use super::id_hash::IdMap;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx};
 use super::pipeline::GraphSideInfo;
+use super::profile::SemanticProfile;
 use super::ssa_build::integer_return_register;
 use super::stack_arguments::StackWidths;
 
+#[path = "calls_arm.rs"]
+pub(crate) mod arm;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+#[path = "calls_x64.rs"]
+pub(crate) mod x64;
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
@@ -270,6 +278,26 @@ impl CallerStructs {
     }
 }
 
+/// An answer of [`CalleeSource::used_reads`]: argument registers of the
+/// convention as masks, each as far as the code of the function was followed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsedReads {
+    /// It reads them. Those of `open` are not among them.
+    pub registers: u32,
+    /// In ARM32 and 32-bit PowerPC code, `registers` without those it only
+    /// stores as received, in a push that may make room or for `va_arg`
+    /// (`BodyReads::kept`).
+    pub used: u32,
+    /// It moves them for a call (`BodyReads::moved`).
+    pub moved: u32,
+    /// It hands them on through a pointer as received (`BodyReads::through`).
+    pub through: u32,
+    /// ARM32 code pushes them, and nothing but this is open: whether a call in
+    /// it takes the word from the stack (`BodyReads::open`).
+    /// `CalleeSource::argument_reads` has them, too.
+    pub open: u32,
+}
+
 /// The seam through which facts from outside the function reach call
 /// recovery: symbol names and declared prototypes. The default knows
 /// nothing, so a function decompiled without any index gets the same
@@ -285,6 +313,26 @@ pub trait CalleeSource {
     /// A separate positive check of the ARM32 ELF argument layout for
     /// local output pointers. A VFP declaration alone cannot exclude Go.
     fn arm32_output_layout(&self) -> bool {
+        false
+    }
+
+    /// The image's data symbols name the globals of its ARM32 functions
+    /// (`CallTable::global_names`): a PlayStation Vita module, whose
+    /// imported variables have no other name in the text.
+    fn names_globals(&self) -> bool {
+        false
+    }
+
+    /// The imported variable `address` is of, in an image where zword gave
+    /// each one an address of its own, and the offset from its start. Only an
+    /// image that `names_globals` has any.
+    fn imported_place(&self, _address: u64) -> Option<(String, i64)> {
+        None
+    }
+
+    /// The answer to `arm32_vfp_arguments` is zword's assumption: the image
+    /// does not say how floating-point arguments are passed.
+    fn assumes_vfp_arguments(&self) -> bool {
         false
     }
 
@@ -324,7 +372,9 @@ pub trait CalleeSource {
     /// The import a PE32 i386 thunk at `address` reaches: the thunk is one
     /// `jmp dword ptr [slot]` (`FF 25` with the slot's absolute address)
     /// through a slot of the image's 4-byte import address table, ordinary
-    /// or delay-load. Only semantic row 84 asks
+    /// or delay-load. For an AArch64 PE image, the import a stub at
+    /// `address` reaches (`analysis::import_stub_slot`). Only semantic row
+    /// 84 asks for the first and only bit 60 for the second
     /// (`super::pe32_thunks::Pe32ImportThunks`).
     fn pe32_import_thunk(&self, _address: u64) -> Option<Pe32ImportThunk> {
         None
@@ -389,6 +439,24 @@ pub trait CalleeSource {
         None
     }
 
+    /// The declaration of an x86-64 library function that fixes the
+    /// register or stack slot of every parameter (`x64::fixed`). In a PE
+    /// image it is that of a function which the image binds to a library
+    /// that exports it; a matching name alone gives none. In an ELF or
+    /// Mach-O image it is that of an import with the name, as for
+    /// [`Self::prototype`]. `floats`: only a declaration with a parameter
+    /// in an XMM register under this convention, for which
+    /// [`Self::prototype`] has no answer. In an ELF image of the base AAPCS32
+    /// the parameters are the words of the declared ones (`arm::core_words`).
+    /// Asked under bit 60 only.
+    fn fixed_prototype(
+        &self,
+        _callee: &Callee<'_>,
+        _floats: Option<CallConvention>,
+    ) -> Option<Prototype> {
+        None
+    }
+
     /// A signature solely for a register-forwarding tail jump. A matching
     /// pair of ELF declarations can supply this without promoting a
     /// symbol-name match to a library binding.
@@ -406,11 +474,33 @@ pub trait CalleeSource {
         None
     }
 
+    /// Where the image defines the symbol of the PLT stub at `_stub`, as the
+    /// evidence of the graph says.
+    fn export_definition(&self, _stub: u64) -> Option<u64> {
+        None
+    }
+
     /// A documented void result of an exactly bound runtime import. The
     /// caller's return register is still clobbered, but it is not a value
     /// returned by the callee.
     fn returns_void(&self, _callee: &Callee<'_>) -> bool {
         false
+    }
+
+    /// Whether the name a table gives `callee`, an address or a slot, is that
+    /// of a function declared without a result (`void_callees::is_declared`).
+    fn declared_void(&self, _callee: &Callee<'_>) -> bool {
+        false
+    }
+
+    /// What is in the integer result register behind a call of the function at
+    /// `address`, where its code shows that it sets no result there
+    /// (`void_callees::resolve`) and nothing else says that it has one. What
+    /// functions without a result left there is no declaration: a caller that
+    /// reads the register knows better. The answer must be a function of the
+    /// image and the address alone.
+    fn no_result(&self, _address: u64) -> Option<super::void_callees::NoResult> {
+        None
     }
 
     /// An original Mach-O stub's verified binding to a libobjc ARC helper.
@@ -482,6 +572,17 @@ pub trait CalleeSource {
         self.unwind_entry_for(entry, x64_evidence)
     }
 
+    /// What the exception table of the function start `entry` of an x86-64
+    /// ELF image says that has frame descriptions but no index of them.
+    /// Asked with semantic bit 60, where `unwind_entry_with` has no answer.
+    /// Replay already holds the selected answer.
+    fn unwind_entry_later(
+        &self,
+        _entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        None
+    }
+
     /// The ELF unwind row that covers `address`, when it is not itself a
     /// part of another function (`unwind_parts`): the function a part's
     /// jump out of it continues in. Only the unwind-parts layer asks.
@@ -546,6 +647,14 @@ pub trait CalleeSource {
         None
     }
 
+    /// The first stack slot from which on the function at `address` is known
+    /// to read none, at most `MAX_STACK_ARGUMENTS`
+    /// (`stack_arguments::end_of_reads`). Asked about a function with an answer
+    /// of [`Self::stack_argument_widths`], for a push that may only make room.
+    fn stack_arguments_end(&self, _address: u64, _convention: CallConvention) -> Option<u8> {
+        None
+    }
+
     /// The floating-point argument registers the function of the image at
     /// `address` reads under `convention` before writing them, as a mask
     /// (bit `i` for XMM `i`), following the PLT stubs of the image's own
@@ -557,12 +666,60 @@ pub trait CalleeSource {
         None
     }
 
+    /// The vector argument registers the function at `address` reads under
+    /// AAPCS64, the hard-float AAPCS32 or System V AMD64, those it may read
+    /// and what it leaves in the first (`arm_vectors::Reads`), following
+    /// the functions it hands its own arguments on to. `None` when nothing
+    /// is known of it.
+    fn vector_argument_reads(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        None
+    }
+
+    /// Whether the function at `address` is seen to take or to return a
+    /// floating-point value under a convention of `float_look`: whether
+    /// [`Self::vector_argument_reads`] has anything to say that the
+    /// integer argument registers do not. Asked of every direct call, so
+    /// that a function without floating-point calls asks nothing more.
+    fn passes_floats(&self, address: u64, convention: CallConvention) -> bool {
+        self.vector_argument_reads(address, convention)
+            .is_some_and(|reads| reads.passes())
+    }
+
     /// The XMM registers the x64 PE unwind codes of the function at
     /// `entry` save (`UWOP_SAVE_XMM128`, `UWOP_SAVE_XMM128_FAR`), bit `i`
     /// for XMM `i`, when an exception directory entry starts there; `None`
     /// when none does. Only the floats-and-saves layer asks, for a
     /// Microsoft x64 function that stores XMM6-XMM15 in its frame.
     fn saved_vector_registers(&self, _entry: u64) -> Option<u16> {
+        None
+    }
+
+    /// What the AArch64 function at `address` does with the X8 its caller sets
+    /// (`result_addresses`, `PassSet::OUTPUTS_025_LATER`), the register of the
+    /// address a large result is written to. Asked for every direct call, and
+    /// with `own` for the function that is decompiled, where the answer also
+    /// says whether a caller may read its X0. The answer must be a function of
+    /// the image, the address and `own` alone.
+    fn result_address(&self, _address: u64, _own: bool) -> Option<super::result_addresses::Answer> {
+        None
+    }
+
+    /// The registers the function at `address` reads although `convention`
+    /// passes nothing in them (`entry_registers`), and those it leaves changed
+    /// for its caller (`left_registers`), under
+    /// `PassSet::OUTPUTS_025_LATER`. Asked for every direct call and jump, and
+    /// for the function that is decompiled. `None` where there are none, or
+    /// where that is not known. The answer must be a function of the image,
+    /// the address and the convention alone.
+    fn side_registers(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::entry_registers::SideRegisters> {
         None
     }
 
@@ -589,6 +746,15 @@ pub trait CalleeSource {
         None
     }
 
+    /// Whether the function at `address` reads the argument register of
+    /// `convention` at `place`, or one behind it, by
+    /// [`argument_reads`](Self::argument_reads). Its first instructions may
+    /// say so already, which costs far less.
+    fn reads_argument_from(&self, address: u64, convention: CallConvention, place: usize) -> bool {
+        self.argument_reads(address, convention)
+            .is_some_and(|mask| mask >> place != 0)
+    }
+
     /// The argument registers the function of the image at `address` reads
     /// (as [`argument_reads`](Self::argument_reads)), when its body and every
     /// body it hands a register on to are closed: each was traversed whole
@@ -596,6 +762,34 @@ pub trait CalleeSource {
     /// Asked only by the valid-C layer, for a direct call under a C
     /// convention that no prototype counts.
     fn closed_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
+    /// The argument registers the function of the image at `address` may
+    /// read (`may_read`): a register outside the mask is no argument the
+    /// callee uses, whatever the caller left in it. `None` where any of them
+    /// may be read. Asked under the 0.2.5 outputs, for a direct call that no
+    /// prototype counts, where the last argument registers hold what the
+    /// function itself uses.
+    fn argument_reads_at_most(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
+    /// What the function of the image at `address` reads where
+    /// [`Self::closed_argument_reads`] does not know it: the argument
+    /// registers, and whether it reads no others. A function it hands a
+    /// register on to through a PLT stub counts as the image's own definition
+    /// of the stub's symbol. Asked under semantic bit 60 alone, for a call
+    /// behind which the stack protector left something in an argument
+    /// register.
+    fn guarded_reads(&self, _address: u64, _convention: CallConvention) -> Option<(u32, bool)> {
+        None
+    }
+
+    /// What the code of the function at `address` does with its argument
+    /// registers ([`UsedReads`]). Asked under the 0.2.5 outputs for a direct
+    /// call that no prototype counts and whose list may end too early.
+    fn used_reads(&self, _address: u64, _convention: CallConvention) -> Option<UsedReads> {
         None
     }
 
@@ -693,6 +887,44 @@ pub trait CalleeSource {
         _address: u64,
         _view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
+        None
+    }
+
+    /// What the code after a direct call of the AArch64 function at
+    /// `address` does first with the X0 the function left there, where it
+    /// uses it (the shared-results layer, semantic profile bit 60). The
+    /// image and the address determine the answer.
+    fn result_read(&self, _address: u64) -> Option<super::pair_results::ResultRead> {
+        None
+    }
+
+    /// Whether the callers of the function at `address` read its result from
+    /// XMM0 and never from RAX, and whether XMM1 may hold a second half of it
+    /// (`return_uses::float_results`, `PassSet::OUTPUTS_025_LATER`); `None`
+    /// where neither is told. `shown` is what the text of the function shows
+    /// without the answer. A function of the image and the arguments alone; the
+    /// answers for one address do not contradict each other.
+    fn float_result(
+        &self,
+        _address: u64,
+        _shown: super::return_uses::float_results::Shown,
+    ) -> Option<super::return_uses::float_results::FloatResult> {
+        None
+    }
+
+    /// Whether the function at `address`, called as code in `mode`, leaves
+    /// the second integer result register of `convention` as its caller set
+    /// it, and whether it reads what the caller left there
+    /// (`second_registers`, `PassSet::OUTPUTS_025_LATER`). Asked for a
+    /// direct call after which the caller reads that register, and for one
+    /// that may pass nothing in it. The answer must be a function of the
+    /// image, the address and the mode alone.
+    fn second_register(
+        &self,
+        _address: u64,
+        _mode: crate::arm32::ArmMode,
+        _convention: CallConvention,
+    ) -> Option<super::second_registers::SecondRegister> {
         None
     }
 
@@ -871,17 +1103,28 @@ impl TableName {
     }
 }
 
-/// The import a PE32 i386 jump thunk reaches
-/// (`CalleeSource::pe32_import_thunk`).
+/// The import a PE32 i386 jump thunk, an AArch64 PE import stub, or an import
+/// stub of an ELF image reaches (`CalleeSource::pe32_import_thunk`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pe32ImportThunk {
-    /// The import address table slot the thunk jumps through (observed).
+    /// The slot the thunk jumps through (observed).
     pub slot: u64,
-    /// The library the slot's descriptor names (observed).
+    /// The library the slot's descriptor names (observed); empty for ELF.
     pub library: String,
     /// The import's name; absent for an import by ordinal.
     pub name: Option<String>,
     pub ordinal: Option<u16>,
+}
+
+impl Pe32ImportThunk {
+    /// The import, as a question to a callee source.
+    pub(crate) fn callee(&self) -> Callee<'_> {
+        Callee::Import {
+            library: &self.library,
+            name: self.name.as_deref(),
+            ordinal: self.ordinal,
+        }
+    }
 }
 
 /// What a name table says starts at an address.
@@ -946,6 +1189,95 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
     }
 }
 
+/// The vector registers a jump out of the function hands to a callee known
+/// to read them. The builder names them also where no instruction of the
+/// function does: `return exp(g(x));` is `call g; jmp exp`, and the argument
+/// is what the first call left in the register.
+pub(super) fn jump_inputs(
+    ir: &FunctionIr,
+    side: Option<&GraphSideInfo>,
+    sites: &super::xmm_results::Sites,
+) -> Vec<&'static str> {
+    if sites.declared.is_empty() && sites.needed.is_empty() {
+        return Vec::new();
+    }
+    let read = ir
+        .blocks
+        .iter()
+        .filter_map(|block| block.instructions.last())
+        // A call names them itself.
+        .filter(|last| {
+            !last
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .fold(0, |read, last| {
+            let [declared, _] = sites.declared(last.address).to_le_bytes();
+            read | declared | sites.needed(last.address)
+        });
+    let names = side
+        .and_then(|side| match side.architecture.as_str() {
+            // `needed` is empty where the file is not hard-float.
+            "arm" => Some(CallConvention::Aapcs32Vfp),
+            isa => convention_for_image(&side.format, isa),
+        })
+        .and_then(super::ssa_build::float_argument_registers)
+        .unwrap_or(&[]);
+    names
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| read & (1 << index) != 0)
+        .map(|(_, root)| *root)
+        .collect()
+}
+
+/// The registers a stub of the linker at `entry` hands on, in the order in
+/// which its import declares the parameters. `None` where `entry` is no such
+/// stub, nothing is declared, or a parameter is not in one register.
+pub(super) fn stub_parameters(
+    entry: u64,
+    side: &GraphSideInfo,
+    callees: &dyn CalleeSource,
+) -> Option<Vec<&'static str>> {
+    if !matches!(side.architecture.as_str(), "x86_64" | "aarch64") {
+        return None;
+    }
+    let abi = AbiId::default_for(&side.format, &side.architecture)?;
+    let callee = match callees.pe32_import_thunk(entry) {
+        Some(import) => Callee::Slot(import.slot),
+        None => Callee::Address(entry),
+    };
+    let declared = callees.fixed_prototype(&callee, None)?;
+    let row = super::protos::by_row_id(super::protos::RowId(declared.row))?;
+    let assignment = row
+        .assign(abi)
+        .filter(|assignment| assignment.status == super::abi::AssignStatus::Complete)?;
+    let register = |param: &super::abi::ParamLoc| match &param.place {
+        super::abi::Place::Regs(list) if param.certain => match list.as_slice() {
+            &[root] => Some(root),
+            _ => None,
+        },
+        _ => None,
+    };
+    assignment.params.iter().map(register).collect()
+}
+
+/// Whether functions of such an image ask what the functions they call read
+/// of the vector registers (`CalleeSource::vector_argument_reads`): the
+/// System V AMD64 convention, AAPCS64, and ELF ARM32 images that declare the
+/// hard-float AAPCS32.
+pub(crate) fn asks_vector_reads(format: &str, architecture: &str) -> bool {
+    match architecture {
+        "arm" => format == "elf",
+        "aarch64" | "x86_64" => matches!(
+            convention_for_image(format, architecture),
+            Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+        ),
+        _ => false,
+    }
+}
+
 /// Go's register convention (`ABIInternal`) on an architecture.
 pub fn go_register_convention(architecture: &str) -> Option<CallConvention> {
     match architecture {
@@ -955,12 +1287,38 @@ pub fn go_register_convention(architecture: &str) -> Option<CallConvention> {
     }
 }
 
+/// Whether the Go runtime tables list the function `ir` as the caller of one of
+/// its calls. Every layer that asks for the convention of a function comes
+/// here, and most functions have no such call, so all of it is looked at each
+/// time: plain loops, which builds without optimization run three times as
+/// fast as chained iterators.
+fn calls_as_go(ir: &FunctionIr) -> bool {
+    for block in &ir.blocks {
+        for instruction in &block.instructions {
+            for effect in &instruction.effects {
+                if let Effect::AbiCall {
+                    convention: CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64,
+                    go_evidence: Some(evidence),
+                    ..
+                } = effect
+                    && evidence.caller_entry == ir.entry
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The convention a function's own interface is summarised under: Go's
 /// register convention for a function the Go runtime tables list as the
 /// caller of one of its calls, and the image's convention otherwise.
+/// `profile` is the one the function is decompiled under.
 pub fn function_convention(
     ir: &FunctionIr,
     side: Option<&GraphSideInfo>,
+    profile: &SemanticProfile,
 ) -> Option<CallConvention> {
     let side = side?;
     // This model describes the current MIPS function's interface. Call sites
@@ -971,26 +1329,21 @@ pub fn function_convention(
     {
         return Some(CallConvention::MipsO32);
     }
-    let go = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .flat_map(|instruction| &instruction.effects)
-        .any(|effect| {
-            matches!(effect, Effect::AbiCall {
-                convention: CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64,
-                go_evidence: Some(evidence),
-                ..
-            } if evidence.caller_entry == ir.entry)
-        });
-    match go {
-        true => go_register_convention(&side.architecture),
+    let go = go_register_convention(&side.architecture).filter(|_| calls_as_go(ir));
+    match go.is_some() {
+        true => go,
         false
             if ir.schema_version >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
                 && side.format == "pe"
                 && side.architecture == "i386" =>
         {
-            Some(crate::x86_32_abi::own_convention(ir))
+            let rule =
+                crate::x86_32_abi::ReadRule::for_outputs_025(profile.has_outputs_025_later());
+            Some(crate::x86_32_abi::own_convention(
+                rule,
+                ir,
+                &side.own_convention,
+            ))
         }
         false => image_convention(ir.schema_version, side),
     }
@@ -1004,7 +1357,10 @@ pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvent
     if schema >= crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
         && side.architecture == "arm"
         && side.arm_mode.is_some()
-        && matches!(side.format.as_str(), "elf" | "raw_firmware" | "macho")
+        && matches!(
+            side.format.as_str(),
+            "elf" | "raw_firmware" | "macho" | crate::gba::FORMAT
+        )
     {
         return Some(if side.arm32_vfp_arguments {
             CallConvention::Aapcs32Vfp
@@ -1046,6 +1402,71 @@ pub fn assume_aapcs32_vfp(ir: &mut FunctionIr, side: Option<&GraphSideInfo>) {
     }
 }
 
+/// Whether a call in the text rests on the convention: its arguments are
+/// inferred by it, or one of them is in a VFP register.
+pub(super) fn passes_vfp_arguments(function: &Function, table: &CallTable) -> bool {
+    table.calls.iter().any(|call| {
+        call.convention.is_some() && call.assumption.is_some()
+            || call.args.iter().any(|argument| {
+                matches!(argument.place, ArgPlace::Register(var)
+                    if function.var_name(var).starts_with("arm_d"))
+            })
+    })
+}
+
+/// Whether an instruction of an ARM32 function reads or writes a register
+/// in which the hard-float AAPCS32 passes arguments and results (D0-D7), or
+/// may: what one that is not lifted uses is not known.
+pub fn uses_vfp_arguments(ir: &FunctionIr, thumb: bool) -> bool {
+    let argument = |variable: &Variable| {
+        matches!(variable, Variable::Register { root } if root
+            .strip_prefix("arm_d")
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| number < 8))
+    };
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| is_vfp_or_neon(&instruction.bytes, thumb))
+        .any(|instruction| {
+            instruction.status != crate::ir::LiftStatus::Exact
+                || instruction.effects.iter().any(|effect| {
+                    super::ssa_build::registers_of(effect)
+                        .is_none_or(|(reads, writes)| reads.iter().chain(&writes).any(&argument))
+                })
+        })
+}
+
+/// Whether instruction bytes, as hexadecimal text, are of the floating-point
+/// or Advanced SIMD extension (Arm ARM, A5.6, A6.3 and A7).
+pub(super) fn is_vfp_or_neon(bytes: &str, thumb: bool) -> bool {
+    let Some(word) = bytes
+        .get(..8)
+        .and_then(|text| u32::from_str_radix(text, 16).ok())
+    else {
+        return false;
+    };
+    let (first, coprocessor, simd, element) = if thumb {
+        let word = word.swap_bytes();
+        let (first, second) = (word & 0xffff, word >> 16);
+        (
+            first & 0xec00 == 0xec00,
+            second >> 8 & 0xf,
+            first & 0xef00 == 0xef00,
+            first & 0xff10 == 0xf900,
+        )
+    } else {
+        let word = word.swap_bytes();
+        (
+            word >> 28 != 0xf && (word >> 25 & 7 == 6 || word >> 24 & 0xf == 0xe),
+            word >> 8 & 0xf,
+            word >> 25 == 0x79,
+            word & 0xff10_0000 == 0xf400_0000,
+        )
+    };
+    first && matches!(coprocessor, 10 | 11) || simd || element
+}
+
 /// The returns of an ARM32 function under the hard-float AAPCS32
 /// (`GraphSideInfo::arm32_vfp_arguments`), by address: at each the builder
 /// observes D0, where the convention returns a floating-point result, as
@@ -1064,6 +1485,152 @@ pub fn arm32_vfp_returns(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> Vec<u
                 .any(|effect| matches!(effect, Effect::Arm32Return { .. }))
         })
         .map(|instruction| instruction.address)
+        .collect()
+}
+
+/// The register a call or a jump to `target` goes through: `bx r3`, `blr x2`,
+/// `call rdx`, `jalr a5`. Compilers put a function pointer into the first
+/// register no argument needs, often the next argument register. What it
+/// holds is the callee's address, so it is no evidence of an argument there
+/// or in a register before it, and an argument behind it would need it as
+/// well, but for the gap [`arguments`] looks at. A pointer the call loads
+/// from memory has none.
+///
+/// With branch protection an AArch64 tail call has to jump through X16 or
+/// X17, so the pointer goes there from the register it was in: `mov x16, x2;
+/// br x16`. That one is meant, as long as it still holds the pointer: only
+/// this asks for `before`, the instructions in front of the call or jump in
+/// its block.
+pub(super) fn called_through<'a>(
+    target: &'a crate::ir::ControlTarget,
+    before: impl FnOnce() -> &'a [crate::ir::InstructionIr],
+) -> Option<&'a crate::ir::RegisterName> {
+    use crate::ir::{BinaryOp, ControlTarget, InstructionIr, Location, RegisterName, Value};
+    /// The register whose copy the last write of `root` in `before` made,
+    /// where nothing writes it afterwards.
+    fn copied<'a>(before: &'a [InstructionIr], root: &str) -> Option<&'a RegisterName> {
+        let mut written = Vec::new();
+        for effect in before.iter().flat_map(|one| &one.effects).rev() {
+            if let Effect::Write {
+                destination: Location::Register { slice },
+                value,
+                ..
+            } = effect
+                && slice.root == root
+            {
+                // `mov x16, x2` is `orr x16, xzr, x2`.
+                let source = match value {
+                    Value::Binary {
+                        op: BinaryOp::Or,
+                        left,
+                        right,
+                        ..
+                    } if matches!(left.as_ref(), Value::Constant { value: 0, .. }) => right,
+                    value => value,
+                };
+                let Value::Read { location } = source else {
+                    return None;
+                };
+                return match location.as_ref() {
+                    Location::Register { slice } if slice.low_bit == 0 && slice.bits == 64 => {
+                        let kept = !written.iter().any(|variable| {
+                            matches!(variable, Variable::Register { root } if *root == slice.root)
+                        });
+                        kept.then_some(&slice.root)
+                    }
+                    _ => None,
+                };
+            }
+            // A call keeps neither X16 nor X17.
+            if matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }) {
+                return None;
+            }
+            written.extend(super::ssa_build::registers_of(effect)?.1);
+        }
+        None
+    }
+    /// The register whose whole value `value` is, but for the low bit a
+    /// RISC-V jump clears.
+    fn register(value: &Value) -> Option<&crate::ir::RegisterName> {
+        match value {
+            Value::Read { location } => match location.as_ref() {
+                Location::Register { slice } if slice.low_bit == 0 && slice.bits >= 32 => {
+                    Some(&slice.root)
+                }
+                _ => None,
+            },
+            Value::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } if matches!(right.as_ref(), Value::Constant { .. }) => register(left),
+            Value::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+                ..
+            } if matches!(right.as_ref(), Value::Constant { value: 0, .. }) => register(left),
+            _ => None,
+        }
+    }
+    let ControlTarget::Indirect { value } = target else {
+        return None;
+    };
+    let root = register(value)?;
+    if matches!(root.as_str(), "x16" | "x17") {
+        return Some(copied(before(), root).unwrap_or(root));
+    }
+    Some(root)
+}
+
+/// The register each jump out of the function goes through, by its address
+/// ([`called_through`]). A jump ends its block, on some CPUs with the
+/// instruction in its delay slot behind it. One that leaves the function has
+/// no successor, and at most the instruction behind it where it stands under
+/// a condition, as `bxne r3` does. (A call does not end a block. The builder
+/// asks for its register where it reaches the call.)
+pub(super) fn jumps_through(ir: &FunctionIr) -> BTreeMap<u64, crate::ir::RegisterName> {
+    let mut through = BTreeMap::new();
+    for block in ir.blocks.iter().filter(|one| one.successors.len() < 2) {
+        let end = block.instructions.len();
+        for (index, instruction) in block.instructions.iter().enumerate().skip(end.max(2) - 2) {
+            for effect in &instruction.effects {
+                if let Effect::Branch { target, .. } = effect
+                    && let Some(root) = called_through(target, || &block.instructions[..index])
+                {
+                    through.insert(instruction.address, root.clone());
+                }
+            }
+        }
+    }
+    through
+}
+
+/// Which blocks hold Go's stack-growth call (`call runtime.morestack*; jmp
+/// entry`), which restarts the function and returns no result: those whose
+/// last instruction jumps to the entry, or whose only successor is such a
+/// jump alone.
+pub(crate) fn restarting_blocks(ir: &FunctionIr) -> Vec<bool> {
+    let entry = ir.entry;
+    let jumps_to_entry = |instructions: &[crate::ir::InstructionIr]| {
+        instructions
+            .last()
+            .and_then(|last| super::tailcall::jump_destination(&last.effects))
+            == Some(entry)
+    };
+    let alone: BTreeSet<u64> = ir
+        .blocks
+        .iter()
+        .filter(|block| block.instructions.len() == 1 && jumps_to_entry(&block.instructions))
+        .map(|block| block.start)
+        .collect();
+    ir.blocks
+        .iter()
+        .map(|block| {
+            jumps_to_entry(&block.instructions)
+                || matches!(block.successors[..], [next] if alone.contains(&next))
+        })
         .collect()
 }
 
@@ -1089,31 +1656,9 @@ pub fn assume_go_register_abi(ir: &mut FunctionIr, side: Option<&GraphSideInfo>)
     let Some(assumed) = side.and_then(|side| go_register_convention(&side.architecture)) else {
         return 0;
     };
-    // Go's stack-growth call (`call runtime.morestack*; jmp entry`)
-    // restarts the function and returns no result: it stays unresolved,
-    // for the builder to treat as the restart it is (see
-    // `ssa_build`, `Plan::restarts`). A block whose last instruction
-    // jumps to the entry, or whose only successor is such a jump alone,
-    // holds one.
-    let entry = ir.entry;
-    let jumps_to_entry = |instructions: &[crate::ir::InstructionIr]| {
-        instructions
-            .last()
-            .and_then(|last| super::tailcall::jump_destination(&last.effects))
-            == Some(entry)
-    };
-    let restarting: Vec<bool> = ir
-        .blocks
-        .iter()
-        .map(|block| {
-            jumps_to_entry(&block.instructions)
-                || matches!(block.successors[..], [next] if ir.blocks.iter().any(|other| {
-                    other.start == next
-                        && other.instructions.len() == 1
-                        && jumps_to_entry(&other.instructions)
-                }))
-        })
-        .collect();
+    // Go's stack-growth call stays unresolved, for the builder to treat as
+    // the restart it is (see `ssa_build`, `Plan::restarts`).
+    let restarting = restarting_blocks(ir);
     let mut changed = 0;
     for (block, restarts) in ir.blocks.iter_mut().zip(restarting) {
         if restarts {
@@ -1140,7 +1685,7 @@ pub fn assume_go_register_abi(ir: &mut FunctionIr, side: Option<&GraphSideInfo>)
 /// Turn the unknown `id` of register `var` into the integer result of the
 /// call `call` in block `block`, placed right after the call and its
 /// other results. The caller recounts uses.
-fn make_result(
+pub(super) fn make_result(
     function: &mut Function,
     block: usize,
     call: ValueId,
@@ -1639,6 +2184,11 @@ pub struct RecoveredArg {
     /// register, of which the printer shows the lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float: Option<FloatLane>,
+    /// The declaration of the callee gives this position a floating-point
+    /// parameter, and what the function wrote there is none of that width
+    /// (`win64`). The text shows the argument as unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
 }
 
 /// What a floating-point argument or return register holds, by the width
@@ -1668,7 +2218,7 @@ impl FloatLane {
         }
     }
 
-    const fn of_bits(bits: u16) -> Option<Self> {
+    pub(crate) const fn of_bits(bits: u16) -> Option<Self> {
         match bits {
             32 => Some(Self::Float),
             64 => Some(Self::Double),
@@ -1697,20 +2247,103 @@ impl FloatLane {
 /// Where paths meet, a scalar lane one path wrote is the lane of the join
 /// when the other paths hand the register on whole; two different scalar
 /// lanes leave the join a register.
+///
+/// Joins that lead into each other are one ([`super::float_lanes`], semantic
+/// profile bit 60). Before, a join was followed on its own, and one that took
+/// another one back had no lane.
 fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatLane> {
+    match &function.value(value).op {
+        Op::Phi { .. } if function.joined_lanes => super::float_lanes::joined_lane(function, value),
+        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+            let mut lane = None;
+            for &(_, input) in inputs.iter() {
+                if input == value {
+                    continue;
+                }
+                let here = written_lane(function, input, depth + 1)?;
+                lane = Some(match lane {
+                    Some(FloatLane::Register) | None => here,
+                    Some(known) if here == FloatLane::Register || here == known => known,
+                    Some(_) => return Some(FloatLane::Register),
+                });
+            }
+            lane
+        }
+        Op::Phi { .. } => None,
+        _ => own_lane(function, value, depth < 4, &mut |value| {
+            written_lane(function, value, depth + 1)
+        }),
+    }
+}
+
+/// Whether `value` has a second `float` of its own above the first, put there
+/// by a vector instruction (`unpcklps xmm0, xmm1`, `shufps`): a complex number
+/// or a structure of two `float` in the low half of XMM0. One element that is
+/// moved down is there twice (`shufps xmm0, xmm0, 0x55`), and a sum made
+/// behind that writes the first element alone: both are one `float`.
+pub(super) fn joins_two_singles(function: &Function, value: ValueId) -> bool {
+    /// What is or-ed together below bit 32, and from there on.
+    #[derive(Default)]
+    struct Halves {
+        low: Option<ValueId>,
+        high: Option<ValueId>,
+    }
+    fn collect(function: &Function, value: ValueId, depth: u8, halves: &mut Halves) {
+        match &function.value(value).op {
+            Op::Bin(BinaryOp::Or, a, b) if depth < 4 => {
+                collect(function, *a, depth + 1, halves);
+                collect(function, *b, depth + 1, halves);
+            }
+            Op::Bin(BinaryOp::ShiftLeft, moved, by) => {
+                if matches!(&function.value(*by).op, Op::Const(by) if by.get() == 32) {
+                    halves.high = Some(*moved);
+                }
+            }
+            _ => halves.low = Some(value),
+        }
+    }
+    let found = function.value(value);
+    if found.bits != 128 || !matches!(found.op, Op::Bin(BinaryOp::Or, ..)) {
+        return false;
+    }
+    let mut halves = Halves::default();
+    collect(function, value, 0, &mut halves);
+    let mut budget = super::switch::MAX_SAME_NODES;
+    halves.high.is_some_and(|high| {
+        halves
+            .low
+            .is_none_or(|low| !super::switch::same_value(function, low, high, &mut budget))
+    })
+}
+
+/// [`written_lane`] of a value that is no join. What it is made of is asked
+/// with `lane`, if it is to be `followed`.
+pub(super) fn own_lane(
+    function: &Function,
+    value: ValueId,
+    followed: bool,
+    lane: &mut dyn FnMut(ValueId) -> Option<FloatLane>,
+) -> Option<FloatLane> {
     match &function.value(value).op {
         Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } => {
             FloatLane::of_bits(function.value(*v).bits)
         }
-        Op::LiveIn(_) | Op::CallResult { .. } | Op::Const(_) => Some(FloatLane::Register),
-        Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 4 => {
-            let scalar = |lane: Option<FloatLane>| lane.filter(|lane| *lane != FloatLane::Register);
-            match (
-                scalar(written_lane(function, *a, depth + 1)),
-                scalar(written_lane(function, *b, depth + 1)),
-            ) {
+        Op::LiveIn(_) | Op::CallResult { .. } => Some(FloatLane::Register),
+        Op::Const(_) => {
+            Some(super::left_floats::constant_lane(function, value).unwrap_or(FloatLane::Register))
+        }
+        Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if followed => {
+            let mut scalar =
+                |value: ValueId| lane(value).filter(|lane| *lane != FloatLane::Register);
+            let found = match (scalar(*a), scalar(*b)) {
                 (Some(left), Some(right)) => (left == right).then_some(left),
                 (lane, None) | (None, lane) => lane,
+            };
+            match found {
+                Some(FloatLane::Float) if joins_two_singles(function, value) => {
+                    Some(FloatLane::Double)
+                }
+                found => found,
             }
         }
         Op::Result { of, index } => {
@@ -1750,10 +2383,9 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                             .zip(args.iter())
                             .find(|&(&var, _)| function.var_name(var).starts_with("xmm"))
                             .map(|(_, &arg)| arg)?;
-                        return (depth < 4
-                            && written_lane(function, source, depth + 1) == Some(from))
-                        .then(|| FloatLane::of_bits(*bits))
-                        .flatten();
+                        return (followed && lane(source) == Some(from))
+                            .then(|| FloatLane::of_bits(*bits))
+                            .flatten();
                     }
                     FloatLane::of_bits(*bits)
                 }
@@ -1771,23 +2403,22 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                         .then(|| FloatLane::of_bits(*bits))
                         .flatten()
                 }
+                // The same for an integer it converts, with or without
+                // fraction bits.
+                Effect::Aarch64FloatFixed {
+                    op,
+                    destination,
+                    floating_bits,
+                    ..
+                } if function.late_float_results => {
+                    let destination = destination.as_ref()?;
+                    (op.to_integer_rounding().is_none()
+                        && function.var_is(*written, &destination.root))
+                    .then(|| FloatLane::of_bits(*floating_bits))
+                    .flatten()
+                }
                 _ => None,
             }
-        }
-        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
-            let mut lane = None;
-            for &(_, input) in inputs.iter() {
-                if input == value {
-                    continue;
-                }
-                let here = written_lane(function, input, depth + 1)?;
-                lane = Some(match lane {
-                    Some(FloatLane::Register) | None => here,
-                    Some(known) if here == FloatLane::Register || here == known => known,
-                    Some(_) => return Some(FloatLane::Register),
-                });
-            }
-            lane
         }
         _ => None,
     }
@@ -1882,6 +2513,7 @@ pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[Rec
                     if function.var_is(var, integer_root))
         });
         if !shown
+            || arg.declared == Declared::Only
             || !arg.spare
             || float_held(function, arg) != Held::Set
             || float_lane(function, arg.value).is_none()
@@ -2001,7 +2633,8 @@ fn float_arguments<'a>(
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            if float_held(function, arg) != Held::Set {
+            // Listed for a declaration that turned out not to apply.
+            if arg.declared == Declared::Only || float_held(function, arg) != Held::Set {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)?;
@@ -2033,6 +2666,29 @@ pub enum CalleeKind {
     Indirect,
 }
 
+/// Why a call has a register beside its arguments
+/// ([`RecoveredCall::carried`]), and so where the text shows it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CarriedAs {
+    /// The function set the return register, in which the convention passes
+    /// nothing. Shown under its name behind the arguments.
+    #[default]
+    ReturnRegister,
+    /// The address the callee writes its result to. Shown as the first
+    /// argument.
+    ResultAddress,
+    /// The callee reads it, or is taken to, and the convention passes no
+    /// argument in it. Shown under its name behind the arguments.
+    Input,
+}
+
+impl CarriedAs {
+    fn is_return_register(&self) -> bool {
+        *self == Self::ReturnRegister
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveredCall {
     pub instruction: InsnIx,
@@ -2058,6 +2714,26 @@ pub struct RecoveredCall {
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
     pub(super) incomplete_arguments: bool,
+    /// The call's constant format string takes an argument that is not in
+    /// `args` ([`report_formats`]).
+    #[serde(skip)]
+    pub(super) format_unmet: bool,
+    /// The declaration of the callee takes a number in core registers (the
+    /// base AAPCS32), and not all of the words it asks for are in `args`.
+    #[serde(skip)]
+    pub(super) words_unmet: bool,
+    /// An argument register that the callee's code uses and `args` leaves out,
+    /// because what stands there is not known.
+    #[serde(skip)]
+    pub(super) register_unmet: Option<&'static str>,
+    /// What stands in R2 or R3 may be an argument that is not in `args`
+    /// ([`arm::Behind::Open`]).
+    #[serde(skip)]
+    pub(super) pair_unmet: bool,
+    /// The callee's code reads a word of the arguments on the stack that is not
+    /// in `args` ([`arm::stack_arguments`]).
+    #[serde(skip)]
+    pub(super) slot_unmet: bool,
     /// System V stack slots the callee reads but mixed integer and XMM
     /// arguments prevented us from placing. Their stores remain visible.
     #[serde(skip)]
@@ -2074,8 +2750,32 @@ pub struct RecoveredCall {
     /// function keeps its floating-point issue (`xmm_results::discharge`).
     #[serde(skip)]
     pub(super) float_withheld: u8,
+    /// What the text says about the floating-point arguments of an AArch64
+    /// or hard-float ARM32 call (`arm::arguments`), or of a System V AMD64
+    /// call of a function of the image (`x64::callee_arguments`).
+    #[serde(skip)]
+    pub(super) arm_floats: arm::Outcome,
+    /// Some arguments are shown as ones the callee may not take (`/*?*/`)
+    /// because only the state of the registers speaks for them (0.2.5
+    /// outputs). They make no parameter of this function
+    /// (`summary::real_uses`).
+    #[serde(skip)]
+    pub(super) marked: bool,
+    /// The arguments of which the function wrote only the low bits, each
+    /// with the register whose entry value the rest holds
+    /// (`i386::narrow_leftovers`). The text says so behind the argument.
+    #[serde(skip)]
+    pub(super) narrowed: Vec<(ArgPlace, VarId)>,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
+    /// A tail call whose result, handed on to this function's caller, is a
+    /// floating-point one (`arm32_float_results`). The text says so.
+    #[serde(skip)]
+    pub(super) float_result: bool,
+    /// The integer result is the low 32 of the bits of a floating-point value
+    /// of this width (`arm32_float_results`).
+    #[serde(skip)]
+    pub(super) float_bits: Option<u8>,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -2098,6 +2798,19 @@ pub struct RecoveredCall {
     /// is shown with the call instead of being dropped as dead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<RecoveredArg>,
+    #[serde(default, skip_serializing_if = "CarriedAs::is_return_register")]
+    pub carried_as: CarriedAs,
+    /// The registers the callee reads although the convention passes nothing
+    /// in them (`entry_registers`), shown under their names behind the
+    /// arguments. They count as none of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<RecoveredArg>,
+    /// The callee declares the address it writes its result to, and what the
+    /// register holds here is not known (`result_addresses`). The text names it
+    /// as an unknown in front of the arguments, so that each of these stands
+    /// where the callee declares it.
+    #[serde(skip)]
+    pub(super) address_unknown: bool,
     /// The call has the shape of a stack-cookie check and is taken to
     /// leave the return register as it was: see `keep_checked_results`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2146,6 +2859,22 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// The address the callee writes its result to (`result_addresses`). It
+    /// is no positional argument, and is carried beside them.
+    pub(super) fn result_address(&self) -> Option<RecoveredArg> {
+        self.carried
+            .filter(|_| self.carried_as == CarriedAs::ResultAddress)
+    }
+
+    /// What the callee gets in registers that are none of its argument
+    /// registers: [`Self::result_address`], and other inputs.
+    pub(super) fn register_inputs(&self) -> impl Iterator<Item = RecoveredArg> + '_ {
+        let carried = self
+            .carried
+            .filter(|_| self.carried_as != CarriedAs::ReturnRegister);
+        carried.into_iter().chain(self.inputs.iter().copied())
+    }
+
     pub(super) fn displayed_arguments(&self) -> &[RecoveredArg] {
         if self.hide_arguments {
             if self.show_objc_receiver {
@@ -2156,6 +2885,21 @@ impl RecoveredCall {
         } else {
             &self.args
         }
+    }
+
+    /// Whether the arguments of an ARM32 call are in R0 and R2, and the list,
+    /// which no declaration counted, shows nothing for R1.
+    pub(super) fn leaves_second_out(&self, function: &Function) -> bool {
+        let arm = matches!(
+            self.convention,
+            Some(CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp)
+        );
+        let inferred = matches!(self.arity, Source::Heuristic | Source::Summary);
+        let [first, second, ..] = self.displayed_arguments() else {
+            return false;
+        };
+        let holds = |arg: &RecoveredArg, name: &str| matches!(arg.place, ArgPlace::Register(var) if arg.float.is_none() && function.var_is(var, name));
+        arm && inferred && holds(first, "arm_r0") && holds(second, "arm_r2")
     }
 
     pub fn lowest_confidence(&self) -> Option<Confidence> {
@@ -2173,9 +2917,25 @@ pub struct CallTable {
     pub(super) arm32: bool,
     /// Layout evidence in addition to the hard-float argument convention.
     pub(super) arm32_output_layout: bool,
+    /// The data symbols at constant addresses of the function, when the
+    /// image names globals by them (`CalleeSource::names_globals`).
+    pub(super) global_names: std::collections::BTreeMap<u64, String>,
+    /// The function uses registers that pass floating-point arguments or
+    /// results only by zword's assumption (`uses_vfp_arguments`).
+    pub(super) assumed_floats: bool,
     /// Keep the same grouped frame slots on every printing, including a
     /// recorded reprint of a body that shares its text limit with pads.
     pub(super) compact_frame_declarations: bool,
+    /// The AArch64 calls that get an address of the function's own stack in
+    /// X8 (`result_addresses`). `None` where there is nothing to say, as in
+    /// most functions.
+    pub(super) result_addresses: Option<Box<super::result_addresses::ResultAddresses>>,
+    /// The registers the function and its callees read although the
+    /// convention passes nothing in them (`entry_registers`).
+    pub(super) entry_registers: super::entry_registers::EntryRegisters,
+    /// The registers the function leaves changed for its caller
+    /// (`left_registers`).
+    pub(super) left_registers: super::left_registers::LeftRegisters,
     /// The function's own name as the name source gives it for its entry,
     /// and whether it is inferred (a vtable slot) rather than read from a
     /// table. Printed above the definition unless the definition carries
@@ -2187,6 +2947,9 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
+    /// A value that one argument of a call may only hand on counts as read
+    /// where another argument of the call passes it (0.2.5 outputs).
+    pub(super) counts_each_argument: bool,
     by_value: IdMap<ValueId, u32>,
     by_block: IdMap<BlockId, u32>,
 }
@@ -2197,6 +2960,16 @@ impl CallTable {
         self.by_value
             .get(&call)
             .and_then(|&index| self.calls.get(index as usize))
+    }
+
+    /// The place of a call value in [`Self::calls`].
+    pub(super) fn place_of_value(&self, call: ValueId) -> Option<usize> {
+        self.by_value.get(&call).map(|&index| index as usize)
+    }
+
+    /// The place of the tail call that ends a block in [`Self::calls`].
+    pub(super) fn place_of_block(&self, block: BlockId) -> Option<usize> {
+        self.by_block.get(&block).map(|&index| index as usize)
     }
 
     /// The recovered form of the tail call that ends a block.
@@ -2285,9 +3058,24 @@ fn authenticated_pointer(function: &Function, value: ValueId) -> Option<ValueId>
     args.get(position).copied()
 }
 
+/// What a RISC-V `jalr` jumps to before it clears bit 0 of the address.
+/// The bit is clear in the address of every function, so a jump through an
+/// import slot goes to the import with or without it.
+fn without_jump_mask(function: &Function, target: ValueId) -> Option<ValueId> {
+    let Op::Bin(BinaryOp::And, a, b) = function.values.get(target as usize)?.op else {
+        return None;
+    };
+    let mask = |id: ValueId| matches!(function.value(id).op, Op::Const(mask) if mask.get() == u128::from(!1_u64));
+    match (mask(a), mask(b)) {
+        (false, true) => Some(a),
+        (true, false) => Some(b),
+        _ => None,
+    }
+}
+
 /// The address of the fixed slot an indirect target is loaded from, also
 /// through an authentication of the loaded pointer.
-fn loaded_slot(function: &Function, target: ValueId) -> Option<u64> {
+pub(super) fn loaded_slot(function: &Function, target: ValueId) -> Option<u64> {
     let target = authenticated_pointer(function, target).unwrap_or(target);
     let Op::Load { addr, .. } = function.values.get(target as usize)?.op else {
         return None;
@@ -2365,7 +3153,7 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// `schema` is the IR schema of the function's lift: from schema 61 an
 /// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
 pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
-    prepare_with(function, side, schema, false, false, false)
+    prepare_with(function, side, schema, false, false, false, false)
 }
 
 /// [`prepare`], and with `repeated` (semantic profile bit 100,
@@ -2395,6 +3183,9 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
 /// With `frames` (semantic profile bit 97) a jump whose stack pointer is
 /// the entry value reloaded from the frame is in tail position too
 /// ([`in_tail_position`]).
+///
+/// With `later` (semantic profile bit 60) the registers are judged with what
+/// `tail_entry::Later` says.
 pub fn prepare_with(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
@@ -2402,6 +3193,7 @@ pub fn prepare_with(
     repeated: bool,
     mixed: bool,
     frames: bool,
+    later: bool,
 ) -> u32 {
     let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
         return 0;
@@ -2425,6 +3217,9 @@ pub fn prepare_with(
         .unwrap_or(image_convention);
     let tail_targets: &[u64] = side.map_or(&[], |side| &side.tail_targets);
     let tail_jumps: &[u64] = side.map_or(&[], |side| &side.tail_jumps);
+    let later = later.then(|| super::tail_entry::Later {
+        toc: side.and_then(|side| side.toc_set_at_entry),
+    });
     // A start Go's function table lists is entered under Go's convention,
     // whatever this function's own calls show (a wrapper that only jumps
     // has none).
@@ -2476,7 +3271,7 @@ pub fn prepare_with(
                         *target,
                         image_convention,
                     ))
-                && in_tail_position(function, values, image_convention, built, frames) =>
+                && in_tail_position(function, values, image_convention, built, frames, later) =>
             {
                 (
                     Target::Indirect { value: *target },
@@ -2494,7 +3289,7 @@ pub fn prepare_with(
                 values,
             } if targets.is_empty()
                 && (tail_jumps.contains(&insn.address) || tail_targets.contains(destination))
-                && in_tail_position(function, values, image_convention, built, frames) =>
+                && in_tail_position(function, values, image_convention, built, frames, later) =>
             {
                 (
                     Target::Direct {
@@ -2518,6 +3313,7 @@ pub fn prepare_with(
             && let Some(built) = built
             && super::tail_entry::EntryState::new(function, image_convention, built).frameless()
             && !super::tail_entry::EntryState::new(function, image_convention, built)
+                .with_later(later)
                 .preserved_kept(values, convention)
         {
             continue;
@@ -2558,14 +3354,52 @@ pub fn prepare_with(
         {
             inputs.push(var);
         }
+        // What the function jumped to reads beside its arguments
+        // (`entry_registers`). A register this one never names is as at the
+        // entry, unless a call or an instruction in front may have changed it.
+        for root in side
+            .and_then(|side| side.float_sites.entry_inputs.get(&address))
+            .into_iter()
+            .flatten()
+        {
+            let var = register(function, root);
+            let unnamed =
+                var.is_none_or(|var| built.is_some_and(|built| usize::from(var) >= built));
+            let var = match var {
+                Some(var) if !unnamed => var,
+                _ if super::entry_registers::is_kept(function, index, convention, root) => {
+                    let variable = Variable::Register {
+                        root: (*root).into(),
+                    };
+                    let bits = if root.starts_with("arm_") { 32 } else { 64 };
+                    let (var, value) = entry_value(function, variable, bits, Class::Int);
+                    if !values.iter().any(|(loc, _)| loc.var() == var) {
+                        values.push((RetLoc::Live(var), value));
+                    }
+                    var
+                }
+                _ => continue,
+            };
+            if !inputs.contains(&var) {
+                inputs.push(var);
+            }
+        }
         // The XMM registers that reach the jump with a floating-point
         // value nothing else shows (semantic row 74, `xmm_results`; the
         // floats-and-saves layer's sites name System V AMD64 jumps too).
         let mut spare: Vec<VarId> = Vec::new();
+        let declared = side.map_or(0, |side| side.float_sites.declared(address));
+        if declared != 0 {
+            x64::name_declared_inputs(function, index, declared, built, &mut values, &mut inputs);
+        }
+        let needed = side.map_or(0, |side| side.float_sites.needed(address));
+        if needed != 0 {
+            arm::name_inputs(function, index, needed, convention, &mut values);
+        }
         if let Some(registers) = super::ssa_build::float_argument_registers(convention)
             && let Some(sites) = side.map(|side| &side.float_sites)
         {
-            let mask = sites.shown(address);
+            let mask = sites.listed(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
             for (position, root) in registers.iter().enumerate() {
                 if mask & (1 << position) != 0
@@ -2621,6 +3455,7 @@ pub fn prepare_with(
             }
             None => continue,
         };
+        let through = side.and_then(|side| side.float_sites.through.get(&address));
         let args: Vec<Arg> = inputs
             .iter()
             .filter_map(|&var| {
@@ -2630,10 +3465,17 @@ pub fn prepare_with(
                 // either never written or restored.
                 let written = !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
                 Some(Arg {
+                    declared: match side {
+                        Some(side) if declared != 0 || needed != 0 => side
+                            .float_sites
+                            .declared_as(address, &function.var_name(var)),
+                        _ => Declared::No,
+                    },
                     loc: ArgLoc::Register(var),
                     value,
                     written,
                     spare: spare.contains(&var),
+                    pointer: through.is_some_and(|root| function.var_is(var, root)),
                 })
             })
             .collect();
@@ -2663,6 +3505,7 @@ pub fn prepare_with(
                 assumption: Some(assumption),
             }),
             values: kept,
+            words: Box::default(),
         };
         function.issues.retain(|issue| {
             !(matches!(
@@ -2820,10 +3663,12 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                 && !site.args.iter().any(|arg| arg.loc == ArgLoc::Register(var))
             {
                 site.args.push(Arg {
+                    declared: Declared::No,
                     loc: ArgLoc::Register(var),
                     value,
                     written: false,
                     spare: false,
+                    pointer: false,
                 });
                 added += 1;
             }
@@ -2885,12 +3730,14 @@ pub(crate) fn unnamed_may_change(function: &Function, index: usize) -> bool {
 /// (semantic profile bit 97) the stack pointer may be the entry value
 /// reloaded from the function's own frame, as the frame restore of the ARM
 /// Procedure Call Standard leaves it (`EntryState::stack_reloaded`).
+/// `later` is there under semantic profile bit 60.
 pub(crate) fn in_tail_position(
     function: &Function,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     built: Option<usize>,
     frames: bool,
+    later: Option<super::tail_entry::Later>,
 ) -> bool {
     let sp = stack_pointer(convention)
         .and_then(|root| register(function, root))
@@ -2908,7 +3755,7 @@ pub(crate) fn in_tail_position(
         };
         return stack && super::structure_tail::link_is_the_callers(function, values, convention);
     };
-    let state = super::tail_entry::EntryState::new(function, convention, built);
+    let state = super::tail_entry::EntryState::new(function, convention, built).with_later(later);
     let stack = match sp {
         None => true,
         Some(sp) => {
@@ -3193,8 +4040,32 @@ impl Frame {
         self.escaped.is_empty() && self.is_outgoing(offset, bytes)
     }
 
+    /// Whether a slot that the function writes in front of a tail call, and may
+    /// have read before, is free of escapes and of loads behind the store.
+    /// `states` are the memory states from it to the call.
+    fn is_handed_on(
+        &self,
+        function: &Function,
+        offset: i64,
+        bytes: i64,
+        states: &[ValueId],
+    ) -> bool {
+        let reads = |value: &super::hir::Value| {
+            let Op::Load { mem, addr } = &value.op else {
+                return false;
+            };
+            let from = entry_stack_offset(function, *addr, self.sp);
+            states.contains(mem)
+                && from.is_some_and(|from| {
+                    let end = from.saturating_add(i64::from(value.bits.div_ceil(8)));
+                    from < offset.saturating_add(bytes) && offset < end
+                })
+        };
+        !self.escapes_slot(offset, bytes) && !function.values.iter().any(reads)
+    }
+
     /// Whether this slot is free of loads and escapes.
-    fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
+    pub(super) fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
         !self
             .loaded
@@ -3249,14 +4120,16 @@ fn is_stack_check(function: &Function, site: &CallSite) -> bool {
     (loaded(a) && frame_address(b)) || (loaded(b) && frame_address(a))
 }
 
-/// What the return register held before a call that has the shape of a
-/// stack-cookie check, under a convention that passes nothing in that
-/// register.
-fn kept_through(function: &Function, site: &CallSite) -> Option<ValueId> {
+/// The return register, at a call that has the shape of a stack-cookie check
+/// and so keeps it, under a convention that passes nothing in that register.
+pub(super) fn kept_register(function: &Function, site: &CallSite) -> Option<VarId> {
     let var = carried_register(function, site.convention?)?;
-    if !is_stack_check(function, site) {
-        return None;
-    }
+    is_stack_check(function, site).then_some(var)
+}
+
+/// What the return register held before such a call ([`kept_register`]).
+fn kept_through(function: &Function, site: &CallSite) -> Option<ValueId> {
+    let var = kept_register(function, site)?;
     site.args
         .iter()
         .find(|arg| arg.loc == ArgLoc::Register(var))
@@ -3342,6 +4215,7 @@ fn computed_on_every_path(function: &Function, var: VarId, value: ValueId) -> bo
         match &function.value(id).op {
             Op::Unknown { .. } | Op::CallResult { .. } | Op::Result { .. } => return false,
             Op::LiveIn(same) if *same == var => return false,
+            _ if function.popped_leftover(id) => return false,
             Op::Phi { inputs, .. } => {
                 if depth >= 6 || seen.len() >= 64 {
                     return false;
@@ -3357,9 +4231,12 @@ fn computed_on_every_path(function: &Function, var: VarId, value: ValueId) -> bo
 /// What an argument register holds before a call, as evidence of an
 /// argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Held {
+pub(super) enum Held {
     /// A value the function put there on every path.
     Set,
+    /// Such a value on one path, and on another only what a callee without a
+    /// result left there (`void_callees`).
+    SetOrLeft,
     /// Its entry value, untouched on every path, or set on some.
     Entry,
     /// Unknown on some path: a compiler does not pass that as an argument.
@@ -3370,19 +4247,30 @@ enum Held {
 /// path that leaves the register unknown makes the whole value unknown,
 /// and otherwise one path that sets it makes it set. A register still
 /// holding its entry value was not set unless the builder saw a write
-/// reach the call, as when a saved copy is moved back.
-fn held(function: &Function, arg: &Arg) -> Held {
+/// reach the call, as when a saved copy is moved back. Nor was one that a
+/// pop filled only to drop a stack slot (`made_room`).
+pub(super) fn held(function: &Function, arg: &Arg) -> Held {
+    held_or_moved(function, arg, false)
+}
+
+/// [`held`]; with `moved`, a further result of an earlier call that the
+/// function moved to this register is a value it put there: the low word of an
+/// 8-byte result in R4 of 32-bit PowerPC, which `mr r3, r4` hands on as an
+/// `int`, or both words of one.
+fn held_or_moved(function: &Function, arg: &Arg, moved: bool) -> Held {
     let ArgLoc::Register(var) = arg.loc;
     // Most walks meet a few joins: the lists stay on the stack.
     let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
     let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(arg.value, 0u8)];
     let mut result = Held::Entry;
+    let mut left = false;
     while let Some((id, depth)) = work.pop() {
         if seen.contains(&id) {
             continue;
         }
         seen.push(id);
         match &function.value(id).op {
+            op if super::void_callees::is_leftover(function, var, op) => left = true,
             Op::Unknown { .. } => return Held::Unknown,
             Op::LiveIn(same) if *same == var => {
                 if depth == 0 && arg.written {
@@ -3397,13 +4285,666 @@ fn held(function: &Function, arg: &Arg) -> Held {
             // would, it ends the list unless a read of this call's own
             // further results asks for more (`arguments`).
             Op::CallResult {
-                loc: RetLoc::Live(_),
+                loc: RetLoc::Live(from),
                 ..
-            } => return Held::Unknown,
+            } if !moved || *from == var => return Held::Unknown,
+            _ if function.popped_leftover(id) => {}
             _ => result = Held::Set,
         }
     }
-    result
+    match (result, left) {
+        (_, false) => result,
+        (Held::Set, true) => Held::SetOrLeft,
+        // No path sets it.
+        (_, true) => Held::Unknown,
+    }
+}
+
+/// The argument register at `index` where a call finds only what a callee
+/// without a result left there (`void_callees`). It is an argument where the
+/// callee reads it, or the function set one behind it for this call.
+fn leftover_argument<'a>(
+    function: &Function,
+    site: &'a CallSite,
+    convention: CallConvention,
+    index: usize,
+) -> Option<&'a Arg> {
+    let var = register(function, argument_registers(convention).get(index)?)?;
+    let mut args = site.args.iter();
+    args.find(|arg| arg.loc == ArgLoc::Register(var))
+        .filter(|arg| {
+            super::void_callees::is_leftover(function, var, &function.value(arg.value).op)
+        })
+}
+
+/// The conventions under which a call passes 8 bytes in two registers, the
+/// first of which has a fixed place, and leaves one in front of them empty.
+fn passes_pairs(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp | CallConvention::Ppc32Sysv
+    )
+}
+
+/// Whether an argument register holds the further result that an earlier call
+/// left in it, and that has a name because the function reads it.
+fn holds_further_result(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    matches!(
+        function.value(arg.value).op,
+        Op::CallResult { loc: RetLoc::Live(from), .. } if from == var
+    )
+}
+
+/// What the code of the callee is seen to do with its argument registers, at
+/// the place its symbol has in the file where the call goes through a stub. The
+/// most is asked last: following all of that code costs more than finding what
+/// it reads at least.
+struct Seen<'a> {
+    code: Option<u64>,
+    convention: CallConvention,
+    callees: &'a dyn CalleeSource,
+    closed: Option<&'a ClosedReads>,
+    least: std::cell::OnceCell<UsedReads>,
+    whole: std::cell::OnceCell<Option<u32>>,
+}
+
+impl<'a> Seen<'a> {
+    fn new(
+        site: &CallSite,
+        convention: CallConvention,
+        callees: &'a dyn CalleeSource,
+        closed: Option<&'a ClosedReads>,
+    ) -> Self {
+        let code = match site.target {
+            Target::Direct { address } => Some(address),
+            _ => None,
+        };
+        Self {
+            code,
+            convention,
+            callees,
+            closed,
+            least: std::cell::OnceCell::new(),
+            whole: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn least(&self) -> UsedReads {
+        let ask = |code: u64| {
+            let code = self.callees.export_definition(code).unwrap_or(code);
+            (self.callees.used_reads(code, self.convention)).unwrap_or_default()
+        };
+        *self.least.get_or_init(|| match (self.code, self.closed) {
+            (None, _) => UsedReads::default(),
+            (Some(code), None) => ask(code),
+            (Some(code), Some(closed)) => {
+                let known = closed.used.borrow().get(&code).copied();
+                if let Some((_, used)) = known.filter(|&(under, _)| under == self.convention) {
+                    return used;
+                }
+                let used = ask(code);
+                let mut known = closed.used.borrow_mut();
+                known.insert(code, (self.convention, used));
+                used
+            }
+        })
+    }
+
+    /// The registers it reads, where its code was followed to its end.
+    fn whole(&self) -> Option<u32> {
+        *self.whole.get_or_init(|| {
+            let code = self.code?;
+            let code = self.callees.export_definition(code).unwrap_or(code);
+            let all = match self.closed {
+                Some(closed) => closed.of(self.callees, code, self.convention),
+                None => self.callees.closed_argument_reads(code, self.convention),
+            };
+            all.or_else(|| {
+                let (mask, whole) = self.callees.guarded_reads(code, self.convention)?;
+                whole.then_some(mask)
+            })
+        })
+    }
+
+    fn reads(&self, index: usize) -> bool {
+        self.least().registers & (1 << index) != 0
+            || self.whole().is_some_and(|mask| mask & (1 << index) != 0)
+    }
+
+    /// Whether it hands the register on through a pointer. This is not asked of
+    /// ARM32 code for what the function only received.
+    fn hands_through(&self, index: usize) -> bool {
+        let arm32 = matches!(
+            self.convention,
+            CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+        );
+        !arm32 && self.least().through & (1 << index) != 0
+    }
+
+    /// Whether it reads the register, or may: not all of its code is known.
+    fn may_read(&self, index: usize) -> bool {
+        self.least().registers & (1 << index) != 0
+            || self.whole().is_none_or(|mask| mask & (1 << index) != 0)
+    }
+
+    /// Whether the register is a parameter for certain. A 32-bit PowerPC
+    /// function with variable arguments stores the registers up to the last
+    /// one, and that says nothing of any.
+    fn uses(&self, index: usize) -> bool {
+        let last = argument_registers(self.convention).len() - 1;
+        let least = self.least();
+        (least.used | least.moved) & (1 << index) != 0
+            && (self.convention != CallConvention::Ppc32Sysv || least.registers & (1 << last) == 0)
+    }
+
+    /// Whether all that speaks for the last argument register is a push that makes
+    /// room, or passes it to a call ([`UsedReads::open`]). That shows no argument
+    /// behind it on the stack.
+    fn only_pushes_last(&self) -> bool {
+        let last = argument_registers(self.convention).len() - 1;
+        self.least().open & (1 << last) != 0
+    }
+
+    /// Whether it is a run-time helper of 32-bit ARM code that divides one word
+    /// by another. An import has no code to look at.
+    fn divides_words(&self) -> bool {
+        let name = self.code.and_then(|code| self.callees.name(code));
+        name.is_some_and(|name| {
+            matches!(
+                name.as_str(),
+                "__aeabi_idiv" | "__aeabi_uidiv" | "__aeabi_idivmod" | "__aeabi_uidivmod"
+            )
+        })
+    }
+}
+
+/// What stands in an argument register of which a call finds nothing known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// What an earlier call left there, on every path.
+    Left,
+    /// What the function moved there from another register, on one path at
+    /// least, as the second word of an earlier result.
+    Moved,
+    /// Anything else.
+    Other,
+}
+
+impl Lost {
+    fn of(function: &Function, arg: &Arg, calls_at: &BTreeSet<InsnIx>) -> Self {
+        let ArgLoc::Register(var) = arg.loc;
+        let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::smallvec![arg.value];
+        let mut result = Self::Left;
+        let mut at = 0;
+        while let Some(&id) = seen.get(at) {
+            at += 1;
+            match &function.value(id).op {
+                Op::Unknown { var: from, .. } if *from != var => return Self::Moved,
+                Op::Unknown { cause, .. } if calls_at.contains(cause) => {}
+                Op::Phi { inputs, .. } if seen.len() < 64 => {
+                    for &(_, input) in inputs {
+                        if !seen.contains(&input) {
+                            seen.push(input);
+                        }
+                    }
+                }
+                _ => result = Self::Other,
+            }
+        }
+        result
+    }
+}
+
+/// Whether the argument register at `index`, of which the call finds nothing
+/// known, is the empty one in front of an argument of 8 bytes. AAPCS32 passes
+/// such an argument in an even register and the next one, 32-bit PowerPC in an
+/// odd register from R3 on and the next one: behind the one word of `L`,
+/// `lua_pushinteger(L, n)` leaves R1, or R4, as an earlier call left it. The
+/// function set both registers behind it, up to `count`, and the callee's code
+/// reads one of them and not this one. The last argument register is not
+/// asked about: a function may push R3 to make room on its stack. Where not all
+/// of that code is known, both were set for this call `alone`.
+fn is_empty_before_eight_bytes(
+    state: &[Option<(&Arg, Held)>],
+    index: usize,
+    count: usize,
+    seen: &Seen<'_>,
+    alone: impl Fn(usize) -> bool,
+) -> bool {
+    let pair = [index + 1, index + 2];
+    let holds = |held| {
+        let known = |at: usize| state.get(at).copied().flatten();
+        pair.into_iter()
+            .all(|at| known(at).is_some_and(|(_, known)| known == held))
+    };
+    // `arguments` counted a pair the function received only with the callee's
+    // code.
+    let received = holds(Held::Entry);
+    if index % 2 == 0 || count < index + 3 || !received && !holds(Held::Set) || seen.reads(index) {
+        return false;
+    }
+    if received {
+        return true;
+    }
+    let read = |at: usize| at + 1 < state.len() && seen.reads(at);
+    pair.into_iter().any(read) || pair.into_iter().all(alone) && seen.whole().is_none()
+}
+
+/// Decides the registers of `state` in which a call finds a value of the
+/// function on one path and what a callee without a result left on another.
+/// The value is an argument, and what is left there is none that a compiler
+/// passes. Where the whole code of the callee reads no register from there on,
+/// neither is one, unless a prototype declares it (`declared` parameters).
+/// Otherwise the register stays an argument, and the text says that it is
+/// unknown on the other path.
+fn without_leftovers<'a>(
+    mut state: Vec<Option<(&'a Arg, Held)>>,
+    declared: usize,
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> Vec<Option<(&'a Arg, Held)>> {
+    let doubtful = |entry: &Option<(&Arg, Held)>| matches!(entry, Some((_, Held::SetOrLeft)));
+    let Some(first) = state.iter().position(doubtful) else {
+        return state;
+    };
+    let read = match site.target {
+        Target::Direct { address } if first >= declared && reads_are_asked(convention) => {
+            callees.closed_argument_reads(address, convention)
+        }
+        _ => None,
+    };
+    let unread = read.is_some_and(|mask| mask >> first == 0);
+    for entry in &mut state {
+        if doubtful(entry) {
+            *entry = entry.filter(|_| !unread).map(|(arg, _)| (arg, Held::Set));
+        }
+    }
+    state
+}
+
+/// The argument registers that hold a value the function read after it wrote
+/// it, and those the stack protector left something in, at the call or jump
+/// at an address.
+pub(super) type ReadSince<'a> = &'a super::read_since::ReadSince<'a>;
+
+/// [`ReadSince`] at one call.
+#[derive(Clone, Copy)]
+struct SinceHere<'a> {
+    since: ReadSince<'a>,
+    address: u64,
+}
+
+impl SinceHere<'_> {
+    /// None if the one at `last` is not among them (`read_since`).
+    fn read(self, convention: CallConvention, last: usize) -> u32 {
+        self.since.at(self.address, convention, last)
+    }
+
+    fn spent(self, convention: CallConvention) -> u32 {
+        self.since.spent(self.address, convention)
+    }
+
+    fn brought(self, convention: CallConvention) -> super::read_since::Brought {
+        self.since.brought(self.address, convention)
+    }
+}
+
+/// Up to where the registers a function set are arguments of a call
+/// ([`settled_arguments`]).
+struct Settled {
+    count: usize,
+    /// The registers behind them may be arguments, too.
+    open: bool,
+    /// The callee's own code says that it reads none.
+    none: bool,
+}
+
+/// Up to which of the registers in `state`, the last of which the function
+/// set, the call takes arguments. A register the function set and read
+/// itself afterwards may hold a temporary: `mov r2, #0; mov r3, #0; strd r2,
+/// r3, [sp]` in front of `exp(x)`. That is no evidence of an argument, and so
+/// none of one in a register before it that the function never wrote. What
+/// the callee reads settles it, where its code says so: a register the
+/// function needed for itself and the callee cannot read is no argument.
+/// Otherwise the count ends at the last register that holds nothing but an
+/// argument where the function never wrote one behind it, and the others may
+/// be arguments, too.
+///
+/// A register that only brought a constant to a floating-point argument register
+/// of the call (`ReadSince::brought`) is no argument where no other register
+/// the function set stands behind it. Where one does, and where the number is
+/// no constant or was converted from an integer on the way, the list is open
+/// from there on.
+fn settled_arguments(
+    state: &[Option<(&Arg, Held)>],
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+    stack: &StackEvidence<'_>,
+) -> Settled {
+    let settled = |count, open| Settled {
+        count,
+        open,
+        none: false,
+    };
+    let untouched = |state: &[Option<(&Arg, Held)>]| {
+        state
+            .iter()
+            .any(|entry| matches!(entry, Some((_, Held::Entry))))
+    };
+    let asked = matches!(
+        convention,
+        CallConvention::SysvAmd64
+            | CallConvention::MicrosoftX64
+            | CallConvention::Aapcs64
+            | CallConvention::Aapcs32
+            | CallConvention::Aapcs32Vfp
+            | CallConvention::RiscvLp64
+            | CallConvention::Ppc32Sysv
+            | CallConvention::Ppc64ElfV1
+            | CallConvention::Ppc64ElfV2
+    );
+    let Some(read_since) = stack.read_since.filter(|_| asked && !state.is_empty()) else {
+        return settled(state.len(), false);
+    };
+    let direct = match site.target {
+        Target::Direct { address } => Some(address),
+        _ => None,
+    };
+    let mut state = state;
+    let mut read = read_since.read(convention, state.len() - 1);
+    // The builder lists the floating-point registers the function wrote behind
+    // the others.
+    let mut doubtful = 0;
+    if read != 0 || site.args.len() > argument_registers(convention).len() {
+        let brought = read_since.brought(convention);
+        doubtful = brought.moved | brought.doubtful;
+        if doubtful != 0 {
+            // Up to the last one the callee's code reads they are arguments.
+            let mask = direct.and_then(|address| callees.argument_reads(address, convention));
+            doubtful &= u32::MAX
+                .checked_shl(32 - mask.unwrap_or(0).leading_zeros())
+                .unwrap_or(0);
+            let moved = brought.moved & doubtful;
+            let last = state.iter().enumerate().rposition(|(index, entry)| {
+                matches!(entry, Some((_, Held::Set))) && moved & (1 << index) == 0
+            });
+            let front = last.map_or(0, |last| last + 1);
+            if front < state.len() {
+                state = &state[..front];
+                if state.is_empty() {
+                    return settled(0, false);
+                }
+                read = read_since.read(convention, front - 1);
+            }
+            doubtful &= !(u32::MAX << state.len());
+        }
+    }
+    let certain = state
+        .iter()
+        .enumerate()
+        .rposition(|(index, entry)| {
+            matches!(entry, Some((_, Held::Set))) && read & (1 << index) == 0
+        })
+        .map_or(0, |last| last + 1)
+        .min(match doubtful {
+            0 => state.len(),
+            doubtful => doubtful.trailing_zeros() as usize,
+        });
+    if certain == state.len() {
+        return settled(certain, false);
+    }
+    // Where the callee reads the last of them, and the function set them all,
+    // they are arguments.
+    if doubtful == 0
+        && !untouched(&state[certain..])
+        && direct.is_some_and(|address| {
+            callees.reads_argument_from(address, convention, state.len() - 1)
+        })
+    {
+        return settled(state.len(), false);
+    }
+    let up_to = |mask: u32| {
+        certain
+            .max((32 - mask.leading_zeros()) as usize)
+            .min(state.len())
+    };
+    // What it cannot read is no argument. Where its code reads the last of them
+    // there is nothing to ask, and that is found sooner.
+    let least = direct.and_then(|address| callees.argument_reads(address, convention));
+    let state = match direct
+        .filter(|_| up_to(least.unwrap_or(0)) < state.len())
+        .and_then(|address| callees.argument_reads_at_most(address, convention))
+        .map(up_to)
+    {
+        Some(0) => {
+            return Settled {
+                count: 0,
+                open: false,
+                none: true,
+            };
+        }
+        Some(count) => &state[..count],
+        None => state,
+    };
+    let up_to = |mask: u32| up_to(mask).min(state.len());
+    if !state.get(certain..).is_some_and(|behind| untouched(behind)) {
+        // The function set them all. One it needed for itself, and of which
+        // the callee's code shows no read, may be an argument or not. (A
+        // body that reads none at all says nothing: a linker stub does not.)
+        let count = least
+            .filter(|mask| *mask != 0)
+            .map_or(if doubtful == 0 { state.len() } else { certain }, up_to);
+        return settled(count, count < state.len());
+    }
+    let Some(address) = direct else {
+        return settled(certain, true);
+    };
+    // As much as the callee's code says, or what it reads at least.
+    if let Some(mask) = stack.closed_reads(callees, address, convention) {
+        return settled(up_to(mask), false);
+    }
+    settled(up_to(least.unwrap_or(0)), true)
+}
+
+/// The position of the register a call goes through (`called_through`), also
+/// where its value is unknown.
+fn pointer_position(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+) -> Option<usize> {
+    let arg = site.args.iter().find(|arg| arg.pointer)?;
+    let ArgLoc::Register(var) = arg.loc;
+    let registers = argument_registers(convention);
+    registers.iter().position(|root| function.var_is(var, root))
+}
+
+/// The argument registers of a call where the stack protector left something
+/// in one or more of them ([`without_spent`]).
+#[derive(Default)]
+struct BehindGuard<'a> {
+    state: Vec<Option<(&'a Arg, Held)>>,
+    /// Up to where the callee's own code reads them. They are arguments,
+    /// whether the function wrote them or not.
+    read_to: usize,
+    /// Up to where they may be arguments the function received and never
+    /// wrote, since nothing says what the callee reads.
+    open_to: usize,
+    /// Whether `open_to` is behind a zero that may be an argument.
+    doubtful: bool,
+}
+
+/// Takes the registers of `spent`, in which the stack protector left
+/// something (`guard_registers`), out of `state`, unless they are arguments.
+///
+/// GCC writes `f(a, 0)` without a zero of its own where the protector has just
+/// cleared the register: `ldr x2, [x1]; str x2, [sp, #56]; mov x2, #0`. So the
+/// callee is asked, at the place its symbol has in the file where the call
+/// goes through a stub. What it reads is an argument, also where it only hands
+/// it on to a function that does, and so is every register in front of that. A
+/// callee with variable arguments stores all registers
+/// behind its named ones, which looks like a read of each: where it reads the
+/// last register of the convention, a spent one is only shown as one it may
+/// not take, and only if the call sets up all others behind it. (The reads of
+/// a System V callee leave such stores out.)
+///
+/// Of a callee that does not say what it reads, a cleared register is an
+/// argument where the function set one behind it for this call. Otherwise the
+/// list ends in front of it, and what the function only received there is
+/// shown as registers the callee may not take.
+fn without_spent<'a>(
+    function: &Function,
+    mut state: Vec<Option<(&'a Arg, Held)>>,
+    spent: u32,
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+    stack: &StackEvidence<'_>,
+) -> BehindGuard<'a> {
+    let is_spent = |index: usize| spent & (1 << index) != 0;
+    let is_set = |entry: &Option<(&Arg, Held)>| matches!(entry, Some((_, Held::Set)));
+    let is_zero = |entry: &Option<(&Arg, Held)>| {
+        let value = |arg: &Arg| &function.value(arg.value).op;
+        entry.is_some_and(|(arg, _)| matches!(value(arg), Op::Const(zero) if zero.get() == 0))
+    };
+    let (mut read_to, whole) = match site.target {
+        Target::Direct { address } if reads_are_asked(convention) => {
+            let code = callees.export_definition(address).unwrap_or(address);
+            let up_to = |mask: u32| (32 - mask.leading_zeros()) as usize;
+            let (mask, whole) = stack
+                .closed_reads(callees, code, convention)
+                .map(|mask| (mask, true))
+                .or_else(|| callees.guarded_reads(code, convention))
+                .unwrap_or_default();
+            (up_to(mask), whole)
+        }
+        _ => (0, false),
+    };
+    let mut open = !whole;
+    let mut doubtful = false;
+    if read_to >= state.len() && convention != CallConvention::SysvAmd64 {
+        doubtful = (spent.trailing_zeros() as usize..state.len()).all(|index| {
+            let entry = &state[index];
+            if is_spent(index) {
+                is_zero(entry)
+            } else {
+                is_set(entry)
+            }
+        });
+        (read_to, open) = (0, true);
+    }
+    // The last register the function set for this call. One that an instruction
+    // reads in between was needed for that, and says nothing.
+    let is_read = |index: usize| {
+        let since = stack.read_since;
+        since.is_some_and(|since| since.read(convention, index) & (1 << index) != 0)
+    };
+    let last = (0..pointer_position(function, site, convention).unwrap_or(state.len()))
+        .rev()
+        .find(|&index| !is_spent(index) && is_set(&state[index]) && !is_read(index))
+        .filter(|&last| spent.trailing_zeros() < last as u32);
+    let mut open_to = 0;
+    for index in (read_to..state.len()).filter(|&index| is_spent(index)) {
+        if open && is_zero(&state[index]) && last.is_some_and(|last| index < last) {
+            continue;
+        }
+        if doubtful {
+            state[index] = state[index].map(|(arg, _)| (arg, Held::SetOrLeft));
+            open_to = state.len();
+            continue;
+        }
+        state[index] = None;
+        if open && open_to == 0 {
+            open_to = index;
+        }
+    }
+    BehindGuard {
+        state,
+        read_to,
+        open_to,
+        doubtful,
+    }
+}
+
+/// Whether an argument register holds what a pop left there only to drop a
+/// stack slot (`made_room`).
+fn is_popped(function: &Function, entry: &Option<(&Arg, Held)>) -> bool {
+    !function.made_room.is_empty()
+        && entry.is_some_and(|(arg, held)| {
+            let ArgLoc::Register(var) = arg.loc;
+            held == Held::Entry
+                && !matches!(function.value(arg.value).op, Op::LiveIn(same) if same == var)
+        })
+}
+
+/// Whether a register holds what an earlier call returned there, and nothing
+/// else.
+fn is_left(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    matches!(function.value(arg.value).op,
+        Op::CallResult { loc: RetLoc::Integer(result), .. } if result == var)
+}
+
+/// The registers in front of `end` that the function wrote for a call whose
+/// callee does not say what it reads. At a jump out of the function no write
+/// is recorded. A register that holds its entry value there has been put back
+/// when an earlier call left another argument register unknown, because that
+/// call may have changed this one too.
+fn restored_arguments(
+    function: &Function,
+    state: &[Option<(&Arg, Held)>],
+    end: usize,
+    tail: bool,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Option<Vec<RecoveredArg>> {
+    let put_back = tail && state.iter().any(Option::is_none);
+    let written = state.iter().take(end).map_while(|entry| {
+        let (arg, _) = (*entry)?;
+        let ArgLoc::Register(var) = arg.loc;
+        (arg.written || put_back).then(|| RecoveredArg {
+            unknown: false,
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: Confidence::Medium,
+        })
+    });
+    let args: Vec<RecoveredArg> = written.collect();
+    (!args.is_empty()).then_some(args)
+}
+
+/// How many arguments reach up to the last register behind the first `set`
+/// that a pop filled only to drop a stack slot (`made_room`) and that the
+/// callee's own code reads; 0 where there is none. What the callee reads there
+/// is what the pop left.
+fn popped_and_read(
+    function: &Function,
+    state: &[Option<(&Arg, Held)>],
+    set: usize,
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> usize {
+    if !reads_are_asked(convention) {
+        return 0;
+    }
+    let popped = |entry: &Option<(&Arg, Held)>| is_popped(function, entry);
+    let Some(last) = state.iter().rposition(popped).filter(|&last| last >= set) else {
+        return 0;
+    };
+    let Target::Direct { address } = site.target else {
+        return 0;
+    };
+    let Some(read) = callees.argument_reads(address, convention) else {
+        return 0;
+    };
+    let mut behind = state.iter().enumerate().take(last + 1).skip(set);
+    behind
+        .rfind(|(position, entry)| read >> position & 1 != 0 && popped(entry))
+        .map_or(0, |(position, _)| position + 1)
 }
 
 /// Whether call recovery asks a callee source which argument registers a
@@ -3440,7 +4981,8 @@ fn reads_are_asked(convention: CallConvention) -> bool {
 
 /// The argument count a callee's own reads give a call that shows no
 /// argument otherwise: up to the last argument register the callee reads,
-/// when the caller hands every register up to it in a known state. The
+/// but at most `end`, when the caller hands every register up to it in a
+/// known state. The
 /// registers the callee reads are `Medium`; one the callee does not read
 /// but that comes before one it does is `Low`.
 fn read_arguments(
@@ -3450,6 +4992,7 @@ fn read_arguments(
     convention: CallConvention,
     callees: &dyn CalleeSource,
     calls_at: &BTreeSet<InsnIx>,
+    end: Option<usize>,
 ) -> Option<Vec<RecoveredArg>> {
     let Target::Direct { address } = site.target else {
         return None;
@@ -3458,16 +5001,34 @@ fn read_arguments(
         return None;
     }
     let mask = callees.argument_reads(address, convention)?;
+    read_registers(function, state, site, convention, mask, calls_at, end)
+}
+
+/// The argument registers up to the last one of `mask`, which the callee reads.
+fn read_registers(
+    function: &Function,
+    state: &[Option<(&Arg, Held)>],
+    site: &CallSite,
+    convention: CallConvention,
+    mask: u32,
+    calls_at: &BTreeSet<InsnIx>,
+    end: Option<usize>,
+) -> Option<Vec<RecoveredArg>> {
     let count = (32 - mask.leading_zeros()) as usize;
+    let count = end.map_or(count, |end| count.min(end));
     if count == 0 || count > state.len() {
         return None;
     }
     let mut args = Vec::with_capacity(count);
     for (index, entry) in state.iter().take(count).enumerate() {
-        // A register the caller left unknown cannot be shown.
-        let (arg, _) = (*entry)?;
+        // A register the caller left unknown cannot be shown, but for what a
+        // callee without a result left there.
+        let arg = entry
+            .map(|(arg, _)| arg)
+            .or_else(|| leftover_argument(function, site, convention, index))?;
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3515,6 +5076,9 @@ fn clobbered_arguments(
         else {
             return !unmodeled;
         };
+        if arg.pointer {
+            return true;
+        }
         let mut work = vec![arg.value];
         let mut seen: Vec<ValueId> = Vec::new();
         while let Some(id) = work.pop() {
@@ -3537,11 +5101,13 @@ fn clobbered_arguments(
 
 /// The arguments the callee's closed body reads (the valid-C layer): up to
 /// the last argument register its body and the bodies it hands registers
-/// on to read (`CalleeSource::closed_argument_reads`), none when it reads
-/// none, when the caller hands every register up to it in a known state.
+/// on to read (`CalleeSource::closed_argument_reads`), but at most `end`,
+/// none when it reads none, when the caller hands every register up to it in
+/// a known state.
 /// A register the callee reads is `Medium`; one before it that the callee
 /// does not read is `Low`. `None` for an indirect call, a convention whose
 /// callees are not asked, or a callee whose body is not closed.
+#[allow(clippy::too_many_arguments)]
 fn closed_arguments(
     function: &Function,
     state: &[Option<(&Arg, Held)>],
@@ -3549,6 +5115,8 @@ fn closed_arguments(
     convention: CallConvention,
     callees: &dyn CalleeSource,
     calls_at: &BTreeSet<InsnIx>,
+    end: Option<usize>,
+    stack: &StackEvidence<'_>,
 ) -> Option<Vec<RecoveredArg>> {
     let Target::Direct { address } = site.target else {
         return None;
@@ -3556,17 +5124,22 @@ fn closed_arguments(
     if !reads_are_asked(convention) || is_go_register_convention(convention) {
         return None;
     }
-    let mask = callees.closed_argument_reads(address, convention)?;
+    let mask = stack.closed_reads(callees, address, convention)?;
     let count = (32 - mask.leading_zeros()) as usize;
+    let count = end.map_or(count, |end| count.min(end));
     if count > state.len() {
         return None;
     }
     let mut args = Vec::with_capacity(count);
     for (index, entry) in state.iter().take(count).enumerate() {
-        // A register the caller left unknown cannot be shown.
-        let (arg, _) = (*entry)?;
+        // A register the caller left unknown cannot be shown, but for what a
+        // callee without a result left there.
+        let arg = entry
+            .map(|(arg, _)| arg)
+            .or_else(|| leftover_argument(function, site, convention, index))?;
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3624,6 +5197,7 @@ fn forwarded_arguments(
         }
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             float: None,
             value: arg.value,
@@ -3656,7 +5230,7 @@ fn narrow_argument(function: &Function, value: ValueId, calls_at: &BTreeSet<Insn
 }
 
 /// Whether a convention is Go's register convention (`ABIInternal`).
-fn is_go_register_convention(convention: CallConvention) -> bool {
+pub(super) fn is_go_register_convention(convention: CallConvention) -> bool {
     matches!(
         convention,
         CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64
@@ -3829,7 +5403,12 @@ fn arguments(
         return (Vec::new(), Source::Unknown);
     };
     if let CallConvention::I386(call) = convention {
-        return i386::arguments(function, site, frame, call, calls_at);
+        let words: &[ValueId] = if tail {
+            i386::handed_words(function, site)
+        } else {
+            &[]
+        };
+        return i386::arguments(function, site, words, frame, call, calls_at);
     }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
@@ -3839,22 +5418,82 @@ fn arguments(
     if registers.is_empty() {
         return (Vec::new(), Source::Unknown);
     }
+    let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
     // One entry per argument register: the value before the call, absent
     // when an earlier call or an unmodeled instruction left it unknown on
     // some path.
+    //
+    // Both words of a `double` that an earlier call left in R0 and R1 (the base
+    // AAPCS32) are arguments together, although the second one alone would be
+    // no evidence.
+    let words = if convention == CallConvention::Aapcs32 && stack.read_since.is_some() {
+        super::arm32_float_results::passed_words(function, site, callees)
+    } else {
+        [false; 2]
+    };
+    // Under the 0.2.5 outputs, 8 bytes in two registers are looked at, as an
+    // argument and as the result of an earlier call.
+    let pairs = stack.read_since.is_some() && passes_pairs(convention);
+    let closed = stack.closed;
+    let seen = Seen::new(site, convention, callees, closed);
     let state: Vec<Option<(&Arg, Held)>> = registers
         .iter()
-        .map(|root| {
+        .enumerate()
+        .map(|(index, root)| {
             let var = register(function, root)?;
             let arg = site
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            let held = held(function, arg);
+            let held = if index % 2 == 1 && words.get(index / 2) == Some(&true) {
+                Held::Set
+            } else {
+                match held_or_moved(function, arg, pairs) {
+                    Held::Unknown
+                        if pairs && holds_further_result(function, arg) && seen.reads(index) =>
+                    {
+                        Held::Set
+                    }
+                    held => held,
+                }
+            };
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    // The registers the function left unknown, not those a rule below takes out.
+    let lost = (state.iter().enumerate())
+        .filter(|(_, entry)| pairs && entry.is_none())
+        .fold(0u32, |mask, (index, _)| mask | 1 << index);
+    let unknown = |index: usize| lost & (1 << index) != 0;
+    let state = without_leftovers(state, declared, site, convention, callees);
+    // What the stack protector left in a register is mostly no argument
+    // (`guard_registers`). A declaration that has one there is believed.
+    let guard = match stack.read_since {
+        Some(since) if prototype.is_none_or(|prototype| prototype.variadic) => {
+            let behind = u32::MAX.checked_shl(declared as u32).unwrap_or(0);
+            match since.spent(convention) & behind {
+                0 => None,
+                spent => Some(spent),
+            }
+        }
+        _ => None,
+    };
+    let BehindGuard {
+        state,
+        read_to,
+        open_to,
+        doubtful,
+    } = match guard {
+        Some(spent) => without_spent(function, state, spent, site, convention, callees, stack),
+        None => BehindGuard {
+            state,
+            ..BehindGuard::default()
+        },
+    };
     let floats = float_arguments(function, site, convention, &state);
+    let pointer = pointer_position(function, site, convention);
+    // Up to where the registers the function set may be arguments.
+    let mut set_to = 0;
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             (usize::from(prototype.parameters), Source::Prototype)
@@ -3862,11 +5501,17 @@ fn arguments(
         _ => {
             // The last register the function set itself bounds the count:
             // a register still holding its entry value past that point is
-            // not evidence of an argument.
-            let set = state
+            // not evidence of an argument. Nor is the register the call
+            // goes through, or one behind it.
+            set_to = state[..pointer.unwrap_or(state.len())]
                 .iter()
                 .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
                 .map_or(0, |last| last + 1);
+            let settled = settled_arguments(&state[..set_to], site, convention, callees, stack);
+            let set = settled.count;
+            if !settled.open {
+                set_to = set;
+            }
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
@@ -3874,9 +5519,112 @@ fn arguments(
                 .iter()
                 .rposition(|entry| entry.is_some_and(|(.., uncertain)| !uncertain))
                 .map_or(0, |last| last + 1);
-            (set.max(float).max(declared), Source::Heuristic)
+            // A callee that provably reads none takes none.
+            if settled.none && float.max(declared) == 0 {
+                return (Vec::new(), Source::Summary);
+            }
+            // A zero of the stack protector that may be an argument; or, where
+            // the function set none and the list ends in front of what the
+            // protector left, what it received and never wrote.
+            if doubtful || set_to == 0 {
+                set_to = set_to.max(open_to);
+            }
+            let popped = popped_and_read(function, &state, set, site, convention, callees);
+            let count = set.max(float).max(declared).max(popped).max(read_to);
+            (count, Source::Heuristic)
         }
     };
+    // AAPCS32 passes an argument of 8 bytes in R2 and R3 behind one word in R0,
+    // and R1 stays empty.
+    let mut state = state;
+    let mut count = count;
+    let mut empty = words[1];
+    // The callee's code may show it here already, as below.
+    let shown = pairs
+        && matches!(state[..], [Some(_), None, _, _])
+        && is_empty_before_eight_bytes(&state, 1, count, &seen, |_| false);
+    if source == Source::Heuristic
+        && !empty
+        && stack.read_since.is_some()
+        && !shown
+        && let [Some(_), None, low, high] = &mut state[..]
+        && matches!(
+            convention,
+            CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+        )
+    {
+        match arm::behind_empty(function, site, callees, count, stack) {
+            arm::Behind::Pair(pair) => {
+                [*low, *high] = pair.map(|arg| Some((arg, Held::Set)));
+                count = registers.len();
+                empty = true;
+            }
+            arm::Behind::Open => stack.pair_open = true,
+            arm::Behind::Nothing => {}
+        }
+    }
+    let state = state;
+    // What the function received in the next registers and never touched is an
+    // argument as well where the callee's code uses it, `luaD_call(L, func, n)`
+    // with R2 as it came, and so is what it set there.
+    // So are 8 bytes behind an empty register: `luaH_getint(t, key)`, where the
+    // function received the key in R2 and R3.
+    let received = |at: usize| {
+        matches!(state.get(at), Some(Some((_, Held::Entry | Held::Set)))) && seen.uses(at)
+    };
+    // On other CPUs only a tail call is asked about: there most calls find such
+    // registers behind their arguments.
+    let asked = pairs
+        || tail
+            && stack.read_since.is_some()
+            && reads_are_asked(convention)
+            && !is_go_register_convention(convention);
+    let own = |at: usize| matches!(state.get(at), Some(Some((_, Held::Entry))));
+    // The function moved this register to the one in front of it, and it still
+    // holds the same.
+    let repeats = |at: usize| {
+        let value = |at: usize| state.get(at).copied().flatten().map(|(arg, _)| arg.value);
+        let same = |a, b| a == b || function.value(a).op == function.value(b).op;
+        own(at)
+            && at > 0
+            && (value(at - 1).zip(value(at))).is_some_and(|(before, here)| same(before, here))
+    };
+    if asked && source == Source::Heuristic && prototype.is_none() && count > 0 {
+        loop {
+            if received(count) {
+                count += 1;
+            } else if pairs
+                && count % 2 == 1
+                && (matches!(state.get(count), Some(None)) || repeats(count))
+                && [count + 1, count + 2].into_iter().all(own)
+                && [count + 1, count + 2].into_iter().all(received)
+                && !seen.reads(count)
+            {
+                count += 3;
+            } else if (count..registers.len())
+                .take_while(|&at| own(at))
+                .any(received)
+            {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    // A hard-float function passes a `double` in D0 and leaves alone what the
+    // call before left in R0. That is no argument of a callee whose whole code
+    // reads no core register.
+    if source == Source::Heuristic
+        && convention == CallConvention::Aapcs32Vfp
+        && stack.read_since.is_some()
+        && let [Some((arg, Held::Set)), ..] = state[..]
+        && count == 1
+        && is_left(function, arg)
+        && let Target::Direct { address } = site.target
+        && stack.closed_reads(callees, address, convention) == Some(0)
+    {
+        return (Vec::new(), Source::Summary);
+    }
     // AAPCS32 (IR schema 61): a direct callee whose own code provably reads
     // none of r0-r3 (`callee_reads`: an exact empty answer) takes no
     // argument, whatever the caller left in them.
@@ -3884,9 +5632,78 @@ fn arguments(
         && convention == CallConvention::Aapcs32
         && let Target::Direct { address } = site.target
         && callees.argument_reads(address, convention) == Some(0)
+        && !(asked && prototype.is_none() && (0..registers.len()).any(received))
     {
         return (Vec::new(), Source::Summary);
     }
+    // A compiler drops a stack slot with a pop into a register that nothing
+    // needs any more. Where the function sets no argument and the callee is
+    // not known to read that register, it ends the list, whatever the callee
+    // is said to read behind it: arguments leave no gap.
+    let end = (count == 0 && source == Source::Heuristic)
+        .then(|| state.iter().position(|entry| is_popped(function, entry)))
+        .flatten();
+    // Behind the registers that the callee's code reads may stand others that it
+    // uses in code that was not followed, and that the function received; and
+    // others that it hands on through a pointer: nothing says whether those are
+    // arguments. Behind a full set of registers that the function only hands on
+    // may stand more on the stack.
+    let with_more = |mut args: Vec<RecoveredArg>, stack: &mut StackEvidence<'_>| {
+        let uses = |at: usize| asked && prototype.is_none() && seen.uses(at);
+        for (index, arg) in args.iter_mut().enumerate() {
+            if arg.confidence == Confidence::Low && uses(index) {
+                arg.confidence = Confidence::Medium;
+            }
+        }
+        while asked
+            && let index = args.len()
+            && let Some(Some((arg, Held::Entry))) = state.get(index)
+        {
+            let certain = uses(index);
+            let behind = || {
+                let mut more = (index + 1..registers.len()).take_while(|&at| own(at));
+                more.any(uses)
+            };
+            if !certain && !seen.hands_through(index) && !behind() {
+                break;
+            }
+            let ArgLoc::Register(var) = arg.loc;
+            stack.marked |= !certain;
+            args.push(RecoveredArg {
+                unknown: false,
+                place: ArgPlace::Register(var),
+                float: None,
+                value: narrow_argument(function, arg.value, calls_at),
+                confidence: if certain {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                },
+            });
+        }
+        // The next register is one the callee's code uses, and nothing says what
+        // it holds.
+        let next = args.len();
+        if pairs && next > 0 && unknown(next) && uses(next) {
+            stack.incomplete = true;
+            stack.unmet = Some(registers[next]);
+        }
+        if pairs && next == registers.len() && !seen.only_pushes_last() {
+            push_stack_arguments(
+                function,
+                site,
+                frame,
+                convention,
+                MAX_STACK_ARGUMENTS,
+                call_boundaries,
+                tail,
+                Source::Summary,
+                stack,
+                &mut args,
+            );
+        }
+        args
+    };
     // The valid-C layer: where the caller set no argument and no prototype
     // counts the call, the callee's own closed body gives the count, none
     // when it reads none. (Asked only where the caller's writes show
@@ -3897,18 +5714,41 @@ fn arguments(
         && count == 0
         && source == Source::Heuristic
         && prototype.is_none()
-        && let Some(args) = closed_arguments(function, &state, site, convention, callees, calls_at)
+        && let Some(args) = closed_arguments(
+            function, &state, site, convention, callees, calls_at, end, stack,
+        )
     {
-        return (args, Source::Summary);
+        return (with_more(args, stack), Source::Summary);
     }
     // Nothing the caller wrote and no declaration shows an argument: the
     // callee's own reads may (a wrapper forwarding its arguments, a tail
     // jump).
     if count == 0
         && source == Source::Heuristic
-        && let Some(args) = read_arguments(function, &state, site, convention, callees, calls_at)
+        && let Some(args) = read_arguments(
+            function, &state, site, convention, callees, calls_at, end,
+        )
+        .or_else(|| {
+            // It moves what it does not read before its code ends here, or it
+            // is behind a stub. The list is known where the function has all
+            // of this as received, and none where a signature has more.
+            if !asked || prototype.is_some() || !(0..registers.len()).any(received) {
+                return None;
+            }
+            let read = if pairs { 0 } else { seen.least().registers };
+            let wanted = |&at: &usize| seen.uses(at) || read & (1 << at) != 0;
+            let wanted = (0..registers.len()).rfind(wanted).map_or(0, |at| at + 1);
+            let signature = || forwarded_arguments(function, site, &state, callees);
+            if !(0..wanted).all(own)
+                || tail && signature().is_some_and(|signature| signature.len() > wanted)
+            {
+                return None;
+            }
+            let args = read_registers(function, &state, site, convention, read, calls_at, end);
+            Some(args.unwrap_or_default())
+        })
     {
-        return (args, Source::Summary);
+        return (with_more(args, stack), Source::Summary);
     }
     // A tail call to an unknown callee hands the function's own parameters
     // on as they arrived. A documented signature of the function (a
@@ -3925,12 +5765,82 @@ fn arguments(
     {
         return (args, Source::Heuristic);
     }
+    if let Some(end) = end
+        && let Some(args) = restored_arguments(function, &state, end, tail, calls_at)
+    {
+        return (args, Source::Heuristic);
+    }
     let mut args = Vec::new();
+    let mut gap = 0;
+    // Whether the function set a register for this call alone: one it read
+    // afterwards may hold a temporary.
+    let since = stack.read_since;
+    let alone = |index: usize| {
+        matches!(state.get(index), Some(Some((_, Held::Set))))
+            && since.is_none_or(|since| since.read(convention, index) == 0)
+    };
+    // In ARM32 code `arm::behind_empty` decides where the callee does not show it.
+    let unseen = |index: usize| convention == CallConvention::Ppc32Sysv && alone(index);
+    // Whether a list that ends in front of the register at `behind` leaves an
+    // argument out. The function set one behind it for this call, or moved
+    // there what an earlier call left, and the callee's code does not show that
+    // it takes none. Or that code uses the register. This is not asked where the
+    // register holds only what an earlier call left, as behind most lists: a
+    // compiler writes an argument behind the last call. But it can leave the
+    // second word of a result where it is, and the remainder of a division. The
+    // second word of an argument of 8 bytes may be the result of one of several
+    // calls, too, and what then stands there is lost.
+    let is_short = |behind: usize| {
+        let sets = |at| alone(at) && seen.may_read(at);
+        let lost = || {
+            let argument = |index: usize| {
+                let var = register(function, registers[index])?;
+                let mut args = site.args.iter();
+                args.find(|arg| arg.loc == ArgLoc::Register(var))
+            };
+            let uses = |index: usize| seen.uses(index);
+            let arg = argument(behind);
+            match arg.map_or(Lost::Left, |arg| Lost::of(function, arg, calls_at)) {
+                Lost::Moved => uses(behind) || seen.whole().is_none(),
+                Lost::Left if behind > 1 && behind % 2 == 1 => uses(behind),
+                Lost::Left if convention == CallConvention::Ppc32Sysv => {
+                    behind == 1 && uses(behind)
+                }
+                Lost::Left => {
+                    let first = argument(0).filter(|_| behind == 1);
+                    first.is_some_and(|first| is_left(function, first)) && uses(behind)
+                        || closed.is_some_and(|closed| closed.divides(function, callees))
+                            && (behind..registers.len()).any(uses)
+                }
+                Lost::Other => uses(behind),
+            }
+        };
+        pairs
+            && source == Source::Heuristic
+            && (1..registers.len()).contains(&behind)
+            && unknown(behind)
+            && ((behind + 1..count).any(sets) || lost())
+    };
+    // The register that makes it certain: the callee's code uses it. Without one
+    // the list says nothing, unless no code can tell: behind a pointer, or in a
+    // function with variable arguments.
+    let no_code = seen.code.is_none() || prototype.is_some_and(|known| known.variadic);
+    let end_short = |behind: usize, stack: &mut StackEvidence<'_>| {
+        if !is_short(behind) {
+            return;
+        }
+        let uses = |at: usize| seen.uses(at) || at == 1 && seen.divides_words();
+        let at = (behind..registers.len()).find(|&at| uses(at));
+        stack.unmet = at.map(|at| registers[at]);
+        stack.pair_open |= at.is_none() && no_code;
+        stack.incomplete |= at.is_some() || no_code;
+    };
     for (index, arg) in state.iter().take(count).enumerate() {
         // The position's XMM register holds the argument.
         if let Some((float, value, lane, uncertain)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
             args.push(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 value,
                 confidence: match source {
@@ -3943,12 +5853,30 @@ fn arguments(
             continue;
         }
         // An argument register left unknown ends the list: what follows it
-        // cannot be placed.
-        let Some((arg, _)) = arg else {
+        // cannot be placed. But 8 bytes in R2 and R3 behind one word in R0
+        // leave R1 empty.
+        if (arg.is_none() || pairs && repeats(index))
+            && source != Source::Prototype
+            && (index == 1 && empty
+                || (unknown(index) || pairs && own(index + 1))
+                    && index >= declared
+                    && is_empty_before_eight_bytes(&state, index, count, &seen, unseen))
+        {
+            gap += 1;
+            continue;
+        }
+        // What a callee without a result left there has a name, and the
+        // function does not know the argument.
+        let Some(arg) = arg
+            .map(|(arg, _)| arg)
+            .or_else(|| leftover_argument(function, site, convention, index))
+        else {
+            end_short(index, stack);
             return (args, source);
         };
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3965,8 +5893,9 @@ fn arguments(
     // with what they hold at the call, marked as arguments the callee may
     // not take (`/*?*/`): a value the function computed, an entry value or
     // a further result an earlier Go call left there. A register left
-    // unknown ends them.
+    // unknown ends them, and so does the one the call goes through.
     if source == Source::Heuristic && is_go_register_convention(convention) {
+        let further = further.min(pointer.unwrap_or(further));
         for (position, root) in registers.iter().enumerate().take(further).skip(args.len()) {
             let held = state[position]
                 .map(|(arg, _)| arg)
@@ -3976,6 +5905,7 @@ fn arguments(
             };
             let ArgLoc::Register(var) = arg.loc;
             args.push(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 float: None,
                 value: narrow_argument(function, arg.value, calls_at),
@@ -3983,8 +5913,61 @@ fn arguments(
             });
         }
     }
-    // Stack arguments exist only past a full set of register arguments.
-    if args.len() < registers.len() || count < registers.len() {
+    // Whether the registers are used up: a list that ends before the last
+    // one passes nothing on the stack.
+    let mut full = args.len() + gap >= registers.len() && count >= registers.len();
+    if source == Source::Heuristic {
+        let listed = args.len() + gap;
+        let mut uncertain = |arg: &Arg| {
+            stack.marked = true;
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                unknown: false,
+                place: ArgPlace::Register(var),
+                float: None,
+                value: narrow_argument(function, arg.value, calls_at),
+                confidence: Confidence::Low,
+            });
+        };
+        // Between the last register the function set and the one the call
+        // goes through, a register it never wrote is as likely an argument
+        // handed on (`cb(ctx, arg)` in a function of three parameters) as
+        // it is not: the compiler took the next free register for the
+        // pointer, or a later one. It is shown as one the callee may not
+        // take, and makes no parameter of the function
+        // (`summary::real_uses`). So is what stands behind the settled
+        // arguments (`settled_arguments`).
+        let end = pointer.unwrap_or(set_to);
+        for arg in state.get(listed..end).unwrap_or_default() {
+            // What a pop left there to drop a stack slot is none, and ends
+            // the list.
+            if is_popped(function, arg) {
+                break;
+            }
+            let Some((arg, _)) = arg else {
+                break;
+            };
+            uncertain(arg);
+        }
+        // AAPCS32 passes an argument of 8 bytes in an even register and the
+        // next. Behind one word in R0 that leaves R1 empty, and compilers
+        // put the pointer there: `q(f, a)` with a double is R0, R2:R3, and
+        // `blx r1`. The gap is no argument; what follows it may be.
+        if matches!(
+            convention,
+            CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+        ) && pointer == Some(1)
+            && let [Some(_), _, Some((low, _)), Some((high, _))] = state[..]
+        {
+            uncertain(low);
+            uncertain(high);
+            full = true;
+        }
+    }
+    end_short(args.len() + gap, stack);
+    // Stack arguments exist only past a full set of register arguments. The words
+    // that the callee's code reads are added in `arm::stack_arguments`.
+    if !full || pairs && source != Source::Prototype && seen.only_pushes_last() {
         return (args, source);
     }
     let mut wanted = match source {
@@ -4004,10 +5987,41 @@ fn arguments(
             stack.incomplete = true;
         }
     }
+    push_stack_arguments(
+        function,
+        site,
+        frame,
+        convention,
+        wanted,
+        call_boundaries,
+        tail,
+        source,
+        stack,
+        &mut args,
+    );
+    (args, source)
+}
+
+/// Lists behind a full set of register arguments what the function stored for
+/// the call in up to `wanted` slots on the stack ([`outgoing_slots`]).
+#[allow(clippy::too_many_arguments)]
+fn push_stack_arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    convention: CallConvention,
+    wanted: usize,
+    call_boundaries: bool,
+    tail: bool,
+    source: Source,
+    stack: &mut StackEvidence<'_>,
+    args: &mut Vec<RecoveredArg>,
+) {
     let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
-        return (args, source);
+        return;
     };
     let slot_bytes = stack_argument_slot_bytes(convention);
+    let tail = tail && stack.read_since.is_some() && passes_pairs(convention);
     let (slots, cut) = outgoing_slots(
         function,
         site,
@@ -4016,6 +6030,7 @@ fn arguments(
         base,
         wanted,
         call_boundaries,
+        tail,
         stack,
     );
     stack.incomplete |= cut;
@@ -4023,7 +6038,25 @@ fn arguments(
         let Some(value) = slot else {
             break;
         };
+        // A push of a value nobody passed made room for this call or for an
+        // earlier one, unless the callee is known to read the slot. So did a
+        // push of any unread entry value behind the last stack argument that
+        // the callee reads, if it is known to read no more: a variadic callee
+        // reads what the call passes. A save of D8 to D15 passes nothing.
+        // A function that sets no register for the call saves R3 or LR there.
+        let nobody_passed =
+            function.pushed_leftover(*value) || function.saved_half(convention, *value).is_some();
+        if source == Source::Summary && matches!(function.value(*value).op, Op::LiveIn(_)) {
+            break;
+        }
+        if source != Source::Prototype
+            && ((nobody_passed && stack.width(index).0 == 0)
+                || (function.pushed_for_room(*value) && stack.ends_before(index)))
+        {
+            break;
+        }
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
             },
@@ -4042,7 +6075,55 @@ fn arguments(
             },
         });
     }
-    (args, source)
+}
+
+/// What `CalleeSource::closed_argument_reads` says of the functions that one
+/// function calls. A function may call another one thousands of times, and each
+/// answer follows the code of the callee again.
+#[derive(Default)]
+struct ClosedReads {
+    known: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, Option<u32>)>>,
+    /// What `CalleeSource::used_reads` says of them.
+    used: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, UsedReads)>>,
+    divides: std::cell::OnceCell<bool>,
+}
+
+impl ClosedReads {
+    /// Whether the function calls one of the two run-time helpers of 32-bit ARM
+    /// code that leave a result of 8 bytes in R2 and R3, the remainder.
+    fn divides(&self, function: &Function, callees: &dyn CalleeSource) -> bool {
+        *self.divides.get_or_init(|| {
+            let mut asked = BTreeSet::new();
+            function.values.iter().any(|value| {
+                let Op::Call(site) = &value.op else {
+                    return false;
+                };
+                let Target::Direct { address } = site.target else {
+                    return false;
+                };
+                asked.insert(address)
+                    && callees.name(address).is_some_and(|name| {
+                        ["__aeabi_ldivmod", "__aeabi_uldivmod"].contains(&name.as_str())
+                    })
+            })
+        })
+    }
+
+    fn of(
+        &self,
+        callees: &dyn CalleeSource,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<u32> {
+        if let Some(&(under, reads)) = self.known.borrow().get(&address)
+            && under == convention
+        {
+            return reads;
+        }
+        let reads = callees.closed_argument_reads(address, convention);
+        self.known.borrow_mut().insert(address, (convention, reads));
+        reads
+    }
 }
 
 /// Read widths for narrow writes, potential overlaps and the extent
@@ -4052,10 +6133,40 @@ fn arguments(
 struct StackEvidence<'a> {
     lookup: Option<&'a dyn Fn() -> StackWidths>,
     widths: std::cell::OnceCell<StackWidths>,
+    /// `CalleeSource::stack_arguments_end` of a callee without a declaration.
+    end: Option<&'a dyn Fn() -> Option<u8>>,
     incomplete: bool,
+    /// [`RecoveredCall::register_unmet`].
+    unmet: Option<&'static str>,
+    /// [`ReadSince`] for this call, under the 0.2.5 outputs.
+    read_since: Option<SinceHere<'a>>,
+    /// Whether registers are shown that the call may only hand on
+    /// ([`RecoveredCall::marked`]).
+    marked: bool,
+    /// What stands in R2 or R3 may be an argument, and the list does not say
+    /// so ([`arm::Behind::Open`]); or what the function set in a register behind
+    /// the list, for a callee without code to look at.
+    pair_open: bool,
+    /// [`RecoveredCall::slot_unmet`].
+    slot_open: bool,
+    /// The answers the other calls of the function have got.
+    closed: Option<&'a ClosedReads>,
 }
 
 impl StackEvidence<'_> {
+    /// `CalleeSource::closed_argument_reads`, asked once per callee.
+    fn closed_reads(
+        &self,
+        callees: &dyn CalleeSource,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<u32> {
+        match self.closed {
+            Some(closed) => closed.of(callees, address, convention),
+            None => callees.closed_argument_reads(address, convention),
+        }
+    }
+
     fn width(&self, slot: usize) -> (i64, bool) {
         let Some(lookup) = self.lookup else {
             return (0, false);
@@ -4063,6 +6174,17 @@ impl StackEvidence<'_> {
         let widths = self.widths.get_or_init(lookup);
         let bytes = widths.bytes[slot];
         (i64::from(bytes), widths.exact && bytes != 0)
+    }
+
+    /// Whether the callee's body reads stack arguments, and is known to read
+    /// none at `slot` or behind it.
+    fn ends_before(&self, slot: usize) -> bool {
+        let (Some(lookup), Some(end)) = (self.lookup, self.end) else {
+            return false;
+        };
+        let bytes = &self.widths.get_or_init(lookup).bytes;
+        let last = bytes.iter().rposition(|&bytes| bytes != 0);
+        last.is_some_and(|last| last < slot) && end().is_some_and(|end| usize::from(end) <= slot)
     }
 
     fn covered(&self, slot: usize, bytes: i64) -> bool {
@@ -4170,6 +6292,9 @@ fn stack_widths(
 /// consumers need a contiguous prefix, so a conflict cuts off that slot
 /// and all later ones. The second result reports a lost prefix of stores
 /// that would have supplied arguments before the overlap check.
+///
+/// With `tail` the slots are those the function got its own arguments in, and
+/// it may have read them before it wrote them for the function it jumps to.
 #[allow(clippy::too_many_arguments)]
 fn outgoing_slots(
     function: &Function,
@@ -4179,6 +6304,7 @@ fn outgoing_slots(
     base: i64,
     wanted: usize,
     call_boundaries: bool,
+    tail: bool,
     stack: &StackEvidence<'_>,
 ) -> (Vec<Option<ValueId>>, bool) {
     let Some(sp_at_call) = site
@@ -4202,6 +6328,7 @@ fn outgoing_slots(
     let evidence = check_overlap && stack.lookup.is_some();
     let mut candidates = 0u32;
     let mut stopped_early = true;
+    let mut states = Vec::new();
     for _ in 0..MAX_STORE_WALK {
         let Some(Op::Store { mem_in, addr, v }) =
             function.values.get(memory as usize).map(|value| &value.op)
@@ -4286,9 +6413,13 @@ fn outgoing_slots(
                 }
             } else if relative >= 0 && aligned && bits <= 64 {
                 let slot = (relative / slot_bytes) as usize;
+                if tail {
+                    states.push(memory);
+                }
                 if slot < slots.len()
                     && slots[slot].is_none()
-                    && frame.is_outgoing(offset, slot_bytes)
+                    && (frame.is_outgoing(offset, slot_bytes)
+                        || tail && frame.is_handed_on(function, offset, slot_bytes, &states))
                 {
                     slots[slot] = Some(*v);
                 }
@@ -4389,6 +6520,7 @@ fn callee_stack_arguments(
         base,
         MAX_STACK_ARGUMENTS,
         true,
+        false,
         stack,
     );
     let stored = slots.iter().take_while(|slot| slot.is_some()).count();
@@ -4457,6 +6589,7 @@ fn callee_stack_arguments(
         if let Some((float, value, lane, _)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
             shown.push(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 value,
                 confidence: Confidence::Low,
@@ -4469,6 +6602,7 @@ fn callee_stack_arguments(
         };
         let ArgLoc::Register(var) = arg.loc;
         shown.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -4480,6 +6614,7 @@ fn callee_stack_arguments(
             return;
         };
         shown.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
             },
@@ -4496,6 +6631,75 @@ fn callee_stack_arguments(
     *source = Source::Summary;
 }
 
+/// The integer arguments of a System V AMD64 call of the function at
+/// `address`: those the call shows, `args`, and behind them the registers the
+/// callee reads, with what the caller left in them. `None` where that is not
+/// known for one. `unplaced` receives the stack slots the callee reads.
+fn callee_integer_arguments(
+    function: &Function,
+    site: &CallSite,
+    address: u64,
+    callees: &dyn CalleeSource,
+    cover_stores: bool,
+    args: &[RecoveredArg],
+    unplaced: &mut u32,
+) -> Option<Vec<RecoveredArg>> {
+    let mut integer_args = args.to_vec();
+    // The integer registers the callee reads, through a PLT stub of
+    // the image's own export as the XMM reads are.
+    let reads = callees.stack_argument_reads_for(address, CallConvention::SysvAmd64, cover_stores);
+    let integer_mask = reads
+        .map(|reads| reads.registers)
+        .or_else(|| callees.argument_reads(address, CallConvention::SysvAmd64))
+        .unwrap_or(0);
+    let integers = (32 - integer_mask.leading_zeros()) as usize;
+    // Knowing the callee reads a slot rules out alignment padding
+    // even when the argument's position is unknown.
+    if let Some(reads) = reads {
+        *unplaced = reads.slots;
+    }
+    // The integer registers the callee reads past those the list
+    // shows, with what the caller left in them (as
+    // `read_arguments` takes them); one left unknown leaves the call
+    // as it was.
+    let registers = argument_registers(CallConvention::SysvAmd64);
+    // An integer argument past those a closed callee body reads
+    // (`closed_argument_reads`: every instruction of it modeled and
+    // traversed) is one it does not take. Other reads are a lower
+    // bound and take nothing away.
+    if let Some(closed) = callees.closed_argument_reads(address, CallConvention::SysvAmd64) {
+        let read = (32 - closed.leading_zeros()) as usize;
+        for arg in integer_args.iter_mut().skip(read) {
+            arg.confidence = arg.confidence.min(Confidence::Low);
+        }
+    }
+    for index in integer_args.len()..integers.min(registers.len()) {
+        let Some(arg) = register(function, registers[index]).and_then(|var| {
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+        }) else {
+            return None;
+        };
+        if held(function, arg) == Held::Unknown {
+            return None;
+        }
+        let ArgLoc::Register(var) = arg.loc;
+        integer_args.push(RecoveredArg {
+            unknown: false,
+            place: ArgPlace::Register(var),
+            float: None,
+            value: arg.value,
+            confidence: if integer_mask & (1 << index) != 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        });
+    }
+    Some(integer_args)
+}
+
 /// The floats-and-saves layer (`float_calls`): the XMM arguments of a
 /// System V AMD64 call, which the recovery before it never placed (the
 /// convention numbers its XMM argument registers by value class, not by
@@ -4506,6 +6710,9 @@ fn callee_stack_arguments(
 /// - a declared prototype whose parameters are integers and IEEE floats of
 ///   4 or 8 bytes, not variadic: its integer parameters keep their
 ///   registers, and its floating-point ones take XMM0 on in order;
+/// - from the 0.2.5 outputs on, for a direct call of a function that is
+///   seen to take a floating-point value, the registers it reads
+///   (`x64::callee_arguments`), whatever they hold;
 /// - otherwise, for a direct call one of whose XMM registers the caller
 ///   wrote, the XMM registers the callee's own body
 ///   reads (`CalleeSource::float_argument_reads`), up to the last one it
@@ -4534,9 +6741,6 @@ fn sysv_float_arguments(
     source: &mut Source,
     unplaced_sysv_slots: &mut u32,
 ) {
-    if site.convention != Some(CallConvention::SysvAmd64) {
-        return;
-    }
     // Most calls list no XMM register at all.
     let vector = |arg: &Arg| {
         let ArgLoc::Register(var) = arg.loc;
@@ -4554,6 +6758,8 @@ fn sysv_float_arguments(
             site.args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))
+                // Listed for a declaration that turned out not to apply.
+                .filter(|arg| arg.declared != Declared::Only)
         })
         .collect();
     if listed.iter().all(Option::is_none) {
@@ -4618,65 +6824,24 @@ fn sysv_float_arguments(
                 return;
             }
             let floats = (8 - mask.leading_zeros()) as usize;
-            // The integer registers the callee reads, through a PLT stub of
-            // the image's own export as the XMM reads are.
-            let reads =
-                callees.stack_argument_reads_for(address, CallConvention::SysvAmd64, cover_stores);
-            let integer_mask = reads
-                .map(|reads| reads.registers)
-                .or_else(|| callees.argument_reads(address, CallConvention::SysvAmd64))
-                .unwrap_or(0);
-            let integers = (32 - integer_mask.leading_zeros()) as usize;
             if args
                 .iter()
                 .any(|arg| !matches!(arg.place, ArgPlace::Register(_)) || arg.float.is_some())
             {
                 return;
             }
-            // Knowing the callee reads a slot rules out alignment padding
-            // even when the argument's position is unknown.
-            if let Some(reads) = reads {
-                *unplaced_sysv_slots = reads.slots;
-            }
-            // The integer registers the callee reads past those the list
-            // shows, with what the caller left in them (as
-            // `read_arguments` takes them); one left unknown leaves the call
-            // as it was.
-            let registers = argument_registers(CallConvention::SysvAmd64);
-            // An integer argument past those a closed callee body reads
-            // (`closed_argument_reads`: every instruction of it modeled and
-            // traversed) is one it does not take. Other reads are a lower
-            // bound and take nothing away.
-            if let Some(closed) = callees.closed_argument_reads(address, CallConvention::SysvAmd64)
-            {
-                let read = (32 - closed.leading_zeros()) as usize;
-                for arg in integer_args.iter_mut().skip(read) {
-                    arg.confidence = arg.confidence.min(Confidence::Low);
-                }
-            }
-            for index in integer_args.len()..integers.min(registers.len()) {
-                let Some(arg) = register(function, registers[index]).and_then(|var| {
-                    site.args
-                        .iter()
-                        .find(|arg| arg.loc == ArgLoc::Register(var))
-                }) else {
-                    return;
-                };
-                if held(function, arg) == Held::Unknown {
-                    return;
-                }
-                let ArgLoc::Register(var) = arg.loc;
-                integer_args.push(RecoveredArg {
-                    place: ArgPlace::Register(var),
-                    float: None,
-                    value: arg.value,
-                    confidence: if integer_mask & (1 << index) != 0 {
-                        Confidence::Medium
-                    } else {
-                        Confidence::Low
-                    },
-                });
-            }
+            let Some(found) = callee_integer_arguments(
+                function,
+                site,
+                address,
+                callees,
+                cover_stores,
+                args,
+                unplaced_sysv_slots,
+            ) else {
+                return;
+            };
+            integer_args = found;
             (integer_args.len(), floats, u16::from(mask), false)
         }
     };
@@ -4701,6 +6866,7 @@ fn sysv_float_arguments(
         let certain = !arg.spare && read & (1 << index) != 0;
         let ArgLoc::Register(var) = arg.loc;
         shown.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             value,
             confidence: match () {
@@ -4744,6 +6910,12 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    win64_declared_floats: bool,
+    framework_imports: bool,
+    riscv_slots: bool,
+    read_since: Option<ReadSince<'_>>,
+    arm_floats: Option<&arm::ArmFloats>,
+    closed: &ClosedReads,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -4784,7 +6956,24 @@ fn describe(
     // A call of the stack probe. The pipeline built it with the probe's
     // contract (`super::pe_stack_probe`): every register is kept.
     let stack_probe = helper == Some(MsvcX64Helper::StackProbe) && !tail;
-    let (kind, name, address, callee) = match (site.target, target) {
+    // A call through a register that holds a constant, where addresses are
+    // 32 bits wide (Game Boy Advance): bit 0 is the instruction set.
+    let aim = match (site.target, target) {
+        (Target::Indirect { value }, None)
+            if callees
+                .constant_literals()
+                .is_some_and(|source| source.narrow_addresses()) =>
+        {
+            match function.value(value).op {
+                Op::Const(constant) => Target::Direct {
+                    address: constant.get() as u64 & 0xffff_fffe,
+                },
+                _ => site.target,
+            }
+        }
+        _ => site.target,
+    };
+    let (kind, name, address, callee) = match (aim, target) {
         // An import slot is observed only on an instruction that transfers
         // through it, so it names an indirect target and nothing else.
         (Target::Indirect { .. }, Some(transfer)) => {
@@ -4913,6 +7102,11 @@ fn describe(
                 .is_some_and(|variant| variant.big_endian)
                 .then(|| super::emit::whole_byte_swap(function, value))
                 .flatten()
+                .or_else(|| {
+                    (riscv_slots && site.convention == Some(CallConvention::RiscvLp64))
+                        .then(|| without_jump_mask(function, value))
+                        .flatten()
+                })
                 .unwrap_or(value);
             match loaded_slot(function, value)
                 .and_then(|address| Some((address, callees.slot_name(address)?)))
@@ -4984,6 +7178,7 @@ fn describe(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             Some(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 value: arg.value,
                 confidence: Confidence::Medium,
@@ -5002,11 +7197,24 @@ fn describe(
         .filter(|prototype| arc_contracts || prototype.row < u32::MAX - 2)
         // The image's own entry signature types the entry only.
         .filter(|prototype| !super::library_types::is_entry_row(prototype.row));
+    let declared_floats = site.convention.filter(|convention| match convention {
+        CallConvention::MicrosoftX64 => win64_declared_floats,
+        // Under the 0.2.5 outputs, like the registers read since.
+        CallConvention::SysvAmd64 => read_since.is_some(),
+        _ => false,
+    });
+    let win64_declared = declared_floats == Some(CallConvention::MicrosoftX64) && callee.is_some();
+    // A declaration with a floating-point parameter has no count above.
+    let mut fixed = match (prototype, callee, declared_floats) {
+        (None, Some(callee), Some(_)) => callees.fixed_prototype(&callee, declared_floats),
+        _ => None,
+    };
+    let prototype = fixed.or(prototype);
     // The use-types layer: a documented declaration of a system library
     // function the database has no row for, when the call is bound to it.
     let declared = match (declared_format, prototype, name.as_deref(), callee) {
         (Some(format), None, Some(name), Some(callee)) => {
-            declared_row(format, name, callee, callees)
+            declared_row(format, name, callee, callees, framework_imports)
         }
         _ => None,
     };
@@ -5017,13 +7225,54 @@ fn describe(
             row: DECLARED_ROW,
         })
     });
+    // The functions of the C++ runtime, where no other declaration has the call.
+    let prototype = prototype.or_else(|| {
+        let name = name.as_deref().filter(|_| callee.is_some())?;
+        let known = read_since.is_some() && inferred.is_none();
+        let parameters = known.then(|| super::callees::cxx_runtime_parameters(name))??;
+        Some(Prototype {
+            parameters,
+            variadic: false,
+            row: DECLARED_ROW,
+        })
+    });
+    // The base AAPCS32 passes a number in core registers, a `double` in two.
+    // The parameters are counted in words then, which nothing may take for
+    // the places of the declared ones.
+    let words = match (prototype, callee, site.convention) {
+        (None, Some(callee), Some(CallConvention::Aapcs32)) if read_since.is_some() => {
+            callees.fixed_prototype(&callee, Some(CallConvention::Aapcs32))
+        }
+        _ => None,
+    };
+    let counted = prototype.or(words);
     let contract_arg = site
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
     let mut unplaced_sysv_slots = 0;
+    // What the text says about the floating-point arguments of a System V
+    // call of a function of the image, and whether one is missing.
+    let mut sysv_outcome = arm::Outcome::Unasked;
+    let mut sysv_missing = false;
     let lookup = || stack_widths(site, prototype, declared, callees);
-    let mut stack = StackEvidence::default();
+    let end = || match (site.target, site.convention, prototype) {
+        (Target::Direct { address }, Some(convention), None) => {
+            callees.stack_arguments_end(address, convention)
+        }
+        _ => None,
+    };
+    let read_since = read_since
+        .zip(function.insns.get(instruction as usize))
+        .map(|(since, insn)| SinceHere {
+            since,
+            address: insn.address,
+        });
+    let mut stack = StackEvidence {
+        read_since,
+        closed: Some(closed),
+        ..StackEvidence::default()
+    };
     if x64_call_evidence
         && call_boundaries
         && site
@@ -5031,6 +7280,7 @@ fn describe(
             .is_some_and(super::stack_arguments::takes_stack_arguments)
     {
         stack.lookup = Some(&lookup);
+        stack.end = Some(&end);
     }
     let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
@@ -5041,6 +7291,7 @@ fn describe(
                     .iter()
                     .find(|arg| arg.loc == ArgLoc::Register(var))?;
                 Some(RecoveredArg {
+                    unknown: false,
                     place: ArgPlace::Register(var),
                     float: None,
                     value: arg.value,
@@ -5049,19 +7300,47 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else {
-        let (mut args, mut arity) = arguments(
-            function,
-            site,
-            frame,
-            prototype,
-            callees,
-            tail,
-            further,
-            calls_at,
-            valid_c,
-            call_boundaries,
-            &mut stack,
-        );
+        let declared_arguments = |fixed, stack: &mut StackEvidence<'_>| {
+            x64::arguments(
+                function,
+                site,
+                frame,
+                fixed,
+                calls_at,
+                call_boundaries,
+                stack,
+            )
+        };
+        let mut found = fixed
+            .and_then(|fixed| declared_arguments(fixed, &mut stack))
+            .map(|args| (args, Source::Prototype));
+        if found.is_none() {
+            let inferred = arguments(
+                function,
+                site,
+                frame,
+                counted,
+                callees,
+                tail,
+                further,
+                calls_at,
+                valid_c,
+                call_boundaries,
+                &mut stack,
+            );
+            // An XMM register shown for a declared integer parameter.
+            fixed = (win64_declared
+                && inferred.1 == Source::Prototype
+                && inferred.0.iter().any(|arg| arg.float.is_some()))
+            .then(|| callees.fixed_prototype(&callee?, None))
+            .flatten();
+            found = Some(match fixed {
+                Some(fixed) => declared_arguments(fixed, &mut stack)
+                    .map_or(inferred, |args| (args, Source::Prototype)),
+                None => inferred,
+            });
+        }
+        let (mut args, mut arity) = found.expect("set above");
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
             callee_stack_arguments(
                 function,
@@ -5076,7 +7355,49 @@ fn describe(
                 &mut stack,
             );
         }
-        if floats_and_saves {
+        arm::stack_arguments(
+            function, site, frame, callees, tail, calls_at, &mut args, &mut arity, &mut stack,
+        );
+        // A fixed declaration has placed them.
+        let sysv = site.convention == Some(CallConvention::SysvAmd64);
+        let called = arm_floats
+            .filter(|_| sysv && arity != Source::Prototype)
+            .zip(function.insns.get(instruction as usize))
+            .and_then(|(plan, insn)| {
+                let state = plan.states.get(&insn.address)?;
+                Some((state, *plan.called.get(&insn.address)?))
+            });
+        if let (Target::Direct { address }, Some((state, reads))) = (site.target, called) {
+            // From the 0.2.5 outputs on the code of the callee says which
+            // registers it takes, whatever they hold.
+            let registers = args
+                .iter()
+                .all(|arg| matches!(arg.place, ArgPlace::Register(_)));
+            if reads.read != 0 && registers {
+                match callee_integer_arguments(
+                    function,
+                    site,
+                    address,
+                    callees,
+                    cover_stores,
+                    &args,
+                    &mut unplaced_sysv_slots,
+                ) {
+                    Some(found) => args = found,
+                    None => sysv_missing = true,
+                }
+            }
+            let (outcome, missing) =
+                x64::callee_arguments(function, site, state, reads, callees, &mut args);
+            sysv_missing |= missing;
+            sysv_outcome = match sysv_missing {
+                true => arm::Outcome::Open,
+                false => outcome,
+            };
+            if reads.read != 0 {
+                arity = Source::Summary;
+            }
+        } else if floats_and_saves && fixed.is_none() && sysv {
             sysv_float_arguments(
                 function,
                 site,
@@ -5094,16 +7415,21 @@ fn describe(
     // set no argument register and found each one clobbered by an earlier
     // call, passes no register argument: a C compiler computes an argument
     // into its register before the call, and a register an earlier call
-    // clobbered holds nothing of the caller's.
+    // clobbered holds nothing of the caller's. Nor does one the stack
+    // protector used up (`guard_registers`), and behind the first register
+    // without an argument there is none in another.
     let no_register_arguments = valid_c
         && arity == Source::Heuristic
         && args.is_empty()
         && prototype.is_none()
         && contract_arg.is_none()
         && objc_arc.is_none()
-        && site
-            .convention
-            .is_some_and(|convention| clobbered_arguments(function, site, convention, calls_at));
+        && site.convention.is_some_and(|convention| {
+            stack
+                .read_since
+                .is_some_and(|since| since.spent(convention) & 1 != 0)
+                || clobbered_arguments(function, site, convention, calls_at)
+        });
     // Whether the count is an inference from the caller's writes or the
     // callee's reads, which the valid-C layer marks.
     // (A 32-bit x86 call's count from its callee's stack cleanup is that
@@ -5147,6 +7473,7 @@ fn describe(
     {
         args.truncate(usize::from(prototype.parameters) + optional);
     }
+    let mut missing_arguments = false;
     // The valid-C layer: a printf- or scanf-style function whose format
     // string the call passes as a constant takes the arguments its
     // conversions consume, whatever else the caller left in the argument
@@ -5162,25 +7489,150 @@ fn describe(
             function,
             callees,
             convention,
+            arm_floats.is_some_and(arm::ArmFloats::variadic_by_position),
+            stack.read_since.is_some(),
         )
-        && args.len() >= count
     {
-        args.truncate(count);
-        arity = Source::Prototype;
-        inferred_arity = false;
+        // From the 0.2.5 outputs on, the registers the function only hands
+        // on are arguments as well where the format takes that many. Apple's
+        // variable arguments are on the stack: `arm` places them, and says
+        // so where it cannot.
+        if stack.read_since.is_some()
+            && args.len() < count
+            && !arm_floats.is_some_and(arm::ArmFloats::variadic_on_stack)
+        {
+            let by_position = convention == CallConvention::MicrosoftX64
+                || arm_floats.is_some_and(arm::ArmFloats::variadic_by_position);
+            if !by_position
+                || formatted(function, name.as_deref(), prototype, &args, callees)
+                    .is_some_and(|kinds| !kinds.contains(&true))
+            {
+                hand_on(function, site, convention, count, calls_at, &mut args);
+            }
+            missing_arguments = args.len() < count;
+        }
+        if args.len() >= count {
+            args.truncate(count);
+            arity = Source::Prototype;
+            inferred_arity = false;
+            // The format asks for each of them, handed on or not.
+            if std::mem::take(&mut stack.marked) {
+                for argument in &mut args {
+                    argument.confidence = argument.confidence.max(Confidence::Medium);
+                }
+            }
+        }
+    }
+    if stack.read_since.is_some()
+        && site.convention == Some(CallConvention::SysvAmd64)
+        && let Some(prototype) = prototype.filter(|prototype| prototype.variadic)
+    {
+        x64::variadic_floats(
+            function,
+            site,
+            name.as_deref(),
+            prototype,
+            callees,
+            &mut args,
+            &mut missing_arguments,
+        );
+    }
+    // Up to here only a format says that one is missing.
+    let format_unmet = missing_arguments;
+    missing_arguments |= sysv_missing;
+    stack.marked |= sysv_outcome != arm::Outcome::Unasked
+        && args
+            .iter()
+            .any(|arg| arg.float.is_some() && arg.confidence == Confidence::Low);
+    let mut arm_outcome = sysv_outcome;
+    if let Some(plan) = arm_floats.filter(|plan| plan.abi != super::abi::AbiId::SysvAmd64)
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && !hide_arguments
+        && let Some(insn) = function.insns.get(instruction as usize)
+    {
+        let shown = args.len();
+        // A list that would say that the arguments are unknown, and one that says
+        // that a hard-float callee takes none (`true`), which was asked without
+        // the registers it only hands on.
+        let unlisted = match arity {
+            Source::Heuristic if !inferred_arity => Some(false),
+            Source::Summary if site.convention == Some(CallConvention::Aapcs32Vfp) => Some(true),
+            _ => None,
+        }
+        .filter(|_| args.is_empty() && !is_go_register_convention(plan.convention()));
+        arm_outcome = arm::arguments(
+            function,
+            site,
+            insn.address,
+            plan,
+            callee.as_ref(),
+            name.as_deref(),
+            prototype,
+            callees,
+            frame,
+            tail,
+            calls_at,
+            call_boundaries,
+            &mut args,
+            &mut arity,
+            &mut missing_arguments,
+        );
+        // No declaration gives the numbers that are listed now.
+        if let Some(none) = unlisted
+            && !args.is_empty()
+            && arity == Source::Summary
+        {
+            let integers = arm::integers(function, site, callees, calls_at, &stack);
+            let (integers, whole) = integers.unwrap_or((Vec::new(), none));
+            if !whole {
+                missing_arguments = true;
+                arm_outcome = arm::Outcome::Open;
+                if integers.is_empty() {
+                    arity = Source::Heuristic;
+                }
+            }
+            args.splice(0..0, integers);
+        }
+        if matches!(arm_outcome, arm::Outcome::Placed | arm::Outcome::Unasked)
+            && arity != Source::Prototype
+            && stack.read_since.is_some()
+            && arm::hands_on_a_number(site, insn.address, plan, &args, callees)
+        {
+            missing_arguments = true;
+            arm_outcome = arm::Outcome::Open;
+        }
+        // A marked one makes no parameter of this function, as a marked
+        // integer argument makes none.
+        stack.marked |= args
+            .iter()
+            .any(|arg| arg.float.is_some() && arg.confidence == Confidence::Low);
+        // The callee's body and the caller's writes give the list.
+        inferred_arity = match arity {
+            Source::Prototype => false,
+            _ => inferred_arity || valid_c && args.len() > shown,
+        };
+    }
+    if arity != Source::Prototype && prototype.is_none() {
+        stack.marked |= arm::mark_unused(function, site, callees, &stack, &mut args);
     }
     let show_objc_receiver = hide_arguments
         && register(function, "x0").is_some_and(|receiver| {
             args.first()
                 .is_some_and(|argument| argument.place == ArgPlace::Register(receiver))
         });
+    let words_unmet = words.is_some_and(|words| args.len() < usize::from(words.parameters));
+    let pair_unmet = stack.pair_open && arity != Source::Prototype;
     let incomplete_arguments = explicit_call_arguments
         && (stack.incomplete
+            || pair_unmet
+            || missing_arguments
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
             || match arity {
-                Source::Prototype => prototype
-                    .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
+                Source::Prototype => {
+                    counted.is_some_and(|prototype| args.len() < usize::from(prototype.parameters))
+                }
                 Source::Summary if contract_arg.is_some() || objc_arc.is_some() => args.is_empty(),
                 _ => false,
             });
@@ -5200,6 +7652,7 @@ fn describe(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             Some(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 float: None,
                 value: arg.value,
@@ -5219,6 +7672,7 @@ fn describe(
             .find(|arg| arg.loc == ArgLoc::Register(var))
     {
         args = vec![RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             value: arg.value,
             confidence: Confidence::High,
@@ -5228,9 +7682,16 @@ fn describe(
         inferred_arity = false;
     }
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
-    let float_withheld = ambiguous_floats(function, site, &args);
+    // Under a declaration the text shows the register it names.
+    let float_withheld = match fixed {
+        Some(_) => 0,
+        None => ambiguous_floats(function, site, &args),
+    };
     RecoveredCall {
         float_withheld,
+        marked: stack.marked,
+        arm_floats: arm_outcome,
+        narrowed: Vec::new(),
         unplaced_sysv_slots,
         instruction,
         kind,
@@ -5251,12 +7712,22 @@ fn describe(
             _ => None,
         }),
         incomplete_arguments,
+        format_unmet,
+        words_unmet,
+        register_unmet: stack.unmet,
+        pair_unmet,
+        slot_unmet: stack.slot_open,
         hide_arguments,
+        float_result: false,
+        float_bits: None,
         show_objc_receiver,
         result: None,
         tail,
         assumption: site.assumption,
         carried,
+        carried_as: CarriedAs::default(),
+        inputs: Vec::new(),
+        address_unknown: false,
         keeps_result: !tail && kept_through(function, site).is_some(),
         stack_probe,
         selector,
@@ -5266,6 +7737,55 @@ fn describe(
         arg_strings,
         arg_symbols,
         cfg_dispatch: dispatched.is_some(),
+    }
+}
+
+/// Give each call whose format string takes an argument the text does not
+/// show an issue of its own, and each one with a part of a declared number
+/// that is not shown, or with a register the callee uses, a value in R2 or R3
+/// that may be an argument, or a word on the stack that the callee reads.
+pub(super) fn report_formats(function: &mut Function, table: &CallTable) {
+    let at = |unmet: fn(&RecoveredCall) -> bool| -> BTreeSet<u64> {
+        let calls = table.calls.iter().filter(|call| unmet(call));
+        calls
+            .filter_map(|call| function.insns.get(call.instruction as usize))
+            .map(|insn| insn.address)
+            .collect()
+    };
+    let formats = at(|call| call.format_unmet);
+    let numbers = at(|call| call.words_unmet);
+    let registers = at(|call| call.register_unmet.is_some());
+    let pairs = at(|call| call.pair_unmet);
+    let slots = at(|call| call.slot_unmet);
+    report(function, IssueKind::CallArgumentNotRendered, formats);
+    report(function, IssueKind::FloatCallArgumentNotRendered, numbers);
+    report(function, IssueKind::CalleeInputUnknown, registers);
+    report(function, IssueKind::RegisterPairNotRendered, pairs);
+    report(function, IssueKind::StackArgumentNotRendered, slots);
+}
+
+/// Add an issue of `kind` at each address that has none.
+fn report(function: &mut Function, kind: IssueKind, addresses: impl IntoIterator<Item = u64>) {
+    let mut added = false;
+    for address in addresses {
+        let issue = Issue {
+            kind,
+            address: Some(address),
+        };
+        if function.issues.contains(&issue) {
+            continue;
+        }
+        if function.issues.len() < super::hir::MAX_ISSUES {
+            function.issues.push(issue);
+            added = true;
+        } else {
+            function.omitted_issues += 1;
+        }
+    }
+    if added {
+        function
+            .issues
+            .sort_by_key(|issue| (issue.kind, issue.address));
     }
 }
 
@@ -5322,9 +7842,13 @@ fn format_family(name: &str) -> Option<FormatFamily> {
 /// last fixed parameter. Under the System V AMD64 and AAPCS64 conventions a
 /// floating-point argument goes in a vector register of its own class, so
 /// the floating-point conversions of printf are not counted there; the
-/// other conventions pass every argument in its position. `None` when the
+/// other conventions pass every argument in its position, and so do
+/// variadic functions of Microsoft's AArch64 (`by_position`). `None` when the
 /// format is not a constant string the image holds, or uses a form the
-/// count does not follow (`%n$` positions).
+/// count does not follow (`%n$` positions). With `whole_words` (the 0.2.5
+/// outputs) also when it takes an argument of more than one word
+/// ([`takes_two_words`]).
+#[allow(clippy::too_many_arguments)]
 fn format_argument_count(
     name: Option<&str>,
     prototype: Prototype,
@@ -5332,6 +7856,8 @@ fn format_argument_count(
     function: &Function,
     callees: &dyn CalleeSource,
     convention: CallConvention,
+    by_position: bool,
+    whole_words: bool,
 ) -> Option<usize> {
     let family = format_family(name?)?;
     let fixed = usize::from(prototype.parameters);
@@ -5343,21 +7869,197 @@ fn format_argument_count(
     if wide {
         return None;
     }
-    let separate_floats = matches!(
-        convention,
-        CallConvention::SysvAmd64 | CallConvention::Aapcs64
-    );
+    let separate_floats = !by_position
+        && matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::Aapcs64
+        );
     let (integers, floats) = format_conversions(&text, family)?;
+    if whole_words
+        && family == FormatFamily::Printf
+        && takes_two_words(&text, floats, stack_argument_slot_bytes(convention))
+    {
+        return None;
+    }
     Some(fixed + integers + if separate_floats { 0 } else { floats })
+}
+
+/// Add to `args`, a call's first arguments, those behind them that the
+/// function hands on in their registers as it received or left them, up to
+/// `count`. The first one whose value is not known ends the list.
+fn hand_on(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    count: usize,
+    calls_at: &BTreeSet<InsnIx>,
+    args: &mut Vec<RecoveredArg>,
+) {
+    let registers = argument_registers(convention);
+    if args
+        .iter()
+        .any(|arg| !matches!(arg.place, ArgPlace::Register(_)))
+    {
+        return;
+    }
+    while args.len() < count {
+        let found = registers.get(args.len()).and_then(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            (held(function, arg) != Held::Unknown).then_some((var, arg))
+        });
+        let Some((var, arg)) = found else {
+            return;
+        };
+        args.push(RecoveredArg {
+            unknown: false,
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: Confidence::Medium,
+        });
+    }
+}
+
+/// What one argument a format string consumes is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatArgument {
+    /// An integer or a pointer.
+    Integer,
+    Double,
+    LongDouble,
+}
+
+/// The variable arguments of a printf-style call, by its constant format
+/// string; `None` when it is not known.
+fn format_arguments(
+    function: &Function,
+    name: Option<&str>,
+    prototype: Prototype,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> Option<Vec<FormatArgument>> {
+    let family = format_family(name?)?;
+    let format = args.get(usize::from(prototype.parameters).checked_sub(1)?)?;
+    let Op::Const(constant) = function.value(format.value).op else {
+        return None;
+    };
+    let (text, wide) = callees.string_at(u64::try_from(constant.get()).ok()?)?;
+    if wide {
+        return None;
+    }
+    let mut arguments = Vec::new();
+    each_conversion(&text, family, |argument| arguments.push(argument))?;
+    Some(arguments)
+}
+
+/// [`format_arguments`], whether each is a floating-point one; `None` also
+/// when one is a `long double`, which takes no register or stack slot like
+/// the others.
+fn formatted(
+    function: &Function,
+    name: Option<&str>,
+    prototype: Prototype,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> Option<Vec<bool>> {
+    format_arguments(function, name, prototype, args, callees)?
+        .into_iter()
+        .map(|argument| match argument {
+            FormatArgument::Integer => Some(false),
+            FormatArgument::Double => Some(true),
+            FormatArgument::LongDouble => None,
+        })
+        .collect()
+}
+
+/// Add the floating-point arguments of a printf-style call, which travel in
+/// registers of their own, where its format has them: `kinds` as
+/// [`formatted`] gives it, after the `fixed` parameters. Behind the others
+/// when not all of either kind are known, which the text then says.
+fn in_format_order(
+    args: &mut Vec<RecoveredArg>,
+    fixed: usize,
+    kinds: &[bool],
+    floats: Vec<RecoveredArg>,
+) {
+    let count = kinds.iter().filter(|float| **float).count();
+    if floats.len() != count || args.len() != fixed + kinds.len() - count {
+        args.extend(floats);
+        return;
+    }
+    let mut others = args.split_off(fixed).into_iter();
+    let mut floats = floats.into_iter();
+    args.extend(kinds.iter().filter_map(|&float| match float {
+        true => floats.next(),
+        false => others.next(),
+    }));
+}
+
+/// Whether a printf format that [`format_conversions`] follows takes an
+/// argument wider than the `word` bytes a convention passes in one register
+/// or stack slot: `%f` and `%lld` on a 32-bit processor. Such an argument
+/// takes two words, on some processors behind one that is left empty, so
+/// the number of conversions is not the number of words.
+fn takes_two_words(text: &str, floats: usize, word: i64) -> bool {
+    if word >= 8 {
+        return false;
+    }
+    let mut conversions = text.split('%').skip(1);
+    floats > 0
+        || std::iter::from_fn(|| {
+            let conversion = conversions.next()?;
+            // `%%`: what follows is text.
+            if conversion.is_empty() {
+                conversions.next()?;
+                return Some("");
+            }
+            Some(conversion)
+        })
+        .any(|conversion| {
+            // Flags, width and precision as `format_conversions` skips them;
+            // Microsoft's `I64` is among them.
+            let rest = conversion
+                .trim_start_matches(|c: char| "-+ #'.*I".contains(c) || c.is_ascii_digit());
+            let skipped = &conversion[..conversion.len() - rest.len()];
+            let end = rest
+                .find(|c: char| !"hlLqjzZt".contains(c))
+                .unwrap_or(rest.len());
+            let (modifiers, conversion) = rest.split_at(end);
+            conversion.starts_with(['d', 'i', 'o', 'u', 'x', 'X'])
+                && (skipped.contains("I64")
+                    || modifiers.contains("ll")
+                    || modifiers.contains(['L', 'q', 'j'])
+                    // `long` has 32 bits.
+                    || word < 4 && modifiers.contains('l'))
+        })
 }
 
 /// The integer-class (pointers included) and floating-point arguments a
 /// format string's conversions consume; `None` for a positional (`%n$`)
 /// or malformed conversion.
 fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)> {
+    let (mut integers, mut floats) = (0, 0);
+    each_conversion(text, family, |argument| {
+        *match argument {
+            FormatArgument::Integer => &mut integers,
+            FormatArgument::Double | FormatArgument::LongDouble => &mut floats,
+        } += 1;
+    })?;
+    Some((integers, floats))
+}
+
+/// Tell `argument` each argument of [`format_conversions`] in order.
+#[inline]
+fn each_conversion(
+    text: &str,
+    family: FormatFamily,
+    mut argument: impl FnMut(FormatArgument),
+) -> Option<()> {
     let bytes = text.as_bytes();
-    let mut integers = 0;
-    let mut floats = 0;
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] != b'%' {
@@ -5376,7 +8078,7 @@ fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)
             match byte {
                 b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'\'' | b'I' => {}
                 b'*' => match family {
-                    FormatFamily::Printf => integers += 1,
+                    FormatFamily::Printf => argument(FormatArgument::Integer),
                     FormatFamily::Scanf => suppressed = true,
                 },
                 b'$' => return None,
@@ -5385,7 +8087,9 @@ fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)
             index += 1;
         }
         // Length modifiers.
+        let mut long = false;
         while let Some(&byte) = bytes.get(index) {
+            long |= byte == b'L';
             match byte {
                 b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b'Z' | b't' => index += 1,
                 _ => break,
@@ -5410,17 +8114,18 @@ fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'c' | b's' | b'p' | b'n' | b'C' | b'S'
             | b'[' => {
                 if !suppressed {
-                    integers += 1;
+                    argument(FormatArgument::Integer);
                 }
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 if !suppressed {
                     // scanf stores through a pointer: an integer-class
                     // argument.
-                    match family {
-                        FormatFamily::Printf => floats += 1,
-                        FormatFamily::Scanf => integers += 1,
-                    }
+                    argument(match family {
+                        FormatFamily::Scanf => FormatArgument::Integer,
+                        FormatFamily::Printf if long => FormatArgument::LongDouble,
+                        FormatFamily::Printf => FormatArgument::Double,
+                    });
                 }
             }
             // glibc's `%m` prints strerror(errno) and takes no argument.
@@ -5428,7 +8133,7 @@ fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)
             _ => return None,
         }
     }
-    Some((integers, floats))
+    Some(())
 }
 
 /// For a printf-style function (`format_family`), whether each
@@ -5497,13 +8202,27 @@ pub(crate) const DECLARED_ROW: u32 = u32::MAX - 6;
 /// of the declaring library, a function the image's own export directory
 /// or symbol table gives that name in a Windows image (ntdll's exports), or
 /// a Mach-O import stub or slot, which the image's import tables bind.
+/// `framework_imports` (`PassSet::FRAMEWORK_IMPORTS`): a jump through a
+/// Mach-O import slot takes the row of the symbol as the image spells it,
+/// `_CFRelease`. Without it such a jump finds none: the rows are the C names.
 fn declared_row(
     format: &str,
     name: &str,
     callee: Callee<'_>,
     callees: &dyn CalleeSource,
+    framework_imports: bool,
 ) -> Option<&'static super::library_types::known::FnSig> {
     use super::library_types::declared;
+    if framework_imports
+        && format == "macho"
+        && let Callee::Import {
+            library,
+            name: Some(symbol),
+            ..
+        } = callee
+    {
+        return declared::import_row(library, symbol);
+    }
     let bound = match callee {
         Callee::Import {
             library,
@@ -5534,6 +8253,121 @@ fn delay_row(function: &Function, site: &CallSite) -> Option<u64> {
     match function.value(value).op {
         Op::Const(constant) => u64::try_from(constant.get()).ok(),
         _ => None,
+    }
+}
+
+/// The data symbols at the constant addresses of `function`, by address.
+/// Left out: a spelling the text gives another meaning, and one that two
+/// of the addresses share.
+pub(super) fn global_names(
+    function: &Function,
+    callees: &dyn CalleeSource,
+) -> std::collections::BTreeMap<u64, String> {
+    use super::literals::{generated_name, identifier, reserved_word};
+    let mut names = std::collections::BTreeMap::new();
+    let mut spelled: HashMap<String, usize> = HashMap::new();
+    for value in &function.values {
+        let Op::Const(constant) = value.op else {
+            continue;
+        };
+        let Ok(address) = u64::try_from(constant.get()) else {
+            continue;
+        };
+        if names.contains_key(&address) {
+            continue;
+        }
+        let found = match callees.imported_place(address) {
+            Some((name, 0)) => Some(name),
+            Some(_) => None,
+            None => callees.data_name(address),
+        };
+        let Some(name) = found else {
+            continue;
+        };
+        let name = super::callees::c_identifier(&name);
+        *spelled.entry(name.clone()).or_default() += 1;
+        names.insert(address, name);
+    }
+    names.retain(|_, name| {
+        identifier(name)
+            && !generated_name(name)
+            && !name.starts_with("g_")
+            && !name.starts_with("local_")
+            && !name.starts_with("arm_")
+            && !reserved_word(name)
+            && spelled[name] == 1
+            && !(0..function.vars.len()).any(|var| function.var_is(var as u16, name))
+    });
+    names
+}
+
+/// `name+0x8`: how a callee log keeps the answer of
+/// `CalleeSource::imported_place` among its data names.
+pub(crate) fn written_place((name, offset): &(String, i64)) -> String {
+    let sign = if *offset < 0 { '-' } else { '+' };
+    format!("{name}{sign}{:#x}", offset.unsigned_abs())
+}
+
+/// The answer [`written_place`] wrote.
+pub(crate) fn read_place(text: &str) -> Option<(String, i64)> {
+    let (at, sign) = text.rmatch_indices(['+', '-']).next()?;
+    let digits = text[at + 1..].strip_prefix("0x")?;
+    let distance = i64::from_str_radix(digits, 16).ok()?;
+    let offset = if sign == "-" { -distance } else { distance };
+    let place = (text[..at].to_owned(), offset);
+    (written_place(&place) == text).then_some(place)
+}
+
+/// Print the constants of `function` that are the address of an imported
+/// variable, or of a place in one, as that: zword made the address up.
+///
+/// A constant that is only the address of loads and stores of the start of a
+/// variable is left to the rules that name globals (`global_names`).
+pub(super) fn name_imported_places(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    table: &mut CallTable,
+) {
+    let mut values = std::collections::BTreeSet::new();
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            match function.value(id).op {
+                Op::Load { .. } => {}
+                Op::Store { v, .. } => {
+                    values.insert(v);
+                }
+                ref op => op.for_each_operand(|operand| {
+                    values.insert(operand);
+                }),
+            }
+        }
+        block.term.for_each_operand(|operand| {
+            values.insert(operand);
+        });
+    }
+    let arguments = table.calls.iter().flat_map(|call| &call.args);
+    values.extend(arguments.map(|argument| argument.value));
+    let constants = &mut table.constants;
+    for (value, id) in function.values.iter().zip(0..) {
+        let Op::Const(constant) = value.op else {
+            continue;
+        };
+        let place = u64::try_from(constant.get())
+            .ok()
+            .filter(|_| value.bits == 32)
+            .and_then(|address| Some((address, callees.imported_place(address)?)));
+        let Some((address, (name, offset))) = place else {
+            continue;
+        };
+        let name = super::callees::c_identifier(&name);
+        let distance = offset.unsigned_abs();
+        let text = match offset {
+            0 => format!("(uint32_t)&{name}"),
+            ..0 => format!("((uint32_t)&{name} - {distance:#x})"),
+            _ => format!("((uint32_t)&{name} + {distance:#x})"),
+        };
+        let accessed = offset == 0 && !values.contains(&id);
+        constants.show_name(id, address, text, accessed);
     }
 }
 
@@ -5681,6 +8515,7 @@ fn go_contract_input(
         .iter()
         .find(|arg| arg.loc == ArgLoc::Register(var))?;
     (held(function, arg) == Held::Set).then_some(RecoveredArg {
+        unknown: false,
         place: ArgPlace::Register(var),
         float: None,
         value: arg.value,
@@ -5747,6 +8582,12 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        &BTreeSet::new(),
     )
 }
 
@@ -5754,7 +8595,12 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// whose value is a load whatever the history of the memory it reads
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
 /// the profile shows a Control Flow Guard dispatch as a call through its
-/// target (`SemanticProfile::dispatches_guard_targets`).
+/// target (`SemanticProfile::dispatches_guard_targets`). `riscv_slots`:
+/// the profile has the 0.2.5 outputs, under which a RISC-V call through an
+/// import slot has the import's name ([`without_jump_mask`]). `read_since`:
+/// [`ReadSince`] in the lifted code of the function, under the same
+/// outputs. `uncounted`: `xmm_results::Sites::uncounted`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -5769,8 +8615,17 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    win64_declared_floats: bool,
+    framework_imports: bool,
+    riscv_slots: bool,
+    read_since: Option<ReadSince<'_>>,
+    arm_floats: Option<&arm::ArmFloats>,
+    uncounted: &BTreeSet<u64>,
 ) -> CallTable {
-    let mut table = CallTable::default();
+    let mut table = CallTable {
+        counts_each_argument: riscv_slots,
+        ..CallTable::default()
+    };
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
     let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
         let sp = register(function, stack_pointer(convention?)?)?;
@@ -5814,6 +8669,7 @@ pub(super) fn recover_with_objc_arc(
         .filter(|(value, ..)| value.is_some())
         .map(|&(_, _, instruction, ..)| instruction)
         .collect();
+    let closed = ClosedReads::default();
     for (value, block, instruction, site, frame) in sites {
         let frame = frame.map(|index| &frames[index].1);
         let reach = value.and_then(|id| further.get(&id).copied()).unwrap_or(0);
@@ -5844,7 +8700,26 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            win64_declared_floats,
+            framework_imports,
+            riscv_slots,
+            read_since,
+            arm_floats,
+            &closed,
         );
+        let mut call = call;
+        // How many floating-point arguments a variadic function gets is not
+        // known, and no format says it. `scanf` takes pointers only, and so
+        // does a function whose one optional argument is documented.
+        call.incomplete_arguments |= explicit_call_arguments
+            && call.arity != Source::Prototype
+            && call.name.as_deref().is_none_or(|name| {
+                variadic_cap(name).is_none() && format_family(name) != Some(FormatFamily::Scanf)
+            })
+            && function
+                .insns
+                .get(instruction as usize)
+                .is_some_and(|insn| uncounted.contains(&insn.address));
         let index = table.calls.len() as u32;
         match value {
             Some(id) => table.by_value.insert(id, index),
@@ -6072,6 +8947,7 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
         }
         if alone {
             table.calls[position as usize].carried = Some(RecoveredArg {
+                unknown: false,
                 place: ArgPlace::Register(var),
                 float: None,
                 value,
@@ -6168,6 +9044,7 @@ mod objc_arc_tests {
             .collect(),
         );
         let side = GraphSideInfo {
+            second_registers: Default::default(),
             format: "macho".to_owned(),
             architecture: "aarch64".to_owned(),
             ..GraphSideInfo::default()
@@ -6261,6 +9138,7 @@ mod objc_arc_tests {
             .collect(),
         );
         let side = GraphSideInfo {
+            second_registers: Default::default(),
             format: "macho".to_owned(),
             architecture: "aarch64".to_owned(),
             ..GraphSideInfo::default()
@@ -6358,6 +9236,7 @@ mod objc_arc_tests {
         let output = pipeline::native(
             program,
             Some(GraphSideInfo {
+                second_registers: Default::default(),
                 format: "macho".to_owned(),
                 architecture: "aarch64".to_owned(),
                 ..GraphSideInfo::default()
@@ -6415,6 +9294,7 @@ mod objc_arc_tests {
             pipeline::native(
                 program.clone(),
                 Some(GraphSideInfo {
+                    second_registers: Default::default(),
                     format: "macho".to_owned(),
                     architecture: "aarch64".to_owned(),
                     ..GraphSideInfo::default()

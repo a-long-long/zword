@@ -27,13 +27,17 @@
 //!   reply's `fields_unresolved`. The declaration is printed with the
 //!   applied type, and so is the pointer cast its initializer starts with.
 //!   This needs every line of the function; a use no cast keeps (`p++`,
-//!   `p += 2`, `&p`) leaves the variable as printed;
+//!   `p += 2`, `&p`) leaves the variable as printed. A page of a longer
+//!   function therefore takes its lines from the edits of the whole text
+//!   ([`PinnedTypes::page`]), so every page shows what the whole answer
+//!   shows;
 //! - a constant byte step of a typed pointer (`p + 4`) prints in its
 //!   elements instead, because C scales it (`p + 1` for a `uint32_t *p`);
 //!   a step no whole element reaches is taken through `(char*)p + 5`. A
-//!   step that cannot be rewritten (a dynamic amount, a pointer with no
-//!   known element size, a page that does not show its declaration) is left
-//!   as printed and listed in the reply's `pointer_steps`;
+//!   step that cannot be rewritten (an expression, a pointer kept in the
+//!   frame, a pointer with no known element size, a page that does not show
+//!   its declaration) is left as printed and listed in the reply's
+//!   `pointer_steps`;
 //! - `*(T*)(rsp - 0xN)` (a stack slot relative to the stack pointer at
 //!   entry) becomes the name of a local or parameter that debug info or an
 //!   applied variable type places there with that size;
@@ -41,10 +45,30 @@
 //!   `g`, `g.field` or `g[i]`;
 //! - a signature names the function's parameters (by the ABI's argument
 //!   registers, as the pseudocode prints them) and replaces the header
-//!   line with the declared prototype. When the counts differ, the
-//!   parameters both have show the declared types and names, a parameter
+//!   line with the declared prototype. The debug data of the file and a
+//!   prototype somebody declared do so whatever number of parameters the
+//!   code uses, and the reply's `signature.header_partial` names the
+//!   registers of the text that the header does not declare. For another
+//!   prototype, such as one from another tool, the parameters both have show
+//!   the declared types and names when the counts differ, a parameter
 //!   only the code has keeps its inferred type, one only the prototype has
-//!   is left out, and the reply's `signature.header_partial` says so.
+//!   is left out, and `header_partial` says so. A
+//!   function the binary names keeps its header then, but for the type of a
+//!   parameter whose members the text names.
+//!   The parameters a caller passes and the declaration does not state
+//!   (`this` in older imports of a PDB, the address of a result returned
+//!   through memory) are put where the convention has them. A prototype
+//!   that cannot be matched with the registers is withheld. So is one
+//!   whose parameter the text reads in a way its type does not have, if
+//!   the register may hold another parameter (`only_type_in_doubt`);
+//!   otherwise that parameter has its name and the text's type.
+//!   In 32-bit x86 code the parameters are named when the registers and
+//!   stack words the code takes leave one way to pass the prototype
+//!   ([`Context::code_places`]).
+//!   In 32-bit ARM code the parameters are in the registers AAPCS32 has for
+//!   them ([`Context::arm_registers`]), and one in a single core register is
+//!   named. The text takes the words of a number in two out of it
+//!   (`words_of_numbers`). That is for prototypes from debug data and from other tools.
 //!   Under semantic bit 116, native ARM register names are matched only
 //!   for an explicitly declared prototype whose parameters each fit one
 //!   AAPCS32 core register and whose result is void or fits one such
@@ -60,9 +84,18 @@
 //!   with the field's width from the definition the text prints above the
 //!   function (`uint32_t field_10;`): known types come before inferred
 //!   ones.
+//!
+//! No substitution changes a value: where the declared type of a member, a
+//! parameter, a local or a global gives C another value than the stored
+//! text states there, the stored type stands before it
+//! (`(uint32_t)p->n >> 4`; [`super::values`]). Where the text returns the
+//! bits of a declared `double` as a number, it says so (`return
+//! zw_as_double(v1);`), and where it returns less than the declared result
+//! has, `signature.result_partial` says that ([`super::results`]).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -71,20 +104,25 @@ use serde_json::{Value, json};
 use super::{
     builtin::Platform,
     c::{self, Resolver},
+    call_arguments::{self, Callee, Moved, Taken},
     layout::{self, PathStep},
-    model::{Abi, DefKind, Encoding, Signature, Ty, TypeDef},
+    model::{Abi, DefKind, Encoding, NOT_PASSED, Passed, Signature, THIS, Ty, TypeDef},
+    results::{self, Results, Returned},
     store::{self, Resolvers},
+    stored::{self, Declarations, Spellings},
+    values::{self, Declared, Kind, Scope},
+    void_returns,
 };
 use crate::{
     annotations::{self, AnnotationSet},
     decompile::{
-        SourceLine,
+        SourceLine, abi,
         tokens::{EntityRef, TokenKind},
     },
 };
 
 /// One replacement of a byte range of a stored line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LineEdit {
     pub start: usize,
     pub end: usize,
@@ -92,6 +130,9 @@ pub struct LineEdit {
     pub kind: &'static str,
     /// The stored text replaced (for the reply's substitution list).
     pub was: String,
+    /// The declared type of `text`, when it stands for a value the stored
+    /// text gives a type of its own ([`Context::keep_values`]).
+    pub declared: Option<Ty>,
 }
 
 /// What a typed pointer's `± constant` use becomes in the read-time layer.
@@ -103,7 +144,7 @@ enum StepAction {
 }
 
 /// Substitutions listed one by one in a reply.
-const MAX_LISTED: usize = 64;
+pub(super) const MAX_LISTED: usize = 64;
 /// Nested dereferences parsed in one expression.
 const MAX_EXPR_DEPTH: usize = 16;
 /// Globals indexed per set.
@@ -115,7 +156,14 @@ const NOTE: &str = "Types were applied at read time: field names, parameter and 
                     did not infer them. Only exact matches are rewritten. Pass types false for \
                     the text without types.";
 
-const FIELDS_KEPT_NOTE: &str = "A use of a struct pointer whose byte offset is no member of exactly the width it reads (no member there, one of another width, a byte inside one, or a dynamic index) is printed through a cast to the pointer type the stored text declared, so C reads the bytes it read before. Each such use is listed here (the first 64), so the text names only some of its accesses.";
+const FIELDS_KEPT_NOTE: &str = "A use of a struct pointer whose byte offset is no member of exactly the width it reads (no member there, one of another width, a byte inside one, or a dynamic index) is printed through a cast to the pointer type the stored text declared, so C reads the bytes it read before. count is that of the whole function; the uses in the lines of this answer are listed (the first 64). The text names only some of its accesses.";
+
+const VOID_RETURNS_NOTE: &str = "The function is declared void, so what the code leaves in the result register is not shown as a result. A call, a store, a division that can fault or a read of memory in such a value stays as a statement; reads lists the reads.";
+
+const CALLS_SHORT: &str =
+    "a call shows fewer arguments than the declaration of the called function has";
+const CALLS_UNORDERED: &str = "a call shows its arguments in the order of the registers, which is not the order the called function declares";
+const VALUES_UNKNOWN: &str = "the text does not state the stored type of a place, or it holds more bits than the declared one, so its value there may be another";
 
 /// Added to the reply only when something shown has source `imported`, so
 /// answers without imported types keep their bytes.
@@ -274,18 +322,288 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
 type WithheldSignature = (Option<String>, Signature, String, String);
 
 struct Loaded {
+    /// As the code receives it ([`Context::receive`]).
     signature: Option<(Option<String>, Signature, String)>,
+    /// As it is declared, where that differs.
+    declared: Option<Signature>,
     withheld: Option<WithheldSignature>,
+    /// Why the header keeps the parameters of the code.
+    header_partial: Option<String>,
+    text_typed: BTreeMap<String, TextTyped>,
+    cast_reads: BTreeMap<String, TextTyped>,
+    silent: BTreeMap<String, Option<String>>,
+    left_out: Vec<String>,
+    go: bool,
+    declaration: Declaration,
+    own_copy: bool,
+    code_places: CodePlaces,
+    code_conflict: Option<String>,
+    places: Vec<Option<&'static str>>,
+    arm: ArmCode,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
+}
+
+/// A parameter shown with its declared name and the type the text gives it:
+/// the text reads it in a way its declared type does not have.
+#[derive(Clone)]
+struct TextTyped {
+    name: String,
+    /// Why the declared type does not fit.
+    reason: String,
+    /// The type the text gives it could not be read from its header, so the
+    /// shown header has the declared one.
+    unread: bool,
+    /// How it is declared, where that contradicts nothing: a pointer that
+    /// does not say what it points to, in a register the debug file states.
+    /// The type of the code is a pointer as well.
+    open: Option<String>,
+    /// The class such a pointer names and the debug file does not describe.
+    undescribed: Option<String>,
+    /// The type the text gives it, where a cast to it at the fields its
+    /// declared type does not have is enough.
+    cast: Option<String>,
+}
+
+impl TextTyped {
+    /// What the answer says of a parameter with its declared type that is
+    /// read through a cast.
+    fn cast_note(&self, declared: &Ty) -> String {
+        let Self { name, reason, .. } = self;
+        format!(
+            "inferred: {name} is declared `{}`, and {reason}; such a use has a cast to the type the code gives it",
+            c::render(&safe_ty(declared), "")
+        )
+    }
+
+    /// What the answer says of a type that adds to the declared one.
+    fn note(&self) -> Option<String> {
+        let Self { name, open, .. } = self;
+        let declared = open.as_ref().filter(|_| !self.unread)?;
+        Some(match &self.undescribed {
+            Some(class) => format!(
+                "inferred: {name} is declared `{declared}`; the debug information does not describe `{class}`, so the header shows the type the code gives {name}, whose fields are named by their offsets"
+            ),
+            None => format!(
+                "inferred: {name} is declared `{declared}`, which does not say what it points to, and the header shows the type the code gives it"
+            ),
+        })
+    }
+
+    fn partial(&self) -> String {
+        let Self { name, reason, .. } = self;
+        if self.unread {
+            format!(
+                "the type the code gives {name} could not be read, so the header shows the declared one: {reason}"
+            )
+        } else {
+            format!(
+                "{name} is shown with the type the code gives it, not the declared one: {reason}"
+            )
+        }
+    }
 }
 
 /// What a page of one function shows of the types.
 pub struct Applied {
     /// One list of edits per line, sorted, not overlapping.
     pub edits: Vec<Vec<LineEdit>>,
+    /// The arguments that get another place in the list of their call, by the
+    /// line and the place.
+    moved: Vec<Moved>,
+    /// The uses these lines keep through a cast, in their order.
+    uses: Vec<KeptUse>,
     /// The reply's `types` object.
     pub summary: Value,
+    /// The header is a declaration that has every parameter of the header of
+    /// the code, so their order is the declared one.
+    pub(crate) ordered: bool,
+}
+
+impl Applied {
+    /// The arguments of a line that get another place.
+    pub(crate) fn moved(&self, line: usize) -> &[Moved] {
+        moved_in(&self.moved, line..line + 1)
+    }
+}
+
+/// Those of `moved` in some lines.
+fn moved_in(moved: &[Moved], lines: std::ops::Range<usize>) -> &[Moved] {
+    let at = |line: usize| moved.partition_point(|one| (one.line as usize) < line);
+    &moved[at(lines.start)..at(lines.end)]
+}
+
+/// A use of a struct pointer that no member of the type names: it is printed
+/// through a cast to the stored pointer type and listed in the reply's
+/// `fields_unresolved`.
+#[derive(Debug, Clone, Copy)]
+struct KeptUse {
+    line: u32,
+    /// Where the pointer stands in the line.
+    at: u32,
+    /// The use as it is listed, with its step or subscript.
+    start: u32,
+    end: u32,
+    reason: KeptReason,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeptReason {
+    Said(&'static str),
+    /// A value read or stored at a known place behind a pointer whose
+    /// declared type is no structure.
+    NoStructure,
+    /// No member of exactly `width` bytes starts at byte `offset`; of any
+    /// width when it is 0, for an address.
+    NoMember {
+        offset: i64,
+        width: u64,
+    },
+}
+
+impl KeptUse {
+    /// Its row in the reply, from its line and that line's edits.
+    fn row(&self, line: &SourceLine, edits: &[LineEdit]) -> Value {
+        let cast = edits
+            .iter()
+            .find(|edit| edit.start == self.at as usize && edit.kind == "stored_pointer_cast");
+        let was = line.text.get(self.start as usize..self.end as usize);
+        json!({
+            "variable": cast.map(|edit| &edit.was),
+            "was": was,
+            "shown": cast.map(|edit| &edit.text),
+            "reason": self.reason.to_string(),
+        })
+    }
+}
+
+/// What is kept of a function's [`Applied`] for the pages that follow: the
+/// edits alone, none for a line without one, and the summary without what
+/// each page lists for its own lines ([`list_changes`]).
+struct Kept {
+    line_count: usize,
+    /// In the order of the lines and of their edits.
+    edits: Box<[KeptEdit]>,
+    /// `text` and `was` of each edit, one after the other.
+    texts: Box<str>,
+    moved: Box<[Moved]>,
+    uses: Box<[KeptUse]>,
+    summary: Value,
+    ordered: bool,
+}
+
+struct KeptEdit {
+    line: u32,
+    start: u32,
+    end: u32,
+    /// Where its `text` and its `was` end in [`Kept::texts`].
+    text: u32,
+    was: u32,
+    kind: &'static str,
+}
+
+impl Kept {
+    fn new(whole: Applied) -> anyhow::Result<Self> {
+        let count = whole.edits.iter().map(Vec::len).sum();
+        let mut edits = Vec::with_capacity(count);
+        let mut texts = String::with_capacity(
+            whole
+                .edits
+                .iter()
+                .flatten()
+                .map(|edit| edit.text.len() + edit.was.len())
+                .sum(),
+        );
+        for (line, line_edits) in whole.edits.iter().enumerate() {
+            for edit in line_edits {
+                texts.push_str(&edit.text);
+                let text = texts.len().try_into()?;
+                texts.push_str(&edit.was);
+                edits.push(KeptEdit {
+                    line: line.try_into()?,
+                    start: edit.start.try_into()?,
+                    end: edit.end.try_into()?,
+                    text,
+                    was: texts.len().try_into()?,
+                    kind: edit.kind,
+                });
+            }
+        }
+        let mut summary = whole.summary;
+        list_changes(&mut summary, &[], &[], &[]);
+        Ok(Self {
+            line_count: whole.edits.len(),
+            edits: edits.into(),
+            texts: texts.into(),
+            moved: whole.moved.into(),
+            uses: whole.uses.into(),
+            summary,
+            ordered: whole.ordered,
+        })
+    }
+
+    /// The bytes it takes, but for what the parts of the summary are in.
+    fn bytes(&self) -> usize {
+        size_of_val(&*self.edits)
+            + size_of_val(&*self.moved)
+            + size_of_val(&*self.uses)
+            + self.texts.len()
+            + annotations::json_size(&self.summary).unwrap_or(0)
+    }
+
+    /// The edits and the summary of `lines`, the ones from `offset` on; None
+    /// past the end.
+    fn page(&self, lines: &[SourceLine], offset: usize) -> Option<Applied> {
+        let end = offset.checked_add(lines.len())?;
+        if end > self.line_count {
+            return None;
+        }
+        let at = |line: usize| {
+            self.edits
+                .partition_point(|edit| (edit.line as usize) < line)
+        };
+        let first = at(offset);
+        let mut from = first.checked_sub(1).map_or(0, |last| self.edits[last].was) as usize;
+        let mut edits = vec![Vec::new(); lines.len()];
+        for edit in &self.edits[first..at(end)] {
+            let (text, was) = (edit.text as usize, edit.was as usize);
+            edits[edit.line as usize - offset].push(LineEdit {
+                start: edit.start as usize,
+                end: edit.end as usize,
+                text: self.texts[from..text].to_owned(),
+                kind: edit.kind,
+                was: self.texts[text..was].to_owned(),
+                // What it was needed for is decided.
+                declared: None,
+            });
+            from = was;
+        }
+        let at = |line: usize| {
+            self.uses
+                .partition_point(|kept| (kept.line as usize) < line)
+        };
+        let uses: Vec<KeptUse> = self.uses[at(offset)..at(end)]
+            .iter()
+            .map(|kept| KeptUse {
+                line: kept.line - offset as u32,
+                ..*kept
+            })
+            .collect();
+        let moved = moved_in(&self.moved, offset..end).iter();
+        let moved = moved.map(|one| Moved {
+            line: one.line - offset as u32,
+            ..*one
+        });
+        let mut summary = self.summary.clone();
+        list_changes(&mut summary, lines, &edits, &uses);
+        Some(Applied {
+            edits,
+            moved: moved.collect(),
+            uses,
+            summary,
+            ordered: self.ordered,
+        })
+    }
 }
 
 /// A native AAPCS32 parameter has a display name but no new type evidence.
@@ -302,10 +620,15 @@ struct Context<'a> {
     abi: Abi,
     resolvers: Resolvers<'a>,
     entry: u64,
-    artifact: &'a str,
+    pins: annotations::present::Pins<'a>,
     stack_pointer: &'static str,
     native_arm_names: bool,
     arm_names: Vec<ArmName>,
+    /// The argument registers as the text spells them.
+    registers: &'static [&'static str],
+    /// The register each parameter of the signature is in, in that spelling.
+    places: Vec<Option<&'static str>>,
+    arm: ArmCode,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     globals: Arc<GlobalIndex>,
@@ -317,16 +640,18 @@ struct Context<'a> {
     counters: HashMap<String, String>,
     /// The counter names the set gives another meaning in this function.
     claimed_counters: std::collections::BTreeSet<String>,
+    /// The names shown for identifiers of the text that a name of the source
+    /// also is ([`Context::separate_names`]).
+    moved: HashMap<String, String>,
+    /// Names two things of the text have, with what the other one is.
+    shared_names: BTreeMap<String, &'static str>,
+    /// The stack slots that are a parameter of the header, by the name the
+    /// text has for them.
+    homes: BTreeMap<String, Home>,
+    /// None is looked for.
+    no_homes: bool,
     /// Member lookups given up at the layout step budget on this page.
     member_lookups_cut: usize,
-    /// The bytes of each field the struct-types layer's definitions name
-    /// (`field_10`), by name and by structure.
-    struct_fields: StructFields,
-    /// The struct-types layer's structure each identifier the text declares
-    /// a pointer to (`struct s_1000_1 *x0`): a field read through it has
-    /// that structure's width even when another structure gives the same
-    /// name another width.
-    struct_pointees: HashMap<String, Option<String>>,
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
     named_widths: HashMap<String, u64>,
@@ -337,16 +662,15 @@ struct Context<'a> {
     printed_pointers: HashMap<String, u64>,
     /// Keys of applied variable entries that produced a read-time edit.
     used_variables: std::collections::BTreeSet<String>,
+    /// The objects of the frame the text names where the code has only an
+    /// address (`rsp - 0x78`), by name, and those of them a line declares.
+    frame_objects: BTreeMap<String, Ty>,
+    declared_objects: std::collections::BTreeSet<String>,
     /// Start addresses of typed globals that produced a read-time edit.
     used_globals: std::collections::BTreeSet<u64>,
     /// Applied values that produced no edit, each with the reason (only
     /// when every line of the function was given).
     variables_unresolved: BTreeMap<String, &'static str>,
-    /// How the stored text declares each declared identifier: as a pointer
-    /// (arithmetic printed already scales), as a non-pointer (byte
-    /// arithmetic), or not on this page. The steps of a typed pointer are
-    /// rewritten in elements only when the stored text treated it as bytes.
-    stored_decls: HashMap<String, StoredDecl>,
     /// Constant byte steps of typed pointers printed in elements.
     steps_scaled: usize,
     /// Steps of typed pointers that could not be scaled, by identifier.
@@ -354,8 +678,39 @@ struct Context<'a> {
     /// Whether the applied signature's prototype (and so its parameters'
     /// pointer types) is shown on this page.
     signature_shown: bool,
+    /// Parameters of the shown prototype that keep the type of the text, by
+    /// the register they are in.
+    text_typed: BTreeMap<String, TextTyped>,
+    /// Those with their declared type, where a few uses have a cast.
+    cast_reads: BTreeMap<String, TextTyped>,
+    /// [`Context::silent_pointers`].
+    silent: BTreeMap<String, Option<String>>,
+    /// Those of them that the text reads through a cast, and which leave
+    /// nothing else open.
+    silent_reads: Vec<String>,
+    /// The declared type of the result, when the header shows it.
+    shown_result: Option<Ty>,
     /// The stored signature was withheld; its name is not shown.
     signature_withheld: bool,
+    /// Whose prototype it is.
+    declaration: Declaration,
+    /// Argument registers the prototype has no parameter for and the code
+    /// only hands on to calls whose arguments are inferred.
+    handed_on: std::collections::BTreeSet<String>,
+    /// Those of them the header of the code marked as well. Such an argument
+    /// is not shown: the declaration says that the register holds nothing at
+    /// the entry.
+    not_passed: std::collections::BTreeSet<String>,
+    /// What the header of 32-bit x86 code has beside the arguments
+    /// ([`x86_arguments`]).
+    beside: std::collections::BTreeSet<String>,
+    /// Whether the declaration describes this very copy of the function, with
+    /// every parameter and the result in the place the convention gives it.
+    own_copy: bool,
+    /// Where 32-bit x86 code has the parameters of the prototype.
+    code_places: CodePlaces,
+    /// Why they are not named although their places are known.
+    code_conflict: Option<String>,
     /// Applied variables whose typed declaration is rewritten on this page.
     /// A step is scaled only under a declaration that shows the type.
     declared_vars: std::collections::BTreeSet<String>,
@@ -369,8 +724,256 @@ struct Context<'a> {
     /// Uses of a planned struct pointer that no member maps exactly, kept
     /// through a cast to the pointer type the stored text declared: listed
     /// (at most [`MAX_LISTED`]) and counted.
-    fields_kept: Vec<Value>,
-    fields_kept_count: usize,
+    fields_kept: Vec<KeptUse>,
+    /// The lines the edits are for, and the types they declare.
+    lines: &'a [SourceLine],
+    declarations: std::cell::OnceCell<Declarations>,
+    spellings: Spellings,
+    /// Parameters declared narrower than the register the code reads, with
+    /// the type the header keeps for them.
+    wide: BTreeMap<String, Ty>,
+    /// The parameters of the declaration that this copy does not get.
+    left_out: Vec<String>,
+    /// Go code, which follows no convention of C.
+    go: bool,
+    /// Places whose stored type is not known: the declared type may give
+    /// them another value.
+    values_unknown: Vec<Value>,
+    values_unknown_count: usize,
+    /// The variables among them.
+    unsure: std::collections::BTreeSet<String>,
+    /// Why the text does not give the declared result, with the first
+    /// `return` that does not.
+    result_partial: Option<String>,
+}
+
+impl Context<'_> {
+    /// What the function's signature and variables decided, when they were
+    /// read for this answer or an earlier one.
+    fn restore(&mut self, loaded: &Loaded) {
+        // Without `..`: a new field has to come back as well.
+        let Loaded {
+            signature: _,
+            declared: _,
+            withheld: _,
+            header_partial,
+            text_typed,
+            cast_reads,
+            silent,
+            left_out: _,
+            go,
+            declaration,
+            own_copy,
+            code_places,
+            code_conflict,
+            places,
+            arm,
+            vars,
+            slots,
+        } = loaded;
+        self.header_partial = header_partial.clone();
+        self.text_typed = text_typed.clone();
+        self.cast_reads = cast_reads.clone();
+        self.silent = silent.clone();
+        self.go = *go;
+        self.declaration = *declaration;
+        self.own_copy = *own_copy;
+        self.code_places = code_places.clone();
+        self.code_conflict = code_conflict.clone();
+        self.places = places.clone();
+        self.arm = arm.clone();
+        self.vars = vars.clone();
+        self.slots = slots.clone();
+    }
+
+    /// The first answer of a server reads the signature and the variables, and
+    /// all later ones get what [`Loaded`] keeps of that. What the reading sets
+    /// in another field would only be in the first answer. Without `..`: a new
+    /// field is either kept, or has its first value here.
+    fn loaded_nothing_else(&self) {
+        let Self {
+            // Kept by `Loaded`.
+            header_partial: _,
+            text_typed: _,
+            cast_reads: _,
+            silent: _,
+            left_out: _,
+            go: _,
+            declaration: _,
+            own_copy: _,
+            code_places: _,
+            code_conflict: _,
+            places: _,
+            arm: _,
+            vars: _,
+            slots: _,
+            // Given before the reading, for each answer.
+            set: _,
+            abi: _,
+            resolvers: _,
+            entry: _,
+            pins: _,
+            stack_pointer: _,
+            native_arm_names: _,
+            registers: _,
+            globals: _,
+            variable_names: _,
+            counters: _,
+            claimed_counters: _,
+            named_widths: _,
+            printed_pointers: _,
+            lines: _,
+            // Read from the lines when something asks for them.
+            declarations: _,
+            spellings: _,
+            // Set behind the reading.
+            arm_names,
+            used_types,
+            moved,
+            shared_names,
+            homes,
+            no_homes,
+            member_lookups_cut,
+            used_variables,
+            frame_objects,
+            declared_objects,
+            used_globals,
+            variables_unresolved,
+            steps_scaled,
+            steps_unresolved,
+            signature_shown,
+            silent_reads,
+            shown_result,
+            signature_withheld,
+            handed_on,
+            not_passed,
+            beside,
+            declared_vars,
+            header_registers,
+            fields_kept,
+            wide,
+            values_unknown,
+            values_unknown_count,
+            unsure,
+            result_partial,
+        } = self;
+        debug_assert!(arm_names.is_empty() && moved.is_empty() && shared_names.is_empty());
+        debug_assert!(used_types.is_empty(), "{used_types:?}");
+        debug_assert!(homes.is_empty() && !no_homes && *member_lookups_cut == 0);
+        debug_assert!(used_variables.is_empty() && used_globals.is_empty());
+        debug_assert!(frame_objects.is_empty() && declared_objects.is_empty());
+        debug_assert!(variables_unresolved.is_empty() && steps_unresolved.is_empty());
+        debug_assert!(*steps_scaled == 0 && !signature_shown && !signature_withheld);
+        debug_assert!(silent_reads.is_empty() && fields_kept.is_empty() && wide.is_empty());
+        debug_assert!(shown_result.is_none() && result_partial.is_none());
+        debug_assert!(handed_on.is_empty() && not_passed.is_empty() && beside.is_empty());
+        debug_assert!(declared_vars.is_empty() && header_registers.is_empty());
+        debug_assert!(values_unknown.is_empty() && *values_unknown_count == 0 && unsure.is_empty());
+    }
+}
+
+/// The types the stored text gives its names, fields and casts.
+struct StoredText<'c, 'a>(&'c Context<'a>);
+
+impl Scope for StoredText<'_, '_> {
+    fn kind(&self, ty: &Ty) -> Kind {
+        Kind::of(ty, &self.0.resolvers)
+    }
+
+    fn written(&self, text: &str) -> Option<Ty> {
+        self.0.spellings.read(text, &self.0.abi, &self.0.resolvers)
+    }
+
+    fn name(&self, name: &str) -> Option<Ty> {
+        let declared = self.0.declarations().name(name).cloned();
+        // A register or a word of the stack with an argument has its full
+        // width where the header of the code leaves it out.
+        declared.or_else(|| {
+            let place = |place: &Option<&str>| *place == Some(name);
+            let entry = self.0.signature_shown
+                && (self.0.registers.contains(&name)
+                    || name.starts_with("stack_")
+                    || self.0.go && self.0.places.iter().any(place))
+                && self.0.vars.contains_key(name);
+            entry.then(|| Ty::Base {
+                size: self.0.abi.pointer_size,
+                encoding: Encoding::Unsigned,
+                name: format!("uint{}_t", 8 * self.0.abi.pointer_size),
+            })
+        })
+    }
+
+    fn field(&self, of: &Ty, name: &str) -> Option<Ty> {
+        self.0.declarations().field(stored::tag(of)?, name).cloned()
+    }
+
+    fn pointee(&self, ty: &Ty) -> Option<Ty> {
+        self.0.pointee(ty)
+    }
+
+    fn size(&self, ty: &Ty) -> Option<u64> {
+        self.0.size_of(ty)
+    }
+
+    fn result(&self) -> Option<Ty> {
+        self.0.shown_result.clone()
+    }
+
+    fn parameter(&self, name: &str) -> Option<bool> {
+        let vector = number_register(name).is_some();
+        let known = vector || self.0.homes.contains_key(name);
+        (known && self.0.vars.get(name).is_some_and(|var| !var.applied)).then_some(vector)
+    }
+
+    fn argument(&self, head: &str, index: usize) -> Option<Ty> {
+        let context = self.0;
+        if context.abi.pointer_size != 8 {
+            return None;
+        }
+        let same = |line: &&SourceLine| line.text.starts_with(head);
+        let line = context.lines.iter().find(same)?;
+        let ends = |token: &&crate::decompile::tokens::Token| {
+            token.start as usize + usize::from(token.len) == head.len()
+        };
+        let token = line.tokens.iter().find(ends)?;
+        let Some(EntityRef::Address { address }) = token.entity else {
+            return None;
+        };
+        let name = token_text(&line.text, token)?;
+        context
+            .taken_by(address, name)
+            .filter(|known| known.exact)?;
+        let entry = context
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(address))?;
+        let value = store::unpack(&entry.value);
+        let declared = store::signature_from_json(&value).ok()?;
+        let received = context.receive(&value, &declared, &[], None).ok()?;
+        let held = context.held_registers(&received.signature)?;
+        // The address of the result in x8 is no parameter.
+        let ahead = usize::from(call_arguments::result_ahead(line, head.len()));
+        let index = index.checked_sub(ahead)?;
+        let register = store::argument_registers(&context.abi).get(index)?;
+        let Some(Held::Parameter(index)) = held.get(*register) else {
+            return None;
+        };
+        Some(received.signature.params.get(*index)?.1.clone())
+    }
+}
+
+/// The registers that floating-point parameters come in, by the names the
+/// text has for them.
+const NUMBER_REGISTERS: [&str; 40] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "v0", "v1", "v2", "v3", "v4",
+    "v5", "v6", "v7", "arm_d0", "arm_d1", "arm_d2", "arm_d3", "arm_d4", "arm_d5", "arm_d6",
+    "arm_d7", "arm_s0", "arm_s1", "arm_s2", "arm_s3", "arm_s4", "arm_s5", "arm_s6", "arm_s7",
+    "arm_s8", "arm_s9", "arm_s10", "arm_s11", "arm_s12", "arm_s13", "arm_s14", "arm_s15",
+];
+
+fn number_register(name: &str) -> Option<&'static str> {
+    NUMBER_REGISTERS
+        .into_iter()
+        .find(|register| *register == name)
 }
 
 /// How the stored pseudocode declares an identifier.
@@ -383,148 +986,6 @@ enum StoredDecl {
     /// A non-pointer (an integer holding an address): its `± constant` is
     /// in bytes.
     Base,
-    /// Two declarations disagree; leave its steps as printed.
-    Unknown,
-}
-
-/// The fields of the structures the struct-types layer defines above a
-/// function (`struct s_<entry>_<n> {` ... `uint32_t field_10;` ... `};`),
-/// with their bytes, by name across every definition and by structure.
-#[derive(Debug, Default)]
-struct StructFields {
-    /// Each field name's bytes; a name two definitions give two widths is
-    /// `None`.
-    by_name: HashMap<String, Option<u64>>,
-    /// Each structure's fields (`s_1000_1` -> `field_0` -> bytes); a name
-    /// two definitions of one structure give two widths is `None`.
-    by_struct: HashMap<String, HashMap<String, Option<u64>>>,
-}
-
-fn note_width(fields: &mut HashMap<String, Option<u64>>, name: &str, bytes: u64) {
-    fields
-        .entry(name.to_owned())
-        .and_modify(|known| {
-            if *known != Some(bytes) {
-                *known = None;
-            }
-        })
-        .or_insert(Some(bytes));
-}
-
-fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> StructFields {
-    let mut fields = StructFields::default();
-    let mut inside: Option<String> = None;
-    for line in lines {
-        if line.starts_with("struct s_") && line.ends_with(" {") {
-            inside = line
-                .strip_prefix("struct ")
-                .and_then(|rest| rest.strip_suffix(" {"))
-                .map(str::to_owned);
-            continue;
-        }
-        let Some(structure) = inside.as_deref() else {
-            continue;
-        };
-        if line == "};" {
-            inside = None;
-            continue;
-        }
-        let Some(rest) = line.trim().strip_suffix(';') else {
-            continue;
-        };
-        let Some((ty, name)) = rest.rsplit_once(' ') else {
-            continue;
-        };
-        // A pointer to another structure (`struct s_1000_2 *field_8`).
-        let (ty, name) = match name.strip_prefix('*') {
-            Some(name) => ("pointer", name),
-            None => (ty, name),
-        };
-        let bytes = match ty {
-            "uint8_t" => 1,
-            "uint16_t" => 2,
-            "uint32_t" => 4,
-            "uint64_t" | "pointer" => 8,
-            _ => continue,
-        };
-        if !name.starts_with("field_") {
-            continue;
-        }
-        note_width(&mut fields.by_name, name, bytes);
-        note_width(
-            fields.by_struct.entry(structure.to_owned()).or_default(),
-            name,
-            bytes,
-        );
-    }
-    fields
-}
-
-/// The struct-types layer's structure a pointer declaration names
-/// (`struct s_1000_1 *` gives `s_1000_1`); None for any other type, a
-/// pointer to a pointer included.
-fn inferred_struct_pointee(declaration: &str) -> Option<&str> {
-    let head = declaration.trim().strip_suffix('*')?.trim_end();
-    let name = head.strip_prefix("struct ")?;
-    (name.starts_with("s_") && !name.contains([' ', '*'])).then_some(name)
-}
-
-/// The struct-types layer's structure each identifier the text declares
-/// as a pointer to one points to (`struct s_1000_1 *x0` in a header,
-/// `struct s_1000_1 *v1 = ...`), read like [`pointer_declarations`]. A name
-/// two declarations give two structures is `None`.
-fn struct_pointees<'a>(
-    lines: impl Iterator<Item = &'a SourceLine>,
-) -> HashMap<String, Option<String>> {
-    let mut pointees: HashMap<String, Option<String>> = HashMap::new();
-    for line in lines {
-        let mut tokens: Vec<_> = line.tokens.iter().collect();
-        tokens.sort_by_key(|token| token.start);
-        for (index, token) in tokens.iter().enumerate() {
-            if !matches!(token.kind, TokenKind::Param | TokenKind::Local) {
-                continue;
-            }
-            let start = token.start as usize;
-            let end = start + usize::from(token.len);
-            let Some(ident) = line.text.get(start..end) else {
-                continue;
-            };
-            let typed = previous_nonempty(&tokens, index).and_then(|previous| {
-                if previous.kind != TokenKind::Type {
-                    return None;
-                }
-                let previous_start = previous.start as usize;
-                let previous_end = previous_start + usize::from(previous.len);
-                if previous_end != start {
-                    return None;
-                }
-                let text = line.text.get(previous_start..previous_end)?;
-                (text.ends_with('*') && !text.starts_with('(')).then_some(text)
-            });
-            let header = (token.kind == TokenKind::Param)
-                .then(|| header_parameter_type(line, start, end))
-                .flatten()
-                .map(|(_, ty)| ty);
-            let Some(declaration) = typed
-                .or(header)
-                .or_else(|| declaration_prefix(&line.text, start, end))
-            else {
-                continue;
-            };
-            let Some(structure) = inferred_struct_pointee(declaration) else {
-                continue;
-            };
-            pointees
-                .entry(ident.to_owned())
-                .and_modify(|known| {
-                    if known.as_deref() != Some(structure) {
-                        *known = None;
-                    }
-                })
-                .or_insert_with(|| Some(structure.to_owned()));
-        }
-    }
-    pointees
 }
 
 /// Convert a displayed frame displacement back to the entry stack
@@ -613,6 +1074,41 @@ fn pointee_type(declaration: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+/// Whether the value of a return cannot be the address a caller passed: a
+/// number, what stands in memory outside the frame, or a value in the register
+/// of floating-point results, whose type or name stands in front of it.
+fn is_no_address(value: &str) -> bool {
+    let label = value
+        .strip_prefix("/*")
+        .and_then(|rest| rest.split_once("*/"));
+    if let Some((label, _)) = label {
+        // Any other comment says nothing of the value.
+        return matches!(
+            label,
+            "float" | "double" | "xmm0" | "v0" | "arm_d0" | "f0" | "f1" | "d0"
+        );
+    }
+    let number = value.starts_with(|c: char| c.is_ascii_digit())
+        && value.chars().all(|c| c.is_ascii_alphanumeric());
+    let word = |text: &str| {
+        !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let member = value
+        .split_once("->")
+        .is_some_and(|(base, field)| word(base) && word(field));
+    let own = ["&", "?", "local_", "stack_", "frame"];
+    number || (member || value.starts_with("*(")) && !own.iter().any(|own| value.contains(own))
+}
+
+/// The tokens of `line` in the order of its text. One copy of the sort: each
+/// is several kilobytes of the program.
+#[inline(never)]
+fn in_order(line: &SourceLine) -> Vec<&crate::decompile::tokens::Token> {
+    let mut tokens: Vec<_> = line.tokens.iter().collect();
+    tokens.sort_by_key(|token| token.start);
+    tokens
+}
+
 /// The element size of each pointer-typed variable the text declares
 /// (`uint32_t *v1`, `uint64_t *rcx`), read from the type token the emitter
 /// attaches to its declarator, or, for the declaration block the emitter
@@ -626,8 +1122,7 @@ fn pointer_declarations<'a>(
 ) -> HashMap<String, u64> {
     let mut widths: HashMap<String, Option<u64>> = HashMap::new();
     for line in lines {
-        let mut tokens: Vec<_> = line.tokens.iter().collect();
-        tokens.sort_by_key(|token| token.start);
+        let tokens = in_order(line);
         for (index, token) in tokens.iter().enumerate() {
             if !matches!(token.kind, TokenKind::Param | TokenKind::Local) {
                 continue;
@@ -699,6 +1194,9 @@ fn step_context_allows(
         return false;
     };
     let gap = gap.trim_end();
+    if part_of_arithmetic(text, tokens[index].start as usize) {
+        return false;
+    }
     if !gap.is_empty() {
         let opens = gap.ends_with(['(', ',', '=', ';', '?', ':'])
             && !["==", "!=", "<=", ">="]
@@ -720,6 +1218,59 @@ fn step_context_allows(
         ),
         _ => false,
     }
+}
+
+/// Whether `start` begins a bracket that is an operand itself, as in
+/// `a - (p + 8)` and `(p + 8) & 7`: the sum is a number there, no address.
+fn part_of_arithmetic(text: &str, start: usize) -> bool {
+    let Some(head) = text[..start].strip_suffix('(') else {
+        return false;
+    };
+    let operator = |sign: &str| {
+        matches!(
+            sign,
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+        )
+    };
+    // The text prints an operator between two operands with spaces.
+    let before = head
+        .strip_suffix(' ')
+        .and_then(|head| head.rsplit(' ').next());
+    let after = values::matching(text, head.len())
+        .and_then(|end| text[end..].strip_prefix(' '))
+        .and_then(|rest| rest.split(' ').next());
+    before.is_some_and(operator) || !head.ends_with(')') && after.is_some_and(operator)
+}
+
+/// Why a step stays as printed that [`Context::pointer_step`] does not
+/// rewrite.
+const STEP_IN_BYTES: &str = "only a step of a variable by a constant or by one name is rewritten, so it was left as printed";
+
+/// Whether the address at `start..end` is stepped there: `p + x`, `p - x`,
+/// `x + p`, `p += x`, `p++`. Not where an operator or a cast in front takes
+/// the address first, as in `*p + x` or `(uint64_t)p + x`.
+fn is_stepped(text: &str, start: usize, end: usize) -> bool {
+    let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+        return false;
+    };
+    let (mut before, after) = (before.trim_end(), after.trim_start());
+    // `/*?*/ p`
+    while let Some(comment) = before.strip_suffix("*/").and_then(|text| text.rfind("/*")) {
+        before = before[..comment].trim_end();
+    }
+    if ["++", "--"]
+        .iter()
+        .any(|step| before.ends_with(step) || after.starts_with(step))
+    {
+        return true;
+    }
+    if after.starts_with("+=") || after.starts_with("-=") {
+        return !before.ends_with('*');
+    }
+    if before.ends_with([')', '*', '/', '%', '!', '~']) {
+        return false;
+    }
+    before.ends_with(['+', '-']) || after.starts_with(['+', '-']) && !after.starts_with("->")
 }
 
 /// Whether the text after a step's operand ends that operand: nothing
@@ -763,6 +1314,61 @@ fn declaration_prefix(text: &str, start: usize, end: usize) -> Option<&str> {
         .then_some(prefix)
 }
 
+/// The mark of an argument the callee may not take, and of a parameter of a
+/// header the code may not take (`decompile::summary::handed_on`).
+const UNCERTAIN: &str = "/*?*/ ";
+
+/// Whether the header `text` marks the parameter whose name is at `start`.
+fn is_uncertain(text: &str, start: usize) -> bool {
+    text.get(..start).is_some_and(|before| {
+        let segment = before
+            .rfind(['(', ','])
+            .map_or(before, |at| &before[at + 1..]);
+        segment.trim_start().starts_with(UNCERTAIN)
+    })
+}
+
+/// The header `line` without the parameters of `tokens`.
+fn without_parameters(line: &SourceLine, tokens: &[&crate::decompile::tokens::Token]) -> String {
+    let mut text = line.text.clone();
+    for token in tokens.iter().rev() {
+        let start = token.start as usize;
+        let mut end = start + usize::from(token.len);
+        let Some(mut from) = text
+            .get(..start)
+            .and_then(|before| before.rfind(['(', ',']))
+        else {
+            continue;
+        };
+        if text.as_bytes()[from] == b'(' {
+            // The first one: the comma behind it goes.
+            from += 1;
+            end += if text[end..].starts_with(", ") { 2 } else { 0 };
+        }
+        text.replace_range(from..end, "");
+    }
+    text
+}
+
+/// The marked argument whose name is at `start..end` and those behind it, when
+/// all of them are marked and none does more than read a value, with the place
+/// where the list ends.
+fn marked_tail(text: &str, start: usize, end: usize) -> Option<(Vec<&str>, usize)> {
+    if !text.get(..start)?.ends_with(UNCERTAIN) {
+        return None;
+    }
+    let mut found = vec![text.get(start..end)?];
+    let mut at = end;
+    while !text.get(at..)?.starts_with(')') {
+        let next = text[at..].strip_prefix(", ")?.strip_prefix(UNCERTAIN)?;
+        let from = text.len() - next.len();
+        let argument = &next[..next.find([',', ')', '(', '=', '"', '\''])?];
+        found.push(argument);
+        at = from + argument.len();
+    }
+    Some((found, at))
+}
+
 /// The pointer type a function header spells for the parameter at
 /// `start..end` (`void f(uint64_t *rdi, uint32_t rsi) {`), with the byte
 /// where it starts: the text between the `(` or `,` before the name and the
@@ -786,129 +1392,12 @@ fn header_parameter_type(line: &SourceLine, start: usize, end: usize) -> Option<
     }
     let before = text.get(..start)?;
     let cut = before.rfind(['(', ','])? + 1;
-    let segment = &before[cut..];
-    let type_start = cut + (segment.len() - segment.trim_start().len());
+    let segment = before[cut..].trim_start();
+    // A parameter the code may not take: `/*?*/ uint32_t *arm_r1`.
+    let segment = segment.strip_prefix(UNCERTAIN).unwrap_or(segment);
+    let type_start = start - segment.len();
     let ty = text.get(type_start..start)?;
     (ty.ends_with('*') && !ty.starts_with('(')).then_some((type_start, ty))
-}
-
-/// How the stored text declares each identifier: the type segment before a
-/// declarator name, when it parses as a C type. Used to tell byte arithmetic
-/// on an integer parameter from element arithmetic already printed for a
-/// stored pointer.
-fn stored_declarations(
-    lines: &[SourceLine],
-    abi: &Abi,
-    resolver: &dyn Resolver,
-) -> HashMap<String, StoredDecl> {
-    let mut decls: HashMap<String, StoredDecl> = HashMap::new();
-    for line in lines {
-        let mut tokens: Vec<_> = line.tokens.iter().collect();
-        tokens.sort_by_key(|token| token.start);
-        for (index, token) in tokens.iter().enumerate() {
-            if !matches!(token.kind, TokenKind::Param | TokenKind::Local) {
-                continue;
-            }
-            let start = token.start as usize;
-            let end = start + usize::from(token.len);
-            let Some(ident) = line.text.get(start..end) else {
-                continue;
-            };
-            if ident.is_empty() {
-                continue;
-            }
-            let after = line.text.get(end..).unwrap_or("").trim_start();
-            if !after
-                .chars()
-                .next()
-                .is_some_and(|c| matches!(c, ')' | ',' | '=' | ';'))
-            {
-                continue;
-            }
-            // A cast before a name is an expression using it, not a declaration.
-            if let Some(previous) = previous_nonempty(&tokens, index)
-                && (previous.kind == TokenKind::Type || previous.kind == TokenKind::Operator)
-                && token_text(&line.text, previous).is_some_and(|text| text.ends_with(')'))
-            {
-                continue;
-            }
-            let before = line.text.get(..start).unwrap_or("");
-            let cut = before
-                .rfind(|c: char| matches!(c, '(' | ',' | '=' | ';' | '{' | '}'))
-                .map_or(0, |at| at + 1);
-            let segment = before.get(cut..).unwrap_or("").trim();
-            if segment.is_empty() {
-                continue;
-            }
-            let Ok(ty) = c::parse_type(segment, abi, resolver) else {
-                continue;
-            };
-            let class = if pointerish_type(&ty, resolver, 0) {
-                StoredDecl::Pointer {
-                    element: stored_pointer_element(&ty, abi, resolver, 0),
-                }
-            } else {
-                StoredDecl::Base
-            };
-            match decls.get(ident) {
-                Some(existing) if *existing != class => {
-                    decls.insert(ident.to_owned(), StoredDecl::Unknown);
-                }
-                Some(_) => {}
-                None => {
-                    decls.insert(ident.to_owned(), class);
-                }
-            }
-        }
-    }
-    decls
-}
-
-/// The bytes of the element a stored declaration's pointer points at,
-/// following typedefs and qualifiers.
-fn stored_pointer_element(
-    ty: &Ty,
-    abi: &Abi,
-    resolver: &dyn Resolver,
-    depth: usize,
-) -> Option<u64> {
-    if depth > 16 {
-        return None;
-    }
-    match ty {
-        Ty::Qualified { ty, .. } => stored_pointer_element(ty, abi, resolver, depth + 1),
-        Ty::Named {
-            kind: DefKind::Typedef,
-            name,
-        } => resolver
-            .lookup(DefKind::Typedef, name)
-            .and_then(|def| def.target)
-            .and_then(|target| stored_pointer_element(&target, abi, resolver, depth + 1)),
-        Ty::Pointer { to, .. } | Ty::Array { of: to, .. } => {
-            layout::size_align(to, abi, resolver).map(|(size, _)| size)
-        }
-        _ => None,
-    }
-}
-
-/// Whether a type is a pointer or an array, following typedefs and
-/// qualifiers.
-fn pointerish_type(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    match ty {
-        Ty::Qualified { ty, .. } => pointerish_type(ty, resolver, depth + 1),
-        Ty::Named {
-            kind: DefKind::Typedef,
-            name,
-        } => resolver
-            .lookup(DefKind::Typedef, name)
-            .and_then(|def| def.target)
-            .is_some_and(|target| pointerish_type(&target, resolver, depth + 1)),
-        Ty::Pointer { .. } | Ty::Array { .. } => true,
-        _ => false,
-    }
 }
 
 /// A byte constant as a signed step: `4`, `0xfffffffffffffffc` and `-4` are
@@ -954,13 +1443,44 @@ fn index_literal(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
+/// The list of a call or the bracket the value at `start` is in: where it
+/// opens, and which of its arguments the value is.
+fn argument_of(text: &str, start: usize) -> Option<(usize, usize)> {
+    let code = void_returns::mask(text);
+    let (mut depth, mut index) = (0usize, 0usize);
+    for at in (0..start).rev() {
+        match code[at] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' if depth == 0 => return Some((at, index)),
+            b'[' | b'{' if depth == 0 => return None,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b',' if depth == 0 => index += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the pointer at `start..end` is an argument or compared, also as a
+/// whole number.
+fn handed_on_or_compared(text: &str, start: usize, end: usize) -> bool {
+    let before = values::without_notes(&text[..start]);
+    let before = before.strip_suffix("(uint64_t)").unwrap_or(before);
+    let before = values::without_notes(before);
+    let after = values::behind(&text[end..]);
+    let opens = ["(", ",", "==", "!=", "&&", "||", "!"];
+    let closes = [")", ",", "==", "!=", "&&", "||", "?"];
+    opens.iter().any(|sign| before.ends_with(sign)) && closes.iter().any(|s| after.starts_with(s))
+}
+
 /// A use of a typed pointer that does not depend on the size of its
 /// elements: assigning it, passing it to a call, comparing it, storing it
 /// or returning it. Pointer arithmetic, indexing, dereferencing and taking
 /// its address do depend on the declared element type and are not allowed
 /// once the declaration is rewritten.
 fn safe_value_use(text: &str, start: usize, end: usize) -> bool {
-    let before = text.get(..start).unwrap_or("").trim_end();
+    let before = text.get(..start).unwrap_or("");
+    let before = before.strip_suffix(UNCERTAIN).unwrap_or(before).trim_end();
     let after = text.get(end..).unwrap_or("").trim_start();
     let before_char = before.chars().next_back();
     let after_char = after.chars().next();
@@ -1176,6 +1696,64 @@ fn token_text<'a>(text: &'a str, token: &crate::decompile::tokens::Token) -> Opt
     text.get(start..start + usize::from(token.len))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: the tokens and names this thread looked at to give each
+    /// variable a name of its own.
+    static NAMES_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Names for the variables that cannot keep theirs: `n_2`, `n_3` and so on.
+/// A file can give thousands of variables one name, so the text is read once
+/// and no number is looked at twice.
+struct FreeNames<'a> {
+    set: &'a AnnotationSet,
+    lines: &'a [SourceLine],
+    /// The texts of the tokens, once a name is asked for.
+    words: Option<HashSet<&'a str>>,
+    /// The last number looked at, by name.
+    last: HashMap<String, u32>,
+}
+
+impl<'a> FreeNames<'a> {
+    fn new(set: &'a AnnotationSet, lines: &'a [SourceLine]) -> Self {
+        Self {
+            set,
+            lines,
+            words: None,
+            last: HashMap::new(),
+        }
+    }
+
+    /// The next `<name>_<number>` that neither `taken` nor the text has and
+    /// no function or global is called. It is added to `taken`.
+    fn take(&mut self, taken: &mut std::collections::BTreeSet<String>, name: &str) -> String {
+        let lines = self.lines;
+        let words = self.words.get_or_insert_with(|| {
+            let tokens = lines.iter().flat_map(|line| {
+                let tokens = line.tokens.iter();
+                tokens.filter_map(move |token| token_text(&line.text, token))
+            });
+            #[cfg(test)]
+            let tokens = tokens.inspect(|_| NAMES_PASSED.set(NAMES_PASSED.get() + 1));
+            tokens.collect()
+        });
+        let last = self.last.entry(name.to_owned()).or_insert(1);
+        loop {
+            *last += 1;
+            #[cfg(test)]
+            NAMES_PASSED.set(NAMES_PASSED.get() + 1);
+            let shown = format!("{name}_{last}");
+            if !words.contains(shown.as_str())
+                && self.set.named(&shown).is_none()
+                && taken.insert(shown.clone())
+            {
+                return shown;
+            }
+        }
+    }
+}
+
 /// The token before `index` that covers bytes; the pipeline puts
 /// zero-length type tokens at the start of an operand.
 fn previous_nonempty<'a>(
@@ -1230,27 +1808,43 @@ fn subscript(
     Some((end, index_literal(text.get(literal_start..literal_end)?)?))
 }
 
+const NO_STRUCTURE: &str = "the declared type is no structure or union, so no member names it; it keeps the stored pointer type";
+
 /// Why a use of a planned struct pointer keeps the stored pointer type:
 /// no structure to name a member of, an offset that overflows, or no
 /// member at the byte offset (of exactly `width` bytes, or, for an
 /// address, `width` 0, one that starts there).
-fn no_member_reason(structure: bool, offset: Option<i64>, width: u64) -> String {
+fn no_member_reason(structure: bool, offset: Option<i64>, width: u64) -> KeptReason {
     if !structure {
-        return "the declared type is no structure or union, so no member names it; it keeps the stored pointer type".to_owned();
+        return match width {
+            0 => KeptReason::Said(NO_STRUCTURE),
+            _ => KeptReason::NoStructure,
+        };
     }
-    let Some(offset) = offset else {
-        return "its byte offset overflows, so it keeps the stored pointer type".to_owned();
-    };
-    let at = if offset < 0 {
-        format!("-0x{:x}", offset.unsigned_abs())
-    } else {
-        format!("0x{offset:x}")
-    };
-    if width == 0 {
-        format!("no member starts at byte {at}, so the address keeps the stored pointer type")
-    } else {
-        format!(
-            "no member of exactly {width} bytes starts at byte {at} (no member there, one of another width, or a byte inside one), so it keeps the stored pointer type"
+    offset.map_or(
+        KeptReason::Said("its byte offset overflows, so it keeps the stored pointer type"),
+        |offset| KeptReason::NoMember { offset, width },
+    )
+}
+
+impl std::fmt::Display for KeptReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (offset, width) = match *self {
+            Self::Said(reason) => return f.write_str(reason),
+            Self::NoStructure => return f.write_str(NO_STRUCTURE),
+            Self::NoMember { offset, width } => (offset, width),
+        };
+        let sign = if offset < 0 { "-" } else { "" };
+        let at = offset.unsigned_abs();
+        if width == 0 {
+            return write!(
+                f,
+                "no member starts at byte {sign}0x{at:x}, so the address keeps the stored pointer type"
+            );
+        }
+        write!(
+            f,
+            "no member of exactly {width} bytes starts at byte {sign}0x{at:x} (no member there, one of another width, or a byte inside one), so it keeps the stored pointer type"
         )
     }
 }
@@ -1281,6 +1875,105 @@ fn cast_dereference_around(
         close + 1,
         width,
     ))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: how many lines this thread read for their calls.
+    static CALLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The arguments of the calls of a line whose arguments are inferred, in
+/// order: from behind the parenthesis or the comma to the next one. One pass
+/// over the line, which can have thousands of them.
+fn inferred_arguments(text: &str) -> Vec<std::ops::Range<usize>> {
+    #[cfg(test)]
+    CALLS_READ.set(CALLS_READ.get() + 1);
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    // The starts of the arguments at the open parentheses, and at which of
+    // them each parenthesis begins.
+    let (mut starts, mut open) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes[at..].starts_with(b"/*") => {
+                let Some(length) = text[at..].find("*/") else {
+                    break;
+                };
+                at += length + 1;
+            }
+            b'(' => {
+                open.push(starts.len());
+                starts.push(at + 1);
+            }
+            b',' if !open.is_empty() => starts.push(at + 1),
+            b')' => {
+                if let Some(first) = open.pop() {
+                    let rest = text[at + 1..].trim_start();
+                    if rest.starts_with("/* arguments inferred") {
+                        let ends = starts[first + 1..].iter().map(|next| next - 1);
+                        let ends = ends.chain(std::iter::once(at));
+                        found.extend(starts[first..].iter().zip(ends).map(|(from, to)| *from..to));
+                    }
+                    starts.truncate(first);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found.sort_unstable_by_key(|argument| argument.start);
+    found
+}
+
+/// Whether the name at `start..end` is all of one of these `arguments`,
+/// maybe behind a cast.
+fn whole_argument(
+    text: &str,
+    arguments: &[std::ops::Range<usize>],
+    start: usize,
+    end: usize,
+) -> bool {
+    let at = arguments.partition_point(|argument| argument.start <= start);
+    let Some(argument) = at.checked_sub(1).map(|at| &arguments[at]) else {
+        return false;
+    };
+    if end > argument.end || !text[end..argument.end].trim().is_empty() {
+        return false;
+    }
+    let before = text[argument.start..start].trim();
+    let before = before.strip_prefix("/*?*/").unwrap_or(before).trim();
+    let cast = before.strip_suffix(')').unwrap_or_default();
+    before.is_empty() || cast.starts_with('(') && !cast.contains(')')
+}
+
+/// The variables a line of the function's own declarations has, `uint32_t
+/// local_24, *local_c;`: start and end of each with its stars, and its name.
+fn declarators(line: &SourceLine) -> Vec<(usize, usize, &str)> {
+    let ty = |token: &crate::decompile::tokens::Token| token.kind == TokenKind::Type;
+    let list = line.text.strip_prefix("    ").and_then(|text| {
+        let text = text.strip_suffix(';')?;
+        let first = text.split(", ").next()?;
+        (!text.contains(['=', '('])).then_some((text, first.rfind(' ')? + 1))
+    });
+    let Some((text, first)) = list.filter(|_| line.tokens.iter().any(|t| t.start == 4 && ty(t)))
+    else {
+        return Vec::new();
+    };
+    let mut at = 4 + first;
+    let parts = text[first..].split(", ").map(|part| {
+        let start = at;
+        at += part.len() + 2;
+        (start, start + part.len(), part.trim_start_matches('*'))
+    });
+    parts.collect()
 }
 
 /// Whether the address `start..stop` (a step of `ident`) is used only as a
@@ -1340,6 +2033,50 @@ fn changes_pointer(text: &str, start: usize, end: usize) -> bool {
         .any(|operator| after.starts_with(operator))
 }
 
+/// Put a cast before a place of the line, whatever edits it has.
+fn put_before(text: &str, edits: &mut Vec<LineEdit>, fix: &values::Fix) {
+    let whole = edits
+        .iter_mut()
+        .find(|edit| edit.start == fix.start && edit.end == fix.end);
+    if let Some(edit) = whole {
+        let (before, star, after) = fix.around(&edit.text);
+        edit.text = format!("{before}{}{after}", &edit.text[usize::from(star)..]);
+        return;
+    }
+    // The first and the last part of a place that other edits lie in.
+    let (before, star, after) = fix.around(&text[fix.start..fix.end]);
+    if let Some(edit) = edits.iter_mut().find(|edit| edit.start == fix.start) {
+        edit.text.insert_str(0, &before);
+    } else {
+        let end = identifier_end(text.as_bytes(), fix.start).clamp(fix.start + 1, fix.end);
+        let was = &text[fix.start..end];
+        edits.push(LineEdit {
+            start: fix.start,
+            end,
+            text: format!("{before}{}", &was[usize::from(star)..]),
+            kind: "value",
+            was: was.to_owned(),
+            declared: None,
+        });
+    }
+    if after.is_empty() {
+        return;
+    }
+    if let Some(edit) = edits.iter_mut().find(|edit| edit.end == fix.end) {
+        edit.text.push_str(after);
+    } else {
+        let was = &text[fix.end - 1..fix.end];
+        edits.push(LineEdit {
+            start: fix.end - 1,
+            end: fix.end,
+            text: format!("{was}{after}"),
+            kind: "value",
+            was: was.to_owned(),
+            declared: None,
+        });
+    }
+}
+
 /// Whether a postfix operator (`[`, `(`, `.`, `->`) follows `end`: a cast
 /// of the operand before it needs parentheses.
 fn postfix_follows(text: &str, end: usize) -> bool {
@@ -1352,23 +2089,29 @@ fn postfix_follows(text: &str, end: usize) -> bool {
 pub(crate) struct PinnedTypes<'a> {
     set: &'a AnnotationSet,
     entry: u64,
-    artifact: &'a str,
+    pins: annotations::present::Pins<'a>,
     native_arm_names: bool,
+    /// The store and the binary, to ask what the code of a called function
+    /// reads.
+    code: Option<(&'a std::path::Path, &'a str)>,
 }
 
 const PROFILE_UNAVAILABLE: &str = "the stored ARM32 decompilation profile could not be verified. Retry this page to apply saved types";
 
 impl<'a> PinnedTypes<'a> {
     pub(crate) fn stored(
-        root: &std::path::Path,
-        binary_id: &str,
+        root: &'a std::path::Path,
+        binary_id: &'a str,
         set: &'a AnnotationSet,
         entry: u64,
-        artifact: &'a str,
+        pins: impl Into<annotations::present::Pins<'a>>,
     ) -> Result<Self, &'static str> {
-        Self::select(set, entry, artifact, || {
-            crate::decomp_store::stored_semantic_profile(root, binary_id, entry, artifact)
-        })
+        let pins = pins.into();
+        let mut view = Self::select(set, entry, pins, || {
+            crate::decomp_store::stored_semantic_profile(root, binary_id, entry, pins.artifact)
+        })?;
+        view.code = Some((root, binary_id));
+        Ok(view)
     }
 
     /// Only the verified decompilation pin selects bit 116. A readable
@@ -1377,7 +2120,7 @@ impl<'a> PinnedTypes<'a> {
     fn select(
         set: &'a AnnotationSet,
         entry: u64,
-        artifact: &'a str,
+        pins: impl Into<annotations::present::Pins<'a>>,
         read: impl FnOnce() -> anyhow::Result<crate::decompile::profile::ProfileId>,
     ) -> Result<Self, &'static str> {
         use crate::decompile::profile::{
@@ -1411,26 +2154,57 @@ impl<'a> PinnedTypes<'a> {
         Ok(Self {
             set,
             entry,
-            artifact,
+            pins: pins.into(),
             native_arm_names,
+            code: None,
         })
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply(&self, lines: &[SourceLine], whole_function: bool) -> Option<Applied> {
+        apply_lines(self, lines, whole_function, true)
+    }
+
+    /// The edits for `lines`, which start at line `offset` of a function of
+    /// `line_count` lines, and the summary. What a page shows is decided
+    /// from every line of the function, so it does not depend on the page or
+    /// on which page was asked first. `read` gives all lines: it is called
+    /// for a page that is not the whole function, unless the function is one
+    /// of the few the set was last asked for. The summary speaks of the
+    /// function; its substitutions are those of the page.
+    pub(crate) fn page<T: std::ops::Deref<Target = [SourceLine]>>(
         &self,
         lines: &[SourceLine],
-        definitions: &[SourceLine],
-        whole_function: bool,
-    ) -> Option<Applied> {
-        apply_page(
-            self.set,
-            self.entry,
-            self.artifact,
-            lines,
-            definitions,
-            whole_function,
-            self.native_arm_names,
-        )
+        offset: usize,
+        line_count: usize,
+        read: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<Applied>> {
+        if !has_types(self.set) {
+            return Ok(None);
+        }
+        if offset == 0 && lines.len() == line_count {
+            return Ok(self.apply(lines, true));
+        }
+        let key = format!(
+            "types.whole/{:x}/{:?}/{}",
+            self.entry, self.pins, self.native_arm_names
+        );
+        let bytes = |whole: &Option<Kept>| whole.as_ref().map_or(0, Kept::bytes);
+        let whole = self.set.recent(&key, bytes, || {
+            let all = read()?;
+            anyhow::ensure!(all.len() == line_count, "the stored pseudocode ended early");
+            let whole = self.apply(&all, true);
+            drop(all);
+            whole.map(Kept::new).transpose()
+        })?;
+        let Some(whole) = whole.as_ref() else {
+            return Ok(None);
+        };
+        let page = whole.page(lines, offset);
+        anyhow::ensure!(
+            page.is_some(),
+            "the page is not one of the stored pseudocode"
+        );
+        Ok(page)
     }
 }
 
@@ -1438,44 +2212,47 @@ impl<'a> PinnedTypes<'a> {
 /// decompilation `artifact`). None when the set holds no types.
 /// Without the store to verify the artifact's profile, retain the
 /// historical behavior.
-/// `definitions` are the stored lines before `lines` that define the
-/// struct-types layer's structures, when the page starts after them.
 /// `whole_function` says the lines are every line of the function: only
 /// then is a variable's declaration rewritten, because the size of the
-/// elements every use steps by must be known for every line that shows it.
+/// elements every use steps by must be known for every line that shows it,
+/// and only then is what was decided kept with the set.
 pub fn apply(
     set: &AnnotationSet,
     binary_id: &str,
     entry: u64,
     artifact: &str,
     lines: &[SourceLine],
-    definitions: &[SourceLine],
     whole_function: bool,
 ) -> Option<Applied> {
     let _ = binary_id;
-    apply_page(
+    let view = PinnedTypes {
         set,
         entry,
-        artifact,
-        lines,
-        definitions,
-        whole_function,
-        false,
-    )
+        pins: artifact.into(),
+        native_arm_names: false,
+        code: None,
+    };
+    view.apply(lines, whole_function)
 }
 
-fn apply_page(
-    set: &AnnotationSet,
-    entry: u64,
-    artifact: &str,
+fn apply_lines(
+    view: &PinnedTypes<'_>,
     lines: &[SourceLine],
-    definitions: &[SourceLine],
     whole_function: bool,
-    native_arm_names: bool,
+    void_returns: bool,
 ) -> Option<Applied> {
+    let &PinnedTypes {
+        set,
+        entry,
+        pins,
+        native_arm_names,
+        code,
+    } = view;
     if !has_types(set) {
         return None;
     }
+    // Before the context, which reads the lines of them.
+    let (void_body, calls);
     let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
     let resolvers = Resolvers::new(set, &abi, platform);
     let globals = globals(set, &abi, &resolvers);
@@ -1488,7 +2265,7 @@ fn apply_page(
                 .get(store::SIGNATURE, &annotations::address_key(entry))
                 .is_some())
     {
-        pointer_declarations(definitions.iter().chain(lines), &abi, &resolvers)
+        pointer_declarations(lines.iter(), &abi, &resolvers)
     } else {
         HashMap::new()
     };
@@ -1497,10 +2274,20 @@ fn apply_page(
         abi,
         resolvers,
         entry,
-        artifact,
+        pins,
         stack_pointer: store::stack_pointer(&abi),
         native_arm_names,
         arm_names: Vec::new(),
+        registers: if spells_native_arm(&abi, native_arm_names, lines) {
+            crate::decompile::calls::argument_registers(crate::ir::CallConvention::Aapcs32)
+        } else {
+            store::argument_registers(&abi)
+        },
+        places: Vec::new(),
+        arm: ArmCode {
+            file: store::hard_float_of(set),
+            ..ArmCode::default()
+        },
         vars: HashMap::new(),
         slots: BTreeMap::new(),
         globals,
@@ -1509,9 +2296,8 @@ fn apply_page(
             .prefixed(annotations::VARIABLE_NAME, &format!("0x{entry:x}/"))
             .next()
             .is_some(),
-        counters: definitions
+        counters: lines
             .iter()
-            .chain(lines)
             .flat_map(|line| {
                 line.tokens
                     .iter()
@@ -1525,46 +2311,86 @@ fn apply_page(
                     })
             })
             .collect(),
-        claimed_counters: annotations::present::claimed_counter_names(set, entry, artifact),
+        claimed_counters: annotations::present::claimed_counter_names(set, entry, pins),
+        moved: HashMap::new(),
+        shared_names: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        no_homes: false,
         member_lookups_cut: 0,
-        struct_fields: struct_fields(
-            definitions
-                .iter()
-                .chain(lines)
-                .map(|line| line.text.as_str()),
-        ),
-        struct_pointees: struct_pointees(definitions.iter().chain(lines)),
         named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
         printed_pointers,
         used_variables: std::collections::BTreeSet::new(),
+        frame_objects: BTreeMap::new(),
+        declared_objects: std::collections::BTreeSet::new(),
         used_globals: std::collections::BTreeSet::new(),
         variables_unresolved: BTreeMap::new(),
-        stored_decls: HashMap::new(),
         steps_scaled: 0,
         steps_unresolved: BTreeMap::new(),
         signature_shown: false,
+        result_partial: None,
+        shown_result: None,
         signature_withheld: false,
+        code_places: CodePlaces::default(),
+        code_conflict: None,
         declared_vars: std::collections::BTreeSet::new(),
         header_registers: std::collections::BTreeSet::new(),
         header_partial: None,
+        text_typed: BTreeMap::new(),
+        cast_reads: BTreeMap::new(),
+        silent: BTreeMap::new(),
+        silent_reads: Vec::new(),
+        left_out: Vec::new(),
+        go: false,
+        declaration: Declaration::default(),
+        handed_on: std::collections::BTreeSet::new(),
+        not_passed: std::collections::BTreeSet::new(),
+        beside: std::collections::BTreeSet::new(),
+        own_copy: false,
         fields_kept: Vec::new(),
-        fields_kept_count: 0,
+        lines,
+        declarations: std::cell::OnceCell::new(),
+        spellings: Spellings::default(),
+        wide: BTreeMap::new(),
+        values_unknown: Vec::new(),
+        values_unknown_count: 0,
+        unsure: std::collections::BTreeSet::new(),
     };
     // The function's signature and typed variables, read once per set
     // revision and decompilation artifact.
     // (The set is immutable: what it says of a function is kept with it.)
-    let loaded = set.memo(&format!("types.loaded/{entry:x}/{artifact}"), || {
-        let (signature, withheld) = context.load_signature(lines);
+    // A part of the text decides nothing for the other parts.
+    let mut load = || {
+        let (signature, declared, withheld) = context.load_signature(lines);
         context.load_variables();
-        Loaded {
+        let loaded = Loaded {
             signature,
+            declared,
             withheld,
+            header_partial: context.header_partial.take(),
+            text_typed: std::mem::take(&mut context.text_typed),
+            cast_reads: std::mem::take(&mut context.cast_reads),
+            silent: std::mem::take(&mut context.silent),
+            left_out: std::mem::take(&mut context.left_out),
+            go: context.go,
+            declaration: context.declaration,
+            own_copy: context.own_copy,
+            code_places: std::mem::take(&mut context.code_places),
+            code_conflict: context.code_conflict.take(),
+            places: std::mem::take(&mut context.places),
+            arm: std::mem::take(&mut context.arm),
             vars: std::mem::take(&mut context.vars),
             slots: std::mem::take(&mut context.slots),
-        }
-    });
-    context.vars = loaded.vars.clone();
-    context.slots = loaded.slots.clone();
+        };
+        context.loaded_nothing_else();
+        loaded
+    };
+    let loaded = if whole_function {
+        let key = format!("types.loaded/{entry:x}/{pins:?}/{native_arm_names}");
+        set.memo(&key, load)
+    } else {
+        std::sync::Arc::new(load())
+    };
+    context.restore(&loaded);
     // The first page read may contain only a recursive call. Decide the
     // function and register names from the saved signature and annotations
     // alone, without borrowing any type evidence from other pages.
@@ -1580,37 +2406,143 @@ fn apply_page(
         context.vars.retain(|_, var| var.applied);
     }
     context.signature_withheld = withheld_signature.is_some() || arm_reason.is_some();
-    // How the stored text declares each name; a typed pointer's steps are
-    // only rescaled when the text treated it as a byte address.
-    if context
-        .vars
-        .values()
-        .any(|var| context.pointer_like(&var.ty))
-    {
-        context.stored_decls = stored_declarations(lines, &context.abi, &context.resolvers);
+    // Whoever states that this function has no result has read its source. A
+    // file of another build and another tool's export may be wrong about it.
+    void_body = signature.as_ref().and_then(|(_, sig, source)| {
+        let stated = [store::DECLARED, store::DEBUG_INFO].contains(&source.as_str());
+        let void = stated && matches!(context.strip(&sig.ret()), Ty::Void);
+        (void && void_returns && whole_function && !context.signature_withheld)
+            .then(|| void_returns::body(lines))?
+    });
+    let all_lines = lines;
+    let lines = void_body
+        .as_ref()
+        .map_or(lines, |body| body.lines.as_slice());
+    let mut callees = HashMap::new();
+    let called = std::cell::OnceCell::new();
+    let called = || {
+        let new = || code.and_then(|(root, id)| CalledCode::new(set, &abi, root, id));
+        called.get_or_init(new).as_ref()
+    };
+    calls = call_arguments::compare(lines, |address, name| {
+        let callee = callees.entry(address).or_insert_with(|| {
+            let declared = set.get(store::SIGNATURE, &annotations::address_key(address));
+            let address = match declared {
+                Some(_) => address,
+                None if context.may_be_exported(name) => called()?.definition(address)?,
+                None => return None,
+            };
+            context.taken_by(address, name)
+        });
+        callee.clone()
+    });
+    let lines = calls.lines.as_deref().unwrap_or(lines);
+    context.lines = lines;
+    let declared_names = signature
+        .as_ref()
+        .filter(|_| whole_function && !context.signature_withheld);
+    if whole_function {
+        context.separate_names(lines, declared_names.map(|(_, sig, _)| sig));
+    }
+    if let Some((_, sig, _)) = declared_names {
+        // The header is going to have it.
+        context.shown_result = sig.ret.clone();
+        context.find_wide_parameters();
+        context.shown_result = None;
     }
     // The header line the prototype replaces, found before planning: the
     // parameters whose type it shows are planned like applied variables.
-    let header = signature.as_ref().and_then(|(name, sig, _)| {
-        if context.signature_withheld {
+    let show_header = |context: &mut Context<'_>| {
+        let (name, sig, _) = signature.as_ref()?;
+        if context.signature_withheld || context.header_partial.is_some() {
             return None;
         }
         lines.iter().enumerate().find_map(|(index, line)| {
             context
-                .header(line, name.as_deref(), sig)
+                .header(line, name.as_deref(), sig, loaded.declared.as_ref())
                 .map(|edit| (index, edit))
         })
-    });
+    };
+    let mut header = show_header(&mut context);
+    if header.is_some() && !context.enter_homes() {
+        // The header does not have one of these parameters: its slot is a
+        // variable of its own.
+        context.slots = loaded.slots.clone();
+        context.header_partial = loaded.header_partial.clone();
+        context.no_homes = true;
+        context.separate_names(lines, declared_names.map(|(_, sig, _)| sig));
+        header = show_header(&mut context);
+    }
+    if header.is_none() && void_body.is_some() {
+        // The header of the code stays, and with it what the code returns.
+        return apply_lines(view, all_lines, true, false);
+    }
+    if header.is_none() {
+        // It declares the registers.
+        context.arm.words.clear();
+        // And it has the types of the code.
+        for (register, kept) in std::mem::take(&mut context.cast_reads) {
+            if let Some(var) = context.vars.get_mut(&register).filter(|var| !var.applied) {
+                var.ty = Ty::Void;
+            }
+            context.text_typed.insert(register, kept);
+        }
+    }
+    if let Some((_, edit)) = &header {
+        context.note_undeclared(lines, &edit.text);
+    } else if declared_names.is_some() {
+        // Only the names the code's own header has are shown then.
+        context.slots = loaded.slots.clone();
+        context.separate_names(lines, None);
+    }
+    // A header the prototype does not replace can still show the declared
+    // types of the parameters whose members the text names.
+    let typed_header = match &header {
+        None if whole_function
+            && signature.is_some()
+            && !context.signature_withheld
+            && context.header_partial.is_none() =>
+        {
+            let types = context.header_types(lines);
+            context
+                .header_partial
+                .get_or_insert_with(|| HEADER_KEPT.to_owned());
+            types
+        }
+        _ => None,
+    };
     // A variable whose declaration the text prints as a pointer of known
     // element size, and whose uses a rewritten declaration leaves
     // meaningful, is planned across every line before any is edited.
-    let planned = if whole_function {
-        context.plan_struct_pointers(lines, signature.is_some(), header.is_some())
+    let mut planned = if whole_function {
+        context.plan_struct_pointers(
+            lines,
+            signature.is_some(),
+            header.is_some() || typed_header.is_some(),
+        )
     } else {
         vec![Vec::new(); lines.len()]
     };
+    for (index, edit) in context.home_edits(lines) {
+        planned[index].push(edit);
+    }
+    if header.is_some() {
+        for (index, edit) in context.declared_twice(lines) {
+            planned[index].push(edit);
+        }
+    }
+    let void = void_body.iter().flat_map(|body| &body.edits);
+    for (index, edit) in void.chain(&calls.edits) {
+        planned[*index].push(edit.clone());
+    }
+    if let Some((index, types)) = typed_header {
+        context.signature_shown = true;
+        planned[index].extend(types);
+    }
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
+    // The result, while the lines are those of the body.
+    let mut results = None;
     for (index, line) in lines.iter().enumerate() {
         let planned_line = &planned[index];
         let mut line_edits = Vec::new();
@@ -1625,33 +2557,53 @@ fn apply_page(
             // Its parameters' types are now shown, so their steps can be
             // printed in elements on the lines that follow.
             context.signature_shown = true;
+            results = context.results(line).filter(|_| whole_function);
         } else {
             line_edits.extend(planned_line.iter().cloned());
             context.line(line, &mut line_edits, planned_line);
+            let returned = context.keep_values(line, &mut line_edits);
+            if let Some(results) = &results {
+                context.keep_result(line, &mut line_edits, results, &returned);
+            }
+            // The exception routines behind the body return for themselves.
+            results = results.filter(|_| line.text != "}");
         }
         line_edits.sort_by_key(|edit| edit.start);
         edits.push(line_edits);
     }
+    // A step that was left as printed has a cast to the stored type now.
+    let mut steps = std::mem::take(&mut context.steps_unresolved);
+    steps.retain(|ident, _| !context.shows_declared(ident) || context.unsure.contains(ident));
+    context.steps_unresolved = steps;
+    if whole_function {
+        context.declare_frame_objects(lines, &mut edits);
+    }
+    let mut moved = Vec::new();
+    let mut unordered = calls.unordered.clone();
+    for list in &calls.reordered {
+        let edits = &mut edits[list.line];
+        if list.fits(edits) {
+            if let Some(note) = &list.note {
+                let at = edits.partition_point(|edit| edit.start < note.start);
+                edits.insert(at, note.clone());
+            }
+            moved.extend(list.moves());
+        } else {
+            unordered.push(list.function.clone());
+        }
+    }
+    moved.sort_by_key(|one| (one.line, one.start));
     // After every edit is planned: a variable the older access path used
     // is not also reported as having produced no edit.
     if whole_function {
         context.note_unresolved(lines);
     }
-    let mut substitutions = Vec::new();
-    let mut count = 0;
-    let mut seen = std::collections::BTreeSet::new();
-    for edit in edits.iter().flatten() {
-        count += 1;
-        if substitutions.len() < MAX_LISTED && seen.insert((edit.text.clone(), edit.was.clone())) {
-            substitutions.push(json!({"shown": edit.text, "was": edit.was, "kind": edit.kind}));
-        }
-    }
     let mut summary = json!({
         "applied": true,
         "revision": set.revision(),
         "abi": abi.name,
-        "substitution_count": count,
-        "substitutions": substitutions,
+        "substitution_count": 0,
+        "substitutions": [],
         "note": NOTE,
     });
     let mut imported = false;
@@ -1660,15 +2612,16 @@ fn apply_page(
         // names fields through a parameter, and the stored text's accesses
         // are not proven to fit the prototype's layout.
         summary["signature"] = json!({
-            "decl": c::render_signature(name.as_deref().unwrap_or("f"), sig),
+            "decl": c::render_signature_for(name.as_deref().unwrap_or("f"), sig, abi.pointer_size),
             "source": source,
             "withheld": reason,
         });
         summary["partial"] = json!(true);
     }
     if let Some((name, sig, source)) = &signature {
+        let sig = loaded.declared.as_ref().unwrap_or(sig);
         summary["signature"] = json!({
-            "decl": c::render_signature(name.as_deref().unwrap_or("f"), sig),
+            "decl": c::render_signature_for(name.as_deref().unwrap_or("f"), sig, abi.pointer_size),
             "source": source,
         });
         // The header is rewritten only when the pseudocode has the
@@ -1684,10 +2637,39 @@ fn apply_page(
             summary["signature"]["withheld"] = json!(reason);
             summary["partial"] = json!(true);
         }
+        let mut notes = Vec::new();
+        if header_done && context.code_places.optimized {
+            notes.push(OPTIMIZED_PLACES.to_owned());
+        }
+        if header_done && !loaded.left_out.is_empty() {
+            notes.push(left_out_note(&loaded.left_out));
+        }
         // The header shows the parameters the prototype and the code both
         // have; the reply says which are left as inferred or not shown.
-        if let Some(reason) = &context.header_partial {
-            summary["signature"]["header_partial"] = json!(reason);
+        let mut reasons: Vec<String> = context.header_partial.iter().cloned().collect();
+        for (register, kept) in &context.cast_reads {
+            if let Some(var) = context.vars.get(register) {
+                notes.push(kept.cast_note(&var.ty));
+            }
+        }
+        for register in &context.silent_reads {
+            notes.extend(context.silent_note(register));
+        }
+        for typed in context.text_typed.values() {
+            match typed.note().filter(|_| header_done) {
+                Some(note) => notes.push(note),
+                None => reasons.push(typed.partial()),
+            }
+        }
+        if !notes.is_empty() {
+            summary["signature"]["application"] = json!(notes.join("; "));
+        }
+        if !reasons.is_empty() {
+            summary["signature"]["header_partial"] = json!(reasons.join("; "));
+            summary["partial"] = json!(true);
+        }
+        if let Some(reason) = &context.result_partial {
+            summary["signature"]["result_partial"] = json!(reason);
             summary["partial"] = json!(true);
         }
         if source == store::IMPORTED {
@@ -1751,6 +2733,17 @@ fn apply_page(
                 .collect::<Vec<_>>()
         );
     }
+    // Present only when it happened: C reads two different things as one.
+    if !context.shared_names.is_empty() {
+        summary["names_shared"] = json!(
+            context
+                .shared_names
+                .iter()
+                .map(|(name, also)| json!({"name": name, "also": also}))
+                .collect::<Vec<_>>()
+        );
+        summary["partial"] = json!(true);
+    }
     if !context.used_globals.is_empty() {
         summary["globals_used"] = json!(
             context
@@ -1783,13 +2776,77 @@ fn apply_page(
     // Uses of a struct pointer no member maps exactly: printed through a
     // cast to the stored pointer type, which C reads as before, and listed
     // so the answer says the type names only some of them.
-    if context.fields_kept_count > 0 {
+    if !context.fields_kept.is_empty() {
         summary["fields_unresolved"] = json!({
             "status": "partial",
-            "count": context.fields_kept_count,
-            "uses": context.fields_kept,
+            "count": context.fields_kept.len(),
+            "uses": [],
             "note": FIELDS_KEPT_NOTE,
         });
+    }
+    if let Some(body) = &void_body {
+        summary["void_returns"] = json!({
+            "count": body.count,
+            "reads_kept": body.read_count,
+            "reads": body.reads,
+            "note": VOID_RETURNS_NOTE,
+        });
+    }
+    if context.values_unknown_count > 0 {
+        summary["values_unresolved"] = json!({
+            "status": "partial",
+            "count": context.values_unknown_count,
+            "reason": VALUES_UNKNOWN,
+            "uses": context.values_unknown,
+        });
+        summary["partial"] = json!(true);
+    }
+    if whole_function && !calls.short.is_empty() {
+        let reads = called();
+        let mut names = Vec::new();
+        let mut count = 0;
+        for call in &calls.short {
+            if reads
+                .and_then(|reads| {
+                    let definition = reads.definition(call.address);
+                    reads.of(definition.unwrap_or(call.address))
+                })
+                .is_some_and(|mask| call.unread(mask))
+            {
+                continue;
+            }
+            count += 1;
+            let name = context
+                .function_name(call.address)
+                .unwrap_or_else(|| call.name.clone());
+            if names.len() < MAX_LISTED && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if count > 0 {
+            summary["calls_short"] = json!({
+                "count": count,
+                "reason": CALLS_SHORT,
+                "functions": names,
+            });
+            summary["partial"] = json!(true);
+        }
+    }
+    if whole_function && !unordered.is_empty() {
+        let mut names = Vec::new();
+        for (address, shown) in &unordered {
+            let name = context.function_name(*address);
+            let name = name.unwrap_or_else(|| shown.clone());
+            if names.len() < MAX_LISTED && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        summary["calls_unordered"] = json!({
+            "count": unordered.len(),
+            "reason": CALLS_UNORDERED,
+            "functions": names,
+        });
+        summary["partial"] = json!(true);
     }
     // Present only when it happened, so replies for ordinary types are
     // unchanged.
@@ -1803,7 +2860,81 @@ fn apply_page(
             ),
         });
     }
-    Some(Applied { edits, summary })
+    let ordered = header.is_some_and(|(index, _)| {
+        let line = &lines[index];
+        let mut params = line
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Param);
+        summary["signature"]["header_partial"].is_null()
+            && params.all(|token| {
+                let var = token_text(&line.text, token).and_then(|name| context.vars.get(name));
+                var.is_some_and(|var| !var.applied)
+            })
+    });
+    let mut uses = context.fields_kept;
+    uses.sort_by_key(|kept| (kept.line, kept.start));
+    list_changes(&mut summary, lines, &edits, &uses);
+    Some(Applied {
+        edits,
+        moved,
+        uses,
+        summary,
+        ordered,
+    })
+}
+
+/// What the code of a called function reads of its argument registers.
+struct CalledCode<'a> {
+    set: &'a AnnotationSet,
+    convention: crate::ir::CallConvention,
+    reads: crate::decompile::callee_reads::StoredReads,
+}
+
+impl<'a> CalledCode<'a> {
+    fn new(
+        set: &'a AnnotationSet,
+        abi: &Abi,
+        root: &std::path::Path,
+        binary_id: &str,
+    ) -> Option<Self> {
+        use crate::ir::CallConvention::{Aapcs32, Aapcs64, MicrosoftX64, SysvAmd64};
+        let convention = match abi.name {
+            "sysv-x86_64" => SysvAmd64,
+            "win64" => MicrosoftX64,
+            "aapcs64" | "apple-arm64" | "win64-arm64" => Aapcs64,
+            "aapcs32" => Aapcs32,
+            _ => return None,
+        };
+        // Opens the binary when it is first asked.
+        let reads = crate::decompile::callee_reads::StoredReads::new(
+            root.to_path_buf(),
+            binary_id.to_owned(),
+        );
+        Some(Self {
+            set,
+            convention,
+            reads,
+        })
+    }
+
+    /// A bit for each argument register of integers, or None where the code
+    /// does not say it. The binary does not change, so it is asked once,
+    /// unless it could not be opened.
+    fn of(&self, address: u64) -> Option<u32> {
+        let read = || self.reads.known_argument_reads(address, self.convention);
+        let key = format!("types.reads/{address:x}");
+        *self.set.try_memo(&key, read).ok()?
+    }
+
+    /// The function of the binary itself that a call of the PLT entry at
+    /// `stub` calls by its symbol. Another file may define the symbol as well
+    /// and be called instead: the declaration is the same.
+    fn definition(&self, stub: u64) -> Option<u64> {
+        let read = || self.reads.known_export_definition(stub);
+        let key = format!("types.definition/{stub:x}");
+        *self.set.try_memo(&key, read).ok()?
+    }
 }
 
 /// The first typed-pointer step an applied summary lists as unresolved, as
@@ -1828,8 +2959,38 @@ pub fn partial_reason(summary: &Value) -> Option<String> {
     if let Some(reason) = fields_reason(summary) {
         reasons.push(reason);
     }
+    if let Some(reason) = summary["values_unresolved"]["reason"].as_str() {
+        reasons.push(format!(
+            "{reason} (first: {})",
+            summary["values_unresolved"]["uses"][0]["was"]
+                .as_str()
+                .unwrap_or("?")
+        ));
+    }
+    for calls in ["calls_short", "calls_unordered"] {
+        if let Some(reason) = summary[calls]["reason"].as_str() {
+            reasons.push(format!(
+                "{reason} (first: {})",
+                summary[calls]["functions"][0].as_str().unwrap_or("?")
+            ));
+        }
+    }
     if let Some(reason) = summary["signature"]["header_partial"].as_str() {
-        reasons.push(format!("the header shows the prototype in part: {reason}"));
+        reasons.push(if reason.starts_with(OTHER_COUNT) {
+            format!("the header shows the prototype in part: {reason}")
+        } else {
+            reason.to_owned()
+        });
+    }
+    if let Some(reason) = summary["signature"]["result_partial"].as_str() {
+        reasons.push(reason.to_owned());
+    }
+    for shared in summary["names_shared"].as_array().into_iter().flatten() {
+        reasons.push(format!(
+            "`{}` names both a variable of this function and {} it uses",
+            shared["name"].as_str().unwrap_or("?"),
+            shared["also"].as_str().unwrap_or("something else"),
+        ));
     }
     if summary["signature"]["header_rewritten"] == false
         && let Some(reason) = summary["signature"]["withheld"].as_str()
@@ -1842,72 +3003,408 @@ pub fn partial_reason(summary: &Value) -> Option<String> {
 fn fields_reason(summary: &Value) -> Option<String> {
     let kept = &summary["fields_unresolved"];
     let count = kept["count"].as_u64().filter(|count| *count > 0)?;
-    let first = &kept["uses"][0];
+    // The other pages of the function say it too: its text is one.
+    let first = match kept["uses"].get(0) {
+        Some(first) => format!(
+            "first: {}: {}",
+            first["was"].as_str().unwrap_or("?"),
+            first["reason"].as_str().unwrap_or("unresolved")
+        ),
+        None => "none of them in the lines of this answer".to_owned(),
+    };
     Some(format!(
-        "{count} use{} of a struct pointer {} no member of exactly that offset and width and {} printed through a cast to the stored pointer type (first: {}: {})",
+        "{count} use{} of a struct pointer {} no member of exactly that offset and width and {} printed through a cast to the stored pointer type ({first})",
         if count == 1 { "" } else { "s" },
         if count == 1 { "has" } else { "have" },
         if count == 1 { "is" } else { "are" },
-        first["was"].as_str().unwrap_or("?"),
-        first["reason"].as_str().unwrap_or("unresolved"),
     ))
-}
-
-/// Whether the edits rewrite a variable declaration (the edits that must be
-/// shown together with every use of the variable).
-pub fn declaration_rewritten(applied: &Applied) -> bool {
-    applied
-        .edits
-        .iter()
-        .flatten()
-        .any(|edit| edit.kind == "declaration")
-}
-
-/// Whether the edits leave every line of the function within
-/// `answer_bytes`: the whole rewritten text must fit one answer before a
-/// declaration may change, so no page can show the declaration without a
-/// use of it.
-pub fn fits_answer(applied: &Applied, lines: &[SourceLine], answer_bytes: usize) -> bool {
-    let mut total = 0usize;
-    for (line, edits) in lines.iter().zip(&applied.edits) {
-        let mut removed = 0usize;
-        let mut added = 0usize;
-        for edit in edits {
-            removed = removed.saturating_add(edit.end - edit.start);
-            added = added.saturating_add(edit.text.len());
-        }
-        total = total
-            .saturating_add(line.text.len() + 1)
-            .saturating_sub(removed)
-            .saturating_add(added);
-    }
-    for line in lines.iter().skip(applied.edits.len()) {
-        total = total.saturating_add(line.text.len() + 1);
-    }
-    total <= answer_bytes
 }
 
 /// The reply's `types` object with the substitutions of the lines an
 /// answer keeps: a substitution on a line cut from the reply is not shown
 /// and is not listed.
-pub fn summary_kept(applied: &Applied, kept: usize) -> Value {
+pub fn summary_kept(applied: &Applied, lines: &[SourceLine], kept: usize) -> Value {
     let mut summary = applied.summary.clone();
+    let kept = kept.min(applied.edits.len());
+    let uses = applied
+        .uses
+        .partition_point(|kept_use| (kept_use.line as usize) < kept);
+    list_changes(
+        &mut summary,
+        lines,
+        &applied.edits[..kept],
+        &applied.uses[..uses],
+    );
+    summary
+}
+
+/// Put into a summary what it says of `lines` alone: the substitutions of
+/// their `edits`, one list per line, and the `uses` they keep.
+fn list_changes(
+    summary: &mut Value,
+    lines: &[SourceLine],
+    edits: &[Vec<LineEdit>],
+    uses: &[KeptUse],
+) {
     let mut substitutions = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut count = 0usize;
-    for edit in applied.edits.iter().take(kept).flatten() {
+    for edit in edits.iter().flatten() {
         count += 1;
-        if substitutions.len() < MAX_LISTED && seen.insert((edit.text.clone(), edit.was.clone())) {
-            substitutions.push(json!({
-                "shown": edit.text.clone(),
-                "was": edit.was.clone(),
-                "kind": edit.kind,
-            }));
+        if substitutions.len() < MAX_LISTED && seen.insert((&edit.text, &edit.was)) {
+            substitutions.push(json!({"shown": edit.text, "was": edit.was, "kind": edit.kind}));
         }
     }
     summary["substitution_count"] = json!(count);
     summary["substitutions"] = json!(substitutions);
-    summary
+    if let Some(fields) = summary.get_mut("fields_unresolved") {
+        let rows = uses.iter().take(MAX_LISTED).filter_map(|kept| {
+            let line = kept.line as usize;
+            Some(kept.row(lines.get(line)?, edits.get(line)?))
+        });
+        fields["uses"] = rows.collect();
+    }
+}
+
+/// The argument register of a parameter or the stack word 64-bit code gets it
+/// in, `Some(None)` for another one on the stack; None for one that is no
+/// integer or that follows one whose place is not known.
+type Place = Option<Option<&'static str>>;
+
+/// The words from the stack pointer at the entry on, as the pseudocode names
+/// them. A function that takes more keeps the names of its code.
+const STACK_PLACES: [&str; 33] = [
+    "stack_0", "stack_4", "stack_8", "stack_c", "stack_10", "stack_14", "stack_18", "stack_1c",
+    "stack_20", "stack_24", "stack_28", "stack_2c", "stack_30", "stack_34", "stack_38", "stack_3c",
+    "stack_40", "stack_44", "stack_48", "stack_4c", "stack_50", "stack_54", "stack_58", "stack_5c",
+    "stack_60", "stack_64", "stack_68", "stack_6c", "stack_70", "stack_74", "stack_78", "stack_7c",
+    "stack_80",
+];
+
+/// Those of 32-bit x86 code, above the return address.
+const STACK_WORDS: &[&str] = STACK_PLACES.split_at(1).1;
+
+/// Where 32-bit x86 code has one parameter of its prototype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodePlace {
+    /// The register or the first stack word, as the pseudocode names it;
+    /// empty when it is not known.
+    first: &'static str,
+    /// How many stack words it takes; 1 for a register.
+    words: usize,
+}
+
+impl CodePlace {
+    fn covers(&self, name: &str) -> bool {
+        if self.words <= 1 {
+            return !name.is_empty() && self.first == name;
+        }
+        let at = |name: &str| STACK_WORDS.iter().position(|word| *word == name);
+        at(self.first)
+            .zip(at(name))
+            .is_some_and(|(first, at)| (first..first + self.words).contains(&at))
+    }
+}
+
+/// What is known of the parameters 32-bit x86 code takes.
+#[derive(Debug, Clone, Default)]
+struct CodePlaces {
+    /// One for each parameter of the prototype; empty when they are not known.
+    places: Vec<CodePlace>,
+    /// They follow from the registers the code takes, not from the declared
+    /// convention ([`Context::code_places`]).
+    optimized: bool,
+    /// Why no register has the name of a parameter although the prototype is
+    /// shown: as it is declared, with this reason.
+    unsettled: Option<&'static str>,
+}
+
+/// Why a prototype cannot be matched: a result of a size that is not known.
+const UNSETTLED: &str = "neither it nor the debug information says whether its first register holds the address of its result or its first parameter";
+
+const OTHER_REGISTER: &str =
+    "the debug information has a parameter in another register than its prototype leads to";
+
+/// Whose prototype a function has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Declaration {
+    /// The debug data of this file describes the function.
+    DebugInfo,
+    /// Somebody declared it.
+    Declared,
+    /// Another tool's, a debug file of another build, or one that may only
+    /// have a name.
+    #[default]
+    Other,
+}
+
+/// Where the compiler keeps a parameter, `uint32_t local_14;` and
+/// `local_14 = rdi;`. The lines are left out of the text.
+#[derive(Debug, Clone)]
+struct Home {
+    register: String,
+    /// The index of the line that declares the slot.
+    declared: usize,
+    /// The index of the line that copies the register there.
+    copied: usize,
+}
+
+/// What an argument register holds at the entry of a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The parameter of this index, or a part of it.
+    Parameter(usize),
+    /// The address of the parameter of this index, which is a class.
+    Address(usize),
+    /// It depends on what is not known.
+    Unknown,
+}
+
+/// A core register of 32-bit ARM code with a word of a parameter `n` of eight
+/// bytes, or with a `float`.
+#[derive(Debug, Clone)]
+struct Word {
+    /// `(uint32_t)n`, `(uint32_t)(n >> 0x20)` or `zw_bits32(x)`.
+    shown: String,
+    /// In the lower word of a pair: how the text joins it with the other one,
+    /// from behind its own name, and what both are, `(uint64_t)n`.
+    whole: Option<(String, String)>,
+}
+
+/// What is known of how 32-bit ARM code gets its parameters.
+#[derive(Debug, Clone, Default)]
+struct ArmCode {
+    /// Whether the file says that floating-point parameters have registers of
+    /// their own ([`store::hard_float_of`]).
+    file: Option<bool>,
+    /// The same for this function; None where neither its text nor the file
+    /// tells.
+    hard: Option<bool>,
+    /// Whether the unit is C, by its debug information: every class is passed
+    /// by value. None for a prototype somebody declared, which is C as well,
+    /// but can name a class of a C++ file ([`Context::by_value`]).
+    c: Option<bool>,
+    /// What each argument register holds; None where that is not known.
+    held: Option<BTreeMap<String, Held>>,
+    /// The core registers with a word of a number, and how the text says it.
+    words: BTreeMap<String, Word>,
+    /// Why some of the parameters are not named.
+    reason: Option<String>,
+}
+
+/// How AAPCS32 passes a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArmValue {
+    words: usize,
+    /// It begins at an even register.
+    even: bool,
+    /// The words of each of its floating-point values, up to four equal ones
+    /// and nothing else: those have registers of their own with hard float.
+    float: Option<usize>,
+}
+
+/// Whether the text has the names of the ARM printer, `arm_r0`. Earlier
+/// versions printed `r0`.
+fn spells_native_arm(abi: &Abi, matched_apart: bool, lines: &[SourceLine]) -> bool {
+    *abi == Abi::AAPCS32
+        && !matched_apart
+        && lines.iter().any(|line| {
+            line.tokens.iter().any(|token| {
+                matches!(token.kind, TokenKind::Param | TokenKind::Global)
+                    && token_text(&line.text, token).is_some_and(|name| name.starts_with("arm_"))
+            })
+        })
+}
+
+/// How the reason of a header begins that has only some of the parameters.
+const OTHER_COUNT: &str = "the applied prototype has ";
+
+/// Why the header stays that of the code where nothing else says it.
+const HEADER_KEPT: &str = "the applied prototype does not have the parameters the code uses, so the header keeps the code's";
+
+/// Said once in the answer when [`CodePlaces::optimized`].
+const OPTIMIZED_PLACES: &str = "inferred: the code takes ecx or edx as an argument, which its declared calling convention does not use; its parameters are matched as Microsoft's optimizer passes them, the first two of one word in ecx and edx and the others on the stack";
+
+/// The prototype as the code receives it.
+#[derive(Debug, Default)]
+struct Received {
+    signature: Signature,
+    places: Vec<Place>,
+    code: CodePlaces,
+    /// The prototype has no parameter, and its result may have an address,
+    /// which the signature then does not have.
+    maybe_address: bool,
+}
+
+/// The core registers AAPCS32 passes arguments in.
+fn arm_core() -> &'static [&'static str] {
+    crate::decompile::calls::argument_registers(crate::ir::CallConvention::Aapcs32)
+}
+
+/// Whether AAPCS32 passes arguments in `name`, with hard or soft float.
+fn arm_argument(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("arm_") else {
+        return false;
+    };
+    let end = match name.as_bytes().first() {
+        Some(b'r' | b'q') => 4,
+        Some(b'd') => 8,
+        Some(b's') => 16,
+        _ => return false,
+    };
+    name[1..].parse().is_ok_and(|number: u8| number < end)
+}
+
+/// How many of `names`, the parameters of a header of 32-bit x86 code, are
+/// arguments. Behind them stand the registers that the function reads beside
+/// its arguments: `f(uint32_t stack_4, uint32_t ecx, uint32_t ebx)` has one.
+fn x86_arguments(names: &[&str]) -> usize {
+    let word = |name: &&str| name.starts_with("stack_");
+    let words = names.iter().any(word);
+    let mut numbered = names.iter().enumerate();
+    let beside = numbered.position(|(index, name)| {
+        let register = match *name {
+            "ecx" => index == 0,
+            // The code may not read the first one.
+            "edx" => index == 1 && names[0] == "ecx" || index == 0 && words,
+            _ => false,
+        };
+        // With a stack word behind it, or as the only ones there are.
+        !(word(name) || register && (!words || names[index..].iter().any(word)))
+    });
+    beside.unwrap_or(names.len())
+}
+
+/// The register or stack word of 32-bit x86 code a debug file states for a
+/// parameter at the entry: ebp + 8, behind a saved ebp, is the first word, as
+/// is the canonical frame address. None for a place in the frame.
+fn stated_place(location: &Value) -> Option<&'static str> {
+    if let Some(register) = location["entry_register"].as_str() {
+        return Some(match register {
+            "eax" | "ax" | "al" => "eax",
+            "ecx" | "cx" | "cl" => "ecx",
+            "edx" | "dx" | "dl" => "edx",
+            _ => "another register",
+        });
+    }
+    let first = match location["base"].as_str()? {
+        "ebp" => 8,
+        "cfa" => 0,
+        _ => return None,
+    };
+    let at = usize::try_from(location["offset"].as_i64()?.checked_sub(first)?).ok()?;
+    let word = (at % 4 == 0).then(|| STACK_WORDS.get(at / 4)).flatten();
+    Some(word.copied().unwrap_or("another word"))
+}
+
+/// Why the header of a Rust function shows its parameters by register.
+const RUST_PLACES: &str = "Rust states no calling convention, so only the parameters whose register the debug information states, or every convention agrees on, have their names";
+
+/// Why a Go function keeps the header of its code.
+const GO_PLACES: &str = "Go passes parameters in its own way: the debug information does not state one register or stack word for each of this function, or the text uses another register";
+
+/// The same for a function whose debug information does not fit the
+/// convention.
+const STATED_PLACES: &str = "the compiler does not pass this function what its prototype says, or not in its order; only the parameters whose register the debug information states have their names";
+
+/// Why the names of a function are not given in the order of its prototype.
+const REORDERED: &str = "the debug information lists its parameters in another order than its declaration and does not state the register of each";
+
+/// Why a register has no name in a function that does not get every parameter
+/// of its prototype.
+const KNOWN_VALUES: &str = "the debug information says that the compiler does not pass every parameter of the prototype, and does not state what this is";
+
+/// What the answer says of the copy of a function that gets fewer parameters.
+fn left_out_note(names: &[String]) -> String {
+    let names: Vec<_> = names
+        .iter()
+        .map(|name| crate::ident::display(name))
+        .collect();
+    format!(
+        "the debug information says that the compiler does not pass {} to this copy of the function",
+        names.join(", ")
+    )
+}
+
+/// The parameter a caller passes for a result returned through memory: the
+/// address it goes to. No declaration states it.
+const RESULT_ADDRESS: &str = "__return_storage_ptr__";
+/// Where AAPCS64 has it.
+const RESULT_REGISTER: &str = crate::decompile::result_addresses::REGISTER;
+
+/// Whether a qualified C++ name is that of a constructor (`Box::Box`,
+/// `Box<ns::T>::Box`).
+fn names_constructor(name: &str) -> bool {
+    let mut depth = 0u32;
+    let plain: String = name
+        .chars()
+        .filter(|&c| {
+            depth += u32::from(c == '<');
+            let outside = depth == 0;
+            depth = depth.saturating_sub(u32::from(c == '>'));
+            outside
+        })
+        .collect();
+    let mut parts = plain.rsplit("::");
+    let leaf = parts.next().unwrap_or_default();
+    !leaf.is_empty() && parts.next() == Some(leaf)
+}
+
+fn number_type(bits: u32) -> &'static str {
+    if bits == 32 { "float" } else { "double" }
+}
+
+/// Whether the name says that the compiler made the function from another
+/// one, with parameters of its own.
+fn changes_parameters(name: &str) -> bool {
+    name.split(['.', '_'])
+        .any(|part| matches!(part, "constprop" | "isra" | "part" | "cold" | "specialized"))
+}
+
+/// Whether the name is one GCC gives a copy that takes a part of what the
+/// original takes: without a constant, or only the end of the body.
+fn reduces_parameters(name: &str) -> bool {
+    name.split(['.', '_'])
+        .any(|part| matches!(part, "constprop" | "isra" | "part"))
+}
+
+/// Whether the text calls a function by the name of its declaration. Debug
+/// information gives the copy of a function the name of the original, and only
+/// a symbol, as `f.isra.0`, says that it is one.
+fn own_symbol(value: &Value, name: &str) -> bool {
+    ["name", "linkage_name"]
+        .iter()
+        .any(|key| value[key].as_str() == Some(name))
+}
+
+/// Whether a linkage name is one of rustc. Names of its newer scheme are
+/// not decoded: the path is followed to its crate or to an implementation,
+/// which `_RTC_CheckStackVars` and `_RC4_set_key` do not have.
+fn names_rust(linkage: &str) -> bool {
+    if let Some(name) = linkage.strip_prefix("_R") {
+        let mut path = name.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !path.starts_with(['N', 'I']) {
+            return false;
+        }
+        loop {
+            path = match path.as_bytes() {
+                [b'N', b'a'..=b'z' | b'C' | b'K' | b'S', ..] => &path[2..],
+                [b'I', ..] => &path[1..],
+                [b'M' | b'X' | b'Y', ..] => return true,
+                [b'C', ..] => {
+                    let name = path[1..]
+                        .strip_prefix('s')
+                        .and_then(|rest| rest.split_once('_'));
+                    let name = name.map_or(&path[1..], |(_, name)| name);
+                    return name.starts_with(|c: char| c.is_ascii_digit());
+                }
+                _ => return false,
+            };
+        }
+    }
+    linkage.starts_with("_ZN")
+        && linkage.contains("17h")
+        && crate::symbols::demangle(linkage).is_some_and(|(_, scheme)| scheme == "rust_legacy")
 }
 
 /// Integer, pointer or enum: passed in an integer argument register.
@@ -1916,7 +3413,9 @@ fn integer_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> b
         return false;
     }
     match ty {
-        Ty::Base { encoding, size, .. } => *encoding != Encoding::Float && *size <= 8,
+        Ty::Base { encoding, size, .. } => {
+            !matches!(encoding, Encoding::Float | Encoding::Other) && *size <= 8
+        }
         Ty::Pointer { .. } => true,
         Ty::Qualified { ty, .. } => integer_class(ty, abi, resolver, depth + 1),
         Ty::Named {
@@ -1940,33 +3439,29 @@ impl Context<'_> {
     /// to point to when it defines that field there, else from the name
     /// when every definition gives it one width. None when neither tells.
     fn inferred_field_width(&self, ident: &str, name: &str) -> Option<u64> {
-        let declared = self
-            .struct_pointees
-            .get(ident)
-            .and_then(Option::as_deref)
-            .and_then(|structure| self.struct_fields.by_struct.get(structure))
-            .and_then(|fields| fields.get(name).copied());
-        match declared {
-            Some(width) => width,
-            None => self.struct_fields.by_name.get(name).copied().flatten(),
-        }
+        let stored = self.declarations();
+        let structure = stored.name(ident).and_then(|ty| self.pointee(ty));
+        let declared = structure
+            .as_ref()
+            .and_then(|structure| stored.field(stored::tag(structure)?, name));
+        self.size_of(declared.or_else(|| stored.any_field(name))?)
     }
 
-    /// A reason the stored text's field accesses through the signature's
-    /// parameter registers do not fit the signature's pointee types. None
-    /// when every `param->field_<hex>` is a member of exactly that width at
-    /// that byte offset in the parameter's type.
-    fn signature_body_conflict(
+    /// The parameter registers through which the stored text reads a field
+    /// that does not fit the signature's pointee type, in the order of the
+    /// text, each with the first reason. None for a parameter when every
+    /// `param->field_<hex>` is a member of exactly that width at that byte
+    /// offset in its type.
+    fn signature_body_conflicts(
         &mut self,
         params: &[(String, Ty)],
         lines: &[SourceLine],
-    ) -> Option<String> {
+    ) -> Vec<(String, String)> {
         let used_types = self.used_types.clone();
         let cut = self.member_lookups_cut;
-        let mut conflict = None;
-        'lines: for line in lines {
-            let mut tokens: Vec<_> = line.tokens.iter().collect();
-            tokens.sort_by_key(|token| token.start);
+        let mut conflicts: Vec<(String, String)> = Vec::new();
+        for line in lines {
+            let tokens = in_order(line);
             for (index, token) in tokens.iter().enumerate() {
                 if token.kind != TokenKind::Param {
                     continue;
@@ -1979,6 +3474,10 @@ impl Context<'_> {
                 let Some((_, ty)) = params.iter().find(|(register, _)| register == ident) else {
                     continue;
                 };
+                if conflicts.iter().any(|(register, _)| register == ident) {
+                    continue;
+                }
+                let mut conflict = |reason| conflicts.push((ident.to_owned(), reason));
                 let Some(arrow) = tokens.get(index + 1) else {
                     continue;
                 };
@@ -1991,16 +3490,16 @@ impl Context<'_> {
                     continue;
                 }
                 let Some(field) = tokens.get(index + 2) else {
-                    conflict = Some(format!(
+                    conflict(format!(
                         "the text reads a field through {ident}, which the prototype does not prove"
                     ));
-                    break 'lines;
+                    continue;
                 };
                 if field.kind != TokenKind::Field || field.start as usize != arrow_end {
-                    conflict = Some(format!(
+                    conflict(format!(
                         "the text reads a field through {ident}, which the prototype does not prove"
                     ));
-                    break 'lines;
+                    continue;
                 }
                 let field_start = field.start as usize;
                 let field_end = field_start + usize::from(field.len);
@@ -2011,103 +3510,1684 @@ impl Context<'_> {
                     .strip_prefix("field_")
                     .and_then(|hex| i64::from_str_radix(hex, 16).ok())
                 else {
-                    conflict = Some(format!(
+                    conflict(format!(
                         "the text names the field {field_name} through {ident}, and its layout is not known here"
                     ));
-                    break 'lines;
+                    continue;
                 };
                 let Some(size) = self.inferred_field_width(ident, field_name) else {
-                    conflict = Some(format!(
+                    conflict(format!(
                         "the text reads {field_name} through {ident}, and its width is not known here"
                     ));
-                    break 'lines;
+                    continue;
                 };
                 let pointee = match self.strip(ty) {
                     Ty::Pointer { to, .. } => *to,
                     _ => {
-                        conflict = Some(format!(
+                        conflict(format!(
                             "the text reads a field through {ident}, which the prototype does not make a pointer"
                         ));
-                        break 'lines;
+                        continue;
                     }
                 };
                 if self.field_member("p", &pointee, offset, size).is_none() {
-                    conflict = Some(format!(
+                    conflict(format!(
                         "the text reads {field_name} at byte 0x{offset:x} through {ident}, which the prototype's type does not have there"
                     ));
-                    break 'lines;
                 }
             }
         }
-        if conflict.is_some() {
-            self.used_types = used_types;
-            self.member_lookups_cut = cut;
-        }
-        conflict
+        // The text says which types it uses.
+        self.used_types = used_types;
+        self.member_lookups_cut = cut;
+        conflicts
     }
 
-    /// The stored signature when the text can show it, or the signature and
-    /// the reason its field accesses do not fit it.
+    /// The parameters that the text reads in a way their type does not have,
+    /// by the register they are in, or why one of them may be in another
+    /// place. `rows` are those of the stored prototype; `trusted` says that
+    /// they are of this very file.
+    fn read_otherwise(
+        &mut self,
+        params: &[(String, Ty)],
+        places: &[Place],
+        lines: &[SourceLine],
+        rows: &[Value],
+        trusted: bool,
+    ) -> Result<BTreeMap<String, TextTyped>, String> {
+        let typed = self.named(params, places);
+        let mut found = BTreeMap::new();
+        for (register, reason) in self.signature_body_conflicts(&typed, lines) {
+            let at = params.iter().zip(places).find_map(|((name, ty), place)| {
+                let place = (*place)??;
+                (self.spelled(place)? == register).then_some((name, ty, place))
+            });
+            let Some((name, ty, place)) = at else {
+                return Err(reason);
+            };
+            let stated = trusted
+                && rows.iter().any(|row| {
+                    row["name"].as_str() == Some(name.as_str())
+                        && self.entry_register(&row["location"]) == Some(place)
+                });
+            if !self.only_type_in_doubt(ty, stated) {
+                return Err(reason);
+            }
+            let open = stated && !name.is_empty() && self.says_nothing(ty);
+            let cast = if stated && !name.is_empty() {
+                self.cast_for_fields(&register, ty, lines)
+            } else {
+                None
+            };
+            let name = if name.is_empty() { &register } else { name };
+            let kept = TextTyped {
+                name: crate::ident::display(name).into_owned(),
+                reason,
+                unread: false,
+                open: open.then(|| c::render(&safe_ty(ty), "")),
+                undescribed: None,
+                cast,
+            };
+            found.insert(register, kept);
+        }
+        Ok(found)
+    }
+
+    /// The type the text gives a parameter of the declared type `ty`, if a
+    /// cast to it at the fields that `ty` does not have leaves nothing open:
+    /// the text uses other fields that `ty` has, and does no more with the
+    /// pointer itself than hand it on or compare it.
+    fn cast_for_fields(&mut self, register: &str, ty: &Ty, lines: &[SourceLine]) -> Option<String> {
+        let pointee = self.aggregate_pointer(ty)?;
+        self.size_of(&pointee)?;
+        let read = StoredText(self).name(register)?;
+        stored::tag(&self.pointee(&read)?)?;
+        let used_types = self.used_types.clone();
+        let cut = self.member_lookups_cut;
+        let mut fits = Some(false);
+        'text: for line in lines {
+            if self.is_header(line) {
+                continue;
+            }
+            let tokens = in_order(line);
+            for (index, token) in tokens.iter().enumerate() {
+                if token.kind != TokenKind::Param || token_text(&line.text, token) != Some(register)
+                {
+                    continue;
+                }
+                let start = token.start as usize;
+                let end = start + usize::from(token.len);
+                if !line.text[end..].starts_with("->") {
+                    if !handed_on_or_compared(&line.text, start, end) {
+                        fits = None;
+                        break 'text;
+                    }
+                    continue;
+                }
+                let name = tokens
+                    .get(index + 2)
+                    .filter(|field| {
+                        field.kind == TokenKind::Field && field.start as usize == end + 2
+                    })
+                    .and_then(|field| token_text(&line.text, field));
+                let offset = name
+                    .and_then(|name| name.strip_prefix("field_"))
+                    .and_then(|hex| i64::from_str_radix(hex, 16).ok());
+                let size = name.and_then(|name| self.inferred_field_width(register, name));
+                let (Some(offset), Some(size)) = (offset, size) else {
+                    fits = None;
+                    break 'text;
+                };
+                if self.field_member("p", &pointee, offset, size).is_some() {
+                    fits = Some(true);
+                }
+            }
+        }
+        self.used_types = used_types;
+        self.member_lookups_cut = cut;
+        fits?.then(|| c::render(&read, ""))
+    }
+
+    /// Whether `ty` is a pointer that is declared without a word about what it
+    /// points to: `void *`, or one to a structure that is only declared. Not
+    /// one whose definition is missing here.
+    fn says_nothing(&self, ty: &Ty) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return false;
+        };
+        match self.strip(&to) {
+            Ty::Void => true,
+            Ty::Named { kind, name } => self
+                .resolvers
+                .lookup(kind, &name)
+                .is_some_and(|def| def.declaration_only),
+            _ => false,
+        }
+    }
+
+    /// The pointers among the parameters whose types say nothing about what
+    /// they point to, by the register or stack word of the text, with the
+    /// class such a type names and nothing describes. Only where the place of
+    /// the parameter is certain: `rows`, those of the debug file, state it,
+    /// the convention of 64-bit Windows has it by position, or the words of
+    /// 32-bit x86 code leave one way.
+    fn silent_pointers(
+        &self,
+        received: &Received,
+        rows: &[Value],
+        public: bool,
+    ) -> BTreeMap<String, Option<String>> {
+        let matched = !received.code.places.is_empty() || public && self.abi.name == "win64";
+        let mut found = BTreeMap::new();
+        for ((name, ty), place) in received.signature.params.iter().zip(&received.places) {
+            let Some(place) = place.flatten() else {
+                continue;
+            };
+            let Ty::Pointer { to, .. } = self.strip(ty) else {
+                continue;
+            };
+            let class = match self.strip(&to) {
+                Ty::Void => None,
+                Ty::Named { kind, name } => match self.resolvers.lookup(kind, &name) {
+                    // One whose definition is only missing here is another
+                    // matter.
+                    None if !public => continue,
+                    Some(def) if !def.declaration_only => continue,
+                    _ => Some(c::render(&safe_ty(&self.strip(&to)), "")),
+                },
+                _ => continue,
+            };
+            let stated = |row: &Value| {
+                row["name"].as_str() == Some(name.as_str())
+                    && self.entry_register(&row["location"]) == Some(place)
+            };
+            if (matched || !name.is_empty() && rows.iter().any(stated))
+                && let Some(register) = self.spelled(place)
+            {
+                found.insert(register.to_owned(), class);
+            }
+        }
+        found
+    }
+
+    /// Whether the uses of the parameter `ident`, one of
+    /// [`Context::silent_pointers`], leave nothing open but the type of its
+    /// target: `kept`, those printed through a cast, read or store a value at
+    /// a known place, and in all others it is compared, or handed on to a
+    /// function that is not declared with another type.
+    fn only_target_unknown(
+        &self,
+        ident: &str,
+        kept: &[KeptUse],
+        lines: &[SourceLine],
+        sorted: &[Vec<&crate::decompile::tokens::Token>],
+        occurrences: &[(usize, usize)],
+    ) -> bool {
+        let Some(var) = self.vars.get(ident).filter(|var| !var.applied) else {
+            return false;
+        };
+        let reads = |one: &KeptUse| matches!(one.reason, KeptReason::NoStructure);
+        if kept.is_empty() || !self.silent.contains_key(ident) || !kept.iter().all(reads) {
+            return false;
+        }
+        occurrences.iter().all(|&(index, token)| {
+            let line = &lines[index];
+            let start = sorted[index][token].start as usize;
+            let cast = |one: &KeptUse| one.line as usize == index && one.at as usize == start;
+            self.is_header(line)
+                || kept.iter().any(cast)
+                || handed_on_or_compared(&line.text, start, start + ident.len())
+                    && !self.handed_to_another_type(line, start, &var.ty)
+        })
+    }
+
+    /// Whether the pointer at `start`, of the type `ty`, is an argument of a
+    /// function whose declaration has another type there, or none that is
+    /// certain. A function that takes a `void *` takes every pointer.
+    fn handed_to_another_type(&self, line: &SourceLine, start: usize, ty: &Ty) -> bool {
+        let Some((open, index)) = argument_of(&line.text, start) else {
+            return false;
+        };
+        let called = line.tokens.iter().find(|token| {
+            token.kind == TokenKind::Function
+                && token.start as usize + usize::from(token.len) == open
+        });
+        let Some(EntityRef::Address { address }) = called.and_then(|token| token.entity) else {
+            return false;
+        };
+        let key = annotations::address_key(address);
+        let Some(entry) = self.set.get(store::SIGNATURE, &key) else {
+            return false;
+        };
+        let value = store::unpack(&entry.value);
+        if value["name_only"] == true {
+            return false;
+        }
+        let taken = if self.abi.pointer_size == 8 {
+            StoredText(self).argument(&line.text[..open], index)
+        } else {
+            let declared = store::signature_from_json(&value).ok();
+            let received =
+                declared.and_then(|declared| self.receive(&value, &declared, &[], None).ok());
+            received.and_then(|received| Some(received.signature.params.get(index)?.1.clone()))
+        };
+        let target = |ty: &Ty| match self.strip(ty) {
+            Ty::Pointer { to, .. } => Some(self.strip(&to)),
+            _ => None,
+        };
+        let taken = taken.as_ref().and_then(target);
+        taken != Some(Ty::Void) && taken != target(ty)
+    }
+
+    /// What the answer says of a parameter whose declared type says nothing
+    /// about its target, once for all reads through it.
+    fn silent_note(&self, register: &str) -> Option<String> {
+        let name = self.display(register);
+        let declared = c::render(&safe_ty(&self.vars.get(register)?.ty), "");
+        let why = match self.silent.get(register)? {
+            Some(class) => format!("; the debug information does not describe `{class}`"),
+            None => ", which does not say what it points to".to_owned(),
+        };
+        Some(format!(
+            "inferred: {name} is declared `{declared}`{why}, so each read or write through it has a cast to the pointer type the code gives it"
+        ))
+    }
+
+    /// A decorated name has the names of the types and no definition: such a
+    /// pointer says nothing about what it points to. The convention of 64-bit
+    /// Windows gives each parameter the register of its position.
+    fn open_undefined(
+        &self,
+        kept: &mut BTreeMap<String, TextTyped>,
+        params: &[(String, Ty)],
+        places: &[Place],
+    ) {
+        for ((_, ty), place) in params.iter().zip(places) {
+            let Some(kept) = place
+                .flatten()
+                .and_then(|register| self.spelled(register))
+                .and_then(|register| kept.get_mut(register))
+            else {
+                continue;
+            };
+            let Ty::Pointer { to, .. } = self.strip(ty) else {
+                continue;
+            };
+            if let Ty::Named { kind, name } = self.strip(&to)
+                && self.resolvers.lookup(kind, &name).is_none()
+            {
+                kept.open = Some(c::render(&safe_ty(ty), ""));
+                kept.undescribed = Some(c::render(&safe_ty(&self.strip(&to)), ""));
+            }
+        }
+    }
+
+    /// Whether a parameter that the text reads in a way `ty` does not have is
+    /// still that parameter, and only its type is in doubt. The debug
+    /// information of this very file has to state that the parameter is in
+    /// its register at the entry (`stated`), or the type says nothing about
+    /// what it points to. Where the register was only counted, such a read
+    /// may as well mean that it holds another parameter. A type that is no
+    /// pointer is not what the text reads.
+    fn only_type_in_doubt(&self, ty: &Ty, stated: bool) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return false;
+        };
+        stated
+            || match self.strip(&to) {
+                Ty::Void | Ty::Unknown { .. } => true,
+                Ty::Named { kind, name } => self
+                    .resolvers
+                    .lookup(kind, &name)
+                    .is_none_or(|def| def.declaration_only),
+                _ => false,
+            }
+    }
+
+    /// Where the convention has each parameter.
+    fn registers_of(&self, signature: &Signature) -> Vec<Place> {
+        let params = &signature.params;
+        let registers = store::argument_registers(&self.abi);
+        if self.abi == Abi::AAPCS32 {
+            let held = self.arm_registers(signature, self.arm.hard);
+            let core = arm_core();
+            let open = held.values().any(|holds| *holds == Held::Unknown);
+            return (0..params.len())
+                .map(|index| {
+                    let holds =
+                        |slot: &usize| held.get(core[*slot]) == Some(&Held::Parameter(index));
+                    let mut slots = (0..core.len()).filter(holds);
+                    let word = self.arm_word(&params[index].1);
+                    match (slots.next(), slots.next()) {
+                        (Some(slot), None) if word => Some(Some(registers[slot])),
+                        (None, _) if word && !open => Some(None),
+                        _ => None,
+                    }
+                })
+                .collect();
+        }
+        let positional = self.abi.name == "win64";
+        let words = self.stack_words(signature);
+        let mut next = 0;
+        let mut known = true;
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, (_, ty))| {
+                if known && integer_class(ty, &self.abi, &self.resolvers, 0) {
+                    let slot = if positional { index } else { next };
+                    next += 1;
+                    return Some(registers.get(slot).copied().or(words[index]));
+                }
+                // Behind a struct passed by value the positions are unknown.
+                let floating = matches!(
+                    self.strip(ty),
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        ..
+                    }
+                );
+                known &= positional || floating;
+                None
+            })
+            .collect()
+    }
+
+    /// The offset of the first parameter on the stack from the stack pointer
+    /// at the entry of 64-bit code, without the room Windows leaves for the
+    /// registers.
+    fn first_on_stack(&self) -> Option<usize> {
+        match self.abi.name {
+            "sysv-x86_64" | "win64" => Some(8),
+            "aapcs64" => Some(0),
+            _ => None,
+        }
+    }
+
+    /// The word of each integer or pointer 64-bit code gets on the stack, as
+    /// the text names it. None for the others, and for all behind one whose
+    /// type does not say how it is passed.
+    fn stack_words(&self, signature: &Signature) -> Vec<Option<&'static str>> {
+        let mut words = vec![None; signature.params.len()];
+        let Some(first) = self.first_on_stack() else {
+            return words;
+        };
+        let registers = store::argument_registers(&self.abi).len();
+        let integer = |ty: &Ty| integer_class(ty, &self.abi, &self.resolvers, 0);
+        let word = |place: usize| STACK_PLACES.get((first + 8 * place) / 4).copied();
+        if self.abi.name == "win64" {
+            // Each has one place, whatever it is.
+            for (index, (_, ty)) in signature.params.iter().enumerate().skip(registers) {
+                words[index] = word(index).filter(|_| integer(ty));
+            }
+            return words;
+        }
+        const VECTORS: usize = 8;
+        let (mut integers, mut floats, mut place) = (0, 0, 0);
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let float = matches!(
+                self.strip(ty),
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    size: ..=8,
+                    ..
+                }
+            );
+            let (used, of) = match integer(ty) {
+                true => (&mut integers, registers),
+                false if float => (&mut floats, VECTORS),
+                false => break,
+            };
+            if *used < of {
+                *used += 1;
+                continue;
+            }
+            words[index] = word(place).filter(|_| !float);
+            place += 1;
+        }
+        words
+    }
+
+    /// The register `saved` of a stored prototype as the text spells it.
+    fn spelled(&self, saved: &'static str) -> Option<&'static str> {
+        let registers = store::argument_registers(&self.abi);
+        match registers.iter().position(|name| *name == saved) {
+            Some(slot) => self.registers.get(slot).copied(),
+            None => Some(saved),
+        }
+    }
+
+    /// The parameters with a register, by the name the text has for it.
+    fn named(&self, params: &[(String, Ty)], places: &[Place]) -> Vec<(String, Ty)> {
+        let params = params.iter().zip(places);
+        params
+            .filter_map(|((_, ty), place)| Some((self.spelled((*place)??)?.to_owned(), ty.clone())))
+            .collect()
+    }
+
+    /// Where the address of the result can stand among the parameters; None
+    /// for a result that comes back in registers. `member` says whether the
+    /// function has `this`, None that a parameter of this name may be it;
+    /// `cpp` that the size of a class alone does not decide, `itanium` that
+    /// the names are not MSVC's.
+    #[inline(never)]
+    fn result_places(
+        &self,
+        declared: &Signature,
+        member: Option<bool>,
+        cpp: bool,
+        itanium: bool,
+    ) -> Vec<Option<usize>> {
+        let ret = self.strip(&declared.ret());
+        if self.abi == Abi::AAPCS32 {
+            return self.arm_result_places(declared, &ret);
+        }
+        let windows = self.abi.name.starts_with("win");
+        let system_v = self.abi.name == "sysv-x86_64";
+        let size = self.size_of(&ret);
+        let class = self.aggregate(&ret);
+        let passed = class.as_ref().and_then(|class| class.passed);
+        let undecided = match &ret {
+            _ if passed == Some(Passed::Vector) => true,
+            Ty::Named {
+                kind: DefKind::Struct,
+                ..
+            } => false,
+            // The vector types of the Microsoft headers are unions.
+            Ty::Named {
+                kind: DefKind::Union,
+                name,
+            } => windows && name.starts_with("__m"),
+            Ty::Unknown { .. } if windows => true,
+            // A vector, or a type without a description.
+            Ty::Array { .. } | Ty::Unknown { .. } if system_v => !matches!(size, Some(0..=16)),
+            _ => return vec![None],
+        };
+        // The Microsoft C++ convention returns every class of a member
+        // function that is not static through memory, whatever its size, and
+        // passes `this` before the address; the others after it.
+        let member_class = windows && !itanium && member == Some(true);
+        let by_address = member_class
+            || passed == Some(Passed::Reference)
+            || system_v
+                && matches!(size, Some(..=16))
+                && class.as_ref().is_some_and(|class| self.in_memory(class));
+        // C, and imports before 0.2.5, do not say how a class is passed.
+        let open = passed == Some(Passed::Unknown) || cpp && class.is_some() && passed.is_none();
+        let (direct, memory) = match (self.abi.name, size) {
+            // The address is in x8, before every argument.
+            ("aapcs64" | "apple-arm64", _) => (true, false),
+            _ if undecided => (true, true),
+            _ if by_address => (false, true),
+            ("win64-arm64", _)
+            | ("win64" | "win32-x86", Some(1 | 2 | 4 | 8))
+            | ("sysv-x86_64", Some(0..=16)) => (true, open),
+            ("win64" | "win32-x86" | "sysv-x86_64", None) => (true, true),
+            _ => (false, true),
+        };
+        let mut places = Vec::new();
+        if direct {
+            places.push(None);
+        }
+        if memory {
+            match member {
+                _ if itanium => places.push(Some(0)),
+                Some(member) => places.push(Some(usize::from(member))),
+                None => places.extend([Some(0), Some(1)]),
+            }
+        }
+        places
+    }
+
+    /// What the code says about the address of a class result where the type
+    /// leaves it open (Win64): that the first register has it, when every
+    /// return hands that register back as it came and the code reads the one
+    /// behind the declared parameters, which no caller sets otherwise; that
+    /// there is none, when a return hands back a constant or what it loads
+    /// from memory outside the frame. None when it says neither.
+    #[inline(never)]
+    fn result_in_code(&self, lines: &[SourceLine], declared: &Signature) -> Option<bool> {
+        if self.abi.name != "win64" || declared.variadic {
+            return None;
+        }
+        let (at, names) = self.own_parameters(lines, false)?;
+        let registers = store::argument_registers(&self.abi);
+        let (first, count) = (*registers.first()?, declared.params.len());
+        let behind = [
+            registers.get(count).map_or_else(
+                || format!("stack_{:x}", 0x28 + 8 * (count - registers.len())),
+                |name| (*name).to_owned(),
+            ),
+            format!("xmm{count}"),
+        ];
+        let is_behind = |name: &str| behind.iter().any(|behind| behind == name);
+        let mut read = false;
+        let mut returns = Vec::new();
+        // The exception routines behind the body return for themselves.
+        for line in lines[at + 1..].iter().take_while(|line| line.text != "}") {
+            for token in &line.tokens {
+                let (Some(name), start) = (token_text(&line.text, token), token.start as usize)
+                else {
+                    continue;
+                };
+                let behind = &line.text[start + usize::from(token.len)..];
+                match token.kind {
+                    // A guessed argument may be what the caller left there.
+                    TokenKind::Param if is_behind(name) => {
+                        read |= names.contains(&name) && !line.text.contains("inferred */");
+                    }
+                    TokenKind::Param if name == first => {
+                        let next = behind.trim_start();
+                        // `*rcx = 0;` and `*(T*)rcx = 0;` write what it
+                        // points to.
+                        let through =
+                            line.text[..start].ends_with('*') || line.text[..start].ends_with("*)");
+                        let written = next.starts_with("++")
+                            || next.starts_with("--")
+                            || !through && next.starts_with('=') && !next.starts_with("==")
+                            || !through
+                                && next.split_once('=').is_some_and(|(operator, _)| {
+                                    matches!(
+                                        operator,
+                                        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+                                    )
+                                });
+                        if written || line.text[..start].ends_with(['&', '+', '-']) {
+                            return None;
+                        }
+                    }
+                    TokenKind::Keyword if name == "return" => {
+                        returns.push(behind.split(';').next().unwrap_or_default().trim());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if returns.iter().any(|value| is_no_address(value)) {
+            return Some(false);
+        }
+        let handed_back = |value: &&str| {
+            let cast = value
+                .strip_prefix('(')
+                .and_then(|rest| rest.split_once(')'));
+            cast.map_or(*value, |(_, rest)| rest) == first
+        };
+        (read && !returns.is_empty() && returns.iter().all(handed_back)).then_some(true)
+    }
+
+    /// Whether System V has the class in memory, however small it is: a
+    /// member is not at a multiple of its alignment, or a `long double`
+    /// shares its place with something else.
+    fn in_memory(&self, class: &TypeDef) -> bool {
+        let mut pending = vec![(class.clone(), 0)];
+        let mut left = 256;
+        let (mut x87, mut others) = (false, false);
+        while let Some((class, base)) = pending.pop() {
+            for field in class.fields.iter().filter(|field| field.bits.is_none()) {
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                let at = field.offset.saturating_add(base);
+                if let Some(inner) = self.aggregate(&field.ty) {
+                    pending.push((inner, at));
+                    continue;
+                }
+                let long =
+                    matches!(self.strip(&field.ty), Ty::Base { name, .. } if name == "long double");
+                x87 |= long;
+                others |= !long;
+                if let Some((_, align)) = layout::size_align(&field.ty, &self.abi, &self.resolvers)
+                    && align > 0
+                    && at % u64::from(align) != 0
+                {
+                    return true;
+                }
+            }
+        }
+        x87 && others
+    }
+
+    /// Whether the debug file of an entry was read by this version.
+    fn read_by_this_version(&self, value: &Value) -> bool {
+        value["debug_file"].as_str().is_some_and(|file| {
+            let mut files = self.set.prefixed(store::DEBUG_FILE, file);
+            files.any(|(_, entry)| entry.value["reader"] == super::debug::READER)
+        })
+    }
+
+    /// Whether a PDB states the entry. A Windows file built with MinGW has
+    /// DWARF.
+    fn from_pdb(&self, value: &Value) -> bool {
+        let dwarf = |file| {
+            let mut files = self.set.prefixed(store::DEBUG_FILE, file);
+            files.any(|(_, entry)| entry.value["format"] == "dwarf")
+        };
+        self.abi.name.starts_with("win")
+            && value["source"] == store::DEBUG_INFO
+            && !value["debug_file"].as_str().is_some_and(dwarf)
+    }
+
+    /// The registers of a Rust function's parameters. Its convention is
+    /// written down nowhere and changes with the compiler: a pair takes two
+    /// registers, a result of up to 16 bytes comes back in registers or in
+    /// memory, and the optimizer passes fields for a reference. So a register
+    /// is the one the debug information states. Only where every parameter
+    /// is kept in the frame, as in code that is not optimized, are they
+    /// counted, up to the first one that conventions differ on. With them
+    /// whether the registers are those of the prototype in its order.
+    #[inline(never)]
+    fn rust_places(
+        &self,
+        params: &[Value],
+        declared: &Signature,
+        name: &str,
+    ) -> (Vec<Place>, bool) {
+        let in_frame = params.iter().all(|row| row["location"]["offset"].is_i64());
+        // The object of a closure is in no record.
+        let closure = name.contains("{closure");
+        let returned = self
+            .aggregate(&declared.ret())
+            .and_then(|class| class.passed);
+        let result = declared
+            .ret
+            .as_ref()
+            .map_or(Some(0), |ret| self.size_of(ret));
+        let first = match result {
+            _ if !in_frame || closure || self.abi.pointer_size != 8 => None,
+            Some(0..=8) => Some(0),
+            // AArch64 has the address of the result in x8.
+            _ if !matches!(self.abi.name, "win64" | "sysv-x86_64") => Some(0),
+            Some(9..=16) if returned == Some(Passed::Value) => Some(0),
+            Some(17..) => Some(1),
+            _ => None,
+        };
+        if declared.params.is_empty() {
+            return (Vec::new(), matches!(result, Some(0..=8)));
+        }
+        self.stated_places(params, declared, first)
+    }
+
+    /// Where a Go function has its parameters: each in the one register or
+    /// word of the stack the debug information states. Its convention is none
+    /// of C and has changed with its versions, a string or a slice takes
+    /// several registers, and a wrapper the compiler writes gets a receiver
+    /// its record does not list. So one that is not stated, or a register the
+    /// text uses beside the stated ones, says that the prototype cannot be
+    /// matched.
+    #[inline(never)]
+    fn go_places(
+        &self,
+        params: &[Value],
+        declared: &Signature,
+        lines: &[SourceLine],
+    ) -> Result<Vec<Place>, &'static str> {
+        let registers = match self.abi.name {
+            "sysv-x86_64" | "win64" => abi::GO_INTERNAL_AMD64.int_args,
+            _ => abi::GO_INTERNAL_ARM64.int_args,
+        };
+        let mut places = Vec::with_capacity(declared.params.len());
+        let mut stated = Vec::new();
+        for (index, (_, ty)) in declared.params.iter().enumerate() {
+            let at = params
+                .get(index)
+                .map_or(&Value::Null, |row| &row["location"]);
+            let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+            let stated_in = at["entry_register"].as_str();
+            let register = stated_in.or_else(|| at["register"].as_str());
+            let of = |names: &'static [&'static str]| {
+                names.iter().copied().find(|name| Some(*name) == register)
+            };
+            let word = at["offset"]
+                .as_u64()
+                .filter(|_| at["base"] == "cfa")
+                .and_then(|offset| usize::try_from(offset).ok())
+                .zip(self.first_on_stack())
+                .and_then(|(offset, first)| {
+                    let at = offset.checked_add(first)?;
+                    STACK_PLACES.get(at / 4).filter(|_| at % 4 == 0).copied()
+                });
+            let place = match (of(registers), register.and_then(number_register), word) {
+                (Some(register), _, _) if integer => Some(Some(register)),
+                // [`Context::number_places`] names it.
+                (_, Some(number), _) if self.number_size(ty).is_some() => {
+                    stated.push(number);
+                    None
+                }
+                (_, _, Some(word)) => Some(Some(word).filter(|_| integer)),
+                _ => return Err(GO_PLACES),
+            };
+            stated.extend(place.flatten());
+            places.push(place);
+        }
+        let passes = |name: &&str| registers.contains(name) || number_register(name).is_some();
+        let body = lines.iter().filter(|line| !self.is_header(line));
+        let mut tokens = body.flat_map(|line| line.tokens.iter().map(move |token| (line, token)));
+        let other = tokens.any(|(line, token)| {
+            (token.kind == TokenKind::Param
+                || token.kind == TokenKind::Global && token.entity.is_none())
+                && token_text(&line.text, token)
+                    .is_some_and(|name| passes(&name) && !stated.contains(&name))
+        });
+        if other { Err(GO_PLACES) } else { Ok(places) }
+    }
+
+    /// The register the debug information states for each parameter. From
+    /// the register `next` on they are counted as well, up to the first one
+    /// that may take none or two. With them whether the registers are those
+    /// of the prototype in its order.
+    #[inline(never)]
+    fn stated_places(
+        &self,
+        params: &[Value],
+        declared: &Signature,
+        mut next: Option<usize>,
+    ) -> (Vec<Place>, bool) {
+        let registers = store::argument_registers(&self.abi);
+        let windows = self.abi.name == "win64";
+        let mut in_order = true;
+        let mut places = Vec::with_capacity(declared.params.len());
+        for (index, (_, ty)) in declared.params.iter().enumerate() {
+            let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+            let stated = params
+                .get(index)
+                .and_then(|row| self.argument_register(&row["location"]));
+            let place = match stated {
+                Some(register) => Some(Some(register)),
+                None => next.map(|slot| registers.get(slot).copied()),
+            };
+            in_order &= place == Some(registers.get(index).copied());
+            places.push(place.filter(|_| integer));
+            let float = matches!(
+                self.strip(ty),
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    ..
+                }
+            );
+            if float && !windows {
+                continue;
+            }
+            next = next
+                .filter(|_| integer || (windows && matches!(self.size_of(ty), Some(1..=8 | 17..))));
+            next = next.map(|slot| slot + 1);
+        }
+        (places, in_order)
+    }
+
+    /// The size of a parameter 32-bit x86 code gets as a value, and whether it
+    /// can be in a register. None where that is not known: a vector, or a
+    /// C++ class that may be passed by its address.
+    fn passed_as(&self, ty: &Ty) -> Option<(usize, bool)> {
+        let stripped = self.strip(ty);
+        let size = match &stripped {
+            Ty::Pointer { size, .. } | Ty::Base { size, .. } => u64::from(*size),
+            // MSVC decorates every enumeration alike, and no other size than
+            // that of an int is usual.
+            Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => self.size_of(ty).unwrap_or(4),
+            Ty::Named {
+                kind: DefKind::Union,
+                name,
+            } if name.starts_with("__m") => return None,
+            Ty::Named { .. } => {
+                let passed = self.aggregate(ty)?.passed;
+                if self.abi != Abi::WIN32_X86 && passed.is_some_and(|how| how != Passed::Value) {
+                    return None;
+                }
+                self.size_of(ty)?
+            }
+            _ => return None,
+        };
+        let float = matches!(
+            stripped,
+            Ty::Base {
+                encoding: Encoding::Float,
+                ..
+            }
+        );
+        let limit = match stripped {
+            Ty::Named { .. } => 4 * STACK_WORDS.len() as u64,
+            Ty::Base { .. } if float => 12,
+            _ => 8,
+        };
+        let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+        (1..=limit)
+            .contains(&size)
+            .then_some((usize::try_from(size).ok()?, integer))
+    }
+
+    /// The ways 32-bit x86 code can have the parameters of `signature` when
+    /// its own header has the names `code` for what it takes:
+    ///
+    /// - as declared: `this` in ecx, for `__fastcall` the first two of one
+    ///   word in ecx and edx, the others on the stack from the first word on;
+    /// - as Microsoft's optimizer passes them where it sees every caller,
+    ///   whatever is declared: like `__fastcall`. In the 32-bit python313.dll
+    ///   3.13.1 the PDB states a place for 3,722 functions: 455 are passed
+    ///   the first way, 3,263 this way, 4 fit both and none fits neither;
+    /// - on System V where the debug file states the place of everything the
+    ///   code takes (GCC passes a static function's parameters in registers).
+    ///
+    /// A way holds each of the names. A callee that removes its arguments
+    /// has the last word among them, by the count of its return. On System V
+    /// only the last word, or a stated place, shows that GCC has not taken
+    /// some of the parameters to registers. None where a way cannot be told,
+    /// so that nothing rules it out.
+    /// `address` is the index of the address of the result, `from` the row
+    /// of each parameter in `rows`, those of the debug file.
+    #[inline(never)]
+    fn code_places(
+        &self,
+        signature: &Signature,
+        address: Option<usize>,
+        from: &[Option<usize>],
+        rows: &[Value],
+        code: &[&str],
+    ) -> Option<Vec<CodePlaces>> {
+        const BOTH: &[&str] = &["ecx", "edx"];
+        let windows = self.abi == Abi::WIN32_X86;
+        if code.is_empty() || !(windows || self.abi == Abi::SYSV_I386) {
+            return None;
+        }
+        let (declared, pops) = match signature.calling_convention.as_deref() {
+            None | Some("cdecl") => (&[][..], !windows),
+            Some("stdcall") => (&[][..], true),
+            Some("thiscall") if self.this_in_ecx(signature) => (&BOTH[..1], true),
+            // Nothing tells where the address of a result goes then.
+            Some("fastcall") if address.is_none() => (BOTH, true),
+            _ => return None,
+        };
+        let stated: Vec<Option<&'static str>> = from
+            .iter()
+            .map(|index| stated_place(&rows.get((*index)?)?["location"]))
+            .collect();
+        let agree = |places: &[CodePlace]| {
+            let mut both = places.iter().zip(&stated);
+            both.all(|(place, stated)| stated.is_none_or(|stated| stated == place.first))
+        };
+        // Whether the place of each name is stated; None if one has none.
+        let covered = |places: &[CodePlace]| -> Option<bool> {
+            let mut known = true;
+            for name in code {
+                let at = places.iter().position(|place| place.covers(name))?;
+                known &= stated.get(at).is_some_and(Option::is_some);
+            }
+            Some(known)
+        };
+        let mut found: Vec<CodePlaces> = Vec::new();
+        let mut last = false;
+        for (optimized, registers) in [(false, declared), (true, BOTH)] {
+            if optimized && (!windows || signature.variadic) {
+                continue;
+            }
+            let Some((places, words)) = self.places_in(signature, address, registers) else {
+                // The last word of the first way shows that no parameter is
+                // in a register it does not have.
+                if optimized && last {
+                    continue;
+                }
+                return None;
+            };
+            last = words == 0 || code.contains(&STACK_WORDS[words - 1]);
+            let fits = agree(&places)
+                && covered(&places).is_some_and(|known| last || !pops || known && !windows);
+            if fits && found.iter().all(|way| way.places != places) {
+                found.push(CodePlaces {
+                    places,
+                    optimized,
+                    unsettled: None,
+                });
+            }
+        }
+        if found.is_empty() && !windows {
+            let sizes = signature.params.iter().map(|(_, ty)| self.passed_as(ty));
+            let places: Vec<CodePlace> = sizes
+                .zip(&stated)
+                .map(|(size, stated)| match (size, stated) {
+                    (Some((size, _)), Some(first)) => CodePlace {
+                        first,
+                        words: size.div_ceil(4),
+                    },
+                    _ => CodePlace {
+                        first: "",
+                        words: 1,
+                    },
+                })
+                .collect();
+            if covered(&places).is_some() {
+                found.push(CodePlaces {
+                    places,
+                    ..CodePlaces::default()
+                });
+            }
+        }
+        Some(found)
+    }
+
+    /// Each parameter in the next of `registers` when it is an integer or a
+    /// pointer of one word, else at the next stack word; and the number of
+    /// stack words. None where a type does not say how it is passed.
+    fn places_in(
+        &self,
+        signature: &Signature,
+        address: Option<usize>,
+        registers: &'static [&'static str],
+    ) -> Option<(Vec<CodePlace>, usize)> {
+        let mut registers = registers.iter().copied();
+        let mut stack = 0;
+        let mut places = Vec::with_capacity(signature.params.len());
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let (size, integer) = self.passed_as(ty)?;
+            // Whether a structure of one word takes a register is not known.
+            if size <= 4 && self.aggregate(ty).is_some() && registers.len() > 0 {
+                return None;
+            }
+            let in_register = size <= 4 && integer && address != Some(index);
+            if let Some(first) = in_register.then(|| registers.next()).flatten() {
+                places.push(CodePlace { first, words: 1 });
+                continue;
+            }
+            let words = size.div_ceil(4);
+            let first = STACK_WORDS.get(stack..stack + words)?[0];
+            stack += words;
+            places.push(CodePlace { first, words });
+        }
+        Some((places, stack))
+    }
+
+    /// The prototype as the code receives it, and the argument register of
+    /// each parameter, or why the two cannot be matched. What the entry
+    /// states decides; where it does not say whether there is a `this` or
+    /// where the result goes, the registers of the debug file have to leave
+    /// one order. A register that contradicts the order is never followed.
+    /// `in_memory` is what the code says about the result where its type
+    /// leaves both ways open (`result_in_code`).
+    #[inline(never)]
+    fn receive(
+        &self,
+        value: &Value,
+        declared: &Signature,
+        code: &[&str],
+        in_memory: Option<bool>,
+    ) -> Result<Received, &'static str> {
+        let windows = self.abi.name.starts_with("win");
+        let name = value["name"].as_str().unwrap_or_default();
+        let linkage = value["linkage_name"].as_str();
+        let params = value["params"].as_array().map_or(&[][..], Vec::as_slice);
+        let scoped = name.contains("::");
+        let observed = value["source"] == store::DEBUG_INFO;
+        // The debug file of MinGW may leave the linkage name out.
+        let itanium = !windows
+            || linkage.is_some_and(|name| name.starts_with("_Z"))
+            || observed && !self.from_pdb(value);
+        let cpp =
+            scoped || linkage.is_some_and(|name| name.starts_with("_Z") || name.starts_with('?'));
+        if declared.calling_convention.as_deref() == Some("nocall") {
+            return Err(
+                "the debug information says that the compiler changed what this function is passed",
+            );
+        }
+        let listed = declared
+            .params
+            .first()
+            .is_some_and(|(name, _)| name == THIS);
+        // Imports of a PDB before 0.2.5 left `this` out. They took the names
+        // in the order of the records, which has a parameter without a live
+        // range last or not at all.
+        let old = value[THIS].is_null() && value["public"].is_null() && self.from_pdb(value);
+        if old {
+            let places = || {
+                declared
+                    .params
+                    .iter()
+                    .zip(params)
+                    .map(|(_, row)| &row["location"])
+            };
+            let live = |at: &Value| at["register"].is_string() || at["complex"].is_string();
+            let mixed = places().any(live) && places().any(|at| at.is_null() || at["offset"] == 0);
+            if mixed || (listed && scoped) {
+                return Err(
+                    "the import by an earlier version may have given its parameters each other's names; load the PDB again",
+                );
+            }
+        }
+        let pointer = |to: Ty| Ty::Pointer {
+            to: Box::new(to),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        let narrow = self.abi.pointer_size == 4 && self.abi != Abi::AAPCS32;
+        let thiscall = declared.calling_convention.as_deref() == Some("thiscall");
+        let receivers = if old && scoped {
+            let name = linkage.unwrap_or_default();
+            match crate::demangle_msvc::receiver(name, self.abi.pointer_size) {
+                Some(this) => vec![this],
+                None if narrow => vec![thiscall.then(|| pointer(Ty::Void))],
+                None => vec![None, Some(pointer(Ty::Void))],
+            }
+        } else {
+            vec![None]
+        };
+        let mut found = None;
+        let mut orders = 0;
+        for this in receivers {
+            // In a declared C prototype, `this` may be any parameter.
+            let member = if listed && !cpp && !observed {
+                None
+            } else {
+                Some(listed && cpp || this.is_some())
+            };
+            // A 32-bit x86 text calls the parameters by their stack words,
+            // which no imported name reaches, and the object in ecx is not
+            // moved by the address of the result. So the prototype is shown
+            // as it is declared, and where that address may come, or a
+            // stated register says that the count is wrong, no name is put
+            // on a register. Unless the words its code takes leave one way.
+            // Go returns nothing through an address.
+            let mut places = if value["language"] == store::GO {
+                vec![None]
+            } else {
+                self.result_places(declared, member, cpp, itanium)
+            };
+            // Without a parameter there is none to name wrongly.
+            let maybe_address =
+                declared.params.is_empty() && places.len() > 1 && places.contains(&None);
+            if maybe_address {
+                places = vec![None];
+            }
+            if let (Some(in_memory), [None, Some(0)]) = (in_memory, &places[..]) {
+                places = vec![in_memory.then_some(0)];
+            }
+            let received = |place: Option<usize>| {
+                let mut shown = declared.clone();
+                let mut from: Vec<Option<usize>> = (0..shown.params.len()).map(Some).collect();
+                if let Some(this) = &this {
+                    shown.params.insert(0, (THIS.to_owned(), this.clone()));
+                    from.insert(0, None);
+                }
+                if let Some(place) = place {
+                    let address = pointer(declared.ret());
+                    shown
+                        .params
+                        .insert(place, (RESULT_ADDRESS.to_owned(), address.clone()));
+                    from.insert(place, None);
+                    shown.ret = Some(address);
+                }
+                (shown, from)
+            };
+            let ways: Option<Vec<_>> = places
+                .iter()
+                .filter(|_| narrow)
+                .map(|&place| {
+                    let (shown, from) = received(place);
+                    let fit = self.code_places(&shown, place, &from, params, code)?;
+                    Some(fit.into_iter().map(move |way| (place, way)))
+                })
+                .collect();
+            let mut ways: Vec<_> = ways.into_iter().flatten().flatten().collect();
+            // Two ways that fit are no answer, and the second of them needs
+            // more than a count: the code has to take a register the declared
+            // convention leaves alone.
+            let mut way = (ways.len() == 1)
+                .then(|| ways.remove(0))
+                .filter(|(_, way)| {
+                    let unused = |name: &&str| match declared.calling_convention.as_deref() {
+                        Some("thiscall") => *name == "edx",
+                        _ => matches!(*name, "ecx" | "edx"),
+                    };
+                    !way.optimized || code.iter().any(unused)
+                });
+            let mut unnamed = narrow && way.is_none() && places != [None];
+            let by_address = places.iter().all(Option::is_some);
+            if let Some((place, _)) = &way {
+                places = vec![*place];
+            } else if unnamed {
+                places = vec![None];
+            }
+            for place in places {
+                orders += 1;
+                let (mut shown, from) = received(place);
+                let mut registers = self.registers_of(&shown);
+                let contradicted = from.iter().zip(&registers).any(|(index, place)| {
+                    let row = index
+                        .filter(|&index| !declared.params[index].0.is_empty())
+                        .and_then(|index| params.get(index));
+                    let (Some(row), Some(register)) = (row, place) else {
+                        return false;
+                    };
+                    let at = &row["location"];
+                    let stated = self.entry_register(at);
+                    // What lies above the frame came on the stack. (Windows
+                    // has room for the registers there.)
+                    let offset = at["offset"]
+                        .as_i64()
+                        .and_then(|at| usize::try_from(at).ok());
+                    let pushed = offset.filter(|_| !windows && at["base"] == "cfa");
+                    let word = pushed
+                        .zip(self.first_on_stack())
+                        .and_then(|(offset, first)| {
+                            let at = offset + first;
+                            STACK_PLACES.get(at / 4).filter(|_| at % 4 == 0).copied()
+                        });
+                    stated.is_some() && *register != stated
+                        || pushed.is_some() && register.is_some() && *register != word
+                });
+                if contradicted && !narrow {
+                    continue;
+                }
+                if self.abi == Abi::AAPCS32 {
+                    // Behind a type that does not say how it is passed.
+                    for ((index, place), (_, ty)) in
+                        from.iter().zip(&mut registers).zip(&shown.params)
+                    {
+                        let row = index.and_then(|index| params.get(index));
+                        if place.is_none()
+                            && self.arm_word(ty)
+                            && let Some(row) = row
+                        {
+                            *place = self.argument_register(&row["location"]).map(Some);
+                        }
+                    }
+                }
+                unnamed |= contradicted && way.is_none();
+                if unnamed {
+                    registers.fill(None);
+                }
+                if found.is_some() && !old {
+                    return Err(UNSETTLED);
+                }
+                if found.is_some() {
+                    return Err(
+                        "neither it nor the debug information says whether its first register holds `this`, the address of its result or its first parameter; an import of the PDB by this version may say it",
+                    );
+                }
+                let code = way.take().map(|(_, way)| way).unwrap_or_default();
+                if !code.places.is_empty() {
+                    // A name for a part of a parameter would say that the
+                    // part is the whole.
+                    let named = |place: &CodePlace| (place.words == 1).then_some(place.first);
+                    registers = code.places.iter().map(|place| Some(named(place))).collect();
+                } else if self.this_in_ecx(&shown) {
+                    registers[0] = Some(Some("ecx"));
+                    if by_address {
+                        shown.ret = Some(pointer(declared.ret()));
+                    }
+                }
+                // MSVC's constructors return the object.
+                if windows
+                    && !itanium
+                    && shown.ret.is_none()
+                    && names_constructor(name)
+                    && let Some((_, this)) = shown.params.first().filter(|(name, _)| name == THIS)
+                {
+                    shown.ret = Some(this.clone());
+                }
+                found = Some(Received {
+                    signature: shown,
+                    places: registers,
+                    code,
+                    maybe_address,
+                });
+            }
+        }
+        found.ok_or(if orders == 1 {
+            OTHER_REGISTER
+        } else {
+            "the debug information has a parameter in a register no order of its prototype leads to"
+        })
+    }
+
+    /// Whether `ret` is a result that AArch64 code can return through the
+    /// address in x8. AAPCS64 does so for a struct or union of more than 16
+    /// bytes, C++ at any size for a class that has a copy constructor or a
+    /// destructor of its own, and Rust by rules it does not state. A declaration
+    /// tells none of these apart: the code does, which writes through x8.
+    fn returned_through_x8(&self, ret: &Ty) -> bool {
+        // It may have no description, as `struct three f(long)` alone.
+        ["aapcs64", "apple-arm64", "win64-arm64"].contains(&self.abi.name)
+            && matches!(
+                self.strip(ret),
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            )
+    }
+
+    /// The size of a `float` or a `double`.
+    fn number_size(&self, ty: &Ty) -> Option<u64> {
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(u64::from(size)),
+            _ => None,
+        }
+    }
+
+    /// The floating-point parameters of `signature` that the text names, by
+    /// their index, and the register of each: the one the debug information
+    /// states for the entry, or the next of its kind where the convention is
+    /// followed (`settled`). `rows` are the declared parameters with what is
+    /// stored of each. None where the two disagree.
+    fn number_places(
+        &self,
+        signature: &Signature,
+        rows: Vec<(&(String, Ty), &Value)>,
+        settled: bool,
+        lines: &[SourceLine],
+    ) -> Option<Vec<(usize, &'static str)>> {
+        let mut found = Vec::new();
+        let mut rows = rows.into_iter().peekable();
+        let mut held = None;
+        for (index, (name, ty)) in signature.params.iter().enumerate() {
+            // The address of the result and an unlisted `this` have no row.
+            let row = rows.next_if(|((other, _), _)| other == name);
+            let Some(size) = self.number_size(ty) else {
+                continue;
+            };
+            let held = held.get_or_insert_with(|| {
+                let held = settled.then(|| self.held_registers(signature));
+                held.flatten().unwrap_or_default()
+            });
+            let follows = NUMBER_REGISTERS.into_iter().find(|register| {
+                held.get(*register) == Some(&Held::Parameter(index))
+                    && !register.starts_with(if size == 8 { "arm_s" } else { "arm_d" })
+            });
+            let stated = row.and_then(|(_, row)| {
+                let at = &row["location"];
+                let entry = at["entry_register"].as_str();
+                let name = entry.or_else(|| at["register"].as_str())?;
+                match self.abi == Abi::AAPCS32 {
+                    true => number_register(&format!("arm_{name}")),
+                    false => number_register(name),
+                }
+            });
+            if follows.is_some() && stated.is_some() && follows != stated {
+                return None;
+            }
+            found.extend(follows.or(stated).map(|register| (index, register)));
+        }
+        // AArch64 text of an earlier version may call a variable `v1` too.
+        found.retain(|(_, register)| {
+            let mut used = false;
+            let tokens = lines
+                .iter()
+                .flat_map(|line| line.tokens.iter().map(move |token| (line, token)));
+            for (line, token) in tokens {
+                if token_text(&line.text, token) == Some(*register) {
+                    match token.kind {
+                        TokenKind::Param => used = true,
+                        TokenKind::Local => return false,
+                        _ => {}
+                    }
+                }
+            }
+            used
+        });
+        Some(found)
+    }
+
+    /// Whether the x86-32 function gets its object in ecx.
+    fn this_in_ecx(&self, signature: &Signature) -> bool {
+        self.abi == Abi::WIN32_X86
+            && signature.calling_convention.as_deref() == Some("thiscall")
+            && signature
+                .params
+                .first()
+                .is_some_and(|(name, _)| name == THIS)
+    }
+
+    /// [`Context::entry_register`], when it is one that passes arguments.
+    fn argument_register(&self, location: &Value) -> Option<&'static str> {
+        let stated = self.entry_register(location)?;
+        let mut registers = store::argument_registers(&self.abi).iter().copied();
+        registers.find(|name| *name == stated)
+    }
+
+    /// The register a debug file states for a parameter at the entry. One
+    /// stated for the whole function counts only when it is an argument
+    /// register: older records leave out the move into another one.
+    fn entry_register<'v>(&self, location: &'v Value) -> Option<&'v str> {
+        let entry = location["entry_register"].as_str();
+        let stated = entry.or_else(|| location["register"].as_str())?;
+        store::argument_registers(&self.abi)
+            .iter()
+            .find(|register| {
+                **register == stated
+                    || match **register {
+                        "rcx" => matches!(stated, "ecx" | "cx" | "cl"),
+                        "rdx" => matches!(stated, "edx" | "dx" | "dl"),
+                        full => {
+                            let part = stated.strip_prefix(full);
+                            matches!(part, Some("d" | "w" | "b"))
+                                || (stated.starts_with('w') && stated[1..] == full[1..])
+                        }
+                    }
+            })
+            .copied()
+            .or(entry)
+    }
+
+    /// The stored signature when the text can show it, with the declared one
+    /// where that differs, or the signature and the reason it does not fit
+    /// the registers or the field accesses.
     #[allow(clippy::type_complexity)]
     fn load_signature(
         &mut self,
         lines: &[SourceLine],
     ) -> (
         Option<(Option<String>, Signature, String)>,
+        Option<Signature>,
         Option<WithheldSignature>,
     ) {
         let Some(entry) = self
             .set
             .get(store::SIGNATURE, &annotations::address_key(self.entry))
         else {
-            return (None, None);
+            return (None, None, None);
         };
-        let value = store::unpack(&entry.value);
-        let Ok(signature) = store::signature_from_json(&value) else {
-            return (None, None);
+        let mut value = store::unpack(&entry.value);
+        // The declaration, where this copy of the function gets less.
+        let mut whole = None;
+        if let Some((copy, names)) = self.copy_without(&value, lines) {
+            whole = store::signature_from_json(&value).ok();
+            self.left_out = names;
+            value = std::borrow::Cow::Owned(copy);
+        }
+        let Ok(mut declared) = store::signature_from_json(&value) else {
+            return (None, None, None);
         };
+        // One name for two parameters says of neither what it is: the first
+        // has it, the other the name it has in the code.
+        let mut names = HashSet::new();
+        for (name, _) in &mut declared.params {
+            if !names.insert(name.clone()) {
+                name.clear();
+            }
+        }
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
-        // Parameters by argument register.
-        let registers = store::argument_registers(&self.abi);
-        let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
-        let mut next = 0;
-        let mut entries: Vec<(String, Ty, Option<String>)> = Vec::new();
-        for (index, (param, ty)) in signature.params.iter().enumerate() {
-            let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
-            let slot = if positional { index } else { next };
-            if !integer {
-                if positional {
-                    continue;
-                }
-                let floating = matches!(
-                    ty,
-                    Ty::Base {
-                        encoding: Encoding::Float,
-                        ..
-                    }
-                );
-                if floating {
-                    continue;
-                }
-                // A struct passed by value: later positions are unknown.
-                break;
-            }
-            next += 1;
-            let Some(register) = registers.get(slot) else {
-                break;
+        let described = self.describes(&value, &declared);
+        // A decorated C++ name has the types of all parameters.
+        let decorated = value["prototype"] == store::PROTOTYPE_DECORATED_NAME;
+        self.declaration = match &*source {
+            store::DECLARED => Declaration::Declared,
+            store::DEBUG_INFO if described || decorated => Declaration::DebugInfo,
+            _ => Declaration::Other,
+        };
+        // Parameters by argument register. Native ARM names are matched by
+        // rules of their own (`arm_parameters`).
+        let linkage = value["linkage_name"].as_str().unwrap_or_default();
+        let rust = value["language"] == "rust"
+            || value["source"] == store::DEBUG_INFO && names_rust(linkage);
+        self.go = value["language"] == store::GO;
+        let params = value["params"].as_array().map_or(&[][..], Vec::as_slice);
+        let plain = |places: Vec<Place>| Received {
+            signature: declared.clone(),
+            places,
+            code: CodePlaces::default(),
+            maybe_address: false,
+        };
+        // A debug file loaded against the check of its identity proves
+        // nothing about this file.
+        let trusted = entry.value["forced"] != true;
+        // The text of 32-bit ARM code.
+        let arm = self.abi == Abi::AAPCS32 && self.registers == arm_core();
+        if arm {
+            let names = self.own_parameters(lines, false).unwrap_or_default().1;
+            let core = |name: &&str| name.starts_with("arm_r") || name.starts_with("stack_");
+            self.arm.hard = if names.iter().all(core) {
+                // The helpers of the run-time ABI are called with the core
+                // registers in every file.
+                let named = name.as_deref().unwrap_or(linkage);
+                let file = self.arm.file.filter(|_| !named.starts_with("__aeabi_"));
+                file.filter(|&hard| self.arm_code_fits(hard, &declared, &names, lines))
+            } else {
+                (self.arm.file != Some(false)).then_some(true)
             };
-            entries.push((
-                (*register).to_owned(),
-                ty.clone(),
-                (!param.is_empty()).then(|| param.clone()),
-            ));
+            let cpp = linkage.starts_with("_Z")
+                || name.as_deref().is_some_and(|name| name.contains("::"));
+            // An import of an earlier version does not have the language.
+            let c = value["language"].is_null() && self.read_by_this_version(&value);
+            let observed = value["source"] == store::DEBUG_INFO;
+            self.arm.c = (observed || cpp).then_some(c && !cpp);
         }
-        let params: Vec<(String, Ty)> = entries
+        let received = if self.native_arm_names {
+            Ok(plain(self.registers_of(&declared)))
+        } else if self.go && self.abi.pointer_size == 8 {
+            self.go_places(params, &declared, lines).map(plain)
+        } else if rust {
+            let (places, in_order) =
+                self.rust_places(params, &declared, name.as_deref().unwrap_or_default());
+            self.header_partial = (!in_order).then(|| RUST_PLACES.to_owned());
+            Ok(plain(places))
+        } else {
+            let stated = |row: &Value| self.entry_register(&row["location"]).is_some();
+            let mut in_memory = None;
+            // A copy GCC made: the others have moved up, or something else
+            // takes the place.
+            let not_passed = |row: &Value| row["location"]["complex"] == NOT_PASSED;
+            let mut received = if value[store::REORDERED] == true && !params.iter().all(stated) {
+                Err(REORDERED)
+            } else if params.iter().any(not_passed) {
+                let (places, _) = self.stated_places(params, &declared, None);
+                let words = places.into_iter().zip(&declared.params);
+                let mut known = plain(
+                    words
+                        .map(|(place, (_, ty))| place.filter(|_| !arm || self.arm_word(ty)))
+                        .collect(),
+                );
+                known.code.unsettled = Some(KNOWN_VALUES);
+                let gone = params.iter().filter(|row| not_passed(row));
+                self.left_out = gone
+                    .filter_map(|row| row["name"].as_str().map(str::to_owned))
+                    .collect();
+                Ok(known)
+            } else {
+                // On i386 System V a prototype somebody declared is not
+                // matched with the words of the code, only one from DWARF.
+                let known = self.abi != Abi::SYSV_I386 || value["source"] == store::DEBUG_INFO;
+                let code = self.own_parameters(lines, false).filter(|_| known);
+                let (at, mut names) = code.unwrap_or_default();
+                // What a function reads beside its arguments is no parameter,
+                // unless the debug file says so.
+                if matches!(self.abi, Abi::WIN32_X86 | Abi::SYSV_I386) {
+                    for name in names.split_off(x86_arguments(&names)) {
+                        let mut rows = params.iter();
+                        if rows.any(|row| stated_place(&row["location"]) == Some(name)) {
+                            names.push(name);
+                        }
+                    }
+                }
+                // A `push ecx` that makes room for a local can put ecx into
+                // the header of the code. The return of a cdecl function
+                // does not count its arguments, so nothing contradicts it: a
+                // register the body never reads then says nothing.
+                if self.abi == Abi::WIN32_X86
+                    && matches!(declared.calling_convention.as_deref(), None | Some("cdecl"))
+                {
+                    names.retain(|name| {
+                        !matches!(*name, "ecx" | "edx")
+                            || lines[at + 1..].iter().any(|line| {
+                                let mut tokens = line.tokens.iter();
+                                tokens.any(|token| token_text(&line.text, token) == Some(*name))
+                            })
+                    });
+                }
+                in_memory = self.result_in_code(lines, &declared);
+                self.receive(&value, &declared, &names, in_memory)
+            };
+            // A prototype that was shown without the names of its words stays
+            // so when a type does not fit what the text reads through one.
+            // Where the code alone says where the result goes, no register is
+            // certain, and one read that does not fit is enough.
+            let conflict = match &received {
+                Ok(Received {
+                    signature,
+                    places,
+                    code,
+                    ..
+                }) if !code.places.is_empty() || in_memory.is_some() => {
+                    let shown = &signature.params;
+                    match self.read_otherwise(shown, places, lines, params, trusted) {
+                        Ok(mut kept) if in_memory.is_some() => {
+                            // What is behind a class that nothing describes
+                            // contradicts no place.
+                            if trusted && value["public"] == true {
+                                self.open_undefined(&mut kept, shown, places);
+                            }
+                            let mut kept = kept.into_values();
+                            kept.find(|kept| kept.undescribed.is_none())
+                                .map(|kept| kept.reason)
+                        }
+                        read => read.err(),
+                    }
+                }
+                _ => None,
+            };
+            if conflict.is_some() {
+                received = self.receive(&value, &declared, &[], None);
+                self.code_conflict = conflict;
+            }
+            // What is stated holds, whatever the convention says.
+            let dwarf = value["source"] == store::DEBUG_INFO && !self.from_pdb(&value);
+            if received.is_err() && dwarf {
+                let (mut places, _) = self.stated_places(params, &declared, None);
+                if arm {
+                    for (place, (_, ty)) in places.iter_mut().zip(&declared.params) {
+                        *place = place.filter(|_| self.arm_word(ty));
+                    }
+                }
+                let stated = places.iter().any(|place| matches!(place, Some(Some(_))));
+                // The header of ARM code is the declared one in any case.
+                let open = matches!(received, Err(UNSETTLED | REORDERED));
+                if arm && (stated || !open) {
+                    self.arm.reason = Some(STATED_PLACES.to_owned());
+                    received = Ok(plain(places));
+                } else if stated {
+                    self.header_partial = Some(STATED_PLACES.to_owned());
+                    received = Ok(plain(places));
+                }
+            }
+            // A PDB gives an exception filter no type, and lists the
+            // parameters of its parent: that is no prototype.
+            let untyped = self.from_pdb(&value) && matches!(declared.ret(), Ty::Unknown { .. });
+            // The prototype itself is known. MSVC passes the object of a
+            // member function before the address.
+            if let Err(reason @ (UNSETTLED | REORDERED)) = received
+                && !untyped
+            {
+                let member =
+                    self.from_pdb(&value) && name.as_ref().is_some_and(|name| name.contains("::"));
+                let object = member
+                    && declared
+                        .params
+                        .first()
+                        .is_some_and(|(name, _)| name == THIS);
+                let mut places = self.registers_of(&declared);
+                places
+                    .iter_mut()
+                    .skip(usize::from(object))
+                    .for_each(|place| *place = None);
+                let mut unsettled = plain(places);
+                unsettled.code.unsettled = Some(if reason == REORDERED {
+                    reason
+                } else {
+                    "it is not known whether the address of the result takes a register before the parameters"
+                });
+                received = Ok(unsettled);
+            }
+            received
+        };
+        let unmatched = received.as_ref().err().copied();
+        let mut received = received.unwrap_or_default();
+        if arm && unmatched.is_none() {
+            if received.code.unsettled.is_none() && self.arm.reason.is_none() && !rust {
+                self.arm.held = Some(self.arm_registers(&received.signature, self.arm.hard));
+            }
+            // The prototype stays without the names when a type does not fit
+            // what the text reads through one.
+            let shown = &received.signature.params;
+            let read = self.read_otherwise(shown, &received.places, lines, params, trusted);
+            if let Err(conflict) = read {
+                received.places.fill(None);
+                self.arm.reason = Some(format!("with the names of the prototype, {conflict}"));
+            }
+        }
+        // The names of the registers do not depend on those of the stack.
+        if self.first_on_stack().is_some() {
+            let on_stack = |place: &Place| {
+                place
+                    .flatten()
+                    .is_some_and(|name| name.starts_with("stack_"))
+            };
+            let pushed: Vec<Place> = received
+                .places
+                .iter()
+                .map(|place| place.filter(|_| on_stack(place)))
+                .collect();
+            let shown = &received.signature.params;
+            if self
+                .read_otherwise(shown, &pushed, lines, params, trusted)
+                .is_err()
+            {
+                let places = received.places.iter_mut();
+                for place in places.filter(|place| on_stack(place)) {
+                    *place = Some(None);
+                }
+            }
+        }
+        let shown = &received.signature.params;
+        let (mut text_typed, conflict) = match unmatched {
+            Some(reason) => (BTreeMap::new(), Some(reason.to_owned())),
+            None => match self.read_otherwise(shown, &received.places, lines, params, trusted) {
+                Ok(mut kept) => {
+                    if trusted && value["public"] == true && self.abi.name == "win64" {
+                        self.open_undefined(&mut kept, shown, &received.places);
+                    }
+                    (kept, None)
+                }
+                Err(conflict) => (BTreeMap::new(), Some(conflict)),
+            },
+        };
+        self.silent = if trusted && source == store::DEBUG_INFO {
+            self.silent_pointers(&received, params, value["public"] == true)
+        } else {
+            BTreeMap::new()
+        };
+        text_typed.retain(|register, kept| {
+            let cast = kept.cast.is_some();
+            if cast {
+                self.cast_reads.insert(register.clone(), kept.clone());
+            }
+            !cast
+        });
+        self.places = received
+            .places
             .iter()
-            .map(|(register, ty, _)| (register.clone(), ty.clone()))
+            .map(|place| self.spelled((*place)??))
             .collect();
-        let conflict = self.signature_body_conflict(&params, lines);
+        let Received {
+            signature,
+            places,
+            code,
+            ..
+        } = received;
+        self.code_places = code;
+        let mut entries: Vec<(String, Ty, Option<String>)> = signature
+            .params
+            .iter()
+            .zip(places)
+            .filter_map(|((param, ty), register)| {
+                let name = (!param.is_empty()).then(|| param.clone());
+                Some((self.spelled(register??)?.to_owned(), ty.clone(), name))
+            })
+            .collect();
         // Frame slots a debug file names.
         for slot in value["slots"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(offset), Some(name), Ok(ty)) = (
@@ -2129,9 +5209,77 @@ impl Context<'_> {
             );
         }
         if let Some(reason) = conflict {
-            return (None, Some((name, signature, source, reason)));
+            let declared = whole.unwrap_or(declared);
+            return (None, None, Some((name, declared, source, reason)));
+        }
+        let scalar = |ty: &Ty| {
+            integer_class(ty, &self.abi, &self.resolvers, 0) || self.number_size(ty).is_some()
+        };
+        let settled = !self.go
+            && (!rust || signature.params.iter().all(|(_, ty)| scalar(ty)))
+            && value[store::REORDERED] != true
+            && self.header_partial.is_none()
+            && self.code_places.unsettled.is_none()
+            && self.arm.reason.is_none();
+        let rows = declared.params.iter().zip(params);
+        match self.number_places(&signature, rows.collect(), settled, lines) {
+            Some(numbers) => {
+                for (index, register) in numbers {
+                    let (param, ty) = &signature.params[index];
+                    self.places[index] = Some(register);
+                    let var = Var {
+                        name: (!param.is_empty()).then(|| param.clone()),
+                        ty: ty.clone(),
+                        source: source.clone(),
+                        key: register.to_owned(),
+                        applied: false,
+                    };
+                    self.vars.insert(register.to_owned(), var);
+                }
+            }
+            None => self.header_partial = Some(OTHER_REGISTER.to_owned()),
+        }
+        if self.arm.reason.is_none() {
+            self.arm.words = self.words_of_numbers(&signature, lines);
+        }
+        self.own_copy = !rust
+            && !self.go
+            && !declared.variadic
+            && value[store::REORDERED] != true
+            && self.header_partial.is_none()
+            && self.code_places.unsettled.is_none()
+            && self.code_conflict.is_none()
+            && self.arm.reason.is_none();
+        // AArch64 has the address of the result in x8, which moves no
+        // parameter. The code shows it only where it uses it (`header`).
+        let mut shown = signature.params.iter();
+        if !shown.any(|(param, _)| param == RESULT_ADDRESS)
+            && !self.go
+            && self.returned_through_x8(&declared.ret())
+            && self.aggregate(&declared.ret()).is_some()
+        {
+            let address = Ty::Pointer {
+                to: Box::new(declared.ret()),
+                size: self.abi.pointer_size,
+                reference: false,
+            };
+            // Where the code uses a field that the declared type does not have,
+            // the header keeps the type the code gives it, under the name.
+            let mut x8 = [(RESULT_REGISTER.to_owned(), address)];
+            if let Some((_, reason)) = self.signature_body_conflicts(&x8, lines).pop() {
+                let size = Some(u64::from(self.abi.pointer_size));
+                x8[0].1 = Ty::Unknown { reason, size };
+            }
+            let [(register, address)] = x8;
+            entries.push((register, address, Some(RESULT_ADDRESS.to_owned())));
         }
         for (register, ty, param) in entries {
+            // No type: nothing is rewritten by it, only the name.
+            let ty = if text_typed.contains_key(&register) {
+                Ty::Void
+            } else {
+                ty
+            };
             self.vars.insert(
                 register.clone(),
                 Var {
@@ -2143,7 +5291,65 @@ impl Context<'_> {
                 },
             );
         }
-        (Some((name, signature, source)), None)
+        self.text_typed = text_typed;
+        let differs = signature != declared;
+        (
+            Some((name, signature, source)),
+            whole.or(differs.then_some(declared)),
+            None,
+        )
+    }
+
+    /// The entry `value` of a copy GCC made of a function, without the
+    /// parameters that the debug information says the copy does not get, and
+    /// the names of these. The parameters behind them have moved up. Each has
+    /// to be an integer or a pointer in a stated register, they have to be
+    /// the first registers in the order of the declaration, and the code may
+    /// take no other: a register between two of them can have a part of what
+    /// one that is not passed points to. A slot of the frame with the name of
+    /// such a parameter is a use of it.
+    fn copy_without(&self, value: &Value, lines: &[SourceLine]) -> Option<(Value, Vec<String>)> {
+        if value[store::REORDERED] != true
+            || value["source"] != store::DEBUG_INFO
+            || value["forced"] == true
+            || value["language"] == "rust"
+        {
+            return None;
+        }
+        let not_passed = |row: &&Value| row["location"]["complex"] == NOT_PASSED;
+        let (gone, rows): (Vec<&Value>, Vec<&Value>) =
+            value["params"].as_array()?.iter().partition(not_passed);
+        let name = |row: &&Value| Some(row["name"].as_str()?.to_owned()).filter(|n| !n.is_empty());
+        let names = gone.iter().map(name).collect::<Option<Vec<_>>>()?;
+        let used = value["slots"].as_array().is_some_and(|slots| {
+            let mut slots = slots.iter().filter_map(|slot| slot["name"].as_str());
+            slots.any(|slot| names.iter().any(|name| name == slot))
+        });
+        if used || names.is_empty() || rows.is_empty() {
+            return None;
+        }
+        let stated: Vec<Place> = rows
+            .iter()
+            .map(|row| Some(self.argument_register(&row["location"])).filter(Option::is_some))
+            .collect();
+        let mut copy = value.clone();
+        copy["params"] = rows.into_iter().cloned().collect();
+        copy.as_object_mut()?.remove(store::REORDERED);
+        let signature = store::signature_from_json(&copy).ok()?;
+        if signature.variadic
+            || stated.iter().any(Option::is_none)
+            || self.registers_of(&signature) != stated
+        {
+            return None;
+        }
+        let known: Vec<&str> = stated
+            .into_iter()
+            .filter_map(|place| self.spelled(place??))
+            .collect();
+        let (_, mut taken) = self.own_parameters(lines, false)?;
+        taken.extend(self.own_parameters(lines, true)?.1);
+        let settled = taken.iter().all(|register| known.contains(register));
+        settled.then_some((copy, names))
     }
 
     /// The native ARM printer spells the ABI's `r0` as `arm_r0`. Decide the
@@ -2180,16 +5386,24 @@ impl Context<'_> {
             .get(store::SIGNATURE, &annotations::address_key(self.entry))?;
         let value = store::unpack(&entry.value);
         let saved = store::argument_registers(&self.abi);
+        let stated = |slot: usize| {
+            let location = &value["params"][slot]["location"];
+            let entry = location["entry_register"].as_str();
+            entry.or_else(|| location["register"].as_str())
+        };
         if value["abi"]
             .as_str()
             .is_some_and(|abi| abi != self.abi.name)
-            || sig.params.iter().enumerate().any(|(slot, _)| {
-                value["params"][slot]["location"]["register"]
-                    .as_str()
-                    .is_some_and(|reg| reg != saved[slot] && reg != registers[slot])
+            || (0..sig.params.len()).any(|slot| {
+                stated(slot).is_some_and(|reg| reg != saved[slot] && reg != registers[slot])
             })
         {
             return Some("the saved ABI or register locations disagree with AAPCS32");
+        }
+        if value[store::REORDERED] == true
+            && (0..sig.params.len()).any(|slot| stated(slot).is_none())
+        {
+            return Some(REORDERED);
         }
         // Reserve all four spellings, including unnamed and omitted
         // arguments. A pin on one slot can hide another slot's name.
@@ -2239,9 +5453,7 @@ impl Context<'_> {
             .prefixed(annotations::VARIABLE_NAME, &prefix)
             .any(|(key, entry)| {
                 !registers.contains(&&key[prefix.len()..])
-                    && entry.value["pin"]
-                        .as_str()
-                        .is_none_or(|pin| pin == self.artifact)
+                    && self.pins.apply_to(&key[prefix.len()..], entry)
                     && entry.value["name"].as_str().is_some_and(conflicts)
             })
             || self
@@ -2261,15 +5473,13 @@ impl Context<'_> {
     fn load_variables(&mut self) {
         let prefix = format!("0x{:x}/", self.entry);
         for (key, entry) in self.set.prefixed(store::VARIABLE, &prefix) {
-            if let Some(pin) = entry.value["pin"].as_str()
-                && pin != self.artifact
-            {
+            let variable = &key[prefix.len()..];
+            if !self.pins.apply_to(variable, entry) {
                 continue;
             }
             let Ok(ty) = store::ty_from_json(&entry.value["type"]) else {
                 continue;
             };
-            let variable = &key[prefix.len()..];
             let var = Var {
                 // Printed as code in place of an identifier: see crate::ident.
                 name: entry.value["name"]
@@ -2297,15 +5507,22 @@ impl Context<'_> {
         annotations::present::variable_annotation(
             self.set,
             self.entry,
-            self.artifact,
+            self.pins,
             ident,
             self.counters.get(ident).map(String::as_str),
         )
     }
 
-    /// The name shown for an identifier: an annotated variable name, else
-    /// a typed variable's name, else the identifier.
+    /// The name shown for an identifier: the one that keeps it apart from
+    /// another variable, else an annotated variable name, else a typed
+    /// variable's name, else the identifier.
     fn display(&self, ident: &str) -> String {
+        if let Some(name) = self.moved.get(ident) {
+            return name.clone();
+        }
+        if let Some(word) = self.arm.words.get(ident) {
+            return word.shown.clone();
+        }
         if let Some(name) = self.variable_name(ident) {
             return crate::ident::display(name).into_owned();
         }
@@ -2320,6 +5537,381 @@ impl Context<'_> {
         }
     }
 
+    /// Give each variable of the function a name of its own. The source may
+    /// call a parameter `v1`, as this program calls the first local it finds
+    /// (`intarith(..., lua_Integer v1, lua_Integer v2)` in Lua), and may have
+    /// a `retVal` in each of two blocks. The names of the prototype `sig`,
+    /// when the header shows it, and of the debug file stay. The name this
+    /// program made up moves, and of two variables of the source the later
+    /// one: `v1_2`, or for a loop counter the number it has. So does a name
+    /// somebody gave a local that the source gives a parameter. A name that a
+    /// function or a global of the text has as well is noted instead.
+    fn separate_names(&mut self, lines: &[SourceLine], sig: Option<&Signature>) {
+        self.moved.clear();
+        self.shared_names.clear();
+        self.homes.clear();
+        let every_token = || {
+            lines.iter().flat_map(|line| {
+                line.tokens.iter().filter_map(|token| {
+                    let text = token_text(&line.text, token)?;
+                    let local = matches!(token.kind, TokenKind::Param | TokenKind::Local);
+                    // A register of the entry that is no parameter.
+                    let entry = token.kind == TokenKind::Global && token.entity.is_none();
+                    let text = text.strip_prefix('&').unwrap_or(text);
+                    (local || entry).then_some(text)
+                })
+            })
+        };
+        // What the header and the text show of the source's own names, and of
+        // those somebody gave. The registers of the parameters show the
+        // names of the header.
+        let mut taken: std::collections::BTreeSet<String> = sig
+            .iter()
+            .flat_map(|sig| &sig.params)
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, _)| {
+                let mut registers = self.vars.iter().filter(|(_, var)| !var.applied);
+                registers
+                    .find(|(_, var)| var.name.as_ref() == Some(name))
+                    .map_or_else(
+                        || crate::ident::display(name).into_owned(),
+                        |(register, _)| self.display(register),
+                    )
+            })
+            .collect();
+        let mut again = Vec::new();
+        if self.variable_names || self.vars.values().any(|var| var.name.is_some()) {
+            let mut seen = std::collections::BTreeSet::new();
+            for ident in every_token() {
+                let var = self.vars.get(ident).filter(|var| var.name.is_some());
+                let given = var.is_some_and(|var| var.applied);
+                let given = given || var.is_none() && self.variable_name(ident).is_some();
+                if (given || var.is_some()) && seen.insert(ident) {
+                    let shown = self.display(ident);
+                    if !taken.insert(shown.clone()) && given {
+                        again.push((ident, shown));
+                    }
+                }
+            }
+        }
+        if taken.is_empty() && self.slots.values().all(|slot| slot.name.is_none()) {
+            return;
+        }
+        let mut free = FreeNames::new(self.set, lines);
+        let mut copies = HashMap::new();
+        let mut renamed = Vec::new();
+        let mut homes = BTreeMap::new();
+        let places = match self.slots.is_empty() {
+            true => std::collections::BTreeSet::new(),
+            false => self.slots_in_text(lines),
+        };
+        // The slot nearest to the entry first.
+        for (&offset, slot) in self.slots.iter().rev() {
+            let Some(name) = slot.name.as_ref() else {
+                continue;
+            };
+            let size = self.size_of(&slot.ty).unwrap_or(1).max(1);
+            let end = offset.saturating_add(i64::try_from(size).unwrap_or(i64::MAX));
+            if places.range(offset..end).next().is_none() {
+                continue;
+            }
+            if !taken.contains(name) {
+                taken.insert(name.clone());
+                continue;
+            }
+            let copy = copies
+                .entry(name)
+                .or_insert_with(|| self.used_once(name, lines));
+            let home = copy
+                .filter(|_| sig.is_some() && !self.no_homes)
+                .and_then(|copy| self.home_slot(offset, slot, copy, lines));
+            match home {
+                Some((ident, home)) => {
+                    homes.insert(ident, home);
+                }
+                None => renamed.push((offset, free.take(&mut taken, name))),
+            }
+        }
+        let mut moved = HashMap::new();
+        // Somebody gave a local the name the source has for a parameter.
+        for (ident, name) in again {
+            moved.insert(ident.to_owned(), free.take(&mut taken, &name));
+        }
+        for ident in every_token() {
+            if moved.contains_key(ident)
+                || self.vars.get(ident).is_some_and(|var| var.name.is_some())
+                || self.variable_name(ident).is_some()
+                || self.slot_named(ident)
+            {
+                continue;
+            }
+            let counter = self.counters.get(ident);
+            let claimed = counter.filter(|_| self.claimed_counters.contains(ident));
+            if !taken.contains(claimed.map_or(ident, String::as_str)) {
+                continue;
+            }
+            let number = counter.filter(|number| taken.insert((*number).clone()));
+            let shown = match number {
+                Some(number) => number.clone(),
+                None => free.take(&mut taken, ident),
+            };
+            moved.insert(ident.to_owned(), shown);
+        }
+        // The header names the function itself, which C keeps apart.
+        for line in lines.iter().filter(|line| line.text.starts_with(' ')) {
+            for token in &line.tokens {
+                let Some(EntityRef::Address { address }) = token.entity else {
+                    continue;
+                };
+                let also = match token.kind {
+                    TokenKind::Function | TokenKind::Import => "a function",
+                    TokenKind::Global => "a global",
+                    _ => continue,
+                };
+                let text = token_text(&line.text, token).unwrap_or_default();
+                let known = self.set.function_name(address).map(str::to_owned);
+                let known = known.or_else(|| self.shown_place(address, also));
+                let shown = known.unwrap_or_else(|| text.trim_start_matches('&').to_owned());
+                if taken.contains(&shown) {
+                    self.shared_names.insert(shown, also);
+                }
+            }
+        }
+        self.moved = moved;
+        self.homes = homes;
+        for (offset, shown) in renamed {
+            if let Some(slot) = self.slots.get_mut(&offset) {
+                slot.name = Some(shown);
+            }
+        }
+    }
+
+    /// The name shown for the function or the global at `address`.
+    fn shown_place(&self, address: u64, kind: &str) -> Option<String> {
+        if kind == "a function" {
+            return self.function_name(address);
+        }
+        let named = self.set.global_name(address).map(str::to_owned);
+        named.or_else(|| self.globals.get(&address)?.name.clone())
+    }
+
+    /// Whether `ident` is a frame slot (`local_24`) that a debug file names.
+    fn slot_named(&self, ident: &str) -> bool {
+        let slot = frame_slot_offset(ident).and_then(|offset| self.slots.get(&offset));
+        slot.is_some_and(|slot| {
+            slot.name.is_some() && self.size_of(&slot.ty) == self.named_widths.get(ident).copied()
+        })
+    }
+
+    /// The offset of the stack slot `text` starts with, `local_24` or
+    /// `rsp - 0x24`.
+    fn slot_at(&self, text: &str) -> Option<i64> {
+        let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        if let Some(step) = text.strip_prefix(self.stack_pointer) {
+            let (sign, step) = match step.strip_prefix(" - 0x") {
+                Some(step) => (-1, step),
+                None => (1, step.strip_prefix(" + 0x")?),
+            };
+            return Some(sign * i64::from_str_radix(step.split(word).next()?, 16).ok()?);
+        }
+        frame_slot_offset(text.split(word).next()?)
+    }
+
+    /// The stack slots `text` names, each with its offset: `local_24`, or
+    /// the stack pointer for `rsp - 0x24`.
+    fn slot_words<'l>(&'l self, text: &'l str) -> impl Iterator<Item = (i64, &'l str)> + 'l {
+        [self.stack_pointer, "local_", "var_"]
+            .into_iter()
+            .flat_map(move |start| text.match_indices(start))
+            .filter_map(move |(at, start)| {
+                let word = match start == self.stack_pointer {
+                    true => start,
+                    false => &text[at..identifier_end(text.as_bytes(), at)],
+                };
+                Some((self.slot_at(&text[at..])?, word))
+            })
+    }
+
+    /// The offsets of the stack slots the text has.
+    fn slots_in_text(&self, lines: &[SourceLine]) -> std::collections::BTreeSet<i64> {
+        lines
+            .iter()
+            .flat_map(|line| self.slot_words(&line.text).map(|(offset, _)| offset))
+            .collect()
+    }
+
+    /// The one place in the body where the text has the register of the
+    /// parameter `name`: the line and the token. None when it has more.
+    fn used_once<'l>(
+        &self,
+        name: &str,
+        lines: &'l [SourceLine],
+    ) -> Option<(usize, &'l crate::decompile::tokens::Token)> {
+        let named = |var: &Var| var.name.as_deref() == Some(name);
+        if !self.vars.values().any(named) {
+            return None;
+        }
+        let mut found = None;
+        for (index, line) in lines.iter().enumerate() {
+            if !line.text.starts_with(' ') {
+                continue;
+            }
+            for token in &line.tokens {
+                #[cfg(test)]
+                NAMES_PASSED.set(NAMES_PASSED.get() + 1);
+                let text = token_text(&line.text, token).unwrap_or_default();
+                if self.vars.get(text).is_some_and(named) && found.replace((index, token)).is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
+    /// The slot at `offset`, if it is where the code keeps the parameter of
+    /// the same name: the register the parameter came in is copied there,
+    /// `local_24 = rdi;`, and used for nothing else (`token` in line
+    /// `copied`, [`Self::used_once`]). Slot and parameter are one variable
+    /// then, provided that nothing uses the slot before, that the copy is
+    /// made once and whole, and that no other name of the text has a part of
+    /// the slot.
+    fn home_slot(
+        &self,
+        offset: i64,
+        slot: &Var,
+        (copied, token): (usize, &crate::decompile::tokens::Token),
+        lines: &[SourceLine],
+    ) -> Option<(String, Home)> {
+        let size = self.size_of(&slot.ty)?;
+        let register = token_text(&lines[copied].text, token)?;
+        let var = &self.vars[register];
+        if var.applied || slot.applied || c::render(&var.ty, "") != c::render(&slot.ty, "") {
+            return None;
+        }
+        // A statement of the body itself, not of a block in it.
+        let copy = lines[copied].text.strip_prefix("    ")?;
+        let (ident, value) = copy.strip_suffix(';')?.split_once(" = ")?;
+        let cast = value.strip_suffix(register)?;
+        let whole = |part: &str| self.stored_size(part).is_some_and(|stored| stored >= size);
+        if usize::from(token.len) != register.len()
+            || !(cast.is_empty() || cast.starts_with('(') && cast.find(')') == Some(cast.len() - 1))
+            || !whole(value)
+            || !whole(register)
+            || self.named_widths.get(ident) != Some(&size)
+            || frame_slot_offset(ident) != Some(offset)
+            || self.vars.contains_key(ident)
+            || self.variable_name(ident).is_some()
+            || self.variable_name(register).is_some()
+        {
+            return None;
+        }
+        let declared = lines[..copied].iter().position(|line| {
+            let mut names = declarators(line).into_iter();
+            names.any(|(_, _, name)| name == ident)
+        })?;
+        let place = offset..offset.checked_add(i64::try_from(size).ok()?)?;
+        for (index, line) in lines.iter().enumerate() {
+            let mut words = self.slot_words(&line.text);
+            // A label may be jumped to from below, and the copy made again.
+            if index < copied && index != declared {
+                let label = line.text.trim_end().ends_with(':');
+                if label || words.any(|(at, _)| place.contains(&at)) {
+                    return None;
+                }
+            } else if words.any(|(at, word)| {
+                place.contains(&at) && word != ident && (word != self.stack_pointer || at != offset)
+            }) {
+                return None;
+            }
+        }
+        let home = Home {
+            register: register.to_owned(),
+            declared,
+            copied,
+        };
+        Some((ident.to_owned(), home))
+    }
+
+    /// Whether the header shows every parameter that has a slot in `homes`.
+    /// The slots are parameters of the header then.
+    fn enter_homes(&mut self) -> bool {
+        let shown = |home: &Home| self.header_registers.contains(&home.register);
+        if !self.homes.values().all(shown) {
+            return false;
+        }
+        for (ident, home) in &self.homes {
+            let var = self.vars[&home.register].clone();
+            self.vars.insert(ident.clone(), var);
+            self.header_registers.insert(ident.clone());
+        }
+        true
+    }
+
+    /// The edits that leave out the declarations of the slots in `homes` and
+    /// the copies made there. The lines stay, empty, and keep their numbers.
+    fn home_edits(&self, lines: &[SourceLine]) -> Vec<(usize, LineEdit)> {
+        let cut = |index: usize, start: usize, end: usize| {
+            let was = lines[index].text[start..end].trim();
+            let edit = LineEdit {
+                start,
+                end,
+                text: String::new(),
+                kind: "home",
+                was: was.to_owned(),
+                declared: None,
+            };
+            (index, edit)
+        };
+        let mut edits = Vec::new();
+        let mut declared = std::collections::BTreeSet::new();
+        for home in self.homes.values() {
+            edits.push(cut(home.copied, 0, lines[home.copied].text.len()));
+            declared.insert(home.declared);
+        }
+        for index in declared {
+            let names = declarators(&lines[index]);
+            let gone = |name: &str| self.homes.contains_key(name);
+            let Some(last) = names.iter().rposition(|(_, _, name)| !gone(name)) else {
+                edits.push(cut(index, 0, lines[index].text.len()));
+                continue;
+            };
+            for (at, &(start, end, name)) in names.iter().enumerate() {
+                if at < last && gone(name) {
+                    edits.push(cut(index, start, names[at + 1].0));
+                } else if at == last && at + 1 < names.len() {
+                    edits.push(cut(index, end, names[names.len() - 1].1));
+                }
+            }
+        }
+        edits
+    }
+
+    /// The edits that leave out `uint32_t ecx;` where the header shown has a
+    /// parameter in this register. The text has the line where its own header
+    /// does not take the register and a `push` shows it.
+    fn declared_twice(&self, lines: &[SourceLine]) -> Vec<(usize, LineEdit)> {
+        const LINE_END: &str = "; /* value at entry, no parameter */";
+        let numbered = lines.iter().enumerate();
+        let twice = numbered.filter(|(_, line)| {
+            let declaration = line.text.strip_suffix(LINE_END);
+            let name = declaration.and_then(|text| text.rsplit(' ').next());
+            name.is_some_and(|name| self.header_registers.contains(name))
+        });
+        let edits = twice.map(|(index, line)| {
+            let edit = LineEdit {
+                start: 0,
+                end: line.text.len(),
+                text: String::new(),
+                kind: "home",
+                was: line.text.trim().to_owned(),
+                declared: None,
+            };
+            (index, edit)
+        });
+        edits.collect()
+    }
+
     /// Note that an applied variable's type produced an edit, so the caller
     /// can tell whether storing it changed anything.
     fn note_used(&mut self, ident: &str) {
@@ -2327,6 +5919,73 @@ impl Context<'_> {
             && var.applied
         {
             self.used_variables.insert(var.key.clone());
+        }
+    }
+
+    fn note_frame_object(&mut self, var: &Var) {
+        if let Some(name) = &var.name
+            && !matches!(var.ty, Ty::Unknown { .. })
+        {
+            self.frame_objects.insert(name.clone(), var.ty.clone());
+        }
+    }
+
+    /// Declare the objects of the frame the text names and no line declares:
+    /// `lua_Debug ar;` where `&ar` stands for `rsp - 0x78`. The declarations
+    /// are in front of the first line of the body, so every line keeps its
+    /// number.
+    fn declare_frame_objects(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+        if self.frame_objects.is_empty() {
+            return;
+        }
+        let Some((at, _)) = self.own_parameters(lines, false) else {
+            return;
+        };
+        let Some(first) = lines.get(at + 1).filter(|line| line.text.starts_with(' ')) else {
+            return;
+        };
+        let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        let names = |text: &str, name: &str| text.split(word).any(|part| part == name);
+        // A parameter and the slot the code keeps it in are one variable.
+        let header = &edits[at];
+        let in_header = |name: &str| match header.is_empty() {
+            true => names(&lines[at].text, name),
+            false => header.iter().any(|edit| names(&edit.text, name)),
+        };
+        let mut declared = String::new();
+        for (name, ty) in &self.frame_objects {
+            let shown = || {
+                let mut body = edits[at + 1..].iter().flatten();
+                body.any(|edit| names(&edit.text, name))
+            };
+            if !self.declared_objects.contains(name) && !in_header(name) && shown() {
+                declared.push_str(&c::render_for(ty, name, self.abi.pointer_size));
+                declared.push_str("; ");
+            }
+        }
+        if !declared.is_empty() {
+            let mut start = first.text.len() - first.text.trim_start().len();
+            // The word `return` that goes ([`void_returns`]) is blank already.
+            let mut gone = edits[at + 1].iter();
+            if let Some(edit) = gone.find(|edit| edit.kind == "void_return") {
+                start = start.min(edit.start);
+            }
+            // A line that is left out ([`Context::home_edits`]) has room.
+            if let Some(edit) = edits[at + 1].iter_mut().find(|edit| edit.start < start) {
+                edit.text = format!("{}{}", &first.text[..start], declared.trim_end());
+                return;
+            }
+            edits[at + 1].insert(
+                0,
+                LineEdit {
+                    start,
+                    end: start,
+                    text: declared,
+                    kind: "declaration",
+                    was: String::new(),
+                    declared: None,
+                },
+            );
         }
     }
 
@@ -2398,19 +6057,21 @@ impl Context<'_> {
     }
 
     /// The prototype in place of the header line. When its parameter count
-    /// agrees with the code's, the whole prototype is shown. When it does
+    /// agrees with the code's, or the function's own declaration decides
+    /// ([`Context::own_declaration`]), the whole prototype is shown. When
     /// not, the parameters both have (the code names its parameters by
     /// argument register, in order) are shown with the declared types and
     /// names, a parameter only the code has keeps its inferred type, and
     /// a parameter only the prototype has is left out; the reply says the
     /// header shows the prototype in part. A function the binary names
     /// (`sub_<entry>` is the name of one it does not) keeps its header
-    /// when the counts differ, as before.
+    /// when the counts differ ([`Context::header_types`]).
     fn header(
         &mut self,
         line: &SourceLine,
         name: Option<&str>,
         sig: &Signature,
+        declared: Option<&Signature>,
     ) -> Option<LineEdit> {
         let function = line.tokens.iter().find(|token| {
             token.kind == TokenKind::Function
@@ -2419,23 +6080,85 @@ impl Context<'_> {
                         address: self.entry,
                     })
         })?;
-        let mut params: Vec<_> = line
-            .tokens
-            .iter()
-            .filter(|token| token.kind == TokenKind::Param)
-            .collect();
-        params.sort_by_key(|token| token.start);
+        let mut params = in_order(line);
+        params.retain(|token| token.kind == TokenKind::Param);
         let end = line.text.rfind(") {").map(|at| at + 1)?;
-        if line.text.trim_start().starts_with("//") || (function.start as usize) > end {
+        if matches!(self.abi, Abi::WIN32_X86 | Abi::SYSV_I386) {
+            self.beside = self.leave_out_beside(line, &mut params, sig);
+        }
+        // Of the parameters the code may not take, the prototype settles as
+        // many as it has more than the code is proven to take.
+        let places = &self.code_places.places;
+        let mut missing = sig.params.len().saturating_sub(
+            params
+                .iter()
+                .filter(|token| !is_uncertain(&line.text, token.start as usize))
+                .count(),
+        );
+        let mut uncertain = Vec::new();
+        params.retain(|token| {
+            if !is_uncertain(&line.text, token.start as usize) {
+                return true;
+            }
+            let name = token_text(&line.text, token);
+            let settled = if places.is_empty() {
+                let open = missing > 0;
+                missing = missing.saturating_sub(1);
+                open
+            } else {
+                places.iter().any(|place| Some(place.first) == name)
+            };
+            if !settled {
+                uncertain.push(*token);
+            }
+            settled
+        });
+        // `    if (sub_1000(rdi)) {` is a call of the function by itself.
+        if line.text.starts_with([' ', '\t'])
+            || line.text.starts_with("//")
+            || (function.start as usize) > end
+        {
             return None;
         }
+        // AArch64: the address of the result stands in front of the
+        // parameters (`decompile::result_addresses`), and a declaration does
+        // not state it. If the declared result is no struct, the inferred header
+        // stays: equal counts would be an accident, and every name one register
+        // off.
+        let mut address = None;
+        let mut inferred = None;
+        let mut beside = None;
+        if params
+            .first()
+            .and_then(|first| token_text(&line.text, first))
+            == Some(RESULT_REGISTER)
+        {
+            let x8 = self.vars.get(RESULT_REGISTER);
+            let x8 = x8.filter(|x8| !x8.applied && x8.name.as_deref() == Some(RESULT_ADDRESS))?;
+            if let Ty::Unknown { reason, .. } = &x8.ty {
+                let start = params[0].start as usize;
+                let open = line.text.get(..start)?.rfind('(')?;
+                let ty = line.text.get(open + 1..start)?.to_owned();
+                inferred = Some((ty, reason.clone()));
+            }
+            // The body can return what X0 holds as well.
+            let result = line.text.get(..function.start as usize)?.trim_start();
+            beside = (result.trim_end() != "void").then(|| result.to_owned());
+            address = Some(x8.ty.clone());
+            params.remove(0);
+        }
+        let with_address = address.is_some();
+        let declared_address = with_address && inferred.is_none();
         // Only the i386 ELF entry-word layer marks the first stack word
         // with both an assumed type and an assumed parameter token. Check
         // the stored header here, since load_signature can be memoized on
         // a page with no header. Even equal counts do not map these words
         // to parameters, and a prototype would leave the body names unbound.
         use crate::decompile::origin::{Basis, EMPTY_ORIGIN};
+        // (Of the debug data [`Context::note_undeclared`] says it.)
         if self.abi == Abi::SYSV_I386
+            && self.declaration != Declaration::DebugInfo
+            && self.code_places.places.is_empty()
             && let Some(first) = params.first()
             && first.basis == Basis::Assumed
             && first.origin == EMPTY_ORIGIN
@@ -2465,7 +6188,7 @@ impl Context<'_> {
             .or(name)
             .map(|name| crate::ident::display(name).into_owned())
             .unwrap_or_else(|| original.to_owned());
-        let registers = store::argument_registers(&self.abi);
+        let registers = self.registers;
         if self.native_arm_names
             && (params.is_empty()
                 || params.iter().any(|token| {
@@ -2477,6 +6200,7 @@ impl Context<'_> {
             // the stored names before replacing any of them.
             let start = line.text.len() - line.text.trim_start().len();
             let was = line.text.get(start..end)?;
+            let settled = without_parameters(line, &uncertain).replace(UNCERTAIN, "");
             let mut expected = safe_signature(sig);
             for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
                 *param = binding.register.to_owned();
@@ -2486,7 +6210,10 @@ impl Context<'_> {
                     .iter()
                     .zip(&self.arm_names)
                     .any(|(token, binding)| token_text(&line.text, token) != Some(binding.register))
-                || c::render_signature(original, &expected) != was
+                || Some(c::render_signature(original, &expected).as_str())
+                    != settled
+                        .get(start..)
+                        .and_then(|text| text.strip_suffix(" {"))
             {
                 self.header_partial = Some(
                     "the stored AAPCS32 return type, parameters or register order differ from the prototype, so only matching names are shown".into()
@@ -2496,25 +6223,88 @@ impl Context<'_> {
             for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
                 param.clone_from(&binding.shown);
             }
+            if !uncertain.is_empty() {
+                self.own_declaration(line, &uncertain, sig, true);
+            }
             return Some(LineEdit {
                 start,
                 end,
                 text: c::render_signature(&shown, &expected),
                 kind: "signature",
                 was: was.to_owned(),
+                declared: None,
             });
         }
-        let covered = params.len().min(sig.params.len());
-        let counts_agree = params.len() == sig.params.len();
+        let mut covered = params.len().min(sig.params.len());
+        let mut counts_agree = params.len() == sig.params.len();
+        let mut registers = registers;
+        let mut in_registers = params.len();
+        let matched: Vec<&str> = self
+            .code_places
+            .places
+            .iter()
+            .map(|place| place.first)
+            .collect();
+        if !matched.is_empty() {
+            registers = &matched;
+            in_registers = matched.len();
+            covered = matched.len();
+            counts_agree = true;
+        } else if self.code_places.unsettled.is_some() {
+            // [`Context::note_undeclared`] says what is missing.
+            covered = sig.params.len();
+            counts_agree = true;
+        } else if self.this_in_ecx(sig) {
+            // The body names the others by their place on the stack. With as
+            // many of them as the prototype has, the header is still the
+            // prototype, and [`Context::note_undeclared`] says which names
+            // of the body it does not declare.
+            registers = &["ecx"];
+            in_registers = params.len().min(1);
+            covered = in_registers;
+        }
+        if counts_agree {
+            // A marked register the prototype has a parameter in is that one.
+            uncertain.retain(|token| {
+                token_text(&line.text, token).is_none_or(|name| !self.vars.contains_key(name))
+            });
+        }
+        // The debug data of the file and a prototype somebody declared settle
+        // the other marked ones; one of another tool leaves them here.
+        let settles = self.declaration != Declaration::Other;
+        let mut checked = Vec::new();
+        // 32-bit x86 code: [`Context::note_undeclared`].
+        if !counts_agree || self.abi == Abi::AAPCS32 || self.abi.pointer_size == 8 {
+            checked.clone_from(&params);
+        }
+        if settles {
+            checked.extend(&uncertain);
+        }
+        // Where the place of the result is not known,
+        // [`Context::note_undeclared`] names them.
+        if counts_agree && self.code_places.unsettled.is_some()
+            || self.own_declaration(line, &checked, sig, counts_agree)
+        {
+            covered = sig.params.len();
+            counts_agree = true;
+            if settles {
+                uncertain.clear();
+            }
+        }
         if !counts_agree {
             // The k-th parameter the code shows is the k-th argument
             // register, and the k-th parameter of the prototype is passed
             // there only when every one before it is an integer one.
-            let in_order = params.iter().enumerate().all(|(index, token)| {
-                registers.get(index).is_some_and(|register| {
-                    token_text(&line.text, token) == Some(*register) && (token.start as usize) < end
-                })
-            });
+            let in_order = params[..in_registers]
+                .iter()
+                .enumerate()
+                .all(|(index, token)| {
+                    registers.get(index).is_some_and(|register| {
+                        token_text(&line.text, token) == Some(*register)
+                            && (index >= covered || self.vars.contains_key(*register))
+                            && (token.start as usize) < end
+                    })
+                });
             let integers = sig.params[..covered]
                 .iter()
                 .all(|(_, ty)| integer_class(ty, &self.abi, &self.resolvers, 0));
@@ -2534,29 +6324,80 @@ impl Context<'_> {
         // prototype leaves unnamed (a decorated C++ name states no names)
         // is printed as the body refers to it, its register.
         let mut shown_sig = sig.clone();
+        // An address the caller passed is not always returned as well.
+        if declared.is_some_and(|declared| declared.ret != sig.ret)
+            && line.text.get(..function.start as usize)?.trim() == "void"
+        {
+            shown_sig.ret = None;
+        }
         if !counts_agree {
             shown_sig.params.truncate(covered);
+        } else if let Some(declared) = declared
+            && declared.ret.is_some()
+            && !sig.params.iter().any(|(param, _)| param == RESULT_ADDRESS)
+        {
+            // The address of the result is a parameter of the code that this
+            // header does not have.
+            shown_sig.ret.clone_from(&declared.ret);
         }
-        for (index, (param, _)) in shown_sig.params.iter_mut().enumerate() {
-            if let Some(register) = registers.get(index)
-                && self.vars.get(*register).is_some_and(|var| {
+        let mut wide = Vec::new();
+        for (index, (param, ty)) in shown_sig.params.iter_mut().enumerate() {
+            if let Some(&Some(register)) = self.places.get(index)
+                && self.vars.get(register).is_some_and(|var| {
                     var.name.as_deref() == Some(param.as_str())
                         || (param.is_empty() && var.name.is_none())
                 })
             {
                 *param = self.display(register);
+                if let Some(stored) = self.wide.get(register) {
+                    wide.push(format!(
+                        "{param} is declared `{}`, and the code uses more of its register, so the header shows `{}`",
+                        c::render(&safe_ty(ty), ""),
+                        c::render(stored, "")
+                    ));
+                    *ty = stored.clone();
+                } else if self.text_typed.contains_key(register) {
+                    // `uint32_t rdi[4]`: not all of it stands before the name.
+                    let stored = StoredText(self)
+                        .name(register)
+                        .filter(|ty| !matches!(ty, Ty::Array { .. }));
+                    if let Some(stored) = stored {
+                        if let Some(kept) = self.text_typed.get_mut(register) {
+                            let size = self.abi.pointer_size;
+                            let pointer =
+                                matches!(&stored, Ty::Pointer { size: s, .. } if *s == size);
+                            kept.open = kept.open.take().filter(|_| pointer);
+                        }
+                        *ty = stored;
+                        continue;
+                    }
+                    if let Some(kept) = self.text_typed.get_mut(register) {
+                        kept.unread = true;
+                    }
+                }
             }
-        }
-        for (_, ty) in &shown_sig.params {
             self.note_type(ty);
+        }
+        let result_name = self.display(RESULT_REGISTER);
+        if let Some(ty) = address {
+            self.note_type(&ty);
+            shown_sig.ret = None;
+            if inferred.is_none() {
+                shown_sig.params.insert(0, (result_name.clone(), ty));
+            }
         }
         // Every name in the prototype is printed as code.
         let shown_sig = safe_signature(&shown_sig);
-        let mut text = c::render_signature(&shown, &shown_sig);
-        if !counts_agree {
+        let mut text = c::render_signature_for(&shown, &shown_sig, self.abi.pointer_size);
+        let own: &[_] = if counts_agree {
+            &[]
+        } else {
+            &params[covered..]
+        };
+        if !counts_agree || (!uncertain.is_empty() && !sig.variadic) {
             // The parameters only the code has, as it prints them.
             let mut extra = Vec::new();
-            for token in &params[covered..] {
+            for token in own.iter().chain(&uncertain) {
                 let start = token.start as usize;
                 let token_end = start + usize::from(token.len);
                 let register = token_text(&line.text, token)?;
@@ -2574,11 +6415,13 @@ impl Context<'_> {
                 return None;
             }
             let mut list: Vec<String> = Vec::new();
-            if covered > 0 {
+            if covered > 0 || declared_address {
                 list.push(text[open + 1..text.len() - 1].to_owned());
             }
             list.extend(extra);
             text = format!("{}({})", &text[..open], list.join(", "));
+        }
+        if !counts_agree {
             let missing: Vec<String> = sig.params[covered..]
                 .iter()
                 .enumerate()
@@ -2607,16 +6450,49 @@ impl Context<'_> {
                     if missing.len() == 1 { "is" } else { "are" }
                 ));
             }
-            self.header_partial = Some(reason);
+            wide.insert(0, reason);
         }
+        if !wide.is_empty() {
+            // [`Context::own_declaration`] may have said something already.
+            let before = self.header_partial.take();
+            wide.splice(..0, before);
+            self.header_partial = Some(wide.join("; "));
+        }
+        let mut also = Vec::new();
+        if let Some((ty, reason)) = inferred {
+            let open = text.find(&format!("{shown}("))? + shown.len() + 1;
+            let rest = match text.get(open..text.len() - 1)? {
+                "" | "void" => String::new(),
+                rest => format!(", {rest}"),
+            };
+            text = format!("{}{ty}{result_name}{rest})", &text[..open]);
+            also.push(format!(
+                "the header shows the inferred type of {result_name}: {reason}"
+            ));
+        }
+        if let Some(result) = beside {
+            text = format!("{result}{}", text.strip_prefix("void ")?);
+            also.push("the code returns a value beside the result in memory, which the prototype does not have, and the header shows its inferred type".to_owned());
+        }
+        if !also.is_empty() {
+            also.splice(0..0, self.header_partial.take());
+            self.header_partial = Some(also.join("; "));
+        }
+        self.shown_result = shown_sig.ret.clone();
+        // With all of the prototype, the header has those on the stack too.
+        let (passed, on_stack) = match counts_agree {
+            true => (registers.len(), self.places.as_slice()),
+            false => (covered, &[][..]),
+        };
         self.header_registers = registers
             .iter()
-            .take(if counts_agree {
-                registers.len()
-            } else {
-                covered
-            })
+            .take(passed)
+            .chain(on_stack.iter().flatten())
+            .chain(declared_address.then_some(&RESULT_REGISTER))
             .filter(|register| self.vars.get(**register).is_some_and(|var| !var.applied))
+            .filter(|register| {
+                !self.wide.contains_key(**register) && !self.text_typed.contains_key(**register)
+            })
             .map(|register| (*register).to_owned())
             .collect();
         let start = line.text.len() - line.text.trim_start().len();
@@ -2626,15 +6502,1635 @@ impl Context<'_> {
             text,
             kind: "signature",
             was: line.text[start..end].to_owned(),
+            declared: None,
         })
+    }
+
+    /// Take the registers a function of 32-bit x86 code reads beside its
+    /// arguments out of `params`, those of its own header, and return their
+    /// names. In ecx and edx alone the code does not say which they are: they
+    /// are none where the declared convention passes nothing there and the
+    /// others are as many as `sig` has.
+    fn leave_out_beside(
+        &self,
+        line: &SourceLine,
+        params: &mut Vec<&crate::decompile::tokens::Token>,
+        sig: &Signature,
+    ) -> std::collections::BTreeSet<String> {
+        let name = |token: &&crate::decompile::tokens::Token| {
+            token_text(&line.text, token).unwrap_or_default()
+        };
+        let names: Vec<&str> = params.iter().map(name).collect();
+        let mut beside = params.split_off(x86_arguments(&names));
+        if self.code_places.places.is_empty() && self.code_places.unsettled.is_none() {
+            let registers = params
+                .iter()
+                .take_while(|token| !name(token).starts_with("stack_"))
+                .count();
+            let passed = match sig.calling_convention.as_deref() {
+                Some("fastcall") => 2,
+                _ => usize::from(self.this_in_ecx(sig)),
+            };
+            if registers > passed && params.len() == sig.params.len() + registers - passed {
+                beside.extend(params.drain(passed..registers));
+            }
+        }
+        beside.iter().map(|token| name(token).to_owned()).collect()
+    }
+
+    /// Whether `line` is the header of the function itself. A call of itself
+    /// in a condition also ends in `) {`.
+    fn is_header(&self, line: &SourceLine) -> bool {
+        // `/*double*/ uint64_t f(` is a header as well.
+        line.text.trim_end().ends_with(") {")
+            && !line.text.starts_with(' ')
+            && !line.text.starts_with("//")
+            && line.tokens.iter().any(|token| {
+                token.kind == TokenKind::Function
+                    && token.entity
+                        == Some(EntityRef::Address {
+                            address: self.entry,
+                        })
+            })
+    }
+
+    /// Whether `sig` is the header of a function whose code takes another
+    /// number of parameters, `params` of `header`. C allows a parameter that
+    /// the code does not use. A register it uses beside those of the
+    /// prototype is most often one a call with inferred arguments would get.
+    /// So the debug data of the file decides, and a prototype somebody
+    /// declared unless the code does more with such a register, or
+    /// `decided`: the numbers agree. The reply names them, in 32-bit ARM code
+    /// also where the numbers agree: a parameter that is no integer of one
+    /// register keeps their names. An argument the text marks, and whose
+    /// register the header of the code marks too, is left out instead: after
+    /// the declaration the register holds nothing at the entry.
+    fn own_declaration(
+        &mut self,
+        header: &SourceLine,
+        params: &[&crate::decompile::tokens::Token],
+        sig: &Signature,
+        decided: bool,
+    ) -> bool {
+        if !decided && self.declaration == Declaration::Other {
+            return false;
+        }
+        let mut names: Vec<&str> = params
+            .iter()
+            .filter_map(|token| token_text(&header.text, token))
+            .collect();
+        names.retain(|name| !self.arm.words.contains_key(*name));
+        let named = names.iter().all(|name| self.vars.contains_key(*name));
+        if decided && named && self.arm.reason.is_none() {
+            return true;
+        }
+        let known = self.held_registers(sig).filter(|_| !self.go);
+        let not_passed = self.not_passed(header, params, known.as_ref());
+        // By register: handed on at most, for a parameter whose name the
+        // body does not have, and all others.
+        let (mut handed_on, mut passed) = (Vec::new(), Vec::new());
+        let (mut used, mut unknown) = (Vec::new(), Vec::new());
+        // How often the body has each, and whether it only hands it on.
+        let mut uses: HashMap<&str, (usize, bool)> = names
+            .iter()
+            .filter(|name| !self.vars.contains_key(**name) && !not_passed.contains(**name))
+            .map(|name| (*name, (0, true)))
+            .collect();
+        for line in self.lines.iter().filter(|line| line.text != header.text) {
+            let mut arguments = None;
+            for token in line.tokens.iter().filter(|t| t.kind == TokenKind::Param) {
+                let name = token_text(&line.text, token).unwrap_or_default();
+                let Some((count, handed_on)) = uses.get_mut(name) else {
+                    continue;
+                };
+                *count += 1;
+                if *handed_on {
+                    let arguments = arguments.get_or_insert_with(|| inferred_arguments(&line.text));
+                    let start = token.start as usize;
+                    *handed_on = whole_argument(&line.text, arguments, start, start + name.len());
+                }
+            }
+        }
+        for name in &names {
+            let Some(&(uses, only_handed_on)) = uses.get(name) else {
+                continue;
+            };
+            let mut place = known.as_ref().and_then(|known| known.get(*name));
+            if place.is_none() && name.starts_with("stack_") {
+                place = Some(&Held::Unknown);
+            }
+            let shown = self.display(name);
+            match (uses, place) {
+                (0, _) => {}
+                (_, Some(&(Held::Parameter(index) | Held::Address(index)))) => {
+                    let what = match place {
+                        Some(Held::Address(_)) => "the address of ",
+                        _ => "",
+                    };
+                    let (param, _) = &sig.params[index];
+                    if param.is_empty() {
+                        passed.push(format!("{shown} for {what}parameter {}", index + 1));
+                    } else {
+                        passed.push(format!(
+                            "{shown} for {what}{}",
+                            crate::ident::display(param)
+                        ));
+                    }
+                }
+                (_, Some(Held::Unknown)) => unknown.push(shown),
+                (_, None) if known.is_none() => unknown.push(shown),
+                (_, None) if only_handed_on => handed_on.push(*name),
+                (_, None) => used.push(shown),
+            }
+        }
+        if !decided
+            && self.declaration == Declaration::Declared
+            && !(used.is_empty() && unknown.is_empty())
+        {
+            return false;
+        }
+        self.not_passed = not_passed;
+        // [`Context::note_undeclared`] names the ones of 32-bit x86 code.
+        if matches!(self.abi, Abi::WIN32_X86 | Abi::SYSV_I386) {
+            return true;
+        }
+        let mut reasons = Vec::new();
+        for (names, place) in [
+            (used, "the prototype has no parameter there"),
+            (
+                unknown,
+                "which parameter of the prototype each one is, is not known",
+            ),
+        ] {
+            if !names.is_empty() {
+                reasons.push(format!(
+                    "the text uses {}, which the header does not declare: {place}",
+                    names.join(", ")
+                ));
+            }
+        }
+        if !passed.is_empty() {
+            let pushed = passed.iter().all(|name| name.starts_with("stack_"));
+            reasons.push(format!(
+                "the text uses {}, and the header does not declare the {}",
+                passed.join(", "),
+                if pushed { "stack word" } else { "register" }
+            ));
+        }
+        if !handed_on.is_empty() {
+            let them = if handed_on.len() == 1 { "it" } else { "them" };
+            let shown: Vec<String> = handed_on.iter().map(|name| self.display(name)).collect();
+            reasons.push(format!(
+                "the text hands on {} to calls whose arguments are inferred; the prototype has no parameter there, and the calls may not take {them}",
+                shown.join(", "),
+            ));
+        }
+        reasons.extend(self.arm.reason.clone());
+        // What was found with the prototype still holds.
+        let before = self.header_partial.take();
+        reasons.splice(..0, before);
+        self.header_partial = (!reasons.is_empty()).then(|| reasons.join("; "));
+        self.handed_on = handed_on.into_iter().map(str::to_owned).collect();
+        true
+    }
+
+    /// Of the parameters `params` of `header` those the header marks, `known`
+    /// has no parameter for, and the text only has as marked arguments at the
+    /// end of a list. In front of an argument that stays, one stays too: it
+    /// keeps the position. On System V x86-64 a call that is not passed a
+    /// register is passed none of those behind it either. None where the
+    /// declaration may be that of another copy of the function
+    /// ([`Context::own_copy`]), as one made for some of its calls.
+    fn not_passed(
+        &self,
+        header: &SourceLine,
+        params: &[&crate::decompile::tokens::Token],
+        known: Option<&BTreeMap<String, Held>>,
+    ) -> std::collections::BTreeSet<String> {
+        let changed = header
+            .tokens
+            .iter()
+            .find(|token| token.kind == TokenKind::Function)
+            .and_then(|token| token_text(&header.text, token))
+            .is_none_or(changes_parameters);
+        if changed || !self.own_copy {
+            return std::collections::BTreeSet::new();
+        }
+        let mut found: std::collections::BTreeSet<String> = params
+            .iter()
+            .filter(|token| is_uncertain(&header.text, token.start as usize))
+            .filter_map(|token| token_text(&header.text, token))
+            .filter(|name| known.is_some_and(|known| !known.contains_key(*name)))
+            .filter(|name| !self.vars.contains_key(*name))
+            .map(str::to_owned)
+            .collect();
+        // One that stays keeps those in front of it.
+        while !found.is_empty() {
+            let kept = self.lines.iter().find_map(|line| {
+                let mut arguments = None;
+                line.tokens.iter().find_map(|token| {
+                    let name = token_text(&line.text, token)?;
+                    if line.text == header.text
+                        || token.kind != TokenKind::Param
+                        || !found.contains(name)
+                    {
+                        return None;
+                    }
+                    let start = token.start as usize;
+                    let end = start + name.len();
+                    let arguments = arguments.get_or_insert_with(|| inferred_arguments(&line.text));
+                    let removed = whole_argument(&line.text, arguments, start, end)
+                        && marked_tail(&line.text, start, end).is_some_and(|(tail, _)| {
+                            self.abi == Abi::SYSV_X86_64
+                                || tail.iter().all(|name| found.contains(*name))
+                        });
+                    (!removed).then(|| name.to_owned())
+                })
+            });
+            match kept {
+                Some(name) => found.remove(&name),
+                None => break,
+            };
+        }
+        found
+    }
+
+    /// Whether a declaration of a function has this name. A call of a
+    /// function without a declaration can be one of an exported function of
+    /// the same file then, and the binary is asked. The names are kept as
+    /// hashes: where two are the same, it is asked for nothing.
+    fn may_be_exported(&self, name: &str) -> bool {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hash = |name: &str| BuildHasherDefault::<DefaultHasher>::default().hash_one(name);
+        if self.abi.name.starts_with("win") {
+            return false;
+        }
+        let names = self.set.memo("types.declared_names", || {
+            let mut names = std::collections::HashSet::new();
+            for (_, entry) in self.set.kind(store::SIGNATURE) {
+                for key in ["name", "linkage_name"] {
+                    if let Some(name) = entry.value[key].as_str() {
+                        names.insert(hash(&crate::ident::display(name)));
+                    }
+                }
+            }
+            names
+        });
+        names.contains(&hash(name))
+    }
+
+    /// What the function at `address` takes, when somebody who has read its
+    /// source states a prototype and every parameter of it has a register of
+    /// its own. `name` is the one the text has for it.
+    #[inline(never)]
+    fn taken_by(&self, address: u64, name: &str) -> Option<Callee> {
+        let copy = changes_parameters(name);
+        if address == self.entry && self.signature_withheld || copy && !reduces_parameters(name) {
+            return None;
+        }
+        let key = annotations::address_key(address);
+        let entry = self.set.get(store::SIGNATURE, &key)?;
+        let value = store::unpack(&entry.value);
+        let declared = store::signature_from_json(&value).ok()?;
+        let source = store::provenance(self.set, &entry.value);
+        let linkage = value["linkage_name"].as_str().unwrap_or_default();
+        let rows = value["params"].as_array().map_or(&[][..], Vec::as_slice);
+        let changed = |row: &Value| row["location"]["complex"] == NOT_PASSED;
+        // The decorated name of this very address, and of every other name
+        // the linker has for it.
+        let decorated = self.abi.name == "win64"
+            && value["public"] == true
+            && value["prototype"] == store::PROTOTYPE_DECORATED_NAME;
+        let described = || decorated || self.describes(&value, &declared);
+        if !(source == store::DECLARED || source == store::DEBUG_INFO && described())
+            || declared.variadic
+            || value["language"] == "rust"
+            || value["language"] == store::GO
+            || source == store::DEBUG_INFO && names_rust(linkage)
+            || value[store::REORDERED] == true
+            || self.from_pdb(&value) && matches!(declared.ret(), Ty::Unknown { .. })
+            || rows.iter().any(changed)
+        {
+            return None;
+        }
+        let placed = |row: &Value| {
+            let at = &row["location"];
+            self.entry_register(at).is_some() || at["offset"].is_i64()
+        };
+        // The code can be a copy that is passed less.
+        let copied = source == store::DEBUG_INFO
+            && !decorated
+            && !own_symbol(&value, name)
+            && !rows.iter().all(placed);
+        // GCC leaves parameters out of a copy, or passes what one points to
+        // instead of it. Neither has happened where each one of the original
+        // is in a register at the entry.
+        let received = |row: &Value| self.entry_register(&row["location"]).is_some();
+        let reduced = copy && !(source == store::DEBUG_INFO && rows.iter().all(received));
+        if reduced && name.split(['.', '_']).any(|part| part == "isra") {
+            return None;
+        }
+        let received = self.receive(&value, &declared, &[], None).ok()?;
+        // The helpers of the run-time ABI are called with the core registers
+        // in every file.
+        let arm = self.abi == Abi::AAPCS32;
+        if received.code.unsettled.is_some()
+            || received.maybe_address
+            || arm && name.starts_with("__aeabi_")
+        {
+            return None;
+        }
+        let unplaced = |whole| self.unplaced(&received.signature, whole);
+        if copied || reduced {
+            return unplaced(false);
+        }
+        let mut held = if arm {
+            self.arm_registers(&received.signature, self.arm.file)
+        } else {
+            match self.held_registers(&received.signature) {
+                Some(held) => held,
+                None => return unplaced(true),
+            }
+        };
+        let integers = if arm {
+            arm_core()
+        } else {
+            store::argument_registers(&self.abi)
+        };
+        if arm {
+            // One register has several names there.
+            held.retain(|name, _| name.starts_with("arm_r") || name.starts_with("arm_s"));
+        }
+        let of = |index| {
+            let one = [Held::Parameter(index), Held::Address(index)];
+            held.values().any(|holds| one.contains(holds))
+        };
+        let on_stack = |name: &String| name.starts_with("stack_");
+        if held.values().any(|holds| *holds == Held::Unknown) {
+            return None;
+        }
+        if held.keys().any(on_stack) || !(0..received.signature.params.len()).all(of) {
+            return unplaced(true);
+        }
+        let count = received.signature.params.len();
+        // How many registers of integers and of numbers each parameter has.
+        let has = |index: usize| {
+            let of_it = held
+                .iter()
+                .filter(|(_, holds)| **holds == Held::Parameter(index));
+            let (integer, number): (Vec<_>, Vec<_>) =
+                of_it.partition(|(name, _)| integers.contains(&name.as_str()));
+            (integer.len(), number.len())
+        };
+        let each: Vec<_> = (0..count).map(has).collect();
+        // Neither the address of the result nor an object is added.
+        let as_written = count == declared.params.len();
+        let through_x8 = self.returned_through_x8(&declared.ret());
+        if self.abi.name == "win64" {
+            let (mut numbers, mut wide) = (0, 0);
+            for (index, (_, number)) in each.iter().enumerate() {
+                let size = self.number_size(&received.signature.params[index].1);
+                numbers |= u32::from(*number > 0) << index;
+                wide |= u32::from(size == Some(8)) << index;
+            }
+            return Some(Callee {
+                taken: Taken::Positions { count, numbers },
+                exact: as_written && !each.contains(&(0, 0)),
+                order: Vec::new(),
+                wide,
+                through_x8,
+                second_empty: Some(false),
+            });
+        }
+        // An argument of eight bytes can leave a register of ARM code out.
+        let last = integers.iter().rposition(|name| held.contains_key(*name));
+        let taken = last.map_or(0, |last| last + 1);
+        // Behind the last register the rest of a structure is on the stack.
+        let split = |index: usize| {
+            let words = each[index].0;
+            let value = self.arm_value(&received.signature.params[index].1);
+            words > 0 && value.is_none_or(|value| value.words != words)
+        };
+        if arm && taken == integers.len() && (0..count).any(split) {
+            return unplaced(true);
+        }
+        let numbers: std::collections::BTreeSet<usize> = held
+            .iter()
+            .filter(|(name, _)| !integers.contains(&name.as_str()))
+            .filter_map(|(_, holds)| match holds {
+                Held::Parameter(index) | Held::Address(index) => Some(*index),
+                Held::Unknown => None,
+            })
+            .collect();
+        // The text lists the integers first, then the numbers by register.
+        let place = |index: usize| match each[index] {
+            (1, 0) => Some((0, index as u32)),
+            (0, 1..) => {
+                self.number_size(&received.signature.params[index].1)?;
+                let of_it = held
+                    .iter()
+                    .filter(|(_, holds)| **holds == Held::Parameter(index));
+                let registers = of_it.filter_map(|(name, _)| {
+                    let digits = name.trim_start_matches(|c: char| !c.is_ascii_digit());
+                    digits.parse::<u32>().ok()
+                });
+                Some((1, registers.min()?))
+            }
+            _ => None,
+        };
+        let places: Option<Vec<_>> = (0..count).map(place).collect();
+        let places = places.filter(|_| as_written);
+        let exact = places.is_some() && each.iter().filter(|one| one.0 == 1).count() == taken;
+        let (mut order, mut wide) = (Vec::new(), 0);
+        if let Some(places) = places.filter(|_| exact) {
+            let mut list: Vec<usize> = (0..count).collect();
+            list.sort_by_key(|&index| places[index]);
+            for (at, &index) in list[taken..].iter().enumerate() {
+                let size = self.number_size(&received.signature.params[index].1);
+                wide |= u32::from(size == Some(8)) << at;
+            }
+            if !list.is_sorted() {
+                order = vec![0; count];
+                for (at, index) in list.into_iter().enumerate() {
+                    order[index] = at as u8;
+                }
+            }
+        }
+        let second_empty = arm && taken > 2 && !held.contains_key(integers[1]);
+        // Only a file of version 5 of the EABI says how it passes numbers.
+        let second_empty = (!second_empty || self.arm.file.is_some()).then_some(second_empty);
+        Some(Callee {
+            taken: Taken::Registers {
+                integers: taken,
+                numbers: numbers.len(),
+                // One can be in what an earlier one left free.
+                in_order: !arm,
+            },
+            exact,
+            order,
+            wide,
+            through_x8,
+            second_empty,
+        })
+    }
+
+    /// What a declaration still says where not each argument has a certain
+    /// place in the list: which of the first ones are numbers. None where
+    /// numbers have no registers of their own, and where there is none.
+    fn unplaced(&self, signature: &Signature, whole: bool) -> Option<Callee> {
+        let sysv = match self.abi.name {
+            "sysv-x86_64" => true,
+            "aapcs64" | "apple-arm64" | "win64-arm64" => false,
+            "aapcs32" if self.arm.file == Some(true) => false,
+            _ => return None,
+        };
+        // How many arguments of the text a parameter is, and of which kind.
+        let kind = |ty: &Ty| {
+            let ty = self.strip(ty);
+            let word = u64::from(self.abi.pointer_size);
+            match ty {
+                Ty::Pointer { .. } | Ty::Array { .. } | Ty::Function(_) => Some((0, 1)),
+                Ty::Base {
+                    encoding: Encoding::Other,
+                    ..
+                }
+                | Ty::Unknown { .. } => None,
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    ..
+                }
+                | Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                } => {
+                    let (count, words) = self.equal_floats(&ty, 0)??;
+                    // Two of four bytes share one register there.
+                    let halves = if sysv { count * words } else { 2 * count };
+                    let most = if sysv { 4 } else { 8 };
+                    (halves <= most).then_some((1, halves.div_ceil(2)))
+                }
+                _ => (self.size_of(&ty)? <= word).then_some((0, 1)),
+            }
+        };
+        let mut order = Vec::new();
+        for (_, ty) in &signature.params {
+            match kind(ty) {
+                Some((kind, count)) => order.extend((0..count).map(|_| kind)),
+                None if !whole => return None,
+                None => break,
+            }
+        }
+        order.contains(&1).then_some(Callee {
+            taken: Taken::Unplaced { whole },
+            exact: false,
+            order,
+            wide: 0,
+            through_x8: false,
+            second_empty: Some(false),
+        })
+    }
+
+    /// Whether an entry of a debug file states a prototype. A public symbol
+    /// of a PDB has only a mangled name. And an import of an earlier version
+    /// stored `void f(void)` also for a function of a DWARF unit that
+    /// describes no types.
+    fn describes(&self, value: &Value, declared: &Signature) -> bool {
+        value["public"].is_null()
+            && (declared.ret.is_some()
+                || !declared.params.is_empty()
+                || value[store::DESCRIBED] == true
+                || self.from_pdb(value))
+    }
+
+    /// The registers the calling convention passes the parameters of `sig`
+    /// in, as the text names them. None where the type of a parameter leaves
+    /// its register open.
+    fn held_registers(&self, sig: &Signature) -> Option<BTreeMap<String, Held>> {
+        let positional = self.abi.name == "win64";
+        let (integers, vectors) = match self.abi.name {
+            "aapcs32" => return self.arm.held.clone(),
+            "sysv-x86_64" | "aapcs64" | "apple-arm64" | "win64-arm64" => {
+                (store::argument_registers(&self.abi), 8)
+            }
+            "win64" => (store::argument_registers(&self.abi), 0),
+            _ => return None,
+        };
+        let vector_name = if integers[0] == "x0" { "v" } else { "xmm" };
+        let mut passed = BTreeMap::new();
+        let (mut next, mut vector) = (0usize, 0usize);
+        for (index, (_, ty)) in sig.params.iter().enumerate() {
+            let ty = self.strip(ty);
+            let float = matches!(
+                ty,
+                Ty::Base {
+                    encoding: Encoding::Float,
+                    ..
+                }
+            );
+            if positional {
+                // One place for each, also for the address of a larger one.
+                if let Some(name) = integers.get(index) {
+                    if float || sig.variadic {
+                        passed.insert(format!("xmm{index}"), Held::Parameter(index));
+                    }
+                    if !float || sig.variadic {
+                        passed.insert((*name).to_owned(), Held::Parameter(index));
+                    }
+                }
+                continue;
+            }
+            let size = match ty {
+                Ty::Pointer { .. } | Ty::Array { .. } | Ty::Function(_) => {
+                    u64::from(self.abi.pointer_size)
+                }
+                Ty::Base {
+                    encoding: Encoding::Other,
+                    ..
+                } => return None,
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                } => {
+                    // AArch64 passes one of more than 16 bytes by its
+                    // address, but for up to four equal floating-point ones.
+                    let large = vector_name == "v" && self.size_of(&ty)? > 16;
+                    let floats = self.equal_floats(&ty, 0)?;
+                    if !large || floats.is_some_and(|(count, _)| count <= 4) {
+                        return None;
+                    }
+                    if let Some(name) = integers.get(next) {
+                        passed.insert((*name).to_owned(), Held::Address(index));
+                    }
+                    next += 1;
+                    continue;
+                }
+                _ => self.size_of(&ty)?,
+            };
+            if float && size > 8 && vector_name == "xmm" {
+                // An 80-bit `long double` comes on the stack.
+                continue;
+            }
+            if float {
+                if vector < vectors {
+                    passed.insert(format!("{vector_name}{vector}"), Held::Parameter(index));
+                }
+                vector += 1;
+                continue;
+            }
+            if size > u64::from(self.abi.pointer_size) {
+                return None;
+            }
+            if let Some(name) = integers.get(next) {
+                passed.insert((*name).to_owned(), Held::Parameter(index));
+            }
+            next += 1;
+        }
+        for (index, word) in self.stack_words(sig).into_iter().enumerate() {
+            if let Some(word) = word {
+                passed.insert(word.to_owned(), Held::Parameter(index));
+            }
+        }
+        Some(passed)
+    }
+
+    /// What the argument registers of 32-bit ARM code hold for `signature`,
+    /// by its procedure call standard (AAPCS32). `hard` says whether
+    /// floating-point values have registers of their own; where that is not
+    /// known, only what is the same both ways.
+    #[inline(never)]
+    fn arm_registers(&self, signature: &Signature, hard: Option<bool>) -> BTreeMap<String, Held> {
+        let core = arm_core();
+        // A variadic function gets them like integers in either case.
+        let Some(hard) = hard.map(|hard| hard && !signature.variadic) else {
+            let soft = self.arm_registers(signature, Some(false));
+            let mut held = self.arm_registers(signature, Some(true));
+            for name in core {
+                if held.get(*name) != soft.get(*name) {
+                    held.insert((*name).to_owned(), Held::Unknown);
+                }
+            }
+            return held;
+        };
+        let mut held = BTreeMap::new();
+        let mut put = |name: String, holds: Held| {
+            let at = held.entry(name).or_insert(holds);
+            if *at != holds {
+                *at = Held::Unknown;
+            }
+        };
+        let float_names = |single: usize| {
+            [("s", 1), ("d", 2), ("q", 4)]
+                .map(|(name, words)| format!("arm_{name}{}", single / words))
+        };
+        // The next core register, and the single ones that are taken. Behind
+        // the first value on the stack none is split between the two.
+        let (mut next, mut pushed) = (0, false);
+        let mut singles = [false; 16];
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let holds = match self.aggregate(ty).map(|class| self.arm_passed(&class)) {
+                Some(Passed::Reference) => Held::Address(index),
+                _ => Held::Parameter(index),
+            };
+            let Some(value) = self.arm_value(ty) else {
+                for name in &core[next..] {
+                    put((*name).to_owned(), Held::Unknown);
+                }
+                for single in (0..singles.len()).filter(|&single| hard && !singles[single]) {
+                    for name in float_names(single) {
+                        put(name, Held::Unknown);
+                    }
+                }
+                break;
+            };
+            if let Some(step) = value.float.filter(|_| hard) {
+                let mut starts = (0..=singles.len() - value.words).step_by(step);
+                match starts.find(|&at| !singles[at..at + value.words].contains(&true)) {
+                    Some(at) => {
+                        for single in at..at + value.words {
+                            singles[single] = true;
+                            for name in float_names(single) {
+                                put(name, holds);
+                            }
+                        }
+                    }
+                    // None is filled in behind the first one on the stack.
+                    None => (singles, pushed) = ([true; 16], true),
+                }
+                continue;
+            }
+            if value.even {
+                next = next.next_multiple_of(2);
+            }
+            let left = core.len() - next;
+            if value.words <= left || !pushed {
+                for name in &core[next..next + value.words.min(left)] {
+                    put((*name).to_owned(), holds);
+                }
+            }
+            pushed |= value.words > left;
+            next = (next + value.words).min(core.len());
+        }
+        held
+    }
+
+    /// How the text says the words of the integers of eight bytes, and the
+    /// bits of the floating-point numbers, that 32-bit ARM code gets in core
+    /// registers. The lower word is in the first register. One that the text
+    /// uses as anything but a whole number of 32 bits keeps its own name.
+    fn words_of_numbers(
+        &self,
+        signature: &Signature,
+        lines: &[SourceLine],
+    ) -> BTreeMap<String, Word> {
+        let mut words = BTreeMap::new();
+        let Some(held) = &self.arm.held else {
+            return words;
+        };
+        for (index, (name, ty)) in signature.params.iter().enumerate() {
+            let Ty::Base { size, encoding, .. } = self.strip(ty) else {
+                continue;
+            };
+            let number = encoding == Encoding::Float;
+            let whole = matches!(encoding, Encoding::Signed | Encoding::Unsigned);
+            let pair = size == 8 && (number || whole);
+            if name.is_empty() || !pair && !(number && size == 4) {
+                continue;
+            }
+            let registers: Vec<&str> = arm_core()
+                .iter()
+                .copied()
+                .filter(|register| held.get(*register) == Some(&Held::Parameter(index)))
+                .collect();
+            if registers.len() != usize::from(pair) + 1 {
+                continue;
+            }
+            let read_as = |register: &&str| {
+                let free =
+                    !self.vars.contains_key(*register) && self.variable_name(register).is_none();
+                free.then(|| self.read_as_word(register, lines)).flatten()
+            };
+            let Some(types) = registers.iter().map(read_as).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let name = crate::ident::display(name);
+            if let ([low, high], [low_type, high_type]) = (&registers[..], &types[..]) {
+                let bits = if number {
+                    format!("zw_bits64({name})")
+                } else {
+                    name.clone().into_owned()
+                };
+                let all = match (number, encoding) {
+                    (true, _) | (_, Encoding::Unsigned) => bits.clone(),
+                    _ => format!("(uint64_t){name}"),
+                };
+                let joined = format!(" | ((uint64_t){high} << 0x20)");
+                let unsigned = types == ["uint32_t"; 2];
+                let low_word = Word {
+                    shown: format!("({low_type}){bits}"),
+                    whole: unsigned.then_some((joined, all)),
+                };
+                let high_word = Word {
+                    shown: format!("({high_type})({bits} >> 0x20)"),
+                    whole: None,
+                };
+                words.insert((*low).to_owned(), low_word);
+                words.insert((*high).to_owned(), high_word);
+            } else {
+                let sign = if types == ["int32_t"] {
+                    "(int32_t)"
+                } else {
+                    ""
+                };
+                let word = Word {
+                    shown: format!("{sign}zw_bits32({name})"),
+                    whole: None,
+                };
+                words.insert(registers[0].to_owned(), word);
+            }
+        }
+        words
+    }
+
+    /// The type of the parameter `register` in the header of the code, if it
+    /// is a whole number of 32 bits and every other line only reads its value.
+    fn read_as_word(&self, register: &str, lines: &[SourceLine]) -> Option<&'static str> {
+        let mut found = "uint32_t";
+        let read = lines.iter().all(|line| {
+            let text = line.text.as_str();
+            let mut tokens = line.tokens.iter().filter(|token| {
+                token.kind == TokenKind::Param && token_text(text, token) == Some(register)
+            });
+            tokens.all(|token| {
+                let start = token.start as usize;
+                let (before, after) = (&text[..start], &text[start + register.len()..]);
+                if self.is_header(line) {
+                    let from = before.rfind(['(', ',']).map_or(0, |at| at + 1);
+                    let ty = before[from..].trim_start();
+                    let ty = ty.strip_prefix(UNCERTAIN).unwrap_or(ty).trim_end();
+                    let known = ["uint32_t", "int32_t"].into_iter().find(|name| *name == ty);
+                    found = known.unwrap_or(found);
+                    return known.is_some();
+                }
+                let after = after.trim_start();
+                let written = after.starts_with('=') && !after.starts_with("==")
+                    || after.split_once('=').is_some_and(|(sign, _)| {
+                        ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"].contains(&sign)
+                    });
+                !written
+                    && !["[", "(", ".", "->", "++", "--"]
+                        .iter()
+                        .any(|sign| after.starts_with(sign))
+                    && !["&", "*", "++", "--"]
+                        .iter()
+                        .any(|sign| before.ends_with(sign))
+            })
+        });
+        read.then_some(found)
+    }
+
+    /// The edit for the word of a number at `start`, or for the two that the
+    /// text joins there.
+    fn word_of_number(&self, text: &str, start: usize, register: &str) -> Option<LineEdit> {
+        let word = self.arm.words.get(register)?;
+        let mut end = start + register.len();
+        let mut shown = word.shown.as_str();
+        if let Some((joined, whole)) = &word.whole
+            && text[end..].starts_with(joined.as_str())
+            && ["(", ", ", "= ", "return "]
+                .iter()
+                .any(|sign| text[..start].ends_with(sign))
+            && text[end + joined.len()..].starts_with([')', ',', ';'])
+        {
+            end += joined.len();
+            shown = whole;
+            if let Some(number) = whole.strip_prefix("(uint64_t)")
+                && values::takes_every_bit(text, start..end, &StoredText(self))
+            {
+                shown = number;
+            }
+        }
+        Some(LineEdit {
+            start,
+            end,
+            text: shown.to_owned(),
+            kind: "parameter",
+            was: text[start..end].to_owned(),
+            declared: None,
+        })
+    }
+
+    /// Whether nothing in the code speaks against what the file says of all
+    /// its functions; an attribute in the source can give one the other
+    /// convention. `names` are the parameters of the code, all in core
+    /// registers or on the stack.
+    fn arm_code_fits(
+        &self,
+        hard: bool,
+        signature: &Signature,
+        names: &[&str],
+        lines: &[SourceLine],
+    ) -> bool {
+        if !hard {
+            return !lines.iter().any(|line| {
+                line.tokens.iter().any(|token| {
+                    matches!(token.kind, TokenKind::Param | TokenKind::Global)
+                        && token_text(&line.text, token)
+                            .is_some_and(|name| arm_argument(name) && !name.starts_with("arm_r"))
+                })
+            });
+        }
+        // A parameter passed as soft float code does takes core registers
+        // which the prototype has nothing for. The address of a result is one.
+        let taken = |has: &dyn Fn(&str) -> bool| {
+            let last = arm_core().iter().rposition(|name| has(name));
+            last.map_or(0, |last| last + 1)
+        };
+        let held = self.arm_registers(signature, Some(true));
+        let result = usize::from(self.aggregate(&signature.ret()).is_some());
+        taken(&|name| names.contains(&name)) <= taken(&|name| held.contains_key(name)) + result
+    }
+
+    /// How AAPCS32 passes a value of this type; None where the type does not
+    /// say it.
+    fn arm_value(&self, ty: &Ty) -> Option<ArmValue> {
+        let ty = self.strip(ty);
+        let word = ArmValue {
+            words: 1,
+            even: false,
+            float: None,
+        };
+        let mut float = None;
+        match &ty {
+            Ty::Pointer { .. } | Ty::Function(_) => return Some(word),
+            // In a debug file this is a vector.
+            Ty::Array { .. } if self.declaration != Declaration::DebugInfo => return Some(word),
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: 4 | 8,
+                ..
+            } => float = Some((1, u64::from(self.size_of(&ty)? == 8) + 1)),
+            Ty::Base {
+                encoding: Encoding::Float | Encoding::Other,
+                ..
+            } => return None,
+            Ty::Base { size: 1..=8, .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => {}
+            Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                ..
+            } => {
+                let class = self.aggregate(&ty)?;
+                match self.arm_passed(&class) {
+                    Passed::Reference => return Some(word),
+                    Passed::Value => {}
+                    _ => return None,
+                }
+                // Compilers differ on an empty one.
+                if class.fields.is_empty() {
+                    return None;
+                }
+                float = self.equal_floats(&ty, 0)?.filter(|(count, _)| *count <= 4);
+            }
+            _ => return None,
+        }
+        let (size, align) = layout::size_align(&ty, &self.abi, &self.resolvers)?;
+        Some(ArmValue {
+            words: usize::try_from(size.max(1).div_ceil(4)).ok()?,
+            even: align >= 8,
+            float: float.map(|(_, words)| words as usize),
+        })
+    }
+
+    /// How 32-bit ARM code gets a class. One of four `double`s has registers
+    /// of its own with hard float, or comes by its address when it is a C++
+    /// class with a destructor.
+    fn arm_passed(&self, class: &TypeDef) -> Passed {
+        match (class.passed, self.arm.c) {
+            (Some(Passed::Vector), _) => Passed::Vector,
+            (_, Some(true)) => Passed::Value,
+            (Some(passed), _) => passed,
+            (None, None) if self.by_value(class, &mut 256) => Passed::Value,
+            (None, _) => Passed::Unknown,
+        }
+    }
+
+    /// Whether a class in a declared prototype is known to be passed by
+    /// value: somebody declared it, or this version read it from a file that
+    /// does not say otherwise, and the same is true of what it holds. `left`
+    /// bounds the classes looked at.
+    fn by_value(&self, class: &TypeDef, left: &mut usize) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let entry = self
+            .set
+            .get(store::def_kind_name(class.kind), &class.name)
+            .map(|entry| &entry.value);
+        let known = entry.is_none_or(|value| match store::provenance(self.set, value) {
+            store::DECLARED => true,
+            store::DEBUG_INFO | store::DEBUG_INFO_FORCED => self.read_by_this_version(value),
+            _ => false,
+        });
+        known
+            && matches!(class.passed, None | Some(Passed::Value))
+            && class.fields.iter().all(|field| {
+                let mut ty = self.strip(&field.ty);
+                while let Ty::Array { of, .. } = ty {
+                    ty = self.strip(&of);
+                }
+                self.aggregate(&ty)
+                    .is_none_or(|held| self.by_value(&held, left))
+            })
+    }
+
+    /// How many floating-point values a type has, and the words of each,
+    /// when they are equal and it has nothing else. The outer None: a member
+    /// does not say it.
+    fn equal_floats(&self, ty: &Ty, depth: usize) -> Option<Option<(u64, u64)>> {
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(Some((1, u64::from(size) / 4))),
+            Ty::Base {
+                encoding: Encoding::Float | Encoding::Other,
+                ..
+            }
+            | Ty::Unknown { .. } => None,
+            Ty::Array { of, .. } => {
+                let of = self.equal_floats(&of, depth)?;
+                let size = self.size_of(ty)?;
+                Some(of.map(|(_, words)| (size / (4 * words), words)))
+            }
+            Ty::Named {
+                kind: kind @ (DefKind::Struct | DefKind::Union),
+                ..
+            } => {
+                let class = self.aggregate(ty).filter(|_| depth < 8)?;
+                let mut all: Option<(u64, u64)> = None;
+                for field in &class.fields {
+                    let Some((count, words)) = self.equal_floats(&field.ty, depth + 1)? else {
+                        return Some(None);
+                    };
+                    let (before, same) = all.unwrap_or((0, words));
+                    if words != same {
+                        return Some(None);
+                    }
+                    let count = match kind {
+                        DefKind::Union => count.max(before),
+                        _ => count.saturating_add(before),
+                    };
+                    all = Some((count, words));
+                }
+                // What is not in the list, such as a base class.
+                let (count, words) = all?;
+                (self.size_of(ty)? == count.saturating_mul(4 * words)).then_some(all)
+            }
+            _ => Some(None),
+        }
+    }
+
+    /// Whether 32-bit ARM code gets an integer or a pointer of this type in
+    /// one register.
+    fn arm_word(&self, ty: &Ty) -> bool {
+        integer_class(ty, &self.abi, &self.resolvers, 0) && matches!(self.size_of(ty), Some(1..=4))
+    }
+
+    /// [`Context::result_places`] of 32-bit ARM code: a class of more than
+    /// one word is returned through the address in r0, but for up to four
+    /// equal floating-point values with hard float.
+    fn arm_result_places(&self, declared: &Signature, ret: &Ty) -> Vec<Option<usize>> {
+        let reference = self
+            .aggregate(ret)
+            .is_some_and(|class| self.arm_passed(&class) == Passed::Reference);
+        let by_address = match ret {
+            Ty::Void | Ty::Pointer { .. } | Ty::Function(_) => Some(false),
+            Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                ..
+            } => match self.arm_value(ret) {
+                _ if reference => Some(true),
+                Some(value) if value.words == 1 => Some(false),
+                Some(value) if value.float.is_some() && !declared.variadic => {
+                    self.arm.hard.map(|hard| !hard)
+                }
+                Some(_) => Some(true),
+                None => None,
+            },
+            Ty::Base {
+                encoding: Encoding::Other,
+                ..
+            }
+            | Ty::Array { .. }
+            | Ty::Unknown { .. } => None,
+            _ => Some(false),
+        };
+        match by_address {
+            Some(true) => vec![Some(0)],
+            None => vec![None, Some(0)],
+            Some(false) => vec![None],
+        }
+    }
+
+    /// The header line of the text and the names it gives the parameters: the
+    /// settled ones, or those it marks as ones the code may not take.
+    fn own_parameters<'l>(
+        &self,
+        lines: &'l [SourceLine],
+        marked: bool,
+    ) -> Option<(usize, Vec<&'l str>)> {
+        let mut numbered = lines.iter().enumerate();
+        let (index, line) = numbered.find(|(_, line)| self.is_header(line))?;
+        let mut params = in_order(line);
+        params.retain(|token| {
+            token.kind == TokenKind::Param
+                && is_uncertain(&line.text, token.start as usize) == marked
+        });
+        let names = params.iter().map(|token| token_text(&line.text, token));
+        Some((index, names.collect::<Option<_>>()?))
+    }
+
+    /// The names of the code's own parameters which the body still has and
+    /// the shown header, `header`, does not declare, in 32-bit x86 code and
+    /// where the place of the result is not known. In 32-bit code also the
+    /// argument registers the code's own header leaves out.
+    fn note_undeclared(&mut self, lines: &[SourceLine], header: &str) {
+        let unsettled = self.code_places.unsettled;
+        let x86 = matches!(self.abi, Abi::WIN32_X86 | Abi::SYSV_I386);
+        if unsettled.is_none() && !x86 && self.abi != Abi::AAPCS32 {
+            return;
+        }
+        let Some((at, mut names)) = self.own_parameters(lines, false) else {
+            return;
+        };
+        let (_, marked) = self.own_parameters(lines, true).unwrap_or_default();
+        names.extend(
+            marked
+                .iter()
+                .filter(|name| !self.not_passed.contains(**name)),
+        );
+        let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        let mut beside = Vec::new();
+        names.retain(|name| {
+            let own = !self.beside.contains(*name);
+            if !own {
+                beside.push(*name);
+            }
+            own
+        });
+        beside.retain(|name| {
+            !self.vars.contains_key(*name)
+                && lines[at + 1..].iter().any(|line| {
+                    line.tokens.iter().any(|token| {
+                        matches!(token.kind, TokenKind::Param | TokenKind::Global)
+                            && token_text(&line.text, token) == Some(*name)
+                    })
+                })
+        });
+        names.retain(|name| {
+            (x86 || unsettled.is_some())
+                && !self.vars.contains_key(*name)
+                && (self.moved.contains_key(*name) || header.split(word).all(|part| part != *name))
+                && lines[at + 1..].iter().any(|line| {
+                    line.tokens.iter().any(|token| {
+                        token.kind == TokenKind::Param
+                            && token_text(&line.text, token) == Some(*name)
+                    })
+                })
+        });
+        // A register the code reads before it writes it, although its own
+        // header does not have it.
+        let mut read = std::collections::BTreeSet::new();
+        for line in &lines[at + 1..] {
+            read.extend(line.tokens.iter().filter_map(|token| {
+                let name = token_text(&line.text, token)?;
+                let entry = token.kind == TokenKind::Global && token.entity.is_none();
+                (entry
+                    && self.abi.pointer_size == 4
+                    && (matches!(name, "eax" | "ecx" | "edx") || arm_argument(name))
+                    && !self.vars.contains_key(name)
+                    && !beside.contains(&name)
+                    && (self.moved.contains_key(name)
+                        || header.split(word).all(|part| part != name)))
+                .then_some(name)
+            }));
+        }
+        let mut reasons = Vec::new();
+        if !read.is_empty() {
+            let read: Vec<String> = read.into_iter().map(|name| self.display(name)).collect();
+            reasons.push(format!(
+                "the text uses {}, which neither the header nor the code's own parameters declare: the value it has at the entry",
+                read.join(", ")
+            ));
+        }
+        if !beside.is_empty() {
+            let shown: Vec<String> = beside.iter().map(|name| self.display(name)).collect();
+            reasons.push(format!(
+                "the text uses {}, which the prototype does not pass: {} at the entry",
+                shown.join(", "),
+                match shown.len() {
+                    1 => "the value it has",
+                    _ => "the values they have",
+                }
+            ));
+        }
+        let why = if names.is_empty() {
+            // The copy of a function GCC made may not get all of them.
+            reasons.extend((unsettled == Some(REORDERED)).then(|| REORDERED.to_owned()));
+            None
+        } else if let Some(conflict) = &self.code_conflict {
+            Some(format!("with the names of the prototype, {conflict}"))
+        } else if let Some(reason) = unsettled {
+            Some(reason.to_owned())
+        } else if self.code_places.places.is_empty() {
+            Some("which parameter of the prototype each one is, is not known".to_owned())
+        } else {
+            Some("each one is a word of a parameter that takes more than one".to_owned())
+        };
+        if let Some(why) = why {
+            let names: Vec<String> = names.into_iter().map(|name| self.display(name)).collect();
+            reasons.push(format!(
+                "the text uses {}, which the header does not declare: {why}",
+                names.join(", ")
+            ));
+        }
+        if !reasons.is_empty() {
+            let before = self.header_partial.take();
+            reasons.splice(..0, before);
+            self.header_partial = Some(reasons.join("; "));
+        }
+    }
+
+    /// The declared types in a header that keeps the parameters, the name
+    /// and the result of the code, as (line, edits): those of the parameters
+    /// through which the text shows members. The text says `L->ci`, and
+    /// `struct s_1000_1 *L` has no such member.
+    fn header_types(&mut self, lines: &[SourceLine]) -> Option<(usize, Vec<LineEdit>)> {
+        let mut numbered = lines.iter().enumerate();
+        let (index, line) = numbered.find(|(_, line)| self.is_header(line))?;
+        let bases = self.member_bases(lines);
+        let mut edits = Vec::new();
+        let mut names = Vec::new();
+        for token in &line.tokens {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let Some(register) = token_text(&line.text, token) else {
+                continue;
+            };
+            if token.kind != TokenKind::Param || !bases.contains(register) {
+                continue;
+            }
+            let (type_start, _) = header_parameter_type(line, start, end)?;
+            let ty = self.vars.get(register)?.ty.clone();
+            let name = self.display(register);
+            self.note_type(&ty);
+            edits.push(LineEdit {
+                start: type_start,
+                end,
+                text: c::render(&safe_ty(&ty), &name),
+                kind: "signature",
+                was: line.text.get(type_start..end)?.to_owned(),
+                declared: None,
+            });
+            self.header_registers.insert(register.to_owned());
+            names.push(name);
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        self.header_partial = Some(format!(
+            "the applied prototype does not have the parameters the code uses, so the header keeps the code's; only {} {} the declared type, whose members the text names",
+            names.join(", "),
+            if names.len() == 1 { "has" } else { "have" }
+        ));
+        Some((index, edits))
+    }
+
+    /// The parameters through which the text shows members of their declared
+    /// types, by register.
+    fn member_bases(&mut self, lines: &[SourceLine]) -> std::collections::BTreeSet<String> {
+        let mut bases = std::collections::BTreeSet::new();
+        let cut = self.member_lookups_cut;
+        for line in lines {
+            let text = line.text.as_str();
+            let tokens = in_order(line);
+            for (index, token) in tokens.iter().enumerate() {
+                let base = match token.kind {
+                    TokenKind::Param => self
+                        .inferred_field(text, &tokens, index)
+                        .and_then(|_| token_text(text, token)),
+                    TokenKind::Operator => {
+                        let Some((_, node)) = Parser::new(text, token.start as usize).deref(0)
+                        else {
+                            continue;
+                        };
+                        let Some(ident) = node.base() else {
+                            continue;
+                        };
+                        if self.vars.contains_key(ident)
+                            && self.eval(&node, 0).is_some_and(|shown| shown.rewritten)
+                        {
+                            bases.insert(ident.to_owned());
+                        }
+                        continue;
+                    }
+                    _ => None,
+                };
+                bases.extend(base.map(str::to_owned));
+            }
+        }
+        self.member_lookups_cut = cut;
+        bases.retain(|register| self.vars.get(register).is_some_and(|var| !var.applied));
+        bases
+    }
+
+    fn declarations(&self) -> &Declarations {
+        self.declarations.get_or_init(|| {
+            let mut found = Declarations::default();
+            for line in self.lines {
+                found.line(&line.text, |text| {
+                    self.spellings.read(text, &self.abi, &self.resolvers)
+                });
+            }
+            found
+        })
+    }
+
+    /// How the text declares `ident`; None where it does not, or in two
+    /// ways.
+    fn stored_decl(&self, ident: &str) -> Option<StoredDecl> {
+        let ty = self.declarations().name(ident)?;
+        Some(match self.pointee(ty) {
+            Some(element) => StoredDecl::Pointer {
+                element: self.size_of(&element),
+            },
+            None => StoredDecl::Base,
+        })
+    }
+
+    /// What a pointer or an array points to.
+    fn pointee(&self, ty: &Ty) -> Option<Ty> {
+        match self.strip(ty) {
+            Ty::Pointer { to, .. } => Some(*to),
+            Ty::Array { of, .. } => Some(*of),
+            _ => None,
+        }
+    }
+
+    /// The bytes of an expression of the stored text.
+    fn stored_size(&self, part: &str) -> Option<u64> {
+        let scope = StoredText(self);
+        scope.size(&values::stored(part, &scope)?)
+    }
+
+    /// Whether the text declares `ident` with the type of the annotation
+    /// set: an applied variable whose declaration is rewritten, or a
+    /// parameter of the header that is shown.
+    fn shows_declared(&self, ident: &str) -> bool {
+        self.declared_vars.contains(ident)
+            || self.signature_shown
+                && self.header_registers.contains(ident)
+                && self.vars.get(ident).is_some_and(|var| !var.applied)
+    }
+
+    /// The parameters whose upper half the code uses though their type ends
+    /// below it. An `int` says nothing of the upper half of its register,
+    /// so a value that is only handed on, or cut to the declared width, is
+    /// no such use.
+    fn find_wide_parameters(&mut self) {
+        let pointer = u64::from(self.abi.pointer_size);
+        let mut wide = BTreeMap::new();
+        for (register, var) in self.vars.iter().filter(|(_, var)| !var.applied) {
+            let vector = number_register(register).is_some();
+            let size = self.size_of(&var.ty);
+            let Some(size) = size.filter(|size| vector || *size < pointer) else {
+                continue;
+            };
+            let scope = StoredText(self);
+            let Some(stored) = scope.name(register) else {
+                continue;
+            };
+            if scope.size(&stored).is_none_or(|stored| stored <= size) {
+                continue;
+            }
+            let used = self.lines.iter().any(|line| {
+                line.tokens.iter().any(|token| {
+                    if token.kind != TokenKind::Param
+                        || token_text(&line.text, token) != Some(register.as_str())
+                        || self.is_header(line)
+                    {
+                        return false;
+                    }
+                    let start = token.start as usize;
+                    let place = Declared {
+                        start,
+                        end: start + usize::from(token.len),
+                        ty: var.ty.clone(),
+                    };
+                    let settled = values::settle(&line.text, &[place], &scope);
+                    !settled.wider.is_empty()
+                })
+            });
+            if used {
+                wide.insert(register.clone(), stored);
+            }
+        }
+        self.wide = wide;
+    }
+
+    /// Put the stored type before every place of the line that a declared
+    /// type would give another value ([`values::settle`]).
+    ///
+    /// Gives the places that are all of a result and have its type.
+    fn keep_values(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) -> Vec<usize> {
+        let text = line.text.as_str();
+        let mut places: Vec<Declared> = edits
+            .iter()
+            .filter_map(|edit| {
+                Some(Declared {
+                    start: edit.start,
+                    end: edit.end,
+                    ty: edit.declared.clone()?,
+                })
+            })
+            .collect();
+        let mut names = Vec::new();
+        let mut type_end = None;
+        for token in &line.tokens {
+            let (start, end) = (
+                token.start as usize,
+                token.start as usize + usize::from(token.len),
+            );
+            // `uint32_t *v1 = x`: the name is no value there. A cast and the
+            // empty token of a conversion the text leaves out declare nothing.
+            let declarator = type_end
+                .and_then(|at: usize| text.get(at..start))
+                .is_some_and(|between| between.trim().is_empty());
+            if token.kind == TokenKind::Type
+                && token_text(text, token).is_some_and(|ty| !ty.is_empty() && !ty.ends_with(')'))
+            {
+                type_end = Some(end);
+            }
+            let value = matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                || token.kind == TokenKind::Global && token.entity.is_none();
+            if declarator || !value {
+                continue;
+            }
+            let Some(ident) = token_text(text, token).filter(|ident| self.shows_declared(ident))
+            else {
+                continue;
+            };
+            // Another edit has decided this use.
+            let decided = edits.iter().any(|edit| {
+                !matches!(edit.kind, "parameter" | "generated_name")
+                    && edit.start < end
+                    && start < edit.end
+                    || edit.kind == "declaration" && edit.end == start
+                    || edit.kind == "step"
+                        && text
+                            .get(end..edit.start)
+                            .is_some_and(|between| between.trim().is_empty())
+            });
+            if decided {
+                continue;
+            }
+            names.push((start, end));
+            places.push(Declared {
+                start,
+                end,
+                ty: self.vars[ident].ty.clone(),
+            });
+        }
+        if places.is_empty() {
+            return Vec::new();
+        }
+        let mut steps = Vec::new();
+        places.retain(|place| match self.whole_step(text, place) {
+            Some(edit) => {
+                steps.extend(edit);
+                false
+            }
+            None => true,
+        });
+        self.steps_scaled += steps.len();
+        edits.extend(steps);
+        places.sort_by_key(|place| place.start);
+        let settled = values::settle(text, &places, &StoredText(self));
+        for mut fix in settled.fixes {
+            if fix.cut > 0 {
+                let from = fix.start - fix.cut;
+                if edits
+                    .iter()
+                    .any(|edit| edit.start < fix.start && from < edit.end)
+                {
+                    // Another edit has the cast: the bits stay behind it.
+                    if let values::Form::Plain(bits) = fix.form {
+                        fix.form = values::Form::Bits(bits);
+                    }
+                } else {
+                    edits.push(LineEdit {
+                        start: from,
+                        end: fix.start,
+                        text: String::new(),
+                        kind: "value",
+                        was: text[from..fix.start].to_owned(),
+                        declared: None,
+                    });
+                }
+            }
+            put_before(text, edits, &fix);
+        }
+        for start in settled.wider.into_iter().chain(settled.unknown) {
+            self.values_unknown_count += 1;
+            if self.values_unknown.len() < MAX_LISTED
+                && let Some(place) = places.iter().find(|place| place.start == start)
+            {
+                self.values_unknown.push(json!({
+                    "was": text[place.start..place.end],
+                    "type": c::render(&safe_ty(&place.ty), ""),
+                }));
+            }
+            self.unsure.extend(
+                names
+                    .iter()
+                    .filter(|(at, _)| *at == start)
+                    .map(|&(start, end)| text[start..end].to_owned()),
+            );
+        }
+        settled.returned
+    }
+
+    /// The result by the declaration that is shown and by `header`, the one
+    /// of the code.
+    fn results(&self, header: &SourceLine) -> Option<Results> {
+        let scope = StoredText(self);
+        let function = header
+            .tokens
+            .iter()
+            .find(|token| token.kind == TokenKind::Function)?;
+        let mut stored = header.text.get(..function.start as usize)?.trim();
+        // `/*double*/ uint64_t f(`
+        if let Some(rest) = stored.strip_prefix("/*") {
+            stored = rest.split_once("*/")?.1.trim();
+        }
+        let kind = |text| scope.written(text).map(|ty| scope.kind(&ty));
+        Some(Results {
+            declared: scope.kind(self.shown_result.as_ref()?),
+            stored: (stored != "void").then(|| kind(stored).unwrap_or(Kind::Unknown)),
+            core: match self.abi.name {
+                "aapcs32" => self.arm.file.map(|hard| !hard),
+                _ => Some(false),
+            },
+            register: 8 * self.abi.pointer_size,
+            said: self.lines.iter().any(|line| {
+                line.text.starts_with("// assumes:") && line.text.contains(results::SAID)
+            }),
+            members: self
+                .shown_result
+                .as_ref()
+                .is_some_and(|result| self.has_members(result)),
+        })
+    }
+
+    /// `return zw_as_double(v1);` where the text returns the bits of the
+    /// declared result as a number. The places in `typed` have its type.
+    fn keep_result(
+        &mut self,
+        line: &SourceLine,
+        edits: &mut Vec<LineEdit>,
+        results: &Results,
+        typed: &[usize],
+    ) {
+        for one in results::returns(line) {
+            let bits = match results.of(&one) {
+                Returned::Bits(bits) if !typed.contains(&one.start) => bits,
+                Returned::Called(bits) => {
+                    if let Some((start, end)) = one.through {
+                        edits.push(LineEdit {
+                            start,
+                            end,
+                            text: number_type(bits).to_owned(),
+                            kind: "value",
+                            was: line.text[start..end].to_owned(),
+                            declared: None,
+                        });
+                    }
+                    continue;
+                }
+                Returned::Missing(reason) => {
+                    let text: String = line.text[one.word..one.end].chars().take(80).collect();
+                    self.result_partial
+                        .get_or_insert_with(|| match one.closing {
+                            true => reason.to_owned(),
+                            false => format!("{reason} (`return{text}`)"),
+                        });
+                    continue;
+                }
+                Returned::Same | Returned::Bits(_) => continue,
+            };
+            let ty = number_type(bits);
+            let mut edit = |start: usize, end: usize, text: String| {
+                edits.push(LineEdit {
+                    start,
+                    end,
+                    text,
+                    kind: "value",
+                    was: line.text[start..end].to_owned(),
+                    declared: None,
+                });
+            };
+            edit(one.word, one.start, format!(" zw_as_{ty}("));
+            edit(one.end, one.end + 1, ");".to_owned());
+        }
+    }
+
+    /// `p->next + 1` for the 56 bytes of a structure: a step of the declared
+    /// pointer `place` by a constant that makes whole elements, or by
+    /// anything where C counts what the text does (`Some(None)`). None for
+    /// one that needs a cast.
+    fn whole_step(&self, text: &str, place: &Declared) -> Option<Option<LineEdit>> {
+        let step = values::step(text, place, &StoredText(self))?;
+        let element = self.size_of(&step.element).filter(|size| *size > 0)?;
+        if element == step.unit {
+            return Some(None);
+        }
+        let rest = &text[step.end..];
+        let sign = rest.trim_start();
+        let sign = ["+= ", "-= ", "+ ", "- "]
+            .iter()
+            .find(|mark| sign.starts_with(**mark))?;
+        let start = step.end + (rest.len() - rest.trim_start().len()) + sign.len();
+        let end = identifier_end(text.as_bytes(), start);
+        let count = u64::try_from(step_constant(text.get(start..end)?)?).ok()?;
+        let bytes = count.checked_mul(step.unit)?;
+        if bytes % element != 0 || !ends_step_operand(&text[end..]) {
+            return None;
+        }
+        let count = bytes / element;
+        Some(Some(LineEdit {
+            start,
+            end,
+            text: if count < 10 {
+                count.to_string()
+            } else {
+                format!("0x{count:x}")
+            },
+            kind: "step",
+            was: text[start..end].to_owned(),
+            declared: None,
+        }))
     }
 
     /// The edits of one line, after the [`Context::plan_struct_pointers`]
     /// edits planned for it: a token inside a planned edit is left to it.
     fn line(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>, planned: &[LineEdit]) {
         let text = line.text.as_str();
-        let mut tokens: Vec<_> = line.tokens.iter().collect();
-        tokens.sort_by_key(|token| token.start);
+        let tokens = in_order(line);
         let mut covered = 0usize;
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
@@ -2652,7 +8148,54 @@ impl Context<'_> {
             let Some(original) = text.get(start..start + usize::from(token.len)) else {
                 continue;
             };
+            // One the declaration says is not passed.
             if token.kind == TokenKind::Param
+                && self.not_passed.contains(original)
+                && let Some((_, stop)) = marked_tail(text, start, end)
+            {
+                let before = &text[..start - UNCERTAIN.len()];
+                let from = before.strip_suffix(", ").unwrap_or(before).len();
+                edits.push(LineEdit {
+                    start: from,
+                    end: stop,
+                    text: String::new(),
+                    kind: "argument",
+                    was: text[from..stop].to_owned(),
+                    declared: None,
+                });
+                covered = stop;
+                continue;
+            }
+            if token.kind == TokenKind::Param
+                && let Some(edit) = self.word_of_number(text, start, original)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
+            // An argument register the code hands on at most is no parameter
+            // of its own header: `/*?*/ x1`.
+            let entry_value = token.kind == TokenKind::Global
+                && token.entity.is_none()
+                && self.signature_shown
+                && self.vars.get(original).is_none_or(|var| !var.applied);
+            if token.kind == TokenKind::Param && self.handed_on.contains(original) {
+                if !text[..start].ends_with("/*?*/ ") {
+                    edits.push(LineEdit {
+                        start,
+                        end,
+                        text: format!("/*?*/ {}", self.display(original)),
+                        kind: "parameter",
+                        was: original.to_owned(),
+                        declared: None,
+                    });
+                    continue;
+                }
+                if !self.moved.contains_key(original) {
+                    continue;
+                }
+            }
+            if (token.kind == TokenKind::Param || entry_value)
                 && let Some(binding) = self
                     .arm_names
                     .iter()
@@ -2665,12 +8208,16 @@ impl Context<'_> {
                         text: binding.shown.clone(),
                         kind: "parameter",
                         was: original.to_owned(),
+                        declared: None,
                     });
                 }
                 continue;
             }
             // A constant byte step of a typed pointer, printed in elements
             // because C scales it.
+            if entry_value {
+                self.note_variable_step(text, start, end);
+            }
             if matches!(token.kind, TokenKind::Param | TokenKind::Local) {
                 match self.pointer_step(text, &tokens, index) {
                     Some(StepAction::Edit(edit, true)) => {
@@ -2687,6 +8234,8 @@ impl Context<'_> {
                     None => {
                         if let Some(reason) = self.pointer_rhs_step(text, &tokens, index) {
                             self.note_step_unresolved(original, reason);
+                        } else {
+                            self.note_variable_step(text, start, end);
                         }
                     }
                 }
@@ -2695,14 +8244,35 @@ impl Context<'_> {
             if matches!(token.kind, TokenKind::Param | TokenKind::Local)
                 && let Some(edit) = self.inferred_field(text, &tokens, index)
             {
+                let edit = self.member_at_step(text, &edit).unwrap_or(edit);
                 covered = edit.end;
                 edits.push(edit);
+                continue;
+            }
+            // A field the declared type does not have.
+            if token.kind == TokenKind::Param
+                && text[end..].starts_with("->")
+                && let Some(TextTyped {
+                    cast: Some(cast), ..
+                }) = self.cast_reads.get(original)
+            {
+                edits.push(LineEdit {
+                    start,
+                    end,
+                    text: format!("(({cast}){})", self.display(original)),
+                    kind: "value",
+                    was: original.to_owned(),
+                    declared: None,
+                });
+                self.note_used(original);
                 continue;
             }
             // A frame slot or a global the inferred-types layer names.
             if matches!(token.kind, TokenKind::Local | TokenKind::Global)
                 && let Some(edit) = self.named_place(original, start, token.kind)
             {
+                // The text declares the slot as the number it steps, so C
+                // counts the bytes.
                 covered = edit.end;
                 edits.push(edit);
                 continue;
@@ -2729,33 +8299,52 @@ impl Context<'_> {
                     && let Some(value) = self.eval(&node, 0)
                     && value.rewritten
                 {
-                    edits.push(LineEdit {
+                    let own = value.kind == "local" && self.is_declared_slot(&node);
+                    let edit = LineEdit {
                         start,
                         end,
                         text: value.text,
                         kind: value.kind,
                         was: text[start..end].to_owned(),
-                    });
-                    covered = end;
+                        declared: value.ty.filter(|_| !own),
+                    };
+                    let edit = self.member_at_step(text, &edit).unwrap_or(edit);
+                    covered = edit.end;
+                    edits.push(edit);
                 }
+                continue;
+            }
+            // A name of the source is another variable: this one moves.
+            let taken = matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                || token.kind == TokenKind::Global && token.entity.is_none();
+            let (address, ident) = match original.strip_prefix('&') {
+                Some(ident) => ("&", ident),
+                None => ("", original),
+            };
+            if taken && self.moved.contains_key(ident) {
+                edits.push(LineEdit {
+                    start,
+                    end,
+                    text: format!("{address}{}", self.display(ident)),
+                    kind: "generated_name",
+                    was: original.to_owned(),
+                    declared: None,
+                });
                 continue;
             }
             match (token.kind, token.entity) {
                 // Only a typed variable gets a name here.
-                (TokenKind::Param | TokenKind::Local, _) if self.vars.contains_key(original) => {
+                (TokenKind::Param | TokenKind::Local | TokenKind::Global, _)
+                    if self.vars.contains_key(original)
+                        && (token.kind != TokenKind::Global || entry_value) =>
+                {
                     let shown = self.display(original);
                     if shown != original
                         && self
                             .vars
                             .get(original)
                             .is_some_and(|var| var.name.is_some())
-                        && self
-                            .set
-                            .get(
-                                annotations::VARIABLE_NAME,
-                                &annotations::variable_key(self.entry, original),
-                            )
-                            .is_none()
+                        && self.variable_name(original).is_none()
                     {
                         self.note_used(original);
                         edits.push(LineEdit {
@@ -2764,6 +8353,7 @@ impl Context<'_> {
                             text: shown,
                             kind: "parameter",
                             was: original.to_owned(),
+                            declared: None,
                         });
                     }
                 }
@@ -2777,6 +8367,7 @@ impl Context<'_> {
                             text: name,
                             kind: "function_name",
                             was: original.to_owned(),
+                            declared: None,
                         });
                     }
                 }
@@ -2798,6 +8389,10 @@ impl Context<'_> {
             Some(name) => (true, name),
             None => (false, original),
         };
+        // A parameter of the header is one of the variables.
+        if !taken && self.homes.contains_key(name) {
+            return None;
+        }
         let size = *self.named_widths.get(name)?;
         let mut typed = None;
         let (text, kind) = match kind {
@@ -2825,6 +8420,7 @@ impl Context<'_> {
             return None;
         }
         if let Some(var) = typed {
+            self.declared_objects.extend(var.name.clone());
             self.note_used_var(&var);
         }
         Some(LineEdit {
@@ -2833,7 +8429,24 @@ impl Context<'_> {
             text,
             kind,
             was: original.to_owned(),
+            declared: None,
         })
+    }
+
+    /// Whether the text declares the frame slot `node` reads, as in
+    /// `uint64_t local_20;` for `*(uint64_t*)(rsp - 0x20)`. The name of the
+    /// source stands in that declaration too, with the type of the text.
+    fn is_declared_slot(&self, node: &Node) -> bool {
+        let Node::Deref { size, operand } = node else {
+            return false;
+        };
+        let offset = match operand.as_ref() {
+            Node::Offset(_, offset) => *offset,
+            _ => 0,
+        };
+        self.named_widths
+            .iter()
+            .any(|(name, width)| width == size && frame_slot_offset(name) == Some(offset))
     }
 
     /// `p->field_N` from `tokens[index]` on, where `p` has a known pointer
@@ -2849,7 +8462,7 @@ impl Context<'_> {
         let start = base.start as usize;
         let arrow_at = start + usize::from(base.len);
         let ident = text.get(start..arrow_at)?;
-        if self.struct_fields.by_name.is_empty() || !self.vars.contains_key(ident) {
+        if !self.vars.contains_key(ident) {
             return None;
         }
         let (arrow, field) = (tokens.get(index + 1)?, tokens.get(index + 2)?);
@@ -2864,20 +8477,26 @@ impl Context<'_> {
         }
         let end = field_at + usize::from(field.len);
         let name = text.get(field_at..end)?;
-        let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
         let size = self.inferred_field_width(ident, name)?;
         let ty = self.vars.get(ident)?.ty.clone();
-        let pointee = match self.strip(&ty) {
-            Ty::Pointer { to, .. } => *to,
-            _ => return None,
-        };
         let shown = self.display(ident);
-        let base_text = if shown.contains(' ') {
-            format!("({shown})")
-        } else {
-            shown
-        };
-        let (member, _) = self.member(&base_text, &pointee, offset, size)?;
+        let (mut member, mut ty) = self.field_at(&shown, &ty, name, size)?;
+        // `p->field_8->field_10`: on through the pointer the member is.
+        let (mut end, mut next) = (end, index + 3);
+        while let (Some(arrow), Some(field)) = (tokens.get(next), tokens.get(next + 1))
+            && arrow.kind == TokenKind::Operator
+            && arrow.start as usize == end
+            && token_text(text, arrow) == Some("->")
+            && field.kind == TokenKind::Field
+            && field.start as usize == end + 2
+            && let Some(name) = token_text(text, field)
+            && let Some(size) = self.stored_size(&text[start..end + 2 + name.len()])
+            && let Some(found) = self.field_at(&member, &ty, name, size)
+        {
+            (member, ty) = found;
+            end += 2 + name.len();
+            next += 2;
+        }
         self.note_used(ident);
         Some(LineEdit {
             start,
@@ -2885,6 +8504,67 @@ impl Context<'_> {
             text: member,
             kind: "field",
             was: text[start..end].to_owned(),
+            declared: Some(ty),
+        })
+    }
+
+    /// The member at `field_N` of `size` bytes behind `shown`, a pointer of
+    /// type `ty`.
+    fn field_at(&mut self, shown: &str, ty: &Ty, name: &str, size: u64) -> Option<(String, Ty)> {
+        let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return None;
+        };
+        let (member, ty) = if shown.contains(' ') {
+            self.member(&format!("({shown})"), &to, offset, size)?
+        } else {
+            self.member(shown, &to, offset, size)?
+        };
+        // What follows the field binds closer than a `*` before it.
+        let member = match member.strip_prefix('*') {
+            Some(first) => format!("{first}[0]"),
+            None => member,
+        };
+        Some((member, ty))
+    }
+
+    /// `&p->next->count` for `p->next + 8`, where `edit` shows `p->next`: the
+    /// stored text steps bytes from the address the member holds, and a
+    /// member of what it points to starts there. Whole elements are left to
+    /// [`Context::whole_step`].
+    fn member_at_step(&mut self, text: &str, edit: &LineEdit) -> Option<LineEdit> {
+        let pointee = self.aggregate_pointer(edit.declared.as_ref()?)?;
+        let mut parser = Parser::new(text, edit.end);
+        if !parser.eat(" + ") {
+            return None;
+        }
+        let Node::Number(count) = parser.atom(0)? else {
+            return None;
+        };
+        let stop = parser.at;
+        if !ends_step_operand(&text[stop..]) || !address_value_context(text, edit.start, stop, " ")
+        {
+            return None;
+        }
+        let scope = StoredText(self);
+        let stored = values::stored(&edit.was, &scope)?;
+        let bytes = match scope.pointee(&stored) {
+            Some(element) => count.checked_mul(scope.size(&element)?)?,
+            None => count,
+        };
+        let element = self.size_of(&pointee).filter(|size| *size > 0)?;
+        if bytes % element == 0 {
+            return None;
+        }
+        let def = self.aggregate(&pointee)?;
+        let member = self.member_start(&edit.text, &pointee, &def, element, bytes)?;
+        Some(LineEdit {
+            start: edit.start,
+            end: stop,
+            text: member,
+            kind: "field_address",
+            was: text[edit.start..stop].to_owned(),
+            declared: None,
         })
     }
 }
@@ -2895,7 +8575,28 @@ enum Node {
     Ident(String),
     Number(u64),
     Offset(Box<Node>, i64),
-    Deref { size: u64, operand: Box<Node> },
+    Deref {
+        size: u64,
+        operand: Box<Node>,
+    },
+    /// `p->field_8` of a guessed structure, with its text.
+    Field {
+        of: Box<Node>,
+        text: String,
+    },
+}
+
+impl Node {
+    /// The variable whose value the access starts from.
+    fn base(&self) -> Option<&str> {
+        match self {
+            Node::Ident(ident) => Some(ident),
+            Node::Number(_) => None,
+            Node::Offset(base, _)
+            | Node::Deref { operand: base, .. }
+            | Node::Field { of: base, .. } => base.base(),
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -2994,12 +8695,24 @@ impl<'a> Parser<'a> {
                 u64::from_str_radix(digits, 16).ok().map(Node::Number)
             }
             byte if byte.is_ascii_alphabetic() || *byte == b'_' => {
-                let word = self.word()?;
+                let start = self.at;
+                let mut node = Node::Ident(self.word()?.to_owned());
+                for _ in depth..MAX_EXPR_DEPTH {
+                    if !self.eat("->field_") {
+                        break;
+                    }
+                    self.word()?;
+                    let text = std::str::from_utf8(&self.text[start..self.at]).ok()?;
+                    node = Node::Field {
+                        of: Box::new(node),
+                        text: text.to_owned(),
+                    };
+                }
                 // A call or an index is not a plain operand.
-                if matches!(self.text.get(self.at), Some(b'(' | b'[')) {
+                if matches!(self.text.get(self.at), Some(b'(' | b'[' | b'-' | b'.')) {
                     return None;
                 }
-                Some(Node::Ident(word.to_owned()))
+                Some(node)
             }
             byte if byte.is_ascii_digit() => {
                 let digits = self.word()?;
@@ -3061,8 +8774,11 @@ fn safe_base_name(name: &str) -> String {
     }
 }
 
-/// A type with every name a debug file or a caller chose printable as code
-/// (see [`crate::ident`]).
+/// A type as the text prints it: every name a debug file or a caller chose
+/// printable as code (see [`crate::ident`]), and a C++ reference as the
+/// pointer it is passed and stored as, because the text reads through it
+/// with `p->n`, `p + 8` and `f(p)`. What `types` lists and the signature of
+/// an answer keep the reference.
 fn safe_ty(ty: &Ty) -> Ty {
     match ty {
         Ty::Base {
@@ -3078,14 +8794,10 @@ fn safe_ty(ty: &Ty) -> Ty {
             kind: *kind,
             name: crate::ident::display(name).into_owned(),
         },
-        Ty::Pointer {
-            to,
-            size,
-            reference,
-        } => Ty::Pointer {
+        Ty::Pointer { to, size, .. } => Ty::Pointer {
             to: Box::new(safe_ty(to)),
             size: *size,
-            reference: *reference,
+            reference: false,
         },
         Ty::Array { of, count } => Ty::Array {
             of: Box::new(safe_ty(of)),
@@ -3109,9 +8821,8 @@ fn safe_ty(ty: &Ty) -> Ty {
     }
 }
 
-/// A signature with every name a debug file or a caller chose (parameter,
-/// type and base-type names, calling convention) made printable as code
-/// (see [`crate::ident`]).
+/// A signature as the text prints it ([`safe_ty`]), with its parameter names
+/// and its calling convention made printable as code too.
 pub(crate) fn safe_signature(sig: &Signature) -> Signature {
     let mut safe = sig.clone();
     safe.ret = sig.ret.as_ref().map(safe_ty);
@@ -3184,6 +8895,32 @@ impl Context<'_> {
         }
     }
 
+    /// Whether a value of `ty` has anything in it: an empty class of C++, and
+    /// one made of such classes alone, has not. Of a class that is only
+    /// declared nothing is known, and the answer is no.
+    fn has_members(&self, ty: &Ty) -> bool {
+        const MOST: usize = 64;
+        let mut work = vec![ty.clone()];
+        for _ in 0..MOST {
+            let Some(ty) = work.pop() else {
+                return false;
+            };
+            if !matches!(
+                self.strip(&ty),
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            ) {
+                return true;
+            }
+            if let Some(class) = self.aggregate(&ty) {
+                work.extend(class.fields.into_iter().take(MOST).map(|field| field.ty));
+            }
+        }
+        true
+    }
+
     /// The pointee of a pointer to a structure or union, after typedefs and
     /// qualifiers; None for anything else.
     fn aggregate_pointer(&self, ty: &Ty) -> Option<Ty> {
@@ -3195,10 +8932,10 @@ impl Context<'_> {
         Some(*to)
     }
 
-    /// `base` points to the aggregate `pointee`: the member at `offset`
-    /// reached by an access of `size` bytes, as `p->field` or
-    /// `p[k].field`. None when no field of exactly `size` bytes starts
-    /// there.
+    /// `base` points to `pointee`: the member at `offset` reached by an
+    /// access of `size` bytes, as `p->field` or `p[k].field`, or one whole
+    /// element of a pointer to scalars or pointers, as `p[k]`. None when no
+    /// field or element of exactly `size` bytes starts there.
     fn field_member(
         &mut self,
         base: &str,
@@ -3207,9 +8944,31 @@ impl Context<'_> {
         size: u64,
     ) -> Option<(String, Ty)> {
         u64::try_from(offset).ok()?;
+        if self.is_scalar(pointee) {
+            return self.member(base, pointee, offset, size);
+        }
         let element = self.size_of(pointee).filter(|size| *size > 0)?;
         let def = self.aggregate(pointee)?;
         self.member_in(base, pointee, &def, element, offset, size)
+    }
+
+    /// Whether a value of the type is one number or address. The bits of a
+    /// `double` or `float` are copied: `*(uint64_t *)&args[1]`.
+    fn is_scalar(&self, ty: &Ty) -> bool {
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size,
+                ..
+            } => matches!(size, 4 | 8),
+            Ty::Base { encoding, .. } => encoding != Encoding::Other,
+            Ty::Pointer { .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => true,
+            _ => false,
+        }
     }
 
     /// [`Context::field_member`] with the aggregate and its size already
@@ -3255,7 +9014,18 @@ impl Context<'_> {
         if let Some((member, _)) = self.member_in(base, pointee, def, element, offset, size) {
             return Some(format!("&{member}"));
         }
-        let offset = u64::try_from(offset).ok()?;
+        self.member_start(base, pointee, def, element, u64::try_from(offset).ok()?)
+    }
+
+    /// The outermost named member that starts at `offset`, as `&p->field`.
+    fn member_start(
+        &mut self,
+        base: &str,
+        pointee: &Ty,
+        def: &TypeDef,
+        element: u64,
+        offset: u64,
+    ) -> Option<String> {
         let index = offset / element;
         let within = offset % element;
         let field = def.fields.iter().find(|field| {
@@ -3313,14 +9083,8 @@ impl Context<'_> {
             return planned;
         }
         candidates.sort();
-        let sorted: Vec<Vec<&crate::decompile::tokens::Token>> = lines
-            .iter()
-            .map(|line| {
-                let mut tokens: Vec<_> = line.tokens.iter().collect();
-                tokens.sort_by_key(|token| token.start);
-                tokens
-            })
-            .collect();
+        let sorted: Vec<Vec<&crate::decompile::tokens::Token>> =
+            lines.iter().map(in_order).collect();
         let mut uses: HashMap<String, Vec<(usize, usize)>> = candidates
             .iter()
             .map(|(ident, _)| (ident.clone(), Vec::new()))
@@ -3332,6 +9096,10 @@ impl Context<'_> {
                 }
                 if let Some(ident) = token_text(&lines[line_index].text, token)
                     && let Some(list) = uses.get_mut(ident)
+                    && self
+                        .homes
+                        .get(ident)
+                        .is_none_or(|home| home.declared != line_index && home.copied != line_index)
                 {
                     list.push((line_index, index));
                 }
@@ -3356,11 +9124,12 @@ impl Context<'_> {
                     for (line_index, edit) in edits {
                         planned[line_index].push(edit);
                     }
-                    for row in kept {
-                        self.fields_kept_count += 1;
-                        if self.fields_kept.len() < MAX_LISTED {
-                            self.fields_kept.push(row);
-                        }
+                    if parameter
+                        && self.only_target_unknown(&ident, &kept, lines, &sorted, &occurrences)
+                    {
+                        self.silent_reads.push(ident);
+                    } else {
+                        self.fields_kept.extend(kept);
                     }
                 }
                 Err(reason) if parameter => {
@@ -3391,7 +9160,7 @@ impl Context<'_> {
         sorted: &[Vec<&crate::decompile::tokens::Token>],
         occurrences: &[(usize, usize)],
         prototype_rewrites_header: bool,
-    ) -> Result<Option<(Vec<(usize, LineEdit)>, Vec<Value>)>, &'static str> {
+    ) -> Result<Option<(Vec<(usize, LineEdit)>, Vec<KeptUse>)>, &'static str> {
         let var = self
             .vars
             .get(ident)
@@ -3440,16 +9209,16 @@ impl Context<'_> {
         // reply's `types_used`, nor count its unresolved lookups.
         let used_types = self.used_types.clone();
         let member_lookups_cut = self.member_lookups_cut;
-        let outcome = (|| -> Result<(Vec<(usize, LineEdit)>, Vec<Value>), &'static str> {
+        let outcome = (|| -> Result<(Vec<(usize, LineEdit)>, Vec<KeptUse>), &'static str> {
             let mut edits: Vec<(usize, LineEdit)> = Vec::new();
             let mut declarations: Vec<(usize, Option<LineEdit>, String)> = Vec::new();
             // Uses kept through a cast: line, token range, whether a postfix
-            // operator follows, the use's text and why.
-            let mut kept: Vec<(usize, usize, usize, bool, String, String)> = Vec::new();
-            let field = |this: &mut Self, offset: Option<i64>, size: u64| -> Option<String> {
+            // operator follows, the range of the use and why.
+            type Held = (usize, Range<usize>, bool, Range<usize>, KeptReason);
+            let mut kept: Vec<Held> = Vec::new();
+            let field = |this: &mut Self, offset: Option<i64>, size: u64| {
                 let (pointee, def, element) = layout.as_ref()?;
                 this.member_in(&shown, pointee, def, *element, offset?, size)
-                    .map(|(member, _)| member)
             };
             for &(line_index, index) in occurrences {
                 let line = &lines[line_index];
@@ -3498,6 +9267,7 @@ impl Context<'_> {
                             text: declaration_text.clone(),
                             kind: "declaration",
                             was: declaration.clone(),
+                            declared: None,
                         }),
                         declaration,
                     ));
@@ -3507,7 +9277,7 @@ impl Context<'_> {
                 if let Some((close, elements)) = subscript(text, tokens, index) {
                     let offset = elements.checked_mul(element_i64);
                     match field(self, offset, element) {
-                        Some(member) => edits.push((
+                        Some((member, ty)) => edits.push((
                             line_index,
                             LineEdit {
                                 start,
@@ -3515,14 +9285,14 @@ impl Context<'_> {
                                 text: member,
                                 kind: "field",
                                 was: text[start..close].to_owned(),
+                                declared: Some(ty),
                             },
                         )),
                         None => kept.push((
                             line_index,
-                            start,
-                            end,
+                            start..end,
                             true,
-                            text[start..close].to_owned(),
+                            start..close,
                             no_member_reason(layout.is_some(), offset, element),
                         )),
                     }
@@ -3534,7 +9304,7 @@ impl Context<'_> {
                     && text.get(previous.start as usize..start) == Some("*")
                 {
                     match field(self, Some(0), element) {
-                        Some(member) => edits.push((
+                        Some((member, ty)) => edits.push((
                             line_index,
                             LineEdit {
                                 start: previous.start as usize,
@@ -3542,14 +9312,14 @@ impl Context<'_> {
                                 text: member,
                                 kind: "field",
                                 was: text[previous.start as usize..end].to_owned(),
+                                declared: Some(ty),
                             },
                         )),
                         None => kept.push((
                             line_index,
-                            start,
-                            end,
+                            start..end,
                             false,
-                            text[previous.start as usize..end].to_owned(),
+                            previous.start as usize..end,
                             no_member_reason(layout.is_some(), Some(0), element),
                         )),
                     }
@@ -3564,7 +9334,7 @@ impl Context<'_> {
                         cast_dereference_around(text, tokens, index, stop)
                     {
                         match field(self, offset, width) {
-                            Some(member) => edits.push((
+                            Some((member, ty)) => edits.push((
                                 line_index,
                                 LineEdit {
                                     start: deref_start,
@@ -3572,14 +9342,14 @@ impl Context<'_> {
                                     text: member,
                                     kind: "field",
                                     was: text[deref_start..deref_end].to_owned(),
+                                    declared: Some(ty),
                                 },
                             )),
                             None => kept.push((
                                 line_index,
-                                start,
-                                end,
+                                start..end,
                                 false,
-                                text[deref_start..deref_end].to_owned(),
+                                deref_start..deref_end,
                                 no_member_reason(layout.is_some(), offset, width),
                             )),
                         }
@@ -3604,22 +9374,18 @@ impl Context<'_> {
                                 text: member,
                                 kind: "field_address",
                                 was: text[start..stop].to_owned(),
+                                declared: None,
                             },
                         )),
                         None => {
                             let reason = if address_value_context(text, start, stop, ident) {
                                 no_member_reason(layout.is_some(), offset, 0)
                             } else {
-                                "the address it steps to takes part in more arithmetic, a comparison or its own assignment, so it keeps the stored pointer type".to_owned()
+                                KeptReason::Said(
+                                    "the address it steps to takes part in more arithmetic, a comparison or its own assignment, so it keeps the stored pointer type",
+                                )
                             };
-                            kept.push((
-                                line_index,
-                                start,
-                                end,
-                                false,
-                                text[start..stop].to_owned(),
-                                reason,
-                            ));
+                            kept.push((line_index, start..end, false, start..stop, reason));
                         }
                     }
                     continue;
@@ -3642,12 +9408,12 @@ impl Context<'_> {
                 };
                 kept.push((
                     line_index,
-                    start,
-                    end,
+                    start..end,
                     postfix_follows(text, end),
-                    text[start..use_end].to_owned(),
-                    "a use of it depends on its element type (a dynamic index or other arithmetic)"
-                        .to_owned(),
+                    start..use_end,
+                    KeptReason::Said(
+                        "a use of it depends on its element type (a dynamic index or other arithmetic)",
+                    ),
                 ));
             }
             if occurrences.is_empty() {
@@ -3708,6 +9474,7 @@ impl Context<'_> {
                             text: format!("({rendered})"),
                             kind: "declaration_cast",
                             was: token_text(&line.text, token).unwrap_or_default().to_owned(),
+                            declared: None,
                         },
                     ));
                 }
@@ -3716,18 +9483,20 @@ impl Context<'_> {
             // the structure's size: each kept use reads through the stored
             // pointer type instead.
             let mut rows = Vec::with_capacity(kept.len());
-            for (line_index, start, end, postfix, was, reason) in kept {
+            let small = |at: usize| u32::try_from(at).map_err(|_| "the function is too large");
+            for (line_index, Range { start, end }, postfix, shown_use, reason) in kept {
                 let text = if postfix {
                     format!("(({old_spelling}){shown})")
                 } else {
                     format!("({old_spelling}){shown}")
                 };
-                rows.push(json!({
-                    "variable": ident,
-                    "was": was,
-                    "shown": text,
-                    "reason": reason,
-                }));
+                rows.push(KeptUse {
+                    line: small(line_index)?,
+                    at: small(start)?,
+                    start: small(shown_use.start)?,
+                    end: small(shown_use.end)?,
+                    reason,
+                });
                 edits.push((
                     line_index,
                     LineEdit {
@@ -3736,6 +9505,7 @@ impl Context<'_> {
                         text,
                         kind: "stored_pointer_cast",
                         was: lines[line_index].text[start..end].to_owned(),
+                        declared: None,
                     },
                 ));
             }
@@ -3917,6 +9687,43 @@ impl Context<'_> {
             .or_insert(reason);
     }
 
+    /// Whether C adds the bytes the text says to an address of type `ty`:
+    /// one that is no pointer, or points to single bytes or to `void`, which
+    /// the compilers that accept such a step count in bytes.
+    fn steps_by_bytes(&self, ty: &Ty) -> bool {
+        self.pointee(ty).is_none_or(|element| {
+            matches!(self.strip(&element), Ty::Void) || self.size_of(&element) == Some(1)
+        })
+    }
+
+    /// Note the variable at `start..end` if the text steps it in bytes and
+    /// shows it with a type whose elements C counts instead.
+    fn note_variable_step(&mut self, text: &str, start: usize, end: usize) {
+        if !is_stepped(text, start, end) {
+            return;
+        }
+        let ident = &text[start..end];
+        let Some(var) = self.vars.get(ident) else {
+            return;
+        };
+        let in_bytes = match self.stored_decl(ident) {
+            // The stored text counts in elements itself.
+            Some(StoredDecl::Pointer { element: stored }) => {
+                let shown = self.pointer_element_size(&var.ty);
+                stored.is_some() && shown.is_some() && stored != shown
+            }
+            // Under the integer it is declared as, C adds bytes too.
+            Some(StoredDecl::Base) => {
+                self.declared_vars.contains(ident)
+                    || !var.applied && self.header_registers.contains(ident)
+            }
+            None => self.signature_shown || var.applied,
+        };
+        if in_bytes && !self.steps_by_bytes(&var.ty) {
+            self.note_step_unresolved(ident, STEP_IN_BYTES);
+        }
+    }
+
     /// A typed pointer used as the right operand of `+`/`-`: C scales the
     /// other operand by the element size, but the stored text added bytes.
     fn pointer_rhs_step(
@@ -3930,11 +9737,7 @@ impl Context<'_> {
         let end = start + usize::from(base.len);
         let ident = text.get(start..end)?;
         let var = self.vars.get(ident)?;
-        if !self.pointer_like(&var.ty)
-            || !matches!(
-                self.stored_decls.get(ident).copied(),
-                Some(StoredDecl::Base)
-            )
+        if !self.pointer_like(&var.ty) || !matches!(self.stored_decl(ident), Some(StoredDecl::Base))
         {
             return None;
         }
@@ -3981,7 +9784,7 @@ impl Context<'_> {
             );
         }
         // The stored text already scales a pointer it declares as one.
-        match self.stored_decls.get(ident).copied() {
+        match self.stored_decl(ident) {
             Some(StoredDecl::Pointer { element }) => {
                 // A stored step is scaled for the stored pointee; the
                 // applied type must not change it under the same step. A
@@ -3997,7 +9800,7 @@ impl Context<'_> {
                 return None;
             }
             Some(StoredDecl::Base) => {}
-            Some(StoredDecl::Unknown) | None => {
+            None => {
                 return self.detect_step(text, tokens, index).then_some(
                     StepAction::Unresolved(
                         "its declaration is not on this page or is inconsistent, so a step of it was left as printed",
@@ -4087,6 +9890,7 @@ impl Context<'_> {
                     text: replacement,
                     kind: "step",
                     was: text[op_start..lit_end].to_owned(),
+                    declared: None,
                 },
                 false,
             ));
@@ -4105,6 +9909,24 @@ impl Context<'_> {
         self.steps_scaled += 1;
         self.note_used(ident);
         self.variables_unresolved.remove(ident);
+        if let (Ok(bytes), Ok(element)) = (u64::try_from(delta), u64::try_from(element))
+            && address_value_context(text, start, lit_end, ident)
+            && let Some(pointee) = self.aggregate_pointer(&ty)
+            && let Some(def) = self.aggregate(&pointee)
+            && let Some(member) = self.member_start(&shown, &pointee, &def, element, bytes)
+        {
+            return Some(StepAction::Edit(
+                LineEdit {
+                    start,
+                    end: lit_end,
+                    text: member,
+                    kind: "field_address",
+                    was: text[start..lit_end].to_owned(),
+                    declared: None,
+                },
+                true,
+            ));
+        }
         Some(StepAction::Edit(
             LineEdit {
                 start,
@@ -4112,6 +9934,7 @@ impl Context<'_> {
                 text: format!("(char*){shown} {mark} {number}"),
                 kind: "step",
                 was: text[start..lit_end].to_owned(),
+                declared: None,
             },
             true,
         ))
@@ -4148,7 +9971,9 @@ impl Context<'_> {
             }
         }
         let rhs = text.get(operand_start..operand_end)?;
-        let shown_rhs = self.display(rhs);
+        // A frame slot and a global have their names by their place.
+        let named = self.named_place(rhs, operand_start, operand.kind);
+        let shown_rhs = named.map_or_else(|| self.display(rhs), |edit| edit.text);
         let rhs = if self
             .vars
             .get(rhs)
@@ -4174,6 +9999,7 @@ impl Context<'_> {
                 text: replacement,
                 kind: "step",
                 was,
+                declared: None,
             },
             true,
         ))
@@ -4413,12 +10239,14 @@ impl Context<'_> {
         };
         self.note_type(&var.ty);
         self.note_used_var(&var);
+        self.note_frame_object(&var);
         Some(LineEdit {
             start,
             end,
             text: shown,
             kind: "local",
             was: text[start..end].to_owned(),
+            declared: None,
         })
     }
 
@@ -4445,6 +10273,27 @@ impl Context<'_> {
                 address: Some(*number),
             }),
             Node::Offset(..) => None,
+            Node::Field { of, text } => {
+                let ident = of.base()?;
+                if !self.vars.contains_key(ident) {
+                    return None;
+                }
+                let name = text.rsplit("->").next()?;
+                let size = match of.as_ref() {
+                    Node::Ident(ident) => self.inferred_field_width(ident, name)?,
+                    _ => self.stored_size(text)?,
+                };
+                let inner = self.eval(of, depth + 1)?;
+                let (shown, ty) = self.field_at(&inner.text, inner.ty.as_ref()?, name, size)?;
+                self.note_used(ident);
+                Some(Shown {
+                    text: shown,
+                    ty: Some(ty),
+                    rewritten: true,
+                    kind: "field",
+                    address: None,
+                })
+            }
             Node::Deref { size, operand } => {
                 let (base, offset) = match operand.as_ref() {
                     Node::Offset(base, offset) => (base.as_ref(), *offset),
@@ -4462,14 +10311,17 @@ impl Context<'_> {
                         return None;
                     }
                     self.note_type(&var.ty);
-                    let text = match index {
-                        Some(index) => format!("{}[{index}]", var.name.clone()?),
-                        None => var.name.clone()?,
+                    let (text, ty) = match (index, self.strip(&var.ty)) {
+                        (Some(index), Ty::Array { of, .. }) => {
+                            (format!("{}[{index}]", var.name.clone()?), *of)
+                        }
+                        _ => (var.name.clone()?, var.ty.clone()),
                     };
                     self.note_used_var(&var);
+                    self.note_frame_object(&var);
                     return Some(Shown {
                         text,
-                        ty: Some(var.ty),
+                        ty: Some(ty),
                         rewritten: true,
                         kind: "local",
                         address: None,
@@ -4488,7 +10340,7 @@ impl Context<'_> {
                 // its declaration does not give it. A parameter whose type
                 // the rewritten header shows has that type's declaration.
                 if let Node::Ident(ident) = base
-                    && matches!(self.stored_decls.get(ident), Some(StoredDecl::Base))
+                    && matches!(self.stored_decl(ident), Some(StoredDecl::Base))
                     && !(self.signature_shown
                         && self.header_registers.contains(ident)
                         && self.vars.get(ident).is_some_and(|var| !var.applied))
@@ -4697,16 +10549,7 @@ mod tests {
 
     fn shown(set: &AnnotationSet, text: &str) -> String {
         let lines = [line(text)];
-        let applied = apply(
-            set,
-            &"a".repeat(64),
-            0x1000,
-            &"b".repeat(64),
-            &lines,
-            &[],
-            true,
-        )
-        .unwrap();
+        let applied = apply(set, &"a".repeat(64), 0x1000, &"b".repeat(64), &lines, true).unwrap();
         let mut out = String::new();
         let mut last = 0;
         for edit in &applied.edits[0] {
@@ -4723,19 +10566,22 @@ mod tests {
         let set = set();
         assert_eq!(
             shown(&set, "    v1 = *(uint32_t*)(rdi + 0x4);"),
-            "    v1 = c->state;"
+            "    v1 = (uint32_t)c->state;"
         );
-        assert_eq!(shown(&set, "    v1 = *(uint32_t*)rdi;"), "    v1 = c->fd;");
+        assert_eq!(
+            shown(&set, "    v1 = *(uint32_t*)rdi;"),
+            "    v1 = (uint32_t)c->fd;"
+        );
         assert_eq!(
             shown(
                 &set,
                 "    v1 = *(uint32_t*)(*(uint64_t*)(rdi + 0x8) + 0x4);"
             ),
-            "    v1 = c->next->state;"
+            "    v1 = (uint32_t)c->next->state;"
         );
         assert_eq!(
             shown(&set, "    v1 = *(uint16_t*)(rdi + 0x14);"),
-            "    v1 = c->in.b[1];"
+            "    v1 = (uint16_t)c->in.b[1];"
         );
         // Inside a member, a size that differs, a bitfield: unchanged.
         assert_eq!(
@@ -4776,8 +10622,8 @@ mod tests {
     }
 
     /// The struct-types layer's fields through a pointer of a known type
-    /// are shown as its members when the width agrees, from definitions on
-    /// the page or before it.
+    /// are shown as its members when the width agrees with the definitions
+    /// before the function.
     #[test]
     fn inferred_fields_through_a_known_pointer_are_its_members() {
         let set = set();
@@ -4794,26 +10640,9 @@ mod tests {
         .map(line)
         .collect();
         let shown_with = |text: &str| {
-            let lines = [line(text)];
-            let applied = apply(
-                &set,
-                &"a".repeat(64),
-                0x1000,
-                &"b".repeat(64),
-                &lines,
-                &definitions,
-                true,
-            )
-            .unwrap();
-            let mut out = String::new();
-            let mut last = 0;
-            for edit in &applied.edits[0] {
-                out.push_str(&text[last..edit.start]);
-                out.push_str(&edit.text);
-                last = edit.end;
-            }
-            out.push_str(&text[last..]);
-            out
+            let mut lines = definitions.clone();
+            lines.push(line(text));
+            shown_lines(&set, &lines, true).0.pop().unwrap()
         };
         assert_eq!(shown_with("    v1 = rdi->field_4;"), "    v1 = c->state;");
         assert_eq!(shown_with("    v1 = rdi->field_0;"), "    v1 = c->fd;");
@@ -4841,14 +10670,82 @@ mod tests {
         let set = set();
         let header = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
         assert_eq!(shown(&set, header), "long handle(struct conn *c, int n) {");
-        // A count that differs shows the parameters both have, with the
-        // prototype's types and names (the reply marks it partial).
+        // C allows a parameter the function does not use.
         let other = "uint64_t sub_1000(uint64_t rdi) {";
-        assert_eq!(shown(&set, other), "long handle(struct conn *c) {");
-        // Parameters that are not the argument registers in order keep
-        // the header and are renamed by register.
+        assert_eq!(shown(&set, other), "long handle(struct conn *c, int n) {");
+        // Also one before those it uses.
         let other = "uint64_t sub_1000(uint64_t rsi) {";
-        assert_eq!(shown(&set, other), "uint64_t handle(uint64_t n) {");
+        assert_eq!(shown(&set, other), "long handle(struct conn *c, int n) {");
+    }
+
+    /// `T &` is shown as the pointer the text uses it as; the answer's
+    /// signature keeps what the debug file states.
+    #[test]
+    fn a_reference_is_shown_as_a_pointer() {
+        let set = set();
+        let resolver = store::SetResolver::new(&set);
+        let ty = |text| c::parse_type(text, &Abi::SYSV_X86_64, &resolver).unwrap();
+        let reference = |to: Ty| Ty::Pointer {
+            to: Box::new(to),
+            size: 8,
+            reference: true,
+        };
+        for (declared, stated, printed) in [
+            (
+                "const struct conn",
+                "const struct conn &p",
+                "const struct conn *p",
+            ),
+            ("struct conn *", "struct conn *&p", "struct conn **p"),
+            ("int [4]", "int (&p)[4]", "int (*p)[4]"),
+            ("char", "char &p", "char *p"),
+        ] {
+            let mut set = self::set();
+            let signature = Signature {
+                ret: Some(reference(ty("struct conn"))),
+                params: vec![("p".to_owned(), reference(ty(declared)))],
+                ..Default::default()
+            };
+            set.insert_for_tests(
+                store::SIGNATURE,
+                "0x1000",
+                entry(store::signature_to_json(
+                    Some("pick"),
+                    &signature,
+                    store::DEBUG_INFO,
+                )),
+            );
+            let lines = [line("uint64_t sub_1000(uint64_t rdi) {")];
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("struct conn *pick({printed}) {{"));
+            assert_eq!(
+                summary["signature"]["decl"],
+                format!("struct conn &pick({stated})")
+            );
+        }
+        // One to a function, and one inside another type.
+        let call = Signature {
+            ret: Some(ty("int")),
+            params: vec![(String::new(), reference(ty("struct conn")))],
+            ..Default::default()
+        };
+        let call = Ty::Function(Box::new(call));
+        for (ty, printed) in [
+            (reference(call.clone()), "int (*f)(struct conn *)"),
+            (
+                Ty::Array {
+                    of: Box::new(Ty::Pointer {
+                        to: Box::new(call),
+                        size: 8,
+                        reference: false,
+                    }),
+                    count: Some(2),
+                },
+                "int (*f[2])(struct conn *)",
+            ),
+        ] {
+            assert_eq!(c::render(&safe_ty(&ty), "f"), printed);
+        }
     }
 
     #[test]
@@ -4924,19 +10821,26 @@ mod tests {
     /// The lines as the answer shows them, and the reply's types object.
     fn shown_lines(set: &AnnotationSet, lines: &[SourceLine], whole: bool) -> (Vec<String>, Value) {
         let applied = applied_lines(set, lines, whole);
+        (printed(lines, &applied), applied.summary)
+    }
+
+    /// The lines with their edits.
+    fn printed(lines: &[SourceLine], applied: &Applied) -> Vec<String> {
         let mut shown = Vec::new();
-        for (line, edits) in lines.iter().zip(&applied.edits) {
+        for (index, (line, edits)) in lines.iter().zip(&applied.edits).enumerate() {
             let mut text = String::new();
-            let mut last = 0;
-            for edit in edits {
-                text.push_str(&line.text[last..edit.start]);
-                text.push_str(&edit.text);
-                last = edit.end;
+            for part in call_arguments::Part::line(line.text.len()).split(applied.moved(index)) {
+                let mut last = part.range.start;
+                for edit in edits.iter().filter(|edit| part.has(edit.start, edit.end)) {
+                    text.push_str(&line.text[last..edit.start]);
+                    text.push_str(&edit.text);
+                    last = edit.end;
+                }
+                text.push_str(&line.text[last..part.range.end]);
             }
-            text.push_str(&line.text[last..]);
             shown.push(text);
         }
-        (shown, applied.summary)
+        shown
     }
 
     fn applied_lines(set: &AnnotationSet, lines: &[SourceLine], whole: bool) -> Applied {
@@ -4945,7 +10849,7 @@ mod tests {
             Ok(crate::decompile::profile::before_aarch64_call_arguments().id)
         })
         .unwrap()
-        .apply(lines, &[], whole)
+        .apply(lines, whole)
         .unwrap()
     }
 
@@ -5041,6 +10945,39 @@ mod tests {
         let (shown, _) = shown_lines(&set, &[declaration, body], true);
         assert_eq!(shown[0], "    account_p v1 = (account_p)sub_2000(?);");
         assert_eq!(shown[1], "    return v1->balance;");
+    }
+
+    /// A type given to a local of an earlier decompilation applies to the
+    /// ones with the same text, like a name.
+    #[test]
+    fn a_typed_local_follows_the_same_text() {
+        let set = pointer_set(
+            "struct account { unsigned char pad[0x38]; unsigned balance; }; typedef struct account *account_p;",
+            "v1",
+            "account_p",
+        );
+        let line = declaration_line(
+            "    uint32_t *v1 = (uint32_t *)sub_2000(?);",
+            10,
+            14,
+            19,
+            12,
+        );
+        let artifact = "c".repeat(64);
+        for (same, shown) in [(vec![], false), (vec!["b".repeat(64)], true)] {
+            let pins = annotations::present::Pins {
+                artifact: &artifact,
+                same: &same,
+                left_out: None,
+            };
+            let applied = PinnedTypes::select(&set, 0x1000, pins, || {
+                Ok(crate::decompile::profile::before_aarch64_call_arguments().id)
+            })
+            .unwrap()
+            .apply(std::slice::from_ref(&line), true)
+            .unwrap();
+            assert_eq!(!applied.edits[0].is_empty(), shown);
+        }
     }
 
     /// A use the new type cannot name (a subscript whose byte offset is
@@ -5248,13 +11185,196 @@ mod tests {
         );
         let (shown, _) = shown_lines(&set, &[declaration, body], true);
         assert_eq!(shown[0], "    struct bytefield *v1 = (char*)out + 5;");
-        assert_eq!(shown[1], "    return v1->b;");
+        assert_eq!(shown[1], "    return (char)v1->b;");
     }
 
-    /// The budget rule: the rewritten text must fit one answer, and the
-    /// reply's substitutions are only those of the lines it keeps.
+    /// The lines and the summaries of pages of `size` lines, in the order of
+    /// the pages but asked from the first or from the last one, of a set that
+    /// has not been asked before. The whole text is read once.
+    fn paged_lines(
+        set: &AnnotationSet,
+        lines: &[SourceLine],
+        size: usize,
+        last_first: bool,
+    ) -> (Vec<String>, Vec<Value>) {
+        let artifact = "b".repeat(64);
+        let pinned = PinnedTypes::select(set, 0x1000, &artifact, || {
+            Ok(crate::decompile::profile::before_aarch64_call_arguments().id)
+        })
+        .unwrap();
+        let mut offsets: Vec<usize> = (0..lines.len()).step_by(size).collect();
+        if last_first {
+            offsets.reverse();
+        }
+        let mut reads = 0;
+        let mut shown = vec![String::new(); lines.len()];
+        let mut summaries = Vec::new();
+        for offset in offsets {
+            let page = &lines[offset..(offset + size).min(lines.len())];
+            let applied = pinned
+                .page(page, offset, lines.len(), || {
+                    reads += 1;
+                    Ok(lines.to_vec())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(applied.edits.len(), page.len());
+            let count: usize = applied.edits.iter().map(Vec::len).sum();
+            assert_eq!(applied.summary["substitution_count"], count);
+            for (at, text) in printed(page, &applied).into_iter().enumerate() {
+                shown[offset + at] = text;
+            }
+            summaries.push(applied.summary);
+        }
+        assert_eq!(reads, 1);
+        if last_first {
+            summaries.reverse();
+        }
+        (shown, summaries)
+    }
+
+    fn assert_pages_show_the_whole(declarations: &str, prototype: &str, texts: &[&str]) {
+        let lines = lexed_lines(texts);
+        let (whole, summary) = shown_lines(&signature_set(declarations, prototype), &lines, true);
+        for size in 1..lines.len() {
+            for last_first in [false, true] {
+                let set = signature_set(declarations, prototype);
+                let (paged, summaries) = paged_lines(&set, &lines, size, last_first);
+                assert_eq!(paged, whole, "{size} lines, last first: {last_first}");
+                for page in summaries {
+                    assert_eq!(page["signature"], summary["signature"]);
+                }
+            }
+        }
+    }
+
+    /// What a page shows does not depend on the page: a header, a rewritten
+    /// declaration and the uses of both are the same in pages of any size,
+    /// asked in any order.
     #[test]
-    fn an_answer_budget_bounds_the_rewritten_text_and_its_substitutions() {
+    fn pages_show_the_header_and_the_uses_of_the_whole_answer() {
+        assert_pages_show_the_whole(
+            "struct Item { uint8_t pad[0x10]; uint64_t id; uint64_t code; };",
+            "uint64_t find(struct Item *item, uint64_t key)",
+            &[
+                "uint64_t sub_1000(uint64_t *rdi, uint64_t rsi) {",
+                "    sub_1180(rdi + 2);",
+                "    sub_1180(rdi[2]);",
+                "    if (rdi[3] == rsi) {",
+                "        return rdi[1];",
+                "    }",
+                "    return rdi[2];",
+                "}",
+            ],
+        );
+    }
+
+    /// One access of the last page that the prototype does not explain
+    /// withholds it on every page, not from that page on.
+    #[test]
+    fn a_use_on_the_last_page_withholds_a_prototype_on_every_page() {
+        let declarations = "struct Item { uint64_t id; uint64_t code; };";
+        let prototype = "uint64_t find(struct Item *item)";
+        let texts = [
+            "struct s_1000_1 {",
+            "    uint64_t field_0;",
+            "    uint8_t pad_8[0x3c];",
+            "    uint32_t field_44;",
+            "};",
+            "uint64_t sub_1000(struct s_1000_1 *rdi) {",
+            "    sub_1180(rdi->field_0);",
+            "    return rdi->field_44;",
+            "}",
+        ];
+        assert_pages_show_the_whole(declarations, prototype, &texts);
+        let set = signature_set(declarations, prototype);
+        let (shown, summaries) = paged_lines(&set, &lexed_lines(&texts), 3, false);
+        assert_eq!(shown, texts);
+        for page in summaries {
+            let reason = page["signature"]["withheld"].as_str().unwrap();
+            assert!(reason.contains("field_44"), "{reason}");
+        }
+    }
+
+    /// A name somebody gave a parameter in another text is not applied, and
+    /// does not keep the declared one out of the body.
+    #[test]
+    fn a_name_for_another_text_leaves_a_parameter_its_declared_name() {
+        let mut set = signature_set(
+            "struct Item { uint64_t id; };",
+            "uint64_t find(struct Item *item)",
+        );
+        let texts = [
+            "uint64_t sub_1000(uint64_t *rdi) {",
+            "    return sub_1180(rdi, rdi[0]);",
+            "}",
+        ];
+        let expected = [
+            "uint64_t find(struct Item *item) {",
+            "    return sub_1180(item, item->id);",
+            "}",
+        ];
+        assert_eq!(shown_lines(&set, &lexed_lines(&texts), true).0, expected);
+        set.insert_for_tests(
+            annotations::VARIABLE_NAME,
+            &annotations::variable_key(0x1000, "rdi"),
+            entry(json!({"name": "thing", "pin": "c".repeat(64)})),
+        );
+        assert_eq!(shown_lines(&set, &lexed_lines(&texts), true).0, expected);
+    }
+
+    /// Clients that page a function each, in turn: the text of a function is
+    /// read and decided once, not for every page.
+    #[test]
+    fn functions_paged_in_turn_are_read_once_each() {
+        let set = signature_set(
+            "struct Item { uint64_t id; uint64_t code; };",
+            "uint64_t find(struct Item *item)",
+        );
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t *rdi) {",
+            "    sub_1180(rdi[1]);",
+            "    return rdi[0];",
+            "}",
+        ]);
+        let artifact = "b".repeat(64);
+        let reads = std::cell::Cell::new(0);
+        let ask = |entry: usize, offset: usize| {
+            let entry = 0x1000 + entry as u64 * 0x100;
+            let shown = PinnedTypes::select(&set, entry, &artifact, || {
+                Ok(crate::decompile::profile::before_aarch64_call_arguments().id)
+            })
+            .unwrap()
+            .page(&lines[offset..offset + 1], offset, lines.len(), || {
+                reads.set(reads.get() + 1);
+                Ok(lines.to_vec())
+            })
+            .unwrap();
+            // The first line has the name of the function at 0x1000.
+            assert_eq!(
+                shown.is_some_and(|page| !page.edits[0].is_empty()),
+                offset == 0 || entry == 0x1000 && offset < 3
+            );
+        };
+        let few = annotations::MAX_RECENT;
+        for offset in 0..lines.len() {
+            for entry in 0..few {
+                ask(entry, offset);
+            }
+        }
+        assert_eq!(reads.get(), few);
+        // One more takes the place of the one asked longest ago.
+        ask(0, 0);
+        ask(few, 0);
+        ask(0, 1);
+        assert_eq!(reads.get(), few + 1);
+        ask(1, 0);
+        assert_eq!(reads.get(), few + 2);
+    }
+
+    /// The reply's substitutions are only those of the lines it keeps.
+    #[test]
+    fn an_answer_lists_the_substitutions_of_the_lines_it_keeps() {
         let set = pointer_set(
             "struct account { unsigned char pad[0x38]; unsigned balance; };",
             "v1",
@@ -5278,9 +11398,7 @@ mod tests {
         );
         let lines = [declaration, body];
         let applied = applied_lines(&set, &lines, true);
-        assert!(fits_answer(&applied, &lines, usize::MAX));
-        assert!(!fits_answer(&applied, &lines, 10));
-        let kept = summary_kept(&applied, 1);
+        let kept = summary_kept(&applied, &lines, 1);
         assert_eq!(kept["substitution_count"], 2);
         assert!(
             !kept["substitutions"]
@@ -5392,7 +11510,15 @@ mod tests {
     }
 
     fn signature_set(declarations: &str, prototype: &str) -> AnnotationSet {
-        let abi = Abi::SYSV_X86_64;
+        elf_signature_set(Abi::SYSV_X86_64, "x86_64", declarations, prototype)
+    }
+
+    fn elf_signature_set(
+        abi: Abi,
+        architecture: &str,
+        declarations: &str,
+        prototype: &str,
+    ) -> AnnotationSet {
         let parsed = c::parse(declarations, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
         let mut set = AnnotationSet::default();
         for def in &parsed.types {
@@ -5411,7 +11537,12 @@ mod tests {
         set.insert_for_tests(
             store::CONFIG,
             store::CONFIG_KEY,
-            entry(store::config_value(&abi, Platform::Posix, "elf", "x86_64")),
+            entry(store::config_value(
+                &abi,
+                Platform::Posix,
+                "elf",
+                architecture,
+            )),
         );
         let resolver = store::SetResolver::new(&set);
         let (name, sig) = c::parse_prototype(prototype, &abi, &resolver).unwrap();
@@ -5442,6 +11573,58 @@ mod tests {
             entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
         );
         set
+    }
+
+    /// `void f(uint64_t rdi)` for code that leaves a value in the register of
+    /// a result.
+    #[test]
+    fn a_declared_void_leaves_no_value_to_return() {
+        let header = tokened(
+            "uint64_t sub_1000(uint64_t rdi) {",
+            &[
+                (0, 8, TokenKind::Type),
+                (9, 8, TokenKind::Function),
+                (18, 8, TokenKind::Type),
+                (27, 3, TokenKind::Param),
+            ],
+        );
+        let mut lines = vec![header];
+        lines[0].tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+        lines.extend(
+            [
+                "    if (rdi == 0) return rdi + 1;",
+                "    return sub_2000(rdi);",
+                "}",
+            ]
+            .map(line),
+        );
+        let mut set = target_signature("elf", "x86_64", "void f(uint64_t n)");
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        let expected = [
+            "void f(uint64_t n) {",
+            "    if (n == 0) return;",
+            "    sub_2000(n);",
+            "}",
+        ];
+        assert_eq!(shown, expected);
+        assert_eq!(summary["void_returns"]["count"], 2, "{summary}");
+        assert_eq!(summary["void_returns"]["reads_kept"], 0);
+        assert!(summary.get("partial").is_none(), "{summary}");
+
+        // Another tool's export, or the file of another build, may be wrong
+        // about the result.
+        let mut imported = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+        imported["source"] = json!(store::IMPORTED);
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(imported));
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], expected[0]);
+        assert_eq!(shown[2], "    return sub_2000(n);");
+        assert!(summary.get("void_returns").is_none());
+
+        // A declared result stays.
+        let result = target_signature("elf", "x86_64", "long f(uint64_t n)");
+        let (shown, _) = shown_lines(&result, &lines, true);
+        assert_eq!(shown[2], "    return sub_2000(n);");
     }
 
     #[test]
@@ -5487,9 +11670,9 @@ mod tests {
         let set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
         let lines = arm_word("arm_r0");
         let artifact = "b".repeat(64);
-        let legacy = apply(&set, &"a".repeat(64), 0x1000, &artifact, &lines, &[], true).unwrap();
+        let legacy = apply(&set, &"a".repeat(64), 0x1000, &artifact, &lines, true).unwrap();
         assert_eq!(legacy.edits[0][0].text, "uint32_t f(uint32_t n)");
-        assert!(legacy.edits[1].is_empty());
+        assert_eq!(legacy.edits[1][0].text, "n");
         let old = profile::before_arm32_call_arguments().id;
         assert_eq!(old & (A32 | A64), 0);
         let failed = PinnedTypes::select(&set, 0x1000, &artifact, || anyhow::bail!("read failed"));
@@ -5501,7 +11684,7 @@ mod tests {
             profile::ProfileId::MAX & !A64,
         ] {
             let pinned = PinnedTypes::select(&set, 0x1000, &artifact, || Ok(id)).unwrap();
-            let applied = pinned.apply(&lines, &[], true).unwrap();
+            let applied = pinned.apply(&lines, true).unwrap();
             assert_eq!(applied.edits, legacy.edits, "{id:?}");
             assert_eq!(applied.summary, legacy.summary, "{id:?}");
         }
@@ -5512,7 +11695,7 @@ mod tests {
         })
         .unwrap();
         for whole in [true, false] {
-            let applied = pinned.apply(&lines, &[], whole).unwrap();
+            let applied = pinned.apply(&lines, whole).unwrap();
             assert_eq!(applied.edits[1][0].text, "n");
         }
         assert_eq!(reads, 1);
@@ -5936,6 +12119,28 @@ mod tests {
         }
     }
 
+    /// In another order than the declaration's every register has to be
+    /// stated.
+    #[test]
+    fn aapcs32_a_reordered_list_needs_every_register() {
+        for (location, matched) in [
+            (json!({"entry_register": "r0"}), true),
+            (json!({"entry_register": "r1"}), false),
+            (json!(null), false),
+        ] {
+            let mut set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+            let mut value = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+            value[store::REORDERED] = json!(true);
+            value["params"][0]["location"] = location;
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+            let lines = arm_word("arm_r0");
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            let name = if matched { "n" } else { "arm_r0" };
+            assert_eq!(shown[1], format!("    return {name};"), "{summary}");
+            assert_eq!(partial_reason(&summary).is_none(), matched, "{summary}");
+        }
+    }
+
     fn arm_debug_signature(prototype: &str, matched: bool, packed: bool) -> AnnotationSet {
         let abi = Abi::AAPCS32;
         let (name, sig) = c::parse_prototype(prototype, &abi, &c::NoTypes).unwrap();
@@ -5944,7 +12149,8 @@ mod tests {
         value["debug_file"] = json!(store::debug_ref(&sha));
         let mut set = AnnotationSet::default();
         if matched {
-            set.insert_for_tests(store::DEBUG_FILE, &sha, entry(json!({"sha256": sha})));
+            let file = json!({"sha256": sha, "reader": crate::types::debug::READER});
+            set.insert_for_tests(store::DEBUG_FILE, &sha, entry(file));
         }
         set.insert_for_tests(
             store::CONFIG,
@@ -5960,7 +12166,7 @@ mod tests {
     }
 
     #[test]
-    fn aapcs32_only_the_saved_declaration_selects_native_names() {
+    fn aapcs32_a_declared_and_an_imported_prototype_name_the_text() {
         let prototype = "uint32_t f(uint32_t n)";
         let lines = arm_word("arm_r0");
         for packed in [false, true] {
@@ -5977,13 +12183,13 @@ mod tests {
                 }
                 let (whole, summary) = shown_lines(&set, &lines, true);
                 assert_eq!(whole[0], "uint32_t f(uint32_t n) {");
-                if declared {
-                    assert_eq!(whole[1], "    return n;");
-                    assert_eq!(summary["signature"]["source"], store::DECLARED);
+                assert_eq!(whole[1], "    return n;");
+                let source = if declared {
+                    store::DECLARED
                 } else {
-                    assert_eq!(whole[1], lines[1].text);
-                    assert_eq!(summary["signature"]["source"], store::DEBUG_INFO);
-                }
+                    store::DEBUG_INFO
+                };
+                assert_eq!(summary["signature"]["source"], source);
                 assert!(partial_reason(&summary).is_none());
                 assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
             }
@@ -6000,9 +12206,8 @@ mod tests {
         .unwrap();
         assert!(!pinned.native_arm_names);
         for (page, whole) in [(&lines[1..], false), (&lines[..1], false), (lines, true)] {
-            let expected =
-                apply(set, &"a".repeat(64), 0x1000, &artifact, page, &[], whole).unwrap();
-            let actual = pinned.apply(page, &[], whole).unwrap();
+            let expected = apply(set, &"a".repeat(64), 0x1000, &artifact, page, whole).unwrap();
+            let actual = pinned.apply(page, whole).unwrap();
             assert_eq!(actual.edits, expected.edits);
             assert_eq!(actual.summary, expected.summary);
         }
@@ -6121,8 +12326,12 @@ mod tests {
                         .contains("field_0")
                 );
                 assert_historical_arm_display(&set, &lines);
-                assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
-                assert_eq!(shown_lines(&set, &lines[2..], false).0, whole[2..]);
+                for size in 1..=2 {
+                    for last_first in [false, true] {
+                        let set = arm_debug_signature("uint32_t f(uint32_t *p)", matched, packed);
+                        assert_eq!(paged_lines(&set, &lines, size, last_first).0, whole);
+                    }
+                }
             }
         }
     }
@@ -6206,6 +12415,39 @@ mod tests {
         }
     }
 
+    /// The address of a result in X8 is the first parameter the code of an
+    /// AArch64 function shows, and its declaration does not name it. If the
+    /// declared result is no struct the inferred header stays, whether the
+    /// declaration has one parameter fewer or, by accident, as many: no name
+    /// stands one register off.
+    #[test]
+    fn a_header_that_begins_with_a_result_address_stays_as_it_is() {
+        let text = "void make(uint64_t x8, uint64_t x0) {";
+        let mut header = tokened(
+            text,
+            &[
+                (0, 4, TokenKind::Type),
+                (5, 4, TokenKind::Function),
+                (19, 2, TokenKind::Param),
+                (32, 2, TokenKind::Param),
+            ],
+        );
+        header.tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+        for prototype in [
+            "long make(unsigned long count)",
+            "long make(unsigned long count, unsigned long more)",
+        ] {
+            let set = elf_signature_set(Abi::AAPCS64, "aarch64", "", prototype);
+            let (shown, _) = shown_lines(&set, std::slice::from_ref(&header), true);
+            assert!(
+                shown[0].starts_with("void make(uint64_t x8, uint64_t "),
+                "{}",
+                shown[0]
+            );
+            assert!(!shown[0].contains("more"), "{}", shown[0]);
+        }
+    }
+
     /// A typed `uint32_t *out` stepped by four bytes prints `out + 1`,
     /// because C scales the step.
     #[test]
@@ -6245,12 +12487,10 @@ mod tests {
     }
 
     /// A step of a pointer to a struct with no definition (a stripped PDB
-    /// names the class but not its layout) cannot be printed in elements.
-    /// It is left as printed and listed, so the answer stays partial: a
-    /// `(char*)` here would leave the variable's other uses scaled by a
-    /// size C does not know.
+    /// names the class but not its layout) cannot be printed in elements:
+    /// it is one of bytes, as in the text.
     #[test]
-    fn a_step_of_an_undefined_pointee_is_left_and_reported() {
+    fn a_step_of_an_undefined_pointee_is_one_of_bytes() {
         let set = signature_set("", "long add(const char *s, struct opaque *self)");
         let body = tokened(
             "    return rsi + 0x198;",
@@ -6262,17 +12502,8 @@ mod tests {
             ],
         );
         let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
-        assert_eq!(shown[1], "    return self + 0x198;");
-        assert_eq!(summary["pointer_steps"]["status"], "partial", "{summary}");
-        let rows = summary["pointer_steps"]["unresolved"].as_array().unwrap();
-        assert!(
-            rows.iter().any(|row| row["variable"] == "rsi"
-                && row["reason"]
-                    .as_str()
-                    .is_some_and(|reason| reason.contains("no known element size"))),
-            "{summary}"
-        );
-        assert!(unresolved_step_reason(&summary).is_some());
+        assert_eq!(shown[1], "    return (char*)self + 0x198;");
+        assert_eq!(unresolved_step_reason(&summary), None);
     }
 
     /// A prototype parameter without a name (a decorated C++ name states
@@ -6416,8 +12647,8 @@ mod tests {
             ],
         );
         let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
-        assert!(!shown[1].contains("+ 1 +"), "{}", shown[1]);
-        assert!(step_unresolved(&summary, "rsi"), "{summary}");
+        assert_eq!(shown[1], "    return (char*)out + 4 + n;");
+        assert!(!step_unresolved(&summary, "rsi"), "{summary}");
     }
 
     /// `p + 8 * i` is a step of `8 * i`: the literal is a factor, not the
@@ -6437,15 +12668,15 @@ mod tests {
             ],
         );
         let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
-        assert!(!shown[1].contains("+ 2 *"), "{}", shown[1]);
-        assert!(step_unresolved(&summary, "rsi"), "{summary}");
+        assert_eq!(shown[1], "    return (char*)out + 8 * n;");
+        assert!(!step_unresolved(&summary, "rsi"), "{summary}");
     }
 
     /// A step inside a cast-dereference, `*(uint32_t*)(rsi + rdi * 4)`, is
-    /// pointer arithmetic on the parameter too: it is reported, not left
-    /// renamed as `out + n * 4` without a word.
+    /// pointer arithmetic on the parameter too: `out + n * 4` would count in
+    /// elements.
     #[test]
-    fn a_step_inside_a_cast_dereference_is_reported() {
+    fn a_step_inside_a_cast_dereference_is_one_of_bytes() {
         let set = signature_set("", "uint32_t *f(uint64_t n, uint32_t *out)");
         let body = tokened(
             "    return *(uint32_t*)(rsi + rdi * 4);",
@@ -6459,12 +12690,15 @@ mod tests {
                 (36, 1, TokenKind::Literal),
             ],
         );
-        let (_, summary) = shown_lines(&set, &[h3_header(), body], true);
-        assert!(step_unresolved(&summary, "rsi"), "{summary}");
-        assert!(
-            unresolved_step_reason(&summary).is_some_and(|reason| reason.starts_with("rsi: ")),
-            "{summary}"
-        );
+        // The printer leaves an empty token where C converts by itself.
+        let mut cited = body.clone();
+        cited.tokens.push(token(24, 0, TokenKind::Type, None));
+        cited.tokens.sort_by_key(|token| (token.start, token.len));
+        for body in [body, cited] {
+            let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
+            assert_eq!(shown[1], "    return *(uint32_t*)((char*)out + n * 4);");
+            assert_eq!(unresolved_step_reason(&summary), None);
+        }
     }
 
     /// A constant step that a comparison or a closing bracket ends is still
@@ -6490,6 +12724,365 @@ mod tests {
         assert!(!step_unresolved(&summary, "rsi"), "{summary}");
     }
 
+    /// The variables whose step the answer names, for one line of a function
+    /// whose prototype is `uint32_t *next(const char *s, uint32_t *out)`: `s`
+    /// is in rdi and `out` in rsi.
+    fn steps_named(body: &str) -> Vec<String> {
+        let set = signature_set("", "uint32_t *next(const char *s, uint32_t *out)");
+        steps_named_in(
+            &set,
+            &["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {", body, "}"],
+        )
+    }
+
+    fn steps_named_in(set: &AnnotationSet, texts: &[&str]) -> Vec<String> {
+        let (_, summary) = shown_lines(set, &lexed_lines(texts), true);
+        let rows = summary["pointer_steps"]["unresolved"].as_array();
+        assert_eq!(rows.is_some(), unresolved_step_reason(&summary).is_some());
+        let name = |row: &Value| row["variable"].as_str().unwrap().to_owned();
+        rows.into_iter().flatten().map(name).collect()
+    }
+
+    /// `line`, the last one of `texts` but for the brace, as it is shown. The
+    /// answer has nothing to say about it.
+    fn stepped_in(set: &AnnotationSet, texts: &[&str]) -> String {
+        let (shown, summary) = shown_lines(set, &lexed_lines(texts), true);
+        assert_eq!(partial_reason(&summary), None, "{texts:?}: {summary}");
+        assert!(
+            summary["pointer_steps"]["unresolved"].is_null(),
+            "{summary}"
+        );
+        shown[shown.len() - 2].trim().to_owned()
+    }
+
+    /// Each line of [`steps_named`]'s function, and how it is shown.
+    fn assert_steps(lines: &[(&str, &str)]) {
+        let set = signature_set("", "uint32_t *next(const char *s, uint32_t *out)");
+        let header = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
+        for (stored, wanted) in lines {
+            let stored = format!("    {stored}");
+            assert_eq!(&stepped_in(&set, &[header, &stored, "}"]), wanted);
+        }
+    }
+
+    #[test]
+    fn a_step_by_a_shifted_index_is_one_of_bytes() {
+        assert_steps(&[
+            ("return rsi + (v1 << 2);", "return (char*)out + (v1 << 2);"),
+            ("return rsi - (v1 << 2);", "return (char*)out - (v1 << 2);"),
+            (
+                "return *(uint32_t*)(rsi + (v1 << 2));",
+                "return *(uint32_t*)((char*)out + (v1 << 2));",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_step_by_a_product_in_parentheses_is_one_of_bytes() {
+        assert_steps(&[
+            ("return rsi + (v1 * 4);", "return (char*)out + (v1 * 4);"),
+            ("return rsi - (v1 * 4);", "return (char*)out - (v1 * 4);"),
+        ]);
+    }
+
+    #[test]
+    fn a_step_by_a_cast_value_is_one_of_bytes() {
+        assert_steps(&[
+            (
+                "return rsi + (uint64_t)v1 * 4;",
+                "return (char*)out + (uint64_t)v1 * 4;",
+            ),
+            (
+                "return rsi - (uint64_t)v1;",
+                "return (char*)out - (uint64_t)v1;",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_step_by_the_result_of_a_call_is_one_of_bytes() {
+        assert_steps(&[
+            (
+                "return rsi + sub_2000(v1);",
+                "return (char*)out + sub_2000(v1);",
+            ),
+            (
+                "return rsi - (sub_2000(v1) << 2);",
+                "return (char*)out - (sub_2000(v1) << 2);",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_step_in_nested_parentheses_is_one_of_bytes() {
+        assert_steps(&[
+            (
+                "return rsi + (((v1 ^ 8) - 8) << 2) + 4;",
+                "return (char*)out + (((v1 ^ 8) - 8) << 2) + 4;",
+            ),
+            (
+                "return rsi - ((v1 + 1) * 4);",
+                "return (char*)out - ((v1 + 1) * 4);",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_step_behind_a_comparison_has_the_bytes_of_the_text() {
+        assert_steps(&[
+            (
+                "if (v1 == rsi + 8) return 0;",
+                "if (v1 == out + 2) return 0;",
+            ),
+            (
+                "if (v1 == rsi + 6) return 0;",
+                "if (v1 == (char*)out + 6) return 0;",
+            ),
+            (
+                "if (v1 < rsi - (v2 << 2)) return 0;",
+                "if (v1 < (char*)out - (v2 << 2)) return 0;",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_step_in_place_has_the_bytes_of_the_text() {
+        assert_steps(&[
+            ("rsi += 4;", "out += 1;"),
+            ("if (v1 == 0) rsi -= 0x40;", "if (v1 == 0) out -= 0x10;"),
+            ("rsi += 6;", "*(uint64_t *)&out += 6;"),
+            ("rsi += v1;", "*(uint64_t *)&out += v1;"),
+            ("rsi++;", "(*(uint64_t *)&out)++;"),
+        ]);
+    }
+
+    #[test]
+    fn a_step_in_front_of_the_pointer_is_a_sum() {
+        assert_steps(&[(
+            "return (v1 << 2) + rsi;",
+            "return (v1 << 2) + (uint64_t)out;",
+        )]);
+    }
+
+    /// C counts single bytes itself.
+    #[test]
+    fn a_step_of_a_pointer_to_bytes_needs_no_cast() {
+        assert_steps(&[
+            ("return rdi + (v1 << 2);", "return s + (v1 << 2);"),
+            (
+                "return *(uint32_t*)(rdi + v1 * 4);",
+                "return *(uint32_t*)(s + v1 * 4);",
+            ),
+            ("rdi += v1;", "s += v1;"),
+        ]);
+    }
+
+    /// A pointer kept in the frame, as code without optimization has them.
+    #[test]
+    fn a_step_of_a_pointer_in_the_frame_has_the_bytes_of_the_text() {
+        let mut set = signature_set("", "int f(int n)");
+        let resolver = store::SetResolver::new(&set);
+        let of = |ty: &str| {
+            let ty = c::parse_type(ty, &Abi::SYSV_X86_64, &resolver).unwrap();
+            json!({"source": "debug_info", "name": "at", "type": store::ty_to_json(&ty)})
+        };
+        let (words, bytes) = (of("uint32_t *"), of("char *"));
+        let slot = "    uint64_t local_20;";
+        let shown = |set: &AnnotationSet, body: &str| {
+            let header = "uint64_t sub_1000(uint32_t rdi) {";
+            let text = stepped_in(set, &[header, &format!("    {body}"), "}"]);
+            // The slot is declared in front of the first line.
+            let (declaration, text) = text.split_once("; ").unwrap();
+            assert!(declaration.ends_with(" *at"), "{declaration}");
+            text.to_owned()
+        };
+        let declared = |set: &AnnotationSet, body: &str| {
+            let header = "uint64_t sub_1000(uint32_t rdi) {";
+            stepped_in(set, &[header, slot, &format!("    {body}"), "}"])
+        };
+        let steps = [
+            (
+                "return *(uint64_t*)(rsp - 0x20) + (v1 << 2);",
+                "return (char*)at + (v1 << 2);",
+                "return at + (v1 << 2);",
+            ),
+            (
+                "return *(uint64_t*)(rsp - 0x20) - 8;",
+                "return at - 2;",
+                "return at - 8;",
+            ),
+            (
+                "return *(uint32_t*)(*(uint64_t*)(rsp - 0x20) + (v1 << 2));",
+                "return *(uint32_t*)((char*)at + (v1 << 2));",
+                "return *(uint32_t*)(at + (v1 << 2));",
+            ),
+        ];
+        set.insert_for_tests(store::VARIABLE, "0x1000/rsp-0x20", entry(words.clone()));
+        for (stored, words, _) in steps {
+            assert_eq!(shown(&set, stored), words);
+        }
+        // The text declares this one, `uint64_t at;`: C adds the bytes.
+        for (stored, wanted) in [
+            ("return local_20 + (v1 << 2);", "return at + (v1 << 2);"),
+            ("return local_20 - 8;", "return at - 8;"),
+            ("return *(uint64_t*)(rsp - 0x20) - 8;", "return at - 8;"),
+        ] {
+            assert_eq!(declared(&set, stored), wanted);
+        }
+        // The header declares another `at`: the slot has a name of its own.
+        let mut both = signature_set("", "int f(uint32_t *at)");
+        both.insert_for_tests(store::VARIABLE, "0x1000/rsp-0x20", entry(words));
+        let header = "uint64_t sub_1000(uint64_t rdi) {";
+        let own = "    return local_20 + (v1 << 2);";
+        assert_eq!(
+            stepped_in(&both, &[header, slot, own, "}"]),
+            "return at_2 + (v1 << 2);"
+        );
+        assert_eq!(
+            stepped_in(&both, &[header, slot, "    return rdi + local_20;", "}"]),
+            "return (char*)at + at_2;"
+        );
+        set.insert_for_tests(store::VARIABLE, "0x1000/rsp-0x20", entry(bytes));
+        for (stored, _, bytes) in steps {
+            assert_eq!(shown(&set, stored), bytes);
+        }
+    }
+
+    /// Where somebody declares the prototype of 32-bit ARM code, the header
+    /// keeps the types of the text: a step counts what it says there.
+    #[test]
+    fn a_step_of_a_named_arm_parameter_is_right() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t *p)");
+        for (header, shown_header) in [
+            (
+                "uint32_t sub_1000(uint32_t arm_r0) {",
+                "uint32_t f(uint32_t p) {",
+            ),
+            (
+                "uint32_t sub_1000(uint32_t *arm_r0) {",
+                "uint32_t f(uint32_t *p) {",
+            ),
+        ] {
+            for (body, shown_body) in [
+                (
+                    "    return arm_r0 + (v1 << 2);",
+                    "    return p + (v1 << 2);",
+                ),
+                ("    return arm_r0 - 4;", "    return p - 4;"),
+            ] {
+                let texts = [header, body, "}"];
+                assert!(steps_named_in(&set, &texts).is_empty(), "{texts:?}");
+                let (shown, _) = shown_lines(&set, &lexed_lines(&texts), true);
+                assert_eq!(shown[..2], [shown_header, shown_body]);
+            }
+        }
+        // `int32_t n` is not in the header either.
+        let set = target_signature("elf", "arm", "uint32_t f(int32_t n)");
+        let texts = [
+            "uint32_t sub_1000(uint32_t arm_r0) {",
+            "    return arm_r0 >> 4;",
+            "}",
+        ];
+        let (shown, _) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[..2],
+            ["uint32_t f(uint32_t n) {", "    return n >> 4;"]
+        );
+    }
+
+    /// A step of a member: whole elements, the member that starts there, or
+    /// bytes. As `L->top.p - 0x10` and `L->l_G + 0x38` in Lua.
+    #[test]
+    fn a_step_of_a_member_is_one_of_elements_a_member_or_bytes() {
+        let types = "struct Value { uint64_t v; uint64_t tt; }; \
+             struct Global { uint64_t a[7]; uint64_t gc; struct Value nil; }; \
+             struct State { struct Value *top; struct Global *l_G; char *name; };";
+        let set = signature_set(types, "uint64_t f(struct State *L)");
+        let header = "uint64_t sub_1000(uint64_t rdi) {";
+        for (stored, wanted) in [
+            ("return *(uint64_t*)rdi - 0x10;", "return L->top - 1;"),
+            ("return *(uint64_t*)rdi + 0x30;", "return L->top + 3;"),
+            ("return *(uint64_t*)rdi + 8;", "return &L->top->tt;"),
+            ("return *(uint64_t*)rdi - 8;", "return (char*)L->top - 8;"),
+            (
+                "return *(uint64_t*)(rdi + 8) + 0x38;",
+                "return &L->l_G->gc;",
+            ),
+            (
+                "return *(uint64_t*)(rdi + 8) + 0x40;",
+                "return &L->l_G->nil;",
+            ),
+            (
+                "return *(uint64_t*)(rdi + 8) + 0x3c;",
+                "return (char*)L->l_G + 0x3c;",
+            ),
+            (
+                "return *(uint64_t*)rdi + (v1 << 4);",
+                "return (char*)L->top + (v1 << 4);",
+            ),
+            (
+                "return *(uint32_t*)(*(uint64_t*)rdi + (v1 << 4));",
+                "return *(uint32_t*)((char*)L->top + (v1 << 4));",
+            ),
+            (
+                "if (v1 < *(uint64_t*)rdi - 0x10) return 0;",
+                "if (v1 < L->top - 1) return 0;",
+            ),
+            ("*(uint64_t*)rdi += 0x20;", "L->top += 2;"),
+            ("*(uint64_t*)rdi += 8;", "*(uint64_t *)&L->top += 8;"),
+            (
+                "return (*(uint64_t*)rdi - 0x10) & 0xff0;",
+                "return ((uint64_t)L->top - 0x10) & 0xff0;",
+            ),
+            (
+                "return *(uint64_t*)(rdi + 0x10) + v1;",
+                "return L->name + v1;",
+            ),
+            // An argument nothing proves has its mark before the member.
+            (
+                "sub_2000(/*?*/ *(uint64_t*)(rdi + 0x10)) /* arguments inferred */;",
+                "sub_2000(/*?*/ L->name) /* arguments inferred */;",
+            ),
+        ] {
+            let stored = format!("    {stored}");
+            assert_eq!(stepped_in(&set, &[header, &stored, "}"]), wanted);
+        }
+    }
+
+    /// Steps C counts as the code does: of a pointer to bytes or to `void`,
+    /// of a pointer the stored text declares, whose steps it prints in
+    /// elements, and of a value cast to an integer or to a pointer to bytes.
+    #[test]
+    fn a_step_that_is_right_in_c_is_not_named() {
+        for body in [
+            "    return rdi + (v1 << 2);",
+            "    rdi += 4;",
+            "    return (uint64_t)rsi + (v1 << 2);",
+            "    return (uint8_t *)rsi + (v1 << 2);",
+            "    return *(uint32_t*)rsi + (v1 << 2);",
+            "    return *(uint32_t*)(rsi + 8) + (v1 << 2);",
+            "    *(uint32_t*)rsi += 4;",
+        ] {
+            assert!(steps_named(body).is_empty(), "{body}");
+        }
+        let set = signature_set("", "uint32_t *next(void *s, uint32_t *out)");
+        let bytes = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
+        let body = "    return rdi + (v1 << 2);";
+        assert!(steps_named_in(&set, &[bytes, body, "}"]).is_empty());
+        let elements = "uint64_t sub_1000(uint64_t rdi, uint32_t *rsi) {";
+        let body = "    return rsi + (v1 & 7);";
+        assert!(steps_named_in(&set, &[elements, body, "}"]).is_empty());
+        // The step counts elements of the stored type, and the text says so.
+        let other = "uint64_t sub_1000(uint64_t rdi, uint64_t *rsi) {";
+        let texts = [other, body, "}"];
+        assert!(steps_named_in(&set, &texts).is_empty());
+        let (shown, _) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(shown[1], "    return (uint64_t *)out + (v1 & 7);");
+        let body = "    return rsi + 1;";
+        let (shown, _) = shown_lines(&set, &lexed_lines(&[other, body, "}"]), true);
+        assert_eq!(shown[1], "    return (uint64_t *)out + 1;");
+    }
+
     /// A step on the loaded value (`*p + 4`) is not pointer arithmetic and
     /// is left alone without a partial report.
     #[test]
@@ -6505,7 +13098,14 @@ mod tests {
                 (18, 1, TokenKind::Literal),
             ],
         );
-        let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
+        let (shown, summary) = shown_lines(
+            &set,
+            &[
+                lexed("uint64_t sub_1000(uint64_t rdi, uint32_t *rsi) {"),
+                body,
+            ],
+            true,
+        );
         assert_eq!(shown[1], "    return *out + 4;");
         assert!(summary["pointer_steps"].is_null(), "{summary}");
     }
@@ -6602,6 +13202,635 @@ mod tests {
         assert_eq!(shown[4], "    return rdi->field_4;");
         assert!(summary["signature"]["withheld"].is_string(), "{summary}");
         assert_eq!(summary["partial"], true, "{summary}");
+    }
+
+    /// One class as a debug file describes it: its first eight bytes are
+    /// not (the table of virtual functions, in imports before 0.2.5).
+    fn shape_set(row: Value) -> AnnotationSet {
+        let mut set = elf_set(row);
+        let (abi, _) = store::abi_for("elf", "x86_64").unwrap();
+        let text = "struct Shape { void *table; long long side; };";
+        let parsed = c::parse(text, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
+        let mut class = parsed.types[0].clone();
+        class.fields.remove(0);
+        let value = store::def_to_json(&class, store::DEBUG_INFO, &abi, &c::NoTypes, None);
+        set.insert_for_tests(store::STRUCT, "Shape", entry(value));
+        set
+    }
+
+    fn reads_fields() -> Vec<SourceLine> {
+        lexed_lines(&[
+            "struct s_1000_1 {",
+            "    uint64_t field_0;",
+            "    uint64_t field_8;",
+            "};",
+            "uint64_t sub_1000(struct s_1000_1 *rdi, uint64_t rsi) {",
+            "    sub_2000(rdi->field_0);",
+            "    return rdi->field_8 * rsi;",
+            "}",
+        ])
+    }
+
+    /// `void *` and a type without a definition do not contradict any read.
+    #[test]
+    fn a_pointer_to_nothing_known_keeps_its_name_and_the_texts_type() {
+        for (declared, ty) in [
+            ("struct unused { int a; };", "void *"),
+            ("typedef void handle;", "handle *"),
+            ("struct hidden;", "struct hidden *"),
+        ] {
+            let set = signature_set(declared, &format!("long long f({ty}data, long long n)"));
+            let (shown, summary) = shown_lines(&set, &reads_fields(), true);
+            assert_eq!(
+                shown[4..7],
+                [
+                    "long long f(struct s_1000_1 *data, long long n) {",
+                    "    sub_2000(data->field_0);",
+                    "    return data->field_8 * (uint64_t)n;",
+                ],
+                "{ty}"
+            );
+            let signature = &summary["signature"];
+            assert!(signature["withheld"].is_null(), "{summary}");
+            let declared = signature["decl"].as_str().unwrap();
+            assert!(declared.contains(&format!("{ty}data")), "{declared}");
+            let partial = signature["header_partial"].as_str().unwrap();
+            assert!(partial.starts_with("data is shown with"), "{partial}");
+            assert_eq!(summary["partial"], true, "{summary}");
+        }
+    }
+
+    /// The text gives the parameter a type that does not all stand before
+    /// its name. The header stays the declared one, and the reply says why.
+    #[test]
+    fn a_type_of_the_text_that_does_not_read_keeps_the_declared_header() {
+        let types = "struct unused { int a; };";
+        let set = signature_set(types, "long long f(void *data, long long n)");
+        for parameter in [
+            "uint32_t rdi[4]",
+            "uint32_t (*rdi)[4]",
+            "void (*rdi)(uint64_t)",
+        ] {
+            let mut lines = reads_fields();
+            let header = format!("uint64_t sub_1000({parameter}, uint64_t rsi) {{");
+            lines[4] = lexed_lines(&[header.as_str()]).remove(0);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(
+                shown[4..7],
+                [
+                    "long long f(void *data, long long n) {",
+                    "    sub_2000(data->field_0);",
+                    "    return data->field_8 * (uint64_t)n;",
+                ],
+                "{parameter}"
+            );
+            let signature = &summary["signature"];
+            assert!(signature["withheld"].is_null(), "{summary}");
+            let partial = signature["header_partial"].as_str().unwrap();
+            assert!(
+                partial.starts_with("the type the code gives data could not be read"),
+                "{partial}"
+            );
+            assert_eq!(summary["partial"], true, "{summary}");
+        }
+    }
+
+    /// A class whose first bytes the debug file does not describe: `this`
+    /// keeps its name where the debug file states its register, and the read
+    /// of these bytes has the type of the code.
+    #[test]
+    fn a_read_the_declared_class_does_not_have_leaves_the_names() {
+        let at = |register: &str| json!({"entry_register": register});
+        let params = [("this", at("rdi")), ("n", at("rsi"))];
+        let mut row = pdb_row("Shape::area", "_ZN5Shape4areaEx", INT64, &params);
+        row["params"][0]["type"] = json!({"ptr": "struct Shape", "size": 8});
+        let (shown, summary) = shown_lines(&shape_set(row.clone()), &reads_fields(), true);
+        assert_eq!(
+            shown[4..7],
+            [
+                "long long Shape::area(struct Shape *this, long long n) {",
+                "    sub_2000(((struct s_1000_1 *)this)->field_0);",
+                "    return (uint64_t)this->side * (uint64_t)n;",
+            ]
+        );
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        let note = summary["signature"]["application"].as_str().unwrap();
+        assert!(note.contains("field_0 at byte 0x0 through rdi"), "{note}");
+        assert_eq!(partial_reason(&summary), None, "{summary}");
+
+        // The type is shown where every read fits it.
+        let fits = lexed_lines(&[
+            "struct s_1000_1 {",
+            "    uint64_t field_8;",
+            "};",
+            "uint64_t sub_1000(struct s_1000_1 *rdi, uint64_t rsi) {",
+            "    return rdi->field_8 * rsi;",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&shape_set(row), &fits, true);
+        assert_eq!(shown[4], "    return (uint64_t)this->side * (uint64_t)n;");
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// `void *` says nothing that the text could contradict. Where the debug
+    /// file states the register, the type of the code adds to the declared
+    /// one: a note, and no reason for `partial`. A structure with a layout
+    /// that does not have the read is contradicted, and one whose definition
+    /// is missing may be.
+    #[test]
+    fn a_type_that_adds_to_void_is_a_note() {
+        let at = |register: &str| json!({"entry_register": register});
+        let shown = |ty: &str, location: Value, lines: &[SourceLine]| {
+            let params = [("data", location), ("n", at("rsi"))];
+            let mut row = pdb_row("f", "", INT64, &params);
+            row["params"][0]["type"] = json!({"ptr": ty, "size": 8});
+            let mut set = elf_set(row);
+            set_class(&mut set, "struct token { int id; }; struct opaque;", None);
+            shown_lines(&set, lines, true)
+        };
+        for (ty, declared) in [("void", "void *"), ("struct opaque", "struct opaque *")] {
+            let (lines, summary) = shown(ty, at("rdi"), &reads_fields());
+            assert_eq!(
+                lines[4..7],
+                [
+                    "long long f(struct s_1000_1 *data, long long n) {",
+                    "    sub_2000(data->field_0);",
+                    "    return data->field_8 * (uint64_t)n;",
+                ]
+            );
+            let signature = &summary["signature"];
+            assert!(signature["header_partial"].is_null(), "{summary}");
+            assert_eq!(
+                signature["application"],
+                format!(
+                    "inferred: data is declared `{declared}`, which does not say what it points to, and the header shows the type the code gives it"
+                )
+            );
+            assert_eq!(
+                signature["decl"],
+                format!("long long f({declared}data, long long n)")
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+
+        // The register is counted, not stated; the layout has no such field;
+        // the definition is not in the set.
+        for (ty, location) in [
+            ("void", json!(null)),
+            ("struct token", at("rdi")),
+            ("struct missing", at("rdi")),
+        ] {
+            let (_, summary) = shown(ty, location, &reads_fields());
+            let signature = &summary["signature"];
+            let reason = signature["header_partial"].as_str().unwrap();
+            assert!(reason.starts_with("data is shown with"), "{ty}: {reason}");
+            assert!(signature["application"].is_null(), "{summary}");
+            assert_eq!(summary["partial"], true);
+        }
+
+        // The type of the code cannot be read from its header.
+        let mut lines = reads_fields();
+        let header = "uint64_t sub_1000(uint32_t rdi[4], uint64_t rsi) {";
+        lines[4] = lexed_lines(&[header]).remove(0);
+        let (shown, summary) = shown("void", at("rdi"), &lines);
+        assert_eq!(shown[4], "long long f(void *data, long long n) {");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert!(summary["signature"]["application"].is_null(), "{summary}");
+    }
+
+    /// A server reads the signature once and answers from what it kept. Both
+    /// answers list the same types, notes and reasons.
+    #[test]
+    fn the_second_answer_is_the_first() {
+        let at = |register: &str| json!({"entry_register": register});
+        for (ty, second) in [
+            ("struct pair", "rsi"),
+            ("struct one", "rsi"),
+            ("struct gone", "rsi"),
+            ("void", "rsi"),
+            // The debug file names a register the text does not have.
+            ("struct pair", "rcx"),
+        ] {
+            let params = [("data", at("rdi")), ("n", at(second))];
+            let mut row = pdb_row("f", "", INT64, &params);
+            row["params"][0]["type"] = json!({"ptr": ty, "size": 8});
+            let mut set = elf_set(row);
+            let types =
+                "struct pair { long long first; long long second; }; struct one { int a; };";
+            set_class(&mut set, types, None);
+            let first = shown_lines(&set, &reads_fields(), true);
+            assert_eq!(first, shown_lines(&set, &reads_fields(), true), "{ty}");
+        }
+    }
+
+    /// The PDB of a system file has the name of the class and not what is in
+    /// it. A PDB with types that lacks this one may contradict the text.
+    #[test]
+    fn a_class_known_by_its_name_alone_is_a_note() {
+        for public in [true, false] {
+            let mut row = pdb_row("bag::get", "?get@bag@@QEAA_JXZ", INT64, &[]);
+            row["params"] = json!([{"name": THIS, "type": {"ptr": "struct bag", "size": 8}}]);
+            row[THIS] = json!(true);
+            if public {
+                row["public"] = json!(true);
+            }
+            let mut lines = reads_fields();
+            let body = lexed_lines(&[
+                "uint64_t sub_1000(struct s_1000_1 *rcx) {",
+                "    return rcx->field_8;",
+                "}",
+            ]);
+            lines.splice(4.., body);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+            assert!(shown[4].contains("(struct s_1000_1 *this)"), "{shown:?}");
+            assert_eq!(shown[5], "    return this->field_8;");
+            assert_eq!(summary["partial"].is_null(), public, "{summary}");
+            let signature = &summary["signature"];
+            assert_eq!(signature["header_partial"].is_null(), public, "{summary}");
+            let note = "inferred: this is declared `struct bag *`; the debug information does not describe `struct bag`, so the header shows the type the code gives this, whose fields are named by their offsets";
+            assert_eq!(signature["application"] == note, public, "{summary}");
+        }
+    }
+
+    /// A pointer whose type says nothing about its target is read through a
+    /// cast to the type of the code. That is no contradiction, as long as it
+    /// is certain which parameter it is and nothing else depends on the type.
+    #[test]
+    fn reads_through_a_pointer_that_says_nothing_are_a_note() {
+        let casts =
+            "so each read or write through it has a cast to the pointer type the code gives it";
+        let settled = |(shown, summary): (Vec<String>, Value), lines: &[&str], notes: &[&str]| {
+            assert_eq!(shown[..lines.len()], *lines, "{summary}");
+            let notes: Vec<String> = notes
+                .iter()
+                .map(|note| format!("inferred: {note}, {casts}"))
+                .collect();
+            assert_eq!(summary["signature"]["application"], notes.join("; "));
+            assert_eq!(partial_reason(&summary), None, "{summary}");
+            assert!(summary["fields_unresolved"].is_null(), "{summary}");
+        };
+        // Two reads, one note.
+        for public in [true, false] {
+            let mut row = pdb_row("bag::get", "?get@bag@@QEAA_JXZ", INT64, &[]);
+            row["params"] = json!([{"name": THIS, "type": {"ptr": "struct bag", "size": 8}}]);
+            row[THIS] = json!(true);
+            if public {
+                row["public"] = json!(true);
+            }
+            let lines = lexed_lines(&[
+                "uint64_t sub_1000(uint64_t *rcx) {",
+                "    if (rcx[0x2] != 0) return rcx[0x3];",
+                "    return 0;",
+                "}",
+            ]);
+            let answer = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+            let text = [
+                "long long __cdecl bag::get(struct bag *this) {",
+                "    if (((uint64_t *)this)[0x2] != 0) return ((uint64_t *)this)[0x3];",
+            ];
+            if public {
+                let note = "this is declared `struct bag *`; the debug information does not describe `struct bag`";
+                settled(answer, &text, &[note]);
+            } else {
+                // Only its definition is missing here.
+                assert_eq!(answer.0[1], text[1]);
+                assert_eq!(answer.1["fields_unresolved"]["count"], 2);
+            }
+        }
+        // The words of 32-bit code leave one way.
+        let none = || json!(null);
+        let two = [("a", "void *", none()), ("b", "void *", none())];
+        let mut row = words_row("compare", "cdecl", &two);
+        row["return"] = json!(INT32);
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t *stack_4, uint32_t *stack_8) {",
+            "    if (*stack_4 != stack_8[0x2]) return 1;",
+            "    return 0;",
+            "}",
+        ]);
+        settled(
+            shown_lines(&pdb_set("pe", "i386", row), &lines, true),
+            &[
+                "int __cdecl compare(void *a, void *b) {",
+                "    if (*(uint32_t *)a != ((uint32_t *)b)[0x2]) return 1;",
+            ],
+            &[
+                "a is declared `void *`, which does not say what it points to",
+                "b is declared `void *`, which does not say what it points to",
+            ],
+        );
+
+        let at = |register: &str| json!({"entry_register": register});
+        let shown = |location: Value, callee: Option<(&str, Value)>, more: &str| {
+            let row = |name: &str, ty: &str, location: Value| {
+                let mut row = pdb_row(name, "", INT64, &[("data", location)]);
+                row["params"][0]["type"] = json!({"ptr": ty, "size": 8});
+                row
+            };
+            let mut set = elf_set(row("f", "void", location));
+            if let Some((ty, location)) = callee {
+                let mut callee = row("g", ty, location);
+                callee["calling_convention"] = json!(null);
+                set.insert_for_tests(store::SIGNATURE, "0x2000", entry(store::pack(callee)));
+            }
+            let lines = lexed_lines(&[
+                "uint64_t sub_1000(uint64_t *rdi) {",
+                more,
+                "    return rdi[0x1];",
+                "}",
+            ]);
+            shown_lines(&set, &lines, true)
+        };
+        let handed = "    sub_2000(rdi);";
+        let note = "data is declared `void *`, which does not say what it points to";
+        for (callee, more, text) in [
+            (
+                None,
+                "    if (rdi == 0) return 0;",
+                "    if (data == 0) return 0;",
+            ),
+            (None, handed, "    sub_2000(data);"),
+            (Some(("void", at("rdi"))), handed, "    g(data);"),
+        ] {
+            let text = [
+                "long long f(void *data) {",
+                text,
+                "    return ((uint64_t *)data)[0x1];",
+            ];
+            settled(shown(at("rdi"), callee, more), &text, &[note]);
+        }
+        for (location, callee, more) in [
+            // Which register it is in is counted, not stated.
+            (none(), None, "    if (rdi == 0) return 0;"),
+            // The other function takes something else, or that is not certain.
+            (at("rdi"), Some(("struct vec3", at("rdi"))), handed),
+            (at("rdi"), Some(("void", at("rsi"))), handed),
+            // It is stored, or steps by a number that is not known.
+            (at("rdi"), None, "    *(uint64_t*)rsp = (uint64_t)rdi;"),
+            (at("rdi"), None, "    sub_2000(rdi + 0x2 /* 0x10 bytes */);"),
+            (at("rdi"), None, "    sub_2000(rdi[v1]);"),
+        ] {
+            let (lines, summary) = shown(location, callee, more);
+            assert_eq!(lines[2], "    return ((uint64_t *)data)[0x1];");
+            let reason = partial_reason(&summary).unwrap_or_else(|| panic!("{more}: {summary}"));
+            assert!(reason.contains("through a cast to the stored"), "{reason}");
+            assert_eq!(summary["fields_unresolved"]["status"], "partial", "{more}");
+            assert!(summary["signature"]["application"].is_null(), "{summary}");
+        }
+
+        for (text, expected) in [
+            ("    f(a, g(1, 2), p);", Some((5, 2))),
+            ("    f(/*, (*/ p);", Some((5, 0))),
+            ("    if (p == 0) {", Some((7, 0))),
+            ("    v1[p] = 0;", None),
+            ("    return p;", None),
+        ] {
+            let start = text.find('p').unwrap();
+            assert_eq!(argument_of(text, start), expected, "{text}");
+        }
+    }
+
+    /// One field of the text is no member of the declared structure: that use
+    /// has the type of the code, and the rest is shown as declared.
+    #[test]
+    fn a_field_the_declared_type_does_not_have_gets_a_cast() {
+        let at = |register: &str| json!({"entry_register": register});
+        let shown = |ty: &str, location: Value, more: &str| {
+            let params = [("data", location), ("n", at("rsi"))];
+            let mut row = pdb_row("f", "", INT64, &params);
+            row["params"][0]["type"] = json!({"ptr": ty, "size": 8});
+            let mut set = elf_set(row);
+            let types = "struct pair { long long first; int left, right; }; struct one { int a; };";
+            set_class(&mut set, types, None);
+            let mut lines = reads_fields();
+            if !more.is_empty() {
+                lines.splice(6..6, lexed_lines(&[more]));
+            }
+            shown_lines(&set, &lines, true)
+        };
+        let (lines, summary) = shown("struct pair", at("rdi"), "");
+        assert_eq!(
+            lines[4..7],
+            [
+                "long long f(struct pair *data, long long n) {",
+                "    sub_2000(data->first);",
+                "    return ((struct s_1000_1 *)data)->field_8 * (uint64_t)n;",
+            ]
+        );
+        let signature = &summary["signature"];
+        assert_eq!(
+            signature["application"],
+            "inferred: data is declared `struct pair *`, and the text reads field_8 at byte 0x8 through rdi, which the prototype's type does not have there; such a use has a cast to the type the code gives it"
+        );
+        assert_eq!(partial_reason(&summary), None, "{summary}");
+
+        // Handed on and compared, the pointer is the same.
+        for more in [
+            "    sub_3000(rsi, rdi);",
+            "    if ((uint64_t)rdi == rsi) return 0;",
+        ] {
+            let (lines, summary) = shown("struct pair", at("rdi"), more);
+            assert!(
+                lines[7].contains("((struct s_1000_1 *)data)->field_8"),
+                "{lines:?}"
+            );
+            assert_eq!(partial_reason(&summary), None, "{summary}");
+        }
+
+        // It is stepped or stored whole, or no field fits.
+        for (ty, location, more) in [
+            ("struct pair", at("rdi"), "    sub_3000(rdi + 1);"),
+            ("struct pair", at("rdi"), "    *(uint64_t*)rsi = rdi;"),
+            ("struct one", at("rdi"), ""),
+        ] {
+            let (_, summary) = shown(ty, location, more);
+            assert!(partial_reason(&summary).is_some(), "{ty} {more}: {summary}");
+            assert!(summary["signature"]["application"].is_null(), "{summary}");
+        }
+        // The register is counted, not stated: it may hold something else.
+        let (_, summary) = shown("struct pair", json!(null), "");
+        assert!(!summary["signature"]["withheld"].is_null(), "{summary}");
+    }
+
+    /// `p->field_8` in the text is `p[1]` where the prototype points to
+    /// elements of eight bytes: nothing is in doubt, and nothing is partial.
+    #[test]
+    fn a_read_of_one_element_fits_a_pointer_to_scalars() {
+        let types = "struct obj { int a; }; enum kind { one, two }; typedef struct obj *ref;";
+        let lines = lexed_lines(&[
+            "struct s_1000_1 {",
+            "    uint64_t field_0;",
+            "    uint64_t field_8;",
+            "    uint32_t field_10;",
+            "    uint32_t field_14;",
+            "    struct s_1000_1 *field_18;",
+            "};",
+            "uint64_t sub_1000(struct s_1000_1 *rdi, uint64_t rsi) {",
+            "    sub_2000(rdi->field_0, rdi->field_8);",
+            "    return rdi->field_18->field_8 * rsi;",
+            "}",
+        ]);
+        let handed = "    sub_2000(args[0], args[1]);";
+        for ty in ["struct obj *const *", "ref *", "const long long *"] {
+            let set = signature_set(types, &format!("long long f({ty}args, long long nargs)"));
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            let header = format!("long long f({ty}args, long long nargs) {{");
+            assert_eq!(shown[7], header, "{summary}");
+            assert_eq!(shown[8], handed);
+            // The element is read as the text's structure: the declared one
+            // may have no such member.
+            let product = "    return ((struct s_1000_1 *)args[3])->field_8 * (uint64_t)nargs;";
+            assert_eq!(shown[9], product);
+            assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+            assert!(
+                summary["signature"]["header_partial"].is_null(),
+                "{summary}"
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+
+        // Not one whole element: the prototype may be of something else.
+        for (ty, field, width) in [
+            ("struct obj **", "field_10", "uint32_t"),
+            ("int *", "field_8", "uint64_t"),
+            ("enum kind *", "field_8", "uint64_t"),
+            ("struct obj **", "field_c", "uint64_t"),
+            ("struct obj **", "field_fffffffffffffff8", "uint64_t"),
+            ("struct obj *", "field_8", "uint64_t"),
+            ("long double *", "field_10", "uint64_t"),
+            ("int (*)[2]", "field_8", "uint64_t"),
+        ] {
+            let declared = match ty.strip_suffix(")[2]") {
+                Some(ty) => format!("{ty}args)[2]"),
+                None => format!("{ty}args"),
+            };
+            let set = signature_set(types, &format!("long long f({declared})"));
+            let defined = format!("    {width} {field};");
+            let body = format!("    return rdi->{field};");
+            let lines = lexed_lines(&[
+                "struct s_1000_1 {",
+                &defined,
+                "};",
+                "uint64_t sub_1000(struct s_1000_1 *rdi) {",
+                &body,
+                "}",
+            ]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[4], body, "{ty}");
+            let withheld = &summary["signature"]["withheld"];
+            assert!(withheld.is_string(), "{ty} {field}: {summary}");
+        }
+        for (ty, field, width, element) in [
+            ("int *", "field_8", "uint32_t", "(uint32_t)args[2]"),
+            ("enum kind *", "field_0", "uint32_t", "(uint32_t)args[0]"),
+            ("char *", "field_3", "uint8_t", "(uint8_t)args[3]"),
+            ("double *", "field_8", "uint64_t", "*(uint64_t *)&args[1]"),
+        ] {
+            let set = signature_set(types, &format!("long long f({ty}args)"));
+            let defined = format!("    {width} {field};");
+            let body = format!("    return rdi->{field};");
+            let lines = lexed_lines(&[
+                "struct s_1000_1 {",
+                &defined,
+                "};",
+                "uint64_t sub_1000(struct s_1000_1 *rdi) {",
+                &body,
+                "}",
+            ]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[4], format!("    return {element};"), "{summary}");
+        }
+    }
+
+    /// The other side: the register may hold another parameter than the one
+    /// the prototype has there, so only the function's own name is shown.
+    #[test]
+    fn a_read_that_may_be_of_another_parameter_withholds_the_prototype() {
+        let none = || json!(null);
+        let at = |register: &str| json!({"entry_register": register});
+        let home = json!({"base": "cfa", "offset": -24});
+        let shape = json!({"ptr": "struct Shape", "size": 8});
+        let nothing = json!({"ptr": "void", "size": 8});
+        let whole = json!(INT64);
+        for (case, first, a, second, b, forced) in [
+            ("counted", &shape, none(), &whole, at("rsi"), false),
+            ("in the frame", &shape, home, &whole, none(), false),
+            (
+                "of another file",
+                &shape,
+                at("rdi"),
+                &whole,
+                at("rsi"),
+                true,
+            ),
+            ("no pointer", &whole, at("rdi"), &whole, at("rsi"), false),
+            ("one of two", &nothing, none(), &shape, none(), false),
+        ] {
+            let mut row = pdb_row("f", "", INT64, &[("a", a), ("b", b)]);
+            row["params"][0]["type"] = first.clone();
+            row["params"][1]["type"] = second.clone();
+            row["forced"] = json!(forced);
+            let mut lines = reads_fields();
+            if case == "one of two" {
+                lines[4] = lexed("uint64_t sub_1000(struct s_1000_1 *rdi, struct s_1000_1 *rsi) {");
+                lines[6] = lexed("    return rdi->field_8 * rsi->field_0;");
+            }
+            let (shown, summary) = shown_lines(&shape_set(row), &lines, true);
+            // The name stays, except one from a file of another build.
+            let name = if forced { "sub_1000" } else { "f" };
+            let printed: Vec<String> = lines
+                .iter()
+                .map(|line| line.text.replace("sub_1000", name))
+                .collect();
+            assert_eq!(shown, printed, "{case}");
+            let reason = summary["signature"]["withheld"].as_str();
+            assert!(
+                reason.is_some_and(|r| r.contains("the text reads")),
+                "{case}"
+            );
+        }
+
+        // `GetRangeOfTrysToCheck` of Microsoft's runtime: the result goes
+        // through memory, the text writes it, and the PDB states no register
+        // for the first parameter.
+        let mut row = pdb_row("range", "", "struct vec3", &[("map", none())]);
+        row["params"][0]["type"] = json!({"ptr": "struct Box", "size": 8});
+        let lines = lexed_lines(&[
+            "struct s_1000_1 {",
+            "    uint32_t field_8;",
+            "    uint32_t field_c;",
+            "};",
+            "struct s_1000_1 *sub_1000(struct s_1000_1 *rcx, uint64_t *rdx) {",
+            "    rcx->field_c = 0;",
+            "    return rcx;",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+        assert_eq!(shown[4], lines[4].text.replace("sub_1000", "range"));
+        assert_eq!(shown[5], lines[5].text);
+        assert!(summary["signature"]["withheld"].is_string(), "{summary}");
+    }
+
+    /// The PDB lists the parameters of a function for its exception filter
+    /// too, and gives the filter no type: its registers hold other things.
+    #[test]
+    fn a_filter_without_a_type_has_no_names_of_its_parent() {
+        let mut row = pdb_row("find$filt$0", "", INT64, &[("self", json!(null))]);
+        row["return"] = json!({"unknown": "no type"});
+        for (this, again) in [(json!(false), false), (json!(null), true)] {
+            row["this"] = this;
+            let lines = lexed_lines(&[
+                "uint64_t sub_1000(uint64_t *rcx) {",
+                "    return *rcx;",
+                "}",
+            ]);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row.clone()), &lines, true);
+            assert_eq!(shown[1], lines[1].text, "{summary}");
+            let reason = summary["signature"]["withheld"].as_str().unwrap();
+            assert!(reason.contains("the address of its result"), "{reason}");
+            assert_eq!(reason.contains("import of the PDB"), again, "{reason}");
+        }
     }
 
     /// Two guessed structures that give one field name two widths (issue
@@ -6707,8 +13936,15 @@ mod tests {
     /// header's parameter types, parentheses, commas, semicolons, `[` and
     /// comments carry none.
     fn lexed(text: &str) -> SourceLine {
-        const TYPES: [&str; 7] = [
-            "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int32_t", "char", "void",
+        const TYPES: [&str; 8] = [
+            "uint8_t",
+            "uint16_t",
+            "uint32_t",
+            "uint64_t",
+            "uint128_t",
+            "int32_t",
+            "char",
+            "void",
         ];
         let header = text.ends_with(") {") && text.contains("sub_");
         let bytes = text.as_bytes();
@@ -6779,7 +14015,18 @@ mod tests {
                     TokenKind::Function
                 } else if text[..at].ends_with("->") || text[..at].ends_with('.') {
                     TokenKind::Field
-                } else if ["rdi", "rsi", "rdx", "rcx", "r8", "r9"].contains(&word) {
+                } else if [
+                    "rdi", "rsi", "rdx", "rcx", "r8", "r9", "ecx", "x0", "x1", "x2", "x3", "x4",
+                    "x5", "x6", "x7", "x8",
+                ]
+                .contains(&word)
+                    || word.starts_with("xmm")
+                    || ["r0", "r1", "r2", "arm_r3"].contains(&word)
+                    || ["arm_r0", "arm_r1", "arm_r2"].contains(&word)
+                    || word.starts_with("arm_d")
+                    || word.starts_with("arm_s")
+                    || word.starts_with("stack_")
+                {
                     TokenKind::Param
                 } else if word.starts_with("g_") {
                     TokenKind::Global
@@ -6789,7 +14036,11 @@ mod tests {
                     TokenKind::Local
                 };
                 let entity = (kind == TokenKind::Function).then(|| EntityRef::Address {
-                    address: u64::from_str_radix(&word[4..], 16).unwrap_or(0),
+                    address: word[4..]
+                        .split('_')
+                        .next()
+                        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                        .unwrap_or(0),
                 });
                 tokens.push(token(at as u32, (end - at) as u16, kind, entity));
                 at = end;
@@ -6968,6 +14219,47 @@ mod tests {
         assert_eq!(summary["variables_used"], json!(["v1"]));
     }
 
+    /// Every page says how many uses of the function no member names, and
+    /// lists those of its own lines: all of them would take the room of the
+    /// text on every page.
+    #[test]
+    fn a_page_lists_the_uses_of_its_own_lines() {
+        let lines = lexed_lines(&[
+            "    uint64_t *v1 = g_4040;",
+            "    sub_112e(v1[0x1]);",
+            "    sub_112e(v1[0x32bf]);",
+            "    sub_112e(v1[v2] + *v1);",
+            "    sub_1129(v1 + 0x2 /* 0x10 bytes */);",
+        ]);
+        let set = || pointer_set(BIG, "v1", "struct P *");
+        let (whole, summary) = shown_lines(&set(), &lines, true);
+        let expected = ["v1[0x1]", "v1[v2]", "*v1", "v1 + 0x2 /* 0x10 bytes */"];
+        assert_eq!(fields_kept(&summary), expected);
+        for size in 1..lines.len() {
+            for last_first in [false, true] {
+                let (paged, summaries) = paged_lines(&set(), &lines, size, last_first);
+                assert_eq!(paged, whole);
+                let mut uses = Vec::new();
+                for page in &summaries {
+                    let fields = &page["fields_unresolved"];
+                    assert_eq!(fields["count"], 4, "{page}");
+                    let rows = fields["uses"].as_array().unwrap();
+                    let reason = partial_reason(page).unwrap();
+                    assert!(reason.starts_with("4 uses of a struct pointer"));
+                    let none = "none of them in the lines of this answer";
+                    assert_eq!(reason.contains(none), rows.is_empty(), "{reason}");
+                    uses.extend(rows.iter().cloned());
+                }
+                assert_eq!(json!(uses), summary["fields_unresolved"]["uses"]);
+            }
+        }
+        // As few lines of a page as an answer has room for.
+        let applied = applied_lines(&set(), &lines, true);
+        let kept = summary_kept(&applied, &lines, 3);
+        assert_eq!(fields_kept(&kept), expected[..1]);
+        assert_eq!(kept["fields_unresolved"]["count"], 4);
+    }
+
     /// An offset whose member has another width is no member access: the
     /// 8-byte read at 0 of a structure that starts with a 4-byte member.
     #[test]
@@ -7124,7 +14416,7 @@ mod tests {
             "void OnKeyDown(struct Input *this, int32_t keycode, uint64_t rdx) {"
         );
         assert_eq!(shown[1], "    sub_1180(this->client);");
-        assert_eq!(shown[2], "    sub_1180(keycode + rdx);");
+        assert_eq!(shown[2], "    sub_1180((uint32_t)keycode + rdx);");
         let reason = summary["signature"]["header_partial"].as_str().unwrap();
         assert!(
             reason.contains("the applied prototype has 2 parameters, the code uses 3"),
@@ -7147,39 +14439,104 @@ mod tests {
             "    sub_1180(rdi[0x12]);",
             "}",
         ]);
-        let (shown, summary) = shown_lines(&set, &lines, true);
-        assert_eq!(shown[0], "void OnKeyDown(struct Input *this) {");
-        assert_eq!(shown[1], "    sub_1180(this->client);");
-        let reason = summary["signature"]["header_partial"].as_str().unwrap();
-        assert!(
-            reason.contains("the applied prototype has 2 parameters, the code uses 1"),
-            "{reason}"
-        );
-        assert!(reason.contains("keycode is not shown"), "{reason}");
+        let empty = lexed_lines(&["void sub_1000() {", "}"]);
+        for (source, one, none) in [
+            (
+                store::IMPORTED,
+                "void OnKeyDown(struct Input *this) {",
+                // An empty list rather than `(void)`.
+                "void OnKeyDown() {",
+            ),
+            (store::DECLARED, WHOLE_KEY, WHOLE_KEY),
+        ] {
+            let set = from_source(&set, source);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], one);
+            assert_eq!(shown[1], "    sub_1180(this->client);");
+            let (shown, without) = shown_lines(&set, &empty, true);
+            assert_eq!(shown[0], none);
+            if source == store::DECLARED {
+                // C allows a parameter the code does not use.
+                for summary in [&summary, &without] {
+                    assert!(summary["signature"]["header_partial"].is_null());
+                    assert!(summary["partial"].is_null(), "{summary}");
+                }
+                continue;
+            }
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(
+                reason.contains("the applied prototype has 2 parameters, the code uses 1"),
+                "{reason}"
+            );
+            assert!(reason.contains("keycode is not shown"), "{reason}");
+            let reason = without["signature"]["header_partial"].as_str().unwrap();
+            assert!(reason.contains("this, keycode are not shown"), "{reason}");
+        }
+    }
 
-        // No parameter in the code: the prototype's name and return type,
-        // with an empty list rather than `(void)`.
-        let lines = lexed_lines(&["void sub_1000() {", "}"]);
-        let (shown, summary) = shown_lines(&set, &lines, true);
-        assert_eq!(shown[0], "void OnKeyDown() {");
-        assert!(
-            summary["signature"]["header_partial"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("this, keycode are not shown")),
-            "{summary}"
-        );
+    const WHOLE_KEY: &str = "void OnKeyDown(struct Input *this, int32_t keycode) {";
+
+    /// The same set with the prototype of 0x1000 from another source.
+    fn from_source(set: &AnnotationSet, source: &str) -> AnnotationSet {
+        let mut set = set.clone();
+        let (_, signature) = set.prefixed(store::SIGNATURE, "0x1000").next().unwrap();
+        let mut value = signature.value.clone();
+        value["source"] = json!(source);
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+        set
     }
 
     /// The code's parameters must be the argument registers in order for
-    /// the k-th to be the prototype's k-th: otherwise the header stays.
+    /// the k-th to be the prototype's k-th: otherwise the header stays, and
+    /// the reply says so.
     #[test]
     fn parameters_out_of_register_order_keep_the_header() {
         let set = signature_set(INPUT, "void OnKeyDown(struct Input *this, int32_t keycode)");
         let lines = lexed_lines(&["void sub_1000(uint64_t rsi) {", "}"]);
-        let (shown, summary) = shown_lines(&set, &lines, true);
+        let (shown, summary) = shown_lines(&from_source(&set, store::IMPORTED), &lines, true);
         assert_eq!(shown[0], "void OnKeyDown(uint64_t keycode) {");
         assert_eq!(summary["signature"]["header_rewritten"], false);
+        assert_eq!(summary["signature"]["header_partial"], HEADER_KEPT);
+        assert_eq!(summary["partial"], true);
+        // A declaration does not depend on what the code uses.
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], WHOLE_KEY);
         assert!(summary["signature"]["header_partial"].is_null());
+    }
+
+    /// Each way a prototype that is not the function's own declaration can
+    /// miss the header has the reason in the reply.
+    #[test]
+    fn a_header_that_stays_has_a_reason() {
+        for (prototype, header) in [
+            // A floating-point parameter among those the code has.
+            (
+                "void key(double at, int32_t code, int32_t more)",
+                "void sub_1000(uint64_t rdi, uint64_t rsi) {",
+            ),
+            (
+                "int key(const char *format, ...)",
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            ),
+            (
+                "void (*key(int32_t code))(int32_t)",
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            ),
+            // More than the argument registers in order.
+            (
+                "void key(int32_t code)",
+                "void sub_1000(uint64_t rdi, uint64_t rdx) {",
+            ),
+        ] {
+            let set = from_source(&signature_set("", prototype), store::IMPORTED);
+            let (shown, summary) = shown_lines(&set, &lexed_lines(&[header, "}"]), true);
+            assert!(shown[0].contains(" key(uint64_t "), "{}", shown[0]);
+            assert_eq!(
+                summary["signature"]["header_partial"], HEADER_KEPT,
+                "{prototype}"
+            );
+            assert_eq!(summary["partial"], true);
+        }
     }
 
     /// A function the binary names keeps its header when the counts
@@ -7188,6 +14545,7 @@ mod tests {
     #[test]
     fn a_named_function_keeps_its_header_when_the_counts_differ() {
         let set = signature_set(INPUT, "void OnKeyDown(struct Input *this, int32_t keycode)");
+        let set = from_source(&set, store::IMPORTED);
         let mut header = tokened(
             "void on_key(uint64_t *rdi) {",
             &[(5, 6, TokenKind::Function), (22, 3, TokenKind::Param)],
@@ -7198,7 +14556,3250 @@ mod tests {
         // as for any header the prototype does not replace.
         assert_eq!(shown[0], "void OnKeyDown(uint64_t *this) {");
         assert_eq!(summary["signature"]["header_rewritten"], false);
-        assert!(summary["signature"]["header_partial"].is_null());
+        assert_eq!(summary["signature"]["header_partial"], HEADER_KEPT);
+    }
+
+    /// `f` with `params` as the DWARF of a file states it, the code's text,
+    /// and whether the binary has the name.
+    fn described(
+        architecture: &str,
+        params: &[(&str, &str)],
+        texts: &[&str],
+    ) -> (Vec<String>, Value) {
+        described_as(architecture, DOUBLE, params, texts)
+    }
+
+    fn described_as(
+        architecture: &str,
+        result: &str,
+        params: &[(&str, &str)],
+        texts: &[&str],
+    ) -> (Vec<String>, Value) {
+        let params: Vec<Value> = params
+            .iter()
+            .map(|(name, ty)| json!({"name": name, "type": stored_type(ty), "location": null}))
+            .collect();
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": result, "params": params,
+        });
+        let mut lines = lexed_lines(texts);
+        let at = texts[0].find("sub_1000").unwrap() as u32;
+        for line in &mut lines[1..] {
+            // A register its own header leaves out is no parameter token.
+            for (start, _) in line.text.clone().match_indices("/*?*/ ") {
+                for token in &mut line.tokens {
+                    if token.start as usize == start + 6
+                        && token.kind == TokenKind::Param
+                        && !texts[0].contains(token_text(&line.text, token).unwrap())
+                    {
+                        token.kind = TokenKind::Global;
+                    }
+                }
+            }
+        }
+        assert!(at > 0);
+        shown_lines(&pdb_set("elf", architecture, row), &lines, true)
+    }
+
+    /// `prototype` from the DWARF of a 32-bit ARM file, over a text that adds
+    /// up the values of `registers`, which are the parameters of its header:
+    /// the header, the sum and what the header does not say.
+    fn arm_sum(declarations: &str, prototype: &str, registers: &str) -> (String, String, String) {
+        arm_sum_in(&arm_set(declarations, prototype), registers)
+    }
+
+    /// An import of `prototype` with the types `declarations`.
+    fn arm_set(declarations: &str, prototype: &str) -> AnnotationSet {
+        let abi = Abi::AAPCS32;
+        let mut set = arm_debug_signature("int f(void)", true, false);
+        let parsed = c::parse(declarations, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
+        for def in &parsed.types {
+            set.insert_for_tests(
+                store::def_kind_name(def.kind),
+                &def.name,
+                entry(store::def_to_json(
+                    def,
+                    store::DECLARED,
+                    &abi,
+                    &c::NoTypes,
+                    None,
+                )),
+            );
+        }
+        let resolver = store::SetResolver::new(&set);
+        let (name, sig) = c::parse_prototype(prototype, &abi, &resolver).unwrap();
+        let mut value = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+        let row = store::signature_to_json(Some(&name), &sig, store::DEBUG_INFO);
+        for (key, new) in row.as_object().unwrap() {
+            value[key] = new.clone();
+        }
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+        set
+    }
+
+    /// [`arm_sum`] with the entries of an import.
+    fn arm_sum_in(set: &AnnotationSet, registers: &str) -> (String, String, String) {
+        let names: Vec<String> = registers
+            .split(' ')
+            .map(|name| format!("arm_{name}"))
+            .collect();
+        let params = names.iter().map(|name| {
+            let bits = if name.starts_with("arm_d") { 64 } else { 32 };
+            format!("uint{bits}_t {name}")
+        });
+        let lines = lexed_lines(&[
+            &format!(
+                "uint32_t sub_1000({}) {{",
+                params.collect::<Vec<_>>().join(", ")
+            ),
+            &format!("    return {};", names.join(" + ")),
+            "}",
+        ]);
+        // A text of an earlier version, which a prototype somebody declares
+        // is matched with as one of the debug information is.
+        let artifact = "b".repeat(64);
+        let applied = PinnedTypes::select(set, 0x1000, &artifact, || {
+            Ok(crate::decompile::profile::before_arm32_call_arguments().id)
+        });
+        let applied = applied.unwrap().apply(&lines, true).unwrap();
+        let (shown, summary) = (printed(&lines, &applied), applied.summary);
+        let reason = summary["signature"]["header_partial"].as_str();
+        // These texts return the sum in one register, whatever is declared.
+        let result = summary["signature"]["result_partial"].is_string();
+        let partial = reason.is_some() || result;
+        assert_eq!(partial, summary["partial"] == true, "{summary}");
+        let sum = shown[1].strip_prefix("    return ").unwrap();
+        (
+            shown[0].strip_suffix(" {").unwrap().to_owned(),
+            self::names(sum.strip_suffix(';').unwrap()).replace("arm_", ""),
+            reason.unwrap_or_default().replace("arm_", ""),
+        )
+    }
+
+    /// `vcvt.f64.s32 d7, d7, #31` behind `vmov s14, r3` keeps the upper half
+    /// of d7, so the text of `rand_get_double` in the soft-float GSL reads a
+    /// register that no header has.
+    #[test]
+    fn aapcs32_a_register_the_code_header_leaves_out_is_said() {
+        let set = arm_debug_signature("double f(uint32_t state)", true, false);
+        let shown = |register: &str| {
+            let mut lines = lexed_lines(&[
+                "uint32_t sub_1000(uint32_t arm_r0) {",
+                &format!("    return arm_r0 + {register};"),
+                "}",
+            ]);
+            let line = &mut lines[1];
+            for token in &mut line.tokens {
+                if token_text(&line.text, token) == Some(register) {
+                    token.kind = TokenKind::Global;
+                }
+            }
+            shown_lines(&set, &lines, true)
+        };
+        for register in ["arm_d7", "arm_s15", "arm_r3"] {
+            let (text, summary) = shown(register);
+            assert!(text[0].contains("uint32_t state"), "{text:?}");
+            assert_eq!(text[1], format!("    return state + {register};"));
+            assert_eq!(
+                summary["signature"]["header_partial"],
+                format!(
+                    "the text uses {register}, which neither the header nor the code's own parameters declare: the value it has at the entry"
+                )
+            );
+            assert_eq!(summary["partial"], true, "{summary}");
+        }
+        // The callee keeps these for its caller, they carry no argument.
+        for register in ["arm_d8", "arm_s16", "arm_r4"] {
+            let (_, summary) = shown(register);
+            let reason = &summary["signature"]["header_partial"];
+            assert!(reason.is_null(), "{register}: {reason}");
+        }
+    }
+
+    /// The register of each parameter by AAPCS32. A name stands for the
+    /// whole parameter: the text takes the words of a number in two registers
+    /// out of it, and a structure has no name in the text. Of one in a
+    /// floating-point register the text has the bits.
+    #[test]
+    fn aapcs32_parameters_of_the_debug_data_have_their_names_in_the_text() {
+        let types = "struct pair { double x; double y; };
+            struct three { int a; int b; int c; };
+            struct five { int a[5]; };
+            struct wide { long long a; };
+            struct small { short a; short b; };
+            enum mode { OFF, ON };";
+        let rest = ", and the header does not declare the register";
+        for (prototype, registers, sum, reason) in [
+            (
+                "int f(int a, char *b, enum mode c)",
+                "r0 r1 r2",
+                "a + b + c",
+                "",
+            ),
+            (
+                "int f(int a, int b, int c, int d, int e)",
+                "r0 r1 r2 r3",
+                "a + b + c + d",
+                "",
+            ),
+            // Eight bytes begin at an even register, and the one it leaves
+            // out stays free.
+            (
+                "int f(int a, long long b)",
+                "r0 r2 r3",
+                "a + b + (b >> 0x20)",
+                "",
+            ),
+            (
+                "int f(int a, long long b, int c)",
+                "r0 r2 r3",
+                "a + b + (b >> 0x20)",
+                "",
+            ),
+            (
+                "int f(long long a, int b, int c)",
+                "r0 r1 r2 r3",
+                "a + (a >> 0x20) + b + c",
+                "",
+            ),
+            // Hard float: the number of an integer parameter does not count
+            // the floating-point ones, and a float fills the gap a double
+            // leaves.
+            (
+                "int f(int a, double x, int b)",
+                "r0 r1 d0",
+                "a + b + zw_bits64(x)",
+                "",
+            ),
+            (
+                "int f(float x, double y, float z, int a)",
+                "r0 s0 s1 d1",
+                "a + zw_bits32(x) + zw_bits32(z) + zw_bits64(y)",
+                "",
+            ),
+            (
+                "int f(struct pair p, int a)",
+                "r0 d0 d1",
+                "a + d0 + d1",
+                "d0 for p, d1 for p",
+            ),
+            // Structures by value.
+            (
+                "int f(struct three s, int a)",
+                "r0 r1 r2 r3",
+                "r0 + r1 + r2 + a",
+                "r0 for s, r1 for s, r2 for s",
+            ),
+            (
+                "int f(int a, struct wide s, int b)",
+                "r0 r2 r3",
+                "a + r2 + r3",
+                "r2 for s, r3 for s",
+            ),
+            (
+                "int f(int a, struct five s, int b)",
+                "r0 r1 r2 r3",
+                "a + r1 + r2 + r3",
+                "r1 for s, r2 for s, r3 for s",
+            ),
+            ("struct small f(int a)", "r0", "a", ""),
+        ] {
+            let (header, shown, said) = arm_sum(types, prototype, registers);
+            assert_eq!(header, prototype);
+            assert_eq!(shown, sum, "{prototype}");
+            let expected = match reason {
+                "" => String::new(),
+                reason => format!("the text uses {reason}{rest}"),
+            };
+            assert_eq!(said, expected, "{prototype}");
+        }
+    }
+
+    /// The address of a result in memory comes in r0, before the parameters.
+    /// With hard float, up to four equal floating-point values come back in
+    /// registers.
+    #[test]
+    fn aapcs32_the_address_of_a_result_moves_the_parameters() {
+        let types = "struct three { int a; int b; int c; };
+            struct pair { double x; double y; };";
+        let (header, sum, reason) = arm_sum(types, "struct three f(int a, int b)", "r0 r1 r2");
+        assert_eq!(
+            header,
+            format!("struct three *f(struct three *{RESULT_ADDRESS}, int a, int b)")
+        );
+        assert_eq!(sum, format!("(char*){RESULT_ADDRESS} + a + b"));
+        assert_eq!(reason, "");
+        let prototype = "struct pair f(int a, double x)";
+        let (header, sum, reason) = arm_sum(types, prototype, "r0 d0");
+        assert_eq!(header, prototype);
+        assert_eq!(sum, "a + zw_bits64(x)");
+        assert_eq!(reason, "");
+        // No floating-point register: either of the two.
+        let prototype = "struct pair f(int a)";
+        let (header, sum, reason) = arm_sum(types, prototype, "r0 r1");
+        assert_eq!(header, prototype);
+        assert_eq!(sum, "r0 + r1");
+        assert!(reason.contains("the address of the result"), "{reason}");
+    }
+
+    /// A class of four `double`s with a destructor comes by its address, and
+    /// `n` is in r1; a C structure has registers of its own, and `n` is in r0.
+    /// The name of an `extern "C"` function does not say which of the two it
+    /// takes, only the language of its unit. Where that is not stated, or an
+    /// earlier version read the file, both can be.
+    #[test]
+    fn aapcs32_only_a_function_of_a_c_unit_gets_every_class_by_value() {
+        use crate::types::{debug, dwarf::tests::four_doubles};
+        let sha = "0123456789abcdef".repeat(4);
+        let shown = |language: u64, result: bool, reader: Value, registers: &str| {
+            let mut set = arm_debug_signature("int f(void)", true, false);
+            let mut info = four_doubles(language, result);
+            let file = store::debug_ref(&sha);
+            for (kind, key, value) in debug::entries(&mut info, &Abi::AAPCS32, &file) {
+                set.insert_for_tests(&kind, &key, entry(value));
+            }
+            let file = json!({"sha256": sha, "reader": reader});
+            set.insert_for_tests(store::DEBUG_FILE, &sha, entry(file));
+            arm_sum_in(&set, registers)
+        };
+        let (c, cpp, none, now) = (0x0c, 0x21, 0, json!(debug::READER));
+        let open = "which parameter of the prototype each one is, is not known";
+        let taken = "int f(struct four q, int n, double x)";
+        let returned = "struct four f(int n, double x)";
+
+        let (header, sum, _) = shown(c, false, now.clone(), "r0 d0 d1 d2 d3 d4");
+        assert_eq!(header, taken);
+        assert_eq!(sum, "n + d0 + d1 + d2 + d3 + zw_bits64(x)");
+        let (header, sum, _) = shown(c, true, now.clone(), "r0 d0");
+        assert_eq!(header, returned);
+        assert_eq!(sum, "n + zw_bits64(x)");
+        for (language, reader) in [(cpp, now.clone()), (none, now), (c, Value::Null)] {
+            let (header, sum, reason) = shown(language, false, reader.clone(), "r0 r1 d0");
+            assert_eq!(header, taken);
+            assert_eq!(sum, "r0 + r1 + d0", "{language:#x}");
+            assert!(reason.ends_with(open), "{reason}");
+            let (header, sum, reason) = shown(language, true, reader, "r0 r1 d0");
+            assert_eq!(header, returned);
+            assert_eq!(sum, "r0 + r1 + d0", "{language:#x}");
+            assert!(reason.contains("the address of the result"), "{reason}");
+        }
+    }
+
+    /// Somebody declares a prototype for a text of an earlier version. It
+    /// names a class, and only what the class comes from can say whether it
+    /// is passed by value: a C++ file does not, nor does an import of an
+    /// earlier version.
+    #[test]
+    fn aapcs32_a_declared_prototype_does_not_decide_how_a_class_is_passed() {
+        use crate::types::{debug, dwarf::tests::four_doubles};
+        let sha = "0123456789abcdef".repeat(4);
+        let abi = Abi::AAPCS32;
+        // The language of the file and who read it, or a class somebody
+        // declared, and the type of the first parameter.
+        let shown = |import: Option<(u64, Value)>, declared: &str, ty: &str, registers: &str| {
+            let mut set = arm_debug_signature("int f(void)", true, false);
+            if let Some((language, reader)) = import {
+                let mut info = four_doubles(language, false);
+                for (kind, key, value) in debug::entries(&mut info, &abi, &store::debug_ref(&sha)) {
+                    set.insert_for_tests(&kind, &key, entry(value));
+                }
+                let file = json!({"sha256": sha, "reader": reader});
+                set.insert_for_tests(store::DEBUG_FILE, &sha, entry(file));
+            }
+            let resolver = store::SetResolver::new(&set);
+            let parsed = c::parse(declared, &abi, &resolver, ParseOptions::default()).unwrap();
+            let rows: Vec<_> = parsed
+                .types
+                .iter()
+                .map(|def| {
+                    let value = store::def_to_json(def, store::DECLARED, &abi, &resolver, None);
+                    (def.name.clone(), value)
+                })
+                .collect();
+            for (name, value) in rows {
+                set.insert_for_tests(store::STRUCT, &name, entry(value));
+            }
+            let prototype = format!("int f(struct {ty} q, int n, double x)");
+            let resolver = store::SetResolver::new(&set);
+            let (name, sig) = c::parse_prototype(&prototype, &abi, &resolver).unwrap();
+            let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            value["abi"] = json!(abi.name);
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+            // For a text of this version one register for each parameter is
+            // asked for.
+            let lines = lexed_lines(&["uint32_t sub_1000(uint32_t arm_r0) {", "}"]);
+            let (_, summary) = shown_lines(&set, &lines, true);
+            let withheld = summary["signature"]["withheld"].as_str().unwrap();
+            assert!(withheld.contains("one AAPCS32 core register"), "{withheld}");
+            let (header, sum, reason) = arm_sum_in(&set, registers);
+            assert_eq!(header, prototype);
+            (sum, reason)
+        };
+        let (c, cpp, now) = (0x0c, 0x21, json!(debug::READER));
+        let mine = "struct mine { double a; double b; double c; double d; };";
+        let holds = "struct holds { struct four q; };";
+
+        let own = "r0 d0 d1 d2 d3 d4";
+        for (import, declared, ty) in [
+            (None, mine, "mine"),
+            (Some((c, now.clone())), "", "four"),
+            (Some((c, now.clone())), holds, "holds"),
+        ] {
+            let (sum, _) = shown(import, declared, ty, own);
+            assert_eq!(sum, "n + d0 + d1 + d2 + d3 + zw_bits64(x)", "{ty}");
+        }
+        for (language, reader, declared, ty) in [
+            (cpp, now.clone(), "", "four"),
+            (0, now.clone(), "", "four"),
+            (c, Value::Null, "", "four"),
+            (cpp, now, holds, "holds"),
+        ] {
+            let import = Some((language, reader));
+            let (sum, reason) = shown(import, declared, ty, "r0 r1 d0");
+            assert_eq!(sum, "r0 + r1 + d0", "{language:#x} {ty}");
+            let open = "which parameter of the prototype each one is, is not known";
+            assert!(reason.ends_with(open), "{reason}");
+        }
+    }
+
+    /// Without a floating-point register in the text the code may pass a
+    /// double in the core registers. Then only what is the same with hard
+    /// and soft float has a name. A variadic function has no choice.
+    #[test]
+    fn aapcs32_without_a_floating_point_register_both_ways_have_to_agree() {
+        let open = |names: &str| {
+            format!(
+                "the text uses {names}, which the header does not declare: which parameter of the prototype each one is, is not known"
+            )
+        };
+        for (prototype, registers, sum, reason) in [
+            (
+                "int f(int a, double x)",
+                "r0 r2 r3",
+                "a + r2 + r3",
+                open("r2, r3"),
+            ),
+            (
+                "int f(double x, int a)",
+                "r0 r1 r2",
+                "r0 + r1 + r2",
+                open("r0, r1, r2"),
+            ),
+            (
+                "int f(double x, int a, ...)",
+                "r0 r1 r2",
+                "zw_bits64(x) + (zw_bits64(x) >> 0x20) + a",
+                String::new(),
+            ),
+        ] {
+            let (header, shown, said) = arm_sum("", prototype, registers);
+            assert_eq!(header, prototype);
+            assert_eq!(shown, sum, "{prototype}");
+            assert_eq!(said, reason, "{prototype}");
+        }
+    }
+
+    /// [`arm_sum`] in a file that says `float_abi` of its functions: the sum
+    /// and the reason.
+    fn arm_sum_with(float_abi: &str, prototype: &str, registers: &str) -> (String, String) {
+        let (_, sum, reason) = arm_sum_in(&arm_set_with(float_abi, prototype), registers);
+        (sum, reason)
+    }
+
+    fn arm_set_with(float_abi: &str, prototype: &str) -> AnnotationSet {
+        let mut set = arm_set("struct pair { double x; double y; };", prototype);
+        let config = set.get(store::CONFIG, store::CONFIG_KEY).unwrap();
+        let mut config = config.value.clone();
+        config[store::FLOAT_ABI] = json!(float_abi);
+        set.insert_for_tests(store::CONFIG, store::CONFIG_KEY, entry(config));
+        set
+    }
+
+    const HALVES: &str = "zw_bits64(x) + (zw_bits64(x) >> 0x20) + a";
+
+    fn not_known(names: &str) -> String {
+        format!(
+            "the text uses {names}, which the header does not declare: which parameter of the prototype each one is, is not known"
+        )
+    }
+
+    /// In a hard float file a `double` takes no core register, also when the
+    /// code has no use for it.
+    #[test]
+    fn aapcs32_names_of_a_hard_float_file() {
+        let shown = |prototype, registers| arm_sum_with("hard", prototype, registers);
+        let named = |sum: &str| (sum.to_owned(), String::new());
+        assert_eq!(shown("int f(double x, int a)", "r0"), named("a"));
+        let prototype = "int f(int a, double x, int b)";
+        assert_eq!(shown(prototype, "r0 r1"), named("a + b"));
+        // Its two `double`s come back in d0 and d1.
+        assert_eq!(shown("struct pair f(int a)", "r0"), named("a"));
+    }
+
+    #[test]
+    fn aapcs32_names_of_a_soft_float_file() {
+        let shown = |prototype, registers| arm_sum_with("soft", prototype, registers);
+        let (sum, reason) = shown("int f(double x, int a)", "r0 r1 r2");
+        assert_eq!((&*sum, &*reason), (HALVES, ""));
+        let (sum, reason) = shown("int f(float x, int a)", "r1");
+        assert_eq!((&*sum, &*reason), ("a", ""));
+        let (sum, reason) = shown("int f(float x, int a)", "r0 r1");
+        assert_eq!((&*sum, &*reason), ("zw_bits32(x) + a", ""));
+        // The address of the result is in r0.
+        let (sum, reason) = shown("struct pair f(int a)", "r0 r1");
+        assert_eq!(sum, format!("(char*){RESULT_ADDRESS} + a"));
+        assert_eq!(reason, "");
+    }
+
+    /// Neither a file that says nothing (`arm_sum`) nor one with a word this
+    /// version does not know.
+    #[test]
+    fn aapcs32_names_of_a_file_that_does_not_say_its_float_abi() {
+        let prototype = "int f(double x, int a)";
+        let (_, sum, reason) = arm_sum("", prototype, "r0");
+        assert_eq!((sum, reason), ("r0".to_owned(), not_known("r0")));
+        let (sum, reason) = arm_sum_with("other", prototype, "r0");
+        assert_eq!((sum, reason), ("r0".to_owned(), not_known("r0")));
+    }
+
+    /// What 0.2.4 stored for every ARM file has no word about it. That is not
+    /// known, and never soft float.
+    #[test]
+    fn aapcs32_a_store_of_0_2_4_does_not_say_the_float_abi() {
+        let prototype = "int f(double x, int a)";
+        let mut set = arm_set("", prototype);
+        let stored = json!({
+            "abi": "aapcs32",
+            "architecture": "arm",
+            "format": "elf",
+            "platform": "posix",
+        });
+        set.insert_for_tests(store::CONFIG, store::CONFIG_KEY, entry(stored));
+        assert_eq!(store::hard_float_of(&set), None);
+        let (_, sum, reason) = arm_sum_in(&set, "r0");
+        assert_eq!((sum, reason), ("r0".to_owned(), not_known("r0")));
+        let (_, soft) = arm_sum_with("soft", prototype, "r0");
+        assert_ne!(soft, not_known("r0"));
+    }
+
+    /// A variadic function gets a `double` in core registers in every file.
+    #[test]
+    fn aapcs32_names_of_a_variadic_function_by_file() {
+        for float_abi in ["hard", "soft"] {
+            let prototype = "int f(double x, int a, ...)";
+            let (sum, reason) = arm_sum_with(float_abi, prototype, "r0 r1 r2");
+            assert_eq!((&*sum, &*reason), (HALVES, ""), "{float_abi}");
+        }
+    }
+
+    /// An attribute in the source can give one function the other
+    /// convention. Where its registers show that, both can be, as in a file
+    /// that says nothing.
+    #[test]
+    fn aapcs32_code_that_does_not_fit_what_its_file_says() {
+        let prototype = "int f(double x, int a)";
+        let (sum, reason) = arm_sum_with("hard", prototype, "r0 r1 r2");
+        assert_eq!(sum, "r0 + r1 + r2");
+        assert_eq!(reason, not_known("r0, r1, r2"));
+        let (sum, reason) = arm_sum_with("soft", prototype, "r0 d0");
+        assert_eq!(sum, "r0 + zw_bits64(x)");
+        assert_eq!(reason, not_known("r0"));
+        // The helpers of the run-time ABI get theirs in core registers in
+        // every file.
+        let prototype = "int __aeabi_f(double x, int a)";
+        let (sum, reason) = arm_sum_with("hard", prototype, "r0");
+        assert_eq!((sum, reason), ("r0".to_owned(), not_known("r0")));
+    }
+
+    /// An import stores what the file says.
+    #[test]
+    fn aapcs32_the_float_abi_of_the_file_is_stored() {
+        for hard_float in [Some(true), Some(false), None] {
+            let target = crate::types::tools::Target {
+                format: "elf".to_owned(),
+                architecture: "arm".to_owned(),
+                abi: Abi::AAPCS32,
+                platform: Platform::Posix,
+                hard_float,
+                path: std::path::PathBuf::new(),
+                layout: None,
+            };
+            let mut set = AnnotationSet::default();
+            set.insert_for_tests(store::CONFIG, store::CONFIG_KEY, entry(target.config()));
+            assert_eq!(store::hard_float_of(&set), hard_float);
+            assert!(store::config_of(&set).is_some());
+        }
+    }
+
+    /// The register a debug file states at the entry decides, also behind a
+    /// type that does not say how it is passed. One that contradicts the
+    /// order leaves the names of the stated ones, and the reply says so.
+    #[test]
+    fn aapcs32_a_stated_register_comes_before_the_order() {
+        let int = "base 4 signed int";
+        let place =
+            |register: Option<&str>| register.map_or(Value::Null, |r| json!({"entry_register": r}));
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2) {",
+            "    return arm_r0 + arm_r1 + arm_r2;",
+            "}",
+        ]);
+        let shown = |params: [(&str, &str, Option<&str>); 3]| {
+            let params = params.map(|(name, ty, register)| {
+                json!({"name": name, "type": ty, "location": place(register)})
+            });
+            let row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": int, "params": params,
+            });
+            let (shown, summary) = shown_lines(&pdb_set("elf", "arm", row), &lines, true);
+            assert!(shown[0].starts_with("int f("), "{}", shown[0]);
+            let reason = summary["signature"]["header_partial"].as_str();
+            (
+                names(shown[1].trim()),
+                reason.unwrap_or_default().to_owned(),
+            )
+        };
+        let (sum, reason) = shown([
+            ("a", int, Some("r0")),
+            ("b", int, None),
+            ("c", int, Some("r2")),
+        ]);
+        assert_eq!(sum, "return a + b + c;");
+        assert_eq!(reason, "");
+        // Nothing is known of `odd`; `c` is where the file states it.
+        let (sum, reason) = shown([
+            ("a", int, None),
+            ("odd", "struct odd", None),
+            ("c", int, Some("r2")),
+        ]);
+        assert_eq!(sum, "return a + arm_r1 + c;");
+        assert!(
+            reason.starts_with("the text uses arm_r1, which the header does not declare"),
+            "{reason}"
+        );
+        let (sum, reason) = shown([("a", int, Some("r1")), ("b", int, None), ("c", int, None)]);
+        assert_eq!(sum, "return arm_r0 + a + arm_r2;");
+        assert!(reason.ends_with(STATED_PLACES), "{reason}");
+    }
+
+    /// The halves of eight bytes in two core registers, and the bits of a
+    /// `float` in one, have the name of the parameter wherever the text reads
+    /// them.
+    #[test]
+    fn aapcs32_the_text_takes_the_words_out_of_a_number() {
+        let pair = "arm_r2 | ((uint64_t)arm_r3 << 0x20)";
+        let shown = |ty: &str, statement: &str| {
+            let lines = lexed_lines(&[
+                "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r2, uint32_t arm_r3) {",
+                &format!("    {statement}"),
+                "    return arm_r0;",
+                "}",
+            ]);
+            let set = arm_set_with("soft", &format!("int f(int a, {ty} n)"));
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("int f(int a, {ty} n) {{"));
+            let reason = &summary["signature"]["header_partial"];
+            assert!(reason.is_null(), "{statement}: {reason}");
+            shown[1].trim().to_owned()
+        };
+        for (ty, statement, expected) in [
+            (
+                "long long",
+                "sub_2000(arm_r3, arm_r2);".to_owned(),
+                "sub_2000((uint32_t)(n >> 0x20), (uint32_t)n);",
+            ),
+            (
+                "double",
+                "sub_2000(arm_r2, arm_r3);".to_owned(),
+                "sub_2000((uint32_t)zw_bits64(n), (uint32_t)(zw_bits64(n) >> 0x20));",
+            ),
+            // Both together are the number.
+            (
+                "long long",
+                format!("uint64_t v1 = {pair};"),
+                "uint64_t v1 = n;",
+            ),
+            (
+                "long long",
+                format!("if ({pair}) return 1;"),
+                "if ((uint64_t)n) return 1;",
+            ),
+            (
+                "unsigned long long",
+                format!("uint64_t v1 = {pair};"),
+                "uint64_t v1 = n;",
+            ),
+            (
+                "double",
+                format!("uint64_t v1 = {pair};"),
+                "uint64_t v1 = zw_bits64(n);",
+            ),
+            (
+                "double",
+                format!("sub_2000(1, {pair}, 2);"),
+                "sub_2000(1, zw_bits64(n), 2);",
+            ),
+            // Not where another operator takes one of them.
+            (
+                "long long",
+                format!("uint64_t v1 = {pair} + 1;"),
+                "uint64_t v1 = (uint32_t)n | ((uint64_t)(uint32_t)(n >> 0x20) << 0x20) + 1;",
+            ),
+            (
+                "long long",
+                format!("uint64_t v1 = 1 + {pair};"),
+                "uint64_t v1 = 1 + (uint32_t)n | ((uint64_t)(uint32_t)(n >> 0x20) << 0x20);",
+            ),
+        ] {
+            assert_eq!(shown(ty, &statement), expected, "{ty}");
+        }
+    }
+
+    /// A register that the text writes, takes the address of or reads
+    /// through is no half of a number any more, and one that has a name of
+    /// its own keeps it: then neither half gets one, and the answer says so.
+    #[test]
+    fn aapcs32_a_word_that_is_more_than_read_keeps_its_register() {
+        let shown = |second: &str, statement: &str| {
+            let header = format!("uint32_t sub_1000(uint32_t arm_r0, {second} arm_r1) {{");
+            let body = format!("    {statement}");
+            let texts = [header.as_str(), &body, "    return arm_r0;", "}"];
+            described_as("arm", INT32, &[("n", INT64)], &texts)
+        };
+        for (second, statement) in [
+            ("uint32_t", "arm_r1 = arm_r0;"),
+            ("uint32_t", "arm_r1 += arm_r0;"),
+            ("uint32_t", "arm_r1 <<= 2;"),
+            ("uint32_t", "arm_r1++;"),
+            ("uint32_t", "sub_2000(&arm_r1);"),
+            ("uint32_t *", "*arm_r1 = arm_r0;"),
+            ("uint32_t *", "arm_r1[2] = arm_r0;"),
+            ("uint8_t", "sub_2000(arm_r1);"),
+        ] {
+            let (lines, summary) = shown(second, statement);
+            assert_eq!(names(lines[1].trim()), statement);
+            assert_eq!(lines[2], "    return arm_r0;");
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            let expected = "the text uses arm_r0 for n, arm_r1 for n, and the header does not declare the register";
+            assert_eq!(reason, expected, "{statement}");
+            assert_eq!(summary["partial"], true);
+        }
+        for (second, statement, expected) in [
+            // A comparison writes nothing.
+            (
+                "uint32_t",
+                "if (arm_r1 == arm_r0) return 1;",
+                "if ((uint32_t)(n >> 0x20) == (uint32_t)n) return 1;",
+            ),
+            (
+                "uint32_t",
+                "if (arm_r1 <= arm_r0) return 1;",
+                "if ((uint32_t)(n >> 0x20) <= (uint32_t)n) return 1;",
+            ),
+            // The code takes the upper half for a signed number.
+            (
+                "int32_t",
+                "if (arm_r1 < 0) return 1;",
+                "if ((int32_t)(n >> 0x20) < 0) return 1;",
+            ),
+        ] {
+            let (lines, summary) = shown(second, statement);
+            assert_eq!(lines[1].trim(), expected);
+            assert_eq!(lines[2], "    return (uint32_t)n;");
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+    }
+
+    /// The words have their names on a page of one line as in the whole
+    /// text, and in an index the declared type rewrites.
+    #[test]
+    fn aapcs32_the_words_of_a_number_are_the_same_on_every_page() {
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t *arm_r0, uint32_t arm_r2, uint32_t arm_r3) {",
+            "    *(uint32_t*)(arm_r0 + arm_r2) = arm_r3;",
+            "    uint64_t v1 = arm_r2 | ((uint64_t)arm_r3 << 0x20);",
+            "    return arm_r3;",
+            "}",
+        ]);
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": INT32,
+            "params": [
+                {"name": "to", "type": {"ptr": INT32, "size": 4}, "location": null},
+                {"name": "n", "type": INT64, "location": null},
+            ],
+        });
+        let set = || pdb_set("elf", "arm", row.clone());
+        let (whole, summary) = shown_lines(&set(), &lines, true);
+        assert_eq!(whole[0], "int f(int *to, long long n) {");
+        assert!(whole[1].contains("(uint32_t)n"), "{}", whole[1]);
+        assert!(whole[1].contains("(uint32_t)(n >> 0x20)"), "{}", whole[1]);
+        assert!(whole.iter().all(|line| !line.contains("arm_")), "{whole:?}");
+        assert!(summary["partial"].is_null(), "{summary}");
+        for size in 1..lines.len() {
+            for last_first in [false, true] {
+                let (paged, _) = paged_lines(&set(), &lines, size, last_first);
+                assert_eq!(paged, whole, "{size} lines, last first: {last_first}");
+            }
+        }
+    }
+
+    /// Without the prototype, or without a name in it, the text keeps the
+    /// registers.
+    #[test]
+    fn aapcs32_words_have_no_name_where_the_parameter_has_none() {
+        let texts = [
+            "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r1) {",
+            "    return arm_r0 + arm_r1;",
+            "}",
+        ];
+        let (shown, summary) = described("arm", &[("", INT64)], &texts);
+        assert_eq!(names(&shown[1]), "    return arm_r0 + arm_r1;");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.contains("arm_r0 for parameter 1"), "{reason}");
+
+        // A name somebody gave the register comes first.
+        let mut set = arm_set("", "int f(long long n)");
+        let lines = lexed_lines(&texts);
+        set.insert_for_tests(
+            annotations::VARIABLE_NAME,
+            &annotations::variable_key(0x1000, "arm_r0"),
+            entry(json!({"name": "low"})),
+        );
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert!(!shown[1].contains("(uint32_t)n"), "{}", shown[1]);
+        assert_eq!(summary["partial"], true, "{shown:?}");
+    }
+
+    /// The text reads a field through `arm_r0`, and the prototype has a
+    /// number there: the header stays, without a name in the text.
+    #[test]
+    fn aapcs32_a_type_that_does_not_fit_the_text_gives_no_names() {
+        let mut set = arm_debug_signature("uint32_t f(uint32_t n)", true, false);
+        let [header, _] = arm_word("arm_r0");
+        let body = tokened(
+            "    return arm_r0->field_0;",
+            &[
+                (11, 6, TokenKind::Param),
+                (17, 2, TokenKind::Operator),
+                (19, 7, TokenKind::Field),
+            ],
+        );
+        let lines = [header, body];
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], "uint32_t f(uint32_t n) {");
+        assert_eq!(shown[1], lines[1].text);
+        let reason = partial_reason(&summary).unwrap();
+        assert!(reason.contains("the text uses arm_r0 for n,"), "{reason}");
+        assert!(
+            reason.contains("with the names of the prototype, the text reads field_0"),
+            "{reason}"
+        );
+        // The prototype of a C++ function without its classes.
+        let row = json!({
+            "name": "N::f", "source": store::DEBUG_INFO, "return": "base 4 signed int",
+            "params": [
+                {"name": "by", "type": "struct vec3", "location": null},
+                {"name": "n", "type": "base 4 signed int", "location": null},
+            ],
+        });
+        set = pdb_set("elf", "arm", row);
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r1) {",
+            "    return arm_r0 + arm_r1;",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[1], lines[1].text);
+        let reason = partial_reason(&summary).unwrap();
+        assert!(
+            reason.contains("arm_r0, arm_r1, which the header does not declare"),
+            "{reason}"
+        );
+    }
+
+    /// A name somebody gave to the register of the second parameter, which is
+    /// the first integer: the header and the text have it.
+    #[test]
+    fn a_saved_name_behind_a_floating_point_parameter_is_in_the_header() {
+        let mut set = signature_set("", "double f(double x, int n)");
+        set.insert_for_tests(
+            annotations::VARIABLE_NAME,
+            &annotations::variable_key(0x1000, "rdi"),
+            entry(json!({"name": "count"})),
+        );
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rdi, uint64_t xmm0) {",
+            "    return rdi + xmm0;",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], "double f(double x, uint64_t count) {");
+    }
+
+    /// The code uses fewer registers than the declaration of the function
+    /// has parameters. `x1` is only handed on, behind a mark, and is no
+    /// parameter of the code's header; the name still reaches it.
+    #[test]
+    fn a_declaration_with_unused_parameters_is_the_header() {
+        let params = ["r", "seed", "more"].map(|name| (name, INT64));
+        for (architecture, first, second) in [("aarch64", "x0", "x1"), ("x86_64", "rdi", "rsi")] {
+            let header = format!("uint64_t sub_1000(uint64_t {first}) {{");
+            let body =
+                format!("    return sub_2000({first}, /*?*/ {second}) /* arguments inferred */;");
+            let (shown, summary) = described(architecture, &params, &[&header, &body, "}"]);
+            assert_eq!(
+                shown[0],
+                "double f(long long r, long long seed, long long more) {"
+            );
+            assert_eq!(
+                names(&shown[1]),
+                "    return sub_2000(r, /*?*/ seed) /* arguments inferred */;"
+            );
+            assert!(
+                summary["signature"]["header_partial"].is_null(),
+                "{summary}"
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+    }
+
+    /// The code takes registers the declaration has no parameter for. One it
+    /// only hands on to calls with inferred arguments gets the mark; one it
+    /// computes with contradicts the declaration, and the reply says so.
+    #[test]
+    fn a_declaration_with_fewer_parameters_than_the_code_uses_is_the_header() {
+        let landau = [("x", DOUBLE)];
+        let header = "uint64_t sub_1000(uint32_t arm_r0, uint32_t arm_r1, uint64_t arm_d0) {";
+        let (shown, summary) = described(
+            "arm",
+            &landau,
+            &[
+                header,
+                "    sub_2000(arm_r0, /*?*/ arm_r1, arm_d0) /* arguments inferred */;",
+                "}",
+            ],
+        );
+        assert_eq!(shown[0], "double f(double x) {");
+        assert_eq!(
+            shown[1],
+            "    sub_2000(/*?*/ arm_r0, /*?*/ arm_r1, x) /* arguments inferred */;"
+        );
+        assert_eq!(
+            summary["signature"]["header_partial"],
+            "the text hands on arm_r0, arm_r1 to calls whose arguments are inferred; the prototype has no parameter there, and the calls may not take them"
+        );
+        assert_eq!(summary["partial"], true);
+
+        // Without a floating-point register in the text, `x` can also be in
+        // r0 and r1.
+        let texts = [
+            "uint64_t sub_1000(uint32_t arm_r0, uint32_t arm_r2) {",
+            "    sub_2000(arm_r0, arm_r2) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, summary) = described("arm", &landau, &texts);
+        assert_eq!(
+            shown[1],
+            "    sub_2000(arm_r0, /*?*/ arm_r2) /* arguments inferred */;"
+        );
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            reason.starts_with("the text uses arm_r0, which the header does not declare: which parameter of the prototype each one is, is not known; the text hands on arm_r2 to"),
+            "{reason}"
+        );
+
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+            "    sub_2000(rsi, rdx) /* arguments inferred */;",
+            "    return rdi + rsi;",
+            "}",
+        ];
+        let (shown, summary) = described("x86_64", &[("n", INT64)], &texts);
+        assert_eq!(shown[0], "double f(long long n) {");
+        assert_eq!(
+            shown[1],
+            "    sub_2000(rsi, /*?*/ rdx) /* arguments inferred */;"
+        );
+        assert_eq!(names(&shown[2]), "    return n + rsi;");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            reason.starts_with("the text uses rsi, which the header does not declare: the prototype has no parameter there; the text hands on rdx to calls"),
+            "{reason}"
+        );
+        // One that somebody declared may not fit the function.
+        let set = signature_set("", "uint64_t f(uint64_t n)");
+        let (shown, _) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[0],
+            "uint64_t f(uint64_t n, uint64_t rsi, uint64_t rdx) {"
+        );
+    }
+
+    /// The code's header marks a register the text only hands on. The
+    /// declaration settles it: a parameter it has gets its name, and what is
+    /// handed on beyond its parameters is no argument.
+    #[test]
+    fn a_declaration_decides_over_an_uncertain_parameter() {
+        let header = "uint64_t sub_1000(uint64_t rdi, /*?*/ uint64_t rsi) {";
+        let call = |rest: &str| {
+            format!("    return sub_2000(rdi, /*?*/ rsi{rest}) /* arguments inferred */;")
+        };
+        let reason = |summary: &Value| summary["signature"]["header_partial"].clone();
+        let both = [("a", INT64), ("b", INT64)];
+        let (shown, summary) = described("x86_64", &both, &[header, &call(""), "}"]);
+        assert_eq!(shown[0], "double f(long long a, long long b) {");
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a, /*?*/ b) /* arguments inferred */;"
+        );
+        assert!(reason(&summary).is_null(), "{summary}");
+
+        // One behind it is none either: the registers follow each other.
+        for rest in ["", ", /*?*/ v1", ", /*?*/ rsp - 0x18, /*?*/ 5"] {
+            let (shown, summary) = described("x86_64", &both[..1], &[header, &call(rest), "}"]);
+            assert_eq!(shown[0], "double f(long long a) {");
+            assert_eq!(
+                names(&shown[1]),
+                "    return sub_2000(a) /* arguments inferred */;"
+            );
+            assert!(reason(&summary).is_null(), "{summary}");
+            assert!(summary["partial"].is_null(), "{summary}");
+            let removed = json!({
+                "shown": "", "was": format!(", /*?*/ rsi{rest}"), "kind": "argument",
+            });
+            let rows = summary["substitutions"].as_array().unwrap();
+            assert!(rows.contains(&removed), "{summary}");
+        }
+        // What does something stays, and so does an argument that is settled:
+        // the reply says what the text hands on.
+        for rest in [", /*?*/ sub_3000(1)", ", v1"] {
+            let (shown, summary) = described("x86_64", &both[..1], &[header, &call(rest), "}"]);
+            assert_eq!(
+                names(&shown[1]),
+                format!("    return sub_2000(a, /*?*/ rsi{rest}) /* arguments inferred */;")
+            );
+            let reason = reason(&summary);
+            let reason = reason.as_str().unwrap_or_default();
+            assert!(
+                reason.contains("the text hands on rsi to calls"),
+                "{summary}"
+            );
+        }
+        // The copy GCC makes for some of the calls may have another parameter
+        // there, and so may a function whose parameters it reordered.
+        let copy = header.replace("sub_1000", "sub_1000_constprop_0");
+        let mut line = lexed_lines(&[&copy, &call(""), "}"]);
+        for token in &mut line[0].tokens {
+            if token.kind == TokenKind::Function {
+                token.entity = Some(EntityRef::Address { address: 0x1000 });
+            }
+        }
+        let row = |reordered: bool| {
+            let mut row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+                "params": [{"name": "a", "type": INT64, "location": {"entry_register": "rdi"}}],
+            });
+            if reordered {
+                row[store::REORDERED] = json!(true);
+            }
+            pdb_set("elf", "x86_64", row)
+        };
+        let plain = lexed_lines(&[header, &call(""), "}"]);
+        for (set, lines) in [(row(false), &line), (row(true), &plain)] {
+            let (shown, summary) = shown_lines(&set, lines, true);
+            assert!(shown[1].contains(", /*?*/ rsi)"), "{shown:?}");
+            assert!(!reason(&summary).is_null(), "{shown:?} {summary}");
+        }
+        // A server answers the second question from what it has read.
+        let set = row(false);
+        for _ in 0..2 {
+            let (shown, _) = shown_lines(&set, &plain, true);
+            assert!(names(&shown[1]).contains("sub_2000(a)"), "{shown:?}");
+        }
+
+        // In 32-bit ARM code R1 can be a gap in front of eight bytes in R2
+        // and R3.
+        let texts = [
+            "uint32_t sub_1000(uint32_t arm_r0, /*?*/ uint32_t arm_r1) {",
+            "    return sub_2000(arm_r0, /*?*/ arm_r1, /*?*/ v1) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, _) = described("arm", &[("a", "base 4 signed int")], &texts);
+        assert!(shown[1].contains("/*?*/ arm_r1, /*?*/ v1)"), "{}", shown[1]);
+
+        // A prototype of another tool leaves the mark in the header.
+        let set = from_source(
+            &signature_set("", "uint64_t f(uint64_t a)"),
+            store::IMPORTED,
+        );
+        let (shown, _) = shown_lines(&set, &lexed_lines(&[header, &call(""), "}"]), true);
+        assert_eq!(shown[0], "uint64_t f(uint64_t a, /*?*/ uint64_t rsi) {");
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a, /*?*/ rsi) /* arguments inferred */;"
+        );
+        // One that somebody declared decides as the debug information does.
+        let set = signature_set("", "uint64_t f(uint64_t a)");
+        let (shown, _) = shown_lines(&set, &lexed_lines(&[header, &call(""), "}"]), true);
+        assert_eq!(shown[0], "uint64_t f(uint64_t a) {");
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a) /* arguments inferred */;"
+        );
+    }
+
+    /// In 32-bit ARM code the calling standard says which register a
+    /// parameter has, not the number of the parameters: a `long long` takes
+    /// two.
+    #[test]
+    fn aapcs32_a_marked_parameter_is_what_its_register_holds() {
+        let int = "base 4 signed int";
+        let arm = |names: &str, body: &str, params: &[(&str, &str)]| {
+            let header = format!("uint32_t sub_1000({names}) {{");
+            let body = format!("    return {body};");
+            let (shown, summary) = described("arm", params, &[&header, &body, "}"]);
+            let reason = summary["signature"]["header_partial"].as_str();
+            assert_eq!(reason.is_some(), summary["partial"] == true, "{summary}");
+            (shown, reason.unwrap_or_default().to_owned())
+        };
+        let three = "uint32_t arm_r0, uint32_t arm_r1, /*?*/ uint32_t arm_r2";
+        let call = "sub_2000(arm_r0, arm_r1, /*?*/ arm_r2) /* arguments inferred */";
+        // The third register has the second parameter, and is not shown twice.
+        let wide = [("a", INT64), ("b", int)];
+        let (shown, reason) = arm(three, call, &wide);
+        assert_eq!(shown[0], "double f(long long a, int b) {");
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a, (a >> 0x20), /*?*/ b) /* arguments inferred */;"
+        );
+        assert_eq!(reason, "");
+        // One behind them all is no argument, and nothing is left open.
+        let (shown, reason) = arm(three, call, &[("a", int), ("b", int)]);
+        assert_eq!(shown[0], "double f(int a, int b) {");
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a, b) /* arguments inferred */;"
+        );
+        assert_eq!(reason, "");
+        // The half of a parameter stays.
+        let two = "uint32_t arm_r0, /*?*/ uint32_t arm_r1";
+        let call = "sub_2000(arm_r0, /*?*/ arm_r1) /* arguments inferred */";
+        let (shown, reason) = arm(two, call, &wide[..1]);
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(a, /*?*/ (a >> 0x20)) /* arguments inferred */;"
+        );
+        assert_eq!(reason, "");
+        // The prototype does not fit what the text reads, so it may be that
+        // of another function: it takes no argument away either.
+        let (shown, reason) = arm(
+            two,
+            "arm_r0->field_0 + sub_2000(arm_r0, /*?*/ arm_r1) /* arguments inferred */",
+            &[("a", int)],
+        );
+        assert!(shown[1].contains("(arm_r0, /*?*/ arm_r1)"), "{}", shown[1]);
+        assert!(reason.contains("the text reads field_0"), "{reason}");
+    }
+
+    #[test]
+    fn a_header_is_read_with_its_marks() {
+        let line = tokened(
+            "void f(/*?*/ uint32_t *a, uint64_t b, /*?*/ uint64_t c) {",
+            &[
+                (5, 1, TokenKind::Function),
+                (23, 1, TokenKind::Param),
+                (35, 1, TokenKind::Param),
+                (53, 1, TokenKind::Param),
+            ],
+        );
+        assert_eq!(
+            header_parameter_type(&line, 23, 24),
+            Some((13, "uint32_t *"))
+        );
+        let marked: Vec<bool> = line.tokens[1..]
+            .iter()
+            .map(|token| is_uncertain(&line.text, token.start as usize))
+            .collect();
+        assert_eq!(marked, [true, false, true]);
+        let [_, a, b, c] = line.tokens.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(without_parameters(&line, &[a, c]), "void f(uint64_t b) {");
+        assert_eq!(without_parameters(&line, &[a, b, c]), "void f() {");
+    }
+
+    /// `f(void)` of an older import may stand for a function without a
+    /// description, and a public symbol of a PDB is only a name.
+    #[test]
+    fn a_name_alone_does_not_decide_the_header() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    *(uint64_t*)rdi = 1;",
+            "    return rdi;",
+            "}",
+        ];
+        let lines = lexed_lines(&texts);
+        let row = |described: bool| {
+            let mut row =
+                json!({"name": "f", "source": store::DEBUG_INFO, "return": "void", "params": []});
+            if described {
+                row[store::DESCRIBED] = json!(true);
+            }
+            row
+        };
+        let show = |row| shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+        // The parameter only the code has stays, as before.
+        let (shown, summary) = show(row(false));
+        assert_eq!(shown[0], "void f(uint64_t rdi) {");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.contains("has 0 parameters"), "{reason}");
+        let (shown, summary) = show(row(true));
+        assert_eq!(shown[0], "void f(void) {");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.contains("the text uses rdi"), "{reason}");
+
+        let mut public = pdb_row("f", "?f@@YAX_J@Z", "void", &[("", json!(null))]);
+        public["public"] = json!(true);
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+            "    return rcx + rdx;",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", public), &lines, true);
+        assert!(shown[0].ends_with("uint64_t rdx) {"), "{}", shown[0]);
+    }
+
+    /// A parameter that is called like something this program names itself:
+    /// a local, a register, a loop counter. What the source says stays.
+    #[test]
+    fn a_name_of_the_source_moves_the_same_generated_one() {
+        let params = [("op", INT64), ("v1", INT64), ("v2", INT64)];
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+            "    uint64_t v1 = rsi + rdi;",
+            "    uint64_t v3 = v1;",
+            "    return sub_2000(v1, rsi, rdx);",
+            "}",
+        ];
+        let (shown, summary) = described("x86_64", &params, &texts);
+        assert_eq!(
+            shown.iter().map(|line| names(line)).collect::<Vec<_>>(),
+            [
+                "double f(long long op, long long v1, long long v2) {",
+                "    uint64_t v1_2 = v1 + op;",
+                "    uint64_t v3 = v1_2;",
+                "    return sub_2000(v1_2, v1, v2);",
+                "}",
+            ]
+        );
+        let moved = json!({"shown": "v1_2", "was": "v1", "kind": "generated_name"});
+        let rows = summary["substitutions"].as_array().unwrap();
+        assert!(rows.contains(&moved), "{summary}");
+        assert!(summary["partial"].is_null(), "{summary}");
+        // The new name is one the text does not have.
+        let mut more = texts;
+        more[2] = "    uint64_t v1_2 = v1;";
+        let (shown, _) = described("x86_64", &params, &more);
+        assert_eq!(shown[2], "    uint64_t v1_2 = v1_3;");
+
+        // `x2` of the code is the third argument, not the parameter `x2`.
+        let (shown, _) = described(
+            "aarch64",
+            &[("x2", INT64), ("n", INT64)],
+            &[
+                "uint64_t sub_1000(uint64_t x0, uint64_t x1) {",
+                "    return sub_2000(x0, x1, /*?*/ x2) /* arguments inferred */;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            names(&shown[1]),
+            "    return sub_2000(x2, n, /*?*/ x2_2) /* arguments inferred */;"
+        );
+
+        // A loop counter has a number it can go back to.
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+            "params": [{"name": "i", "type": INT64, "location": null}],
+        });
+        let mut lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    for (uint32_t i = 0; i < 4; i++) sub_2000(i, rdi);",
+            "}",
+        ]);
+        let line = &mut lines[1];
+        for token in &mut line.tokens {
+            if token_text(&line.text, token) == Some("i") {
+                token.entity = Some(EntityRef::Variable { id: 4 });
+            }
+        }
+        let (shown, _) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+        assert_eq!(
+            names(&shown[1]),
+            "    for (uint32_t v4 = 0; v4 < 4; v4++) sub_2000(v4, i);"
+        );
+    }
+
+    /// Somebody called a local `len`, and the source has a parameter `len`.
+    /// The local gives way, unless the parameter was given another name.
+    #[test]
+    fn a_name_given_to_a_local_does_not_hide_a_parameter() {
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+            "params": [
+                {"name": "buf", "type": INT64, "location": null},
+                {"name": "len", "type": INT64, "location": null},
+            ],
+        });
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            "    uint64_t v1 = rsi + rdi;",
+            "    return v1;",
+            "}",
+        ]);
+        let mut set = pdb_set("elf", "x86_64", row);
+        let mut name = |variable: &str, name: &str| {
+            set.insert_for_tests(
+                annotations::VARIABLE_NAME,
+                &annotations::variable_key(0x1000, variable),
+                entry(json!({"name": name, "pin": "b".repeat(64)})),
+            );
+            shown_lines(&set, &lines, true).0
+        };
+        let shown = name("v1", "len");
+        assert_eq!(shown[0], "double f(long long buf, long long len) {");
+        assert_eq!(names(&shown[1]), "    uint64_t len_2 = len + buf;");
+        assert_eq!(shown[2], "    return len_2;");
+        // The annotation layer prints the names nothing else has.
+        let shown = name("rsi", "count");
+        assert_eq!(shown[0], "double f(long long buf, long long count) {");
+        assert_eq!(shown[2], "    return v1;");
+    }
+
+    /// The debug file names two stack slots alike: variables of two blocks,
+    /// or a parameter and the slot the compiler keeps it in.
+    #[test]
+    fn two_stack_slots_never_share_a_name() {
+        let show = |body: &[&str]| {
+            let slot =
+                |offset: i64, name: &str| json!({"offset": offset, "name": name, "type": INT32});
+            let row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+                "params": [{"name": "n", "type": INT32, "location": null}],
+                "slots": [slot(-0x1c, "retVal"), slot(-0x18, "retVal"), slot(-0x14, "n"), slot(-0x30, "n")],
+            });
+            let mut texts = vec!["uint64_t sub_1000(uint32_t rdi) {"];
+            texts.extend(body);
+            texts.push("}");
+            let lines = lexed_lines(&texts);
+            let (shown, summary) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+            assert!(summary["partial"].is_null(), "{summary}");
+            shown[1..=body.len()].to_vec()
+        };
+        let shown = show(&[
+            "    uint32_t local_18;",
+            "    uint32_t local_1c;",
+            "    local_18 = 1;",
+            "    local_1c = local_18;",
+        ]);
+        assert_eq!(
+            shown,
+            [
+                "    uint32_t retVal;",
+                "    uint32_t retVal_2;",
+                "    retVal = 1;",
+                "    retVal_2 = retVal;",
+            ]
+        );
+        // One of them alone keeps its name.
+        let shown = show(&["    uint32_t local_1c;", "    local_1c = 1;"]);
+        assert_eq!(shown[1], "    retVal = 1;");
+
+        // The slot of the parameter is the parameter while the register is
+        // used for nothing else.
+        let copy = [
+            "    uint32_t local_14;",
+            "    local_14 = rdi;",
+            "    local_14 = local_14 + 1;",
+        ];
+        let shown = show(&copy);
+        assert_eq!(shown[..2], ["", ""]);
+        assert_eq!(names(&shown[2]), "    n = n + 1;");
+        let shown = show(&[copy[0], copy[1], copy[2], "    sub_2000(rdi, local_14);"]);
+        assert_eq!(names(&shown[1]), "    n_2 = n;");
+        assert_eq!(names(&shown[3]), "    sub_2000(n, n_2);");
+        // A variable of an inner block, although called like the parameter.
+        let shown = show(&[
+            "    uint32_t local_30;",
+            "    local_30 = 7;",
+            "    sub_2000(local_30, rdi);",
+        ]);
+        assert_eq!(shown[1], "    n_2 = 7;");
+        assert_eq!(names(&shown[2]), "    sub_2000(n_2, n);");
+    }
+
+    /// The code has only the address of an object the source declares. Its
+    /// declaration stands in front of the first line, whose number stays.
+    #[test]
+    fn an_object_of_the_frame_the_text_names_is_declared() {
+        let slot =
+            |offset: i64, name: &str, ty: &str| json!({"offset": offset, "name": name, "type": ty});
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": INT32,
+            "params": [{"name": "n", "type": INT32, "location": null}],
+            "slots": [
+                slot(-0x48, "ar", "struct vec3"), slot(-0x14, "n", INT32),
+                slot(-0x1c, "count", INT32), slot(-0x28, "unused", INT32),
+            ],
+        });
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t rdi) {",
+            "    uint32_t local_1c;",
+            "    if (sub_2000(rdi, rsp - 0x48, rsp - 0x14) == 0) {",
+            "        return 0;",
+            "    }",
+            "    local_1c = 1;",
+            "    return sub_3000(rsp - 0x48, rsp - 0x1c);",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&pdb_set("elf", "x86_64", row.clone()), &lines, true);
+        assert_eq!(
+            shown,
+            [
+                "int f(int n) {",
+                "    struct vec3 ar; int n_2; uint32_t count;",
+                "    if (sub_2000((uint32_t)n, &ar, &n_2) == 0) {",
+                "        return 0;",
+                "    }",
+                "    count = 1;",
+                "    return sub_3000(&ar, &count);",
+                "}",
+            ]
+        );
+        // The first line is left out: the slot is the parameter.
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t rdi) {",
+            "    uint32_t local_14;",
+            "    local_14 = rdi;",
+            "    return sub_3000(rsp - 0x48, local_14);",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+        assert_eq!(
+            shown[1..4],
+            [
+                "    struct vec3 ar;",
+                "",
+                "    return sub_3000(&ar, (uint32_t)n);"
+            ]
+        );
+    }
+
+    /// The declaration and the value that goes are on one line.
+    #[test]
+    fn an_object_is_declared_in_front_of_a_return_without_its_value() {
+        let set = pdb_set(
+            "elf",
+            "x86_64",
+            json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": "void",
+                "params": [{"name": "n", "type": INT32, "location": null}],
+                "slots": [{"offset": -0x48, "name": "ar", "type": "struct vec3"}],
+            }),
+        );
+        for (text, expected) in [
+            (
+                "    return sub_3000(rsp - 0x48);",
+                "    struct vec3 ar; sub_3000(&ar);",
+            ),
+            (
+                "    return (uint64_t)sub_3000(rsp - 0x48) + 1;",
+                "    struct vec3 ar; sub_3000(&ar);",
+            ),
+        ] {
+            let lines = lexed_lines(&["uint64_t sub_1000(uint32_t rdi) {", text, "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown, ["void f(int n) {", expected, "}"], "{summary}");
+            assert_eq!(summary["void_returns"]["count"], 1, "{summary}");
+        }
+    }
+
+    /// Code without optimization copies a parameter to a slot of the stack
+    /// first. The two are one variable where the text proves it.
+    #[test]
+    fn a_parameter_and_the_slot_it_is_kept_in_are_one_variable() {
+        let slot = |offset: i64, name: &str, ty: &Value| json!({"offset": offset, "name": name, "type": ty});
+        let shown_as = |header: &str, params: &[(&str, Value)], slots: Value, body: &[&str]| {
+            let params = params.iter();
+            let params: Vec<Value> = params
+                .map(|(name, ty)| json!({"name": name, "type": ty, "location": null}))
+                .collect();
+            let row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+                "params": params, "slots": slots,
+            });
+            let mut texts = vec![header];
+            texts.extend(body);
+            texts.push("}");
+            shown_lines(&pdb_set("elf", "x86_64", row), &lexed_lines(&texts), true)
+        };
+        let int = json!(INT32);
+        let one = |body: &[&str]| {
+            let slots = json!([slot(-0x14, "n", &int), slot(-0x18, "sum", &int)]);
+            let header = "uint64_t sub_1000(uint32_t rdi) {";
+            let (shown, summary) = shown_as(header, &[("n", int.clone())], slots, body);
+            assert_eq!(shown[0], "double f(int n) {");
+            assert_eq!(shown.len(), body.len() + 2);
+            assert!(summary["partial"].is_null(), "{summary}");
+            shown[1..=body.len()].to_vec()
+        };
+        // The other variable of the declaration stays, before and behind.
+        for (declared, left) in [
+            ("    uint32_t local_14, local_18;", "    uint32_t sum;"),
+            ("    uint32_t local_18, local_14;", "    uint32_t sum;"),
+        ] {
+            let shown = one(&[
+                declared,
+                "    local_14 = rdi;",
+                "    local_18 = local_14 >> 1;",
+                "    if (local_14 > 5) local_14 = local_18;",
+                "    return sub_2000(&local_14, rsp - 0x14);",
+            ]);
+            assert_eq!(
+                shown,
+                [
+                    left,
+                    "",
+                    // The header says `int`, the code shifts without sign.
+                    "    sum = (uint32_t)n >> 1;",
+                    "    if ((uint32_t)n > 5) n = sum;",
+                    "    return sub_2000(&n, &n);",
+                ]
+            );
+        }
+
+        // Two variables wherever the text does not prove that it is one.
+        let copy = "    local_14 = rdi;";
+        let declared = "    uint32_t local_14;";
+        let two: [&[&str]; 7] = [
+            // Used before.
+            &[declared, "    sub_2000(local_14);", copy],
+            // The copy can be made again.
+            &[
+                declared,
+                "L1:",
+                copy,
+                "    local_14 = local_14 + 1;",
+                "    goto L1;",
+            ],
+            // Made on one path only.
+            &[
+                declared,
+                "    if (sub_3000()) {",
+                "        local_14 = rdi;",
+                "    }",
+            ],
+            // Not the whole value.
+            &[declared, "    local_14 = (uint8_t)rdi;"],
+            &[declared, "    local_14 = rdi + 1;"],
+            // Another name for a part of it.
+            &[declared, "    uint8_t local_12;", copy, "    local_12 = 0;"],
+            // The register is used once more.
+            &[declared, copy, "    sub_2000(rdi);"],
+        ];
+        for body in two {
+            let shown = one(body).join("\n");
+            assert!(shown.starts_with("    uint32_t n_2;"), "{shown}");
+            assert!(shown.contains(" n_2 = "), "{shown}");
+        }
+
+        // A pointer: the text has the members of the declared type.
+        let object = json!({"ptr": "struct Box", "size": 8});
+        let (shown, summary) = shown_as(
+            "uint64_t sub_1000(uint64_t rdi, uint32_t rsi) {",
+            &[("box", object.clone()), ("n", int.clone())],
+            json!([slot(-0x20, "box", &object), slot(-0x24, "n", &int)]),
+            &[
+                "    uint64_t local_20;",
+                "    uint32_t local_24;",
+                "    local_20 = rdi;",
+                "    local_24 = rsi;",
+                // The code has the result in xmm0.
+                "    return /*double*/ *(uint64_t*)(local_20 + 8);",
+            ],
+        );
+        assert_eq!(shown[0], "double f(struct Box *box, int n) {");
+        assert_eq!(shown[1..5], ["", "", "", ""]);
+        assert_eq!(names(&shown[5]), "    return zw_as_double(box->depth);");
+        assert!(summary["partial"].is_null(), "{summary}");
+        let row = json!({"shown": "", "was": "local_20 = rdi;", "kind": "home"});
+        let rows = summary["substitutions"].as_array().unwrap();
+        assert!(rows.contains(&row), "{summary}");
+    }
+
+    /// The header of another tool's prototype that does not show a
+    /// parameter: its slot is a variable of its own.
+    #[test]
+    fn a_slot_is_no_parameter_of_a_header_without_it() {
+        let texts = [
+            "uint64_t sub_1000(uint32_t rdi, uint64_t rdx) {",
+            "    uint32_t local_14;",
+            "    local_14 = rdi;",
+            "    return local_14 + rdx;",
+            "}",
+        ];
+        let show = |source: &str| {
+            let row = json!({
+                "name": "f", "source": source, "return": DOUBLE,
+                "params": [{"name": "n", "type": INT32, "location": null}],
+                "slots": [{"offset": -0x14, "name": "n", "type": INT32}],
+            });
+            shown_lines(&pdb_set("elf", "x86_64", row), &lexed_lines(&texts), true).0
+        };
+        let shown = show(store::IMPORTED);
+        assert_eq!(shown[0], "uint64_t f(uint32_t n, uint64_t rdx) {");
+        assert_eq!(shown[1..3], ["    uint32_t n_2;", "    n_2 = n;"]);
+        assert_eq!(shown[3], "    return n_2 + rdx;");
+        let shown = show(store::DEBUG_INFO);
+        assert_eq!(shown[0], "double f(int n) {");
+        assert_eq!(shown[1..3], ["", ""]);
+        assert_eq!(names(&shown[3]), "    return n + rdx;");
+    }
+
+    /// A file can say that thousands of slots have one name. The text is read
+    /// once for the parameter's own slot and once for the names it has, and
+    /// each number is looked at once.
+    #[test]
+    fn many_slots_with_one_name_are_looked_at_once() {
+        const COUNT: usize = 3000;
+        let slots: Vec<Value> = (1..=COUNT)
+            .map(|n| json!({"offset": n as i64 * -8, "name": "n", "type": INT32}))
+            .collect();
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+            "params": [{"name": "n", "type": INT32, "location": null}], "slots": slots,
+        });
+        let mut texts = vec!["uint64_t sub_1000(uint32_t rdi) {".to_owned()];
+        for n in 1..=COUNT {
+            texts.push(format!("    uint32_t local_{:x};", n * 8));
+            texts.push(format!("    local_{:x} = rdi;", n * 8));
+        }
+        // One of the new names is there already.
+        texts.extend(["    uint32_t n_7 = 0;".to_owned(), "}".to_owned()]);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let lines = lexed_lines(&texts);
+        let tokens = |lines: &[SourceLine]| -> usize { lines.iter().map(|l| l.tokens.len()).sum() };
+        let (all, body) = (tokens(&lines), tokens(&lines[1..]));
+        NAMES_PASSED.set(0);
+        let (shown, _) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+        let passed = NAMES_PASSED.get();
+        assert!(
+            passed <= all + body + COUNT + 1,
+            "{passed} for {all} tokens"
+        );
+        assert!(passed > COUNT, "{passed}");
+        assert_eq!(shown[1], "    uint32_t n_2;");
+        assert_eq!(names(&shown[2]), "    n_2 = n;");
+        assert_eq!(names(&shown[12]), "    n_8 = n;");
+        assert_eq!(
+            names(&shown[2 * COUNT]),
+            format!("    n_{} = n;", COUNT + 2)
+        );
+    }
+
+    /// Neither name is this program's own, so both stay, and the reply says
+    /// that they are two.
+    #[test]
+    fn a_parameter_called_like_a_function_the_text_calls_is_reported() {
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE,
+            "params": [{"name": "read", "type": INT64, "location": null}],
+        });
+        let called = |name: &str| {
+            json!({
+                "name": name, "source": store::DEBUG_INFO, "return": DOUBLE,
+                "params": [{"name": "n", "type": INT64, "location": null}],
+            })
+        };
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    return sub_2000(rdi);",
+            "}",
+        ]);
+        for (name, shared) in [("read", true), ("write", false)] {
+            let mut set = pdb_set("elf", "x86_64", row.clone());
+            let called = store::pack(called(name));
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(called));
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(names(&shown[1]), format!("    return {name}(read);"));
+            assert_eq!(summary["partial"] == true, shared, "{summary}");
+            let reason = partial_reason(&summary);
+            assert_eq!(reason.is_some(), shared, "{reason:?}");
+            if let Some(reason) = reason {
+                assert_eq!(
+                    reason,
+                    "`read` names both a variable of this function and a function it uses"
+                );
+            }
+        }
+    }
+
+    /// `if (f(n)) {` ends like a header, and is a call.
+    #[test]
+    fn a_call_of_itself_is_no_header() {
+        let set = signature_set("", "uint64_t f(uint64_t n)");
+        let lines = lexed_lines(&["    if (sub_1000(rdi)) {", "    }"]);
+        for whole in [false, true] {
+            let (shown, _) = shown_lines(&set, &lines, whole);
+            assert_eq!(shown[0], "    if (f(n)) {");
+        }
+    }
+
+    /// Only an argument of a call whose arguments are inferred is handed on.
+    #[test]
+    fn a_register_is_handed_on_only_as_an_inferred_argument() {
+        for (text, handed_on) in [
+            ("v1 = f(rsi) /* arguments inferred */;", true),
+            ("v1 = f(1, /*?*/ rsi, 2) /* arguments inferred */;", true),
+            ("v1 = f((uint32_t)rsi) /* arguments inferred */;", true),
+            ("v1 = f(g(\"),\"), rsi) /* arguments inferred */;", true),
+            ("v1 = f(rsi);", false),
+            ("v1 = f(rsi + 1) /* arguments inferred */;", false),
+            ("v1 = f(-rsi) /* arguments inferred */;", false),
+            ("v1 = f(g(rsi)) /* arguments inferred */;", false),
+            (
+                "v1 = f(g(1) /* arguments inferred */, rsi) /* arguments inferred */;",
+                true,
+            ),
+            (
+                "v1 = f(rsi, g(1) /* arguments inferred */) /* arguments inferred */;",
+                true,
+            ),
+            (
+                "v1 = f(g(1) /* arguments inferred */ + rsi) /* arguments inferred */;",
+                false,
+            ),
+            ("v1 = f((rsi)) /* arguments inferred */;", false),
+            ("v1 = f((int)(rsi)) /* arguments inferred */;", false),
+            ("v1 = f(rsi) /* arguments inferred */ /* open", true),
+            ("v1 = f(1) /* open, rsi) /* arguments inferred", false),
+            (")), rsi) /* arguments inferred */;", false),
+            ("v1 = rsi + f(1) /* arguments inferred */;", false),
+            ("*(uint64_t*)rsi = f(1) /* arguments inferred */;", false),
+        ] {
+            let start = text.find("rsi").unwrap();
+            assert_eq!(
+                whole_argument(text, &inferred_arguments(text), start, start + 3),
+                handed_on,
+                "{text}"
+            );
+        }
+    }
+
+    /// The prototype `params` (a type and the place the debug file states) of
+    /// a function whose code has the parameters `code` and adds them up: the
+    /// sum, and what the header does not say.
+    fn sum_of(
+        format: &str,
+        architecture: &str,
+        params: &[(&str, Value)],
+        code: &[&str],
+    ) -> (String, String) {
+        let params: Vec<Value> = params
+            .iter()
+            .enumerate()
+            .map(|(index, (ty, at))| json!({"name": format!("p{index}"), "type": ty, "location": at}))
+            .collect();
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": INT64, "params": params,
+        });
+        let declared: Vec<String> = code.iter().map(|name| format!("uint64_t {name}")).collect();
+        let lines = lexed_lines(&[
+            &format!("uint64_t sub_1000({}) {{", declared.join(", ")),
+            &format!("    return {};", code.join(" + ")),
+            "}",
+        ]);
+        let set = pdb_set(format, architecture, row);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        let names: Vec<&str> = shown[0].split("p0").collect();
+        assert_eq!(names.len(), 2, "{}", shown[0]);
+        let sum = shown[1]
+            .trim_start_matches("    return ")
+            .trim_end_matches(';');
+        let partial = &summary["signature"]["header_partial"];
+        (
+            self::names(sum),
+            partial.as_str().unwrap_or_default().to_owned(),
+        )
+    }
+
+    /// The seventh integer of a System V function, the ninth on AArch64 and
+    /// the fifth parameter on Windows come on the stack. 0.2.4 marks zlib's
+    /// `deflateInit2_` on x86-64 `complete` with `stack_8` for `version` and
+    /// `stack_10` for `stream_size`, which nothing declares.
+    #[test]
+    fn a_parameter_on_the_stack_has_its_name_in_the_text() {
+        const SYSV: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        const ARM64: [&str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
+        const WINDOWS: [&str; 4] = ["rcx", "rdx", "r8", "r9"];
+        let cfa = |offset: i64| json!({"base": "cfa", "offset": offset});
+        let none = || Value::Null;
+        let integers = |count: usize| vec![(INT64, none()); count];
+        let named = |count: usize| {
+            let names: Vec<String> = (0..count).map(|index| format!("p{index}")).collect();
+            names.join(" + ")
+        };
+        let code = |registers: &[&'static str], words: &[&'static str]| [registers, words].concat();
+        for (format, architecture, params, code, sum) in [
+            (
+                "elf",
+                "x86_64",
+                integers(8),
+                code(&SYSV, &["stack_8", "stack_10"]),
+                named(8),
+            ),
+            (
+                "elf",
+                "aarch64",
+                integers(10),
+                code(&ARM64, &["stack_0", "stack_8"]),
+                named(10),
+            ),
+            (
+                "pe",
+                "x86_64",
+                integers(6),
+                code(&WINDOWS, &["stack_28", "stack_30"]),
+                named(6),
+            ),
+            // A floating-point parameter takes a word only behind eight, and
+            // on Windows always.
+            (
+                "elf",
+                "x86_64",
+                [integers(6), vec![(DOUBLE, none())], integers(1)].concat(),
+                code(&SYSV, &["stack_8"]),
+                "p0 + p1 + p2 + p3 + p4 + p5 + p7".to_owned(),
+            ),
+            (
+                "pe",
+                "x86_64",
+                [integers(4), vec![(DOUBLE, none())], integers(1)].concat(),
+                code(&WINDOWS, &["stack_30"]),
+                "p0 + p1 + p2 + p3 + p5".to_owned(),
+            ),
+            // The debug file states the same places.
+            (
+                "elf",
+                "x86_64",
+                [integers(6), vec![(INT64, cfa(0)), (INT64, cfa(8))]].concat(),
+                code(&SYSV, &["stack_8", "stack_10"]),
+                named(8),
+            ),
+        ] {
+            let shown = sum_of(format, architecture, &params, &code);
+            assert_eq!(shown, (sum, String::new()), "{format} {architecture}");
+        }
+    }
+
+    /// What the header does not declare is said, and no name is a guess.
+    #[test]
+    fn a_stack_word_without_a_name_is_said() {
+        const SYSV: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let none = || Value::Null;
+        let integers = |count: usize| vec![(INT64, none()); count];
+        let nine = |ty| [vec![(DOUBLE, none()); 8], vec![(ty, none())]].concat();
+        // The ninth floating-point parameter is on the stack.
+        let floats = [integers(6), nine(DOUBLE), integers(1)].concat();
+        let mut code = SYSV.to_vec();
+        code.extend([
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        ]);
+        code.extend(["stack_8", "stack_10"]);
+        let (sum, partial) = sum_of("elf", "x86_64", &floats, &code);
+        // The others have a name, and the sum takes their bits.
+        let bits: String = (6..14).map(|n| format!(" + zw_bits64(p{n})")).collect();
+        let end = format!("+ p5{bits} + stack_8 + p15");
+        assert!(sum.ends_with(&end), "{sum}");
+        assert_eq!(
+            partial,
+            "the text uses stack_8, which the header does not declare: which parameter of the prototype each one is, is not known"
+        );
+        // Nobody knows where a class by value leaves the ones behind it.
+        let classes = [integers(5), vec![("struct Box", none())], integers(2)].concat();
+        let code = [&SYSV[..], &["stack_8", "stack_10"]].concat();
+        let (sum, partial) = sum_of("elf", "x86_64", &classes, &code);
+        assert!(sum.ends_with("p4 + r9 + stack_8 + stack_10"), "{sum}");
+        assert!(
+            partial.contains("uses r9, stack_8, stack_10, which"),
+            "{partial}"
+        );
+        // So does a `long double`, which 0.2.5 does not place.
+        let long = [vec![("base 16 float long double", none())], integers(7)].concat();
+        let (_, partial) = sum_of("elf", "x86_64", &long, &code);
+        assert!(partial.contains("is not known"), "{partial}");
+    }
+
+    /// A header with as many parameters as the code takes can still leave a
+    /// register of the text undeclared, on every architecture. 0.2.4 marks
+    /// `gzvprintf` of zlib on AArch64 `complete`, with `x2` for `va`.
+    #[test]
+    fn a_register_without_a_name_is_said_where_the_numbers_agree() {
+        let params = [(INT64, Value::Null), ("struct vec3", Value::Null)];
+        let (sum, partial) = sum_of("elf", "aarch64", &params, &["x0", "x1"]);
+        assert_eq!(sum, "p0 + x1");
+        assert_eq!(
+            partial,
+            "the text uses x1 for the address of p1, and the header does not declare the register"
+        );
+    }
+
+    /// `float _Complex` comes in a vector register, so the integer behind it
+    /// is the first one.
+    #[test]
+    fn a_complex_number_is_no_integer() {
+        const COMPLEX: &str = "base 8 other complex float";
+        let params = [(COMPLEX, Value::Null), (INT64, Value::Null)];
+        let (sum, _) = sum_of("elf", "x86_64", &params, &["xmm0", "rdi"]);
+        assert!(!sum.contains("p0"), "{sum}");
+    }
+
+    /// A line can hand on thousands of registers. It is read once for all of
+    /// them, not once for each.
+    #[test]
+    fn a_line_is_read_once_for_the_registers_it_hands_on() {
+        const COUNT: usize = 1000;
+        let calls = "f(rsi, rdx) /* arguments inferred */ + ".repeat(COUNT);
+        let body = format!("    return {calls}rdi;");
+        let lines = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+            &body,
+            "}",
+        ];
+        CALLS_READ.set(0);
+        let (shown, summary) = described("x86_64", &[("n", INT64)], &lines);
+        assert_eq!(CALLS_READ.get(), 1);
+        let marked = "f(/*?*/ rsi, /*?*/ rdx) /* arguments inferred */";
+        assert_eq!(shown[1].matches(marked).count(), COUNT);
+        assert!(partial_reason(&summary).is_some());
+    }
+
+    /// The header a named function keeps shows the declared type of a
+    /// parameter whose members the text names: with the guessed structure
+    /// beside them the text would contradict itself. A parameter without
+    /// such a use keeps its type.
+    #[test]
+    fn a_kept_header_has_the_types_whose_members_the_text_names() {
+        let set = signature_set(
+            "struct State { uint64_t top; uint64_t ci; }; struct Load { uint64_t size; uint32_t kind; };",
+            "void push(struct State *L, struct Load *from, struct State *other)",
+        );
+        let texts = [
+            "struct s_1000_1 {",
+            "    uint64_t field_0;",
+            "    uint64_t field_8;",
+            "};",
+            "uint64_t push(struct s_1000_1 *rdi, uint32_t *rsi, uint64_t *rdx, uint64_t rcx) {",
+            "    rdi->field_0 = rdi->field_8 + rcx;",
+            "    sub_1180(*(uint64_t*)rsi);",
+            "    sub_1180(rdx[1]);",
+            "    return rsi[2];",
+            "}",
+        ];
+        let mut lines = lexed_lines(&texts);
+        let name = texts[4].find("push").unwrap() as u32;
+        lines[4].tokens = vec![token(
+            name,
+            4,
+            TokenKind::Function,
+            Some(EntityRef::Address { address: 0x1000 }),
+        )];
+        for param in ["rdi", "rsi", "rdx", "rcx"] {
+            let start = texts[4].find(param).unwrap() as u32;
+            lines[4]
+                .tokens
+                .push(token(start, 3, TokenKind::Param, None));
+        }
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(
+            shown[4],
+            "uint64_t push(struct State *L, struct Load *from, uint64_t *other, uint64_t rcx) {"
+        );
+        assert_eq!(shown[5], "    L->top = L->ci + rcx;");
+        assert_eq!(shown[6], "    sub_1180(from->size);");
+        assert_eq!(shown[7], "    sub_1180(other[1]);");
+        assert_eq!(shown[8], "    return from->kind;");
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            reason.contains("only L, from have the declared type"),
+            "{reason}"
+        );
+        assert_eq!(summary["partial"], true);
+    }
+
+    const NODE: &str = "struct Node { int n; double d; struct Node *next; };";
+
+    /// Every value is the one the stored text states, whatever the declared
+    /// type makes of it in C, and on every page.
+    #[test]
+    fn a_declared_type_keeps_the_values_of_the_text() {
+        let prototype = "uint64_t f(int n, unsigned m, struct Node *p)";
+        let texts = [
+            "struct s_1000_1 {",
+            "    uint32_t field_0;",
+            "    uint8_t pad_4[4];",
+            "    uint64_t field_8;",
+            "    uint64_t field_10;",
+            "};",
+            "uint64_t sub_1000(uint32_t rdi, uint32_t rsi, struct s_1000_1 *rdx) {",
+            "    if (rdi < rsi) {",
+            "        return rdi >> 4;",
+            "    }",
+            "    if (rdx->field_0 > 7) {",
+            "        return rdx->field_8;",
+            "    }",
+            "    rdx->field_8 = 0;",
+            "    sub_1180(rdx->field_10 + 8);",
+            "    sub_1180(rdx->field_10 + 4);",
+            "    rdx->field_0 = rsi >> 1;",
+            "    return (int32_t)rdx->field_0;",
+            "}",
+        ];
+        let (shown, summary) =
+            shown_lines(&signature_set(NODE, prototype), &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[6..],
+            [
+                "uint64_t f(int n, unsigned int m, struct Node *p) {",
+                "    if ((uint32_t)n < m) {",
+                "        return (uint32_t)n >> 4;",
+                "    }",
+                "    if ((uint32_t)p->n > 7) {",
+                "        return *(uint64_t *)&p->d;",
+                "    }",
+                "    *(uint64_t *)&p->d = 0;",
+                "    sub_1180(&p->next->d);",
+                "    sub_1180((char*)p->next + 4);",
+                "    p->n = m >> 1;",
+                "    return (int32_t)p->n;",
+                "}",
+            ]
+        );
+        assert_eq!(partial_reason(&summary), None);
+        assert_pages_show_the_whole(NODE, prototype, &texts);
+    }
+
+    /// A structure is copied as one number of its size, an address in
+    /// arithmetic is a number, and a double leaves the function as it is.
+    #[test]
+    fn a_structure_an_address_and_a_double_keep_their_bytes() {
+        let types = "struct Pair { double a, b; }; struct Two { struct Pair x, y; };";
+        let texts = [
+            "/*double*/ uint64_t sub_1000(uint64_t rdi) {",
+            "    uint128_t v1 = *(uint128_t*)(rdi + 0x10);",
+            "    *(uint128_t*)rdi = 0;",
+            "    if (((rdi + 0x40 - (rdi + 8)) & 4) == 0) {",
+            "        sub_1180((rdi + 8) & 0xfff0);",
+            "    }",
+            "    return /*double*/ *(uint64_t*)(rdi + 8);",
+            "}",
+        ];
+        let prototype = "double f(struct Two *p)";
+        let set = signature_set(types, prototype);
+        let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(
+            shown,
+            [
+                "double f(struct Two *p) {",
+                "    uint128_t v1 = *(uint128_t *)&p->y;",
+                "    *(uint128_t *)&p->x = 0;",
+                "    if ((((uint64_t)p + 0x40 - ((uint64_t)p + 8)) & 4) == 0) {",
+                "        sub_1180(((uint64_t)p + 8) & 0xfff0);",
+                "    }",
+                "    return /*double*/ p->x.b;",
+                "}",
+            ]
+        );
+        assert_eq!(partial_reason(&summary), None);
+        assert_pages_show_the_whole(types, prototype, &texts);
+    }
+
+    /// The text returns the low part of a floating-point register as a whole
+    /// number, which a declared `float` or `double` would convert.
+    #[test]
+    fn a_declared_floating_point_result_keeps_its_bits() {
+        let types = "struct rec { double d; int n; };";
+        let body = |header: &str, value: &str| {
+            [
+                format!("{header} sub_1000(uint64_t rdi) {{"),
+                "    uint64_t v1 = sub_1180(rdi);".to_owned(),
+                "    if (v1 == 0) return /*xmm0*/ 0;".to_owned(),
+                format!("    return {value};"),
+                "}".to_owned(),
+            ]
+        };
+        for (header, value, prototype, expected) in [
+            (
+                "/*float*/ uint32_t",
+                "/*float*/ *(uint32_t*)(rdi + 8)",
+                "float f(struct rec *p)",
+                "    return zw_as_float((uint32_t)p->n);",
+            ),
+            (
+                "/*double*/ uint64_t",
+                "/*double*/ v1",
+                "double f(struct rec *p)",
+                "    return zw_as_double(v1);",
+            ),
+            (
+                "/*double*/ uint64_t",
+                "/*double*/ *(uint64_t*)rdi",
+                "double f(struct rec *p)",
+                "    return /*double*/ p->d;",
+            ),
+        ] {
+            let set = signature_set(types, prototype);
+            let texts = body(header, value);
+            let texts = texts.each_ref().map(String::as_str);
+            let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+            assert_eq!(shown[0], format!("{prototype} {{"));
+            assert_eq!(shown[2], "    if (v1 == 0) return /*xmm0*/ 0;");
+            assert_eq!(shown[3], expected, "{summary}");
+            assert_eq!(partial_reason(&summary), None);
+            assert_pages_show_the_whole(types, prototype, &texts);
+        }
+        // What the text returns is in `rax`, the result in `xmm0`.
+        let set = signature_set(types, "double f(struct rec *p)");
+        let texts = body("uint64_t", "v1");
+        let texts = texts.each_ref().map(String::as_str);
+        let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(shown[3], "    return v1;");
+        assert!(summary["partial"].as_bool().unwrap(), "{summary}");
+        let reason = partial_reason(&summary).unwrap();
+        assert!(reason.contains("not known to hold it"), "{reason}");
+    }
+
+    /// `ptr 8 T` for a pointer, which the store writes as an object.
+    fn stored_type(text: &str) -> Value {
+        match text.strip_prefix("ptr 8 ") {
+            Some(to) => json!({"ptr": stored_type(to), "size": 8}),
+            None => json!(text),
+        }
+    }
+
+    const HERMITE: [(&str, &str); 3] = [
+        ("nmax", "base 4 signed int"),
+        ("x", DOUBLE),
+        ("result_array", "ptr 8 base 8 float double"),
+    ];
+
+    /// The parameters of each kind are counted apart. The number is shown
+    /// where the text copies it, and its bits where it works with them.
+    #[test]
+    fn a_floating_point_parameter_has_the_name_of_its_kind() {
+        let texts = [
+            "/*double*/ uint64_t sub_1000(uint32_t rdi, uint64_t *rsi, uint128_t xmm0) {",
+            "    rsi[1] = (uint64_t)xmm0;",
+            "    uint128_t v1 = xmm0 & v2;",
+            "    if (rdi == 0) return /*double*/ (uint64_t)xmm0;",
+            "    return sub_2000(rdi, rsi, /*double*/ (uint64_t)xmm0) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, summary) = described("x86_64", &HERMITE, &texts);
+        let shown: Vec<String> = shown.iter().map(|line| names(line)).collect();
+        assert_eq!(
+            shown,
+            [
+                "double f(int nmax, double x, double *result_array) {",
+                "    result_array[1] = x;",
+                "    uint128_t v1 = zw_bits64(x) & v2;",
+                "    if (nmax == 0) return /*double*/ x;",
+                "    return sub_2000(nmax, result_array, /*double*/ x) /* arguments inferred */;",
+                "}",
+            ],
+            "{summary}"
+        );
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// `sub_1000(rdi, xmm0, rsi)` calls `sub_2000`, which `callee` describes.
+    fn calls_declared(texts: &[&str], callee: Value) -> (Vec<String>, Value) {
+        let same = |ty: &str| json!({"qual": stored_type(ty), "const": true});
+        let params = HERMITE.map(|(name, ty)| json!({"name": name, "type": same(ty)}));
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": INT32, "params": params,
+        });
+        let mut set = pdb_set("elf", "x86_64", row);
+        let file = set.prefixed(store::DEBUG_FILE, "").next().unwrap().0[..16].to_owned();
+        let mut callee = callee;
+        callee["debug_file"] = json!(file);
+        set.insert_for_tests(store::SIGNATURE, "0x2000", entry(store::pack(callee)));
+        let (shown, summary) = shown_lines(&set, &lexed_lines(texts), true);
+        (shown.iter().map(|line| names(line)).collect(), summary)
+    }
+
+    fn callee() -> Value {
+        let at = |register: &str| json!({"entry_register": register});
+        json!({
+            "name": "g", "source": store::DEBUG_INFO, "return": INT32,
+            "params": [
+                {"name": "nmax", "type": INT32, "location": at("rdi")},
+                {"name": "x", "type": DOUBLE, "location": at("xmm0")},
+                {"name": "result", "type": stored_type(HERMITE[2].1), "location": at("rsi")},
+            ],
+        })
+    }
+
+    /// The code writes one byte of the register and passes all of it on:
+    /// what the called function declares says how much of it counts.
+    #[test]
+    fn a_narrow_parameter_stays_one_where_the_rest_is_not_used() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t *rsi, uint128_t xmm0) {",
+            "    return sub_2000((rdi & 0xffffffffffffff00) | 1, rsi, /*double*/ (uint64_t)xmm0) /* arguments inferred */;",
+            "}",
+        ];
+        for (ty, header) in [
+            ("base 1 bool _Bool", "const int nmax"),
+            (INT32, "const int nmax"),
+            (INT64, "uint64_t nmax"),
+        ] {
+            let mut callee = callee();
+            callee["params"][0]["type"] = json!(ty);
+            let (shown, summary) = calls_declared(&texts, callee);
+            let header = format!("int f({header}, const double x, double *const result_array) {{");
+            assert_eq!(shown[0], header, "{ty}: {summary}");
+            assert_eq!(summary["partial"].is_null(), ty != INT64, "{summary}");
+        }
+        // Nobody says what the called function takes.
+        let texts = texts.map(|line| line.replace("sub_2000", "sub_3000"));
+        let (shown, summary) = calls_declared(&texts.each_ref().map(String::as_str), callee());
+        let header = "int f(const int nmax, const double x, double *const result_array) {";
+        assert_eq!(shown[0], header, "{summary}");
+
+        // The declared result cuts the rest off as well.
+        for (result, header) in [
+            (
+                "base 2 unsigned unsigned short",
+                "unsigned short f(unsigned short c) {",
+            ),
+            (INT32, "int f(uint64_t c) {"),
+        ] {
+            for statement in [
+                "return (*(uint32_t*)0x5000 << 8) | rdi;",
+                "return rdi | (*(uint32_t*)0x5000 << 8);",
+                "if (*(uint32_t*)0x5004 != 0) return (*(uint32_t*)0x5000 << 8) | rdi;",
+            ] {
+                let row = json!({
+                    "name": "f", "source": store::DEBUG_INFO, "return": result,
+                    "params": [{"name": "c", "type": "base 2 unsigned unsigned short"}],
+                });
+                let texts = [
+                    "uint64_t sub_1000(uint64_t rdi) {",
+                    &format!("    {statement}"),
+                    "}",
+                ];
+                let (shown, summary) =
+                    shown_lines(&pdb_set("elf", "x86_64", row), &lexed_lines(&texts), true);
+                assert_eq!(shown[0], header, "{statement}: {summary}");
+            }
+        }
+    }
+
+    const PASSED: [&str; 3] = [
+        "uint64_t sub_1000(uint32_t rdi, uint64_t *rsi, /*?*/ uint64_t rdx, uint128_t xmm0) {",
+        "    return sub_2000(rdi, rsi, /*?*/ rdx, /*double*/ (uint64_t)xmm0) /* arguments inferred */;",
+        "}",
+    ];
+
+    /// The register behind the parameters is what an earlier caller left
+    /// there: the prototype of the called function ends the list.
+    #[test]
+    fn a_call_passes_what_the_declaration_of_its_function_takes() {
+        let (shown, summary) = calls_declared(&PASSED, callee());
+        assert_eq!(
+            shown,
+            [
+                "int f(const int nmax, const double x, double *const result_array) {",
+                "    return g(nmax, /*double*/ x, result_array);",
+                "}",
+            ],
+            "{summary}"
+        );
+        assert!(summary["partial"].is_null(), "{summary}");
+
+        // The text has the number behind the integers, as this declaration.
+        let mut row = callee();
+        row["params"].as_array_mut().unwrap().swap(1, 2);
+        let (shown, summary) = calls_declared(&PASSED, row);
+        assert_eq!(
+            shown[1], "    return g(nmax, result_array, /*double*/ x);",
+            "{summary}"
+        );
+
+        // A header without the register, and a call for its effect alone.
+        let texts = [
+            "uint64_t sub_1000(uint32_t rdi, uint64_t *rsi) {",
+            "    sub_2000(5, rsi, (uint64_t)rdi + 1, /*?*/ rcx, 7) /* arguments inferred */;",
+            "    return sub_3000(rdi, /*?*/ rcx) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, summary) = calls_declared(&texts, callee());
+        assert_eq!(shown[1], "    g(5, result_array) /* arguments inferred */;");
+        assert_eq!(
+            shown[2], "    return sub_3000(nmax, /*?*/ rcx) /* arguments inferred */;",
+            "{summary}"
+        );
+    }
+
+    /// The registers do not say how the integers and the numbers follow each
+    /// other. The declaration does, by the rules of each convention.
+    #[test]
+    fn a_call_has_its_arguments_in_the_declared_order() {
+        const FLOAT: &str = "base 4 float float";
+        let mixed = &[INT32, DOUBLE, INT32][..];
+        let (list, declared) = (
+            "v11, v12, /*double*/ v13",
+            "sub_2000(v11, /*double*/ v13, v12);",
+        );
+        let same = |list: &str| format!("sub_2000({list}) /* arguments inferred */;");
+        for (format, machine, float_abi, params, list, expected) in [
+            ("elf", "x86_64", "", mixed, list, declared.to_owned()),
+            ("macho", "x86_64", "", mixed, list, declared.to_owned()),
+            ("elf", "aarch64", "", mixed, list, declared.to_owned()),
+            ("macho", "aarch64", "", mixed, list, declared.to_owned()),
+            ("pe", "aarch64", "", mixed, list, declared.to_owned()),
+            // The place alone says which one it is: nothing moves.
+            (
+                "pe",
+                "x86_64",
+                "",
+                mixed,
+                "v11, /*double*/ v13, v12",
+                declared.to_owned(),
+            ),
+            // The last `float` is in the half of d0 the first one left free.
+            (
+                "elf",
+                "arm",
+                "hard",
+                &[FLOAT, INT32, DOUBLE, FLOAT][..],
+                "v11, /*float*/ v12, /*float*/ v13, /*double*/ v14",
+                "sub_2000(/*float*/ v12, v11, /*double*/ v14, /*float*/ v13);".to_owned(),
+            ),
+            // `gsl_interp_eval`: all four registers of the integers, and nothing
+            // on the stack.
+            (
+                "elf",
+                "arm",
+                "hard",
+                &[INT32, INT32, INT32, DOUBLE, INT32][..],
+                "v11, v12, v13, v14, /*double*/ v16",
+                "sub_2000(v11, v12, v13, /*double*/ v16, v14);".to_owned(),
+            ),
+            // Two words for the `double`.
+            (
+                "elf",
+                "arm",
+                "soft",
+                &[DOUBLE, INT32][..],
+                "v11, v12, v13",
+                same("v11, v12, v13"),
+            ),
+            // All on the stack.
+            (
+                "elf",
+                "i386",
+                "",
+                &[DOUBLE, INT32][..],
+                "v11, v12, v13",
+                same("v11, v12, v13"),
+            ),
+        ] {
+            let row = |name: &str, params: &[&str]| {
+                let params = params.iter().enumerate().map(|(index, ty)| {
+                    let name = ["a", "b", "c", "d", "e"][index];
+                    json!({"name": name, "type": ty, "location": null})
+                });
+                json!({
+                    "name": name, "source": store::DECLARED, "return": INT32,
+                    "params": params.collect::<Vec<_>>(), "described": true,
+                })
+            };
+            // A new one for each way to ask: what a set has read, it keeps.
+            let set = || {
+                let mut set = pdb_set(format, machine, row("f", &[]));
+                let config = set.get(store::CONFIG, store::CONFIG_KEY).unwrap();
+                let mut config = config.value.clone();
+                config[store::FLOAT_ABI] = json!(float_abi);
+                set.insert_for_tests(store::CONFIG, store::CONFIG_KEY, entry(config));
+                let callee = entry(store::pack(row("g", params)));
+                set.insert_for_tests(store::SIGNATURE, "0x2000", callee);
+                set
+            };
+            let call = format!("    v15 = {}", same(list));
+            let lines = lexed_lines(&["uint32_t sub_1000() {", &call, "    return 0;", "}"]);
+            let (shown, summary) = shown_lines(&set(), &lines, true);
+            let expected = format!("    v15 = {}", expected.replace("sub_2000", "g"));
+            assert_eq!(shown[1], expected, "{format} {machine} {summary}");
+            for size in 1..4 {
+                let (paged, _) = paged_lines(&set(), &lines, size, size == 2);
+                assert_eq!(paged, shown, "{format} {machine}, {size} lines");
+            }
+        }
+    }
+
+    /// `gsl_sf_bessel_I1_scaled_e(&local_28)` where the declaration has a
+    /// `double` as well: the text leaves out what the call passes.
+    #[test]
+    fn a_call_that_shows_less_than_its_function_takes_is_partial() {
+        let texts = [
+            "uint64_t sub_1000(uint32_t rdi, uint64_t *rsi) {",
+            "    sub_2000(rdi, rsi) /* arguments inferred */;",
+            "    sub_2000(5) /* arguments inferred */;",
+            "    return sub_2000(5, rsi, /*double*/ v1) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, summary) = calls_declared(&texts, callee());
+        assert_eq!(
+            shown[1..3],
+            [
+                "    g(nmax, result_array) /* arguments inferred */;",
+                "    g(5) /* arguments inferred */;",
+            ]
+        );
+        assert_eq!(summary["partial"], true);
+        assert_eq!(summary["calls_short"]["count"], 2);
+        assert_eq!(summary["calls_short"]["functions"], json!(["g"]));
+        let reason = partial_reason(&summary).unwrap();
+        assert_eq!(reason, format!("{CALLS_SHORT} (first: g)"));
+
+        let texts = [texts[0], texts[3], texts[4]];
+        let (_, summary) = calls_declared(&texts, callee());
+        assert!(summary["calls_short"].is_null(), "{summary}");
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// The decorated name of a C++ function has the types of its parameters.
+    /// Two functions with other parameters that the linker folded into one
+    /// have no prototype, and neither has a C name.
+    #[test]
+    fn a_decorated_name_states_what_a_call_passes() {
+        let row = |name: &str, count: usize, decorated: bool| {
+            let params = vec![("", json!(null)); count];
+            let mut row = pdb_row(name, &format!("?{name}@@YA"), INT64, &params);
+            row["public"] = json!(true);
+            if decorated {
+                row["prototype"] = json!(store::PROTOTYPE_DECORATED_NAME);
+            }
+            row
+        };
+        let shown = |callee: Value| {
+            let mut set = pdb_set("pe", "x86_64", row("f", 2, true));
+            let file = set.prefixed(store::DEBUG_FILE, "").next().unwrap().0[..16].to_owned();
+            let mut callee = callee;
+            callee["debug_file"] = json!(file);
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(store::pack(callee)));
+            let lines = lexed_lines(&[
+                "uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+                "    return sub_2000(rcx, rdx, v1) /* arguments inferred */;",
+                "}",
+            ]);
+            shown_lines(&set, &lines, true)
+        };
+        let (lines, summary) = shown(row("g", 2, true));
+        assert_eq!(names(&lines[1]), "    return g(rcx, rdx);", "{summary}");
+        assert!(summary["partial"].is_null(), "{summary}");
+        let (lines, _) = shown(row("g", 2, false));
+        let kept = "    return g(rcx, rdx, v1) /* arguments inferred */;";
+        assert_eq!(names(&lines[1]), kept);
+        // `struct DName UnDecorator::getScope(void)` gets the address of its
+        // result in rcx.
+        let mut class = row("g", 0, true);
+        class["return"] = json!("struct DName");
+        let (lines, _) = shown(class);
+        assert_eq!(names(&lines[1]), kept);
+        // The text passes three of four.
+        let (lines, summary) = shown(row("g", 4, true));
+        assert_eq!(names(&lines[1]), kept);
+        assert_eq!(
+            summary["calls_short"]["functions"],
+            json!(["g"]),
+            "{summary}"
+        );
+        assert_eq!(summary["partial"], true);
+    }
+
+    /// The declaration has another order than the registers. What the function
+    /// does not take stands behind, and the remark stays.
+    #[test]
+    fn an_argument_too_many_stands_behind_the_declared_ones() {
+        let texts = [
+            "uint64_t sub_1000(uint32_t rdi, uint64_t *rsi) {",
+            "    return sub_2000(rdi, rsi, sub_4000(), /*double*/ v1) /* arguments inferred */;",
+            "}",
+        ];
+        let (shown, summary) = calls_declared(&texts, callee());
+        assert_eq!(
+            shown[1],
+            "    return g(nmax, /*double*/ v1, result_array, /*?*/ sub_4000()) /* arguments inferred */;",
+            "{summary}"
+        );
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// `gsl_interp2d_eval_e`: one of the parameters comes on the stack, so the
+    /// list cannot be written in the declared order. A structure hides the
+    /// places, too.
+    #[test]
+    fn a_call_that_keeps_the_order_of_the_registers_is_partial() {
+        const TWO: &str = "struct two { double re; double im; }; struct one { int a; };";
+        let shown = |abi: &Abi, machine: &str, prototype: &str, list: &str| {
+            let mut set = elf_signature_set(abi.clone(), machine, TWO, "int f(int a)");
+            let resolver = store::SetResolver::new(&set);
+            let (name, sig) = c::parse_prototype(prototype, abi, &resolver).unwrap();
+            let value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(value));
+            let call = format!("    sub_2000({list}) /* arguments inferred */;");
+            let lines = lexed_lines(&["uint32_t sub_1000() {", &call, "    return 0;", "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[1], call.replace("sub_2000", "g"), "{summary}");
+            summary
+        };
+        let sysv =
+            |prototype: &str, list: &str| shown(&Abi::SYSV_X86_64, "x86_64", prototype, list);
+        const STACK: &str = "v1, v2, v3, v4, v5, v6, /*double*/ v7, /*?*/ v8";
+        for (prototype, list) in [
+            (
+                "int g(int a, double x, int b, int c, int d, int e, int h, int i)",
+                STACK,
+            ),
+            // The seventh integer comes behind the number.
+            (
+                "int g(int a, int b, int c, int d, int e, int h, int i, double x)",
+                STACK,
+            ),
+            (
+                "int g(struct two z, int a)",
+                "v1, /*double*/ v2, /*double*/ v3",
+            ),
+        ] {
+            let summary = sysv(prototype, list);
+            assert_eq!(summary["partial"], true, "{prototype}: {summary}");
+            assert_eq!(summary["calls_unordered"]["count"], 1, "{summary}");
+            let functions = &summary["calls_unordered"]["functions"];
+            assert_eq!(*functions, json!(["g"]), "{summary}");
+            let reason = partial_reason(&summary).unwrap();
+            assert_eq!(reason, format!("{CALLS_UNORDERED} (first: g)"));
+        }
+        for (prototype, list) in [
+            // The list has the declared order.
+            (
+                "int g(int a, int b, int c, int d, int e, int h, double x, int i)",
+                STACK,
+            ),
+            (
+                "int g(int a, struct two z)",
+                "v1, /*double*/ v2, /*double*/ v3",
+            ),
+            // What the text does not know, it says itself.
+            (
+                "int g(struct two z, int a)",
+                "?, /*double*/ v2, /*double*/ v3",
+            ),
+            // Not known what comes first.
+            (
+                "int g(struct one s, double x, int a)",
+                "v1, v2, /*double*/ v3",
+            ),
+        ] {
+            let summary = sysv(prototype, list);
+            assert!(summary["partial"].is_null(), "{prototype}: {summary}");
+        }
+        // The place decides on Windows.
+        let summary = shown(
+            &Abi::WIN64,
+            "x86_64",
+            "int g(double x, int a, int b, int c, int d)",
+            "/*double*/ v1, v2, v3, v4",
+        );
+        assert!(summary["calls_unordered"].is_null(), "{summary}");
+    }
+
+    /// The function whose code never reads the register is passed nothing the
+    /// text leaves out.
+    #[test]
+    fn a_call_that_leaves_out_what_the_code_does_not_read_is_whole() {
+        use crate::strings::fixtures;
+
+        let root = fixtures::Scratch::new("called-code");
+        let mut text = [0xcc; 0x40];
+        // Two functions: `lea eax, [rcx + 1]` and `lea eax, [rcx + rdx]`.
+        text[0x20..0x24].copy_from_slice(&[0x8d, 0x41, 0x01, 0xc3]);
+        text[0x30..0x34].copy_from_slice(&[0x8d, 0x04, 0x11, 0xc3]);
+        let path = fixtures::write(&root.0, &fixtures::pe64_sections(&text, &[0; 16]));
+        let snapshot = crate::store::snapshot_input(&path, &root.0, 4096).unwrap();
+
+        let row = |name: &str| {
+            let at = |register: &str| json!({"entry_register": register});
+            json!({
+                "name": name, "source": store::DEBUG_INFO, "return": INT32,
+                "params": [
+                    {"name": "a", "type": INT32, "location": at("rcx")},
+                    {"name": "b", "type": INT32, "location": at("rdx")},
+                ],
+            })
+        };
+        let mut set = pdb_set("pe", "x86_64", row("f"));
+        let file = set.prefixed(store::DEBUG_FILE, "").next().unwrap().0[..16].to_owned();
+        for (name, address) in [("unread", "0x140001020"), ("read", "0x140001030")] {
+            let mut row = row(name);
+            row["debug_file"] = json!(file);
+            set.insert_for_tests(store::SIGNATURE, address, entry(store::pack(row)));
+        }
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t rcx, uint32_t rdx) {",
+            "    sub_140001020(rcx) /* arguments inferred */;",
+            "    return sub_140001030(rdx) /* arguments inferred */;",
+            "}",
+        ]);
+        let artifact = "b".repeat(64);
+        let functions = |id: &str| {
+            let view = PinnedTypes {
+                set: &set,
+                entry: 0x1000,
+                pins: (&artifact).into(),
+                native_arm_names: false,
+                code: Some((&root.0, id)),
+            };
+            view.apply(&lines, true).unwrap().summary["calls_short"].clone()
+        };
+        // Without the binary nothing is known, and that is not kept.
+        assert_eq!(functions("nothing")["count"], 2);
+        let short = functions(&snapshot.binary_id);
+        assert_eq!(short["count"], 1, "{short}");
+        assert_eq!(short["functions"], json!(["read"]));
+    }
+
+    /// Of 32-bit ARM code: what is behind the last word of the parameters,
+    /// and only where no parameter can reach the stack.
+    #[test]
+    fn a_call_of_arm_code_passes_what_is_declared() {
+        let texts = [
+            "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r1) {",
+            "    sub_2000(arm_r1, 5, 6, arm_r0) /* arguments inferred */;",
+            "    return arm_r0;",
+            "}",
+        ];
+        const ALL: &str = "g(b, 5, 6, a) /* arguments inferred */";
+        for (params, expected) in [
+            (vec![], "g()"),
+            (vec![INT32], "g(b)"),
+            (vec![INT32; 3], "g(b, 5, 6)"),
+            // It has the last two registers.
+            (vec![INT32, INT64], ALL),
+            // Where a `double` is depends on the file.
+            (vec![DOUBLE], ALL),
+        ] {
+            let row = |name: &str, params: &[&str]| {
+                let params = params.iter().enumerate().map(|(index, ty)| {
+                    let at = json!({"entry_register": format!("r{index}")});
+                    let name = ["a", "b", "c"][index];
+                    json!({"name": name, "type": ty, "location": at})
+                });
+                json!({
+                    "name": name, "source": store::DEBUG_INFO, "return": INT32,
+                    "params": params.collect::<Vec<_>>(), "described": true,
+                })
+            };
+            let mut set = pdb_set("elf", "arm", row("f", &[INT32, INT32]));
+            let file = set.prefixed(store::DEBUG_FILE, "").next().unwrap().0[..16].to_owned();
+            let mut callee = row("g", &params);
+            if expected == ALL {
+                // Somebody who declares a function names no registers.
+                callee["source"] = json!(store::DECLARED);
+                for param in callee["params"].as_array_mut().unwrap() {
+                    param["location"] = json!(null);
+                }
+            }
+            callee["debug_file"] = json!(file);
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(store::pack(callee)));
+            let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+            // `(uint32_t)b`: what the text passes, for the declared `int`.
+            assert_eq!(names(&shown[1]), format!("    {expected};"), "{summary}");
+        }
+    }
+
+    /// An argument of eight bytes behind one word is in R2 and R3. A list that
+    /// leaves R1 out has a sign at its comma; one without it ends at R2.
+    #[test]
+    fn three_words_are_a_whole_list_where_the_second_register_is_empty() {
+        const PAIR: &str = "int g(int a, long long b)";
+        const THREE: &str = "int g(int a, int b, long long c)";
+        const STACK: &str = "int g(int a, int b, int c, long long d)";
+        let cases = [
+            (PAIR, "7, v1, v2", true, "7, v1, v2", false),
+            (PAIR, "7, v1, v2", false, "7, v2", true),
+            (PAIR, "7, v9, v1, v2", false, "7, v1, v2", false),
+            (PAIR, "7, /*?*/ v9, v1, v2", false, "7, v1, v2", false),
+            (PAIR, "7, /*?*/ v9, v1", false, "7, v1", true),
+            (THREE, "7, v1, v2", true, "7, v1, v2", true),
+            (THREE, "7, v1, v2", false, "7, v1, v2", true),
+            (THREE, "7, v9, v1, v2", false, "7, v9, v1, v2", false),
+            // Not each argument has a register: nothing is counted.
+            (STACK, "7, v1, v2", true, "7, v1, v2", false),
+            (STACK, "7, v1, v2", false, "7, v1, v2", false),
+        ];
+        // An old file may pass the argument in R1 and R2: nothing goes there.
+        let old = [
+            (PAIR, "7, v1, v2", true, "7, v1, v2", false),
+            (PAIR, "7, v1, v2", false, "7, v1, v2", true),
+            (PAIR, "7, v9, v1, v2", false, "7, v9, v1, v2", false),
+        ];
+        let cases = ["hard", "soft"].map(|file| cases.map(|case| (file, case)));
+        let cases = cases
+            .into_iter()
+            .flatten()
+            .chain(old.map(|case| ("", case)));
+        for (file, (prototype, list, second_out, wanted, short)) in cases {
+            let mut set = arm_set_with(file, "int f(int a)");
+            let resolver = store::SetResolver::new(&set);
+            let (name, sig) = c::parse_prototype(prototype, &Abi::AAPCS32, &resolver).unwrap();
+            let value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(value));
+            let call = |list: &str| format!("({list}) /* arguments inferred */;");
+            let text = format!("    sub_2000{}", call(list));
+            let mut lines = lexed_lines(&["uint32_t sub_1000(uint32_t arm_r0) {", &text, "}"]);
+            if second_out {
+                let name = lines[1].tokens[0].clone();
+                lines[1].tokens.push(Token {
+                    start: text.find(',').unwrap() as u32,
+                    len: 1,
+                    kind: TokenKind::Punct,
+                    entity: Some(EntityRef::Value { id: 7 }),
+                    ..name
+                });
+            }
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            let case = format!("{file} {prototype} ({list}) {second_out}: {summary}");
+            assert!(shown[1].ends_with(&call(wanted)), "{case}: {}", shown[1]);
+            assert_eq!(!summary["calls_short"].is_null(), short, "{case}");
+        }
+    }
+
+    /// Four registers of integers and no number: what stands behind them goes,
+    /// unless the rest of a structure can be on the stack.
+    #[test]
+    fn a_full_list_of_arm_code_ends_where_nothing_is_split() {
+        const TWO: &str = "struct two { int a; int b; };";
+        let call = |behind: &str| {
+            format!("    sub_2000(arm_r0, 5, 6, 7{behind}) /* arguments inferred */;")
+        };
+        for (prototype, gone) in [
+            ("int g(int a, int b, struct two c)", true),
+            ("int g(int a, int b, int c, struct two d)", false),
+        ] {
+            let mut set = elf_signature_set(Abi::AAPCS32, "arm", TWO, "int f(int a)");
+            let resolver = store::SetResolver::new(&set);
+            let (name, sig) = c::parse_prototype(prototype, &Abi::AAPCS32, &resolver).unwrap();
+            let value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            set.insert_for_tests(store::SIGNATURE, "0x2000", entry(value));
+            let shown = |behind: &str| {
+                let call = call(behind);
+                let texts = ["uint32_t sub_1000(uint32_t arm_r0) {", &call, "}"];
+                shown_lines(&set, &lexed_lines(&texts), true).0.remove(1)
+            };
+            let (with, without) = (shown(", /*double*/ v1"), shown(""));
+            assert_eq!(with == without, gone, "{prototype}: {with}");
+        }
+    }
+
+    /// `double gsl_rng_uniform(const gsl_rng *r)`: the text without types
+    /// says that the function behind the pointer returns a whole number.
+    #[test]
+    fn a_tail_call_through_a_pointer_returns_the_declared_number() {
+        for note in ["", "/*double*/ "] {
+            let call = |result: &str, state: &str| {
+                format!(
+                    "    return {note}((({result} (*)())*(uint64_t*)({state} + 0x30))({state})); /* tail call */"
+                )
+            };
+            let text = call("uint64_t", "rdi");
+            let texts = ["uint64_t sub_1000(uint64_t rdi) {", &text, "}"];
+            let (shown, summary) = described("x86_64", &[("state", INT64)], &texts);
+            assert_eq!(names(&shown[1]), call("double", "state"));
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+    }
+
+    /// Nothing is taken away where the prototype does not say what the code
+    /// of the function takes.
+    #[test]
+    fn a_call_keeps_its_arguments_without_a_certain_declaration() {
+        let changed = |change: &dyn Fn(&mut Value)| {
+            let mut row = callee();
+            change(&mut row);
+            row
+        };
+        for (what, row) in [
+            ("variadic", changed(&|row| row["variadic"] = json!(true))),
+            (
+                "reordered",
+                changed(&|row| row[store::REORDERED] = json!(true)),
+            ),
+            (
+                "nocall",
+                changed(&|row| row["calling_convention"] = json!("nocall")),
+            ),
+            ("rust", changed(&|row| row["language"] = json!("rust"))),
+            ("go", changed(&|row| row["language"] = json!(store::GO))),
+            ("forced", changed(&|row| row["forced"] = json!(true))),
+            (
+                "imported",
+                changed(&|row| row["source"] = json!(store::IMPORTED)),
+            ),
+            (
+                "not passed",
+                changed(&|row| row["params"][0]["location"] = json!({"complex": NOT_PASSED})),
+            ),
+            (
+                "another register",
+                changed(&|row| {
+                    row["params"][2]["location"] = json!({"entry_register": "rdx"});
+                }),
+            ),
+            (
+                "no symbol and no place",
+                changed(&|row| row["params"][2]["location"] = json!(null)),
+            ),
+            (
+                "a structure in registers",
+                changed(&|row| row["params"][0]["type"] = json!("struct pair")),
+            ),
+        ] {
+            let (shown, summary) = calls_declared(&PASSED, row);
+            assert!(shown[1].contains("/*?*/ rdx"), "{what}: {}", shown[1]);
+            assert_eq!(summary["partial"], true, "{what}: {summary}");
+        }
+        // A structure whose size nobody knows may be returned in memory, and
+        // its address then takes the first register. That one is stated for a
+        // parameter here.
+        let row = changed(&|row| row["return"] = json!("struct unknown"));
+        let (shown, summary) = calls_declared(&PASSED, row);
+        assert_eq!(
+            shown[1], "    return g(nmax, /*double*/ x, result_array);",
+            "{summary}"
+        );
+        // Counted, the registers do not say whether it is there.
+        for (result, settled) in [("struct unknown", false), (INT32, true)] {
+            let row = changed(&|row| {
+                row["return"] = json!(result);
+                row["linkage_name"] = json!("sub_2000");
+                for param in row["params"].as_array_mut().unwrap() {
+                    param["location"] = json!(null);
+                }
+            });
+            let (shown, summary) = calls_declared(&PASSED, row);
+            assert_eq!(shown[1].contains("/*?*/ rdx"), !settled, "{shown:?}");
+            assert_eq!(summary["partial"].is_null(), settled, "{summary}");
+        }
+        // Without a parameter the address is all that the call passes.
+        for (result, called) in [
+            ("struct unknown", "g(rsi) /* arguments inferred */;"),
+            (INT32, "g();"),
+        ] {
+            let row = changed(&|row| {
+                row["return"] = json!(result);
+                row["params"] = json!([]);
+                row["described"] = json!(true);
+            });
+            let texts = [
+                "uint64_t sub_1000(uint32_t rdi, uint64_t *rsi) {",
+                "    return sub_2000(rsi) /* arguments inferred */;",
+                "}",
+            ];
+            let (shown, summary) = calls_declared(&texts, row);
+            let called = called.replace("rsi", "result_array");
+            assert_eq!(shown[1], format!("    return {called}"), "{summary}");
+        }
+        // `gz_skip.constprop.0` of zlib gets all that `gz_skip` declares: the
+        // constant is in a function it has inlined.
+        for (name, missing, settled) in [
+            ("sub_2000_constprop_0", false, true),
+            ("sub_2000_isra_0", false, true),
+            ("sub_2000_part_0", false, true),
+            ("sub_2000_isra_0", true, false),
+            ("sub_2000_cold", false, false),
+        ] {
+            let row = changed(&|row| {
+                if missing {
+                    row["params"][2]["location"] = json!(null);
+                }
+            });
+            let call = PASSED[1].replace("sub_2000", name);
+            let (shown, summary) = calls_declared(&[PASSED[0], &call, PASSED[2]], row);
+            assert_eq!(shown[1].contains("/*?*/ rdx"), !settled, "{shown:?}");
+            assert_eq!(summary["partial"].is_null(), settled, "{name}: {summary}");
+        }
+        // GCC may leave some out of `g.constprop.0`. Those the copy takes stand
+        // in the declared order, or the call is said to have another.
+        for (name, order, unordered) in [
+            ("sub_2000_constprop_0", &[0, 1, 2][..], true),
+            ("sub_2000_constprop_0", &[0, 2, 1], false),
+            // The one too many is no reason.
+            ("sub_2000_constprop_0", &[0, 1], false),
+            ("sub_2000_constprop_0", &[1, 0], true),
+            ("sub_2000_isra_0", &[0, 1, 2], false),
+        ] {
+            let row = changed(&|row| {
+                let declared = row["params"].clone();
+                let mut params: Vec<Value> = order.iter().map(|&at| declared[at].clone()).collect();
+                params.last_mut().unwrap()["location"] = json!(null);
+                row["params"] = json!(params);
+            });
+            let call = PASSED[1].replace("sub_2000", name);
+            let (_, summary) = calls_declared(&[PASSED[0], &call, PASSED[2]], row);
+            let found = &summary["calls_unordered"];
+            assert_eq!(found.is_object(), unordered, "{name}: {summary}");
+            assert!(!unordered || summary["partial"] == true, "{summary}");
+        }
+        // Without a symbol of its own, any function may be a copy.
+        let row = json!({"name": "g", "linkage_name": "_Z1gi"});
+        for (name, own) in [
+            ("g", true),
+            ("_Z1gi", true),
+            ("sub_2000", false),
+            ("g.isra.0", false),
+            ("h", false),
+        ] {
+            assert_eq!(own_symbol(&row, name), own, "{name}");
+        }
+        // The copy of a function has parameters of its own.
+        for name in ["f_isra_0", "f.constprop.1", "g_part_0", "walk.cold"] {
+            assert!(changes_parameters(name), "{name}");
+        }
+        for name in ["f", "sub_2000", "partial", "f_parts", "cold_start_"] {
+            assert_eq!(changes_parameters(name), name == "cold_start_", "{name}");
+        }
+    }
+
+    /// AArch64 calls its floating-point registers `v0` to `v7`. A text of an
+    /// earlier version may have a variable of such a name.
+    #[test]
+    fn a_variable_called_like_a_register_is_no_parameter() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t x0, uint128_t v0) {",
+            "    uint64_t v1 = (uint64_t)v0 + x0;",
+            "    return v1;",
+            "}",
+        ];
+        let shown = |own: bool| {
+            let mut lines = lexed_lines(&texts);
+            for line in &mut lines {
+                for token in &mut line.tokens {
+                    let name = token_text(&line.text, token).unwrap();
+                    if name == "v0" || !own && name == "v1" {
+                        token.kind = TokenKind::Param;
+                    }
+                }
+            }
+            let params = [("a", DOUBLE), ("b", DOUBLE), ("n", INT64)];
+            let params = params.map(|(name, ty)| json!({"name": name, "type": ty}));
+            let row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": INT64, "params": params,
+            });
+            let (shown, _) = shown_lines(&pdb_set("elf", "aarch64", row), &lines, true);
+            names(&shown[1])
+        };
+        assert_eq!(shown(true), "    uint64_t v1 = zw_bits64(a) + n;");
+        assert_eq!(shown(false), "    uint64_t b = zw_bits64(a) + n;");
+    }
+
+    /// Only the value at the entry is the parameter: the text has another
+    /// name for what the code writes to the register later. A register the
+    /// prototype does not explain makes the answer partial, as one whose
+    /// upper part the text reads does.
+    #[test]
+    fn a_floating_point_register_without_a_parameter_is_told() {
+        let show = |params: &[(&str, &str)], header: &str, body: &str| {
+            let (shown, summary) = described(
+                "x86_64",
+                params,
+                &[&format!("uint64_t sub_1000({header}) {{"), body, "}"],
+            );
+            let reason = summary["signature"]["header_partial"].as_str();
+            (shown, reason.unwrap_or_default().to_owned())
+        };
+        let one = [("x", DOUBLE)];
+        let (shown, reason) = show(
+            &one,
+            "uint128_t xmm0",
+            "    sub_2000(/*double*/ (uint64_t)xmm0, /*double*/ (uint64_t)v1, xmm0_2);",
+        );
+        assert_eq!(
+            shown[1],
+            "    sub_2000(/*double*/ x, /*double*/ (uint64_t)v1, xmm0_2);"
+        );
+        assert_eq!(reason, "");
+
+        let (shown, reason) = show(
+            &one,
+            "uint128_t xmm0, uint128_t xmm1",
+            "    sub_2000((uint64_t)xmm0 + (uint64_t)xmm1);",
+        );
+        assert_eq!(shown[1], "    sub_2000(zw_bits64(x) + (uint64_t)xmm1);");
+        assert_eq!(
+            reason,
+            "the text uses xmm1, which the header does not declare: the prototype has no parameter there"
+        );
+
+        let (shown, reason) = show(
+            &one,
+            "uint128_t xmm0",
+            "    *(uint64_t*)0x2000 = (uint64_t)(xmm0 >> 0x40);",
+        );
+        assert_eq!(shown[0], "double f(uint128_t x) {");
+        assert_eq!(shown[1], "    *(uint64_t*)0x2000 = (uint64_t)(x >> 0x40);");
+        assert_eq!(
+            reason,
+            "x is declared `double`, and the code uses more of its register, so the header shows `uint128_t`"
+        );
+
+        // A structure of two numbers comes in the same registers.
+        let (shown, reason) = show(
+            &[("p", "struct pair"), ("x", DOUBLE)],
+            "uint128_t xmm0",
+            "    sub_2000((uint64_t)xmm0);",
+        );
+        assert_eq!(shown[1], "    sub_2000((uint64_t)xmm0);");
+        assert!(reason.starts_with("the text uses xmm0, "), "{reason}");
+    }
+
+    /// What DWARF states for the entry agrees with the order, or no
+    /// floating-point register gets a name.
+    #[test]
+    fn a_stated_floating_point_register_is_compared_with_the_order() {
+        let at = |register: &str| json!({"entry_register": register});
+        const NAMED: &str = "double f(double a, double b) {";
+        for (a, b, header, expected, open) in [
+            (at("xmm0"), at("xmm1"), NAMED, "a, /*double*/ b", ""),
+            (json!(null), json!(null), NAMED, "a, /*double*/ b", ""),
+            // The header of the code stays: the one of the prototype would
+            // leave the registers of the text undeclared.
+            (
+                at("xmm1"),
+                at("xmm0"),
+                "uint64_t f(uint128_t xmm0, uint128_t xmm1) {",
+                "(uint64_t)xmm0, /*double*/ (uint64_t)xmm1",
+                OTHER_REGISTER,
+            ),
+        ] {
+            let params = [("a", a), ("b", b)]
+                .map(|(name, at)| json!({"name": name, "type": DOUBLE, "location": at}));
+            let row = json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE, "params": params,
+            });
+            let lines = lexed_lines(&[
+                "uint64_t sub_1000(uint128_t xmm0, uint128_t xmm1) {",
+                "    return sub_2000(/*double*/ (uint64_t)xmm0, /*double*/ (uint64_t)xmm1);",
+                "}",
+            ]);
+            let (shown, summary) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+            assert_eq!(shown[0], header);
+            assert_eq!(
+                shown[1],
+                format!("    return sub_2000(/*double*/ {expected});")
+            );
+            let reason = summary["signature"]["header_partial"].as_str();
+            assert!(reason.unwrap_or_default().starts_with(open), "{summary}");
+            assert_eq!(reason.is_none(), open.is_empty(), "{summary}");
+        }
+    }
+
+    /// Without optimization the parameter is copied to its place in the
+    /// frame first, and the text works with that.
+    #[test]
+    fn a_floating_point_parameter_and_its_slot_are_one_variable() {
+        let params = json!([{"name": "x", "type": DOUBLE}]);
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": DOUBLE, "params": params,
+            "slots": [{"offset": -0x18, "name": "x", "type": DOUBLE}],
+        });
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint128_t xmm0) {",
+            "    uint64_t local_18;",
+            "    local_18 = xmm0;",
+            "    sub_2000(local_18 ^ 1);",
+            "    return sub_3000(/*double*/ local_18);",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&pdb_set("elf", "x86_64", row), &lines, true);
+        assert_eq!(
+            shown,
+            [
+                "double f(double x) {",
+                "",
+                "",
+                "    sub_2000(zw_bits64(x) ^ 1);",
+                "    return sub_3000(/*double*/ x);",
+                "}",
+            ],
+            "{summary}"
+        );
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// `long long f(int a)` of 32-bit ARM code has its result in r0 and r1.
+    #[test]
+    fn half_of_a_declared_result_makes_the_answer_partial() {
+        let half = "the text returns fewer bits than the declared result has; the others are not shown (`return arm_r0 + 1`)";
+        let none = "the declaration has a result, and the text returns none (`return`)";
+        for (prototype, header, line, expected) in [
+            ("long long f(int a)", "uint32_t", "return arm_r0 + 1;", half),
+            ("double f(int a)", "uint32_t", "return arm_r0 + 1;", half),
+            ("int f(int a)", "uint32_t", "return arm_r0 + 1;", ""),
+            ("long long f(int a)", "uint32_t", "return sub_2000();", ""),
+            (
+                "long long f(int a)",
+                "uint64_t",
+                "return arm_r0 | (uint64_t)(arm_r0 >> 0x1f) << 0x20;",
+                "",
+            ),
+            ("int f(int a)", "void", "if (arm_r0 == 0) return;", none),
+            ("void f(int a)", "void", "if (arm_r0 == 0) return;", ""),
+        ] {
+            let set = arm_set("", prototype);
+            let header = format!("{header} sub_1000(uint32_t arm_r0) {{");
+            let lines = lexed_lines(&[&header, &format!("    {line}"), "}"]);
+            let artifact = "b".repeat(64);
+            let applied = PinnedTypes::select(&set, 0x1000, &artifact, || {
+                Ok(crate::decompile::profile::before_arm32_call_arguments().id)
+            });
+            let summary = applied.unwrap().apply(&lines, true).unwrap().summary;
+            let found = summary["signature"]["result_partial"].as_str();
+            assert_eq!(found.unwrap_or(""), expected, "{prototype}: {summary}");
+            assert_eq!(
+                summary["partial"] == true,
+                !expected.is_empty(),
+                "{prototype}"
+            );
+        }
+    }
+
+    /// A structure of two `double`s is returned in D0 and D1 with hard float.
+    /// The text has no form for it, and GSL's `gsl_complex_rect`, which hands
+    /// its two parameters back, had no result at all.
+    #[test]
+    fn a_structure_in_registers_that_is_not_returned_is_missing() {
+        let lines = lexed_lines(&[
+            "void sub_1000(uint32_t arm_r0) {",
+            "    if (arm_r0 == 0) return;",
+            "    sub_2000();",
+            "}",
+        ]);
+        let reason = |prototype| {
+            let set = arm_set_with("hard", prototype);
+            let (_, summary) = shown_lines(&set, &lines, true);
+            let reason = summary["signature"]["result_partial"].as_str();
+            assert_eq!(summary["partial"] == true, reason.is_some(), "{summary}");
+            reason.map(str::to_owned)
+        };
+        let none = "the declaration has a result, and the text returns none (`return`)";
+        assert_eq!(reason("struct pair f(int a)").as_deref(), Some(none));
+        assert_eq!(reason("void f(int a)"), None);
+    }
+
+    /// The upper half of a register is no part of an `int`: a parameter whose
+    /// upper half the code uses keeps the stored type, and the reply says so.
+    #[test]
+    fn a_parameter_wider_than_it_is_declared_keeps_the_stored_type() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            "    sub_1180(rdi >> 0x20);",
+            "    return rsi;",
+            "}",
+        ];
+        let prototype = "uint64_t f(int n, int m)";
+        let (shown, summary) =
+            shown_lines(&signature_set("", prototype), &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[..3],
+            [
+                "uint64_t f(uint64_t n, int m) {",
+                "    sub_1180(n >> 0x20);",
+                "    return m;",
+            ]
+        );
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.contains("n is declared `int`"), "{reason}");
+        assert!(partial_reason(&summary).is_some());
+        assert_pages_show_the_whole("", prototype, &texts);
+    }
+
+    /// So is one on the stack, by the header of the code and without one.
+    #[test]
+    fn a_parameter_on_the_stack_keeps_its_value() {
+        let prototype =
+            "uint64_t f(long a, long b, long c, long d, long e, long g, long h, struct Node *p)";
+        let registers =
+            "uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx, uint64_t r8, uint64_t r9";
+        let words = "uint64_t stack_8, uint64_t stack_10";
+        for (header, step) in [
+            (
+                format!("uint64_t sub_1000({registers}, {words}) {{"),
+                "&p->d",
+            ),
+            // No parameter of the code: the step keeps its bytes.
+            (format!("uint64_t sub_1000({registers}) {{"), "(char*)p + 8"),
+        ] {
+            let texts = [
+                header.as_str(),
+                "    if (stack_8 > 7) {",
+                "        return stack_10 + 8;",
+                "    }",
+                "    return stack_8 >> 4;",
+                "}",
+            ];
+            let (shown, summary) =
+                shown_lines(&signature_set(NODE, prototype), &lexed_lines(&texts), true);
+            assert_eq!(
+                shown[1..5],
+                [
+                    "    if ((uint64_t)h > 7) {",
+                    &format!("        return {step};"),
+                    "    }",
+                    "    return (uint64_t)h >> 4;",
+                ],
+                "{summary}"
+            );
+            assert_eq!(partial_reason(&summary), None, "{summary}");
+        }
+    }
+
+    /// No value is claimed for a place whose stored type is not known.
+    #[test]
+    fn a_place_without_a_stored_type_is_reported() {
+        let texts = [
+            "uint64_t sub_1000(uint32_t rdi) {",
+            "    uint64_t rdi = sub_2000();",
+            "    return rdi >> 1;",
+            "}",
+        ];
+        let set = signature_set("", "uint64_t f(int n)");
+        let (_, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        let found = &summary["values_unresolved"];
+        assert_eq!(found["count"], 1, "{summary}");
+        assert_eq!(found["uses"][0], json!({"was": "rdi", "type": "int"}));
+        assert!(partial_reason(&summary).unwrap().contains("first: rdi"));
+        assert_eq!(summary["partial"], true);
+    }
+
+    /// The declaration of a local keeps its number type, so its uses do too.
+    #[test]
+    fn a_local_number_keeps_its_declaration() {
+        let texts = ["    uint32_t v1 = sub_2000();", "    return v1 / 3;"];
+        let set = pointer_set("", "v1", "int");
+        assert_eq!(shown_lines(&set, &lexed_lines(&texts), true).0, texts);
     }
 
     /// A covered parameter the stored text declares as an integer reads
@@ -7225,5 +17826,2501 @@ mod tests {
             summary["signature"]["header_partial"].is_string(),
             "{summary}"
         );
+    }
+
+    /// The names of a line, for tests that ask which register has which: the
+    /// casts that keep the values are tested with
+    /// [`a_declared_type_keeps_the_values_of_the_text`].
+    fn names(line: &str) -> String {
+        line.replace("(uint64_t)", "").replace("(uint32_t)", "")
+    }
+
+    /// A Go function under its debug information.
+    fn go_shown(
+        architecture: &str,
+        ret: &str,
+        params: &[(&str, &str, Value)],
+        texts: &[&str],
+    ) -> (Vec<String>, Value) {
+        let params: Vec<Value> = params
+            .iter()
+            .map(|(name, ty, at)| json!({"name": name, "type": ty, "location": at}))
+            .collect();
+        let row = json!({
+            "name": "f", "source": store::DEBUG_INFO, "return": ret, "params": params,
+            "language": store::GO,
+        });
+        let mut lines = lexed_lines(texts);
+        // The header of the code does not have these.
+        for line in &mut lines[1..] {
+            for token in &mut line.tokens {
+                let name = line.text.get(token.start as usize..).unwrap_or_default();
+                if name.starts_with("rax") || name.starts_with("rbx") {
+                    token.kind = TokenKind::Global;
+                }
+            }
+        }
+        let (shown, summary) = shown_lines(&pdb_set("elf", architecture, row), &lines, true);
+        (shown.iter().map(|line| names(line)).collect(), summary)
+    }
+
+    /// Go has registers of its own order, and before Go 1.17 all is on the
+    /// stack: a name stands where the debug information states the place.
+    #[test]
+    fn a_go_function_has_the_names_of_the_stated_places() {
+        let at = |register: &str| json!({"entry_register": register});
+        let cfa = |offset: i64| json!({"base": "cfa", "offset": offset});
+        for (ret, params, texts, header, body) in [
+            (
+                INT64,
+                vec![("a", INT64, at("rax")), ("b", INT64, at("rbx"))],
+                [
+                    "uint64_t sub_1000() {",
+                    "    return rax + rax * 2 + rbx;",
+                    "}",
+                ],
+                "long long f(long long a, long long b) {",
+                "    return a + a * 2 + b;",
+            ),
+            (
+                DOUBLE,
+                vec![("x", DOUBLE, at("xmm0")), ("n", INT64, at("rax"))],
+                [
+                    "/*double*/ uint64_t sub_1000(uint128_t xmm0) {",
+                    "    return /*double*/ (uint64_t)xmm0;",
+                    "}",
+                ],
+                "double f(double x, long long n) {",
+                "    return /*double*/ x;",
+            ),
+            (
+                INT64,
+                vec![("a", INT64, cfa(0)), ("b", INT64, cfa(8))],
+                [
+                    "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t stack_8, uint64_t stack_10) {",
+                    "    return stack_8 + stack_10;",
+                    "}",
+                ],
+                "long long f(long long a, long long b) {",
+                "    return a + b;",
+            ),
+        ] {
+            let (shown, summary) = go_shown("x86_64", ret, &params, &texts);
+            assert_eq!(shown[..2], [header, body], "{summary}");
+            assert!(summary["partial"].is_null(), "{summary}");
+            assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        }
+
+        // A string has two registers, and one is not stated.
+        let string = json!({"complex": "2 pieces"});
+        let taken = [
+            "uint64_t sub_1000(uint64_t rax, uint64_t rbx, uint64_t rcx) {",
+            "    return rax + rcx;",
+            "}",
+        ];
+        // The receiver of a wrapper is not in its list.
+        let receiver = ["uint64_t sub_1000() {", "    return rax + rbx;", "}"];
+        // The first integer of C is no parameter of the stack.
+        let old = [
+            "uint64_t sub_1000(uint64_t rdi, uint64_t stack_8) {",
+            "    return rdi + stack_8;",
+            "}",
+        ];
+        for (params, texts) in [
+            (
+                vec![("n", INT64, at("rax")), ("s", "struct Box", string)],
+                &taken,
+            ),
+            (
+                vec![("a", INT64, at("rax")), ("b", INT64, json!(null))],
+                &receiver,
+            ),
+            (vec![("by", INT64, at("rbx"))], &receiver),
+            (vec![], &receiver),
+            (vec![("o", "struct plain", at("rax"))], &taken),
+            (vec![("n", INT64, cfa(0))], &old),
+        ] {
+            let (shown, summary) = go_shown("x86_64", INT64, &params, texts);
+            // The name of the function itself is known.
+            let expected = texts.map(|line| names(line).replace("sub_1000", "f"));
+            assert_eq!(shown, expected, "{summary}");
+            assert_eq!(summary["signature"]["withheld"], GO_PLACES, "{summary}");
+        }
+    }
+
+    /// Whatever its size, no result of a Go function goes through an address.
+    #[test]
+    fn a_go_function_gets_no_address_of_its_result() {
+        for (architecture, at, texts) in [
+            (
+                "x86_64",
+                json!({"entry_register": "rax"}),
+                ["void sub_1000() {", "    sub_2000(rax);", "}"],
+            ),
+            (
+                "aarch64",
+                json!({"entry_register": "x0"}),
+                ["void sub_1000(uint64_t x0) {", "    sub_2000(x0);", "}"],
+            ),
+            (
+                "i386",
+                json!({"base": "cfa", "offset": 0}),
+                ["void sub_1000() {", "    sub_2000(1);", "}"],
+            ),
+            (
+                "arm",
+                json!({"base": "cfa", "offset": 4}),
+                [
+                    "void sub_1000(uint32_t arm_r0, uint32_t stack_4) {",
+                    "    sub_2000(stack_4);",
+                    "}",
+                ],
+            ),
+        ] {
+            for ret in ["struct vec3", "struct five", "struct quad"] {
+                let params = [("a", INT64, at.clone())];
+                let (shown, summary) = go_shown(architecture, ret, &params, &texts);
+                assert_eq!(
+                    shown[0],
+                    format!("{ret} f(long long a) {{"),
+                    "{architecture}: {summary}"
+                );
+                let address = RESULT_ADDRESS.to_owned();
+                assert!(!summary.to_string().contains(&address), "{summary}");
+            }
+        }
+    }
+
+    /// The types of `tests/fixtures/types/pdb/m.cpp`, and one entry as an
+    /// import of its PDB stored it. The rows without a word about `this`
+    /// are those of 0.2.4.
+    fn pdb_set(format: &str, architecture: &str, mut row: Value) -> AnnotationSet {
+        let (abi, platform) = store::abi_for(format, architecture).unwrap();
+        let types = "struct Box { long long side; long long depth; };\
+             struct vec3 { long long x; long long y; long long z; };\
+             struct plain { long long id; }; struct token { long long id; };\
+             struct quad { double x; double y[2]; double z; }; struct five { double v[5]; };";
+        let parsed = c::parse(types, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
+        let mut set = AnnotationSet::default();
+        for def in &parsed.types {
+            let value = store::def_to_json(def, store::DEBUG_INFO, &abi, &c::NoTypes, None);
+            set.insert_for_tests(store::STRUCT, &def.name, entry(value));
+        }
+        let config = store::config_value(&abi, platform, format, architecture);
+        set.insert_for_tests(store::CONFIG, store::CONFIG_KEY, entry(config));
+        let file = format!("0569ef362f7c3995{}", "0".repeat(48));
+        let debug = if format == "pe" { "pdb" } else { "dwarf" };
+        row["debug_file"] = json!(file[..16]);
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+        set.insert_for_tests(store::DEBUG_FILE, &file, entry(json!({"format": debug})));
+        set
+    }
+
+    /// One row: the parameters are integers of 64 bits, each with the place
+    /// the PDB states.
+    fn pdb_row(name: &str, linkage: &str, returns: &str, params: &[(&str, Value)]) -> Value {
+        let params: Vec<Value> = params
+            .iter()
+            .map(|(name, location)| {
+                json!({"name": name, "type": "base 8 signed long long", "location": location})
+            })
+            .collect();
+        let mut row = json!({
+            "source": "debug_info", "debug_file": "0569ef362f7c3995", "name": name,
+            "calling_convention": "cdecl", "params": params, "return": returns,
+        });
+        if !linkage.is_empty() {
+            row["linkage_name"] = json!(linkage);
+        }
+        row
+    }
+
+    const INT64: &str = "base 8 signed long long";
+
+    /// 0.2.4 stored the record of an exception filter as a prototype, with
+    /// the parameters and slots of the function around it.
+    #[test]
+    fn a_function_without_a_type_has_its_name_and_no_prototype() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t rcx, uint64_t *rdx) {",
+            "    uint64_t local_10;",
+            "    local_10 = rcx;",
+            "    *rdx = local_10;",
+            "    return local_10;",
+            "}",
+        ];
+        let mut row = pdb_row("read$filt$0", "", INT64, &[("fd", json!(null))]);
+        row["return"] = json!({"unknown": super::super::model::NO_FUNCTION_TYPE});
+        row["slots"] = json!([{"offset": -0x10, "name": "count", "type": INT64}]);
+        let set = pdb_set("pe", "x86_64", row);
+        let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[0],
+            "uint64_t read$filt$0(uint64_t rcx, uint64_t *rdx) {"
+        );
+        assert_eq!(shown[1..], texts[1..]);
+        assert!(summary["signature"]["decl"].is_null(), "{summary}");
+        assert_eq!(partial_reason(&summary), None);
+    }
+
+    /// 0.2.4 stored the prototype of a member function without its object
+    /// and named the object's register after the first parameter. The
+    /// decorated name says that there is one.
+    #[test]
+    fn an_older_import_gets_the_object_of_a_member_function_back() {
+        let at = |register: &str| json!({"register": register});
+        let ranges = json!({"complex": "live ranges"});
+        let area = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t *rcx, uint64_t rdx) {",
+            "    return rdx * *rcx;",
+            "}",
+        ]);
+        for location in [at("rdx"), ranges.clone()] {
+            let row = pdb_row(
+                "Box::area",
+                "?area@Box@@QEBA_J_J@Z",
+                INT64,
+                &[("factor", location)],
+            );
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &area, true);
+            assert_eq!(
+                shown[0],
+                "long long __cdecl Box::area(const struct Box *this, long long factor) {"
+            );
+            assert_eq!(names(&shown[1]), "    return factor * this->side;");
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+
+        // As many parameters as the code uses, by accident: the last one is
+        // unused, which C allows, and the object is not in the prototype.
+        let row = pdb_row(
+            "Box::kept",
+            "?kept@Box@@QEBA_J_J0@Z",
+            INT64,
+            &[("factor", at("rdx")), ("unused", at("r8"))],
+        );
+        let kept = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t *rcx, uint64_t rdx) {",
+            "    return rdx + *rcx;",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &kept, true);
+        assert_eq!(
+            shown[0],
+            "long long __cdecl Box::kept(const struct Box *this, long long factor, long long unused) {"
+        );
+        assert_eq!(names(&shown[1]), "    return factor + this->side;");
+        assert!(summary["partial"].is_null(), "{summary}");
+
+        // Where the PDB has no record of an unused parameter, or has it after
+        // the others, 0.2.4 gave the names to the wrong ones.
+        let lost = [("this", at("rcx")), ("factor", at("rdx"))];
+        let home = json!({"base": "rsp", "offset": 0});
+        let late = [("query", at("rdx")), ("module", home)];
+        for (name, linkage, params) in [
+            ("Box::lost", "?lost@Box@@QEBA_J_J0@Z", &lost),
+            ("exec_query", "", &late),
+            (
+                "exec_query",
+                "",
+                &[("query", ranges), ("module", json!(null))],
+            ),
+        ] {
+            let row = pdb_row(name, linkage, INT64, params);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &area, true);
+            let withheld = summary["signature"]["withheld"].as_str().unwrap();
+            assert!(withheld.contains("load the PDB again"), "{withheld}");
+            assert_eq!(shown[1], area[1].text);
+        }
+
+        // The same entry from DWARF lists the object.
+        let mut row = pdb_row("Box::lost", "_ZNK3Box4lostExx", INT64, &lost);
+        row["params"][0]["type"] = json!({"ptr": "struct Box", "size": 8});
+        let mut set = pdb_set("pe", "x86_64", row);
+        let file = format!("0569ef362f7c3995{}", "0".repeat(48));
+        set.insert_for_tests(store::DEBUG_FILE, &file, entry(json!({"format": "dwarf"})));
+        let (shown, _) = shown_lines(&set, &area, true);
+        assert_eq!(names(&shown[1]), "    return factor * this->side;");
+
+        // A virtual function may be entered with a pointer into the object.
+        let row = pdb_row(
+            "Both::second",
+            "?second@Both@@UEAA_J_J@Z",
+            INT64,
+            &[("n", at("rdx"))],
+        );
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row), &area, true);
+        assert_eq!(
+            shown[0],
+            "long long __cdecl Both::second(void *this, long long n) {"
+        );
+        assert!(
+            names(&shown[1]).starts_with("    return n * *("),
+            "{}",
+            shown[1]
+        );
+    }
+
+    /// A static member function and a function in a namespace have no
+    /// object, before and after.
+    #[test]
+    fn a_function_without_an_object_keeps_its_parameters() {
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+            "    return rdx + rcx * 2;",
+            "}",
+        ]);
+        let at = |register: &str| json!({"register": register});
+        let params = [("value", at("rcx")), ("bonus", at("rdx"))];
+        for (name, linkage) in [
+            ("Box::twice", "?twice@Box@@SA_J_J0@Z"),
+            ("ns::scale", "?scale@ns@@YA_J_J0@Z"),
+            ("ns::hidden", ""),
+        ] {
+            let old = pdb_row(name, linkage, INT64, &params);
+            let mut new = old.clone();
+            new["this"] = json!(false);
+            for row in [old, new] {
+                let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+                let header =
+                    format!("long long __cdecl {name}(long long value, long long bonus) {{");
+                assert_eq!(shown[0], header);
+                assert_eq!(names(&shown[1]), "    return bonus + value * 2;");
+                assert!(summary["partial"].is_null(), "{summary}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_of_rustc_are_told_from_names_in_c() {
+        for name in [
+            "_RNvC1r1f",
+            "_RNvCs5WqGp7zLRnA_7___rustc17rust_begin_unwind",
+            "_RNvNCNKNvCsk2WUmQzC9qg_1a3TID0s_023___RUST_STD_INTERNAL_VAL",
+            "_RINvMs_NtC4core3fmtNtB5_3Box3addxE",
+            "_ZN4core3fmt5write17h0123456789abcdefE",
+        ] {
+            assert!(names_rust(name), "{name}");
+        }
+        for name in [
+            "_RTC_CheckStackVars",
+            "_RTC_InitBase",
+            "_RC4_set_key",
+            "_RNG_init",
+            "_RNDIS_send",
+            "_RNSContext",
+            "_RINGS",
+            "_R",
+            "_RNv",
+            "_RN\u{e9}",
+            "_RNvCs",
+            "_ZN3Box4areaEx",
+        ] {
+            assert!(!names_rust(name), "{name}");
+        }
+    }
+
+    /// Rust's convention is stated nowhere: a register is the one the debug
+    /// information states, and counted only where conventions agree.
+    #[test]
+    fn a_rust_parameter_is_named_where_its_register_is_known() {
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+            "    return rdx + rcx * 2;",
+            "}",
+        ]);
+        let frame = json!({"base": "rsp", "offset": 8});
+        let rdx = json!({"register": "rdx"});
+        let kept = [("a", frame.clone()), ("b", frame.clone())];
+        let whole = "long long __cdecl r::f(long long a, long long b) {";
+        let first = "uint64_t r::f(uint64_t rcx, uint64_t a) {";
+        let second = "uint64_t r::f(uint64_t rcx, uint64_t b) {";
+        let none = "uint64_t r::f(uint64_t rcx, uint64_t rdx) {";
+        for (returns, params, header, body) in [
+            (INT64, &kept, whole, "b + a * 2"),
+            // 24 bytes go through memory, whose address comes first.
+            ("struct vec3", &kept, first, "a + rcx * 2"),
+            // 16 bytes come back in two registers or through memory.
+            ("struct Box", &kept, none, "rdx + rcx * 2"),
+            // Optimized: `a` may be gone, and `rcx` something else.
+            (
+                INT64,
+                &[("a", json!(null)), ("b", rdx.clone())],
+                second,
+                "b + rcx * 2",
+            ),
+            (
+                "struct Box",
+                &[("a", rdx), ("b", json!(null))],
+                first,
+                "a + rcx * 2",
+            ),
+        ] {
+            // An earlier import does not say who compiled the function.
+            for linkage in ["", "_RNvC1r1f", "_ZN1r1f17h0123456789abcdefE"] {
+                let mut row = pdb_row("r::f", linkage, returns, params);
+                if linkage.is_empty() {
+                    row["language"] = json!("rust");
+                }
+                let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+                assert_eq!(shown[0], header, "{returns} {linkage}");
+                assert_eq!(
+                    names(&shown[1]),
+                    format!("    return {body};"),
+                    "{returns} {linkage}"
+                );
+                let partial = &summary["signature"]["header_partial"];
+                assert_eq!(partial.is_string(), header != whole, "{summary}");
+            }
+        }
+
+        // A function of Microsoft's runtime is counted as C.
+        let row = pdb_row("check", "_RTC_CheckStackVars", INT64, &kept);
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+        assert_eq!(names(&shown[1]), "    return b + a * 2;");
+        let row = pdb_row("check", "_RTC_CheckStackVars", "struct Box", &kept);
+        // 16 bytes go through memory in C.
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+        assert_eq!(
+            shown[0],
+            "struct Box *__cdecl check(struct Box *__return_storage_ptr__, long long a, long long b) {"
+        );
+
+        // DWARF: the entry of a location list. What an earlier import read of
+        // it says nothing.
+        let at = |register: &str| json!({"entry_register": register});
+        let list = json!({"complex": "location list"});
+        for (a, b, body) in [
+            (at("rdi"), at("rsi"), "b + a * 2"),
+            (json!(null), at("rdi"), "rsi + b * 2"),
+            (list.clone(), list, "rsi + rdi * 2"),
+        ] {
+            let row = pdb_row("r::f", "_RNvC1r1f", INT64, &[("a", a), ("b", b)]);
+            let (shown, summary) = shown_lines(&elf_set(row), &sum(), true);
+            assert_eq!(names(&shown[1]), format!("    return {body};"));
+            let whole = body == "b + a * 2";
+            assert_eq!(shown[0].ends_with("(long long a, long long b) {"), whole);
+            assert_eq!(summary["partial"].is_null(), whole, "{summary}");
+        }
+
+        // Kept in the frame, they are counted: from the second register on
+        // after a result in memory, from the first after a pair. A closure
+        // has an object no record names, and a float takes no register here.
+        let frame = json!({"base": "rsp", "offset": 8});
+        for (name, returns, pair, first, body) in [
+            ("r::f", INT64, false, INT64, "b + a * 2"),
+            ("r::f", INT64, false, "base 8 float double", "rsi + b * 2"),
+            ("r::f", "struct vec3", false, INT64, "a + rdi * 2"),
+            ("r::f", "struct Box", false, INT64, "rsi + rdi * 2"),
+            ("r::f", "struct Box", true, INT64, "b + a * 2"),
+            ("r::f::{closure#0}", INT64, false, INT64, "rsi + rdi * 2"),
+        ] {
+            let params = [("a", frame.clone()), ("b", frame.clone())];
+            let mut row = pdb_row(name, "", returns, &params);
+            row["language"] = json!("rust");
+            row["params"][0]["type"] = json!(first);
+            let mut set = elf_set(row);
+            if pair {
+                let class = "struct Box { long long side; long long depth; };";
+                set_class(&mut set, class, Some(Passed::Value));
+            }
+            let (shown, _) = shown_lines(&set, &sum(), true);
+            assert_eq!(
+                names(&shown[1]),
+                format!("    return {body};"),
+                "{name} {returns}"
+            );
+        }
+    }
+
+    /// One entry as an import of the DWARF of an ELF file stores it.
+    fn elf_set(mut row: Value) -> AnnotationSet {
+        row["calling_convention"] = json!(null);
+        pdb_set("elf", "x86_64", row)
+    }
+
+    fn set_class(set: &mut AnnotationSet, text: &str, passed: Option<Passed>) {
+        let (abi, _) = store::abi_for("elf", "x86_64").unwrap();
+        let parsed = c::parse(text, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
+        for mut class in parsed.types {
+            class.passed = passed;
+            let value = store::def_to_json(&class, store::DEBUG_INFO, &abi, &c::NoTypes, None);
+            let read = store::def_from_json(class.kind, &class.name, &value).unwrap();
+            assert_eq!(read.passed, passed);
+            let kind = store::def_kind_name(class.kind);
+            set.insert_for_tests(kind, &class.name, entry(value));
+        }
+    }
+
+    fn sum() -> Vec<SourceLine> {
+        lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            "    return rsi + rdi * 2;",
+            "}",
+        ])
+    }
+
+    /// C has no two parameters of one name; a debug file can, and so can a
+    /// prototype somebody declares.
+    #[test]
+    fn a_header_has_no_two_parameters_of_one_name() {
+        let none = || json!(null);
+        let twice = [("_", none()), ("_", none())];
+        let debug = elf_set(pdb_row("make", "", INT64, &twice));
+        let declared = |header: &str| signature_set("", header);
+        for (set, first) in [
+            (debug, "_"),
+            (declared("long long make(long long n, long long n)"), "n"),
+        ] {
+            let (shown, _) = shown_lines(&set, &sum(), true);
+            let header = format!("long long make(long long {first}, long long rsi) {{");
+            assert_eq!(shown[0], header);
+            assert_eq!(names(&shown[1]), format!("    return rsi + {first} * 2;"));
+        }
+    }
+
+    /// System V: the address of a result in memory comes first. Its size
+    /// says whether there is one, for a small C++ class how the debug file
+    /// says it is passed, and where that is not known the registers.
+    #[test]
+    fn system_v_has_the_address_of_a_result_before_the_parameters() {
+        let none = || json!(null);
+        let at = |register: &str| json!({"entry_register": register});
+        let small = "struct R { long long id; };";
+        let packed = "#pragma pack(1)\nstruct R { char tag; long long id; };";
+        let large = "struct R { long long a[3]; };";
+        let vector = "struct R { double v[4]; };";
+        let shared = "union U { long double a; long long b; }; struct R { union U u; };";
+        let long = "struct R { long double a; };";
+        let (value, reference) = (Some(Passed::Value), Some(Passed::Reference));
+        let c = "";
+        let cpp = "_Z4makex";
+        for (linkage, class, passed, location, register) in [
+            (c, small, None, none(), "rdi"),
+            (c, packed, None, none(), "rsi"),
+            (c, large, None, none(), "rsi"),
+            (cpp, large, None, none(), "rsi"),
+            (cpp, small, value, none(), "rdi"),
+            (cpp, packed, value, none(), "rsi"),
+            (cpp, small, reference, none(), "rsi"),
+            (cpp, small, None, at("rsi"), "rsi"),
+            (cpp, small, None, at("rdi"), "rdi"),
+            (cpp, small, None, none(), "not known"),
+            // `extern "C"`, in C++.
+            (c, small, Some(Passed::Unknown), none(), "not known"),
+            (c, shared, None, none(), "rsi"),
+            (c, long, None, none(), "rdi"),
+            (c, vector, Some(Passed::Vector), none(), "not known"),
+            (c, vector, Some(Passed::Vector), at("rdi"), "rdi"),
+        ] {
+            let mut set = elf_set(pdb_row("make", linkage, "struct R", &[("n", location)]));
+            set_class(&mut set, class, passed);
+            let (shown, summary) = shown_lines(&set, &sum(), true);
+            let case = format!("{linkage} {class} {passed:?}: {summary}");
+            let withheld = summary["signature"]["withheld"].as_str();
+            match register {
+                "rdi" => assert_eq!(names(&shown[1]), "    return rsi + n * 2;", "{case}"),
+                "rsi" => {
+                    assert!(names(&shown[1]).starts_with("    return n + "), "{case}");
+                    let header = "make(struct R *__return_storage_ptr__, long long n) {";
+                    assert!(shown[0].ends_with(header), "{}", shown[0]);
+                }
+                reason => {
+                    assert_eq!(shown[0], "struct R make(long long n) {", "{case}");
+                    assert_eq!(shown[1], sum()[1].text, "{case}");
+                    let said = summary["signature"]["header_partial"].as_str();
+                    let names = "the text uses rdi, rsi, which the header does not declare";
+                    assert!(said.unwrap().starts_with(names), "{case}");
+                    assert!(said.unwrap().contains(reason), "{case}");
+                }
+            }
+            assert!(withheld.is_none(), "{case}");
+        }
+
+        // Before the object, too.
+        let lines = lexed_lines(&[
+            "uint64_t *sub_1000(uint64_t *rdi, uint64_t *rsi, uint64_t rdx) {",
+            "    *rdi = rdx * *rsi;",
+            "    return rdi;",
+            "}",
+        ]);
+        let params = [("this", at("rsi")), ("factor", none())];
+        let mut row = pdb_row("Box::scaled", "_ZNK3Box6scaledEx", "struct vec3", &params);
+        row["params"][0]["type"] = json!({"ptr": "struct Box", "size": 8});
+        let (shown, summary) = shown_lines(&elf_set(row), &lines, true);
+        assert_eq!(
+            shown[0],
+            "struct vec3 *Box::scaled(struct vec3 *__return_storage_ptr__, struct Box *this, long long factor) {"
+        );
+        assert_eq!(
+            names(&shown[1]),
+            "    __return_storage_ptr__->x = factor * this->side;"
+        );
+        assert_eq!(shown[2], "    return __return_storage_ptr__;");
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// A copy GCC made gets something else in place of a parameter: no
+    /// register has the name of that one, and its members are not shown.
+    #[test]
+    fn a_parameter_that_is_not_passed_names_no_register() {
+        let gone = || json!({"complex": NOT_PASSED});
+        let at = |register: &str| json!({"entry_register": register});
+        for (a, b, body, undeclared) in [
+            (gone(), at("rsi"), "b + rdi * 2", "the text uses rdi, "),
+            (gone(), at("rdi"), "rsi + b * 2", "the text uses rsi, "),
+            (at("rsi"), gone(), "a + rdi * 2", "the text uses rdi, "),
+            (gone(), gone(), "rsi + rdi * 2", "the text uses rdi, rsi, "),
+        ] {
+            let mut set = elf_set(json!({}));
+            let mut row = pdb_row("f", "", INT64, &[("a", a), ("b", b)]);
+            row["calling_convention"] = json!(null);
+            let case = row.to_string();
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+            let (shown, summary) = shown_lines(&set, &sum(), true);
+            assert_eq!(
+                shown[0], "long long f(long long a, long long b) {",
+                "{case}"
+            );
+            assert_eq!(names(&shown[1]), format!("    return {body};"), "{case}");
+            let said = summary["signature"]["header_partial"].as_str();
+            let said = said.unwrap_or_default();
+            assert!(said.starts_with(undeclared), "{case}: {said}");
+            assert!(said.ends_with(KNOWN_VALUES), "{case}: {said}");
+        }
+
+        // Nothing is open where the text does not use another register.
+        let one = lexed_lines(&["uint64_t sub_1000(uint64_t rdi) {", "    return rdi;", "}"]);
+        let mut set = elf_set(json!({}));
+        let mut row = pdb_row("f", "", INT64, &[("a", at("rdi")), ("b", gone())]);
+        row["calling_convention"] = json!(null);
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+        let (shown, summary) = shown_lines(&set, &one, true);
+        assert_eq!(shown[0], "long long f(long long a, long long b) {");
+        assert_eq!(names(&shown[1]), "    return a;");
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// What the debug file states is shown where its registers are not
+    /// those of the prototype; the rest is not counted.
+    #[test]
+    fn only_stated_registers_count_where_the_order_is_another() {
+        let none = || json!(null);
+        let gone = || json!({"complex": NOT_PASSED});
+        let at = |register: &str| json!({"entry_register": register});
+        let cfa = |offset: i64| json!({"base": "cfa", "offset": offset});
+        let whole = "b + a * 2";
+        let withheld = "rsi + rdi * 2";
+        for (reordered, convention, a, b, body, reason) in [
+            // GCC knew the value of `a` and listed it last: it may still get
+            // it, or the others moved up.
+            (true, "", none(), at("rsi"), "b + rdi * 2", "only the"),
+            (true, "", none(), at("rdi"), "rsi + b * 2", "only the"),
+            (true, "", at("rdi"), at("rsi"), whole, ""),
+            (true, "", none(), none(), withheld, "another order"),
+            // It does not get it, and says so.
+            (true, "", gone(), at("rdi"), "rsi + b * 2", "only the"),
+            (true, "", gone(), gone(), withheld, "another order"),
+            // LLVM says so when it changes what a function is passed.
+            (
+                false,
+                "nocall",
+                none(),
+                at("rdi"),
+                "rsi + b * 2",
+                "only the",
+            ),
+            (false, "nocall", none(), none(), withheld, "changed"),
+            (false, "", at("rsi"), none(), "a + rdi * 2", "only the"),
+            (
+                false,
+                "",
+                at("rax"),
+                at("rbx"),
+                withheld,
+                "another register",
+            ),
+            (false, "", none(), at("rsi"), whole, ""),
+            // Spilled by the function, and pushed by the caller.
+            (false, "", cfa(-24), cfa(-32), whole, ""),
+            (false, "", cfa(0), cfa(8), withheld, "another register"),
+        ] {
+            let mut set = elf_set(json!({}));
+            let mut row = pdb_row("f", "", INT64, &[("a", a), ("b", b)]);
+            row["calling_convention"] = json!((!convention.is_empty()).then_some(convention));
+            if reordered {
+                row[store::REORDERED] = json!(true);
+            }
+            let case = row.to_string();
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+            let (shown, summary) = shown_lines(&set, &sum(), true);
+            assert_eq!(names(&shown[1]), format!("    return {body};"), "{case}");
+            let header = &summary["signature"];
+            let said = header["header_partial"]
+                .as_str()
+                .or(header["withheld"].as_str());
+            assert!(
+                said.unwrap_or_default().contains(reason),
+                "{case}: {said:?}"
+            );
+            assert_eq!(said.is_none(), reason.is_empty(), "{case}");
+            assert_eq!(summary["partial"].is_null(), reason.is_empty(), "{case}");
+        }
+
+        // `b` has moved into the first register, and the text has all it uses.
+        let one = lexed_lines(&["uint64_t sub_1000(uint64_t rdi) {", "    return rdi;", "}"]);
+        let mut set = elf_set(json!({}));
+        let mut row = pdb_row("f", "", INT64, &[("a", gone()), ("b", at("rdi"))]);
+        row["calling_convention"] = none();
+        row[store::REORDERED] = json!(true);
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+        let (shown, summary) = shown_lines(&set, &one, true);
+        assert_eq!(shown[0], "long long f(long long b) {");
+        assert_eq!(names(&shown[1]), "    return b;");
+        assert!(summary["partial"].is_null(), "{summary}");
+
+        // The prototype itself is known, also for 32-bit code that shows no
+        // parameters (as `decode_signed_num` in GNU tar).
+        for (architecture, own, used) in [
+            ("x86_64", "uint64_t rdi, uint64_t rsi", "rdi + rsi"),
+            ("i386", "", "1"),
+        ] {
+            let lines = lexed_lines(&[
+                &format!("uint64_t sub_1000({own}) {{"),
+                &format!("    return {used};"),
+                "}",
+            ]);
+            let mut set = pdb_set("elf", architecture, json!({}));
+            let mut row = pdb_row("f", "", INT64, &[("a", none()), ("b", none())]);
+            row["calling_convention"] = none();
+            row[store::REORDERED] = json!(true);
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], "long long f(long long a, long long b) {");
+            assert_eq!(shown[1], lines[1].text);
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(reason.contains("another order"), "{reason}");
+            assert_eq!(reason.contains("the text uses rdi, rsi"), !own.is_empty());
+            assert_eq!(summary["partial"], true);
+        }
+    }
+
+    /// The header of a copy has the parameters it gets, as they are declared,
+    /// and the answer names the others. That needs a register for each that
+    /// stays, one after the other, and none that is left over.
+    #[test]
+    fn a_copy_that_gets_fewer_parameters_has_them_in_its_header() {
+        let gone = || json!({"complex": NOT_PASSED});
+        let at = |register: &str| json!({"entry_register": register});
+        let show = |change: &dyn Fn(&mut Value), registers: &str| {
+            let params = [("a", at("rdi")), ("b", gone()), ("c", at("rsi"))];
+            let mut row = pdb_row("f", "", INT64, &params);
+            row["calling_convention"] = json!(null);
+            row[store::REORDERED] = json!(true);
+            change(&mut row);
+            let mut set = elf_set(json!({}));
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(store::pack(row)));
+            let taken: Vec<_> = registers.split(' ').collect();
+            let lines = lexed_lines(&[
+                &format!(
+                    "uint64_t sub_1000(uint64_t {}) {{",
+                    taken.join(", uint64_t ")
+                ),
+                &format!("    return {};", taken.join(" + ")),
+                "}",
+            ]);
+            shown_lines(&set, &lines, true)
+        };
+        let declared = "long long f(long long a, long long b, long long c)";
+        for (registers, sum) in [("rdi rsi", "a + c"), ("rdi", "a"), ("rsi", "c")] {
+            let (shown, summary) = show(&|_| {}, registers);
+            assert_eq!(shown[0], "long long f(long long a, long long c) {");
+            assert_eq!(names(&shown[1]), format!("    return {sum};"));
+            let signature = &summary["signature"];
+            assert_eq!(signature["decl"], declared);
+            assert!(signature["header_partial"].is_null(), "{summary}");
+            assert_eq!(
+                signature["application"],
+                "the debug information says that the compiler does not pass b to this copy of the function"
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+
+        type Change<'a> = &'a dyn Fn(&mut Value);
+        let changes: [(&str, Change<'_>, &str); 7] = [
+            // It did not move up, so something may be in its place.
+            (
+                "a gap",
+                &|row| row["params"][2]["location"] = at("rdx"),
+                "rdi rdx",
+            ),
+            (
+                "no place",
+                &|row| row["params"][2]["location"] = json!(null),
+                "rdi rsi",
+            ),
+            (
+                "no register",
+                &|row| row["params"][2]["location"] = json!({"complex": "fbreg"}),
+                "rdi rsi",
+            ),
+            (
+                "nothing said of b",
+                &|row| row["params"][1]["location"] = json!(null),
+                "rdi rsi",
+            ),
+            (
+                "a use of b",
+                &|row| row["slots"] = json!([{"name": "b", "offset": -8, "type": INT64}]),
+                "rdi rsi",
+            ),
+            (
+                "another class",
+                &|row| row["params"][2]["type"] = json!(DOUBLE),
+                "rdi rsi",
+            ),
+            // A part of what `b` points to.
+            ("one more register", &|_| {}, "rdi rsi rdx"),
+        ];
+        for (what, change, registers) in changes {
+            let (shown, summary) = show(change, registers);
+            assert!(!shown[0].contains("(long long a, long long c)"), "{what}");
+            let signature = &summary["signature"];
+            assert_eq!(signature["decl"].as_str().unwrap().matches(',').count(), 2);
+            assert!(signature["application"].is_null(), "{what}: {summary}");
+            assert_eq!(summary["partial"], true, "{what}: {summary}");
+        }
+    }
+
+    /// The same in 32-bit ARM code.
+    #[test]
+    fn aapcs32_a_copy_that_gets_fewer_parameters_has_them_in_its_header() {
+        let row = |last: &str| {
+            json!({
+                "name": "f", "source": store::DEBUG_INFO, "return": INT32,
+                store::REORDERED: true,
+                "params": [
+                    {"name": "a", "type": INT32, "location": {"entry_register": "r0"}},
+                    {"name": "b", "type": INT32, "location": {"complex": NOT_PASSED}},
+                    {"name": "c", "type": INT32, "location": {"entry_register": last}},
+                ],
+            })
+        };
+        let show = |last: &str| {
+            let register = format!("arm_{last}");
+            let lines = lexed_lines(&[
+                &format!("uint32_t sub_1000(uint32_t arm_r0, uint32_t {register}) {{"),
+                &format!("    return arm_r0 + {register};"),
+                "}",
+            ]);
+            shown_lines(&pdb_set("elf", "arm", row(last)), &lines, true)
+        };
+        let (shown, summary) = show("r1");
+        assert_eq!(shown[0], "int f(int a, int c) {");
+        assert_eq!(names(&shown[1]), "    return a + c;");
+        assert!(summary["partial"].is_null(), "{summary}");
+        let (shown, summary) = show("r2");
+        assert_eq!(shown[0], "int f(int a, int b, int c) {");
+        assert_eq!(names(&shown[1]), "    return a + c;");
+        assert_eq!(summary["partial"], true, "{summary}");
+    }
+
+    /// The registers decide only where the entry does not say what it is; a
+    /// register that contradicts the prototype is never followed.
+    #[test]
+    fn a_prototype_its_registers_do_not_settle_is_withheld() {
+        let lines = lexed_lines(&[
+            "uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+            "    return rdx;",
+            "}",
+        ]);
+        let show = |name: &str, linkage: &str, returns: &str, location: Value| {
+            let row = pdb_row(name, linkage, returns, &[("n", location)]);
+            shown_lines(&pdb_set("pe", "x86_64", row), &lines, true)
+        };
+        let entry = |register: &str| json!({"entry_register": register});
+        // The name of a template does not say whether it is a member.
+        let template = "??$pick@H@Box@@QEBAHH@Z";
+        let (shown, _) = show("Box::pick", template, INT64, entry("rdx"));
+        assert_eq!(
+            shown[0],
+            "long long __cdecl Box::pick(void *this, long long n) {"
+        );
+        assert_eq!(names(&shown[1]), "    return n;");
+        let (shown, summary) = show("Box::pick", template, INT64, entry("ecx"));
+        assert_eq!(shown[0], "long long __cdecl Box::pick(long long n) {");
+        assert_eq!(shown[1], "    return rdx;");
+        assert_eq!(
+            summary["signature"]["header_partial"],
+            "the text uses rdx, which the header does not declare: the prototype has no parameter there"
+        );
+        for (name, linkage, returns, location, reason) in [
+            (
+                "Box::pick",
+                template,
+                INT64,
+                json!({"base": "rsp", "offset": 8}),
+                "neither",
+            ),
+            // Whether a small class has a copy constructor is not stored.
+            (
+                "make",
+                "?make@@YA?AUtoken@@_J@Z",
+                "struct token",
+                json!(null),
+                "neither",
+            ),
+            (
+                "Box::area",
+                "?area@Box@@QEBA_J_J@Z",
+                INT64,
+                entry("rcx"),
+                "another register",
+            ),
+            (
+                "Box::area",
+                "?area@Box@@QEBA_J_J@Z",
+                INT64,
+                entry("rbx"),
+                "another register",
+            ),
+            ("copy", "", "struct vec3", entry("rcx"), "another register"),
+            ("Box::pick", template, INT64, entry("r9"), "no order"),
+        ] {
+            let (shown, summary) = show(name, linkage, returns, location);
+            let withheld = summary["signature"]["withheld"].as_str().unwrap();
+            assert!(withheld.contains(reason), "{name}: {withheld}");
+            assert_eq!(summary["partial"], true, "{summary}");
+            assert_eq!(
+                shown[0],
+                format!("uint64_t {name}(uint64_t rcx, uint64_t rdx) {{")
+            );
+            assert_eq!(shown[1], lines[1].text);
+        }
+    }
+
+    /// Whether a small class has a copy constructor is not stored, and a
+    /// public PDB has no sizes. The prototype is known all the same, but not
+    /// which register has which parameter.
+    #[test]
+    fn a_result_of_unknown_size_leaves_the_prototype_without_registers() {
+        let show = |linkage: &str, row: Value, count: usize| {
+            let names = ["rcx", "rdx", "r8", "r9"];
+            let own = names[..count].join(", uint64_t ");
+            let header = format!("uint64_t sub_1000(uint64_t {own}) {{");
+            let body = format!("    return sub_2000({});", names[count - 1]);
+            let lines = lexed_lines(&[&header, &body, "}"]);
+            let mut row = row;
+            if !linkage.is_empty() {
+                row["linkage_name"] = json!(linkage);
+                row["public"] = json!(true);
+            }
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &lines, true);
+            assert_eq!(shown[1], body);
+            (shown[0].clone(), summary)
+        };
+        let token = "?make@@YA?AUtoken@@_J@Z";
+        let known = pdb_row("make", token, "struct token", &[("n", json!(null))]);
+        // As `get_crtdouble_arg` in msvcrt.dll.
+        let double = "?get_crtdouble_arg@@YA?AU_CRT_DOUBLE@@PEAPEAD@Z";
+        let mut public = pdb_row(
+            "get_crtdouble_arg",
+            double,
+            "struct _CRT_DOUBLE",
+            &[("", json!(null))],
+        );
+        public["params"][0]["type"] = json!({"ptr": INT64, "size": 8});
+        let mut declared = pdb_row("f", "", "struct unknown", &[("n", json!(null))]);
+        declared["source"] = json!(store::DECLARED);
+        for (linkage, row, header) in [
+            (token, known, "struct token __cdecl make(long long n) {"),
+            (
+                double,
+                public,
+                "struct _CRT_DOUBLE __cdecl get_crtdouble_arg(long long *) {",
+            ),
+            ("", declared, "struct unknown __cdecl f(long long n) {"),
+        ] {
+            for count in [1, 2, 4] {
+                let (shown, summary) = show(linkage, row.clone(), count);
+                assert_eq!(shown, header, "{summary}");
+                assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+                assert_eq!(summary["partial"], true, "{summary}");
+                let reason = summary["signature"]["header_partial"].as_str().unwrap();
+                let last = ["rcx", "rdx", "r8", "r9"][count - 1];
+                assert_eq!(
+                    reason,
+                    format!(
+                        "the text uses {last}, which the header does not declare: it is not known whether the address of the result takes a register before the parameters"
+                    )
+                );
+            }
+        }
+    }
+
+    /// Where the type leaves it open, the code can say where the result
+    /// goes, but only with both signs: a register too many for the prototype
+    /// and the first one handed back by every return.
+    #[test]
+    fn the_code_says_whether_a_result_of_unknown_size_has_an_address() {
+        let show = |body: &[&str]| {
+            // As `UnDecorator::getExternalDataType` in msvcrt.dll.
+            let mut row = pdb_row(
+                "make",
+                "?make@@YA?AVDName@@AEBV1@@Z",
+                "struct DName",
+                &[("", json!(null))],
+            );
+            row["params"][0]["type"] = json!({"ptr": INT64, "size": 8});
+            row["public"] = json!(true);
+            // The header has the registers the body reads.
+            let names = ["rcx", "rdx", "r8"];
+            let used = |name: &&str| body.iter().any(|line| line.contains(*name));
+            let count = names.iter().rposition(used).unwrap() + 1;
+            let header = format!(
+                "uint64_t sub_1000(uint64_t *{}) {{",
+                names[..count].join(", uint64_t *")
+            );
+            let mut text = vec![header.as_str()];
+            text.extend(body);
+            text.push("}");
+            let (shown, summary) =
+                shown_lines(&pdb_set("pe", "x86_64", row), &lexed_lines(&text), true);
+            (shown, summary["signature"]["header_partial"].clone())
+        };
+        let settled = |body: &[&str], header: &str| {
+            let (shown, reason) = show(body);
+            assert_eq!(shown[0], header, "{body:?}: {reason}");
+            assert!(reason.is_null(), "{body:?}: {reason}");
+        };
+        let address =
+            "struct DName *__cdecl make(struct DName *__return_storage_ptr__, long long *rdx) {";
+        let direct = "struct DName __cdecl make(long long *rcx) {";
+        settled(&["    *rcx = *rdx;", "    return rcx;"], address);
+        // As `wil::details::ResultStatus::FromResult`: the class that the
+        // result is written to is not described, and that contradicts nothing.
+        let row = |ty: Value| {
+            let mut row = pdb_row(
+                "make",
+                "?make@@YA?AVDName@@AEBV1@@Z",
+                "struct DName",
+                &[("", json!(null))],
+            );
+            row["params"][0]["type"] = ty;
+            row["public"] = json!(true);
+            row
+        };
+        for (ty, known) in [
+            (json!({"ptr": INT64, "size": 8}), true),
+            // One that the text reads as an address is no number.
+            (json!(INT32), false),
+        ] {
+            let mut lines = reads_fields();
+            let body = lexed_lines(&[
+                "uint64_t sub_1000(struct s_1000_1 *rcx, uint64_t *rdx) {",
+                "    rcx->field_8 = *rdx;",
+                "    return rcx;",
+                "}",
+            ]);
+            lines.splice(4.., body);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row(ty)), &lines, true);
+            let typed = shown[4].ends_with("*__return_storage_ptr__, long long *rdx) {");
+            assert_eq!(typed, known, "{shown:?}: {summary}");
+            assert_eq!(shown[5], "    __return_storage_ptr__->field_8 = *rdx;");
+            let reason = &summary["signature"]["header_partial"];
+            assert_eq!(reason.is_null(), known, "{summary}");
+        }
+        settled(
+            &[
+                "    if (*rdx) return (uint64_t)rcx;",
+                "    sub_2000(rcx, rdx) /* arguments inferred */;",
+                "    return rcx;",
+            ],
+            address,
+        );
+        // What an exception routine returns is not the function's result.
+        settled(
+            &[
+                "    *rcx = *rdx;",
+                "    return rcx;",
+                "}",
+                "void catch_1040() {",
+                "    return 0;",
+            ],
+            address,
+        );
+        // As `get_crtdouble_arg`, which has the eight bytes in rax.
+        settled(&["    return *(uint64_t*)rcx;"], direct);
+        settled(&["    return *(uint64_t*)(rcx + 1);"], direct);
+        assert!(is_no_address("rcx->field_8"));
+        for (value, expected) in [
+            ("/*float*/ v1", true),
+            ("/*xmm0*/ v1", true),
+            ("/*?*/ v1", false),
+            ("/* arguments inferred */ v1", false),
+        ] {
+            assert_eq!(is_no_address(value), expected, "{value}");
+        }
+        // The same eight bytes in xmm0.
+        settled(&["    return /*double*/ *(uint64_t*)rcx;"], direct);
+        settled(&["    v1 = *rcx;", "    return /*xmm0*/ v1;"], direct);
+        settled(
+            &["    if (*rcx) return sub_2000(rcx);", "    return 0;"],
+            direct,
+        );
+
+        // Members of the class show, of which nothing is known: the address
+        // keeps the type it has in the code.
+        settled(
+            &["    rcx->field_8 = *rdx;", "    return rcx;"],
+            "struct DName *__cdecl make(uint64_t *__return_storage_ptr__, long long *rdx) {",
+        );
+
+        for body in [
+            // A pointer in a class comes back as it came.
+            &["    return rcx;"][..],
+            &["    *rcx = 0;", "    return rcx;"],
+            // Another value may be the address, too.
+            &["    *rcx = *rdx;", "    return sub_2000(rcx);"],
+            &["    if (*rdx) return v1;", "    return rcx;"],
+            &["    if (*rdx) return;", "    return rcx;"],
+            &["    *rcx = *rdx;", "    return *(uint64_t*)&local_18;"],
+            // What is left in rdx, not what a caller passed.
+            &[
+                "    sub_2000(rcx, rdx) /* arguments inferred */;",
+                "    return rcx;",
+            ],
+            // Not the register behind the declared parameters.
+            &["    *rcx = *r8;", "    return rcx;"],
+            // No longer the value of the entry.
+            &["    rcx = *rdx;", "    return rcx;"],
+            &["    rcx += *rdx;", "    return rcx;"],
+            &["    sub_2000(&rcx, *rdx);", "    return rcx;"],
+            &["    *rcx = *rdx;"],
+        ] {
+            let (shown, reason) = show(body);
+            assert_eq!(
+                shown[0], "struct DName __cdecl make(long long *) {",
+                "{body:?}"
+            );
+            assert!(
+                reason
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("whether the address of the result")),
+                "{body:?}: {reason}"
+            );
+        }
+    }
+
+    /// A result that goes through memory: MSVC passes its address first, in
+    /// a member function after the object, and there for every class.
+    #[test]
+    fn the_address_of_a_result_is_the_parameter_the_convention_makes_it() {
+        let ranges = json!({"complex": "live ranges"});
+        let small = lexed_lines(&[
+            "void sub_1000(uint64_t *rcx, uint64_t *rdx, uint64_t r8) {",
+            "    *rdx = r8 * *rcx;",
+            "}",
+        ]);
+        let row = pdb_row(
+            "Box::small",
+            "?small@Box@@QEBA?AUplain@@_J@Z",
+            "struct plain",
+            &[("factor", ranges)],
+        );
+        let (shown, summary) = shown_lines(&pdb_set("pe", "x86_64", row), &small, true);
+        assert_eq!(
+            shown[0],
+            "void __cdecl Box::small(const struct Box *this, struct plain *__return_storage_ptr__, long long factor) {"
+        );
+        assert_eq!(
+            names(&shown[1]),
+            "    __return_storage_ptr__->id = factor * this->side;"
+        );
+        assert_eq!(
+            summary["signature"]["decl"],
+            "struct plain __cdecl Box::small(long long factor)"
+        );
+
+        // As many parameters as the code uses, by accident.
+        let copy = lexed_lines(&[
+            "uint64_t *sub_1000(uint64_t *rcx, uint64_t rdx) {",
+            "    *rcx = rdx;",
+            "    return rcx;",
+            "}",
+        ]);
+        let at = |register: &str| json!({"register": register});
+        let row = pdb_row(
+            "copy",
+            "",
+            "struct vec3",
+            &[("input", at("rdx")), ("unused", at("r8"))],
+        );
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row), &copy, true);
+        assert_eq!(
+            shown[0],
+            "struct vec3 *__cdecl copy(struct vec3 *__return_storage_ptr__, long long input, long long unused) {"
+        );
+        assert_eq!(names(&shown[1]), "    __return_storage_ptr__->x = input;");
+
+        // The same for a prototype somebody declared; the names of Itanium
+        // C++ put the address before the object.
+        let declared = || {
+            let mut row = pdb_row("f", "", "struct vec3", &[("n", json!(null))]);
+            row["source"] = json!(store::DECLARED);
+            row
+        };
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", declared()), &copy, true);
+        assert!(
+            shown[0].contains("__return_storage_ptr__, long long n) {"),
+            "{}",
+            shown[0]
+        );
+        let mut row = pdb_row("Box::at", "_ZN3Box2atEx", "struct vec3", &[("n", at("r8"))]);
+        row["this"] = json!(true);
+        let object = json!({"ptr": "struct Box", "size": 8});
+        let params = row["params"].as_array_mut().unwrap();
+        params.insert(
+            0,
+            json!({"name": "this", "type": object, "location": at("rdx")}),
+        );
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row), &small, true);
+        assert!(
+            shown[0]
+                .contains("(struct vec3 *__return_storage_ptr__, struct Box *this, long long n)"),
+            "{}",
+            shown[0]
+        );
+
+        // No other prototype is withheld for it. On ARM64 the address has a
+        // register of its own, and in 32-bit code no name depends on it.
+        for architecture in ["x86_64", "i386", "aarch64"] {
+            let set = pdb_set("elf", architecture, declared());
+            let (_, summary) = shown_lines(&set, &small, true);
+            let reason = &summary["signature"]["withheld"];
+            assert!(reason.is_null(), "{architecture}: {summary}");
+        }
+    }
+
+    /// `struct pair pair_sub(struct pair a, double y)` as DWARF describes it,
+    /// in the way of GSL's `gsl_complex` functions.
+    fn pair_set(architecture: &str, params: &[(&str, &str)]) -> AnnotationSet {
+        let params: Vec<Value> = params
+            .iter()
+            .map(|(name, ty)| json!({"name": name, "type": ty, "location": null}))
+            .collect();
+        let row = json!({
+            "name": "pair_sub", "source": store::DEBUG_INFO, "return": "struct pair",
+            "params": params,
+        });
+        let mut set = pdb_set("elf", architecture, row);
+        let abi = store::abi_for("elf", architecture).unwrap().0;
+        let types = "struct pair { double re; double im; };";
+        let parsed = c::parse(types, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
+        let value =
+            store::def_to_json(&parsed.types[0], store::DEBUG_INFO, &abi, &c::NoTypes, None);
+        set.insert_for_tests(store::STRUCT, "pair", entry(value));
+        set
+    }
+
+    /// The stored lines under the declared header.
+    fn under(header: &str, lines: &[SourceLine]) -> Vec<String> {
+        let body = lines[1..].iter().map(|line| line.text.clone());
+        std::iter::once(format!("{header} {{"))
+            .chain(body)
+            .collect()
+    }
+
+    const PAIR: [(&str, &str); 2] = [("a", "struct pair"), ("y", "base 8 float double")];
+    const PAIR_SUB: &str = "struct pair pair_sub(struct pair a, double y)";
+
+    /// Two doubles come back in d0 and d1 of hard float code. The text says
+    /// `arm_r0`, which no imported name reaches.
+    #[test]
+    fn a_hard_float_result_hides_no_prototype() {
+        let lines = lexed_lines(&[
+            "void sub_1000(uint32_t arm_r0, uint32_t arm_r1) {",
+            "    sub_10db4(arm_r0, arm_r1);",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&pair_set("arm", &PAIR), &lines, true);
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        assert_eq!(summary["signature"]["decl"], PAIR_SUB);
+        assert_eq!(shown[0], format!("{PAIR_SUB} {{"));
+        assert_eq!(shown[1], lines[1].text);
+    }
+
+    /// Soft float code gets the address of the result in r0, hard float code
+    /// does not. This text does not say which it is: the prototype is shown,
+    /// and no register has a name of it.
+    #[test]
+    fn a_soft_float_result_in_memory_hides_no_prototype() {
+        let lines = |register: &str| {
+            let texts = [
+                "void sub_1000(uint32_t *R0, uint32_t R1, uint32_t R2) {",
+                "    *R0 = R1 + R2;",
+                "}",
+            ];
+            lexed_lines(
+                &texts
+                    .map(|text| text.replace('R', register))
+                    .each_ref()
+                    .map(|t| &**t),
+            )
+        };
+        for register in ["arm_r", "r"] {
+            for params in [&PAIR[..], &[("n", "base 4 signed int")]] {
+                let lines = lines(register);
+                let (shown, summary) = shown_lines(&pair_set("arm", params), &lines, true);
+                assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+                let decl = summary["signature"]["decl"].as_str().unwrap();
+                assert_eq!(shown, under(decl, &lines));
+                let reason = summary["signature"]["header_partial"].as_str().unwrap();
+                let expected = format!(
+                    "the text uses {register}0, {register}1, {register}2, which the header does not declare: it is not known whether the address of the result takes a register before the parameters"
+                );
+                assert_eq!(reason, expected);
+            }
+        }
+    }
+
+    /// Three integers come back through an address in r0 of hard float code
+    /// as well, so `n` is in the next register.
+    #[test]
+    fn the_address_of_a_result_has_its_name_in_32_bit_arm_code() {
+        let lines = lexed_lines(&[
+            "void sub_1000(uint32_t *arm_r0, uint32_t arm_r1, uint64_t arm_d0) {",
+            "    *arm_r0 = arm_r1 + arm_d0;",
+            "}",
+        ]);
+        let row = json!({
+            "name": "pair_sub", "source": store::DEBUG_INFO, "return": "struct vec3",
+            "params": [
+                {"name": "n", "type": "base 4 signed int", "location": {"register": "r1"}},
+                {"name": "scale", "type": "base 8 float double", "location": null},
+            ],
+        });
+        let (shown, summary) = shown_lines(&pdb_set("elf", "arm", row), &lines, true);
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        assert_eq!(
+            summary["signature"]["decl"],
+            "struct vec3 pair_sub(int n, double scale)"
+        );
+        assert_eq!(
+            shown[..2],
+            [
+                "void pair_sub(struct vec3 *__return_storage_ptr__, int n, double scale) {",
+                "    *(uint32_t *)__return_storage_ptr__ = (uint32_t)n + zw_bits64(scale);",
+            ]
+        );
+        assert!(
+            summary["signature"]["header_partial"].is_null(),
+            "{summary}"
+        );
+    }
+
+    /// i386 ELF code gets the address as the first word on the stack.
+    #[test]
+    fn an_i386_result_in_memory_hides_no_prototype() {
+        let lines = lexed_lines(&[
+            "uint32_t *sub_1000(uint32_t *stack_4, uint32_t stack_8, uint32_t stack_c) {",
+            "    *stack_4 = stack_8 + stack_c;",
+            "    return stack_4;",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&pair_set("i386", &PAIR), &lines, true);
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        assert_eq!(summary["signature"]["decl"], PAIR_SUB);
+        assert_eq!(shown, under(PAIR_SUB, &lines));
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            reason.starts_with("the text uses stack_4, stack_8, stack_c, which"),
+            "{reason}"
+        );
+    }
+
+    /// 32-bit Windows, side by side: by the Microsoft C++ convention a member
+    /// function gets the address of any structure as the first word on the
+    /// stack, `struct plain` of 8 bytes too; a function in C has those in
+    /// edx:eax and an address for larger ones. The object stays in ecx, and
+    /// `st4` becomes no parameter.
+    #[test]
+    fn an_x86_32_function_with_a_structure_result_keeps_its_prototype() {
+        let texts = |texts: &[&str]| {
+            let mut lines = lexed_lines(texts);
+            for line in &mut lines {
+                line.text = line.text.replace("rdx", "st4").replace("rcx", "st8");
+            }
+            lines
+        };
+        let member = texts(&[
+            "uint32_t *sub_1000(uint32_t *ecx, uint32_t *rdx) {",
+            "    *rdx = *ecx;",
+            "    return rdx;",
+            "}",
+        ]);
+        for returned in ["struct vec3", "struct plain"] {
+            let mut row = pdb_row(
+                "Box::spread",
+                "?spread@Box@@QAE?AUvec3@@_J0@Z",
+                returned,
+                &[("value", json!(null)), ("bonus", json!(null))],
+            );
+            row["calling_convention"] = json!("thiscall");
+            let object = json!({"ptr": "struct Box", "size": 4});
+            row["this"] = json!(true);
+            let this =
+                json!({"name": "this", "type": object, "location": {"entry_register": "ecx"}});
+            row["params"].as_array_mut().unwrap().insert(0, this);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &member, true);
+            assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+            assert_eq!(
+                shown[0],
+                format!(
+                    "{returned} __thiscall Box::spread(struct Box *this, long long value, long long bonus) {{"
+                )
+            );
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(reason.starts_with("the text uses st4, which"), "{reason}");
+            assert!(shown[1].starts_with("    *st4 = "), "{}", shown[1]);
+            assert!(shown[1].contains("this"), "{}", shown[1]);
+            assert_eq!(shown[2], "    return st4;");
+        }
+
+        let plain = texts(&[
+            "uint32_t sub_1000(uint32_t *rdx, uint32_t rcx, uint32_t rax) {",
+            "    return *rdx + rcx + rax;",
+            "}",
+        ]);
+        for returned in ["struct vec3", "struct plain"] {
+            let row = pdb_row("make", "", returned, &[("source", json!(null))]);
+            let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &plain, true);
+            assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+            assert_eq!(
+                summary["signature"]["decl"],
+                format!("{returned} __cdecl make(long long source)")
+            );
+            let header = format!("{returned} __cdecl make(long long source) {{");
+            assert_eq!(shown[..2], [header, plain[1].text.clone()]);
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(
+                reason.starts_with("the text uses st4, st8, which"),
+                "{reason}"
+            );
+        }
+    }
+
+    /// The model has no argument registers for x86-32, so one that a PDB
+    /// states contradicts no prototype there. The object is in ecx, and no
+    /// other parameter has a name. What cannot be right stays withheld.
+    #[test]
+    fn a_register_in_a_32_bit_pdb_names_the_object_alone() {
+        let mut lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t *ecx, uint32_t rdx) {",
+            "    return rdx + *ecx;",
+            "}",
+        ]);
+        for line in &mut lines {
+            line.text = line.text.replace("rdx", "edx");
+        }
+        let at = |register: &str| json!({"entry_register": register});
+        let area = "?area@Box@@QBE_J_J@Z";
+        let mut row = pdb_row("Box::area", area, INT64, &[("factor", at("edx"))]);
+        row["calling_convention"] = json!("thiscall");
+        row["this"] = json!(true);
+        let object = json!({"ptr": "struct Box", "size": 4});
+        let this = json!({"name": "this", "type": object, "location": at("ecx")});
+        row["params"].as_array_mut().unwrap().insert(0, this);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        assert_eq!(
+            summary["signature"]["decl"],
+            "long long __thiscall Box::area(struct Box *this, long long factor)"
+        );
+        assert_eq!(
+            shown[0],
+            "long long __thiscall Box::area(struct Box *this, long long factor) {"
+        );
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.starts_with("the text uses edx, which"), "{reason}");
+        assert!(shown[1].starts_with("    return edx + "), "{}", shown[1]);
+        assert!(shown[1].contains("this"), "{}", shown[1]);
+
+        // The code takes two, the prototype has one, and no object.
+        let row = pdb_row("make", "", INT64, &[("source", at("ecx"))]);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+        assert_eq!(shown[0], "long long __cdecl make(long long source) {");
+        assert_eq!(shown[1], lines[1].text);
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            reason.starts_with("the text uses ecx, edx, which"),
+            "{reason}"
+        );
+
+        // 0.2.4 may have given these each other's names.
+        let live = json!({"register": "ecx"});
+        let mixed = [("left", live), ("right", json!(null))];
+        let row = pdb_row("make", "", INT64, &mixed);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+        assert_eq!(shown[0], "uint32_t make(uint32_t *ecx, uint32_t edx) {");
+        let reason = summary["signature"]["withheld"].as_str().unwrap();
+        assert!(reason.contains("each other's names"), "{reason}");
+        assert_eq!(summary["partial"], true);
+    }
+
+    /// AArch64 has the address of a large result in x8, in front of the
+    /// parameters, and moves none of them. The header has it where the code
+    /// uses it.
+    #[test]
+    fn the_address_of_a_result_in_x8_stands_in_front_of_the_parameters() {
+        let show = |format: &str, returns: &str, params: &[&str], lines: &[&str]| {
+            let params: Vec<_> = params.iter().map(|&name| (name, json!(null))).collect();
+            let row = pdb_row("copy", "", returns, &params);
+            shown_lines(&pdb_set(format, "aarch64", row), &lexed_lines(lines), true)
+        };
+        let one = [
+            "void sub_1000(uint64_t *x8, uint64_t x0) {",
+            "    *x8 = x0;",
+            "}",
+        ];
+        for format in ["elf", "macho", "pe"] {
+            let (shown, summary) = show(format, "struct vec3", &["n"], &one);
+            assert_eq!(
+                shown[0],
+                "void __cdecl copy(struct vec3 *__return_storage_ptr__, long long n) {"
+            );
+            assert_eq!(shown[1], "    __return_storage_ptr__->x = n;");
+            assert_eq!(
+                summary["signature"]["decl"],
+                "struct vec3 __cdecl copy(long long n)"
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+
+        let none = ["void sub_1000(uint64_t *x8) {", "    *x8 = 1;", "}"];
+        let (shown, _) = show("elf", "struct vec3", &[], &none);
+        assert_eq!(
+            shown[0],
+            "void __cdecl copy(struct vec3 *__return_storage_ptr__) {"
+        );
+        // A parameter that only the code has.
+        let two = [
+            "void sub_1000(uint64_t *x8, uint64_t x0, uint64_t x1) {",
+            "    *x8 = x0 + x1;",
+            "}",
+        ];
+        for (declared, list, extra) in [
+            (&["n"][..], ", long long n", "uses x1,"),
+            (&[], "", "uses x0, x1,"),
+        ] {
+            let (shown, summary) = show("elf", "struct vec3", declared, &two);
+            assert_eq!(
+                shown[0],
+                format!("void __cdecl copy(struct vec3 *__return_storage_ptr__{list}) {{")
+            );
+            let partial = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(partial.contains(extra), "{partial}");
+            assert!(!partial.contains("x8"), "{partial}");
+        }
+
+        // C++ returns a class with a destructor of its own through memory at any
+        // size, and Rust does so with four equal floating-point members. The
+        // declaration states neither, and the code writes through x8.
+        for returns in ["struct five", "struct quad", "struct Box", "struct token"] {
+            let (shown, summary) = show("elf", returns, &["n"], &one);
+            assert_eq!(
+                shown[0],
+                format!("void __cdecl copy({returns} *__return_storage_ptr__, long long n) {{")
+            );
+            assert!(summary["partial"].is_null(), "{summary}");
+        }
+        // A field the declared type does not have: the address keeps the type
+        // the code gives it, and the parameters behind it are the declared ones.
+        let other = [
+            "struct s_1000_1 {",
+            "    uint32_t field_0;",
+            "    uint32_t field_4;",
+            "};",
+            "void sub_1000(struct s_1000_1 *x8, uint64_t x0) {",
+            "    x8->field_4 = x0;",
+            "}",
+        ];
+        let (shown, summary) = show("elf", "struct vec3", &["n"], &other);
+        assert_eq!(
+            shown[4],
+            "void __cdecl copy(struct s_1000_1 *__return_storage_ptr__, long long n) {"
+        );
+        assert_eq!(names(&shown[5]), "    __return_storage_ptr__->field_4 = n;");
+        let partial = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(
+            partial.contains("the inferred type of __return_storage_ptr__: the text reads"),
+            "{partial}"
+        );
+        // No struct to put there: the header stays as the code has it.
+        for returns in [INT64, "void"] {
+            let (shown, _) = show("elf", returns, &["n"], &one);
+            assert!(
+                shown[0].starts_with("void copy(uint64_t *x8, "),
+                "{shown:?}"
+            );
+            assert_eq!(names(&shown[1]), "    *x8 = n;", "{returns}");
+        }
+        // What the code returns beside it keeps its inferred type.
+        let both = [
+            "uint64_t sub_1000(uint64_t *x8, uint64_t x0) {",
+            "    *x8 = x0;",
+            "    return 1;",
+            "}",
+        ];
+        let (shown, summary) = show("elf", "struct vec3", &["n"], &both);
+        assert_eq!(
+            shown[0],
+            "uint64_t __cdecl copy(struct vec3 *__return_storage_ptr__, long long n) {"
+        );
+        assert_eq!(names(&shown[1]), "    __return_storage_ptr__->x = n;");
+        let partial = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(partial.contains("beside the result in memory"), "{partial}");
+        // Where the code does not use the address the prototype is shown as it
+        // is declared.
+        let without = ["void sub_1000(uint64_t x0) {", "    g_10 = x0;", "}"];
+        let (shown, _) = show("elf", "struct vec3", &["n"], &without);
+        assert_eq!(shown[0], "struct vec3 __cdecl copy(long long n) {");
+    }
+
+    /// MSVC's constructors return the object, though the PDB says void.
+    #[test]
+    fn a_constructor_that_returns_its_object_says_so() {
+        let row = || {
+            pdb_row(
+                "token::token",
+                "??0token@@QEAA@_J@Z",
+                "void",
+                &[("v", json!(null))],
+            )
+        };
+        let lines = lexed_lines(&[
+            "uint64_t *sub_1000(uint64_t *rcx, uint64_t rdx) {",
+            "    *rcx = rdx;",
+            "    return rcx;",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row()), &lines, true);
+        assert_eq!(
+            shown[0],
+            "struct token *__cdecl token::token(struct token *this, long long v) {"
+        );
+        assert_eq!(names(&shown[1]), "    this->id = v;");
+        assert_eq!(shown[2], "    return this;");
+        let lines = lexed_lines(&[
+            "void sub_1000(uint64_t *rcx, uint64_t rdx) {",
+            "    *rcx = rdx;",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&pdb_set("pe", "x86_64", row()), &lines, true);
+        assert_eq!(
+            shown[0],
+            "void __cdecl token::token(struct token *this, long long v) {"
+        );
+        assert!(names_constructor("ns::Vec<ns::T>::Vec"));
+        assert!(!names_constructor("ns::Vec<ns::Vec>::size"));
+        assert!(!names_constructor("main"));
+    }
+
+    /// x86-32: the object is in ecx, the others are on the stack, where the
+    /// text names them by their place.
+    #[test]
+    fn an_x86_32_member_function_names_its_object() {
+        let mut row = pdb_row(
+            "Box::area",
+            "?area@Box@@QBE_J_J@Z",
+            INT64,
+            &[("factor", json!(null))],
+        );
+        row["calling_convention"] = json!("thiscall");
+        let mut lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t *ecx, uint32_t rdx) {",
+            "    return rdx + *ecx;",
+            "}",
+        ]);
+        for line in &mut lines {
+            // A parameter on the stack; the names are of one length.
+            line.text = line.text.replace("rdx", "st4");
+        }
+        let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+        assert_eq!(
+            shown[0],
+            "long long __thiscall Box::area(const struct Box *this, long long factor) {"
+        );
+        assert!(shown[1].starts_with("    return st4 + "), "{}", shown[1]);
+        assert!(shown[1].contains("this"), "{}", shown[1]);
+        let reason = summary["signature"]["header_partial"].as_str().unwrap();
+        assert!(reason.starts_with("the text uses st4, which"), "{reason}");
+    }
+
+    /// A member function has its prototype as the header whether or not the
+    /// binary names it, whether or not its code uses the object, and also
+    /// when its words cannot be matched but are as many as declared.
+    #[test]
+    fn a_32_bit_member_function_keeps_its_prototype_as_the_header() {
+        let none = || json!(null);
+        let member = |ty| [(THIS, "struct Box *", none()), ("a", ty, none())];
+        for (ty, texts, header, body) in [
+            (
+                INT32,
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t stack_4) {",
+                    "    sub_2000(ecx, stack_4);",
+                ],
+                "void __thiscall Box::set(struct Box *this, int a) {",
+                "    sub_2000(this, a);",
+            ),
+            // The object is not in the header of the code, but in its body.
+            (
+                DOUBLE,
+                [
+                    "uint32_t sub_1000(uint32_t stack_4, uint32_t stack_8) {",
+                    "    sub_2000(ecx, stack_4, stack_8);",
+                ],
+                "void __thiscall Box::set(struct Box *this, double a) {",
+                "    sub_2000(this, stack_4, stack_8);",
+            ),
+            // Not matched: the declared words are one, the code has two.
+            (
+                INT32,
+                [
+                    "uint32_t sub_1000(uint32_t stack_4, uint32_t stack_8) {",
+                    "    sub_2000(ecx, stack_4, stack_8);",
+                ],
+                "void __thiscall Box::set(struct Box *this, int a) {",
+                "    sub_2000(this, stack_4, stack_8);",
+            ),
+        ] {
+            for named in [false, true] {
+                let set = pdb_set("pe", "i386", words_row("Box::set", "thiscall", &member(ty)));
+                let mut lines = lexed_lines(&[texts[0], texts[1], "}"]);
+                if named {
+                    // The name of an export, as long as the other.
+                    lines[0].text = lines[0].text.replace("sub_1000", "exported");
+                }
+                let (shown, summary) = shown_lines(&set, &lines, true);
+                assert_eq!(shown[0], header, "{named} {summary}");
+                assert_eq!(names(&shown[1]), body, "{named} {summary}");
+                let reason = summary["signature"]["header_partial"].as_str();
+                assert_eq!(
+                    reason.is_some_and(|reason| {
+                        reason.starts_with("the text uses stack_4, stack_8, which")
+                    }),
+                    body.contains("stack_"),
+                    "{summary}"
+                );
+            }
+        }
+    }
+
+    /// With another number of parameters than the prototype has, and no match,
+    /// the header keeps those of the code, but for the object in ecx.
+    #[test]
+    fn a_32_bit_member_function_with_other_words_keeps_them() {
+        let member = [
+            (THIS, "struct Box *", json!(null)),
+            ("a", INT32, json!(null)),
+        ];
+        let set = pdb_set("pe", "i386", words_row("Box::set", "thiscall", &member));
+        let lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t ecx, uint32_t stack_4, uint32_t stack_8) {",
+            "    sub_2000(ecx, stack_4, stack_8);",
+            "}",
+        ]);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(
+            shown[0],
+            "void __thiscall Box::set(struct Box *this, int a) {"
+        );
+        assert_eq!(shown[1], "    sub_2000(this, stack_4, stack_8);");
+        assert_eq!(
+            summary["signature"]["header_partial"],
+            "the text uses stack_4, stack_8, which the header does not declare: which parameter of the prototype each one is, is not known"
+        );
+        assert_eq!(summary["partial"], true);
+    }
+
+    /// The address of a structure result is the first word on the stack, also
+    /// behind an object in ecx, and a parameter of eight bytes takes two.
+    #[test]
+    fn the_result_address_comes_first_among_the_words_of_32_bit_code() {
+        let none = || json!(null);
+        let object = (THIS, "struct Box *", none());
+        let four = "uint32_t sub_1000(uint32_t ecx, uint32_t stack_4, uint32_t stack_8, uint32_t stack_c, uint32_t stack_10) {";
+        let body = "    sub_2000(ecx, stack_4, stack_8, stack_c, stack_10);";
+        for (convention, params, header, texts, shown_body) in [
+            (
+                "thiscall",
+                vec![object.clone(), ("a", INT64, none()), ("b", INT32, none())],
+                "struct vec3 *__thiscall Box::turn(struct Box *this, struct vec3 *__return_storage_ptr__, long long a, int b) {",
+                [four, body],
+                "    sub_2000(this, __return_storage_ptr__, stack_8, stack_c, b);",
+            ),
+            (
+                "thiscall",
+                vec![object, ("b", INT32, none()), ("a", DOUBLE, none())],
+                "struct vec3 *__thiscall Box::turn(struct Box *this, struct vec3 *__return_storage_ptr__, int b, double a) {",
+                [four, body],
+                "    sub_2000(this, __return_storage_ptr__, b, stack_c, stack_10);",
+            ),
+            (
+                "stdcall",
+                vec![("a", INT64, none()), ("b", INT32, none())],
+                "struct vec3 *__stdcall Box::turn(struct vec3 *__return_storage_ptr__, long long a, int b) {",
+                [
+                    "uint32_t sub_1000(uint32_t stack_4, uint32_t stack_8, uint32_t stack_c, uint32_t stack_10) {",
+                    "    sub_2000(stack_4, stack_8, stack_c, stack_10);",
+                ],
+                "    sub_2000(__return_storage_ptr__, stack_8, stack_c, b);",
+            ),
+        ] {
+            let mut row = words_row("Box::turn", convention, &params);
+            row["return"] = json!("struct vec3");
+            let set = pdb_set("pe", "i386", row.clone());
+            let lines = lexed_lines(&[texts[0], texts[1], "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], header, "{summary}");
+            assert_eq!(names(&shown[1]), shown_body, "{summary}");
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(reason.contains("a word of a parameter"), "{reason}");
+
+            // One word less than the prototype needs: nothing on the stack
+            // has a name, the object keeps its own.
+            let cut = |text: &str| {
+                text.replace(", uint32_t stack_10", "")
+                    .replace(", stack_10", "")
+            };
+            let texts = texts.map(cut);
+            let lines = lexed_lines(&[&texts[0], &texts[1], "}"]);
+            let (shown, _) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+            assert_eq!(shown[1], texts[1].replace("ecx", "this"));
+        }
+    }
+
+    /// Rows of one word each, as a PDB of 32-bit code has them.
+    fn words_row(name: &str, convention: &str, params: &[(&str, &str, Value)]) -> Value {
+        let mut row = pdb_row(name, "", "void", &[]);
+        row["calling_convention"] = json!(convention);
+        row["this"] = json!(params.first().is_some_and(|(name, ..)| *name == THIS));
+        let params = params.iter().map(|(name, ty, location)| {
+            let ty = match ty.strip_suffix(" *") {
+                Some(to) => json!({"ptr": to, "size": 4}),
+                None => json!(ty),
+            };
+            json!({"name": name, "type": ty, "location": location})
+        });
+        row["params"] = params.collect();
+        row
+    }
+
+    #[test]
+    fn the_arguments_of_a_32_bit_header_end_where_other_registers_begin() {
+        for (names, count) in [
+            (&[][..], 0),
+            (&["stack_4", "stack_8", "ebx", "esi"], 2),
+            (&["stack_4", "ecx"], 1),
+            (&["ecx"], 1),
+            (&["edx"], 0),
+            (&["edx", "stack_4"], 2),
+            (&["stack_4", "edx"], 1),
+            (&["ecx", "edx"], 2),
+            (&["ecx", "edx", "esi"], 2),
+            (&["ecx", "edx", "stack_4", "ebp"], 3),
+            (&["ecx", "stack_4", "edx"], 2),
+            (&["eax", "edx"], 0),
+        ] {
+            assert_eq!(x86_arguments(names), count, "{names:?}");
+        }
+    }
+
+    /// 32-bit code declares the registers it reads beside its arguments, as
+    /// ebx and esi in front of a `push`. The prototype has none of them and
+    /// stays the header, and the answer names them.
+    #[test]
+    fn registers_beside_the_arguments_of_32_bit_code_keep_the_prototype() {
+        let none = || json!(null);
+        let show = |set: &AnnotationSet, header: &str, body: &str| {
+            let lines = [format!("uint32_t sub_1000({header}) {{"), body.to_owned()];
+            let mut lines = words_lines(&[&lines[0], &lines[1], "}"]);
+            for line in &mut lines {
+                line.text = line.text.replace("rsi", "esi").replace("rdi", "edi");
+            }
+            shown_lines(set, &lines, true)
+        };
+        // A public symbol: the decorated name has the types alone.
+        let decorated = |convention: &str, params: &[(&str, &str, Value)]| {
+            let mut row = words_row("write", convention, params);
+            row["public"] = json!(true);
+            row["prototype"] = json!(store::PROTOTYPE_DECORATED_NAME);
+            pdb_set("pe", "i386", row)
+        };
+        let two = [("", INT32, none()), ("", INT32, none())];
+        let named = [
+            ("a", INT32, none()),
+            ("b", INT32, none()),
+            ("c", INT32, none()),
+        ];
+        let user = target_signature("pe", "i386", "void write(int a, int b)");
+        for (set, header, body, expected, shown_body, beside) in [
+            (
+                decorated("stdcall", &two),
+                "uint32_t stack_4, uint32_t stack_8, uint32_t rsi, uint32_t rdi",
+                "    sub_2000(stack_4, stack_8, rsi, rdi);",
+                "void __stdcall write(int stack_4, int stack_8) {",
+                "    sub_2000(stack_4, stack_8, esi, edi);",
+                "esi, edi, which the prototype does not pass: the values they have",
+            ),
+            (
+                decorated("cdecl", &[]),
+                "uint32_t ecx",
+                "    sub_2000(ecx);",
+                "void __cdecl write(void) {",
+                "    sub_2000(ecx);",
+                "ecx, which the prototype does not pass: the value it has",
+            ),
+            (
+                decorated("stdcall", &two[..1]),
+                "uint32_t stack_4, uint32_t ecx",
+                "    sub_2000(stack_4, ecx);",
+                "void __stdcall write(int stack_4) {",
+                "    sub_2000(stack_4, ecx);",
+                "ecx, which the prototype does not pass: the value it has",
+            ),
+            // As the optimizer passes them, whatever is declared.
+            (
+                pdb_set("pe", "i386", words_row("write", "stdcall", &named)),
+                "uint32_t ecx, uint32_t rdx, uint32_t stack_4, uint32_t rsi",
+                "    sub_2000(ecx, rdx, stack_4, rsi);",
+                "void __stdcall write(int a, int b, int c) {",
+                "    sub_2000(a, b, c, esi);",
+                "esi, which the prototype does not pass: the value it has",
+            ),
+            (
+                user,
+                "uint32_t stack_4, uint32_t stack_8, uint32_t rsi",
+                "    sub_2000(stack_4, stack_8, rsi);",
+                "void write(int a, int b) {",
+                "    sub_2000(a, b, esi);",
+                "esi, which the prototype does not pass: the value it has",
+            ),
+        ] {
+            let (shown, summary) = show(&set, header, body);
+            assert_eq!(shown[0], expected, "{summary}");
+            assert_eq!(names(&shown[1]), shown_body);
+            assert_eq!(
+                summary["signature"]["header_partial"],
+                format!("the text uses {beside} at the entry")
+            );
+            assert_eq!(summary["partial"], true, "{summary}");
+        }
+        // The engine leaves the save of ebx out of the text and out of the
+        // header, and says so in front of it: only esi is left to name.
+        let set = decorated("stdcall", &two[..1]);
+        for (header, body, reason) in [
+            (
+                "uint32_t stack_4, uint32_t rsi",
+                "    sub_2000(stack_4, rsi);",
+                json!(
+                    "the text uses esi, which the prototype does not pass: the value it has at the entry"
+                ),
+            ),
+            ("uint32_t stack_4", "    sub_2000(stack_4);", json!(null)),
+        ] {
+            let mut lines = words_lines(&[
+                "// assumes: saves of ebx not shown",
+                &format!("uint32_t sub_1000({header}) {{"),
+                body,
+                "}",
+            ]);
+            for line in &mut lines {
+                line.text = line.text.replace("rsi", "esi");
+            }
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], lines[0].text);
+            assert_eq!(shown[1], "void __stdcall write(int stack_4) {");
+            assert_eq!(summary["signature"]["header_partial"], reason);
+            assert_eq!(summary["partial"].is_null(), reason.is_null(), "{summary}");
+        }
+        // One that no line of the body has is not mentioned.
+        let set = decorated("stdcall", &two[..1]);
+        let (shown, summary) = show(
+            &set,
+            "uint32_t stack_4, uint32_t rsi",
+            "    sub_2000(stack_4);",
+        );
+        assert_eq!(shown[0], "void __stdcall write(int stack_4) {");
+        assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    /// Lines with `edx`, which the lexer above does not know as a parameter.
+    fn words_lines(texts: &[&str]) -> Vec<SourceLine> {
+        let mut lines = lexed_lines(texts);
+        for line in &mut lines {
+            line.text = line.text.replace("rdx", "edx");
+        }
+        lines
+    }
+
+    /// The code's own header does not take the register, and declares it for
+    /// a `push`. The prototype has a parameter there.
+    #[test]
+    fn a_register_the_header_declares_is_not_declared_again() {
+        let none = || json!(null);
+        let member = [(THIS, "struct Box *", none()), ("a", INT32, none())];
+        let row = |convention: &str| words_row("Box::set", convention, &member);
+        let texts = [
+            "uint32_t sub_1000(uint32_t stack_4) {",
+            "    uint32_t ecx; /* value at entry, no parameter */",
+            "    sub_2000(stack_4, ecx);",
+            "}",
+        ];
+        let set = pdb_set("pe", "i386", row("thiscall"));
+        let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(
+            shown[0], "void __thiscall Box::set(struct Box *this, int a) {",
+            "{summary}"
+        );
+        assert_eq!(shown[1], "", "{summary}");
+        assert_eq!(names(&shown[2]), "    sub_2000(a, this);", "{summary}");
+
+        // Nothing declares it here but this line.
+        let row = words_row("set", "stdcall", &member[1..]);
+        let set = pdb_set("pe", "i386", row);
+        let (shown, summary) = shown_lines(&set, &lexed_lines(&texts), true);
+        assert_eq!(shown[1], texts[1], "{summary}");
+    }
+
+    const INT32: &str = "base 4 signed int";
+    const DOUBLE: &str = "base 8 float double";
+
+    fn at(offset: i64) -> Value {
+        json!({"base": "ebp", "offset": offset})
+    }
+
+    /// The code takes exactly the registers and words the convention gives
+    /// the prototype, so each parameter has its name, or its type where the
+    /// PDB states no names.
+    #[test]
+    fn a_32_bit_windows_function_names_the_words_it_takes() {
+        let none = || json!(null);
+        let ints = |a, b| [("a", INT32, a), ("b", INT32, b)];
+        let member = || [(THIS, "struct Box *", none()), ("a", INT32, none())];
+        let two = [
+            "uint32_t sub_1000(uint32_t stack_4, uint32_t stack_8) {",
+            "    sub_2000(stack_4 + stack_8);",
+        ];
+        for (row, texts, wanted) in [
+            (
+                words_row("add", "stdcall", &ints(none(), none())),
+                two,
+                ["void __stdcall add(int a, int b) {", "    sub_2000(a + b);"],
+            ),
+            (
+                words_row("add", "cdecl", &ints(at(8), at(12))),
+                two,
+                ["void __cdecl add(int a, int b) {", "    sub_2000(a + b);"],
+            ),
+            (
+                words_row(
+                    "add",
+                    "stdcall",
+                    &[("", INT32, none()), ("", INT32, none())],
+                ),
+                two,
+                [
+                    "void __stdcall add(int stack_4, int stack_8) {",
+                    "    sub_2000(stack_4 + stack_8);",
+                ],
+            ),
+            (
+                words_row("add", "fastcall", &ints(none(), none())),
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t rdx) {",
+                    "    sub_2000(ecx + rdx);",
+                ],
+                [
+                    "void __fastcall add(int a, int b) {",
+                    "    sub_2000(a + b);",
+                ],
+            ),
+            (
+                words_row("Box::set", "thiscall", &member()),
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t stack_4) {",
+                    "    sub_2000(ecx, stack_4);",
+                ],
+                [
+                    "void __thiscall Box::set(struct Box *this, int a) {",
+                    "    sub_2000(this, a);",
+                ],
+            ),
+            // The function does not use its object.
+            (
+                words_row("Box::set", "thiscall", &member()),
+                [
+                    "uint32_t sub_1000(uint32_t stack_4) {",
+                    "    sub_2000(stack_4);",
+                ],
+                [
+                    "void __thiscall Box::set(struct Box *this, int a) {",
+                    "    sub_2000(a);",
+                ],
+            ),
+            // The second parameter is not used, and passed in registers
+            // neither would be on the stack.
+            (
+                words_row("add", "cdecl", &ints(none(), none())),
+                [
+                    "uint32_t sub_1000(uint32_t stack_4) {",
+                    "    sub_2000(stack_4);",
+                ],
+                ["void __cdecl add(int a, int b) {", "    sub_2000(a);"],
+            ),
+        ] {
+            let set = pdb_set("pe", "i386", row);
+            let (shown, summary) =
+                shown_lines(&set, &words_lines(&[texts[0], texts[1], "}"]), true);
+            assert_eq!(shown[0], wanted[0], "{summary}");
+            assert_eq!(names(&shown[1]), wanted[1], "{summary}");
+            assert!(summary["partial"].is_null(), "{summary}");
+            assert!(summary["signature"]["application"].is_null(), "{summary}");
+        }
+    }
+
+    /// A prototype somebody declares is matched with the registers of the code
+    /// as one of a PDB is, and never without the same line. One whose
+    /// convention has the registers needs none.
+    #[test]
+    fn a_declared_prototype_is_not_matched_by_registers_in_silence() {
+        for (prototype, optimized) in [
+            ("int f(int a, int b, int c)", true),
+            ("int __cdecl f(int a, int b, int c)", true),
+            ("int __stdcall f(int a, int b, int c)", true),
+            ("int __fastcall f(int a, int b, int c)", false),
+        ] {
+            let set = target_signature("pe", "i386", prototype);
+            let lines = words_lines(&[
+                "uint32_t sub_1000(uint32_t ecx, uint32_t rdx, uint32_t stack_4) {",
+                "    sub_2000(ecx + rdx, stack_4);",
+                "}",
+            ]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("{prototype} {{"), "{summary}");
+            assert_eq!(names(&shown[1]), "    sub_2000(a + b, c);", "{summary}");
+            let said = summary["signature"]["application"].as_str();
+            let expected = optimized.then_some(OPTIMIZED_PLACES);
+            assert_eq!(said, expected, "{summary}");
+            assert_eq!(summary["signature"]["source"], store::DECLARED);
+        }
+    }
+
+    /// Microsoft's optimizer passes the first two parameters of one word in
+    /// ecx and edx, whatever the function is declared as. The names follow
+    /// from the registers the code takes, and the answer says so once.
+    #[test]
+    fn a_function_the_optimizer_passes_registers_names_them_and_says_how() {
+        let none = || json!(null);
+        let three = || {
+            [
+                ("a", INT32, none()),
+                ("b", INT32, none()),
+                ("c", INT32, none()),
+            ]
+        };
+        let inferred = |summary: &Value| {
+            let said = summary["signature"]["application"].as_str();
+            said.is_some_and(|said| said.starts_with("inferred: the code takes ecx or edx"))
+        };
+        for (row, texts, wanted) in [
+            (
+                words_row("add", "cdecl", &three()),
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t rdx, uint32_t stack_4) {",
+                    "    sub_2000(ecx + rdx, stack_4);",
+                ],
+                [
+                    "void __cdecl add(int a, int b, int c) {",
+                    "    sub_2000(a + b, c);",
+                ],
+            ),
+            (
+                words_row("add", "stdcall", &three()),
+                [
+                    "uint32_t sub_1000(uint32_t rdx, uint32_t stack_4) {",
+                    "    sub_2000(rdx, stack_4);",
+                ],
+                [
+                    "void __stdcall add(int a, int b, int c) {",
+                    "    sub_2000(b, c);",
+                ],
+            ),
+            // A `double` never takes a register.
+            (
+                words_row(
+                    "add",
+                    "cdecl",
+                    &[
+                        ("a", DOUBLE, none()),
+                        ("b", INT32, none()),
+                        ("c", INT32, none()),
+                    ],
+                ),
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t rdx) {",
+                    "    sub_2000(ecx + rdx);",
+                ],
+                [
+                    "void __cdecl add(double a, int b, int c) {",
+                    "    sub_2000(b + c);",
+                ],
+            ),
+        ] {
+            let set = pdb_set("pe", "i386", row);
+            let lines = words_lines(&[texts[0], texts[1], "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], wanted[0], "{summary}");
+            assert_eq!(names(&shown[1]), wanted[1], "{summary}");
+            assert!(summary["partial"].is_null(), "{summary}");
+            assert!(inferred(&summary), "{summary}");
+        }
+
+        // The header of a cdecl function has a register its body never reads:
+        // that alone does not say how the others are passed.
+        for (params, texts, wanted) in [
+            (
+                &three()[..1],
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t rdx, uint32_t stack_4) {",
+                    "    sub_2000(stack_4);",
+                ],
+                "    sub_2000(a);",
+            ),
+            (
+                &three()[..],
+                [
+                    "uint32_t sub_1000(uint32_t ecx, uint32_t stack_4) {",
+                    "    sub_2000(stack_4);",
+                ],
+                "    sub_2000(stack_4);",
+            ),
+        ] {
+            let set = pdb_set("pe", "i386", words_row("add", "cdecl", params));
+            let lines = words_lines(&[texts[0], texts[1], "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(names(&shown[1]), wanted, "{summary}");
+            assert!(!inferred(&summary), "{summary}");
+            // The declaration is the header. A word of the body it does not
+            // name is listed.
+            let known = params.len() == 1;
+            let whole = [
+                "void __cdecl add(int a, int b, int c) {",
+                "void __cdecl add(int a) {",
+            ];
+            assert_eq!(shown[0], whole[usize::from(known)]);
+            let reason = &summary["signature"]["header_partial"];
+            assert_eq!(reason.is_null(), known, "{summary}");
+            assert_eq!(summary["partial"].is_null(), known, "{summary}");
+            assert!(
+                known || reason.to_string().contains("the text uses stack_4"),
+                "{summary}"
+            );
+        }
+
+        // Both ways fit: `stack_4` is `a` in one and `c` in the other.
+        let one = [
+            "uint32_t sub_1000(uint32_t stack_4) {",
+            "    sub_2000(stack_4);",
+        ];
+        // Here the PDB states the second for `c`, but the code takes no
+        // register that would show it for the others.
+        let mut stated = three();
+        stated[2].2 = at(8);
+        for row in [
+            words_row("add", "cdecl", &three()),
+            words_row("add", "stdcall", &three()),
+            words_row("add", "cdecl", &stated),
+            // Zword does not know this convention.
+            words_row("add", "vectorcall", &three()),
+        ] {
+            let set = pdb_set("pe", "i386", row);
+            let lines = words_lines(&[one[0], one[1], "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert!(
+                shown[0].ends_with(" add(int a, int b, int c) {"),
+                "{shown:?}"
+            );
+            assert_eq!(names(&shown[1]), one[1]);
+            assert!(!inferred(&summary), "{summary}");
+            let reason = summary["signature"]["header_partial"].as_str().unwrap();
+            assert!(reason.ends_with("each one is, is not known"), "{reason}");
+        }
+    }
+
+    /// Every number of stack words is matched as the convention has them, and
+    /// one parameter more or less, or a place the PDB states elsewhere, never.
+    #[test]
+    fn the_words_of_32_bit_code_are_matched_only_when_all_of_them_agree() {
+        for count in 1..=STACK_WORDS.len() + 2 {
+            let names: Vec<String> = (0..count).map(|index| format!("p{index}")).collect();
+            for (more, moved) in [(0, false), (1, false), (0, true)] {
+                let params: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let place = 8 + 4 * index as i64 + 4 * i64::from(moved);
+                        (name.as_str(), INT32, at(place))
+                    })
+                    .collect();
+                let set = pdb_set("pe", "i386", words_row("f", "stdcall", &params));
+                let words = (0..count + more).map(|index| format!("stack_{:x}", 4 * index + 4));
+                let words: Vec<String> = words.collect();
+                let header = format!(
+                    "uint32_t sub_1000(uint32_t {}) {{",
+                    words.join(", uint32_t ")
+                );
+                let used = |names: &[String]| format!("    sub_2000({});", names.join(", "));
+                let body = used(&words);
+                let (shown, _) = shown_lines(&set, &lexed_lines(&[&header, &body, "}"]), true);
+                let fits = more == 0 && !moved && count <= STACK_WORDS.len();
+                assert_eq!(
+                    self::names(&shown[1]),
+                    if fits { used(&names) } else { body },
+                    "{count}"
+                );
+            }
+        }
+    }
+
+    /// A name of the code that the shown header does not declare never stands
+    /// in the text without a reason.
+    #[test]
+    fn a_name_the_32_bit_header_does_not_declare_has_a_reason() {
+        let none = || json!(null);
+        let words = [
+            "uint32_t sub_1000(uint32_t stack_4, uint32_t stack_8, uint32_t stack_c) {",
+            "    sub_2000(stack_4 + stack_8, stack_c);",
+        ];
+        let ints = || [("a", INT32, none()), ("b", INT32, none())];
+        let wide = "each one is a word of a parameter that takes more than one";
+        let unknown = "which parameter of the prototype each one is, is not known";
+        for (row, formats, body, names, why) in [
+            // `b` has its name; the words of the `double` keep theirs.
+            (
+                words_row(
+                    "add",
+                    "stdcall",
+                    &[("a", DOUBLE, none()), ("b", INT32, none())],
+                ),
+                &["pe", "elf"][..],
+                "    sub_2000(stack_4 + stack_8, b);",
+                "stack_4, stack_8",
+                wide,
+            ),
+            // As many words as declared, and a place that differs.
+            (
+                words_row(
+                    "add",
+                    "cdecl",
+                    &[
+                        ("a", INT32, at(12)),
+                        ("b", INT32, at(8)),
+                        ("c", INT32, at(16)),
+                    ],
+                ),
+                &["pe"],
+                words[1],
+                "stack_4, stack_8, stack_c",
+                unknown,
+            ),
+        ] {
+            for format in formats {
+                let mut row = row.clone();
+                if *format == "elf" {
+                    row["calling_convention"] = json!(null);
+                }
+                let set = pdb_set(format, "i386", row);
+                let lines = lexed_lines(&[words[0], words[1], "}"]);
+                let (shown, summary) = shown_lines(&set, &lines, true);
+                assert!(shown[0].contains("add("), "{shown:?}");
+                assert_eq!(self::names(&shown[1]), body);
+                let reason = summary["signature"]["header_partial"].as_str().unwrap();
+                assert_eq!(
+                    reason,
+                    format!("the text uses {names}, which the header does not declare: {why}")
+                );
+                assert_eq!(summary["partial"], true, "{summary}");
+            }
+        }
+
+        // A register the code reads although its own header leaves it out,
+        // as in `DName::operator+` of the 32-bit msvcrt.dll.
+        let member = [(THIS, "struct Box *", none()), ("a", INT32, none())];
+        let set = pdb_set("pe", "i386", words_row("Box::add", "thiscall", &member));
+        let mut lines = lexed_lines(&[
+            "uint32_t sub_1000(uint32_t stack_4) {",
+            "    sub_2000(ecx, stack_4);",
+            "}",
+        ]);
+        for token in &mut lines[1].tokens {
+            if token.kind == TokenKind::Param && token.len == 3 {
+                token.kind = TokenKind::Global;
+            }
+        }
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(
+            shown[0],
+            "void __thiscall Box::add(struct Box *this, int a) {"
+        );
+        assert_eq!(self::names(&shown[1]), "    sub_2000(this, a);");
+        assert!(
+            summary["signature"]["header_partial"].is_null(),
+            "{summary}"
+        );
+        // No parameter of this one is in ecx.
+        let row = words_row("add", "stdcall", &[("a", INT32, none())]);
+        let (shown, summary) = shown_lines(&pdb_set("pe", "i386", row), &lines, true);
+        assert_eq!(self::names(&shown[1]), "    sub_2000(ecx, a);");
+        assert_eq!(
+            summary["signature"]["header_partial"],
+            "the text uses ecx, which neither the header nor the code's own parameters declare: the value it has at the entry"
+        );
+
+        // With one word more than declared none of them has a name.
+        for (format, header) in [
+            ("pe", "void __stdcall add(int a, int b) {"),
+            ("elf", "void add(int a, int b) {"),
+        ] {
+            let mut row = words_row("add", "stdcall", &ints());
+            if format == "elf" {
+                row["calling_convention"] = none();
+            }
+            let set = pdb_set(format, "i386", row);
+            let lines = lexed_lines(&[words[0], words[1], "}"]);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], header);
+            assert_eq!(self::names(&shown[1]), words[1]);
+            assert_eq!(
+                summary["signature"]["header_partial"],
+                format!(
+                    "the text uses stack_4, stack_8, stack_c, which the header does not declare: {unknown}"
+                )
+            );
+        }
+
+        // Nothing is said of a name the text does not use.
+        let swapped = [
+            ("a", INT32, at(12)),
+            ("b", INT32, at(8)),
+            ("c", INT32, at(16)),
+        ];
+        let set = pdb_set("pe", "i386", words_row("add", "stdcall", &swapped));
+        let lines = lexed_lines(&[words[0], "    sub_2000(1);", "}"]);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], "void __stdcall add(int a, int b, int c) {");
+        assert!(summary["partial"].is_null(), "{summary}");
     }
 }

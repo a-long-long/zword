@@ -15,6 +15,10 @@ use std::process::Command;
 use zword::elf_rel::LayoutReport;
 use zword::image::Image;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -416,7 +420,7 @@ fn mingw_coff_object_is_laid_out_as_a_pe_image() {
 fn zword(arguments: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(arguments)
-        .output()
+        .answer()
         .unwrap();
     assert!(
         output.status.success(),
@@ -433,7 +437,7 @@ fn zword(arguments: &[&str]) -> serde_json::Value {
 fn zword_refused(arguments: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(arguments)
-        .output()
+        .answer()
         .unwrap();
     assert!(
         !output.status.success(),

@@ -959,7 +959,7 @@ fn publish(
         &artifact_id,
         profile,
     );
-    match fs::hard_link(&temporary, &destination) {
+    match crate::store::publish_new(&temporary, &destination) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             open_artifact(
@@ -983,7 +983,7 @@ fn publish(
     id_file.write_all(artifact_id.as_bytes())?;
     id_file.sync_all()?;
     drop(id_file);
-    fs::hard_link(&staged_id, lookup).context("publishing Dalvik pseudocode lookup")?;
+    crate::store::publish_new(&staged_id, lookup).context("publishing Dalvik pseudocode lookup")?;
     sync_directory(directory)?;
     Ok(DexPseudocodeArtifact {
         artifact_id,

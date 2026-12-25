@@ -645,6 +645,8 @@ mod tests {
                     pe_tolerant_runtime_table: false,
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
+                    arm32_extra_loads: false,
+                    own_address_reads: false,
                     arm32_thumb_calls: false,
                     arm32_literal_pools: false,
                     arm32_raw_tables: false,
@@ -654,6 +656,9 @@ mod tests {
                     macho_prelinked_sections: false,
                     fileset_starts: None,
                     elf_unwind_row_interiors: false,
+                    frame_starts: false,
+                    elf_header_starts: true,
+                    pe_i386_hotpatch_starts: false,
                 },
             );
             assert!(
@@ -677,6 +682,8 @@ mod tests {
                     pe_tolerant_runtime_table: false,
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
+                    arm32_extra_loads: false,
+                    own_address_reads: false,
                     arm32_thumb_calls: false,
                     arm32_literal_pools: false,
                     arm32_raw_tables: false,
@@ -686,6 +693,9 @@ mod tests {
                     macho_prelinked_sections: false,
                     fileset_starts: None,
                     elf_unwind_row_interiors: false,
+                    frame_starts: false,
+                    elf_header_starts: true,
+                    pe_i386_hotpatch_starts: false,
                 },
             );
             let resolver = result

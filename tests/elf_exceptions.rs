@@ -1,12 +1,16 @@
-//! Linked x86-64 C++ fixtures with compiler-generated FDEs and LSDAs.
+//! Linked C++ fixtures with compiler-generated FDEs and LSDAs.
 //! See tests/fixtures/elf_exceptions/README.md for the source and layout.
-//! Only the analysis CLI runs. Both shared objects are data.
+//! Only the analysis CLI runs. The shared objects are data.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 use zword::decompile::Unknown;
+
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
 
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
@@ -24,7 +28,7 @@ fn decompile(path: &Path, function: &str) -> (Value, Vec<Unknown>) {
         .arg(path)
         .args([function, "--detail", "full", "--store"])
         .arg(&scratch.0)
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),
@@ -125,6 +129,28 @@ fn clang_split_headers_can_point_to_the_hot_or_cold_part() {
     }
 }
 
+/// The body returns and has no call that does not. The pad ends in
+/// `_Unwind_Resume`, with no trap instruction behind it.
+#[test]
+fn a_pad_that_ends_in_a_call_shows_no_trap() {
+    for (file, function) in [
+        ("gcc-pad.elf", "defined_pad"),
+        ("pads-aarch64.elf", "cleaned"),
+    ] {
+        let (answer, _) = decompile(&fixture(file), function);
+        let text = answer["pseudocode"].as_str().unwrap();
+        let (body, pad) = text.split_once("\n// landing pad 0x").unwrap();
+        assert!(body.contains("return"), "{text}");
+        assert!(!body.contains("__no_fallthrough"), "{text}");
+        assert!(pad.contains("_Unwind_Resume("), "{text}");
+        assert!(
+            pad.contains("__no_fallthrough(); /* inferred after call */"),
+            "{text}"
+        );
+        assert!(!text.contains("__trap()"), "{text}");
+    }
+}
+
 #[test]
 fn both_clang_fragments_keep_their_distinct_owners() {
     let path = fixture("clang-split.elf");
@@ -158,5 +184,139 @@ fn both_clang_fragments_keep_their_distinct_owners() {
         );
         assert_eq!(unknowns.len(), 1, "{unknowns:?}");
         assert!(unknowns[0].reason.contains(owner), "{unknowns:?}");
+    }
+}
+
+#[test]
+fn aarch64_handlers_follow_the_body_as_routines_of_their_own() {
+    let path = fixture("pads-aarch64.elf");
+    for (function, pads, calls) in [
+        (
+            "caught",
+            &["106f0", "1071c"][..],
+            &["__cxa_begin_catch(", "backup(", "_Unwind_Resume("][..],
+        ),
+        ("cleaned", &["10760"], &["_Unwind_Resume("]),
+        ("limited", &["10780"], &["__cxa_call_unexpected("]),
+    ] {
+        let (answer, unknowns) = decompile(&path, function);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            answer["decompilation"]["landing_pads"]["shown"],
+            pads.len(),
+            "{text}"
+        );
+        for pad in pads {
+            assert!(text.contains(&format!("landing_pad_{pad}(")), "{text}");
+        }
+        for call in calls {
+            assert!(text.contains(call), "{function} without {call}: {text}");
+        }
+        // The registers the AArch64 personality sets, not those of x86-64.
+        assert!(text.contains(" x0 = the exception object"), "{text}");
+        assert!(text.contains(" x1 = the selector"), "{text}");
+        assert!(!text.contains("rax") && !text.contains("rsp"), "{text}");
+        assert_eq!(answer["status"], "complete", "{function}: {unknowns:?}");
+        assert!(unknowns.is_empty(), "{unknowns:?}");
+    }
+}
+
+/// RISC-V has an index of its frame descriptions, 32-bit ARM an exception
+/// index of its own, and the others only the frame descriptions themselves,
+/// in both byte orders and pointer widths.
+#[test]
+fn handlers_of_other_cpus_are_named_and_make_the_function_partial() {
+    for (name, record) in [
+        ("riscv64", "the FDE at"),
+        ("i386", "the FDE at"),
+        ("arm", "the exception index row at"),
+        ("mips", "the FDE at"),
+        ("sparcv9", "the FDE at"),
+    ] {
+        let path = fixture(&format!("pads-{name}.elf"));
+        for (function, count) in [("caught", 2), ("cleaned", 1), ("limited", 1)] {
+            let (answer, unknowns) = decompile(&path, function);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert_eq!(answer["status"], "partial", "{name}: {text}");
+            assert_eq!(
+                answer["decompilation"]["landing_pads"]["not_shown"], count,
+                "{name}: {text}"
+            );
+            assert!(
+                text.contains(&format!("// landing pads not shown: {count} ("))
+                    && text.contains("not shown for this architecture")
+                    && text.contains(&format!(", named by {record} 0x")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains("landing_pad_"), "{name}: {text}");
+            assert!(
+                unknowns
+                    .iter()
+                    .any(|gap| gap.reason.contains("not shown: code the unwinder enters")),
+                "{name}: {unknowns:?}"
+            );
+        }
+    }
+}
+
+/// Without an index of the frame descriptions, and in Mach-O images, whose
+/// compact unwind rows name the table or leave the function to its frame
+/// description. LLD lists the table of such a function too.
+#[test]
+fn x86_64_handlers_are_shown_whatever_names_their_table() {
+    for (name, functions, record) in [
+        (
+            "pads-x86_64-noindex.elf",
+            ["0x1630", "0x1670", "0x16a0", "0x16c0"],
+            "the FDE at",
+        ),
+        (
+            "pads-compact.dylib",
+            ["0x550", "0x5a0", "0x5e0", "0x600"],
+            "the compact unwind descriptor at",
+        ),
+        (
+            "pads-framed.dylib",
+            ["0x550", "0x5a0", "0x5e0", "0x600"],
+            "the compact unwind descriptor at",
+        ),
+    ] {
+        let path = fixture(name);
+        let [caught, cleaned, limited, plain] = functions;
+        for (function, count, call) in [
+            (caught, 2, "__cxa_begin_catch("),
+            (cleaned, 1, "_Unwind_Resume("),
+            (limited, 1, "__cxa_call_unexpected("),
+        ] {
+            let (answer, unknowns) = decompile(&path, function);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert_eq!(
+                answer["decompilation"]["landing_pads"]["shown"], count,
+                "{name}: {text}"
+            );
+            assert!(
+                text.contains(call) && text.contains(&format!(", named by {record} 0x")),
+                "{name}: {text}"
+            );
+            assert_eq!(answer["status"], "complete", "{name}: {unknowns:?}");
+        }
+        let (answer, _) = decompile(&path, plain);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(!text.contains("landing pad"), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_function_without_a_handler_says_nothing_about_handlers() {
+    for name in ["aarch64", "riscv64", "i386", "arm", "mips", "sparcv9"] {
+        let (answer, unknowns) = decompile(&fixture(&format!("pads-{name}.elf")), "plain");
+        let text = answer["pseudocode"].as_str().unwrap();
+        // The others are partial for instructions that are not modeled: on
+        // i386 the call that reads the program counter.
+        if matches!(name, "aarch64" | "riscv64" | "arm") {
+            assert_eq!(answer["status"], "complete", "{name}: {unknowns:?}");
+        }
+        assert!(answer["decompilation"].get("landing_pads").is_none());
+        assert!(!text.contains("landing pad"), "{name}: {text}");
     }
 }

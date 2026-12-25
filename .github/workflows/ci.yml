@@ -7,6 +7,12 @@ name: CI
 #
 # Pull request runs get a read-only token and no secrets. No job here uses
 # `pull_request_target` or references a secret.
+#
+# A push to a private repository runs the short checks, Linux clippy and the
+# Ubuntu tests. Every other run is a full one with all platforms: pull
+# requests, pushes to a public repository, and manual runs
+# (`gh workflow run ci.yml --ref <branch>`). A release candidate needs a
+# successful full run on its exact commit.
 
 on:
   push:
@@ -18,7 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # By event too: a push must not cancel a full run of the same branch.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -38,6 +45,8 @@ jobs:
   toolchain:
     name: toolchain pin
     runs-on: ubuntu-latest
+    outputs:
+      full: ${{ github.event_name != 'push' || !github.event.repository.private }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -118,10 +127,11 @@ jobs:
     # Every other clippy finding is a warning: counted in the job summary,
     # not failed on, until the tree is clean.
     name: clippy (${{ matrix.os }})
+    needs: toolchain
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.toolchain.outputs.full == 'true' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -145,9 +155,17 @@ jobs:
       # compiling under the same denied lints; no other job builds it.
       - name: Clippy with the bench-switches feature
         run: cargo clippy --all-targets --locked --features bench-switches --message-format=short
+      # Intel Macs build from source: there is no release archive for them.
+      - name: Type-check for Intel Macs
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --all-targets --locked --target x86_64-apple-darwin
 
   msrv:
     name: MSRV (rust-version in Cargo.toml)
+    needs: toolchain
+    if: needs.toolchain.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -163,8 +181,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
+      - name: Add swap for the check of the unit tests
+        # One compiler process needs up to 7.6 GB for them, and two at once
+        # 9.6 GB: the runner has 8 GB and was lost. Compare the swap step of
+        # the generic-unix job.
+        shell: bash
+        run: |
+          swap=/mnt/zword-swap
+          sudo mkdir -p /mnt
+          free_gib=$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')
+          size=$(( free_gib - 6 < 6 ? free_gib - 6 : 6 ))
+          if (( size < 2 )); then echo "only ${free_gib} GiB free: no swap added" >&2; exit 0; fi
+          sudo fallocate -l "${size}G" "$swap" || sudo dd if=/dev/zero of="$swap" bs=1M count=$(( size * 1024 )) status=none
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
       # `+` overrides rust-toolchain.toml, which names the release compiler.
-      - run: cargo +${{ steps.msrv.outputs.version }} check --all-targets --locked
+      - run: cargo +${{ steps.msrv.outputs.version }} check --all-targets --locked -j 1
 
   other-unix:
     # Android reports target_os = "android", not "linux", and the BSDs take
@@ -173,6 +207,8 @@ jobs:
     # C compiler. Warnings fail: on these targets they mean a gate is wrong.
     # The generic-unix job below runs the portable paths these targets take.
     name: check (${{ matrix.target }})
+    needs: toolchain
+    if: needs.toolchain.outputs.full == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -201,6 +237,8 @@ jobs:
     # links), so the suite exercises them at run time. Tests that need a
     # Linux-only feature are compiled out or ignored with a reason there.
     name: test (generic Unix paths on Linux)
+    needs: toolchain
+    if: needs.toolchain.outputs.full == 'true'
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "--cfg zword_generic_unix -D warnings"
@@ -259,6 +297,8 @@ jobs:
     # does not matter to a static binary. Rust's musl targets link with their
     # own CRT objects and libc.a, through the toolchain's rust-lld.
     name: test (${{ matrix.target }})
+    needs: toolchain
+    if: needs.toolchain.outputs.full == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -348,11 +388,12 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    needs: toolchain
     strategy:
       fail-fast: false
       matrix:
         # macos-latest is Apple silicon (arm64).
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.toolchain.outputs.full == 'true' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -466,6 +507,8 @@ jobs:
     # corruption tests at four times the default iteration count, with a seed
     # that changes every run. Failing inputs are uploaded for reproduction.
     name: hostile inputs
+    needs: toolchain
+    if: needs.toolchain.outputs.full == 'true'
     runs-on: ubuntu-latest
     env:
       ZWORD_HOSTILE_SCALE: "4"

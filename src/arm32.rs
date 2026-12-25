@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv7::{ConditionCode, DecodeError, InstDecoder, Instruction, Opcode, Operand};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArmMode {
     Arm,
@@ -155,8 +155,15 @@ pub(crate) fn a32_apcs_restore(word: u32) -> Option<ApcsLoad> {
     a32_apcs_load(word).filter(|load| load.list & 0xc000 == 0x4000 && load.condition == 14)
 }
 
+#[path = "arm32_a32_extra.rs"]
+mod a32_extra;
 #[path = "arm32_a32_system.rs"]
 mod a32_system;
+#[path = "arm32_texts.rs"]
+mod texts;
+#[cfg(test)]
+#[path = "arm32_texts_tests.rs"]
+mod texts_tests;
 
 #[derive(Debug, Clone, Copy)]
 struct Direct {
@@ -174,6 +181,9 @@ pub(crate) struct Decoded {
     flow: Option<FlowControl>,
     direct: Option<Direct>,
     extension: Option<Extension>,
+    /// The instruction as [`texts`] corrects it: the A32 word, or the two
+    /// halfwords of a T32 one with the first one high.
+    corrected: Option<(ArmMode, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +265,11 @@ impl Decoded {
     }
 
     pub(crate) fn text(&self) -> String {
+        if let Some((ArmMode::Arm, word)) = self.corrected
+            && let Some(text) = texts::extend_and_add(word)
+        {
+            return text;
+        }
         match &self.extension {
             Some(Extension::Preload(hint, address)) => return address.text(*hint),
             Some(Extension::Parallel(operation, [rd, rn, rm], condition)) => {
@@ -292,7 +307,15 @@ impl Decoded {
             }
             _ => {}
         }
+        if let Some((ArmMode::Thumb, word)) = self.corrected
+            && let Some(text) = texts::coprocessor(word)
+        {
+            return text;
+        }
         match &self.instruction {
+            Ok(instruction) if self.corrected.is_some() => {
+                texts::shift_amounts(instruction.to_string())
+            }
             Ok(instruction) => instruction.to_string(),
             Err(error) => error.to_string(),
         }
@@ -380,6 +403,46 @@ pub(crate) fn direct_call(mode: ArmMode, bytes: &[u8], address: u64) -> Option<(
     Some((direct.target(address)?, direct.mode))
 }
 
+/// The address of the constant that `bytes`, one whole instruction at
+/// `address` in `mode`, loads from beside the code: `LDR Rt, [PC, #imm]` or
+/// `VLDR` of a single or double from there.
+pub(crate) fn literal_address(mode: ArmMode, bytes: &[u8], address: u64) -> Option<u64> {
+    let (offset, add) = match (mode, bytes) {
+        (ArmMode::Arm, &[b0, b1, b2, b3]) => {
+            let word = u32::from_le_bytes([b0, b1, b2, b3]);
+            let offset = match word {
+                _ if word >> 28 == 0xf => return None,
+                _ if word & 0x0f7f_0000 == 0x051f_0000 => word & 0xfff,
+                _ if word & 0x0f3f_0e00 == 0x0d1f_0a00 => (word & 0xff) * 4,
+                _ => return None,
+            };
+            (offset, word & 1 << 23 != 0)
+        }
+        (ArmMode::Thumb, &[b0, 0x48..=0x4f]) => (u32::from(b0) * 4, true),
+        (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
+            let first = u16::from_le_bytes([b0, b1]);
+            let second = u32::from(u16::from_le_bytes([b2, b3]));
+            let offset = match first {
+                _ if first & 0xff7f == 0xf85f => second & 0xfff,
+                _ if first & 0xff3f == 0xed1f && second & 0x0e00 == 0x0a00 => (second & 0xff) * 4,
+                _ => return None,
+            };
+            (offset, first & 1 << 7 != 0)
+        }
+        _ => return None,
+    };
+    let ahead = match mode {
+        ArmMode::Arm => 8,
+        ArmMode::Thumb => 4,
+    };
+    let base = u32::try_from(address).ok()?.wrapping_add(ahead) & !3;
+    Some(u64::from(if add {
+        base.wrapping_add(offset)
+    } else {
+        base.wrapping_sub(offset)
+    }))
+}
+
 /// The destination, its instruction set and the kind of the branch or call
 /// to a fixed address that `bytes`, one whole instruction, encode at
 /// `address` in `mode`.
@@ -397,6 +460,136 @@ pub(crate) fn direct(
         _ => None,
     }?;
     Some((direct.target(address)?, direct.mode, direct.flow))
+}
+
+/// A stub that a linker puts between a branch and a target out of its reach
+/// or in the other instruction set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Veneer {
+    /// The address it leads to and the instruction set there.
+    pub(crate) target: (u64, ArmMode),
+    /// Its bytes from the first one on, with the constant.
+    pub(crate) length: u64,
+}
+
+/// The veneer at `address`, whose code in `mode` starts with `bytes`: one of
+/// the fixed stubs of GNU ld (`elf32-arm.c`, `elf32_arm_stub_*`) and LLD
+/// (`Thunks.cpp`). They use IP alone, or take back what else they use.
+///
+/// Not among them, and so ordinary code to whoever reads them: the stubs for
+/// TLS descriptors, which write R1, those for NaCl, the secure gateways of
+/// v8-M (`sg; b.w`), the `bx` of a register for v4 (`tst; moveq pc; bx`), and
+/// the ones without a constant for v6-M code that may not be read.
+///
+/// All of LLD's were compared with what it writes. Of GNU ld's these were seen
+/// in files: `ldr pc, [pc, #-4]`, and `bx pc; b .-2` with `b`, `ldr ip, [pc];
+/// add pc, ip, pc` or `ldr ip, [pc, #4]; add ip, pc, ip; bx ip` behind it. The
+/// others are from its source.
+pub(crate) fn veneer(mode: ArmMode, bytes: &[u8], address: u64) -> Option<Veneer> {
+    let word = |index: usize| {
+        let bytes = bytes.get(4 * index..4 * index + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let pc = |offset: u32| Some(u32::try_from(address).ok()?.wrapping_add(offset));
+    let (pointer, length) = match mode {
+        ArmMode::Thumb => {
+            // The halves of a constant in `movw ip` and `movt ip`.
+            let half = |first: u16, second: u16, operation: u16| {
+                (first & 0xfbf0 == operation && second & 0x8f00 == 0x0c00).then_some(
+                    u32::from(first & 15) << 12
+                        | u32::from(first >> 10 & 1) << 11
+                        | u32::from(second >> 12 & 7) << 8
+                        | u32::from(second & 0xff),
+                )
+            };
+            let mut code = [0_u16; 6];
+            for (code, bytes) in code.iter_mut().zip(bytes.chunks_exact(2)) {
+                *code = u16::from_le_bytes([bytes[0], bytes[1]]);
+            }
+            let aligned = address.is_multiple_of(4);
+            match code {
+                // `bx pc`, then `nop` or `b .-2`, which never runs. A `b` or one
+                // of the A32 stubs is behind it; other code there is the target.
+                [0x4778, 0x46c0 | 0xbf00 | 0xe7fd, ..] if aligned => {
+                    let (next, behind) = (address + 4, &bytes[4..]);
+                    let jump = behind.get(..4);
+                    let jump = jump.and_then(|word| direct(ArmMode::Arm, word, next));
+                    let (target, length) = match jump {
+                        Some((target, mode, FlowControl::UnconditionalBranch)) => {
+                            ((target, mode), 4)
+                        }
+                        _ => veneer(ArmMode::Arm, behind, next)
+                            .map_or(((next, ArmMode::Arm), 0), |stub| (stub.target, stub.length)),
+                    };
+                    return Some(Veneer {
+                        target,
+                        length: length + 4,
+                    });
+                }
+                // `ldr.w pc, [pc, #0]` and `[pc, #-0]`.
+                [0xf8df | 0xf85f, 0xf000, ..] if aligned => (word(1)?, 8),
+                // For v6-M. `push {r0}; ldr r0, [pc, #8]; mov ip, r0;
+                // pop {r0}; bx ip`.
+                [0xb401, 0x4802, 0x4684, 0xbc01, 0x4760, _] if aligned => (word(3)?, 16),
+                // The same with `mov ip, pc; add ip, r0`.
+                [0xb401, 0x4802, 0x46fc, 0x4484, 0xbc01, 0x4760] if aligned => {
+                    (word(3)?.wrapping_add(pc(8)?), 16)
+                }
+                // The same with `add pc, ip`, which stays in Thumb code.
+                [0xb401, 0x4802, 0x4684, 0xbc01, 0x44e7, _] if aligned => {
+                    (word(3)?.wrapping_add(pc(12)?) | 1, 16)
+                }
+                // `push {r0, r1}; ldr r0, [pc, #4]; str r0, [sp, #4];
+                // pop {r0, pc}`.
+                [0xb403, 0x4801, 0x9001, 0xbd01, ..] if aligned => (word(2)?, 12),
+                [low, low_next, high, high_next, rest @ ..] => {
+                    let low = half(low, low_next, 0xf240)?;
+                    let ip = low | half(high, high_next, 0xf2c0)? << 16;
+                    match rest {
+                        // `bx ip`.
+                        [0x4760, _] => (ip, 10),
+                        // `add ip, pc; bx ip`.
+                        [0x44fc, 0x4760] => (ip.wrapping_add(pc(12)?), 12),
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        ArmMode::Arm => {
+            const BX_IP: u32 = 0xe12f_ff1c;
+            let half = |word: u32, operation: u32| {
+                (word & 0xfff0_f000 == operation).then_some(word >> 4 & 0xf000 | word & 0xfff)
+            };
+            match (word(0)?, word(1)?) {
+                // `ldr pc, [pc, #-4]`.
+                (0xe51f_f004, pointer) => (pointer, 8),
+                // `ldr ip, [pc]; bx ip`.
+                (0xe59f_c000, BX_IP) => (word(2)?, 12),
+                // `ldr ip, [pc]; add pc, pc, ip`, or `add pc, ip, pc`.
+                (0xe59f_c000, 0xe08f_f00c | 0xe08c_f00f) => (word(2)?.wrapping_add(pc(12)?), 12),
+                // `ldr ip, [pc, #4]; add ip, pc, ip; bx ip`, or `add ip, ip, pc`.
+                (0xe59f_c004, 0xe08f_c00c | 0xe08c_c00f) if word(2)? == BX_IP => {
+                    (word(3)?.wrapping_add(pc(12)?), 16)
+                }
+                // `movw ip, #low; movt ip, #high`.
+                (low, high) => {
+                    let ip = half(low, 0xe300_c000)? | half(high, 0xe340_c000)? << 16;
+                    match word(2)? {
+                        BX_IP => (ip, 12),
+                        // `add ip, ip, pc; bx ip`.
+                        0xe08c_c00f if word(3)? == BX_IP => (ip.wrapping_add(pc(16)?), 16),
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    };
+    let target = match pointer % 4 {
+        0 => (u64::from(pointer), ArmMode::Arm),
+        2 => return None,
+        _ => (u64::from(pointer - 1), ArmMode::Thumb),
+    };
+    Some(Veneer { target, length })
 }
 
 impl Direct {
@@ -417,6 +610,20 @@ pub(crate) fn decode_with_profile(
     address: u64,
     profile: DecodeProfile,
 ) -> Decoded {
+    decode_with_extra_loads(mode, bytes, address, profile, false)
+}
+
+/// [`decode_with_profile`], reading as well, where `extra_loads` is set, the
+/// valid A32 extra loads and stores the instruction decoder refuses
+/// (`a32_extra`), and with the operands it reads wrongly corrected
+/// (`texts`). Every graph saved before 0.2.5 was decoded without them.
+pub(crate) fn decode_with_extra_loads(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: u64,
+    profile: DecodeProfile,
+    extra_loads: bool,
+) -> Decoded {
     let alignment = if mode == ArmMode::Arm { 4 } else { 2 };
     let width = match mode {
         ArmMode::Arm => 4,
@@ -432,13 +639,36 @@ pub(crate) fn decode_with_profile(
             flow: None,
             direct: None,
             extension: None,
+            corrected: None,
         };
     }
 
     let bytes = &bytes[..width];
-    let instruction = InstDecoder::default()
+    let mut instruction = InstDecoder::default()
         .with_thumb_mode(mode == ArmMode::Thumb)
         .decode(&mut U8Reader::new(bytes));
+    if extra_loads
+        && instruction.is_err()
+        && mode == ArmMode::Arm
+        && let [b0, b1, b2, b3] = *bytes
+        && let Some(read) = a32_extra::decode(u32::from_le_bytes([b0, b1, b2, b3]))
+    {
+        instruction = Ok(read);
+    }
+    let corrected = match *bytes {
+        // The instruction decoder refuses some A32 words the extensions read.
+        [b0, b1, b2, b3] if extra_loads && (mode == ArmMode::Arm || instruction.is_ok()) => Some((
+            mode,
+            match mode {
+                ArmMode::Arm => u32::from_le_bytes([b0, b1, b2, b3]),
+                ArmMode::Thumb => u32::from_le_bytes([b2, b3, b0, b1]),
+            },
+        )),
+        _ => None,
+    };
+    if let (Some((mode, word)), Ok(instruction)) = (corrected, &mut instruction) {
+        texts::correct(mode, word, instruction);
+    }
     let extensions = profile != DecodeProfile::Legacy;
     let extension = match (extensions, mode, bytes) {
         (true, ArmMode::Arm, [a, b, c, d]) => {
@@ -496,6 +726,7 @@ pub(crate) fn decode_with_profile(
         flow,
         direct,
         extension,
+        corrected,
     }
 }
 
@@ -1255,6 +1486,48 @@ fn has_pc(operand: Operand) -> bool {
 }
 
 #[cfg(test)]
+mod literal_tests {
+    use super::{ArmMode, literal_address};
+
+    #[test]
+    fn a_load_from_beside_the_code_names_its_constant() {
+        let arm = |word: u32| literal_address(ArmMode::Arm, &word.to_le_bytes(), 0x1000);
+        // ldr r0, [pc, #4]; ldrne r0, [pc, #-4]; vldr s0, [pc, #8];
+        // vldr d0, [pc, #-8]
+        assert_eq!(arm(0xe59f_0004), Some(0x100c));
+        assert_eq!(arm(0x151f_0004), Some(0x1004));
+        assert_eq!(arm(0xed9f_0a02), Some(0x1010));
+        assert_eq!(arm(0xed1f_0b02), Some(0x1000));
+        // ldr r0, [r1, #4]; str r0, [pc, #4]; ldrb r0, [pc, #4];
+        // ldr r0, [pc, #4]!; pld [pc, #4]; vstr s0, [pc, #8]
+        for word in [
+            0xe591_0004,
+            0xe58f_0004,
+            0xe5df_0004,
+            0xe5bf_0004,
+            0xf5df_f004,
+            0xed8f_0a02,
+        ] {
+            assert_eq!(arm(word), None, "0x{word:x}");
+        }
+        let thumb = |bytes: &[u8], at: u64| literal_address(ArmMode::Thumb, bytes, at);
+        // ldr r0, [pc, #8], at both alignments.
+        assert_eq!(thumb(&[0x02, 0x48], 0x1000), Some(0x100c));
+        assert_eq!(thumb(&[0x02, 0x48], 0x1002), Some(0x100c));
+        // ldr.w r0, [pc, #8] and [pc, #-8]; vldr d0, [pc, #8]
+        assert_eq!(thumb(&[0xdf, 0xf8, 0x08, 0x00], 0x1002), Some(0x100c));
+        assert_eq!(thumb(&[0x5f, 0xf8, 0x08, 0x00], 0x1002), Some(0xffc));
+        assert_eq!(thumb(&[0x9f, 0xed, 0x02, 0x0b], 0x1000), Some(0x100c));
+        // ldr r0, [r1, #8]; ldr.w r0, [r1, #8]; vldr d0, [r1, #8];
+        // half an instruction
+        assert_eq!(thumb(&[0x88, 0x68], 0x1000), None);
+        assert_eq!(thumb(&[0xd1, 0xf8, 0x08, 0x00], 0x1000), None);
+        assert_eq!(thumb(&[0x91, 0xed, 0x02, 0x0b], 0x1000), None);
+        assert_eq!(thumb(&[0xdf], 0x1000), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1282,6 +1555,270 @@ mod tests {
         assert_eq!(decoded.flow(), Some(flow));
         assert_eq!(decoded.direct_target(address), Some(target));
         assert_eq!(decoded.target_mode(), Some(mode));
+    }
+
+    /// The stubs of GNU ld (`elf32-arm.c`, the `elf32_arm_stub_*` tables)
+    /// and of LLD (`ARM/Thumbs.cpp`), as the halfwords or words they store.
+    #[test]
+    fn a_veneer_leads_where_its_constant_says() {
+        const AT: u64 = 0x1_0000;
+        let a32 = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            veneer(ArmMode::Arm, &bytes, AT).map(|stub| (stub.target, stub.length))
+        };
+        let t32_at = |halfwords: &[u16], address| {
+            let bytes = halfwords.iter().flat_map(|half| half.to_le_bytes());
+            let bytes = bytes.collect::<Vec<u8>>();
+            veneer(ArmMode::Thumb, &bytes, address).map(|stub| (stub.target, stub.length))
+        };
+        let t32 = |halfwords: &[u16]| t32_at(halfwords, AT);
+        let arm = |length| Some(((0x2_3454, ArmMode::Arm), length));
+        let thumb = |length| Some(((0x2_3456, ArmMode::Thumb), length));
+        // A pointer to that Thumb code, relative to a place in the stub.
+        let from = |offset: u32| 0x2_3457 - (AT as u32 + offset);
+
+        assert_eq!(a32(&[0xe51f_f004, 0x2_3454]), arm(8));
+        assert_eq!(a32(&[0xe51f_f004, 0x2_3457]), thumb(8));
+        assert_eq!(a32(&[0xe59f_c000, 0xe12f_ff1c, 0x2_3457]), thumb(12));
+        for add in [0xe08f_f00c, 0xe08c_f00f] {
+            assert_eq!(a32(&[0xe59f_c000, add, from(12) - 3]), arm(12));
+        }
+        let pic = [0xe59f_c004, 0xe08f_c00c, 0xe12f_ff1c, from(12)];
+        assert_eq!(a32(&pic), thumb(16));
+        let glue = [0xe59f_c004, 0xe08c_c00f, 0xe12f_ff1c, from(12)];
+        assert_eq!(a32(&glue), thumb(16));
+        assert_eq!(
+            a32(&[0xe303_c457, 0xe340_c002, 0xe12f_ff1c]),
+            thumb(12),
+            "movw ip, #0x3457; movt ip, #2"
+        );
+        assert_eq!(from(16), 0x1_3447);
+        let from_pc = [0xe303_c447, 0xe340_c001, 0xe08c_c00f, 0xe12f_ff1c];
+        assert_eq!(a32(&from_pc), thumb(16));
+
+        for never in [0x46c0, 0xbf00, 0xe7fd] {
+            // `b` over fourteen words; a stub; `add r0, r0, #1`.
+            let code = [0x4778, never, 0xc, 0xea00];
+            assert_eq!(t32(&code), Some(((AT + 0x3c, ArmMode::Arm), 8)));
+            assert_eq!(t32_at(&code, AT + 2), None);
+            assert_eq!(t32(&[0x4778, never, 0xf004, 0xe51f, 0x3457, 2]), thumb(12));
+            let code = [0x4778, never, 1, 0xe280];
+            for code in [&code[..], &code[..2]] {
+                assert_eq!(t32(code), Some(((AT + 4, ArmMode::Arm), 4)));
+            }
+        }
+        for first in [0xf8df, 0xf85f] {
+            assert_eq!(t32(&[first, 0xf000, 0x3457, 2]), thumb(8));
+            assert_eq!(t32_at(&[first, 0xf000, 0x3457, 2], AT + 2), None);
+        }
+        // Every field of the constant: `movw ip, #0x3c57; movt ip, #2`.
+        let moves = [0xf643, 0x4c57, 0xf2c0, 0x0c02, 0x4760, 0xbf00];
+        let far = |length| Some(((0x2_3c56, ArmMode::Thumb), length));
+        assert_eq!(t32(&moves), far(10));
+        let from_pc = [0xf643, 0x4c4b, 0xf2c0, 0x0c01, 0x44fc, 0x4760];
+        assert_eq!(t32(&from_pc), far(12));
+        // v6-M.
+        let with = |code: [u16; 6], word: u32| {
+            let mut code = code.to_vec();
+            code.extend([word as u16, (word >> 16) as u16]);
+            t32(&code)
+        };
+        let code = [0xb401, 0x4802, 0x4684, 0xbc01, 0x4760, 0xbf00];
+        assert_eq!(with(code, 0x2_3457), thumb(16));
+        let code = [0xb401, 0x4802, 0x46fc, 0x4484, 0xbc01, 0x4760];
+        assert_eq!(with(code, from(8)), thumb(16));
+        let code = [0xb401, 0x4802, 0x4684, 0xbc01, 0x44e7, 0x46c0];
+        assert_eq!(with(code, from(12)), thumb(16));
+        let code = [0xb403, 0x4801, 0x9001, 0xbd01, 0x3457, 2];
+        assert_eq!(with(code, 0), thumb(12));
+
+        // A pointer no code can have, another register, a memory slot, and
+        // stubs that are cut short.
+        assert_eq!(a32(&[0xe51f_f004, 0x2_3456]), None);
+        assert_eq!(a32(&[0xe59f_3000, 0xe12f_ff13, 0x2_3457]), None);
+        assert_eq!(a32(&[0xe28f_c600, 0xe28c_ca10, 0xe5bc_f000]), None);
+        assert_eq!(a32(&pic[..3]), None);
+        assert_eq!(t32(&moves[..4]), None);
+        assert_eq!(t32(&[0x4760]), None);
+        assert_eq!(t32(&[0xf85f, 0xf000]), None);
+    }
+
+    /// Every stub that LLD 23.1.5 writes before a call or a jump out of reach,
+    /// for five architectures, with addresses in it and relative to PC.
+    #[test]
+    fn a_stub_as_lld_writes_it_leads_to_its_target() {
+        use ArmMode::{Arm, Thumb};
+        const A32: (u64, ArmMode) = (0x401_0000, Arm);
+        const T32: (u64, ArmMode) = (0x401_0004, Thumb);
+        // The M profiles have no A32 code, and T32 code comes first.
+        const ONLY: (u64, ArmMode) = (0x401_0000, Thumb);
+        type Stub = (u64, ArmMode, &'static [u16], (u64, ArmMode));
+        let stubs: &[Stub] = &[
+            // v4T.
+            (0x1_0038, Arm, &[0xf004, 0xe51f, 0x0000, 0x0401], A32),
+            (
+                0x1_0040,
+                Arm,
+                &[0xc000, 0xe59f, 0xff1c, 0xe12f, 0x0005, 0x0401],
+                T32,
+            ),
+            (
+                0x1_004c,
+                Thumb,
+                &[0x4778, 0xe7fd, 0xf004, 0xe51f, 0x0000, 0x0401],
+                A32,
+            ),
+            (
+                0x1_0058,
+                Thumb,
+                &[
+                    0x4778, 0xe7fd, 0xc000, 0xe59f, 0xff1c, 0xe12f, 0x0005, 0x0401,
+                ],
+                T32,
+            ),
+            // v4T, relative.
+            (
+                0x1_0038,
+                Arm,
+                &[0xc000, 0xe59f, 0xf00c, 0xe08f, 0xffbc, 0x03ff],
+                A32,
+            ),
+            (
+                0x1_0044,
+                Arm,
+                &[
+                    0xc004, 0xe59f, 0xc00c, 0xe08f, 0xff1c, 0xe12f, 0xffb5, 0x03ff,
+                ],
+                T32,
+            ),
+            (
+                0x1_0054,
+                Thumb,
+                &[
+                    0x4778, 0xe7fd, 0xc000, 0xe59f, 0xf00f, 0xe08c, 0xff9c, 0x03ff,
+                ],
+                A32,
+            ),
+            (
+                0x1_0064,
+                Thumb,
+                &[
+                    0x4778, 0xe7fd, 0xc004, 0xe59f, 0xc00c, 0xe08f, 0xff1c, 0xe12f, 0xff91, 0x03ff,
+                ],
+                T32,
+            ),
+            // v5TE.
+            (0x1_0038, Arm, &[0xf004, 0xe51f, 0x0000, 0x0401], A32),
+            (0x1_0040, Arm, &[0xf004, 0xe51f, 0x0005, 0x0401], T32),
+            // v5TE, relative.
+            (
+                0x1_0038,
+                Arm,
+                &[
+                    0xc004, 0xe59f, 0xc00c, 0xe08f, 0xff1c, 0xe12f, 0xffbc, 0x03ff,
+                ],
+                A32,
+            ),
+            (
+                0x1_0048,
+                Arm,
+                &[
+                    0xc004, 0xe59f, 0xc00c, 0xe08f, 0xff1c, 0xe12f, 0xffb1, 0x03ff,
+                ],
+                T32,
+            ),
+            // v6-M.
+            (
+                0x1_0008,
+                Thumb,
+                &[0xb403, 0x4801, 0x9001, 0xbd01, 0x0001, 0x0401],
+                ONLY,
+            ),
+            // v6-M, relative.
+            (
+                0x1_008c,
+                Thumb,
+                &[
+                    0xb401, 0x4802, 0x4684, 0xbc01, 0x44e7, 0x46c0, 0xff69, 0x03ff,
+                ],
+                ONLY,
+            ),
+            // v7-A.
+            (
+                0x1_0040,
+                Arm,
+                &[0xc000, 0xe300, 0xc401, 0xe340, 0xff1c, 0xe12f],
+                A32,
+            ),
+            (
+                0x1_004c,
+                Arm,
+                &[0xc005, 0xe300, 0xc401, 0xe340, 0xff1c, 0xe12f],
+                T32,
+            ),
+            (
+                0x1_0058,
+                Thumb,
+                &[0xf240, 0x0c00, 0xf2c0, 0x4c01, 0x4760],
+                A32,
+            ),
+            (
+                0x1_0062,
+                Thumb,
+                &[0xf240, 0x0c05, 0xf2c0, 0x4c01, 0x4760],
+                T32,
+            ),
+            // v7-A, relative.
+            (
+                0x1_0040,
+                Arm,
+                &[
+                    0xcfb0, 0xe30f, 0xc3ff, 0xe340, 0xc00f, 0xe08c, 0xff1c, 0xe12f,
+                ],
+                A32,
+            ),
+            (
+                0x1_0050,
+                Arm,
+                &[
+                    0xcfa5, 0xe30f, 0xc3ff, 0xe340, 0xc00f, 0xe08c, 0xff1c, 0xe12f,
+                ],
+                T32,
+            ),
+            (
+                0x1_0060,
+                Thumb,
+                &[0xf64f, 0x7c94, 0xf2c0, 0x3cff, 0x44fc, 0x4760],
+                A32,
+            ),
+            (
+                0x1_006c,
+                Thumb,
+                &[0xf64f, 0x7c8d, 0xf2c0, 0x3cff, 0x44fc, 0x4760],
+                T32,
+            ),
+            // v7-M.
+            (
+                0x1_000c,
+                Thumb,
+                &[0xf240, 0x0c01, 0xf2c0, 0x4c01, 0x4760],
+                ONLY,
+            ),
+            // v7-M, relative.
+            (
+                0x1_000c,
+                Thumb,
+                &[0xf64f, 0x7ce9, 0xf2c0, 0x3cff, 0x44fc, 0x4760],
+                ONLY,
+            ),
+        ];
+        assert_eq!(stubs.len(), 24);
+        for &(address, mode, code, target) in stubs {
+            let bytes: Vec<u8> = code.iter().flat_map(|half| half.to_le_bytes()).collect();
+            let stub = veneer(mode, &bytes, address).unwrap();
+            assert_eq!(stub.target, target, "{address:#x} {code:04x?}");
+            assert_eq!(stub.length, bytes.len() as u64, "{address:#x} {code:04x?}");
+        }
     }
 
     #[test]

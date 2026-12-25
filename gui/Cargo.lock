@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "zword-gui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "arboard",
  "base64",

@@ -28,6 +28,19 @@ use crate::ir::CallConvention;
 
 /// Rewrite the narrow argument merges of `function`; returns how many.
 pub fn narrow_arguments(function: &mut Function) -> u32 {
+    // Most functions have no such merge.
+    let merges = |id: ValueId| {
+        let Op::Insert { lo: 0, into, v } = function.value(id).op else {
+            return false;
+        };
+        let into = function.value(into);
+        matches!(function.value(v).bits, 8 | 16)
+            && into.bits == function.value(id).bits
+            && matches!(into.op, Op::Phi { .. } | Op::Unknown { .. })
+    };
+    if !(0..function.values.len()).any(|id| merges(id as ValueId)) {
+        return 0;
+    }
     function.recount();
     let count = function.values.len();
     // How many times each value is read as a call argument.

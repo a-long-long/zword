@@ -34,18 +34,21 @@ fn versions() -> Vec<u32> {
 }
 
 /// Of every key new plans can take, under every name the code defines,
-/// only those named for linked ELF AArch64 (v180) and ARM32 ELF (v134)
-/// carry bit 99, and under the CPUs those names are planned with they
+/// only those named for linked ELF AArch64 (v180), ARM32 ELF (v134), Game
+/// Boy Advance ROMs (v208) and PlayStation Vita modules (v210, the key of
+/// v134) carry bit 99, and under the CPUs those names are planned with they
 /// always do. The keys that do not come from a name carry it only for the
 /// Thumb entry of an ARM32 ELF (v197, planned under the v134 name).
 #[test]
-fn only_the_elf_aarch64_and_arm32_names_carry_explicit_returns() {
+fn only_the_elf_arm_and_game_boy_advance_names_carry_explicit_returns() {
     let carrying = [
         ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE,
         ARM32_ELF_CORE_SWEEP_PROFILE,
+        GBA_SWEEP_PROFILE,
+        VITA_SWEEP_PROFILE,
     ];
     let versions = versions();
-    // The constants of this file are all found, the two above among them.
+    // The constants of this file are all found, those above among them.
     assert!(versions.len() > 150, "{}", versions.len());
     let mut found = 0;
     for version in versions {
@@ -72,11 +75,15 @@ fn only_the_elf_aarch64_and_arm32_names_carry_explicit_returns() {
                 assert_eq!(key.name, name);
             }
             if carried {
-                // The bit stands over bit 105 and is one the key's own
-                // profile has.
+                // The bit is one the key's own profile has, and stands over
+                // bit 105 but for Game Boy Advance ROMs.
                 let semantic = semantic_profile_of(Some(&key));
                 assert!(semantic.has_explicit_returns(), "{name} {cpu:?}");
-                assert!(semantic.has_ssa_provenance(), "{name} {cpu:?}");
+                assert_eq!(
+                    semantic.has_ssa_provenance(),
+                    name != GBA_SWEEP_PROFILE,
+                    "{name} {cpu:?}"
+                );
             }
         }
     }
@@ -91,7 +98,7 @@ fn only_the_elf_aarch64_and_arm32_names_carry_explicit_returns() {
 
 /// A linked ELF image of one loaded, executable segment holding `code` at
 /// 0x1000, with the header fields in the byte order `data` names.
-fn elf(class: u8, data: u8, machine: u16, kind: u16, code: &[u8]) -> Vec<u8> {
+pub(super) fn elf(class: u8, data: u8, machine: u16, kind: u16, code: &[u8]) -> Vec<u8> {
     let half = |value: u16| {
         if data == 1 {
             value.to_le_bytes()

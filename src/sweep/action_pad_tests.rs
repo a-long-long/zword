@@ -503,7 +503,9 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_ssa_provenance(macho_arm64_float_dispatch(&before_dispatch).unwrap())
+                &with_outputs_025(with_ssa_provenance(
+                    macho_arm64_float_dispatch(&before_dispatch).unwrap()
+                ))
             )?
         );
         let mut v183 = before_dispatch;
@@ -549,10 +551,7 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         );
         assert_eq!(
             store.graph(current_row)?.analyzer_version,
-            concat!(
-                identity_version!(),
-                "+reachable-disassembly-branch-proofs-v1"
-            )
+            concat!(identity_version!(), "+reachable-disassembly-call-cycles-v1")
         );
         let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
         assert_eq!(offline.sweep_id, default.sweep_id);

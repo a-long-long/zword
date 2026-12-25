@@ -6,6 +6,24 @@ use serde_json::{Value, json};
 
 const FOLLOW_NEXT: &str = "Follow next_call to read the remaining lines.";
 
+/// What a reply lists about its text. The text has the first claim on the
+/// room and these get what it leaves, in this order: why something in the
+/// text is not certain, then what each name stands for.
+const LISTS: [&str; 10] = [
+    "/types/names_shared",
+    "/types/pointer_steps/unresolved",
+    "/types/variables_unresolved",
+    "/types/fields_unresolved/uses",
+    "/annotations/substitutions",
+    "/types/substitutions",
+    "/library_signatures/substitutions",
+    "/types/types_used",
+    "/types/variables_used",
+    "/types/globals_used",
+];
+
+type List = (&'static str, Vec<Value>);
+
 #[derive(Default)]
 struct ByteCount(usize);
 
@@ -127,6 +145,101 @@ fn retry_reply(
     Ok(retry)
 }
 
+/// Say of each list how many of its rows the reply has; nothing when none
+/// was cut.
+fn say_cut(value: &mut Value, cut: &[(&str, usize, usize)]) {
+    let Some(reply) = value.as_object_mut() else {
+        return;
+    };
+    if cut.is_empty() {
+        reply.remove("lists_cut");
+        reply.remove("lists_next");
+        return;
+    }
+    let shown: serde_json::Map<String, Value> = cut
+        .iter()
+        .map(|(at, shown, of)| {
+            let list = at.trim_start_matches('/').replace('/', ".");
+            (list, json!(format!("{shown} of {of}")))
+        })
+        .collect();
+    reply.insert("lists_cut".into(), Value::Object(shown));
+}
+
+/// The call that shows the rows that were cut: fewer lines leave them more
+/// room.
+fn lists_next(offset: usize, max_bytes: usize) -> Value {
+    json!({"offset": offset, "max_bytes": max_bytes})
+}
+
+/// Take the rows of the [`LISTS`] out of a reply that is too long, and say
+/// that they are missing. None are taken when that is no shorter.
+fn take_lists(value: &mut Value, offset: usize, budget: usize) -> Result<Vec<List>> {
+    let before = json_bytes(value)?;
+    let mut lists: Vec<List> = Vec::new();
+    for at in LISTS {
+        let rows = value.pointer_mut(at).and_then(Value::as_array_mut);
+        if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+            lists.push((at, std::mem::take(rows)));
+        }
+    }
+    let none: Vec<_> = lists
+        .iter()
+        .map(|(at, rows)| (*at, 0, rows.len()))
+        .collect();
+    say_cut(value, &none);
+    if !lists.is_empty() {
+        value["lists_next"] = lists_next(offset, budget);
+    }
+    if json_bytes(value)? < before {
+        return Ok(lists);
+    }
+    *value = give_back(value.take(), lists, offset, usize::MAX)?;
+    Ok(Vec::new())
+}
+
+/// Give the lists the room that is left, each its first rows.
+fn give_back(mut value: Value, lists: Vec<List>, offset: usize, budget: usize) -> Result<Value> {
+    if lists.is_empty() {
+        return Ok(value);
+    }
+    let mut room = budget.saturating_sub(json_bytes(&value)?);
+    let mut cut = Vec::new();
+    for (at, mut rows) in lists {
+        let of = rows.len();
+        let mut shown = 0;
+        for row in &rows {
+            // With its comma, and the digit the count of rows can gain.
+            let bytes =
+                json_bytes(row)? + usize::from(shown != 0) + digits(shown + 1) - digits(shown);
+            let Some(left) = room.checked_sub(bytes) else {
+                break;
+            };
+            room = left;
+            shown += 1;
+        }
+        rows.truncate(shown);
+        if shown < of {
+            cut.push((at, shown, of));
+        }
+        if let Some(list) = value.pointer_mut(at) {
+            *list = Value::Array(rows);
+        }
+    }
+    if value.get("lists_next").is_some() {
+        // Fewer lines leave the lists more room. A quarter of the text is
+        // never the same page again.
+        let text = ["lines", "pseudocode"]
+            .iter()
+            .find_map(|key| value.get(key));
+        let text = text.map_or(Ok(0), json_bytes)?;
+        value["lists_next"] = lists_next(offset, (text / 4).max(256).min(budget));
+    }
+    say_cut(&mut value, &cut);
+    debug_assert!(json_bytes(&value).is_ok_and(|bytes| bytes <= budget));
+    Ok(value)
+}
+
 fn digits(value: usize) -> usize {
     (1 + value.checked_ilog10().unwrap_or(0)) as usize
 }
@@ -204,9 +317,37 @@ pub(super) fn fit_decompile_reply(
         cursor(&mut value["next_call"], offset, next, budget)?;
     }
 
-    let original_bytes = json_bytes(&value)?;
+    let mut original_bytes = json_bytes(&value)?;
     if original_bytes <= budget {
         return Ok(value);
+    }
+    // The counts in `confidence` say what this note says.
+    if let Some(decompilation) = value
+        .get_mut("decompilation")
+        .and_then(Value::as_object_mut)
+        && decompilation.remove("note").is_some()
+    {
+        original_bytes = json_bytes(&value)?;
+        if original_bytes <= budget {
+            return Ok(value);
+        }
+    }
+    let lists = take_lists(&mut value, offset, budget)?;
+    if !lists.is_empty() {
+        original_bytes = json_bytes(&value)?;
+        if original_bytes <= budget {
+            return give_back(value, lists, offset, budget);
+        }
+        // A text that is whole without the words on how to read the other
+        // rows is shown whole.
+        let next = value["lists_next"].take();
+        if let Some(reply) = value.as_object_mut() {
+            reply.remove("lists_next");
+        }
+        if json_bytes(&value)? <= budget {
+            return give_back(value, lists, offset, budget);
+        }
+        value["lists_next"] = next;
     }
 
     let original_required = required_for_retry(original_bytes, budget, next_offset.is_some());
@@ -292,7 +433,7 @@ pub(super) fn fit_decompile_reply(
     value[key] = body;
     set_clipped(&mut value, offset, prefix.count, budget)?;
     debug_assert!(json_bytes(&value).is_ok_and(|bytes| bytes <= budget));
-    Ok(value)
+    give_back(value, lists, offset, budget)
 }
 
 #[cfg(test)]
@@ -355,6 +496,192 @@ mod tests {
         assert_eq!(retry["retry"]["arguments"]["offset"], 9);
         assert_eq!(retry["required_bytes"], exact_budget);
         assert!(retry.get("next_offset").is_none());
+        Ok(())
+    }
+
+    /// A reply with `lines` lines of text and the lists of its types.
+    fn listed(lines: usize, uses: usize, substitutions: usize) -> Value {
+        let text: String = (0..lines)
+            .map(|line| format!("    v{line} = ((uint64_t *)s)[v{}];\n", line + 1))
+            .collect();
+        let reason = "a use of it depends on its element type (a dynamic index)".repeat(3);
+        let uses: Vec<_> = (0..uses)
+            .map(|use_| json!({"shown": "(uint64_t *)s", "was": format!("x0[v{use_}]"), "reason": reason}))
+            .collect();
+        let rows: Vec<_> = (0..substitutions)
+            .map(|row| json!({"shown": format!("s->m{row}"), "was": format!("x0[{row}]"), "kind": "type.field"}))
+            .collect();
+        json!({
+            "status": "partial",
+            "offset": 0,
+            "lines_returned": lines,
+            "next_offset": null,
+            "pseudocode": text,
+            "types": {
+                "fields_unresolved": {"count": uses.len(), "uses": uses},
+                "substitutions": rows,
+                "substitution_count": substitutions,
+            },
+        })
+    }
+
+    #[test]
+    fn the_text_of_a_long_reply_comes_before_its_lists() -> Result<()> {
+        let reply = fit_decompile_reply(listed(900, 64, 64), 0, 16384, continuation())?;
+        let bare = fit_decompile_reply(listed(900, 0, 0), 0, 16384, continuation())?;
+        let lines = |reply: &Value| reply["lines_returned"].as_u64().unwrap_or(0);
+        // What is said of the lists, about 170 bytes, is six of these lines.
+        assert!(
+            lines(&reply) + 7 > lines(&bare),
+            "{} {}",
+            lines(&reply),
+            lines(&bare)
+        );
+        assert!(json_bytes(&reply)? <= 16384);
+        assert_eq!(
+            reply["lists_cut"]["types.fields_unresolved.uses"],
+            "0 of 64"
+        );
+        let next = &reply["lists_next"];
+        assert_eq!(next["offset"], 0);
+        assert_eq!(reply["types"]["fields_unresolved"]["count"], 64);
+        assert_eq!(reply["next_offset"], reply["lines_returned"]);
+        // Fewer lines, as it says, are another page.
+        let max_bytes = ordinal(&next["max_bytes"]).context("max_bytes")?;
+        assert!((3000..4200).contains(&max_bytes), "{max_bytes}");
+        Ok(())
+    }
+
+    /// A text that is longer than the reply by itself: no page has fewer lines
+    /// than when the lists were filled first.
+    #[test]
+    fn a_page_of_a_long_text_loses_no_line_to_what_is_said_of_the_lists() -> Result<()> {
+        for (uses, substitutions) in [(0, 0), (0, 1), (0, 4), (1, 0), (1, 5), (3, 0), (64, 64)] {
+            let reply = listed(300, uses, substitutions);
+            // The same bytes under names that are no list of [`LISTS`].
+            let mut first = reply.clone();
+            let types = first["types"].as_object_mut().context("types")?;
+            let mut fields = types.remove("fields_unresolved").context("fields")?;
+            fields["used"] = fields["uses"].take();
+            fields.as_object_mut().context("fields")?.remove("uses");
+            types.insert("fields_unresolved".into(), fields);
+            let rows = types.remove("substitutions").context("rows")?;
+            types.insert("substitutionz".into(), rows);
+            assert_eq!(json_bytes(&first)?, json_bytes(&reply)?);
+            for budget in (1500..10_000).step_by(211) {
+                let lines = |reply: Value| -> Result<u64> {
+                    let page = fit_decompile_reply(reply, 0, budget, continuation())?;
+                    assert!(json_bytes(&page)? <= budget);
+                    Ok(page["lines_returned"].as_u64().unwrap_or(0))
+                };
+                let (now, before) = (lines(reply.clone())?, lines(first.clone())?);
+                assert!(
+                    now >= before,
+                    "{uses} {substitutions} {budget}: {now} after {before}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_lists_of_a_reply_get_what_its_text_leaves() -> Result<()> {
+        let whole = listed(40, 64, 64);
+        let reply = fit_decompile_reply(whole.clone(), 0, 8192, continuation())?;
+        assert_eq!(reply["pseudocode"], whole["pseudocode"]);
+        assert_eq!(reply["next_offset"], Value::Null);
+        assert!(reply.get("next_call").is_none());
+        let uses = reply["types"]["fields_unresolved"]["uses"].as_array();
+        let uses = uses.context("uses")?;
+        assert!((10..64).contains(&uses.len()), "{}", uses.len());
+        assert_eq!(
+            uses[..],
+            whole["types"]["fields_unresolved"]["uses"]
+                .as_array()
+                .context("uses")?[..uses.len()]
+        );
+        assert_eq!(
+            reply["lists_cut"]["types.fields_unresolved.uses"],
+            format!("{} of 64", uses.len())
+        );
+        // The next row did not fit.
+        assert!(json_bytes(&reply)? <= 8192);
+        assert!(json_bytes(&reply)? + json_bytes(&uses[0])? + 8 > 8192);
+        // With room for all of them nothing is said.
+        let bytes = json_bytes(&whole)?;
+        assert_eq!(
+            fit_decompile_reply(whole.clone(), 0, bytes, continuation())?,
+            whole
+        );
+        // One short row is no longer than the words on it.
+        let mut one = listed(900, 0, 0);
+        one["types"]["types_used"] = json!([{"name": "s"}]);
+        let one = fit_decompile_reply(one, 0, 4096, continuation())?;
+        assert_eq!(one["types"]["types_used"], json!([{"name": "s"}]));
+        assert!(one.get("lists_cut").is_none() && one.get("lists_next").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_words_on_the_counts_give_way_to_the_text() -> Result<()> {
+        let mut noted = listed(900, 0, 0);
+        noted["decompilation"] = json!({"confidence": {"abi_assumed_calls": 3}});
+        let bare = noted.clone();
+        noted["decompilation"]["note"] = json!("Some calls use an inferred calling convention.");
+        let reply = fit_decompile_reply(noted.clone(), 0, 4096, continuation())?;
+        assert_eq!(reply, fit_decompile_reply(bare, 0, 4096, continuation())?);
+        assert_eq!(reply["decompilation"]["confidence"]["abi_assumed_calls"], 3);
+        let room = json_bytes(&noted)?;
+        let whole = fit_decompile_reply(noted.clone(), 0, room, continuation())?;
+        assert_eq!(whole, noted);
+        Ok(())
+    }
+
+    /// Two functions of bzip2 1.0.8 as `decompile` answers them with room for
+    /// everything: 0x50c0 of an AArch64 build and 0xde40 of an x86-64 one,
+    /// both by GCC at -O2. The types of the first take 16 KB, and its text
+    /// leaves no room for the words on how to read them.
+    #[test]
+    fn two_functions_of_bzip2_keep_all_their_lines() -> Result<()> {
+        let aarch64 =
+            include_bytes!("../../../tests/fixtures/decompile_reply/bzip2-aarch64-O2-50c0.json.gz");
+        let x86_64 =
+            include_bytes!("../../../tests/fixtures/decompile_reply/bzip2-x86_64-O2-de40.json.gz");
+        for (packed, address, lines, uses) in [
+            (&aarch64[..], "0x50c0", 290, 55),
+            (&x86_64[..], "0xde40", 279, 29),
+        ] {
+            let whole: Value = serde_json::from_reader(flate2::read::GzDecoder::new(packed))?;
+            assert_eq!(whole["address"], address);
+            let budget = super::super::page_budget::DEFAULT_REPLY_BYTES;
+            assert!(json_bytes(&whole)? > budget);
+            let reply = fit_decompile_reply(whole.clone(), 0, budget, continuation())?;
+            assert!(json_bytes(&reply)? <= budget);
+            let text = reply["pseudocode"].as_str().context("text")?;
+            assert_eq!(text.lines().count(), lines, "{address}");
+            assert_eq!(reply["pseudocode"], whole["pseudocode"]);
+            let shown = reply["types"]["fields_unresolved"]["uses"].as_array();
+            let shown = shown.context("uses")?.len();
+            assert_eq!(
+                reply["lists_cut"]["types.fields_unresolved.uses"],
+                format!("{shown} of {uses}")
+            );
+            assert_eq!(reply["types"]["fields_unresolved"]["count"], uses);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_with_lists_fits_every_budget() -> Result<()> {
+        let mut before = 0;
+        for budget in (1024..30000).step_by(151) {
+            let reply = fit_decompile_reply(listed(300, 64, 30), 0, budget, continuation())?;
+            assert!(json_bytes(&reply)? <= budget, "{budget}");
+            let lines = ordinal(&reply["lines_returned"]).unwrap_or(0);
+            assert!(lines >= before, "{budget}: {lines} after {before}");
+            before = lines;
+        }
+        assert_eq!(before, 300);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -8,6 +8,7 @@ use zword::{
     analysis::{self, AnalysisStatus, Limits},
     discovery::{self, CandidateConfidence, CandidateEvidence, DiscoveryLimits},
     image::Image,
+    patch::layout,
     store,
 };
 
@@ -183,5 +184,174 @@ fn discovers_named_unreachable_elf_function_and_rejects_invalid_symbol_extent() 
             .warnings
             .iter()
             .any(|warning| warning.contains("outside executable section"))
+    );
+}
+
+/// An executable without section headers: a text segment at 0x1000 whose
+/// entry calls the function behind it, and a second segment at 0x3000 with
+/// 0x40 bytes of memory.
+struct TwoLoads {
+    wide: bool,
+    /// Flags, file offset and file size of the second segment.
+    second: (u32, u64, u64),
+}
+
+impl TwoLoads {
+    fn callee(&self) -> u64 {
+        if self.wide { 0x1006 } else { 0x1008 }
+    }
+
+    /// 64-bit little-endian x86-64, or 32-bit big-endian PowerPC.
+    fn bytes(&self) -> Vec<u8> {
+        let code: &[u8] = if self.wide {
+            // call 0x1006; ret; ret
+            &[0xe8, 1, 0, 0, 0, 0xc3, 0xc3]
+        } else {
+            // bl 0x1008; blr; blr
+            &[0x48, 0, 0, 9, 0x4e, 0x80, 0, 0x20, 0x4e, 0x80, 0, 0x20]
+        };
+        let mut file = vec![0_u8; 0x100];
+        file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        if !self.wide {
+            file[4..6].copy_from_slice(&[1, 2]);
+        }
+        let mut put = |at: usize, width: usize, value: u64| {
+            if self.wide {
+                file[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+            } else {
+                file[at..at + width].copy_from_slice(&value.to_be_bytes()[8 - width..]);
+            }
+        };
+        let machine = if self.wide { 62 } else { 20 };
+        for (at, value) in [(16, 2), (18, machine)] {
+            put(at, 2, value);
+        }
+        put(20, 4, 1);
+        let (word, header, row) = if self.wide { (8, 64, 56) } else { (4, 52, 32) };
+        put(24, word, 0x1000);
+        put(24 + word, word, header as u64);
+        put(header - 12, 2, header as u64);
+        put(header - 10, 2, row as u64);
+        put(header - 8, 2, 2);
+        let size = code.len() as u64;
+        let (flags, offset, file_size) = self.second;
+        for (index, (flags, offset, address, file_size, memory)) in [
+            (5, 0x100, 0x1000, size, size),
+            (flags, offset, 0x3000, file_size, 0x40),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = header + index * row;
+            put(at, 4, 1);
+            put(at + if self.wide { 4 } else { 24 }, 4, flags.into());
+            let first = if self.wide { 8 } else { 4 };
+            for (field, value) in [offset, address, address, file_size, memory]
+                .into_iter()
+                .enumerate()
+            {
+                put(at + first + field * word, word, value);
+            }
+        }
+        file.extend_from_slice(code);
+        file
+    }
+
+    fn open(&self) -> anyhow::Result<Image> {
+        let path = fixture_path();
+        fs::write(&path, self.bytes()).unwrap();
+        let image = Image::open(&path);
+        // The image keeps the file open; Windows removes it on the last close.
+        let _ = fs::remove_file(path);
+        image
+    }
+}
+
+/// Linkers give a data segment that is only `.bss` an offset behind the end
+/// of the file. Nothing is read there, so the image is read like one whose
+/// offset lies inside the file.
+#[test]
+fn a_load_segment_without_file_bytes_may_have_any_offset() {
+    for wide in [true, false] {
+        let last = if wide { u64::MAX } else { u32::MAX.into() };
+        let end = TwoLoads {
+            wide,
+            second: (6, 0, 0),
+        }
+        .bytes()
+        .len() as u64;
+        // Readable and writable, and executable as well, as packers write it.
+        for flags in [6, 7] {
+            let read = |offset: u64| {
+                let file = TwoLoads {
+                    wide,
+                    second: (flags, offset, 0),
+                };
+                let image = file.open().unwrap();
+                let segment = &image.info.segments[1];
+                assert_eq!((segment.file_offset, segment.file_size), (offset, 0));
+                let found = discovery::discover(&image, DiscoveryLimits::default());
+                let starts: Vec<u64> = found.candidates.iter().map(|row| row.address).collect();
+                assert_eq!(starts, [0x1000, file.callee()], "{offset:#x}: {found:?}");
+                // Its memory has no bytes in the file: neither zeros nor
+                // bytes from another place.
+                let refused = image.read_mapped_bytes(0x3000, 4).unwrap_err();
+                assert!(
+                    format!("{refused:#}").contains("without complete file backing"),
+                    "{offset:#x}: {refused:#}"
+                );
+                assert!(image.read_code(0x3000, 4).is_err());
+                let layout = layout::parse(&file.bytes()).unwrap();
+                assert_eq!(layout.locate(0x1000, 4).unwrap().file_offset, 0x100);
+                assert_eq!(layout.locate(0x3000, 4).unwrap_err().0, "unmapped");
+                (format!("{refused:#}"), found.warnings)
+            };
+            let inside = read(0);
+            for offset in [end, end + 1, 0x10_0000, last] {
+                assert_eq!(read(offset), inside, "{offset:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_load_segment_with_one_byte_behind_the_end_is_refused() {
+    for wide in [true, false] {
+        let last = if wide { u64::MAX } else { u32::MAX.into() };
+        for offset in [0x10_0000, last] {
+            let file = TwoLoads {
+                wide,
+                second: (6, offset, 1),
+            };
+            let refused = file.open().err().expect("the segment has no such byte");
+            assert!(
+                format!("{refused:#}").contains("ELF LOAD segment 1 extends beyond the file"),
+                "{refused:#}"
+            );
+            let refused = layout::parse(&file.bytes()).unwrap_err();
+            assert!(
+                refused.contains("load segment 1 lies past the end"),
+                "{refused}"
+            );
+        }
+    }
+}
+
+/// A small static program from GNU ld (`tests/fixtures/elf_bss`).
+#[test]
+fn reads_a_linked_program_whose_data_is_only_bss() {
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/elf_bss/bss_only_a64.elf");
+    let image = Image::open(&file).unwrap();
+    let data = &image.info.segments[1];
+    assert!(data.file_offset > fs::metadata(&file).unwrap().len());
+    assert_eq!((data.address, data.memory_size), (0x41_fff0, 0x38));
+    let found = discovery::discover(&image, DiscoveryLimits::default());
+    let starts: Vec<u64> = found.candidates.iter().map(|row| row.address).collect();
+    assert_eq!(starts, [0x40_0150, 0x40_0164], "{found:?}");
+    assert!(image.read_mapped_bytes(0x41_fff0, 8).is_err());
+    assert_eq!(
+        image.read_mapped_bytes(0x40_0150, 4).unwrap().bytes,
+        fs::read(&file).unwrap()[0x150..0x154]
     );
 }

@@ -34,13 +34,19 @@ use crate::{
     psx, xbe,
 };
 
+mod elf_versions;
 pub(crate) mod fileset_starts;
+mod i386_tables;
 pub(crate) mod input;
+pub(crate) mod loader_slots;
 mod pe_eh;
 pub(crate) mod pe_hybrid;
+mod power_code;
 mod ps3_ppu;
 pub(crate) mod r5900_unwind;
-use input::ImageInput;
+pub(crate) use i386_tables::I386TableWords;
+mod table_reader;
+pub(crate) use input::ImageInput;
 pub(crate) use pe_eh::{
     GsRoutine, LEGACY_DIRECTORY_ROWS as PE_X64_LEGACY_EXCEPTION_ROWS,
     OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
@@ -187,6 +193,8 @@ struct ImageTables {
     /// file (`pe_eh::exception_directory_rows`).
     pe_x64_exception_rows: OnceLock<Option<u64>>,
     noreturn: OnceLock<NoreturnNames>,
+    /// See [`Image::returning_names`].
+    returning_names: OnceLock<BTreeMap<u64, bool>>,
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
@@ -195,18 +203,29 @@ struct ImageTables {
     /// The RVA ranges a PE32+ image's loader metadata writes, read once for
     /// every static dispatch table check (see [`pe_loader_writes`]).
     pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
+    /// The same of a PE32 image, for its jump tables
+    /// ([`Image::read_i386_table`]).
+    pe32_loader_writes: OnceLock<Result<i386_tables::Pe32LoaderWrites, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
+    /// See [`Image::loader_slots`].
+    loader_imports: OnceLock<loader_slots::Imports>,
+    /// See [`Image::exiting_error_slots`].
+    exiting_errors: OnceLock<BTreeSet<u64>>,
+    /// See [`Image::power_stubs`].
+    power_code: OnceLock<power_code::Code>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
+    /// See [`Image::macho_handler_free`].
+    macho_handler_free: OnceLock<Option<MachoHandlerFree>>,
     /// See [`Image::pe_x64_handler_cover`].
     pe_x64_handler_cover: OnceLock<Option<crate::unwind_fragments::PeHandlerCover>>,
-    /// See [`Image::noreturn_closure_proof`]. Each image has at most two
-    /// settings for proof traversals.
-    noreturn_closure: Mutex<[NoReturnClosure; 2]>,
+    /// See [`Image::noreturn_closure_proof`]: one closure for each
+    /// [`ClosureSlot`].
+    noreturn_closure: Mutex<[NoReturnClosure; 4]>,
     /// See [`Image::elf_slot_definitions`].
     elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
     checked_plt_slots: OnceLock<Range<u64>>,
@@ -241,6 +260,8 @@ struct FunctionEvidence {
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
     proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
+    /// See [`Image::known_stub_slot`].
+    stub_slots: Mutex<Vec<(u64, Option<u64>)>>,
     strict_preview_stack_failure: bool,
     /// Applicability of the little-endian ARM argument summaries.
     arm_call_layout: OnceLock<bool>,
@@ -302,6 +323,41 @@ struct MachoCleanupIndex {
     data_in_code: Vec<Range<u64>>,
 }
 
+/// The functions of an AArch64 Mach-O image that no exception handler covers,
+/// by two of its tables ([`Image::macho_handler_free`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MachoHandlerFree {
+    /// `LC_FUNCTION_STARTS`, in address order.
+    starts: Box<[u64]>,
+    /// See [`crate::macho_unwind::without_handlers`].
+    ranges: Box<[(u64, u64)]>,
+}
+
+impl MachoHandlerFree {
+    /// Whether the image lists a function at `entry`, and that function and
+    /// each of `calls` lie in rows without an exception table.
+    pub(crate) fn covers(&self, entry: u64, mut calls: impl Iterator<Item = u64>) -> bool {
+        let free = |address: u64| {
+            let after = self.ranges.partition_point(|range| range.0 <= address);
+            after
+                .checked_sub(1)
+                .is_some_and(|index| address < self.ranges[index].1)
+        };
+        self.starts.binary_search(&entry).is_ok() && free(entry) && calls.all(free)
+    }
+}
+
+/// What [`Image::elf_relative_relocations`] reads.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ElfRelative {
+    /// `(slot, addend)`. No slot of a packed table repeats another row.
+    pub rows: Vec<(u64, u64)>,
+    /// Why relocations of the image are missing from `rows`: the bound of
+    /// the caller, a packed table that is malformed or cut, or one in a
+    /// packing that is not decoded.
+    pub incomplete: Option<&'static str>,
+}
+
 /// One loader-bound import slot of an ELF or Mach-O image (see
 /// [`Image::import_slots`]). File offsets locate the table rows read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +391,9 @@ pub(crate) struct ElfSlotDefinition {
     /// slot to the first definition in its search order, which need not be
     /// this one.
     pub interposable: bool,
+    /// The definition is an IFUNC: its code chooses the function to call and
+    /// is not that function.
+    pub ifunc: bool,
 }
 
 /// What the no-return closure has settled for an image
@@ -348,6 +407,24 @@ struct NoReturnClosure {
     proofs: std::collections::HashMap<u64, Option<crate::analysis::NoReturnProof>>,
     /// A bound was reached: no further answer is settled or remembered.
     closed: bool,
+}
+
+/// Which of an image's no-return closures an answer belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClosureSlot {
+    /// The setting of the proof traversals: for Mach-O arm64 whether
+    /// truncated ones are examined, for ELF AArch64 whether system calls
+    /// can continue, for ELF ARM32 the instruction set the function is read
+    /// in.
+    pub traversal: bool,
+    /// Whether call cycles are settled to the end (`analysis::call_cycles`).
+    pub cycles: bool,
+}
+
+impl ClosureSlot {
+    fn index(self) -> usize {
+        usize::from(self.traversal) | usize::from(self.cycles) << 1
+    }
 }
 
 /// Addresses whose well-known name says control does not come back.
@@ -451,22 +528,41 @@ struct DyldSegmentSource {
 #[derive(Default)]
 struct ElfMetadata {
     unwind_headers: Vec<ElfMetadataRegion>,
+    /// 32-bit ARM: the `PT_ARM_EXIDX` program headers.
+    arm_exidx: Vec<ElfMetadataRegion>,
+    /// Byte order and pointer width of the unwind tables.
+    layout: Option<crate::unwind_fragments::Layout>,
     dynamic_regions: Vec<ElfMetadataRegion>,
+    /// The dynamic segments of a linked little-endian ARM32, an i386, an RV32
+    /// or a 32-bit PowerPC image (`loader_slots`). Apart from those of 64-bit images, as
+    /// every reader of the others takes them for that.
+    dynamic_regions_32: Vec<ElfMetadataRegion>,
     linked_sections: bool,
     lifecycle_file_type: Option<elf::FileType>,
+    /// The type of a linked i386 image, `ET_EXEC` or `ET_DYN`.
+    linked_i386: Option<elf::FileType>,
     little_endian_elf64: bool,
     has_interpreter: bool,
     arm32: bool,
     /// A fixed executable with neither a dynamic section nor an interpreter.
     arm32_static_executable: bool,
+    /// An i386 image that can be loaded at any address (`ET_DYN`).
+    i386_position_independent: bool,
     arm32_entry_mode: Option<ArmMode>,
     /// The view declares a Thumb-only core (a raw Cortex-M flash view), so
     /// every executable address runs in Thumb mode.
     arm32_thumb_only: bool,
+    /// Instruction sets of the entries a GBA view declares.
+    arm32_view_entries: BTreeMap<u64, ArmMode>,
     arm32_modes: ArmModeCache,
     /// The image is a layout zword made of a relocatable ELF object: its
     /// trailer holds a layout report of the current layout version.
     laid_out_object: bool,
+    /// The laid-out image of a Wii U RPX/RPL (`wiiu_rpx`).
+    wiiu_layout: Option<Arc<crate::wiiu_rpx::LaidOut>>,
+    /// What zword gave the laid-out image of a PlayStation Vita module
+    /// (`vita`); `None` for every other image.
+    vita_layout: Option<Arc<crate::vita::layout::Given>>,
     /// A linked ARM ELF whose own metadata says its core runs Thumb only
     /// (see `Image::arm32_elf_core_mode`), read on first use.
     arm32_elf_thumb_only: OnceLock<bool>,
@@ -483,8 +579,9 @@ struct ElfMetadata {
     /// A 64-bit big-endian PowerPC image that uses ELFv1 function
     /// descriptors (`e_flags` ABI field other than 2).
     power_elfv1: bool,
-    /// 64-bit PowerPC: the TOC pointer, read on first use.
-    power_toc: OnceLock<Option<u64>>,
+    /// 64-bit PowerPC: the TOC pointer and the section of descriptors, read
+    /// on first use.
+    power_toc: OnceLock<(Option<u64>, Option<Range<u64>>)>,
     /// MIPS32/MIPS64: the `$gp` value and the `.got` range, read on first
     /// use.
     mips_gp: OnceLock<(Option<u64>, Option<(u64, u64)>)>,
@@ -576,8 +673,8 @@ pub(crate) struct ArmUnapplied {
 }
 
 /// What the metadata of a PE32 (i386) image says about its calls: the
-/// import slots and the Control Flow Guard check slot (observed), each read
-/// the first time an analysis asks.
+/// import slots, the Control Flow Guard check slot and the address of the
+/// stack cookie (observed), each read the first time an analysis asks.
 ///
 /// It belongs to the image it was read from. Handles on one paged verified
 /// capture share one (in their [`ImageTables`]), a handle opened from
@@ -592,6 +689,8 @@ pub(crate) struct Pe32Evidence {
     id: u64,
     imports: OnceLock<Option<Arc<PeImportIndex>>>,
     guard_check_slot: OnceLock<Option<u64>>,
+    security_cookie: OnceLock<Option<u64>>,
+    summaries: crate::x86_32_abi::Summaries,
 }
 
 impl Default for Pe32Evidence {
@@ -601,6 +700,8 @@ impl Default for Pe32Evidence {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             imports: OnceLock::new(),
             guard_check_slot: OnceLock::new(),
+            security_cookie: OnceLock::new(),
+            summaries: Default::default(),
         }
     }
 }
@@ -609,6 +710,9 @@ impl Default for Pe32Evidence {
 pub(crate) struct ArmModeIndex {
     ranges: Vec<ArmModeRange>,
     symbols: BTreeMap<u64, Option<ArmMode>>,
+    /// Starts that only weak function symbols name
+    /// (`Image::arm32_weak_function`).
+    weak: BTreeSet<u64>,
     /// The file-scope `aeabi` build attributes of `.ARM.attributes`, when
     /// the section is present and well formed. Read for the mode evidence
     /// of `AnalysisProfile::Current` only; earlier profiles never look.
@@ -624,11 +728,18 @@ pub(crate) struct ArmModeIndex {
     /// (`Image::arm32_relocated_pointer_mode`), with the lowest slot naming
     /// each. Read under the current profile and by v134 discovery only.
     arm_pointers: BTreeMap<u64, u64>,
+    /// The words in executable sections that the loader replaces by the
+    /// address of a symbol, in order: what the file holds there is not what
+    /// the program reads. `None` where the relocations are not all read.
+    /// `R_ARM_RELATIVE` is not among them, as its word is the link address.
+    symbol_words: Option<Vec<u64>>,
     /// The image declares the hard-float AAPCS32: `EF_ARM_ABI_FLOAT_HARD`
     /// (0x400) in `e_flags`, or `Tag_ABI_VFP_args` 1 (VFP registers).
     /// Read by the current ARM32 decompilation only
     /// (`Image::arm32_vfp_arguments`).
     vfp_arguments: bool,
+    /// What the file says of floating-point parameters ([`arm32_float_abi`]).
+    float_abi: Option<bool>,
     /// The executable sections, sorted and disjoint. Read by v134 discovery
     /// only (`Image::arm32_code_section`).
     code_sections: Vec<Range<u64>>,
@@ -908,6 +1019,25 @@ fn ne_image_info(module: &crate::ne::NeModule) -> ImageInfo {
     }
 }
 
+/// The frame descriptions an image lists ([`Image::frame_rows`]).
+#[derive(Debug)]
+pub(crate) struct FrameRows {
+    /// Each function start in executable code with the address of its frame
+    /// description, in the order of the starts.
+    pub rows: Vec<(u64, u64)>,
+    /// Records that do not read: which functions they describe is not known.
+    pub unread: usize,
+    pub layout: crate::unwind_fragments::Layout,
+}
+
+/// What an x86-64 Mach-O image says about its exception tables
+/// ([`Image::macho_exception_rows`]). `Err` with why a table does not read.
+#[derive(Debug)]
+pub(crate) struct MachoExceptionRows {
+    pub compact: std::result::Result<Option<Vec<crate::macho_unwind::Row>>, String>,
+    pub frames: std::result::Result<Option<FrameRows>, String>,
+}
+
 struct ElfMetadataRegion {
     address: u64,
     offset: u64,
@@ -1116,13 +1246,29 @@ impl Image {
         };
         let mut open_warnings = Vec::new();
         let mut xbe_kernel_imports = Vec::new();
-        let coff_object = if &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC {
-            None
+        // Before the magics of two bytes, as `artifact::kind` asks: the
+        // first word of a ROM is a branch, whose displacement may spell one.
+        let gba_rom = if magic[3] == crate::gba::ENTRY_OPCODE {
+            gba_rom_length(&mut source)?
         } else {
-            coff_object_kind(&mut source)?
+            None
         };
-        let (info, mut elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
-            let (info, elf_metadata) = parse_elf(&mut source)?;
+        let coff_object =
+            if &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC || gba_rom.is_some() {
+                None
+            } else {
+                coff_object_kind(&mut source)?
+            };
+        let (info, mut elf_metadata, high_vm_segments) = if let Some(length) = gba_rom {
+            open_warnings.extend(gba_warnings());
+            open_warnings.extend(crate::gba::multiboot_evidence(&mut source, length)?);
+            (
+                crate::gba::image_info(length),
+                gba_metadata(),
+                BTreeSet::new(),
+            )
+        } else if &magic == b"\x7fELF" {
+            let (info, mut elf_metadata) = parse_elf(&mut source)?;
             if info.architecture == crate::mips::R5900_ARCHITECTURE
                 && elf_metadata.r5900_code_ranges.is_none()
             {
@@ -1130,6 +1276,22 @@ impl Image {
                     "R5900 instruction sections were unavailable; code scope uses executable LOAD mappings"
                         .to_owned(),
                 );
+            }
+            let length = source.len()?;
+            let mut head = [0; 20];
+            source.seek(SeekFrom::Start(0))?;
+            source.read_exact(&mut head)?;
+            if crate::wiiu_rpx::is_laid_out(&head, &mut source) {
+                elf_metadata.wiiu_layout = Some(Arc::new(crate::wiiu_rpx::read_laid_out(
+                    &mut source,
+                    length,
+                )));
+            } else if crate::wiiu_rpx::is_rpx(&head) {
+                open_warnings.push(RAW_RPX_WARNING.to_owned());
+            }
+            if crate::vita::layout::is_laid_out(&head, &mut source) {
+                let given = crate::vita::layout::given(&head, &mut source)?;
+                elf_metadata.vita_layout = Some(Arc::new(given));
             }
             if let Some(warning) = raw_relocatable_warning(&mut source)? {
                 open_warnings.push(warning);
@@ -1242,11 +1404,13 @@ impl Image {
         if matches!(info.format.as_str(), "elf" | "pe")
             && let Ok(length) = source.len()
             && let Ok(Some(report)) = crate::elf_rel::read_trailer_at(&mut source, length)
-            && report.layout_version == crate::elf_rel::LAYOUT_VERSION
-            && matches!(
-                (info.format.as_str(), report.format.as_str()),
-                ("elf", "elf_relocatable") | ("pe", "coff_object")
-            )
+            && report.layout_version == crate::elf_rel::layout_version_of(&report.format)
+            && match (info.format.as_str(), report.format.as_str()) {
+                ("elf", "elf_relocatable") | ("pe", "coff_object") => true,
+                ("elf", crate::wiiu_rpx::REPORT_FORMAT) => elf_metadata.wiiu_layout.is_some(),
+                ("elf", crate::vita::layout::REPORT_FORMAT) => elf_metadata.vita_layout.is_some(),
+                _ => false,
+            }
         {
             elf_metadata.laid_out_object = info.format == "elf";
             open_warnings.extend(
@@ -1665,7 +1829,10 @@ impl Image {
         let arm32 = view.architecture == "arm";
         Ok(Self {
             info: ImageInfo {
-                format: "raw_firmware".to_owned(),
+                format: view
+                    .platform
+                    .clone()
+                    .unwrap_or_else(|| "raw_firmware".to_owned()),
                 architecture: view.architecture.clone(),
                 architecture_variant: None,
                 armv7_macho_entry: None,
@@ -1682,6 +1849,11 @@ impl Image {
                 arm32_thumb_only: arm32
                     && view.entry_mode == Some(ArmMode::Thumb)
                     && view.layout_state == "flat_flash",
+                arm32_view_entries: view
+                    .entries
+                    .iter()
+                    .filter_map(|entry| Some((entry.address, entry.mode?)))
+                    .collect(),
                 ..ElfMetadata::default()
             },
             function_evidence: FunctionEvidence::default(),
@@ -2046,15 +2218,17 @@ impl Image {
     fn evidence_symbols(&self) -> &[(u64, Option<u64>, Option<String>)] {
         const MAX_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
         self.function_evidence.symbols.get_or_init(|| {
+            let cafe_os = self.wiiu_layout().is_some();
             self.function_symbols(MAX_ROWS)
                 .map(|symbols| {
                     symbols
                         .entries
                         .into_values()
                         .map(|symbol| {
-                            let noreturn = symbol
-                                .name
-                                .filter(|name| crate::analysis::is_noreturn_name(name, true));
+                            let noreturn = symbol.name.filter(|name| {
+                                crate::analysis::is_noreturn_name(name, true)
+                                    || (cafe_os && crate::wiiu_rpx::is_noreturn_name(name))
+                            });
                             (symbol.address, symbol.size, noreturn)
                         })
                         .collect()
@@ -2179,17 +2353,28 @@ impl Image {
         })
     }
 
+    /// The functions with the name of one that does not return whose own code
+    /// reaches a return, each with whether that is certain, as `find` gives
+    /// them the first time (`analysis::own_names`).
+    pub(crate) fn returning_names(
+        &self,
+        find: impl FnOnce() -> BTreeMap<u64, bool>,
+    ) -> &BTreeMap<u64, bool> {
+        self.function_evidence.returning_names.get_or_init(find)
+    }
+
     /// The well-known noreturn name bound to an import slot, if any.
     pub(crate) fn noreturn_slot_name(&self, slot: u64) -> Option<String> {
         if self.info.format == "pe" {
-            return self
-                .pe_import_index()
-                .ok()
-                .flatten()
-                .and_then(|imports| imports.get(&slot))
-                .and_then(|target| target.name.as_ref())
-                .map(|name| name.text.clone())
-                .filter(|name| crate::analysis::is_noreturn_name(name, false));
+            // The shared index has no slots of a 32-bit image.
+            let imports = match self.info.architecture.as_str() {
+                "i386" => self.pe32_import_index().map(|index| &**index),
+                _ => self.pe_import_index().ok().flatten(),
+            };
+            return imports
+                .and_then(|imports| imports.name(slot))
+                .filter(|name| crate::analysis::is_noreturn_name(name, false))
+                .map(str::to_owned);
         }
         if self.info.format == "macho" {
             // Mach-O C symbols carry a leading underscore.
@@ -2294,19 +2479,17 @@ impl Image {
 
     /// A settled answer of the no-return closure for the function at
     /// `target`: `Some(Some(proof))` when it was proved not to return.
-    /// Each slot has its own answers. For Mach-O arm64 the setting is
-    /// whether to examine truncated traversals. For ELF AArch64 it is
-    /// whether system calls can continue.
+    /// Each slot has its own answers.
     pub(crate) fn noreturn_closure_proof(
         &self,
         target: u64,
-        slot: bool,
+        slot: ClosureSlot,
     ) -> Option<Option<crate::analysis::NoReturnProof>> {
         self.function_evidence
             .noreturn_closure
             .lock()
             .ok()
-            .and_then(|closure| closure[usize::from(slot)].proofs.get(&target).copied())
+            .and_then(|closure| closure[slot.index()].proofs.get(&target).copied())
     }
 
     /// Remember the settled answers of one component of the no-return
@@ -2315,17 +2498,17 @@ impl Image {
     /// that another handle sees all the answers of a component or none. A
     /// closure that would hold more than its bound of answers closes, and a
     /// closed one takes no more: an answer settled after a search stopped
-    /// looking is not such a function.
+    /// looking is not such a function. An answer that is there stays.
     pub(crate) fn record_noreturn_closure_proofs(
         &self,
         proofs: &[(u64, Option<crate::analysis::NoReturnProof>)],
-        slot: bool,
+        slot: ClosureSlot,
     ) -> bool {
         const MAX_PROOFS: usize = 1 << 20;
         let Ok(mut closures) = self.function_evidence.noreturn_closure.lock() else {
             return false;
         };
-        let closure = &mut closures[usize::from(slot)];
+        let closure = &mut closures[slot.index()];
         if closure.closed {
             return false;
         }
@@ -2337,24 +2520,28 @@ impl Image {
             closure.closed = true;
             return false;
         }
-        closure.proofs.extend(proofs.iter().copied());
+        // Growing step by step would hold the old table beside the new one.
+        closure.proofs.reserve(new);
+        for &(target, proof) in proofs {
+            closure.proofs.entry(target).or_insert(proof);
+        }
         true
     }
 
     /// A search reached its bound. Stop settling answers in its slot.
-    pub(crate) fn close_noreturn_closure(&self, slot: bool) {
+    pub(crate) fn close_noreturn_closure(&self, slot: ClosureSlot) {
         if let Ok(mut closures) = self.function_evidence.noreturn_closure.lock() {
-            closures[usize::from(slot)].closed = true;
+            closures[slot.index()].closed = true;
         }
     }
 
     /// Whether this slot settles no more answers. A lock that cannot be
     /// taken counts as closed.
-    pub(crate) fn noreturn_closure_closed(&self, slot: bool) -> bool {
+    pub(crate) fn noreturn_closure_closed(&self, slot: ClosureSlot) -> bool {
         self.function_evidence
             .noreturn_closure
             .lock()
-            .map_or(true, |closures| closures[usize::from(slot)].closed)
+            .map_or(true, |closures| closures[slot.index()].closed)
     }
 
     /// Address ranges that hold the image's own linking tables rather than
@@ -2387,7 +2574,18 @@ impl Image {
             }
         }
         // DT_RELA/DT_RELASZ, DT_JMPREL/DT_PLTRELSZ, DT_REL/DT_RELSZ.
-        for (address, size) in [(7, 8), (23, 2), (17, 18)] {
+        // DT_RELR/DT_RELRSZ and the same of Android, then Android's older
+        // packing.
+        for (address, size) in [
+            (7, 8),
+            (23, 2),
+            (17, 18),
+            (36, 35),
+            (0x6fff_e000, 0x6fff_e001),
+        ]
+        .into_iter()
+        .chain(crate::elf_aps2::EXTENT_TAGS)
+        {
             if let (Some(&address), Some(&size)) = (tags.get(&address), tags.get(&size))
                 && let Some(end) = address.checked_add(size)
             {
@@ -2404,66 +2602,305 @@ impl Image {
         ranges
     }
 
-    /// `(slot, addend)` of up to `limit` relative relocations of a
-    /// little-endian ELF64 image, and whether more were left unread. A
-    /// loader stores `load base + addend` in the slot, and the addresses of
-    /// this image assume a load base of zero.
-    pub(crate) fn elf_relative_relocations(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+    /// Up to `limit` relative relocations of a little-endian ELF64 image of
+    /// x86-64 or AArch64, from `DT_RELR` ([`crate::elf_relr`]), Android's
+    /// older packed table ([`crate::elf_aps2`]) and `DT_RELA`. A loader stores
+    /// `load base + addend` in the slot, and the addresses of this image
+    /// assume a load base of zero. Other images give an empty list.
+    pub(crate) fn elf_relative_relocations(&self, limit: usize) -> Result<ElfRelative> {
         const RELA_BYTES: u64 = 24;
-        let mut found = Vec::new();
+        const SLOT_BYTES: u64 = 8;
+        let mut found = ElfRelative::default();
         if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
-            return Ok((found, false));
+            return Ok(found);
         }
         let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
-            return Ok((found, false));
+            return Ok(found);
         };
         // R_X86_64_RELATIVE and R_AARCH64_RELATIVE.
         let relative = match self.info.architecture.as_str() {
             "x86_64" => 8,
             "aarch64" => 1027,
-            _ => return Ok((found, false)),
+            _ => return Ok(found),
         };
         let (mut address, mut size) = (None, None);
+        let mut packed = crate::elf_relr::Tags::default();
+        let mut ended = false;
         for row in dynamic.chunks_exact(16) {
-            match u64_at(row, 0, endian)? {
-                7 => address = address.or(Some(u64_at(row, 8, endian)?)),
-                8 => size = size.or(Some(u64_at(row, 8, endian)?)),
+            let (tag, value) = (u64_at(row, 0, endian)?, u64_at(row, 8, endian)?);
+            match tag {
+                0 => ended = true,
+                7 => address = address.or(Some(value)),
+                8 => size = size.or(Some(value)),
+                _ if !ended => packed.note(tag, value),
                 _ => {}
             }
         }
-        let (Some(address), Some(size)) = (address, size) else {
-            return Ok((found, false));
+        (found.rows, found.incomplete) = crate::elf_relr::rows(self, &packed, limit, &|| false);
+        // Slots Android's older table binds to a symbol.
+        let mut symbols = Vec::new();
+        let older = crate::elf_aps2::read(
+            self,
+            packed.older(),
+            &mut crate::elf_aps2::Reader {
+                emit: &mut |row| {
+                    let relative = row.info == relative;
+                    if row.info & 0xffff_ffff == 0 {
+                        return true;
+                    }
+                    let room = limit
+                        > if relative {
+                            found.rows.len()
+                        } else {
+                            symbols.len()
+                        };
+                    if room && relative {
+                        found.rows.push((row.offset, row.addend));
+                    } else if room {
+                        symbols.push(row.offset);
+                    }
+                    room
+                },
+                full: crate::elf_relr::LIMIT,
+                stop: &|| false,
+            },
+        );
+        found.incomplete = found.incomplete.or(older);
+        // Android's versions disagree which of the two packed tables is
+        // applied first, and no linker names a slot twice in one, so a slot
+        // that both name, or one of them twice, has no known value.
+        if packed.older().declares() {
+            if !found.rows.is_sorted() {
+                found.rows.sort_unstable();
+            }
+            let mut shared = crate::elf_relr::drop_overlaps(&mut found.rows);
+            symbols.sort_unstable();
+            found.rows.retain(|row| {
+                let bound = crate::elf_relr::overlaps(&symbols, row.0);
+                shared |= bound;
+                !bound
+            });
+            if shared {
+                found.incomplete = found.incomplete.or(Some(crate::elf_relr::OVERLAP));
+            }
+        }
+        drop(symbols);
+        // The packed rows come first, sorted. The loader applies them before
+        // DT_RELA, whose value therefore stands in a slot both name.
+        let sorted = found.rows.len();
+        let mut replaced = Vec::new();
+        let mut take = |slot: u64, info: u64, addend: u64| {
+            if sorted != 0 && info & 0xffff_ffff != 0 {
+                let known = &found.rows[..sorted];
+                let first = known.partition_point(|row| {
+                    row.0.checked_add(SLOT_BYTES).is_some_and(|end| end <= slot)
+                });
+                for (index, row) in known.iter().enumerate().skip(first).take(2) {
+                    if row.0 >= slot.saturating_add(SLOT_BYTES) {
+                        break;
+                    }
+                    replaced.push(index);
+                    if row.0 != slot {
+                        found.incomplete = found.incomplete.or(Some(crate::elf_relr::OVERLAP));
+                    }
+                }
+            }
+            if info != relative {
+                return true;
+            }
+            if found.rows.len() == limit {
+                found.incomplete = found.incomplete.or(Some(crate::elf_relr::LIMIT));
+                return false;
+            }
+            found.rows.push((slot, addend));
+            true
         };
-        let rows = size / RELA_BYTES;
+        let (address, rows) = match (address, size) {
+            (Some(address), Some(size)) => (address, size / RELA_BYTES),
+            _ => (0, 0),
+        };
         let mut row = 0;
-        while row < rows {
+        'table: while row < rows {
             let batch = (rows - row).min(2048);
             let start = address
                 .checked_add(row * RELA_BYTES)
                 .context("ELF relocation table address overflow")?;
             let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
             for entry in bytes.chunks_exact(RELA_BYTES as usize) {
-                if u64_at(entry, 8, endian)? != relative {
-                    continue;
+                let [slot, info, addend] = [
+                    u64_at(entry, 0, endian)?,
+                    u64_at(entry, 8, endian)?,
+                    u64_at(entry, 16, endian)?,
+                ];
+                if !take(slot, info, addend) {
+                    break 'table;
                 }
-                if found.len() == limit {
-                    return Ok((found, true));
-                }
-                found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
             }
             row += batch;
         }
-        Ok((found, false))
+        if !replaced.is_empty() {
+            replaced.sort_unstable();
+            replaced.dedup();
+            let mut index = 0;
+            let mut replaced = replaced.into_iter().peekable();
+            found.rows.retain(|_| {
+                let keep = replaced.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
+        }
+        Ok(found)
     }
 
-    /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
-    /// with a well-known noreturn name. Reads are bounded: at most 65,536
-    /// relocations, one symbol row and at most 64 name bytes for each.
+    /// Give `emit` the relocations that name a symbol, `limit` at most, in the
+    /// older packed table of Android (`crate::elf_aps2`) of a little-endian
+    /// x86-64 or AArch64 image with these `dynamic` bytes. One whose slot
+    /// another relocation writes as well is left out: a loader applies
+    /// `DT_RELA` and `DT_JMPREL` later, and of the packed tables it is not
+    /// known. Where some of those others cannot be told, none is given.
+    /// Returns why the relocations given are not all.
+    pub(crate) fn older_packed_symbols(
+        &self,
+        dynamic: &[u8],
+        endian: u8,
+        limit: u64,
+        emit: &mut dyn FnMut(crate::elf_aps2::Relocation),
+    ) -> Option<&'static str> {
+        const RELA_BYTES: u64 = 24;
+        const MAX_OTHERS: usize = 1 << 24;
+        const UNKNOWN_WRITES: &str = "relocations that cannot be read, which may write the slots \
+                                      of Android's packed table again";
+        if endian != 1 || !matches!(self.info.architecture.as_str(), "x86_64" | "aarch64") {
+            return None;
+        }
+        let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        let mut packed = crate::elf_relr::Tags::default();
+        let mut tags = BTreeMap::new();
+        for row in dynamic.chunks_exact(16) {
+            let (tag, value) = (word(&row[..8]), word(&row[8..]));
+            if tag == 0 {
+                break;
+            }
+            packed.note(tag, value);
+            tags.entry(tag).or_insert(value);
+        }
+        let read = |emit: &mut dyn FnMut(crate::elf_aps2::Relocation) -> bool| {
+            crate::elf_aps2::read(
+                self,
+                packed.older(),
+                &mut crate::elf_aps2::Reader {
+                    emit,
+                    full: crate::elf_relr::LIMIT,
+                    stop: &|| false,
+                },
+            )
+        };
+        let mut rows = Vec::new();
+        let incomplete = read(&mut |row| {
+            let room = row.info >> 32 == 0 || (rows.len() as u64) < limit;
+            if room && row.info >> 32 != 0 {
+                rows.push(row);
+            }
+            room
+        });
+        if rows.is_empty() {
+            return incomplete;
+        }
+        let mut slots: Vec<u64> = rows.iter().map(|row| row.offset).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        // How many writes share a byte with each slot, its own included.
+        let mut writes = vec![0_u8; slots.len()];
+        let mut write = |slot: u64| {
+            let first = slots.partition_point(|known| known.saturating_add(8) <= slot);
+            for (known, count) in slots[first..].iter().zip(&mut writes[first..]) {
+                if *known >= slot.saturating_add(8) {
+                    break;
+                }
+                *count = count.saturating_add(1);
+            }
+        };
+        if let Some(reason) = read(&mut |row| {
+            if row.info & 0xffff_ffff != 0 {
+                write(row.offset);
+            }
+            true
+        }) {
+            return Some(reason);
+        }
+        let (others, unread) = crate::elf_relr::rows(self, &packed, MAX_OTHERS, &|| false);
+        if unread.is_some() {
+            return unread;
+        }
+        for (slot, _) in others {
+            write(slot);
+        }
+        // Without DT_PLTREL as RELA the form of DT_JMPREL is not known.
+        if tags.contains_key(&23)
+            && tags.get(&2).is_some_and(|&size| size != 0)
+            && tags.get(&20) != Some(&7)
+        {
+            return Some(UNKNOWN_WRITES);
+        }
+        for (address, size) in [(tags.get(&7), tags.get(&8)), (tags.get(&23), tags.get(&2))] {
+            let (Some(&address), Some(&size)) = (address, size) else {
+                continue;
+            };
+            let mut at = 0;
+            while at + RELA_BYTES <= size {
+                let length = (size - at).min(2048 * RELA_BYTES) / RELA_BYTES * RELA_BYTES;
+                let Some(bytes) = address
+                    .checked_add(at)
+                    .and_then(|start| self.read_elf_metadata(start, length).ok())
+                else {
+                    return Some(UNKNOWN_WRITES);
+                };
+                for row in bytes.chunks_exact(RELA_BYTES as usize) {
+                    if word(&row[8..16]) & 0xffff_ffff != 0 {
+                        write(word(&row[..8]));
+                    }
+                }
+                at += length;
+            }
+        }
+        for row in rows {
+            if slots
+                .binary_search(&row.offset)
+                .is_ok_and(|index| writes[index] == 1)
+            {
+                emit(row);
+            }
+        }
+        incomplete
+    }
+
+    /// GOT slots of an ELF image whose dynamic relocation binds a symbol with
+    /// a well-known noreturn name: those of [`Image::loader_slots`] for the
+    /// machines it reads, else those of a little-endian ELF64 image. Reads are
+    /// bounded: for the latter at most 65,536 relocations, one symbol row and
+    /// at most 64 name bytes for each.
     fn elf_noreturn_slots(&self) -> Result<BTreeMap<u64, String>> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
         const MAX_RELOCATIONS: u64 = 65_536;
         const MAX_NAME_BYTES: u64 = 64;
+        if self.elf_metadata.arm32
+            || matches!(
+                self.info.architecture.as_str(),
+                "i386"
+                    | crate::power::PPC32_ARCHITECTURE
+                    | crate::power::PPC64_ARCHITECTURE
+                    | crate::power::PPC64LE_ARCHITECTURE
+                    | crate::riscv::RV32_ARCHITECTURE
+            )
+        {
+            return Ok(self
+                .loader_slots()
+                .iter()
+                .filter(|(_, name)| crate::analysis::is_noreturn_name(name, false))
+                .map(|(slot, name)| (*slot, name.clone()))
+                .collect());
+        }
         let mut slots = BTreeMap::new();
         if !self.elf_metadata.little_endian_elf64 {
             return Ok(slots);
@@ -2493,6 +2930,29 @@ impl Image {
             _ => return Ok(slots),
         };
         let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let mut bind = |slot: u64, info: u64| {
+            let symbol = info >> 32;
+            if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
+                return;
+            }
+            let name = names.entry(symbol).or_insert_with(|| {
+                let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
+                let offset =
+                    u64::from(u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?);
+                let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
+                let bytes = self
+                    .read_elf_metadata(strings.checked_add(offset)?, length)
+                    .ok()?;
+                let end = bytes.iter().position(|&byte| byte == 0)?;
+                let name = std::str::from_utf8(&bytes[..end]).ok()?;
+                // A versioned name such as `exit@GLIBC_2.2.5` is not
+                // stored here; the string table holds the bare name.
+                crate::analysis::is_noreturn_name(name, false).then(|| name.to_owned())
+            });
+            if let Some(name) = name {
+                slots.insert(slot, name.clone());
+            }
+        };
         let mut remaining = MAX_RELOCATIONS;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
         let tables = [
@@ -2513,34 +2973,14 @@ impl Image {
                 };
                 let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
                 for entry in bytes.chunks_exact(RELA_BYTES as usize) {
-                    let slot = u64_at(entry, 0, endian)?;
-                    let info = u64_at(entry, 8, endian)?;
-                    let symbol = info >> 32;
-                    if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
-                        continue;
-                    }
-                    let name = names.entry(symbol).or_insert_with(|| {
-                        let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
-                        let offset = u64::from(
-                            u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
-                        );
-                        let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
-                        let bytes = self
-                            .read_elf_metadata(strings.checked_add(offset)?, length)
-                            .ok()?;
-                        let end = bytes.iter().position(|&byte| byte == 0)?;
-                        let name = std::str::from_utf8(&bytes[..end]).ok()?;
-                        // A versioned name such as `exit@GLIBC_2.2.5` is not
-                        // stored here; the string table holds the bare name.
-                        crate::analysis::is_noreturn_name(name, false).then(|| name.to_owned())
-                    });
-                    if let Some(name) = name {
-                        slots.insert(slot, name.clone());
-                    }
+                    bind(u64_at(entry, 0, endian)?, u64_at(entry, 8, endian)?);
                 }
                 row += batch;
             }
         }
+        self.older_packed_symbols(&dynamic, endian, remaining, &mut |row| {
+            bind(row.offset, row.info)
+        });
         Ok(slots)
     }
 
@@ -2800,6 +3240,45 @@ impl Image {
         };
         type Named = Option<(String, u64, u64)>;
         let mut names: BTreeMap<u64, Named> = BTreeMap::new();
+        // Bind the slot of one relocation, whose row starts at an address.
+        let mut bind = |slot: u64, info: u64, relocation: u64, row_bytes: u64| {
+            let symbol = info >> 32;
+            if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
+                return;
+            }
+            let named = names.entry(symbol).or_insert_with(|| {
+                let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
+                let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
+                let offset =
+                    u64::from(u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?);
+                let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
+                let name_address = strings.checked_add(offset)?;
+                let bytes = self.read_elf_metadata(name_address, length).ok()?;
+                let end = bytes.iter().position(|&byte| byte == 0)?;
+                let name = std::str::from_utf8(&bytes[..end]).ok()?;
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return None;
+                }
+                let name_file_offset = self.elf_file_offset(name_address, end as u64)?;
+                Some((name.to_owned(), name_file_offset, symbol_file_offset))
+            });
+            let Some((name, name_file_offset, symbol_file_offset)) = named.clone() else {
+                return;
+            };
+            let (Some(slot_file_offset), Some(binding_file_offset)) = (
+                self.elf_file_offset(slot, 8),
+                self.elf_file_offset(relocation, row_bytes),
+            ) else {
+                return;
+            };
+            slots.entry(slot).or_insert(ImportSlot {
+                name: Some((name, name_file_offset)),
+                slot_file_offset,
+                binding_file_offset,
+                symbol_file_offset: Some(symbol_file_offset),
+                library: None,
+            });
+        };
         let mut remaining = MAX_RELOCATIONS;
         // DT_REL, packed relocations and slots rewritten by another
         // relocation cannot corroborate a unique binding.
@@ -2857,47 +3336,17 @@ impl Image {
                                     .is_some_and(|range| !range.contains(&slot));
                         }
                     }
-                    if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
-                        continue;
-                    }
-                    let named = names.entry(symbol).or_insert_with(|| {
-                        let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
-                        let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
-                        let offset = u64::from(
-                            u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
-                        );
-                        let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
-                        let name_address = strings.checked_add(offset)?;
-                        let bytes = self.read_elf_metadata(name_address, length).ok()?;
-                        let end = bytes.iter().position(|&byte| byte == 0)?;
-                        let name = std::str::from_utf8(&bytes[..end]).ok()?;
-                        if name.is_empty() || name.chars().any(char::is_control) {
-                            return None;
-                        }
-                        let name_file_offset = self.elf_file_offset(name_address, end as u64)?;
-                        Some((name.to_owned(), name_file_offset, symbol_file_offset))
-                    });
-                    let Some((name, name_file_offset, symbol_file_offset)) = named.clone() else {
-                        continue;
-                    };
-                    let relocation = start + index as u64 * RELA_BYTES;
-                    let (Some(slot_file_offset), Some(binding_file_offset)) = (
-                        self.elf_file_offset(slot, 8),
-                        self.elf_file_offset(relocation, RELA_BYTES),
-                    ) else {
-                        continue;
-                    };
-                    slots.entry(slot).or_insert(ImportSlot {
-                        name: Some((name, name_file_offset)),
-                        slot_file_offset,
-                        binding_file_offset,
-                        symbol_file_offset: Some(symbol_file_offset),
-                        library: None,
-                    });
+                    bind(slot, info, start + index as u64 * RELA_BYTES, RELA_BYTES);
                 }
                 row += batch;
             }
         }
+        let older = tags.get(&crate::elf_aps2::EXTENT_TAGS[0].0).copied();
+        self.older_packed_symbols(&dynamic, endian, remaining, &mut |row| {
+            if let Some(relocation) = older.and_then(|table| table.checked_add(row.at)) {
+                bind(row.offset, row.info, relocation, 1);
+            }
+        });
         // The x86-64 psABI reserves GOT[2] (DT_PLTGOT + 16) for the address
         // of the dynamic linker's lazy-binding entry, which the PLT header
         // jumps through. No relocation names it; the slot is recorded
@@ -2931,12 +3380,15 @@ impl Image {
     /// The import slots of an ELF image whose relocation names a dynamic
     /// symbol that the same object defines: see [`ElfSlotDefinition`]. Such
     /// a slot belongs to a call the object makes to its own export through
-    /// the PLT. Read once from the slots of [`Image::import_slots`] and the
-    /// symbol row each names.
+    /// the PLT. Read once from the slots of [`Image::import_slots`], or of
+    /// [`Image::loader_slots`], and the symbol row each names.
     pub(crate) fn elf_slot_definitions(&self) -> &BTreeMap<u64, ElfSlotDefinition> {
         const SYMBOL_BYTES: usize = 24;
         const STT_FUNC: u8 = 2;
         const STT_GNU_IFUNC: u8 = 10;
+        if self.reads_loader_slots() {
+            return self.loader_definitions();
+        }
         self.function_evidence.elf_slot_definitions.get_or_init(|| {
             let mut found = BTreeMap::new();
             if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
@@ -2970,6 +3422,7 @@ impl Image {
                         // STV_DEFAULT: another object's definition of the
                         // symbol may come first at run time.
                         interposable: row[5] & 3 == 0,
+                        ifunc: kind == STT_GNU_IFUNC,
                     },
                 );
             }
@@ -3490,6 +3943,13 @@ impl Image {
         self.elf_metadata.arm32_static_executable
     }
 
+    /// An i386 ELF shared object or position-independent executable. Its code
+    /// has no address of its own data in an instruction: it adds a distance to
+    /// a register.
+    pub(crate) fn is_position_independent_i386_elf(&self) -> bool {
+        self.elf_metadata.i386_position_independent
+    }
+
     pub(crate) fn is_arm32_elf(&self) -> bool {
         self.elf_metadata.arm32
     }
@@ -3650,27 +4110,40 @@ impl Image {
     /// plus 0x8000 (`.toc` when the image has no `.got`). Inferred from the
     /// section table; `None` without one.
     pub(crate) fn power_toc(&self) -> Option<u64> {
+        self.power_toc_and_descriptors().0
+    }
+
+    /// [`Image::power_toc`], and the addresses of `.opd`, the section of the
+    /// function descriptors of an ELFv1 image.
+    fn power_toc_and_descriptors(&self) -> &(Option<u64>, Option<Range<u64>>) {
         if !matches!(
             crate::power::Variant::for_architecture(&self.info.architecture),
             Some(crate::power::Variant::Ppc64 | crate::power::Variant::Ppc64Le)
         ) || !self.elf_metadata.linked_sections
         {
-            return None;
+            return &(None, None);
         }
-        *self.elf_metadata.power_toc.get_or_init(|| {
-            let file = self.file.lock().ok()?;
-            let cache = object::read::ReadCache::new(file.try_clone().ok()?);
-            let bounded = BoundedObjectRead::new(&cache, None);
-            let object = object::File::parse(&bounded).ok()?;
-            let section = |name: &[u8]| {
-                object
-                    .sections()
-                    .find(|section| section.name_bytes().ok() == Some(name))
-                    .map(|section| section.address())
+        self.elf_metadata.power_toc.get_or_init(|| {
+            let read = || {
+                let file = self.file.lock().ok()?;
+                let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+                let bounded = BoundedObjectRead::new(&cache, None);
+                let object = object::File::parse(&bounded).ok()?;
+                let section = |name: &[u8]| {
+                    object
+                        .sections()
+                        .find(|section| section.name_bytes().ok() == Some(name))
+                        .map(|section| {
+                            let start = section.address();
+                            start..start.saturating_add(section.size())
+                        })
+                };
+                let toc = section(b".got")
+                    .or_else(|| section(b".toc"))
+                    .map(|section| section.start.wrapping_add(0x8000));
+                Some((toc, section(b".opd")))
             };
-            section(b".got")
-                .or_else(|| section(b".toc"))
-                .map(|base| base.wrapping_add(0x8000))
+            read().unwrap_or_default()
         })
     }
 
@@ -3783,8 +4256,12 @@ impl Image {
     }
 
     /// Thumb at any halfword-aligned executable address of a view that
-    /// declares a Thumb-only core (raw Cortex-M flash); `None` otherwise.
+    /// declares a Thumb-only core (raw Cortex-M flash), and the instruction
+    /// set a GBA view declares for one of its entries; `None` otherwise.
     pub(crate) fn arm32_core_mode(&self, address: u64) -> Option<ArmMode> {
+        if let Some(&mode) = self.elf_metadata.arm32_view_entries.get(&address) {
+            return Some(mode);
+        }
         (self.elf_metadata.arm32_thumb_only
             && address.is_multiple_of(2)
             && self.is_executable_address(address))
@@ -3817,6 +4294,15 @@ impl Image {
             && self
                 .arm32_mode_index()
                 .is_ok_and(|index| index.vfp_arguments)
+    }
+
+    /// What a linked ARM ELF says of its floating-point parameters: they have
+    /// registers of their own (`Some(true)`) or come in the core registers
+    /// (`Some(false)`). None where it does not say or contradicts itself, also
+    /// where [`Self::arm32_vfp_arguments`] is content with one of the two.
+    pub(crate) fn arm32_float_abi(&self) -> Option<bool> {
+        (self.info.format == "elf" && self.elf_metadata.arm32)
+            .then(|| self.arm32_mode_index().ok()?.float_abi)?
     }
 
     pub(crate) fn arm32_elf_core_mode(&self, address: u64) -> Option<ArmMode> {
@@ -4021,6 +4507,13 @@ impl Image {
             .flatten()
     }
 
+    /// Whether an ARM32 ELF image has a function symbol at `address` and none
+    /// there but weak ones: a definition that another may take the place of.
+    pub(crate) fn arm32_weak_function(&self, address: u64) -> bool {
+        self.arm32_mode_index()
+            .is_ok_and(|index| index.weak.contains(&address))
+    }
+
     pub(crate) fn arm32_modes_status(&self) -> Result<(), &str> {
         self.arm32_mode_index().map(|_| ())
     }
@@ -4062,10 +4555,11 @@ impl Image {
         let file = self
             .file
             .lock()
-            .map_err(|_| anyhow!("file lock poisoned"))?
-            .try_clone()?;
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        // The clone shares the position of the file: the lock is held for
+        // the whole parse, or another thread's read moves it.
         let file_len = file.len()?;
-        let cache = object::read::ReadCache::new(file);
+        let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
         let object = object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(&bounded)
             .context("reading linked ARM ELF sections and symbol tables")?;
@@ -4121,9 +4615,9 @@ impl Image {
         let file = self
             .file
             .lock()
-            .map_err(|_| anyhow!("file lock poisoned"))?
-            .try_clone()?;
-        let cache = object::read::ReadCache::new(file);
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        // Locked for the whole parse, as in `read_arm32_modes`.
+        let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
         let object = object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(&bounded)
             .context("reading the sections of a laid-out ARM object")?;
@@ -4183,10 +4677,68 @@ impl Image {
         )
     }
 
+    /// Whether the ARM32 code in `start..end` is what the program runs, with
+    /// the addresses in it. In the layout of a relocatable object the
+    /// relocations are applied, except at the sites it lists. In a linked
+    /// ELF file a word can wait for the address of a symbol; one without a
+    /// section table does not tell.
+    pub(crate) fn arm32_code_is_final(&self, start: u64, end: u64) -> bool {
+        if self.info.format != "elf" {
+            return true;
+        }
+        let from = start.saturating_sub(3);
+        if self.elf_metadata.laid_out_object {
+            return !self.arm32_unapplied_relocations().1
+                && self.arm32_unapplied_relocation(from, end).is_none();
+        }
+        let Ok(index) = self.arm32_mode_index() else {
+            return false;
+        };
+        index.symbol_words.as_ref().is_some_and(|words| {
+            let first = words.partition_point(|&word| word < from);
+            words.get(first).is_none_or(|&word| word >= end)
+        })
+    }
+
     /// Whether this image is the layout zword made of a relocatable ELF
     /// object.
     pub(crate) fn is_laid_out_object(&self) -> bool {
         self.elf_metadata.laid_out_object
+    }
+
+    /// The file of the layout this image was read from, when it is one zword
+    /// made.
+    pub(crate) fn layout_path(&self) -> Option<&Path> {
+        self.is_laid_out_object().then_some(self.path.as_path())
+    }
+
+    /// What zword gave this image when it is the layout of a PlayStation
+    /// Vita module; `None` for every other image.
+    pub(crate) fn vita_layout(&self) -> Option<&Arc<crate::vita::layout::Given>> {
+        self.elf_metadata.vita_layout.as_ref()
+    }
+
+    /// The imported variable whose address, or that of a place in it, zword
+    /// made `address`: its name, its own address and the offset from it. What
+    /// is there is not known before the module is loaded.
+    pub(crate) fn imported_variable(&self, address: u64) -> Option<(&str, u64, i64)> {
+        self.vita_layout()?.variables.at(address)
+    }
+
+    /// What this image's file offsets count in when that is not the stored
+    /// binary: the laid-out image of a Wii U RPX/RPL, whose own contents are
+    /// compressed, or of a PlayStation Vita module.
+    pub fn file_offset_base(&self) -> Option<&'static str> {
+        if self.elf_metadata.vita_layout.is_some() {
+            return Some(crate::vita::layout::OFFSET_BASE);
+        }
+        self.wiiu_layout().map(|_| crate::wiiu_rpx::OFFSET_BASE)
+    }
+
+    /// What the layout of a Wii U RPX/RPL synthesized and left out; `None`
+    /// for every other image.
+    pub(crate) fn wiiu_layout(&self) -> Option<&crate::wiiu_rpx::LaidOut> {
+        self.elf_metadata.wiiu_layout.as_deref()
     }
 
     /// Verified runtime function boundaries and call-target metadata.
@@ -4196,6 +4748,17 @@ impl Image {
             .as_ref()
             .ok()?
             .as_deref()
+    }
+
+    /// Whether the image is known to hold no code of the Go compiler: it
+    /// was looked for in a linked file and there is none. A file without a
+    /// section table, or with a table that cannot be read, does not tell.
+    pub(crate) fn holds_no_go(&self) -> bool {
+        (self.info.format != "elf" || self.elf_metadata.linked_sections)
+            && matches!(
+                self.go_call_index.get_or_init(|| self.open_go_call_index()),
+                Ok(None)
+            )
     }
 
     pub(crate) fn pe_import_index(&self) -> Result<Option<&PeImportIndex>, &str> {
@@ -4260,6 +4823,16 @@ impl Image {
         pe_metadata::read_pe32_guard_check_slot(file.try_clone()?)
     }
 
+    /// The address of the stack cookie a PE32 image's load configuration
+    /// declares (see `crate::x86_32_abi`).
+    fn read_pe32_security_cookie(&self) -> Result<Option<u64>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        pe_metadata::read_pe32_security_cookie(file.try_clone()?)
+    }
+
     /// The PE32 evidence this handle reads and fills: the one it was given
     /// (by the snapshot it was opened from, or by its sweep), or the one of
     /// its tables.
@@ -4275,6 +4848,12 @@ impl Image {
     /// one binary), and never reused in the process.
     pub(crate) fn pe32_evidence_id(&self) -> u64 {
         self.pe32_evidence().id
+    }
+
+    /// The callee summaries that every handle sharing this image's evidence
+    /// can use.
+    pub(crate) fn pe32_summaries(&self) -> &crate::x86_32_abi::Summaries {
+        &self.pe32_evidence().summaries
     }
 
     /// The import slots of a PE32 image, read once for every handle that
@@ -4294,6 +4873,15 @@ impl Image {
             .pe32_evidence()
             .guard_check_slot
             .get_or_init(|| self.read_pe32_guard_check_slot().ok().flatten())
+    }
+
+    /// The address of the stack cookie of a PE32 image's load configuration,
+    /// read once as [`Self::pe32_import_index`] is.
+    pub(crate) fn pe32_security_cookie(&self) -> Option<u64> {
+        *self
+            .pe32_evidence()
+            .security_cookie
+            .get_or_init(|| self.read_pe32_security_cookie().ok().flatten())
     }
 
     /// Share a sweep's PE32 evidence with this handle on the sweep's
@@ -4602,31 +5190,99 @@ impl Image {
         })
     }
 
+    /// The code of a standalone AArch64 Mach-O image that no exception handler
+    /// covers, as two of its tables say it: a function that
+    /// `LC_FUNCTION_STARTS` lists, in rows of the compact-unwind index that
+    /// describe its frame and name no exception table
+    /// ([`crate::macho_unwind::without_handlers`]). None where one of the
+    /// tables is missing or does not read. Read once; only the no-return
+    /// closure of `analysis::settles_call_cycles` asks.
+    pub(crate) fn macho_handler_free(&self) -> Option<&MachoHandlerFree> {
+        self.function_evidence
+            .macho_handler_free
+            .get_or_init(|| {
+                let ranges = self
+                    .with_macho_compact_unwind(|base, compact, _| {
+                        crate::macho_unwind::without_handlers(base, compact)
+                            .map_err(|reason| anyhow!(reason))
+                    })
+                    .ok()??;
+                let mut starts: Vec<u64> = self
+                    .runtime_function_rows(
+                        crate::discovery::MAX_DISCOVERY_CANDIDATES,
+                        RuntimeUnwindRead::Ranges,
+                    )
+                    .ok()??
+                    .entries
+                    .iter()
+                    .map(|start| start.address)
+                    .collect();
+                starts.sort_unstable();
+                Some(MachoHandlerFree {
+                    starts: starts.into(),
+                    ranges: ranges.into(),
+                })
+            })
+            .as_ref()
+    }
+
     fn macho_compact_unwind_starts(
         &self,
         read: impl FnOnce(u64, crate::macho_unwind::Section<'_>) -> Result<BTreeSet<u64>, &'static str>,
     ) -> Result<BTreeSet<u64>> {
+        let starts = self.with_macho_compact_unwind(|base, compact, sections| {
+            let mut starts = read(base, compact).map_err(|reason| anyhow!(reason))?;
+            let mut code: Vec<_> = sections.into_values().map(|section| section.vm).collect();
+            code.sort_unstable_by_key(|range| range.start);
+            if code.windows(2).any(|pair| pair[0].end > pair[1].start) {
+                bail!("overlapping Mach-O instruction sections");
+            }
+            starts.retain(|&address| {
+                address.is_multiple_of(4)
+                    && code
+                        .get(code.partition_point(|range| range.end <= address))
+                        .is_some_and(|range| {
+                            range.start <= address
+                                && address.checked_add(4).is_some_and(|end| end <= range.end)
+                        })
+            });
+            Ok(starts)
+        })?;
+        Ok(starts.unwrap_or_default())
+    }
+
+    /// Give `read` the compact-unwind index of a standalone AArch64 Mach-O
+    /// image, the address its offsets count from and the sections that hold
+    /// instructions. None where the image has no index.
+    fn with_macho_compact_unwind<T>(
+        &self,
+        read: impl FnOnce(
+            u64,
+            crate::macho_unwind::Section<'_>,
+            BTreeMap<usize, MachoCodeSection>,
+        ) -> Result<T>,
+    ) -> Result<Option<T>> {
         if self.info.format != "macho"
             || self.info.architecture != "aarch64"
             || self.fileset_header.is_some()
             || self.dyld.is_some()
             || self.info.encryption.is_some()
         {
-            return Ok(BTreeSet::new());
+            return Ok(None);
         }
         let file = self
             .file
             .lock()
-            .map_err(|_| anyhow!("file lock poisoned"))?
-            .try_clone()?;
-        let cache = object::read::ReadCache::new(file);
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        // Locked for the whole read, as in `read_arm32_modes`.
+        let cache = object::read::ReadCache::new(file.try_clone()?);
         let segments = &self.info.segments;
         let data = BoundedObjectRead::new(&cache, self.macho_slice.as_ref());
         let Some(metadata) = macho_section_metadata(&data, segments, false, true)? else {
-            return Ok(BTreeSet::new());
+            return Ok(None);
         };
         let Some(compact) = metadata.unwind.compact else {
-            return Ok(BTreeSet::new());
+            return Ok(None);
         };
         let base = macho_unwind_text_base(&data, segments)?;
         let compact = read_macho_unwind_section(
@@ -4634,26 +5290,7 @@ impl Image {
             &metadata.sections,
             compact.map_err(|reason| anyhow!(reason))?,
         )?;
-        let mut starts = read(base, compact).map_err(|reason| anyhow!(reason))?;
-        let mut code: Vec<_> = metadata
-            .sections
-            .into_values()
-            .map(|section| section.vm)
-            .collect();
-        code.sort_unstable_by_key(|range| range.start);
-        if code.windows(2).any(|pair| pair[0].end > pair[1].start) {
-            bail!("overlapping Mach-O instruction sections");
-        }
-        starts.retain(|&address| {
-            address.is_multiple_of(4)
-                && code
-                    .get(code.partition_point(|range| range.end <= address))
-                    .is_some_and(|range| {
-                        range.start <= address
-                            && address.checked_add(4).is_some_and(|end| end <= range.end)
-                    })
-        });
-        Ok(starts)
+        read(base, compact, metadata.sections).map(Some)
     }
 
     /// Read standalone Mach-O section and symbol evidence for discovery only.
@@ -4910,7 +5547,9 @@ impl Image {
         if self.info.format != "pe" {
             return None;
         }
-        let mut file = self.file.lock().ok()?.try_clone().ok()?;
+        // Locked for every read here, as in `read_arm32_modes`.
+        let guard = self.file.lock().ok()?;
+        let mut file = guard.try_clone().ok()?;
         let mut dos = [0_u8; 64];
         file.read_exact_at(0, &mut dos).ok()?;
         if dos[..2] != *b"MZ" {
@@ -4937,7 +5576,9 @@ impl Image {
         if self.info.format != "pe" {
             return None;
         }
-        let mut file = self.file.lock().ok()?.try_clone().ok()?;
+        // Locked for every read here, as in `read_arm32_modes`.
+        let guard = self.file.lock().ok()?;
+        let mut file = guard.try_clone().ok()?;
         let mut dos = [0_u8; 64];
         file.read_exact_at(0, &mut dos).ok()?;
         if dos[..2] != *b"MZ" {
@@ -5548,6 +6189,230 @@ impl Image {
         Ok(addresses)
     }
 
+    /// Byte order and pointer width of an ELF image's unwind tables.
+    pub(crate) fn frame_layout(&self) -> Option<crate::unwind_fragments::Layout> {
+        self.elf_metadata.layout
+    }
+
+    /// The frame descriptions of an ELF image of any CPU: the rows of its
+    /// index, or without one that reads, those of the `.eh_frame` records
+    /// themselves. `Ok(None)` for an image that has neither.
+    pub(crate) fn frame_rows(&self) -> Result<Option<FrameRows>> {
+        use crate::unwind_fragments::{FrameEnd, MAX_FRAME_BYTES, frame_rows};
+        let Some(layout) = self
+            .elf_metadata
+            .layout
+            .filter(|_| self.info.format == "elf")
+        else {
+            return Ok(None);
+        };
+        let index = self.unwind_index_rows();
+        let (mut rows, unread) = match index {
+            Ok(rows) if !rows.is_empty() => (rows, 0),
+            _ => {
+                let records = match self.elf_frame_section()? {
+                    Some(region) => Some((region, FrameEnd::Bytes)),
+                    None => self
+                        .headed_frame_section(layout)
+                        .map(|region| (region, FrameEnd::Terminator)),
+                };
+                let Some(((address, offset, size), end)) = records else {
+                    // Without records only the index can say something.
+                    return index.map(|_| None);
+                };
+                ensure!(
+                    size <= MAX_FRAME_BYTES,
+                    "the frame section is larger than the reader reads"
+                );
+                let mut bytes = Vec::new();
+                {
+                    let mut file = self
+                        .file
+                        .lock()
+                        .map_err(|_| anyhow!("file lock poisoned"))?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    (&mut *file).take(size).read_to_end(&mut bytes)?;
+                }
+                ensure!(
+                    bytes.len() as u64 == size,
+                    "the frame section is shorter than declared"
+                );
+                let limit = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+                frame_rows(&bytes, address, layout, end, limit).map_err(|reason| anyhow!(reason))?
+            }
+        };
+        // A linker leaves the record of a function it dropped at an address
+        // that is no code, and one per name of a folded function.
+        rows.retain(|&(start, _)| self.is_executable_address(start));
+        rows.dedup_by_key(|row| row.0);
+        Ok((!rows.is_empty() || unread > 0).then_some(FrameRows {
+            rows,
+            unread,
+            layout,
+        }))
+    }
+
+    /// The mapped `.eh_frame` section of an ELF image: address, file offset
+    /// and size. `None` without one, and without a section table that reads.
+    fn elf_frame_section(&self) -> Result<Option<(u64, u64, u64)>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        drop(file);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let Ok(object) = object::File::parse(&bounded) else {
+            return Ok(None);
+        };
+        let mut found = object
+            .sections()
+            .filter(|section| section.name_bytes().ok() == Some(b".eh_frame"))
+            .filter_map(|section| {
+                let (offset, size) = section.file_range()?;
+                Some((section.address(), offset, size))
+            })
+            .filter(|&(address, offset, size)| {
+                size > 0 && self.has_file_mapping(address, size, Some(offset))
+            });
+        let first = found.next();
+        ensure!(found.next().is_none(), "several .eh_frame sections");
+        Ok(first)
+    }
+
+    /// Where the header of an unwind index says that the frame section starts,
+    /// with the rest of the mapping it is in.
+    fn headed_frame_section(
+        &self,
+        layout: crate::unwind_fragments::Layout,
+    ) -> Option<(u64, u64, u64)> {
+        let [header] = self.elf_metadata.unwind_headers.as_slice() else {
+            return None;
+        };
+        let prefix = self.read_mapped_prefix(header.address, 12).ok()?;
+        let address =
+            crate::unwind_fragments::frame_pointer(&prefix.bytes, header.address, layout)?;
+        let segment = self.info.segments.iter().find(|segment| {
+            address
+                .checked_sub(segment.address)
+                .is_some_and(|within| within < segment.file_size.min(segment.memory_size))
+        })?;
+        let within = address - segment.address;
+        let size = segment.file_size.min(segment.memory_size) - within;
+        let offset = segment.file_offset.checked_add(within)?;
+        Some((address, offset, size))
+    }
+
+    /// The rows of a 32-bit ARM ELF image's exception index (`.ARM.exidx`,
+    /// ELF for the ARM Architecture): each function start with the address of
+    /// its row. `Ok(None)` for an image without an index.
+    pub(crate) fn arm_exidx_rows(&self) -> Result<Option<Vec<(u64, u64)>>> {
+        const ROW: u64 = 8;
+        let region = match self.elf_metadata.arm_exidx.as_slice() {
+            [] => return Ok(None),
+            [region] => region,
+            _ => bail!("several ARM exception index program headers"),
+        };
+        ensure!(
+            region.size.is_multiple_of(ROW)
+                && region.size / ROW <= crate::discovery::MAX_DISCOVERY_CANDIDATES as u64
+                && self.has_file_mapping(region.address, region.size, Some(region.offset)),
+            "the ARM exception index lacks a bounded file-backed mapping"
+        );
+        let mut bytes = Vec::new();
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| anyhow!("file lock poisoned"))?;
+            file.seek(SeekFrom::Start(region.offset))?;
+            (&mut *file).take(region.size).read_to_end(&mut bytes)?;
+        }
+        ensure!(
+            bytes.len() as u64 == region.size,
+            "the ARM exception index is shorter than declared"
+        );
+        let mut rows: Vec<(u64, u64)> = Vec::with_capacity(bytes.len() / ROW as usize);
+        for (index, row) in bytes.chunks_exact(ROW as usize).enumerate() {
+            let at = region.address + index as u64 * ROW;
+            let start = crate::unwind_fragments::prel31(u32_at(row, 0, region.endian)?, at) & !1;
+            ensure!(
+                rows.last().is_none_or(|&(last, _)| last <= start),
+                "the ARM exception index is not in the order of its functions"
+            );
+            rows.push((start, at));
+        }
+        Ok((!rows.is_empty()).then_some(rows))
+    }
+
+    /// The exception tables of an x86-64 Mach-O image: the rows of its compact
+    /// unwind index and the frame descriptions of `__TEXT,__eh_frame`, which
+    /// hold the functions the index refers to them, and all without an index.
+    /// `Ok(None)` for any other image, and one with neither.
+    pub(crate) fn macho_exception_rows(&self) -> Result<Option<MachoExceptionRows>> {
+        use crate::unwind_fragments::{FrameEnd, Layout, MAX_FRAME_BYTES, frame_rows};
+        if self.info.format != "macho"
+            || self.info.architecture != "x86_64"
+            || self.fileset_header.is_some()
+            || self.dyld.is_some()
+            || self.info.encryption.is_some()
+        {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        drop(file);
+        let segments = &self.info.segments;
+        let data = BoundedObjectRead::new(&cache, self.macho_slice.as_ref());
+        let Some(metadata) = macho_section_metadata(&data, segments, false, true)? else {
+            return Ok(None);
+        };
+        let compact = metadata.unwind.compact.map(|section| {
+            let section = section.map_err(|reason| anyhow!(reason))?;
+            let base = macho_unwind_text_base(&data, segments)?;
+            let section = read_macho_unwind_section(&data, &metadata.sections, section)?;
+            crate::macho_unwind::rows(base, section).map_err(|reason| anyhow!(reason))
+        });
+        let frames = metadata.unwind.frames.map(|section| {
+            let section = section.map_err(|reason| anyhow!(reason))?;
+            let size = section.file.end - section.file.start;
+            ensure!(
+                size <= MAX_FRAME_BYTES,
+                "the frame section is larger than the reader reads"
+            );
+            let bytes = data
+                .read_bytes_at(section.file.start, size)
+                .map_err(|_| anyhow!("reading the Mach-O frame section"))?;
+            let limit = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+            let (mut rows, unread) = frame_rows(
+                bytes,
+                section.vm.start,
+                Layout::LE64,
+                FrameEnd::Bytes,
+                limit,
+            )
+            .map_err(|reason| anyhow!(reason))?;
+            rows.retain(|&(start, _)| self.is_executable_address(start));
+            rows.dedup_by_key(|row| row.0);
+            Ok(FrameRows {
+                rows,
+                unread,
+                layout: Layout::LE64,
+            })
+        });
+        if compact.is_none() && frames.is_none() {
+            return Ok(None);
+        }
+        let said = |error: anyhow::Error| format!("{error:#}");
+        Ok(Some(MachoExceptionRows {
+            compact: compact.transpose().map_err(said),
+            frames: frames.transpose().map_err(said),
+        }))
+    }
+
     /// What the ELF unwind index's frame descriptions say about the code at
     /// each row's start: the rows that run in a frame entered elsewhere (a
     /// compiler-split cold part), with the end of the range each covers, and
@@ -5574,24 +6439,47 @@ impl Image {
     /// [`crate::unwind_fragments::UnwindCover`]. None when the image has no
     /// unwind index program header (frame descriptions may exist that this
     /// reader does not see), when the index was not read, or for an image
-    /// that is not a little-endian x86-64 or AArch64 ELF. Read once.
+    /// that is not an x86-64, AArch64, i386, RISC-V, PowerPC or ARM32 ELF.
+    /// The index of the last is one of its own
+    /// ([`crate::unwind_fragments::arm_cover`]).
+    /// Read once. Only the no-return closure and the function ends of its
+    /// graphs ask, and no graph from before 0.2.5 of an image that is neither
+    /// x86-64 nor AArch64 has either.
     pub(crate) fn unwind_cover(&self) -> Option<&crate::unwind_fragments::UnwindCover> {
         self.function_evidence
             .unwind_cover
             .get_or_init(|| {
-                if self.info.format != "elf"
-                    || !matches!(self.info.architecture.as_str(), "x86_64" | "aarch64")
-                    || !self.elf_metadata.little_endian_elf64
-                    || self.elf_metadata.unwind_headers.is_empty()
-                {
+                if self.info.format == "elf" && self.is_arm32_elf() {
+                    let word = |address| {
+                        let mapped = self.read_mapped_prefix(address, 4).ok()?;
+                        let bytes = <[u8; 4]>::try_from(mapped.bytes.as_slice()).ok()?;
+                        Some(u32::from_le_bytes(bytes))
+                    };
+                    let rows = self.arm_exidx_rows().ok()??;
+                    return Some(crate::unwind_fragments::arm_cover(&rows, word));
+                }
+                let layout = match self.info.architecture.as_str() {
+                    "x86_64" | "aarch64" | crate::riscv::RV64_ARCHITECTURE => {
+                        let layout = self.frame_layout()?;
+                        (layout == crate::unwind_fragments::Layout::LE64).then_some(layout)?
+                    }
+                    "i386"
+                    | crate::riscv::RV32_ARCHITECTURE
+                    | crate::power::PPC64LE_ARCHITECTURE
+                    | crate::power::PPC64_ARCHITECTURE
+                    | crate::power::PPC32_ARCHITECTURE => self.frame_layout()?,
+                    _ => return None,
+                };
+                if self.info.format != "elf" || self.elf_metadata.unwind_headers.is_empty() {
                     return None;
                 }
                 let rows = self.unwind_index_rows().ok()?;
-                Some(crate::unwind_fragments::cover(&rows, |address, limit| {
+                let read = |address, limit| {
                     self.read_mapped_prefix(address, limit)
                         .ok()
                         .map(|mapped| mapped.bytes)
-                }))
+                };
+                Some(crate::unwind_fragments::cover(&rows, layout, read))
             })
             .as_ref()
     }
@@ -5729,6 +6617,20 @@ impl Image {
             .lock()
             .map_err(|_| anyhow!("file lock poisoned"))?;
         crate::discovery::elf_plt::read_stub_sections(&mut *file)
+    }
+
+    /// What the section table of an ELF image calls code, in address order.
+    /// The executable segment often holds constants and the file's own
+    /// headers as well. `None` if the file has no such table.
+    pub(crate) fn elf_code_sections(&self) -> Result<Option<Vec<Range<u64>>>> {
+        if self.info.format != "elf" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        elf_code_ranges(&file, &self.info.segments)
     }
 
     pub(crate) fn elf_dynamic_bytes(&self) -> Result<Option<(Vec<u8>, u8)>> {
@@ -6397,6 +7299,12 @@ impl Image {
                 "static table reads require a linked little-endian x86-64, AArch64 or RV64 ELF image"
             );
         }
+        self.read_verified_elf_data(address, len)
+    }
+
+    /// [`Self::read_static_elf_data`], for a caller that checked what kind of
+    /// image it has.
+    fn read_verified_elf_data(&self, address: u64, len: usize) -> Result<(u64, Vec<u8>)> {
         if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
             bail!("invalid static ELF data size");
         }
@@ -6433,16 +7341,33 @@ impl Image {
 
     fn verify_elf_read_only_load_data(&self) -> Result<()> {
         use elf::*;
-        let Some((bytes, endian)) = self.elf_dynamic_bytes()? else {
-            return Ok(());
+        let regions_32 = self.elf_metadata.dynamic_regions_32.as_slice();
+        let (bytes, endian, width) = match (self.elf_metadata.linked_i386, regions_32) {
+            (None, _) => match self.elf_dynamic_bytes()? {
+                Some((bytes, endian)) => (bytes, endian, 8),
+                None => return Ok(()),
+            },
+            (Some(_), []) => return Ok(()),
+            (Some(_), [region]) => {
+                let (address, size) = (region.address, region.size);
+                if size > 64 * 1024 || !self.has_file_mapping(address, size, Some(region.offset)) {
+                    bail!("invalid or excessive ELF dynamic region");
+                }
+                (self.read_elf_metadata(address, size)?, region.endian, 4)
+            }
+            (Some(_), _) => bail!("multiple ELF dynamic regions"),
+        };
+        let word = |row: &[u8], at: usize| match width {
+            4 => u32_at(row, at, endian).map(u64::from),
+            _ => u64_at(row, at, endian),
         };
         let mut flags = None;
-        for row in bytes.chunks_exact(16) {
-            match DynamicTag(u64_at(row, 0, endian)? as i64) {
+        for row in bytes.chunks_exact(2 * width) {
+            match DynamicTag(word(row, 0)? as i64) {
                 DT_NULL => return Ok(()),
                 DT_TEXTREL => bail!("ELF declares text relocations"),
                 DT_FLAGS => {
-                    let value = u64_at(row, 8, endian)?;
+                    let value = word(row, width)?;
                     if value & DF_TEXTREL.0 != 0
                         || flags.replace(value).is_some_and(|prior| prior != value)
                     {
@@ -6455,7 +7380,7 @@ impl Image {
         bail!("ELF dynamic region lacks a terminator")
     }
 
-    fn read_elf_metadata(&self, address: u64, size: u64) -> Result<Vec<u8>> {
+    pub(crate) fn read_elf_metadata(&self, address: u64, size: u64) -> Result<Vec<u8>> {
         let offset = self
             .info
             .segments
@@ -6585,6 +7510,35 @@ impl Image {
                         .address
                         .saturating_add(segment.file_size.min(segment.memory_size))
         })
+    }
+
+    /// The number of places [`Self::known_stub_slot`] has.
+    const STUB_SLOTS: usize = 1 << 12;
+
+    fn stub_place(target: u64) -> usize {
+        (target.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+    }
+
+    /// What [`Self::keep_stub_slot`] was given last for the x86-64 code at
+    /// `target`, if no other target took its place: the graphs of the callers
+    /// of one function ask the same of it.
+    pub(crate) fn known_stub_slot(&self, target: u64) -> Option<Option<u64>> {
+        let known = self.function_evidence.stub_slots.lock().ok()?;
+        let &(at, slot) = known.get(Self::stub_place(target))?;
+        (at == target).then_some(slot)
+    }
+
+    /// Keeps the import slot that the code at `target` jumps through, or that
+    /// it is no import stub. The answer must follow from the image alone.
+    pub(crate) fn keep_stub_slot(&self, target: u64, slot: Option<u64>) {
+        if self.capture_failure().is_some() {
+            return;
+        }
+        if let Ok(mut known) = self.function_evidence.stub_slots.lock() {
+            // There is no code at the last address.
+            known.resize(Self::STUB_SLOTS, (u64::MAX, None));
+            known[Self::stub_place(target)] = (target, slot);
+        }
     }
 
     pub fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {
@@ -6766,8 +7720,35 @@ impl Image {
         length: usize,
         allow_short: bool,
     ) -> Result<MappedBytes> {
+        let read = self.read_mapped_range_in(address, length, allow_short);
+        if read.is_err()
+            && self.info.format == crate::gba::FORMAT
+            && !self.info.segments.iter().any(|segment| {
+                (segment.address..segment.address.saturating_add(segment.memory_size))
+                    .contains(&address)
+            })
+            && let Some(reason) = crate::gba::unmapped_reason(address)
+        {
+            bail!("{reason}");
+        }
+        read
+    }
+
+    fn read_mapped_range_in(
+        &self,
+        address: u64,
+        length: usize,
+        allow_short: bool,
+    ) -> Result<MappedBytes> {
         if !(1..=MAX_MAPPED_BYTE_READ).contains(&length) {
             bail!("mapped byte read size must be between 1 and {MAX_MAPPED_BYTE_READ} bytes");
+        }
+        if let Some((name, _, offset)) = self.imported_variable(address) {
+            bail!(
+                "0x{address:x} is {}, an imported variable: the module is given its contents when \
+                 it is loaded, and they are not known",
+                crate::vita::layout::place_text(name, offset)
+            );
         }
         let end = address
             .checked_add(length as u64)
@@ -6882,6 +7863,16 @@ impl Image {
         let mut file = source.lock().map_err(|_| anyhow!("file lock poisoned"))?;
         file.read_exact_at(offset, bytes)?;
         Ok(())
+    }
+
+    /// A reader of the image's own file that shares no position with this
+    /// image's.
+    pub(crate) fn independent_input(&self) -> Option<ImageInput> {
+        self.file
+            .lock()
+            .ok()?
+            .verified_capture()
+            .or_else(|| File::open(&self.path).ok().map(ImageInput::from))
     }
 
     fn source_file(&self, source_index: u32) -> Result<&Mutex<ImageInput>> {
@@ -7090,11 +8081,58 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     reserve_exception_directory: bool,
     max_writes: usize,
 ) -> Result<Vec<Range<u64>>> {
+    let mut writes = pe_loader_slot_writes(image, data, reserve_exception_directory, max_writes)?;
+    let directories = image.data_directories();
+    if let Some(mut blocks) = directories.relocation_blocks(data, &image.section_table())? {
+        while let Some(block) = blocks.next()? {
+            for relocation in block {
+                let width = match relocation.typ {
+                    pe::IMAGE_REL_BASED_ABSOLUTE => continue,
+                    pe::IMAGE_REL_BASED_HIGH | pe::IMAGE_REL_BASED_LOW => 2,
+                    pe::IMAGE_REL_BASED_HIGHLOW => 4,
+                    // DIR64 and every type this check does not size.
+                    _ => 8,
+                };
+                if writes.len() >= max_writes {
+                    bail!("PE loader metadata exceeds static table limits");
+                }
+                let start = u64::from(relocation.virtual_address);
+                writes.push(start..start + width);
+            }
+        }
+    }
+    Ok(writes)
+}
+
+/// [`pe_loader_write_ranges`] without the base relocations, for an image of
+/// either width.
+fn pe_loader_slot_writes<'data, Pe, R>(
+    image: &object::read::pe::PeFile<'data, Pe, R>,
+    data: R,
+    reserve_exception_directory: bool,
+    max_writes: usize,
+) -> Result<Vec<Range<u64>>>
+where
+    Pe: object::read::pe::ImageNtHeaders,
+    R: ReadRef<'data>,
+{
+    use object::read::pe::ImageOptionalHeader;
     const MAX_THUNKS: usize = 1 << 16;
     let endian = object::LittleEndian;
-    let optional = &image.nt_headers().optional_header;
-    let image_base = optional.image_base.get(endian);
-    let image_size = u64::from(optional.size_of_image.get(endian));
+    let optional = image.nt_headers().optional_header();
+    let image_base = optional.image_base();
+    let image_size = u64::from(optional.size_of_image());
+    // Bytes of a pointer.
+    let width: u32 = if image.nt_headers().is_type_64() {
+        8
+    } else {
+        4
+    };
+    let pointer = |bytes: &[u8]| {
+        let mut wide = [0; 8];
+        wide[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(wide)
+    };
     let sections = image.section_table();
     let directories = image.data_directories();
     // Exactly `len` bytes at an RVA. `pe_data_at` would read the rest of
@@ -7124,40 +8162,26 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             push(&mut writes, rva, size.max(1))?;
         }
     }
-    if let Some(mut blocks) = directories.relocation_blocks(data, &sections)? {
-        while let Some(block) = blocks.next()? {
-            for relocation in block {
-                let width = match relocation.typ {
-                    pe::IMAGE_REL_BASED_ABSOLUTE => continue,
-                    pe::IMAGE_REL_BASED_HIGH | pe::IMAGE_REL_BASED_LOW => 2,
-                    pe::IMAGE_REL_BASED_HIGHLOW => 4,
-                    // DIR64 and every type this check does not size.
-                    _ => 8,
-                };
-                push(&mut writes, u64::from(relocation.virtual_address), width)?;
-            }
-        }
-    }
     // A thunk array whose start has no section data lies in memory no
     // table bytes come from; its first slot still counts as written.
     let pointer_slots = |rva: u64| -> Result<Vec<u64>> {
         let Ok(start) = u32::try_from(rva) else {
             return Ok(vec![rva]);
         };
-        if read(start, 8).is_none() {
+        if read(start, width).is_none() {
             return Ok(vec![rva]);
         }
         let mut slots = Vec::new();
         let mut at = rva;
         for _ in 0..MAX_THUNKS {
-            let Some(value) = u32::try_from(at).ok().and_then(|at| read(at, 8)) else {
+            let Some(value) = u32::try_from(at).ok().and_then(|at| read(at, width)) else {
                 break;
             };
             slots.push(at);
-            if u64::from_le_bytes(value.try_into().expect("eight bytes")) == 0 {
+            if pointer(value) == 0 {
                 break;
             }
-            at += 8;
+            at += u64::from(width);
         }
         Ok(slots)
     };
@@ -7189,7 +8213,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                 ));
                 if first != 0 {
                     for slot in pointer_slots(first)? {
-                        push(&mut writes, slot, 8)?;
+                        push(&mut writes, slot, u64::from(width))?;
                     }
                 }
             }
@@ -7203,7 +8227,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             let first = u64::from(descriptor.first_thunk.get(endian));
             if first != 0 {
                 for slot in pointer_slots(first)? {
-                    push(&mut writes, slot, 8)?;
+                    push(&mut writes, slot, u64::from(width))?;
                 }
             }
         }
@@ -7238,10 +8262,10 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     value
                 }
             };
-            push(&mut writes, rva(field(8)), 8)?;
+            push(&mut writes, rva(field(8)), u64::from(width))?;
             if field(12) != 0 {
                 for slot in pointer_slots(rva(field(12)))? {
-                    push(&mut writes, slot, 8)?;
+                    push(&mut writes, slot, u64::from(width))?;
                 }
             }
         }
@@ -7252,9 +8276,9 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     // unreadable TLS directory only loses that slot, not a table's bytes.
     if let Some(fields) = tls
         .filter(|tls| tls.virtual_address.get(endian) != 0)
-        .and_then(|tls| read(tls.virtual_address.get(endian), 24))
+        .and_then(|tls| read(tls.virtual_address.get(endian), 3 * width))
     {
-        let index = u64::from_le_bytes(fields[16..24].try_into().expect("eight bytes"));
+        let index = pointer(&fields[2 * width as usize..]);
         if let Some(rva) = in_image(index) {
             push(&mut writes, rva, 4)?;
         }
@@ -7270,42 +8294,52 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             .rev()
             .find_map(|length| read(start, length))
             .context("truncated PE load configuration")?;
-        let length = bytes.len();
-        for offset in (8..length.saturating_sub(7)).step_by(8) {
-            let value = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight"));
-            if let Some(rva) = in_image(value) {
-                push(&mut writes, rva, 8)?;
+        for field in bytes.chunks_exact(width as usize).skip(1) {
+            if let Some(rva) = in_image(pointer(field)) {
+                push(&mut writes, rva, u64::from(width))?;
             }
         }
     }
     Ok(writes)
 }
 
-/// The file offset of a static dispatch table in a PE32+ image whose loader
+/// The file offset of a static dispatch table in a PE image whose loader
 /// metadata does not write it. See [`Image::read_static_dispatch_table`].
-fn verify_pe_dispatch_table<'data, R: ReadRef<'data>>(
-    image: &object::read::pe::PeFile64<'data, R>,
+fn verify_pe_dispatch_table<'data, Pe, R>(
+    image: &object::read::pe::PeFile<'data, Pe, R>,
     loader_writes: &[Range<u64>],
     address: u64,
     size: u64,
     file_len: u64,
-) -> Result<u64> {
+) -> Result<u64>
+where
+    Pe: object::read::pe::ImageNtHeaders,
+    R: ReadRef<'data>,
+{
+    use object::read::pe::ImageOptionalHeader;
     let endian = object::LittleEndian;
-    let optional = &image.nt_headers().optional_header;
-    let coff = &image.nt_headers().file_header;
-    if !matches!(
-        coff.machine.get(endian),
-        pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
-    ) || !coff
-        .characteristics
-        .get(endian)
-        .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
+    let optional = image.nt_headers().optional_header();
+    let coff = image.nt_headers().file_header();
+    let machine = coff.machine.get(endian);
+    let known = if image.nt_headers().is_type_64() {
+        matches!(
+            machine,
+            pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
+        )
+    } else {
+        machine == pe::IMAGE_FILE_MACHINE_I386
+    };
+    if !known
+        || !coff
+            .characteristics
+            .get(endian)
+            .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
     {
-        bail!("static PE tables require a linked x86-64 or ARM64 image");
+        bail!("static PE tables require a linked x86, x86-64 or ARM64 image");
     }
-    let image_base = optional.image_base.get(endian);
-    let image_size = u64::from(optional.size_of_image.get(endian));
-    let header_size = u64::from(optional.size_of_headers.get(endian));
+    let image_base = optional.image_base();
+    let image_size = u64::from(optional.size_of_image());
+    let header_size = u64::from(optional.size_of_headers());
     let start = address
         .checked_sub(image_base)
         .context("table precedes PE image base")?;
@@ -7366,8 +8400,11 @@ fn verify_macho_static_table(
     // substituted, or refused, by `macho_fixups::static_table_bytes`).
     let fixups_decoded = fixups.is_some_and(|fixups| fixups.is_exhaustive());
     let header = MachHeader64::parse(data, 0)?;
+    // Only a dispatch read gives fixups for an x86-64 image.
+    let cpu = header.cputype(endian);
+    let intel = cpu == CPU_TYPE_X86_64 && fixups.is_some() && !read_only_after_fixups;
     if header.endian()? != endian
-        || header.cputype(endian) != CPU_TYPE_ARM64
+        || !(cpu == CPU_TYPE_ARM64 || intel)
         || !(matches!(header.filetype(endian), MH_EXECUTE | MH_DYLIB)
             // A dynamic linker's dispatch read (`dylinker`): its table
             // lies in a segment without write protection whose bytes the
@@ -7378,7 +8415,7 @@ fn verify_macho_static_table(
                 && !read_only_after_fixups))
         || header.flags(endian).contains(MH_DYLIB_IN_CACHE)
     {
-        bail!("static table reads require a linked little-endian AArch64 Mach-O image");
+        bail!("static table reads require a linked little-endian Mach-O image of a 64-bit CPU");
     }
     if read_only_after_fixups
         && (header.filetype(endian) != MH_EXECUTE || !header.flags(endian).contains(MH_DYLDLINK))
@@ -7579,6 +8616,22 @@ fn verify_macho_static_table(
     Ok(())
 }
 
+/// Whether functions take floating-point parameters in registers of their
+/// own, by the header of a linked ARM ELF. EABI version 5 defines the two flags
+/// (`EF_ARM_ABI_FLOAT_HARD` and `_SOFT`); before it the same bits had another
+/// meaning. The build attributes are a second witness: `Tag_ABI_VFP_args` is 1
+/// or, for the core registers, 0, which is also the value of a missing tag.
+fn arm32_float_abi(e_flags: u32, attributes: Option<Arm32BuildAttributes>) -> Option<bool> {
+    let hard = match e_flags & 0xff00_0600 {
+        0x0500_0400 => true,
+        0x0500_0200 => false,
+        _ => return None,
+    };
+    attributes
+        .is_none_or(|attributes| attributes.abi_vfp_args == u64::from(hard))
+        .then_some(hard)
+}
+
 fn arm32_mode_index<'data, R: ReadRef<'data>>(
     object: &object::read::elf::ElfFile32<'data, object::LittleEndian, R>,
     segments: &[Segment],
@@ -7653,11 +8706,13 @@ fn arm32_mode_index<'data, R: ReadRef<'data>>(
     let mut index = ArmModeIndex {
         attributes,
         vfp_arguments,
+        float_abi: arm32_float_abi(e_flags, attributes),
         code_sections: extents.iter().map(|extent| (*extent).clone()).collect(),
         ..ArmModeIndex::default()
     };
     (index.thumb_pointers, index.arm_pointers) =
         arm32_relocated_pointers(object, segments, &extents);
+    index.symbol_words = arm32_symbol_words(object, &extents);
     let mut markers = BTreeMap::new();
     if symtab.len().saturating_add(dynsym.len()) > MAX_SYMBOLS {
         bail!("ARM ELF symbol tables exceed mode metadata limits");
@@ -7687,6 +8742,11 @@ fn arm32_mode_index<'data, R: ReadRef<'data>>(
                     && address + size.max(arm32_min_width(mode)) <= extent.end
                     && address.is_multiple_of(arm32_min_width(mode))
                 {
+                    if symbol.st_bind() != elf::STB_WEAK {
+                        index.weak.remove(&address);
+                    } else if !index.symbols.contains_key(&address) {
+                        index.weak.insert(address);
+                    }
                     index
                         .symbols
                         .entry(address)
@@ -7794,6 +8854,70 @@ fn arm32_relocated_pointers<'data, R: ReadRef<'data>>(
         }
     }
     (pointers, arm)
+}
+
+/// The words in the executable sections of a linked ARM ELF that a dynamic
+/// relocation other than `R_ARM_RELATIVE` changes, in address order; `None`
+/// where a table cannot be read or there are too many rows, or where one of
+/// Android's packed tables is there, which are not read here, and the file
+/// says that relocations change code. The tables that `--emit-relocs` leaves
+/// in the file are not loaded, and are applied.
+fn arm32_symbol_words<'data, R: ReadRef<'data>>(
+    object: &object::read::elf::ElfFile32<'data, object::LittleEndian, R>,
+    extents: &[&Range<u64>],
+) -> Option<Vec<u64>> {
+    use object::read::elf::{Dyn, Rel, Rela, SectionHeader};
+    const MAX_RELOCATIONS: usize = 1 << 20;
+    let (endian, data) = (object.endian(), object.data());
+    let mut words = Vec::new();
+    let mut left = MAX_RELOCATIONS;
+    let mut add = |kind: elf::RelocationType, word: u32| {
+        let word = u64::from(word);
+        if !matches!(kind, elf::R_ARM_NONE | elf::R_ARM_RELATIVE)
+            && extents
+                .iter()
+                .any(|extent| word < extent.end && word + 4 > extent.start)
+        {
+            words.push(word);
+        }
+    };
+    // Whether the dynamic table lets relocations change code.
+    let changes_code = || {
+        let Ok(Some((rows, _))) = object.elf_section_table().dynamic(endian, data) else {
+            return true;
+        };
+        rows.iter().any(|row| match row.d_tag(endian) {
+            elf::DT_TEXTREL => true,
+            elf::DT_FLAGS => u64::from(row.d_val(endian)) & elf::DF_TEXTREL.0 != 0,
+            _ => false,
+        })
+    };
+    for section in object.elf_section_table().iter() {
+        if !section.sh_flags(endian).contains(elf::SHF_ALLOC) {
+            continue;
+        }
+        let packed = matches!(
+            section.sh_type(endian),
+            elf::SHT_ANDROID_REL | elf::SHT_ANDROID_RELA
+        );
+        if packed && changes_code() {
+            return None;
+        }
+        if let Some((rows, _)) = section.rel(endian, data).ok()? {
+            left = left.checked_sub(rows.len())?;
+            for row in rows {
+                add(row.r_type(endian), row.r_offset(endian));
+            }
+        }
+        if let Some((rows, _)) = section.rela(endian, data).ok()? {
+            left = left.checked_sub(rows.len())?;
+            for row in rows {
+                add(row.r_type(endian), row.r_offset(endian));
+            }
+        }
+    }
+    words.sort_unstable();
+    Some(words)
 }
 
 /// The build attributes of the one well-formed `.ARM.attributes` section of
@@ -8423,6 +9547,8 @@ fn macho_cleanup_code_end(
 struct MachoUnwindSections {
     compact: Option<std::result::Result<MachoCodeSection, &'static str>>,
     lsda: Option<std::result::Result<MachoCodeSection, &'static str>>,
+    /// `__eh_frame`.
+    frames: Option<std::result::Result<MachoCodeSection, &'static str>>,
     invalid_dice: bool,
 }
 
@@ -8544,6 +9670,7 @@ fn macho_section_metadata<'data>(
                     let slot = match section.name() {
                         b"__unwind_info" => Some(&mut unwind.compact),
                         b"__gcc_except_tab" => Some(&mut unwind.lsda),
+                        b"__eh_frame" => Some(&mut unwind.frames),
                         _ => None,
                     };
                     if let Some(slot) = slot {
@@ -8555,7 +9682,10 @@ fn macho_section_metadata<'data>(
                                 if !executable
                                     || segment.initprot.get(endian).contains(VM_PROT_WRITE)
                                     || !segment.initprot.get(endian).contains(VM_PROT_READ)
-                                    || flags.typ() != S_REGULAR
+                                    || !(flags.typ() == S_REGULAR
+                                        // As compilers declare it.
+                                        || flags.typ() == S_COALESCED
+                                            && section.name() == b"__eh_frame")
                                     || flags.0
                                         & (S_ATTR_EXT_RELOC.0
                                             | S_ATTR_LOC_RELOC.0
@@ -10249,6 +11379,11 @@ const RAW_OBJECT_WARNING: &str = "{format} opened without its layout: a relocata
      (ELF and COFF) when they are analyzed from a store: import the file, then sweep-prepare, \
      decompile or the MCP tools analyze its laid-out image";
 
+const RAW_RPX_WARNING: &str = "Wii U RPX/RPL opened without its layout: its sections are \
+     compressed and it has no program headers. zword lays it out when it is analyzed from a \
+     store: import the file, then sweep-prepare, decompile or the MCP tools analyze its \
+     laid-out image";
+
 /// The kind of a COFF object or import object, from its header.
 fn coff_object_kind(source: &mut ImageInput) -> Result<Option<crate::coff_obj::CoffKind>> {
     let length = source.len()?;
@@ -10256,6 +11391,28 @@ fn coff_object_kind(source: &mut ImageInput) -> Result<Option<crate::coff_obj::C
     source.seek(SeekFrom::Start(0))?;
     let read = source.read(&mut head)?;
     Ok(crate::coff_obj::probe(&head[..read], length))
+}
+
+/// The length of a file recognized as a Game Boy Advance ROM (`crate::gba`).
+fn gba_rom_length(source: &mut ImageInput) -> Result<Option<u64>> {
+    let length = source.len()?;
+    Ok(crate::gba::probe(source, length)?.map(|_| length))
+}
+
+/// An ARM7TDMI image entered in ARM state.
+fn gba_metadata() -> ElfMetadata {
+    ElfMetadata {
+        arm32: true,
+        arm32_entry_mode: Some(ArmMode::Arm),
+        ..ElfMetadata::default()
+    }
+}
+
+fn gba_warnings() -> [String; 2] {
+    [
+        crate::gba::CODE_AND_DATA_WARNING.to_owned(),
+        crate::gba::RAM_CODE_WARNING.to_owned(),
+    ]
 }
 
 /// The open warning of a relocatable ELF object read as it is stored.
@@ -10505,13 +11662,114 @@ pub fn object_layout_snapshot(
     let Some(kind) = relocatable_object(path)? else {
         return Ok(None);
     };
+    let format = match kind {
+        RelocatableObject::Elf => "elf_relocatable",
+        RelocatableObject::Coff => "coff_object",
+    };
+    stored_layout(path, resolve, OBJECT_LAYOUT_POINTER, format, &|source_id| {
+        let length = std::fs::metadata(path)?.len();
+        if length > crate::elf_rel::MAX_OBJECT_BYTES {
+            return Err(anyhow::anyhow!(
+                "relocatable object is {length} bytes; zword lays out objects of at most {} MiB",
+                crate::elf_rel::MAX_OBJECT_BYTES >> 20
+            )
+            .context(ObjectLayoutFailed));
+        }
+        let bytes = std::fs::read(path)?;
+        let layout = match kind {
+            RelocatableObject::Elf => crate::elf_rel::layout(&bytes, source_id),
+            RelocatableObject::Coff => crate::coff_obj::layout(&bytes, source_id),
+        }
+        .context(ObjectLayoutFailed)?;
+        Ok(layout.bytes)
+    })
+}
+
+/// As [`object_layout_snapshot`], for a stored Wii U RPX or RPL (see
+/// [`crate::wiiu_rpx`]). `None` for every other input.
+pub fn rpx_layout_snapshot(
+    path: &Path,
+    resolve: &mut dyn FnMut(&str) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if !crate::wiiu_rpx::is_rpx_file(path) {
+        return Ok(None);
+    }
+    stored_layout(
+        path,
+        resolve,
+        crate::wiiu_rpx::LAYOUT_POINTER,
+        crate::wiiu_rpx::REPORT_FORMAT,
+        &|source_id| {
+            let mut file = File::open(path)?;
+            let length = file.metadata()?.len();
+            let layout = crate::wiiu_rpx::layout(&mut file, length, source_id)
+                .context(ObjectLayoutFailed)?;
+            Ok(layout.bytes)
+        },
+    )
+}
+
+/// As [`object_layout_snapshot`], for a stored PlayStation Vita module (see
+/// [`crate::vita`]). `None` for every other input.
+pub fn vita_layout_snapshot(
+    path: &Path,
+    resolve: &mut dyn FnMut(&str) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if crate::vita::probe_file(path)?.is_none() {
+        return Ok(None);
+    }
+    stored_layout(
+        path,
+        resolve,
+        crate::vita::layout::LAYOUT_POINTER,
+        crate::vita::layout::REPORT_FORMAT,
+        &|source_id| {
+            let length = std::fs::metadata(path)?.len();
+            if length > crate::vita::MAX_INPUT_BYTES {
+                return Err(crate::vita::unsupported(crate::vita::over_the_limit())
+                    .context(ObjectLayoutFailed));
+            }
+            let layout = crate::vita::layout::layout(&std::fs::read(path)?, source_id)
+                .context(ObjectLayoutFailed)?;
+            Ok(layout.bytes)
+        },
+    )
+}
+
+/// Replace the private copy of a PlayStation Vita module at `path`, which is
+/// in no store, by its laid-out image. Every other file stays as it is.
+pub fn lay_out_transient(path: &Path, source_id: &str) -> Result<()> {
+    if crate::vita::probe_file(path)?.is_none() {
+        return Ok(());
+    }
+    let length = std::fs::metadata(path)?.len();
+    if length > crate::vita::MAX_INPUT_BYTES {
+        return Err(crate::vita::unsupported(crate::vita::over_the_limit()));
+    }
+    let layout = crate::vita::layout::layout(&std::fs::read(path)?, source_id)?;
+    std::fs::write(path, layout.bytes)?;
+    Ok(())
+}
+
+/// The snapshot of the image `make` lays out for the stored input at
+/// `path`, given the input's binary ID, recorded beside it as
+/// `pointer_name`. A recorded image is used again when its own report says
+/// that it is a `format` layout of this input by the current rules; the
+/// pointer alone could name any stored input.
+fn stored_layout(
+    path: &Path,
+    resolve: &mut dyn FnMut(&str) -> Result<PathBuf>,
+    pointer_name: &str,
+    format: &str,
+    make: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Option<PathBuf>> {
     let Some(directory) = path.parent() else {
         return Ok(None);
     };
     let Some((root, source_id)) = snapshot_store_root(path) else {
         return Ok(None);
     };
-    let pointer = directory.join(OBJECT_LAYOUT_POINTER);
+    let pointer = directory.join(pointer_name);
     let recorded = std::fs::read_to_string(&pointer).ok();
     #[cfg(windows)]
     let recorded = recorded.filter(|_| {
@@ -10528,30 +11786,18 @@ pub fn object_layout_snapshot(
         let id = recorded.trim();
         if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             match resolve(id) {
-                Ok(snapshot) => return Ok(Some(snapshot)),
-                // A missing or damaged layout is made again below.
-                Err(_) => {}
+                Ok(snapshot) if is_layout_of(&snapshot, format, &source_id) => {
+                    return Ok(Some(snapshot));
+                }
+                // A missing, damaged or foreign layout is made again below.
+                _ => {}
             }
         }
     }
-    let length = std::fs::metadata(path)?.len();
-    if length > crate::elf_rel::MAX_OBJECT_BYTES {
-        return Err(anyhow::anyhow!(
-            "relocatable object is {length} bytes; zword lays out objects of at most {} MiB",
-            crate::elf_rel::MAX_OBJECT_BYTES >> 20
-        )
-        .context(ObjectLayoutFailed));
-    }
-    let bytes = std::fs::read(path)?;
-    let layout = match kind {
-        RelocatableObject::Elf => crate::elf_rel::layout(&bytes, &source_id),
-        RelocatableObject::Coff => crate::coff_obj::layout(&bytes, &source_id),
-    }
-    .context(ObjectLayoutFailed)?;
-    drop(bytes);
+    let layout = make(&source_id)?;
     let digest = {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(&layout.bytes))
+        format!("{:x}", Sha256::digest(&layout))
     };
     let staged = crate::store::Materialization::new(&root)?;
     {
@@ -10576,15 +11822,15 @@ pub fn object_layout_snapshot(
                 crate::macos_path_trust::refusal("materialized image staging file", &staged_path)
             })?;
         }
-        file.write_all(&layout.bytes)?;
+        file.write_all(&layout)?;
         file.sync_all()?;
         #[cfg(windows)]
         crate::windows_path_trust::windows_profile::verify_private_file(&file)?;
     }
-    let snapshot = crate::store::adopt_materialized(staged, &digest, layout.bytes.len() as u64)?;
+    let snapshot = crate::store::adopt_materialized(staged, &digest, layout.len() as u64)?;
     // Record the layout for later opens: written beside, then renamed over.
     let temporary = directory.join(format!(
-        ".{OBJECT_LAYOUT_POINTER}.{}.{}.tmp",
+        ".{pointer_name}.{}.{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10607,25 +11853,37 @@ pub fn object_layout_snapshot(
         }
         #[cfg(not(windows))]
         std::fs::write(&temporary, &digest)?;
+        // Also over a pointer that is there and was refused above.
+        std::fs::rename(&temporary, &pointer)?;
         #[cfg(windows)]
         {
-            std::fs::hard_link(&temporary, &pointer)?;
             if let Err(error) = crate::windows_path_trust::windows_profile::verify_private_file(
                 &File::open(&pointer)?,
             ) {
                 let _ = std::fs::remove_file(&pointer);
                 return Err(error);
             }
-            std::fs::remove_file(&temporary)?;
         }
-        #[cfg(not(windows))]
-        std::fs::rename(&temporary, &pointer)?;
         Ok(())
     })();
     if recorded.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     Ok(Some(snapshot.path))
+}
+
+/// Whether the image at `path` is the `format` layout zword's current rules
+/// made from the input `source_id`.
+fn is_layout_of(path: &Path, format: &str, source_id: &str) -> bool {
+    let report = File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|mut file| {
+            let length = file.metadata()?.len();
+            crate::elf_rel::read_trailer_identity(&mut file, length)
+        });
+    matches!(report, Ok(Some(report)) if report.format == format
+        && report.layout_version == crate::elf_rel::layout_version_of(format)
+        && report.source_sha256 == source_id)
 }
 
 fn parse_object(
@@ -11471,13 +12729,22 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         );
     let r5900 = crate::mips::is_r5900_elf_header(&header);
     let cell_isa = CellIsa::for_elf_header(&header);
-    let power = crate::power::Variant::for_elf_header(&header);
+    let power = crate::power::Variant::for_elf_image(&header, file);
     let mips = crate::mips64::Variant::for_elf_header(&header[..count]);
     let mut elf_metadata = ElfMetadata {
         linked_sections: matches!(file_type, elf::ET_EXEC | elf::ET_DYN) && section_offset != 0,
         lifecycle_file_type: (class == 2 && matches!(file_type, elf::ET_EXEC | elf::ET_DYN))
             .then_some(file_type),
+        linked_i386: (machine == elf::EM_386.0
+            && class == 1
+            && endian == 1
+            && matches!(file_type, elf::ET_EXEC | elf::ET_DYN))
+        .then_some(file_type),
         little_endian_elf64: class == 2 && endian == 1,
+        layout: Some(crate::unwind_fragments::Layout {
+            big: endian != 1,
+            wide: class == 2,
+        }),
         sectionless_prospero: class == 2
             && endian == 1
             && header[7..9] == [9, 2]
@@ -11486,6 +12753,7 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             && section_offset == 0,
         arm32,
         arm32_static_executable: arm32 && file_type == elf::ET_EXEC,
+        i386_position_independent: machine == elf::EM_386.0 && file_type == elf::ET_DYN,
         r5900_elf_flags: r5900.then(|| u32::from_le_bytes(header[36..40].try_into().unwrap())),
         os_abi: header[7],
         cell_isa,
@@ -11517,6 +12785,14 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         let regions = match type_ {
             0x6474_e550 => Some(&mut elf_metadata.unwind_headers),
             2 if class == 2 => Some(&mut elf_metadata.dynamic_regions),
+            2 if arm32
+                || machine == elf::EM_386.0
+                || machine == crate::riscv::EM_RISCV
+                || machine == crate::power::EM_PPC =>
+            {
+                Some(&mut elf_metadata.dynamic_regions_32)
+            }
+            0x7000_0001 if arm32 => Some(&mut elf_metadata.arm_exidx),
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
@@ -11540,7 +12816,9 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         if file_size > memory_size {
             bail!("ELF LOAD segment {index} file size exceeds its memory size");
         }
-        if offset.checked_add(file_size).is_none_or(|end| end > length) {
+        // A segment without file bytes (only `.bss`) maps nothing of the
+        // file, so its offset says nothing: linkers write one behind the end.
+        if file_size != 0 && offset.checked_add(file_size).is_none_or(|end| end > length) {
             bail!("ELF LOAD segment {index} extends beyond the file");
         }
         let end = address
@@ -11715,6 +12993,21 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         }
     }
     Ok((info, elf_metadata))
+}
+
+/// The file-backed parts of the executable sections, joined where they touch.
+/// `None` without such a section, as in a file without a section table.
+fn elf_code_ranges(file: &ImageInput, segments: &[Segment]) -> Result<Option<Vec<Range<u64>>>> {
+    let cache = object::read::ReadCache::new(file.try_clone()?);
+    let bounded = BoundedObjectRead::new(&cache, None);
+    let object = object::File::parse(&bounded)?;
+    let mut sections: Vec<_> = elf_executable_sections(&object, segments, 16_384, None)?
+        .into_values()
+        .collect();
+    sections.sort_unstable();
+    Ok(merge_instruction_ranges(
+        sections.into_iter().map(|(start, end)| start..end),
+    ))
 }
 
 fn spu_elf_code_ranges(file: &ImageInput, segments: &[Segment]) -> Result<Option<Vec<Range<u64>>>> {
@@ -11904,6 +13197,96 @@ mod tests {
         Ok(())
     }
 
+    /// A clone of the file handle shares its position: a reader of the mode
+    /// tables that let go of the lock before it parsed took what another
+    /// thread's read had moved it to.
+    #[test]
+    fn arm32_mode_tables_are_read_beside_other_readers_of_the_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm32_apcs/apcs-O0.elf");
+        let image = Image::open(&path).unwrap();
+        let code = image
+            .info
+            .segments
+            .iter()
+            .find(|s| s.executable)
+            .unwrap()
+            .address;
+        let shape = |index: &ArmModeIndex| {
+            (
+                index.ranges.len(),
+                index.symbols.len(),
+                index.code_sections.clone(),
+            )
+        };
+        let first = shape(&image.read_arm32_modes().unwrap());
+        assert_ne!((first.0, first.1), (0, 0));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    image.read_mapped_bytes(code, 16).unwrap();
+                }
+            });
+            let read: Vec<_> = (0..300)
+                .map(|_| image.read_arm32_modes().map(|index| shape(&index)))
+                .collect();
+            let rows = (0..300)
+                .map(|_| image.arm32_unapplied_rows())
+                .collect::<Vec<_>>();
+            done.store(true, Ordering::Relaxed);
+            assert!(
+                read.iter()
+                    .all(|index| index.as_ref().is_ok_and(|index| *index == first))
+            );
+            assert!(rows.iter().all(|rows| matches!(rows, Ok(None))));
+        });
+    }
+
+    /// The same for the readers of the PE headers and of the Mach-O compact
+    /// unwind index.
+    #[test]
+    fn pe_and_macho_headers_are_read_beside_other_readers_of_the_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        fn beside_a_reader<T: PartialEq>(name: &str, read: impl Fn(&Image) -> Option<T>) {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let image = Image::open(&path).unwrap();
+            let code = image.info.segments.iter().find(|s| s.executable).unwrap();
+            let code = code.address;
+            let first = read(&image);
+            assert!(first.is_some(), "{name}");
+            let done = AtomicBool::new(false);
+            let same = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        image.read_mapped_bytes(code, 16).unwrap();
+                    }
+                });
+                // Counted, not asserted: a panic here would leave the reader running.
+                let same = (0..2_000).filter(|_| read(&image) == first).count();
+                done.store(true, Ordering::Relaxed);
+                same
+            });
+            assert_eq!(same, 2_000, "{name}");
+        }
+        beside_a_reader("pe_clang_switch/switch-O0.dll", |image| {
+            image.pe_subsystem()
+        });
+        beside_a_reader("pe_clang_switch/switch-O0.dll", |image| {
+            image
+                .pe64_layout()
+                .map(|layout| (layout.image_base, layout.exception_directory))
+        });
+        beside_a_reader("macho_catch/lld-arm64-catch", |image| {
+            image
+                .macho_unwind_function_starts(crate::macho_unwind::RowOrder::Libunwind)
+                .ok()
+        });
+    }
+
     /// The bounded read goes by the structure's own `Size`, as the reader
     /// before it and the loader do, not by the data directory's: a directory
     /// that gives fewer bytes than `GuardFlags` needs still finds the table,
@@ -12046,6 +13429,74 @@ mod tests {
         }
     }
 
+    /// What an ELF file of GCC says of floating-point parameters: as built
+    /// (`-mfloat-abi=hard` or `softfp`), or with other `e_flags`.
+    fn float_abi_of(name: &str, e_flags: Option<u32>) -> Option<bool> {
+        let path = format!(
+            "{}/tests/fixtures/arm32_gcc/{name}.elf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut bytes = std::fs::read(path).unwrap();
+        if let Some(e_flags) = e_flags {
+            bytes[36..40].copy_from_slice(&e_flags.to_le_bytes());
+        }
+        arm32_fixture(name, &bytes).arm32_float_abi()
+    }
+
+    const HARD_FLOAT: &str = "m4-hard-O2";
+    const SOFT_FLOAT: &str = "m4-softfp-O2";
+
+    #[test]
+    fn arm32_float_abi_is_hard_by_the_flag() {
+        assert_eq!(float_abi_of(HARD_FLOAT, None), Some(true));
+        // No build attributes, as in a file without its section headers.
+        assert_eq!(arm32_float_abi(0x0500_0400, None), Some(true));
+    }
+
+    #[test]
+    fn arm32_float_abi_is_soft_by_the_flag() {
+        assert_eq!(float_abi_of(SOFT_FLOAT, None), Some(false));
+        assert_eq!(arm32_float_abi(0x0500_0200, None), Some(false));
+    }
+
+    /// The build attributes alone do not decide: a missing
+    /// `Tag_ABI_VFP_args` reads as 0, so they could only ever say `hard`.
+    #[test]
+    fn arm32_float_abi_is_not_known_by_the_attribute_alone() {
+        assert_eq!(float_abi_of(HARD_FLOAT, Some(0x0500_0000)), None);
+    }
+
+    #[test]
+    fn arm32_float_abi_is_not_known_where_the_file_contradicts_itself() {
+        assert_eq!(float_abi_of(HARD_FLOAT, Some(0x0500_0200)), None);
+        assert_eq!(float_abi_of(SOFT_FLOAT, Some(0x0500_0400)), None);
+        assert_eq!(float_abi_of(HARD_FLOAT, Some(0x0500_0600)), None);
+        // 2 is a convention of the toolchain, 3 is code that fits both.
+        for abi_vfp_args in [2, 3] {
+            let attributes = Some(Arm32BuildAttributes {
+                abi_vfp_args,
+                ..Default::default()
+            });
+            assert_eq!(arm32_float_abi(0x0500_0400, attributes), None);
+            assert_eq!(arm32_float_abi(0x0500_0200, attributes), None);
+        }
+    }
+
+    #[test]
+    fn arm32_float_abi_is_not_known_where_the_file_does_not_say() {
+        assert_eq!(float_abi_of(SOFT_FLOAT, Some(0x0500_0000)), None);
+        assert_eq!(arm32_float_abi(0x0500_0000, None), None);
+    }
+
+    /// Before EABI version 5 the two bits are `EF_ARM_VFP_FLOAT` and
+    /// `EF_ARM_SOFT_FLOAT`.
+    #[test]
+    fn arm32_float_abi_is_not_known_before_eabi_5() {
+        assert_eq!(float_abi_of(HARD_FLOAT, Some(0x0400_0400)), None);
+        assert_eq!(float_abi_of(HARD_FLOAT, Some(0x0000_0400)), None);
+        assert_eq!(float_abi_of(SOFT_FLOAT, Some(0x0400_0200)), None);
+    }
+
     /// The file-scope `aeabi` attributes of the clang Cortex-M3 and GCC
     /// ARMv7-A links (clang writes `Tag_conformance`, a string tag above 32,
     /// first), and the forms the reader refuses rather than misreads.
@@ -12114,6 +13565,57 @@ mod tests {
         *uleb.last_mut().unwrap() = 0x82;
         assert_eq!(parse_arm32_build_attributes(&uleb), None);
         assert_eq!(parse_arm32_build_attributes(b"A"), None);
+    }
+
+    /// A word in code that the loader replaces by the address of a symbol is
+    /// not the one the program reads; one that it moves is a link address.
+    #[test]
+    fn a_word_that_the_loader_replaces_is_not_final() {
+        let pie = include_bytes!("../tests/fixtures/arm32_modes/cortex-a-pie.elf");
+        let row = |first: u32, second: u32| [first.to_le_bytes(), second.to_le_bytes()].concat();
+        let replace = |file: &mut Vec<u8>, old: Vec<u8>, new: Vec<u8>| {
+            let mut found = file.windows(old.len()).enumerate();
+            let at = found.find(|(_, bytes)| *bytes == old).unwrap().0;
+            assert!(found.all(|(_, bytes)| bytes != old));
+            file[at..at + old.len()].copy_from_slice(&new);
+        };
+        let words = |image: &Image| {
+            [0x1b4, 0x1b8, 0x1bc].map(|start| image.arm32_code_is_final(start, start + 4))
+        };
+        // Its two relocations are of data, and are moved into .text here:
+        // `R_ARM_ABS32` and `R_ARM_RELATIVE`.
+        let moved = |kind: u32| {
+            let mut file = pie.to_vec();
+            let rows = [row(0x1254, 23), row(0x1258, 23)].concat();
+            replace(&mut file, rows, [row(0x1b8, kind), row(0x1bc, 23)].concat());
+            file
+        };
+        assert_eq!(words(&arm32_fixture("words-pie.elf", pie)), [true; 3]);
+        assert_eq!(words(&arm32_fixture("words-23.elf", &moved(23))), [true; 3]);
+        let image = arm32_fixture("words-2.elf", &moved(2));
+        assert_eq!(words(&image), [true, false, true]);
+        assert!(!image.arm32_code_is_final(0x1b4, 0x1b9));
+        assert!(!image.arm32_code_is_final(0x1bb, 0x1bc));
+
+        // A packed table (`SHT_ANDROID_REL`) is not read. It can change code
+        // only where the file says that relocations do: `DT_TEXTREL` in the
+        // place of `DT_DEBUG`, or `DF_TEXTREL` beside `DF_BIND_NOW`.
+        let packed = |file: &mut Vec<u8>| {
+            replace(file, row(9, 2), row(0x6000_0001, 2));
+        };
+        let says = [(row(21, 0), row(22, 0)), (row(30, 8), row(30, 12))];
+        let mut file = pie.to_vec();
+        packed(&mut file);
+        assert_eq!(words(&arm32_fixture("words-packed.elf", &file)), [true; 3]);
+        for (index, (old, new)) in says.into_iter().enumerate() {
+            let mut said = pie.to_vec();
+            replace(&mut said, old, new);
+            let name = format!("words-said-{index}.elf");
+            assert_eq!(words(&arm32_fixture(&name, &said)), [true; 3]);
+            packed(&mut said);
+            let name = format!("words-packed-said-{index}.elf");
+            assert_eq!(words(&arm32_fixture(&name, &said)), [false; 3]);
+        }
     }
 
     /// The stripped Cortex-M3 fixture declares a Thumb-only core; the
@@ -12263,6 +13765,79 @@ mod tests {
         .context("relocatable layout was not revalidated")?;
         assert_eq!(repeated, laid_out);
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The pointer beside a stored object or RPX names a store object, and
+    /// any stored input is one: a layout is used again only when it says
+    /// that it was made of this input, by these rules. Another is replaced.
+    #[test]
+    fn a_stored_layout_is_used_again_only_for_its_own_input() -> Result<()> {
+        type Snapshot =
+            fn(&Path, &mut dyn FnMut(&str) -> Result<PathBuf>) -> Result<Option<PathBuf>>;
+        let object: Snapshot = object_layout_snapshot;
+        let rpx: Snapshot = rpx_layout_snapshot;
+        for (own, other, pointer_name, snapshot) in [
+            (
+                "relocatable/demo-x86_64.o",
+                "relocatable/demo-aarch64.o",
+                OBJECT_LAYOUT_POINTER,
+                object,
+            ),
+            (
+                "relocatable/demo-msvc-x86_64.obj",
+                "relocatable/demo-x86_64.o",
+                OBJECT_LAYOUT_POINTER,
+                object,
+            ),
+            (
+                "wiiu/demo-gnu.rpx",
+                "wiiu/demo-partial.rpx",
+                crate::wiiu_rpx::LAYOUT_POINTER,
+                rpx,
+            ),
+        ] {
+            let scratch = crate::strings::fixtures::Scratch::new("stored-layout");
+            let root = &scratch.0;
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            let mut resolve = |id: &str| crate::store::open_snapshot(root, id);
+            let stored =
+                |name: &str| crate::store::snapshot_input(&fixtures.join(name), root, 1 << 20);
+            let (own_input, other_input) = (stored(own)?, stored(other)?);
+            let layout_id = |path: &Path| -> Result<String> {
+                let directory = path.parent().context("no object directory")?;
+                Ok(directory.file_name().unwrap().to_str().unwrap().to_owned())
+            };
+            let first = snapshot(&own_input.path, &mut resolve)?.context("no layout")?;
+            let foreign = snapshot(&other_input.path, &mut resolve)?.context("no layout")?;
+            let pointer = own_input.path.with_file_name(pointer_name);
+            assert_eq!(std::fs::read_to_string(&pointer)?, layout_id(&first)?);
+
+            // A good one is neither made nor recorded again.
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+            File::options()
+                .write(true)
+                .open(&pointer)?
+                .set_modified(old)?;
+            assert_eq!(
+                snapshot(&own_input.path, &mut resolve)?.as_ref(),
+                Some(&first)
+            );
+            assert_eq!(std::fs::metadata(&pointer)?.modified()?, old, "{own}");
+
+            // The layout of another input, an input that is no layout, and
+            // no ID at all.
+            for bad in [&layout_id(&foreign)?, &other_input.binary_id, "damaged"] {
+                std::fs::write(&pointer, bad)?;
+                let again = snapshot(&own_input.path, &mut resolve)?;
+                assert_eq!(again.as_ref(), Some(&first), "{own}: {bad}");
+                assert_eq!(std::fs::read_to_string(&pointer)?, layout_id(&first)?);
+                #[cfg(windows)]
+                crate::windows_path_trust::windows_profile::verify_private_file(&File::open(
+                    &pointer,
+                )?)?;
+            }
+        }
         Ok(())
     }
 

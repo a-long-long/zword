@@ -1,0 +1,446 @@
+{
+ "rules": {
+  "decbench": "14e14b8",
+  "rust_joern": "9fd97f5",
+  "evidence": "C only"
+ },
+ "from": "Zword 0.2.4 build 64b25df59 (21 December 2026)",
+ "to": "Zword 0.2.5 build 674ace3f9 (25 December 2026)",
+ "note": "Both runs have output for the same eligible functions. lost_functions names every function whose match of that metric is lost.",
+ "sets": {
+  "sample-set": {
+   "functions_without_0_2_4_output": 0,
+   "functions_without_0_2_5_output_that_0_2_4_had": 0,
+   "metrics": {
+    "Union": {
+     "from": 96,
+     "to": 96,
+     "eligible": 250,
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {},
+     "lost_by_project": {},
+     "lost_functions": []
+    },
+    "GED": {
+     "from": 87,
+     "to": 87,
+     "eligible": 246,
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {},
+     "lost_by_project": {},
+     "lost_functions": []
+    },
+    "Type": {
+     "from": 21,
+     "to": 21,
+     "eligible": 236,
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {},
+     "lost_by_project": {},
+     "lost_functions": []
+    },
+    "Byte": {
+     "from": 7,
+     "to": 7,
+     "eligible": 158,
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {},
+     "lost_by_project": {},
+     "lost_functions": []
+    }
+   }
+  },
+  "unoptimized": {
+   "functions_without_0_2_4_output": 0,
+   "functions_without_0_2_5_output_that_0_2_4_had": 0,
+   "metrics": {
+    "Union": {
+     "from": 20561,
+     "to": 20708,
+     "eligible": 34260,
+     "gained": 167,
+     "lost": 20,
+     "net": 147,
+     "gained_by_arch": {
+      "x86-64": 98,
+      "arm": 63,
+      "x86": 6
+     },
+     "lost_by_arch": {
+      "x86-64": 1,
+      "arm": 18,
+      "x86": 1
+     },
+     "lost_by_project": {
+      "betaflight": 10,
+      "crazyflie": 6,
+      "libedit": 1,
+      "chibios": 1,
+      "cleanflight": 1,
+      "minipig": 1
+     },
+     "lost_functions": [
+      "O0::betaflight::betaflight_STM32F405::batteryUpdateVoltage",
+      "O0::betaflight::betaflight_STM32F405::osdFormatDistanceString",
+      "O0::betaflight::betaflight_STM32F405::printCraftName",
+      "O0::betaflight::betaflight_STM32F405::registerSetBits",
+      "O0::betaflight::betaflight_STM32F405::rtcPersistWrite",
+      "O0::betaflight::betaflight_STM32F405::rxUpdateCheck",
+      "O0::betaflight::betaflight_STM32F405::sx1280IsFhssReq",
+      "O0::betaflight::betaflight_STM32F405::systemResetToBootloader",
+      "O0::betaflight::betaflight_STM32F405::taskGpsRescue",
+      "O0::betaflight::betaflight_STM32F405::voltageMeterESCInit",
+      "O0::chibios::ch::tm_stop",
+      "O0::cleanflight::cleanflight_DALRCF405::printName",
+      "O0::crazyflie::cf2::clearStaleAnglesAfterTimeout",
+      "O0::crazyflie::cf2::clockCorrectionEngineCalculate",
+      "O0::crazyflie::cf2::uxTaskGetSystemState",
+      "O0::crazyflie::firmware::clearStaleAnglesAfterTimeout",
+      "O0::crazyflie::firmware::clockCorrectionEngineCalculate",
+      "O0::crazyflie::firmware::uxTaskGetSystemState",
+      "O0::libedit::libedit.so.0.0::ct_decode_string",
+      "O0::minipig::minipig::ReturnToHost"
+     ]
+    },
+    "GED": {
+     "from": 19051,
+     "to": 19177,
+     "eligible": 32762,
+     "gained": 142,
+     "lost": 16,
+     "net": 126,
+     "gained_by_arch": {
+      "arm": 64,
+      "x86-64": 72,
+      "x86": 6
+     },
+     "lost_by_arch": {
+      "arm": 13,
+      "x86": 1,
+      "x86-64": 2
+     },
+     "lost_by_project": {
+      "crazyflie": 6,
+      "betaflight": 5,
+      "minipig": 1,
+      "libedit": 1,
+      "diffutils": 1,
+      "chibios": 1,
+      "cleanflight": 1
+     },
+     "lost_functions": [
+      "O0::betaflight::betaflight_STM32F405::osdFormatDistanceString",
+      "O0::betaflight::betaflight_STM32F405::printCraftName",
+      "O0::betaflight::betaflight_STM32F405::registerSetBits",
+      "O0::betaflight::betaflight_STM32F405::rtcPersistWrite",
+      "O0::betaflight::betaflight_STM32F405::voltageMeterESCInit",
+      "O0::chibios::ch::tm_stop",
+      "O0::cleanflight::cleanflight_DALRCF405::printName",
+      "O0::crazyflie::cf2::clearStaleAnglesAfterTimeout",
+      "O0::crazyflie::cf2::clockCorrectionEngineCalculate",
+      "O0::crazyflie::cf2::uxTaskGetSystemState",
+      "O0::crazyflie::firmware::clearStaleAnglesAfterTimeout",
+      "O0::crazyflie::firmware::clockCorrectionEngineCalculate",
+      "O0::crazyflie::firmware::uxTaskGetSystemState",
+      "O0::diffutils::diff::specify_colors_style",
+      "O0::libedit::libedit.so.0.0::ct_decode_string",
+      "O0::minipig::minipig::ReturnToHost"
+     ]
+    },
+    "Type": {
+     "from": 3981,
+     "to": 3974,
+     "eligible": 31723,
+     "gained": 16,
+     "lost": 23,
+     "net": -7,
+     "gained_by_arch": {
+      "arm": 11,
+      "x86": 2,
+      "x86-64": 3
+     },
+     "lost_by_arch": {
+      "arm": 23
+     },
+     "lost_by_project": {
+      "betaflight": 15,
+      "crazyflie": 8
+     },
+     "lost_functions": [
+      "O0::betaflight::betaflight_STM32F405::batteryUpdateVoltage",
+      "O0::betaflight::betaflight_STM32F405::motorIsMotorEnabled",
+      "O0::betaflight::betaflight_STM32F405::rxUpdateCheck",
+      "O0::betaflight::betaflight_STM32F405::sdcard_beginWriteBlocks",
+      "O0::betaflight::betaflight_STM32F405::sx1280IrqCmdComplete",
+      "O0::betaflight::betaflight_STM32F405::sx1280IsFhssReq",
+      "O0::betaflight::betaflight_STM32F405::sx1280ReadBufferComplete",
+      "O0::betaflight::betaflight_STM32F405::sx1280TelemetryComplete",
+      "O0::betaflight::betaflight_STM32F405::systemResetToBootloader",
+      "O0::betaflight::betaflight_STM32F405::taskCalculateAltitude",
+      "O0::betaflight::betaflight_STM32F405::taskGpsRescue",
+      "O0::betaflight::betaflight_STM32F405::taskGyroSample",
+      "O0::betaflight::betaflight_STM32F405::taskMain",
+      "O0::betaflight::betaflight_STM32F405::taskUpdateAccelerometer",
+      "O0::betaflight::betaflight_STM32F405::taskUpdateRangefinder",
+      "O0::crazyflie::cf2::USBD_USR_DeviceDescriptor",
+      "O0::crazyflie::cf2::USBD_USR_LangIDStrDescriptor",
+      "O0::crazyflie::cf2::platformGetListOfConfigurations",
+      "O0::crazyflie::cf2::usbd_cf_GetCfgDesc",
+      "O0::crazyflie::firmware::USBD_USR_DeviceDescriptor",
+      "O0::crazyflie::firmware::USBD_USR_LangIDStrDescriptor",
+      "O0::crazyflie::firmware::platformGetListOfConfigurations",
+      "O0::crazyflie::firmware::usbd_cf_GetCfgDesc"
+     ]
+    },
+    "Byte": {
+     "from": 788,
+     "to": 886,
+     "eligible": 21765,
+     "gained": 99,
+     "lost": 1,
+     "net": 98,
+     "gained_by_arch": {
+      "x86-64": 99
+     },
+     "lost_by_arch": {
+      "x86-64": 1
+     },
+     "lost_by_project": {
+      "coreutils": 1
+     },
+     "lost_functions": [
+      "O0::coreutils::pr::separator_string"
+     ]
+    }
+   }
+  },
+  "optimized": {
+   "functions_without_0_2_4_output": 0,
+   "functions_without_0_2_5_output_that_0_2_4_had": 0,
+   "metrics": {
+    "Union": {
+     "from": 14447,
+     "to": 14555,
+     "eligible": 35173,
+     "gained": 155,
+     "lost": 47,
+     "net": 108,
+     "gained_by_arch": {
+      "x86-64": 61,
+      "arm": 92,
+      "x86": 2
+     },
+     "lost_by_arch": {
+      "arm": 43,
+      "x86-64": 3,
+      "x86": 1
+     },
+     "lost_by_project": {
+      "libopencm3": 17,
+      "betaflight": 9,
+      "crazyflie": 8,
+      "u-boot": 6,
+      "bash": 2,
+      "cleanflight": 2,
+      "libedit": 1,
+      "chibios": 1,
+      "mydoom": 1
+     },
+     "lost_functions": [
+      "O2-noinline::bash::bash::rl_vi_next_word",
+      "O2-noinline::bash::bash::rl_vi_prev_word",
+      "O2-noinline::betaflight::betaflight_STM32F405::osdFormatDistanceString",
+      "O2-noinline::betaflight::betaflight_STM32F405::printCraftName",
+      "O2-noinline::betaflight::betaflight_STM32F405::registerSetBits",
+      "O2-noinline::betaflight::betaflight_STM32F405::rtcPersistWrite",
+      "O2-noinline::betaflight::betaflight_STM32F405::rxUpdateCheck",
+      "O2-noinline::betaflight::betaflight_STM32F405::sx1280IsFhssReq",
+      "O2-noinline::betaflight::betaflight_STM32F405::systemResetToBootloader",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskGpsRescue",
+      "O2-noinline::betaflight::betaflight_STM32F405::voltageMeterESCInit",
+      "O2-noinline::chibios::ch::oslib_test_009_001_execute",
+      "O2-noinline::cleanflight::cleanflight_DALRCF405::checkForThrottleErrorResetState",
+      "O2-noinline::cleanflight::cleanflight_DALRCF405::printName",
+      "O2-noinline::crazyflie::cf2::USBD_SetAddress",
+      "O2-noinline::crazyflie::cf2::prvInitialiseNewStreamBuffer",
+      "O2-noinline::crazyflie::cf2::sidestepGoal",
+      "O2-noinline::crazyflie::cf2::vTaskPlaceOnEventListRestricted",
+      "O2-noinline::crazyflie::firmware::USBD_SetAddress",
+      "O2-noinline::crazyflie::firmware::prvInitialiseNewStreamBuffer",
+      "O2-noinline::crazyflie::firmware::sidestepGoal",
+      "O2-noinline::crazyflie::firmware::vTaskPlaceOnEventListRestricted",
+      "O2-noinline::libedit::libedit.so.0.0::replace",
+      "O2-noinline::libopencm3::adc-dac-printf::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::button::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::cdcacm::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::dac-dma::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::fancyblink::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::lcd-dma::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::lcd-serial::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::mandel::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::msc::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::random::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::sdram::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::spi-mems::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::tick_blink::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::timer::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usart_console::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usart_irq_console::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usbmidi::rcc_wait_for_osc_ready",
+      "O2-noinline::mydoom::mydoom::mm_get_mx",
+      "O2-noinline::u-boot::u-boot::device_get_global_by_ofnode",
+      "O2-noinline::u-boot::u-boot::ext4fs_read",
+      "O2-noinline::u-boot::u-boot::fs_read_alloc",
+      "O2-noinline::u-boot::u-boot::parse_file_outer",
+      "O2-noinline::u-boot::u-boot::print_one_part",
+      "O2-noinline::u-boot::u-boot::puts"
+     ]
+    },
+    "GED": {
+     "from": 13063,
+     "to": 13156,
+     "eligible": 33563,
+     "gained": 116,
+     "lost": 23,
+     "net": 93,
+     "gained_by_arch": {
+      "arm": 91,
+      "x86-64": 23,
+      "x86": 2
+     },
+     "lost_by_arch": {
+      "arm": 21,
+      "x86-64": 1,
+      "x86": 1
+     },
+     "lost_by_project": {
+      "crazyflie": 8,
+      "betaflight": 5,
+      "u-boot": 5,
+      "cleanflight": 2,
+      "libedit": 1,
+      "chibios": 1,
+      "mydoom": 1
+     },
+     "lost_functions": [
+      "O2-noinline::betaflight::betaflight_STM32F405::osdFormatDistanceString",
+      "O2-noinline::betaflight::betaflight_STM32F405::printCraftName",
+      "O2-noinline::betaflight::betaflight_STM32F405::registerSetBits",
+      "O2-noinline::betaflight::betaflight_STM32F405::rtcPersistWrite",
+      "O2-noinline::betaflight::betaflight_STM32F405::voltageMeterESCInit",
+      "O2-noinline::chibios::ch::oslib_test_009_001_execute",
+      "O2-noinline::cleanflight::cleanflight_DALRCF405::checkForThrottleErrorResetState",
+      "O2-noinline::cleanflight::cleanflight_DALRCF405::printName",
+      "O2-noinline::crazyflie::cf2::USBD_SetAddress",
+      "O2-noinline::crazyflie::cf2::prvInitialiseNewStreamBuffer",
+      "O2-noinline::crazyflie::cf2::sidestepGoal",
+      "O2-noinline::crazyflie::cf2::vTaskPlaceOnEventListRestricted",
+      "O2-noinline::crazyflie::firmware::USBD_SetAddress",
+      "O2-noinline::crazyflie::firmware::prvInitialiseNewStreamBuffer",
+      "O2-noinline::crazyflie::firmware::sidestepGoal",
+      "O2-noinline::crazyflie::firmware::vTaskPlaceOnEventListRestricted",
+      "O2-noinline::libedit::libedit.so.0.0::replace",
+      "O2-noinline::mydoom::mydoom::mm_get_mx",
+      "O2-noinline::u-boot::u-boot::device_get_global_by_ofnode",
+      "O2-noinline::u-boot::u-boot::ext4fs_read",
+      "O2-noinline::u-boot::u-boot::fs_read_alloc",
+      "O2-noinline::u-boot::u-boot::parse_file_outer",
+      "O2-noinline::u-boot::u-boot::print_one_part"
+     ]
+    },
+    "Type": {
+     "from": 2116,
+     "to": 2112,
+     "eligible": 32537,
+     "gained": 36,
+     "lost": 40,
+     "net": -4,
+     "gained_by_arch": {
+      "arm": 15,
+      "x86-64": 21
+     },
+     "lost_by_arch": {
+      "arm": 36,
+      "x86-64": 4
+     },
+     "lost_by_project": {
+      "libopencm3": 17,
+      "betaflight": 14,
+      "crazyflie": 4,
+      "bash": 3,
+      "zlib": 1,
+      "u-boot": 1
+     },
+     "lost_functions": [
+      "O2-noinline::bash::bash::rl_vi_next_word",
+      "O2-noinline::bash::bash::rl_vi_prev_word",
+      "O2-noinline::bash::bash::sv_mail",
+      "O2-noinline::betaflight::betaflight_STM32F405::motorIsMotorEnabled",
+      "O2-noinline::betaflight::betaflight_STM32F405::rxUpdateCheck",
+      "O2-noinline::betaflight::betaflight_STM32F405::sdcard_beginWriteBlocks",
+      "O2-noinline::betaflight::betaflight_STM32F405::sx1280IrqCmdComplete",
+      "O2-noinline::betaflight::betaflight_STM32F405::sx1280IsFhssReq",
+      "O2-noinline::betaflight::betaflight_STM32F405::sx1280ReadBufferComplete",
+      "O2-noinline::betaflight::betaflight_STM32F405::sx1280TelemetryComplete",
+      "O2-noinline::betaflight::betaflight_STM32F405::systemResetToBootloader",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskCalculateAltitude",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskGpsRescue",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskGyroSample",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskMain",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskUpdateAccelerometer",
+      "O2-noinline::betaflight::betaflight_STM32F405::taskUpdateRangefinder",
+      "O2-noinline::crazyflie::cf2::VL53L1_calc_decoded_timeout_us",
+      "O2-noinline::crazyflie::cf2::platformGetListOfConfigurations",
+      "O2-noinline::crazyflie::firmware::VL53L1_calc_decoded_timeout_us",
+      "O2-noinline::crazyflie::firmware::platformGetListOfConfigurations",
+      "O2-noinline::libopencm3::adc-dac-printf::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::button::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::cdcacm::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::dac-dma::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::fancyblink::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::lcd-dma::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::lcd-serial::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::mandel::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::msc::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::random::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::sdram::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::spi-mems::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::tick_blink::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::timer::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usart_console::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usart_irq_console::rcc_wait_for_osc_ready",
+      "O2-noinline::libopencm3::usbmidi::rcc_wait_for_osc_ready",
+      "O2-noinline::u-boot::u-boot::puts",
+      "O2-noinline::zlib::libz.so.1.2::gzseek"
+     ]
+    },
+    "Byte": {
+     "from": 1179,
+     "to": 1235,
+     "eligible": 20462,
+     "gained": 56,
+     "lost": 0,
+     "net": 56,
+     "gained_by_arch": {
+      "x86-64": 56
+     },
+     "lost_by_arch": {},
+     "lost_by_project": {},
+     "lost_functions": []
+    }
+   }
+  }
+ }
+}

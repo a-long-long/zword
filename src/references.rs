@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BTreeMap, BinaryHeap},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -652,6 +652,26 @@ fn hex_bytes(bytes: &[u8]) -> String {
     hex
 }
 
+/// Whether an index built with data references has those of this instruction
+/// set's code: whether [`DataDetector::reference`] looks for any.
+pub(crate) fn reads_data_references(isa: InstructionSet) -> bool {
+    match isa {
+        InstructionSet::X86 | InstructionSet::Aarch64 | InstructionSet::Riscv(_) => true,
+        InstructionSet::X86_32
+        | InstructionSet::X86_16
+        | InstructionSet::Arm32(_)
+        | InstructionSet::MipsI
+        | InstructionSet::R5900
+        | InstructionSet::Cell(_)
+        | InstructionSet::Power(_)
+        | InstructionSet::Sparc(_)
+        | InstructionSet::Avr
+        | InstructionSet::Xtensa
+        | InstructionSet::Mips(_)
+        | InstructionSet::M68k(_) => false,
+    }
+}
+
 #[derive(Default)]
 struct DataDetector {
     x86: x86_data::Detector,
@@ -666,7 +686,7 @@ impl DataDetector {
         graph: u32,
     ) -> Option<Row> {
         let record = &block.instructions[index];
-        if record.flow != "next" {
+        if record.flow != "next" || !reads_data_references(isa) {
             return None;
         }
         let found = match isa {
@@ -919,8 +939,12 @@ fn build_with_limits(
         &object_directory(root, binary_id, false)?.join("references-build.lock"),
     )?;
     building.lock()?;
+    // Every graph of the sweep is read, most of them from a few containers.
+    let _containers = crate::batch_pack::HeldContainers::new(root, binary_id)?;
     let index = build_and_publish(root, binary_id, sweep_id, include_data, limits)?;
     remove_replaced(root, &index);
+    let graphs = index.metadata.coverage.graphs_indexed;
+    crate::io_stats::flush("reference_index", graphs);
     Ok(index)
 }
 
@@ -1002,6 +1026,7 @@ fn build_and_publish(
         let mut resolved_tables = 0;
         let mut annotated_imports = 0;
         let mut unresolved = 0;
+        let slots = delay_slots(&graph, isa);
         let instructions = graph.all_blocks().flat_map(|block| {
             block
                 .instructions
@@ -1013,12 +1038,16 @@ fn build_and_publish(
             let graph_index = graphs.len() as u32;
             let (flow, kind) = match instruction.flow.as_str() {
                 crate::analysis::MIPS_BEFORE_SLOT | crate::analysis::MIPS_LOCAL_CALL
-                    if isa.is_mips() =>
+                    if is_any_mips(isa) =>
                 {
                     let mut bytes = [0; 4];
                     let decoded = crate::ir::decode_hex_into(&instruction.bytes, &mut bytes)
-                        .and_then(|len| isa.decode_mips(instruction.address, &bytes[..len]));
-                    match decoded.map(|i| i.flow) {
+                        .and_then(|len| {
+                            InstructionDecoder::new(isa, &bytes[..len], instruction.address)
+                                .decode()
+                                .flow()
+                        });
+                    match decoded {
                         Some(FlowControl::Call) => (FlowControl::Call, ReferenceKind::Call),
                         Some(FlowControl::UnconditionalBranch) => {
                             (FlowControl::UnconditionalBranch, ReferenceKind::Jump)
@@ -1115,7 +1144,8 @@ fn build_and_publish(
                 }
                 _ => None,
             };
-            if let Some(row) = reference(instruction, isa, flow, kind, graph_index).or_else(paired)
+            if let Some(row) =
+                reference(instruction, &slots, isa, flow, kind, graph_index).or_else(paired)
             {
                 if runs.received + rows.len() == limits.references {
                     coverage.stop_at(IndexBound::References, &limits);
@@ -1417,8 +1447,32 @@ fn import_reference(
     })
 }
 
+/// [`InstructionSet::is_mips`] names only the console sets, MIPS I and R5900.
+fn is_any_mips(isa: InstructionSet) -> bool {
+    isa.is_mips() || matches!(isa, InstructionSet::Mips(_))
+}
+
+/// The delay slots of a graph and the edges that leave them. A delayed
+/// transfer leads only to its slot, and the slot has the transfer's edges. The
+/// slot of a MIPS likely branch or a SPARC annulled branch is a block of its
+/// own, so slots are found by address. Empty for the other architectures.
+fn delay_slots(graph: &FunctionGraph, isa: InstructionSet) -> BTreeMap<u64, &[u64]> {
+    let end = match isa {
+        _ if is_any_mips(isa) => crate::analysis::MIPS_SLOT_END,
+        InstructionSet::Sparc(_) => crate::analysis::SPARC_SLOT_END,
+        _ => return BTreeMap::new(),
+    };
+    graph
+        .all_blocks()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| record.flow == end)
+        .map(|record| (record.address, record.successors.as_slice()))
+        .collect()
+}
+
 fn reference(
     record: &InstructionRecord,
+    slots: &BTreeMap<u64, &[u64]>,
     isa: InstructionSet,
     flow: FlowControl,
     kind: ReferenceKind,
@@ -1426,7 +1480,22 @@ fn reference(
 ) -> Option<Row> {
     let (decoded, bytes) = decode_source(record, isa, flow)?;
     let target = decoded.direct_target(record.address)?;
-    if kind != ReferenceKind::Call && !record.successors.contains(&target) {
+    // A conditional call returns to the path after its slot, so its target is
+    // no edge of the graph, like that of any other call.
+    let kind = if decoded.is_r5900_conditional_call() {
+        ReferenceKind::Call
+    } else {
+        kind
+    };
+    // The edge to a branch's own slot is not the branch being taken: where
+    // there is a slot, only the slot's edges can show the target.
+    let edges = record
+        .address
+        .checked_add(u64::from(record.size))
+        .filter(|slot| record.successors.contains(slot))
+        .and_then(|slot| slots.get(&slot).copied())
+        .unwrap_or(&record.successors);
+    if kind != ReferenceKind::Call && !edges.contains(&target) {
         return None;
     }
     Some(Row {
@@ -1689,7 +1758,7 @@ fn publish(
     output.get_ref().sync_all()?;
     drop(output);
     let path = index_path(&directory, &index_id);
-    match fs::hard_link(&temporary, &path) {
+    match crate::store::publish_new(&temporary, &path) {
         Ok(()) => {
             if let Ok(directory) = File::open(&directory) {
                 let _ = directory.sync_all();
@@ -3426,6 +3495,40 @@ mod tests {
         // The same bound again is the same index, and it stays.
         let again = build(11)?;
         assert_eq!(listed(&root, &binary)?, [again.index_id]);
+        remove_store(&root);
+        Ok(())
+    }
+
+    /// A build reads every graph of a sweep but opens and admits each batch
+    /// container once.
+    #[test]
+    fn a_build_opens_each_container_once() -> Result<()> {
+        use crate::io_stats::{Event, Op, counted};
+        const FUNCTIONS: usize = 48;
+        let (root, binary, sweep) = call_chain(FUNCTIONS, "container-opens")?;
+        // On Windows only the files of a store known as this installation's
+        // are checked and held.
+        crate::store::trust::adopt_store(&root)?;
+        let containers = fs::read_dir(crate::batch_pack::directory(&root, &binary)?)?
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|end| end == "zwb"))
+            .count() as u64;
+        let counts = || {
+            [
+                counted::event(Event::ContainerOpen),
+                counted::op(Op::TrustCheck),
+            ]
+        };
+        let before = counts();
+        let index = build_with_options(&root, &binary, &sweep, true)?;
+        let after = counts();
+        assert_eq!(index.metadata.coverage.graphs_indexed, FUNCTIONS);
+        let opened = after[0] - before[0];
+        assert!((1..=containers).contains(&opened), "{opened}, {containers}");
+        assert!(containers < FUNCTIONS as u64 / 4, "{containers}");
+        // The containers, and the few files of the sweep itself.
+        let checked = after[1] - before[1];
+        assert!(checked < FUNCTIONS as u64 / 2, "{checked} trust checks");
         remove_store(&root);
         Ok(())
     }

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,19 +22,27 @@ use crate::{
 /// `iv_key` is cleared on drop and never shown by `Debug`.
 #[derive(Clone, Default, Serialize, Deserialize, Args)]
 pub struct FirmwareArgs {
-    /// Load base (0x...) overriding inference for raw images.
+    /// Load base (0x...) overriding inference for raw images. For a GBA ROM,
+    /// 0x2000000 maps a multiboot program where the BIOS puts it.
     #[arg(long)]
     #[serde(default)]
     pub base: Option<String>,
     /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw
-    /// flash; m68k or m68020 with --base for a raw 68000-family image.
+    /// flash; m68k or m68020 with --base for a raw 68000-family image; gba for a Game
+    /// Boy Advance ROM whose header is not recognized.
     #[arg(long)]
     #[serde(default)]
     pub arch: Option<String>,
-    /// m68k/m68020: an address of code (0x...); repeat for several.
+    /// m68k/m68020/gba: an address of code (0x...); repeat for several. For a GBA ROM
+    /// bit 0 selects Thumb, or write ADDRESS:thumb or ADDRESS:arm.
     #[arg(long)]
     #[serde(default)]
     pub entry: Vec<String>,
+    /// GBA ROM: a range the program copies to work RAM and runs there, as
+    /// ROM_ADDRESS:RAM_ADDRESS:SIZE; repeat for several.
+    #[arg(long, value_name = "ROM:RAM:SIZE")]
+    #[serde(default)]
+    pub map: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table (initial
     /// stack pointer, reset PC and the vectors that follow).
     #[arg(long)]
@@ -117,6 +125,7 @@ impl std::fmt::Debug for FirmwareArgs {
             .field("base", &self.base)
             .field("arch", &self.arch)
             .field("entry", &self.entry)
+            .field("map", &self.map)
             .field("vectors", &self.vectors)
             .field("abi", &self.abi)
             .field("iv_key", &self.iv_key.as_ref().map(|_| "[redacted]"))
@@ -195,8 +204,8 @@ fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
         Some("arm" | "arm32" | "armv7") => Some(RawArch::Arm32),
         Some(other) => {
             bail!(
-                "unknown architecture {other:?}; use aarch64, arm, cortex-m (raw flash), m68k \
-                 or m68020"
+                "unknown architecture {other:?}; use aarch64, arm, cortex-m (raw flash), m68k, \
+                 m68020 or gba"
             )
         }
     })
@@ -232,9 +241,35 @@ pub fn run_operation(
             )),
             _ => bail!("--arch cortex-m is for inspect or select on a whole raw flash dump"),
         };
+        ensure!(
+            args.map.is_empty(),
+            "--map is for a Game Boy Advance ROM: --arch cortex-m maps the whole dump at --base"
+        );
         let base = parse_u64(&args.base, "base")?.context("--arch cortex-m needs --base")?;
         return raw_firmware::cortex_m(&raw_firmware::read_input(input)?, base, selection);
     }
+    let whole = matches!(operation, Operation::Inspect | Operation::Select) && args.child.is_none();
+    let gba = args.arch.as_deref() == Some(crate::gba::FORMAT);
+    if gba || args.arch.is_none() && whole && crate::gba_view::file_is_rom(input) {
+        ensure!(whole, "--arch gba is for inspect or select on a whole ROM");
+        ensure!(
+            !args.vectors && args.abi.is_none(),
+            "--vectors and --abi do not apply to a GBA ROM"
+        );
+        let base = parse_u64(&args.base, "base")?;
+        let selection = match operation {
+            Operation::Select => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => None,
+        };
+        return crate::gba_view::firmware(input, base, &args.map, &args.entry, selection);
+    }
+    ensure!(
+        args.map.is_empty(),
+        "--map is for a Game Boy Advance ROM (--arch gba when its header is not recognized)"
+    );
     // A raw 68000-family image the user describes, or a Sega Mega Drive ROM
     // (its header says what it is; --arch and --base are then optional).
     let m68k = args.arch.as_deref().and_then(|name| match name {
@@ -247,7 +282,6 @@ pub fn run_operation(
         Some(name) => crate::m68k::Abi::for_name(name)
             .with_context(|| format!("unknown --abi {name}: none or gcc"))?,
     };
-    let whole = matches!(operation, Operation::Inspect | Operation::Select) && args.child.is_none();
     if m68k.is_some() || (args.arch.is_none() && whole && raw_firmware::file_is_mega_drive(input)) {
         let selection = match operation {
             Operation::Inspect => None,

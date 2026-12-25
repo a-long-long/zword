@@ -6,6 +6,8 @@
 //! written from the instructions of each body by hand.
 
 use super::*;
+use crate::arm32::ArmMode;
+use crate::decompile::second_registers::AfterCall;
 use crate::decompile::ssa_build::tests::{
     add, based, block, call, compare, constant, function, instruction, load, read, store,
     straight_line, write,
@@ -118,6 +120,254 @@ fn zeroing_a_register_with_itself_is_not_a_read() {
     assert_eq!(reads(&ir, CallConvention::MicrosoftX64).direct, 0b1010);
 }
 
+/// An instruction that clears a register whatever it held reads nothing of
+/// it. `BodyReads::direct` counts the half it names; `taken` does not.
+/// `cmp r0, #4; movhi r3, #1; movls r3, #0`: one of the two writes runs, so
+/// what a caller left in R3 is not read. It is where the function uses R3
+/// between them, or where neither may run.
+#[test]
+fn a_register_written_under_two_opposite_conditions_is_not_read() {
+    let (movls, movne) = ("0030a093", "0030a013");
+    let (nop, store) = ("00f020e3", "003081e5"); // str r3, [r1]
+    for (between, second, taken, direct) in [
+        (nop, movls, 0b0001, 0b1001),
+        (nop, movne, 0b1001, 0b1001),
+        (store, movls, 0b1011, 0b1011),
+    ] {
+        let next = |code: &'static str| (code, "next", &[][..]);
+        let code = [
+            next("040050e3"), // cmp r0, #4
+            next("0130a083"), // movhi r3, #1
+            next(between),
+            next(second),
+            next("0300a0e1"),            // mov r0, r3
+            ("1eff2fe1", "return", &[]), // bx lr
+        ];
+        let mut graph =
+            crate::decompile::tail_paths_tests::graph_of("elf", "arm", &[(0x1000, &code)]);
+        graph.arm_mode = Some(ArmMode::Arm);
+        let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+        for convention in [CallConvention::Aapcs32, CallConvention::Aapcs32Vfp] {
+            let found = reads(&ir, convention);
+            assert_eq!(
+                (found.taken, found.direct),
+                (taken, direct),
+                "{between} {second}"
+            );
+        }
+    }
+}
+
+/// `f(a, b, c) { return g(a, c); }`: C is handed on in another register by a
+/// jump, too.
+#[test]
+fn an_argument_that_a_jump_hands_on_in_another_register_is_one() {
+    let code = [
+        ("0210a0e1", "next", &[][..]), // mov r1, r2
+        ("fd0300ea", "branch", &[]),   // b 0x2000
+    ];
+    let mut graph = crate::decompile::tail_paths_tests::graph_of("elf", "arm", &[(0x1000, &code)]);
+    graph.arm_mode = Some(ArmMode::Arm);
+    let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(&ir, &options).expect("builds");
+    for (jumps, moved) in [(&[0x1004][..], 0b100), (&[], 0)] {
+        let convention = CallConvention::Aapcs32;
+        let found = lifted_body_reads(&ir, None, &build.function, convention, jumps, true);
+        assert_eq!(found.moved, moved, "{jumps:x?}");
+    }
+}
+
+/// The lift gives every ARM32 call the integer convention. A caller in a
+/// hard-float file asks with the other one, and what the body hands on is the
+/// same: seen by callers with the 0.2.5 outputs, not by earlier ones.
+#[test]
+fn what_an_arm32_body_hands_on_is_known_to_a_hard_float_caller() {
+    let code = [
+        ("10402de9", "next", &[][..]),   // push {r4, lr}
+        ("0110a0e3", "next", &[]),       // mov r1, #1
+        ("0020a0e3", "next", &[]),       // mov r2, #0
+        ("fb0300eb", "call", &[0x1010]), // bl 0x2000
+        ("1080bde8", "return", &[]),     // pop {r4, pc}
+    ];
+    let mut graph = crate::decompile::tail_paths_tests::graph_of("elf", "arm", &[(0x1000, &code)]);
+    graph.arm_mode = Some(ArmMode::Arm);
+    let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+    for (convention, before) in [
+        (CallConvention::Aapcs32, &[(0x2000, 0b1001)][..]),
+        (CallConvention::Aapcs32Vfp, &[]),
+    ] {
+        let found = || reads(&ir, convention);
+        assert_eq!(with_taken(found()).forwarded, before);
+        let _layer = taken_reads(true);
+        assert_eq!(with_taken(found()).forwarded, [(0x2000, 0b1001)]);
+    }
+}
+
+/// A store of an argument register makes no parameter where it may only make
+/// room or serve `va_arg`. What the function moves for a call is one, though it
+/// is no read.
+#[test]
+fn a_register_that_is_only_kept_is_no_parameter_and_one_that_is_moved_is() {
+    let (call, link) = ("fa0300eb", "10402de9"); // bl; push {r4, lr}
+    let (back, nop) = ("1080bde8", "00f020e3"); // pop {r4, pc}
+    for (code, taken, used) in [
+        // push {r3, lr}; ldr r0, [r0]; mov r3, #4; bl; pop {r3, pc}
+        (
+            ["08402de9", "000090e5", "0430a0e3", call, nop, "0880bde8"],
+            0b1001,
+            0b0001,
+        ),
+        // The same with str r3, [r0] in front of the mov.
+        (
+            ["08402de9", "003080e5", "0430a0e3", call, nop, "0880bde8"],
+            0b1001,
+            0b1001,
+        ),
+        // push {r1, r2, r3}; push {r4, lr}; ldr r1, [sp, #8]; bl; ...
+        (
+            ["0e002de9", link, "08109de5", call, nop, back],
+            0b1110,
+            0b0010,
+        ),
+        // mov r4, r2; bl; mov r2, r4; bl
+        ([link, "0240a0e1", call, "0420a0e1", call, back], 0, 0b100),
+        // mov r1, r2; bl
+        ([link, "0210a0e1", nop, call, nop, back], 0, 0b100),
+        // mov r4, r2, and nothing more of it
+        ([link, "0240a0e1", nop, call, nop, back], 0, 0b100),
+        // mov r2, #0; mov r4, r2, and bl; mov r4, r2
+        ([link, "0020a0e3", "0240a0e1", call, nop, back], 0, 0),
+        ([link, nop, call, "0240a0e1", nop, back], 0, 0),
+        // R2 as it came reaches the call, and nothing says that it is one.
+        ([link, "0010a0e3", nop, call, nop, back], 0, 0),
+    ] {
+        let line = |(index, bytes): (usize, &&'static str)| {
+            let next = 0x1004 + 4 * index as u64;
+            match *bytes {
+                "fa0300eb" => (*bytes, "call", vec![next]),
+                "1080bde8" | "0880bde8" => (*bytes, "return", vec![]),
+                _ => (*bytes, "next", vec![]),
+            }
+        };
+        let lines: Vec<_> = code.iter().enumerate().map(line).collect();
+        let lines: Vec<_> = (lines.iter())
+            .map(|(bytes, flow, next)| (*bytes, *flow, &next[..]))
+            .collect();
+        let mut graph =
+            crate::decompile::tail_paths_tests::graph_of("elf", "arm", &[(0x1000, &lines)]);
+        graph.arm_mode = Some(ArmMode::Arm);
+        let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+        let options = BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        };
+        let build = ssa_build::build(&ir, &options).expect("builds");
+        let convention = CallConvention::Aapcs32;
+        let found = lifted_body_reads(&ir, None, &build.function, convention, &[], true);
+        let _layer = taken_reads(true);
+        let found = with_taken(found);
+        assert_eq!(found.direct, taken, "{code:?}");
+        assert_eq!(used_of(&found, convention) | found.moved, used, "{code:?}");
+    }
+}
+
+/// The words on the stack in which a 32-bit ARM function got its arguments: it
+/// reads them behind what it pushes itself, two of them with one instruction. A
+/// jump that leaves the stack as it was hands all of them on.
+#[test]
+fn an_arm32_body_reads_its_arguments_on_the_stack() {
+    let (push, pop) = ("10402de9", "1080bde8"); // push {r4, lr}; pop {r4, pc}
+    for (code, read, handed) in [
+        // ldrd r2, r3, [sp, #8]; ldr r1, [sp, #20]
+        (&[push, "d820cde1", "14109de5", pop][..], 0b1011, 0),
+        // str ip, [sp, #8]; ldr r1, [sp, #8]: a place of its own now.
+        (&[push, "08c08de5", "08109de5", pop], 0, 0),
+        // ldr r3, [sp]; b 0x2000
+        (&["00309de5", "fd0300ea"], 0b1, u32::MAX),
+        // str r3, [sp]; b 0x2000
+        (&["00308de5", "fd0300ea"], 0, !0b1),
+    ] {
+        let lines: Vec<(&str, &str, &[u64])> = code
+            .iter()
+            .map(|&bytes| match bytes {
+                "1080bde8" => (bytes, "return", &[][..]),
+                "fd0300ea" => (bytes, "branch", &[][..]),
+                _ => (bytes, "next", &[][..]),
+            })
+            .collect();
+        let mut graph =
+            crate::decompile::tail_paths_tests::graph_of("elf", "arm", &[(0x1000, &lines)]);
+        graph.arm_mode = Some(ArmMode::Arm);
+        let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+        let options = BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        };
+        let build = ssa_build::build(&ir, &options).expect("builds");
+        for convention in [CallConvention::Aapcs32, CallConvention::Aapcs32Vfp] {
+            let found = body_reads(&build.function, convention, &[0x1004]);
+            assert_eq!(found.stack, read, "{code:?}");
+            let jumps = found.stack_forwarded;
+            let expected = (handed != 0).then_some((0x2000, handed));
+            assert_eq!(jumps, Vec::from_iter(expected), "{code:?}");
+        }
+    }
+}
+
+#[test]
+fn clearing_half_a_register_is_a_read_in_the_earlier_answer_only() {
+    let body = |code: &[&str]| {
+        let code: Vec<(&str, &str, &[u64])> = code
+            .iter()
+            .map(|&bytes| {
+                (
+                    bytes,
+                    if bytes == "c3" { "return" } else { "next" },
+                    &[][..],
+                )
+            })
+            .collect();
+        let graph =
+            crate::decompile::tail_paths_tests::graph_of("elf", "x86_64", &[(0x1000, &code)]);
+        let ir =
+            crate::ir::lift_function_for_schema(&graph, super::super::profile::current().ir_schema);
+        let found = reads(&ir, CallConvention::SysvAmd64);
+        (found.direct, found.taken)
+    };
+    // xor edx, edx and sub edx, edx; mov eax, edx; ret
+    assert_eq!(body(&["31d2", "89d0", "c3"]), (0b100, 0));
+    assert_eq!(body(&["29d2", "89d0", "c3"]), (0b100, 0));
+    // cmp esi, edi; sbb edx, edx; mov eax, edx; ret: the carry.
+    assert_eq!(body(&["39fe", "19d2", "89d0", "c3"]), (0b111, 0b011));
+    // xor edx, esi and sbb edx, esi read both.
+    assert_eq!(body(&["31f2", "89d0", "c3"]), (0b110, 0b110));
+    assert_eq!(body(&["19f2", "89d0", "c3"]), (0b110, 0b110));
+    // add eax, edx; xor edx, edx
+    assert_eq!(body(&["01d0", "31d2", "c3"]), (0b100, 0b100));
+    // mov [rdi], rsi; xor eax, eax; ret: a setter that returns 0 is no
+    // variadic function, which `test al, al; mov [rsp+8], rsi` is.
+    assert_eq!(body(&["488937", "31c0", "c3"]), (0b01, 0b11));
+    assert_eq!(body(&["84c0", "4889742408", "c3"]), (0, 0));
+
+    let answer = || {
+        for_caller(Some(BodyReads {
+            direct: 0b100,
+            ..BodyReads::default()
+        }))
+        .map(|reads| reads.direct)
+    };
+    assert_eq!(answer(), Some(0b100));
+    {
+        let _new = taken_reads(true);
+        assert_eq!(answer(), Some(0));
+    }
+    assert_eq!(answer(), Some(0b100));
+}
+
 #[test]
 fn pe_zeroed_arguments_prove_all_entry_uses_and_keep_the_shared_lower_bound() {
     use crate::strings::fixtures;
@@ -181,6 +431,54 @@ fn pe_zeroed_arguments_prove_all_entry_uses_and_keep_the_shared_lower_bound() {
     let abi = CallConvention::MicrosoftX64;
     assert_eq!(analyze_pair(&image, entry, abi, false).1, None);
     assert_eq!(analyze_pair(&image, entry, abi, true).1, None);
+}
+
+#[test]
+fn one_reading_of_a_body_answers_whichever_is_asked_first() {
+    use crate::strings::fixtures;
+    let codes: [&[u8]; 5] = [
+        // xor r8d,r8d; mov rax,[rcx]; ret: R8 is read by the earlier rule only.
+        &[0x45, 0x33, 0xc0, 0x48, 0x8b, 1, 0xc3],
+        // mov rax,[rdx]; ret
+        &[0x48, 0x8b, 2, 0xc3],
+        // An instruction without a model leaves the body open.
+        &[0x45, 0x33, 0xc0, 0x0f, 1, 0xfa, 0xc3],
+        // jmp to itself: no way out.
+        &[0xeb, 0xfe],
+        // fldz, eight times fstp st(0) and ret need a model of the clearing.
+        &[
+            0xd9, 0xee, 0xd9, 0xee, 0xdd, 0xd8, 0xdd, 0xd8, 0x48, 0x8b, 1, 0xc3,
+        ],
+    ];
+    let abis = [CallConvention::MicrosoftX64, CallConvention::SysvAmd64];
+    for (code, abi) in codes.iter().flat_map(|code| abis.map(|abi| (code, abi))) {
+        let scratch = fixtures::Scratch::new("one-reading");
+        let path = fixtures::write(&scratch.0, &fixtures::pe64_sections(code, &[0; 16]));
+        let image = || Image::open(&path).unwrap();
+        let entry = image().info.entry.unwrap();
+        let plain = analyze(&image(), entry, abi);
+        let closed = [false, true].map(|rule| analyze_pair(&image(), entry, abi, rule).1);
+        for first in [None, Some(false), Some(true)] {
+            let reads = StoredReads::of_image(image());
+            match first {
+                None => {
+                    assert_eq!(reads.cached_body(entry, abi), plain, "{code:x?}");
+                    let known = usize::from(abi == CallConvention::SysvAmd64);
+                    assert_eq!(reads.closed.lock().unwrap().len(), known);
+                }
+                Some(rule) => {
+                    let found = reads.closed_body(entry, abi, rule);
+                    assert_eq!(found, closed[usize::from(rule)], "{code:x?}");
+                    assert_eq!(reads.bodies.lock().unwrap().len(), 1);
+                }
+            }
+            for _ in 0..2 {
+                assert_eq!(reads.cached_body(entry, abi), plain, "{code:x?}");
+                let kept = [false, true].map(|rule| reads.closed_body(entry, abi, rule));
+                assert_eq!(kept, closed, "{code:x?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -572,7 +870,6 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
 #[test]
 fn arm32_tail_evidence_matches_the_v134_fallback_with_or_without_user_entries() {
     use crate::annotations::{Source, tools::Writer};
-    use crate::arm32::ArmMode;
     use crate::function_definitions::{self, Requested};
     use crate::function_index::{self, Stored};
     use crate::onecall::Session;
@@ -638,7 +935,6 @@ fn arm32_tail_evidence_matches_the_v134_fallback_with_or_without_user_entries() 
 
 #[test]
 fn arm32_tail_evidence_is_never_cached_after_a_failed_capture_read() {
-    use crate::arm32::ArmMode;
     use crate::strings::fixtures;
     use sha2::{Digest, Sha256};
 
@@ -777,6 +1073,338 @@ fn signatures_read_under_a_plans_analyzer_are_kept_apart() {
         assert_eq!(signature_partition(latest), None);
     }
     assert_eq!(signature_partition(latest), None);
+}
+
+/// What a callee does with R1 is read with the analyzer of the plan that
+/// asks, and `Current` outside a sweep, and one answer never stands for the
+/// other. `mcount` never writes R1. The analyzer before the APCS frames does
+/// not follow its return, so a plan with that analyzer cannot settle it.
+#[test]
+fn a_plan_reads_the_second_result_register_with_its_own_analyzer() {
+    use crate::analysis::AnalysisProfile;
+    let bytes = include_bytes!("../../tests/fixtures/arm32_apcs/idiom.elf");
+    let image =
+        || Image::open_snapshot_bytes("idiom.elf".as_ref(), bytes.as_slice().into()).unwrap();
+    // By the reference disassembly next to the file.
+    const MCOUNT: u64 = 0x10000;
+    let ask = |reads: &StoredReads| {
+        let start = (MCOUNT, ArmMode::Arm);
+        let answer = reads.second_register(start, CallConvention::Aapcs32);
+        answer.map(|answer| answer.after)
+    };
+    let old = || plan_analysis(AnalysisProfile::PreArm32ApcsFrames);
+
+    let reads = StoredReads::of_image(image());
+    assert_eq!(ask(&reads), Some(AfterCall::Kept));
+    {
+        let _plan = old();
+        assert_eq!(ask(&reads), Some(AfterCall::Unsettled));
+        let _current = plan_analysis(AnalysisProfile::Current);
+        assert_eq!(ask(&reads), Some(AfterCall::Kept));
+    }
+    // The other way round: the plan asks first.
+    let reads = StoredReads::of_image(image());
+    {
+        let _plan = old();
+        assert_eq!(ask(&reads), Some(AfterCall::Unsettled));
+    }
+    assert_eq!(ask(&reads), Some(AfterCall::Kept));
+}
+
+/// Whether a callee reads what its caller left in R0 is asked of the lift its
+/// own text has: `add_count` reads it with `vldr` alone, which the lift that
+/// arguments are counted with does not know.
+#[test]
+fn a_read_of_r0_by_a_vfp_load_is_seen() {
+    let hard = CallConvention::Aapcs32Vfp;
+    for (file, mode) in [
+        (
+            &include_bytes!("../../tests/fixtures/second_registers/floats.arm")[..],
+            ArmMode::Arm,
+        ),
+        (
+            include_bytes!("../../tests/fixtures/second_registers/floats.thumb"),
+            ArmMode::Thumb,
+        ),
+    ] {
+        let image = Image::open_snapshot_bytes("floats".as_ref(), file.into()).unwrap();
+        assert!(image.arm32_vfp_arguments());
+        let symbols = image.function_symbols(1 << 10).unwrap().entries;
+        let reads = StoredReads::of_image(image);
+        for (name, expected) in [
+            ("add_count", true),
+            ("saved_unheard_of", true),
+            ("halve", false),
+            ("loop_add_count", false),
+        ] {
+            let mut symbols = symbols.values();
+            let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+            let start = (symbol.unwrap().address, mode);
+            let answer = reads.second_register(start, hard).unwrap();
+            assert_eq!(answer.first_read, expected, "{mode:?} {name}");
+        }
+    }
+}
+
+/// A push of R3 that only makes room is no use of it, also where a pop gives it
+/// back in front of a jump to another function, unless that one takes it.
+#[test]
+fn a_push_for_room_is_no_use_of_the_last_register() {
+    let hard = CallConvention::Aapcs32Vfp;
+    let _taken = taken_reads(true);
+    for (file, thumb) in [
+        (
+            &include_bytes!("../../tests/fixtures/made_room/room.arm")[..],
+            false,
+        ),
+        (
+            include_bytes!("../../tests/fixtures/made_room/room.thumb"),
+            true,
+        ),
+    ] {
+        let image = Image::open_snapshot_bytes("room".as_ref(), file.into()).unwrap();
+        let symbols = image.function_symbols(1 << 10).unwrap().entries;
+        let reads = StoredReads::of_image(image);
+        for (name, uses) in [
+            ("call", false),
+            ("jump", false),
+            ("jump_with_three", false),
+            ("leave_early", false),
+            ("put_back", false),
+            ("takes_four", true),
+            // A pop or a load has it back for a use.
+            ("jump_with_four", true),
+            ("read_back", true),
+            // A call may take it from the stack.
+            ("on_the_stack", false),
+        ] {
+            let mut symbols = symbols.values();
+            let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+            let start = symbol.unwrap().address;
+            let found = reads.used_reads(start, hard);
+            let context = format!("{name}, Thumb {thumb}: {found:?}");
+            let found = found.unwrap_or_default();
+            let used = (found.used | found.moved) & 0b1000 != 0;
+            assert_eq!(used, uses, "{context}");
+            let open = if name == "on_the_stack" { 0b1000 } else { 0 };
+            assert_eq!(found.open, open, "{context}");
+            if uses || open != 0 {
+                assert_eq!(found.registers & 0b1000 != 0, uses, "{context}");
+                let read = reads.argument_reads(start, hard).unwrap();
+                assert!(read & 0b1000 != 0, "{context}: {read:#b}");
+            }
+        }
+    }
+}
+
+/// A plan of an older release still counts every push of R3 as a read, whatever
+/// the push is for, and whichever of the two plans asks first.
+#[test]
+fn an_older_plan_keeps_its_mask_of_a_pushed_register() {
+    let hard = CallConvention::Aapcs32Vfp;
+    for file in [
+        &include_bytes!("../../tests/fixtures/made_room/room.arm")[..],
+        include_bytes!("../../tests/fixtures/made_room/room.thumb"),
+    ] {
+        for new_first in [false, true] {
+            let image = Image::open_snapshot_bytes("room".as_ref(), file.into()).unwrap();
+            let symbols = image.function_symbols(1 << 10).unwrap().entries;
+            let reads = StoredReads::of_image(image);
+            for new in [new_first, !new_first] {
+                let _layer = taken_reads(new);
+                for (name, now) in [("call", 0), ("on_the_stack", 0b1000), ("read_back", 0b1000)] {
+                    let mut symbols = symbols.values();
+                    let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+                    let found = reads.argument_reads(symbol.unwrap().address, hard);
+                    let expected = if new { now } else { 0b1000 };
+                    assert_eq!(found, Some(expected), "{name}, new {new}");
+                }
+            }
+        }
+    }
+}
+
+/// A hard-float caller asks under its own convention, and the lift gives the
+/// calls of the callee the base one. What the callee hands on by such a call it
+/// reads where the function behind does. R2 and R3 of `stop` come to a function
+/// that saves them for `va_arg`, and are no arguments. Earlier profiles keep
+/// the answers they had.
+#[test]
+fn a_hard_float_caller_sees_what_a_call_hands_on() {
+    for (file, mode, earlier) in [
+        (
+            &include_bytes!("../../tests/fixtures/arm_float_arguments/a32-chain.elf")[..],
+            ArmMode::Arm,
+            [Some(1), Some(0), Some(0), Some(0b1110), Some(0), None],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/arm_float_arguments/t32-chain.elf"),
+            ArmMode::Thumb,
+            [1, 0b1000, 0b1000, 0b1111, 0b1000, 0b1000].map(Some),
+        ),
+    ] {
+        let image = Image::open_snapshot_bytes("chain".as_ref(), file.into()).unwrap();
+        assert!(image.arm32_vfp_arguments());
+        let symbols = image.function_symbols(1 << 10).unwrap().entries;
+        let start = |name: &str| {
+            let mut symbols = symbols.values();
+            let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+            symbol.unwrap().address
+        };
+        let reads = StoredReads::of_image(image);
+        let (hard, base) = (CallConvention::Aapcs32Vfp, CallConvention::Aapcs32);
+        let asked = [
+            ("triple", hard, 1),
+            ("above", hard, 1),
+            ("below", hard, 0),
+            ("fail", hard, 0b1111),
+            ("stop", hard, 1),
+            ("stop", base, 1),
+        ];
+        for ((name, convention, now), before) in asked.into_iter().zip(earlier) {
+            let ask = || reads.argument_reads(start(name), convention);
+            assert_eq!(ask(), before, "{mode:?} {name}");
+            let _new = taken_reads(true);
+            assert_eq!(ask(), Some(now), "{mode:?} {name}");
+        }
+    }
+}
+
+/// A plan of an older release asks nothing of a callee's code that came with the
+/// 0.2.5 outputs. A log with such an answer is refused for it, so its document
+/// could not be read again.
+#[test]
+fn an_older_plan_asks_nothing_new_of_a_callee() {
+    use crate::analysis::{AnalysisProfile, analyze_function_with_profile};
+    use crate::decompile::calls::CalleeSource;
+    use crate::decompile::{pipeline, profile};
+    use std::cell::Cell;
+    struct Asked<'a>(&'a StoredReads, Cell<usize>);
+    impl CalleeSource for Asked<'_> {
+        fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            self.0.argument_reads(address, convention)
+        }
+        fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            self.0.closed_argument_reads(address, convention, |_| None)
+        }
+        fn argument_reads_at_most(&self, _: u64, _: CallConvention) -> Option<u32> {
+            self.1.set(self.1.get() + 1);
+            None
+        }
+        fn guarded_reads(&self, _: u64, _: CallConvention) -> Option<(u32, bool)> {
+            self.1.set(self.1.get() + 1);
+            None
+        }
+        fn used_reads(&self, address: u64, convention: CallConvention) -> Option<UsedReads> {
+            self.1.set(self.1.get() + 1);
+            self.0.used_reads(address, convention)
+        }
+    }
+    for file in [
+        &include_bytes!("../../tests/fixtures/arm_float_arguments/a32-pairs.elf")[..],
+        include_bytes!("../../tests/fixtures/arm_float_arguments/s32-pairs.elf"),
+        include_bytes!("../../tests/fixtures/arm_float_arguments/t32-pairs.elf"),
+    ] {
+        let image = Image::open_snapshot_bytes("pairs".as_ref(), file.into()).unwrap();
+        let symbols = image.function_symbols(1 << 10).unwrap().entries;
+        let reads = StoredReads::of_image(image);
+        let image = reads.image().unwrap();
+        let asked = |dispatcher| {
+            let callees = Asked(&reads, Cell::new(0));
+            for symbol in symbols.values() {
+                let analysis = AnalysisProfile::Current;
+                let start = symbol.address;
+                let Ok(graph) = analyze_function_with_profile(image, start, LIMITS, analysis, None)
+                else {
+                    continue;
+                };
+                pipeline::run_with(
+                    &graph,
+                    &pipeline::Context::for_profile(dispatcher),
+                    &callees,
+                );
+            }
+            callees.1.get()
+        };
+        assert_eq!(asked(profile::before_outputs_025()), 0);
+        assert_ne!(asked(profile::current()), 0);
+    }
+}
+
+/// `short_name` adds R3 to its push of LR to make room, and a call in it has R3
+/// set, so that the word may be an argument on the stack. That is no use of R3,
+/// for a call of `short_name` or of `long_name`, which jumps there and saves LR
+/// itself. No answer says that R3 is not read either, and at `short_name` one
+/// has it as open. `short_name` leaves its first argument alone.
+#[test]
+fn a_push_of_the_return_address_shows_no_argument() {
+    let file = include_bytes!("../../tests/fixtures/arm_float_arguments/t32-chain.elf");
+    let image = Image::open_snapshot_bytes("chain".as_ref(), file[..].into()).unwrap();
+    let symbols = image.function_symbols(1 << 10).unwrap().entries;
+    let reads = StoredReads::of_image(image);
+    let _new = taken_reads(true);
+    let hard = CallConvention::Aapcs32Vfp;
+    for (name, uses) in [("short_name", 0b110), ("long_name", 0b111)] {
+        let mut symbols = symbols.values();
+        let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+        let start = symbol.unwrap().address;
+        let used = reads.used_reads(start, hard).unwrap();
+        assert_eq!(used.used & 0b1111, uses, "{name}");
+        if name == "short_name" {
+            assert_eq!((used.registers & 0b1111, used.open), (uses, 0b1000));
+            assert_eq!(reads.argument_reads(start, hard), Some(0b1110));
+        }
+        let exact = reads.guarded_reads(start, hard, |_| Some(0));
+        assert!(exact.is_none_or(|(_, whole)| !whole), "{name}: {exact:?}");
+    }
+}
+
+/// The use of the limits is known for a body with a Thumb IT block as well:
+/// where a graph fits smaller limits, an analysis under those makes the same.
+#[test]
+fn a_thumb_it_block_does_not_hide_the_use_of_the_limits() {
+    use crate::analysis::{
+        AnalysisProfile, FunctionGraph, analyze_function_tracking_limits,
+        analyze_function_with_profile,
+    };
+    use object::{Object as _, ObjectSymbol as _};
+
+    const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/second_registers/second.thumb");
+    let image = Image::open_snapshot_bytes("second.thumb".as_ref(), FIXTURE.into()).unwrap();
+    let current = AnalysisProfile::Current;
+    let limits = |max_instructions| Limits {
+        max_instructions,
+        max_blocks: 512,
+    };
+    let shown = |graph: &FunctionGraph| {
+        serde_json::to_string(&(&graph.blocks, graph.status, &graph.warnings)).unwrap()
+    };
+    let file = object::File::parse(FIXTURE).unwrap();
+    let (mut conditional, mut repaired) = (0, 0);
+    for symbol in file.symbols() {
+        if symbol.kind() != object::SymbolKind::Text || symbol.address() == 0 {
+            continue;
+        }
+        let entry = symbol.address() & !1;
+        let (graph, used) =
+            analyze_function_tracking_limits(&image, entry, limits(4096), current, None);
+        let Ok(graph) = graph else { continue };
+        let mut instructions = graph.blocks.iter().flat_map(|block| &block.instructions);
+        if !instructions.any(|instruction| instruction.thumb_it.is_some()) {
+            continue;
+        }
+        conditional += 1;
+        let entered = |warning: &String| warning.contains("enters a Thumb IT slot");
+        repaired += usize::from(graph.warnings.iter().any(entered));
+        assert!(used.fits(SIGNATURE_LIMITS), "{entry:#x}");
+        assert!(!used.fits(limits(1)), "{entry:#x}");
+        for smaller in (1..64).map(limits).filter(|smaller| used.fits(*smaller)) {
+            let again = analyze_function_with_profile(&image, entry, smaller, current, None);
+            assert_eq!(shown(&again.unwrap()), shown(&graph), "{entry:#x}");
+        }
+    }
+    // `broken`, `into_it` and the three `by_if_*`.
+    assert_eq!((conditional, repaired), (5, 1));
 }
 
 /// A Thumb callee whose body holds a coprocessor word, and its caller.
@@ -934,4 +1562,362 @@ fn a_thumb_coprocessor_callee_is_summarized_under_the_layer_its_caller_has() {
         crate::decompile::callees::source_digest_for_profile(now.id),
         crate::decompile::callees::source_digest_for_profile(before.id)
     );
+}
+
+/// Which functions of a compiled file take or return a floating-point value
+/// (`tests/fixtures/float_calls/handed.c`). The answer is the same whichever
+/// function is asked first, and a function that only hands its parameters on
+/// passes what the last one takes. An import answers by its declaration.
+#[test]
+fn a_function_that_hands_floats_on_passes_them() {
+    let sysv = CallConvention::SysvAmd64;
+    let cases = [
+        ("sum", true),
+        ("scale", true),
+        ("through", true),
+        ("own_through", true),
+        ("raised", true),
+        ("own_raised", true),
+        ("nested", true),
+        ("ints", false),
+        ("plain", false),
+    ];
+    for bytes in [
+        &include_bytes!("../../tests/fixtures/float_calls/handed-O0.so")[..],
+        include_bytes!("../../tests/fixtures/float_calls/handed-O2.so"),
+    ] {
+        let open = || Image::open_snapshot_bytes("handed.so".as_ref(), bytes.into()).unwrap();
+        let symbols = open().function_symbols(1 << 10).unwrap();
+        let address = |name: &str| {
+            symbols
+                .entries
+                .values()
+                .find(|symbol| symbol.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name}"))
+                .address
+        };
+        // Both imports of the file take two numbers.
+        let image = open();
+        let declared = |stub: u64| {
+            crate::analysis::import_stub_slot(&image, stub)?;
+            Some(crate::decompile::arm_vectors::Reads {
+                read: 0b11,
+                double: 0b11,
+                ..Default::default()
+            })
+        };
+        for reversed in [false, true] {
+            let reads = StoredReads::of_image(open());
+            let mut order = cases.to_vec();
+            if reversed {
+                order.reverse();
+            }
+            for (name, expected) in order {
+                let found = reads.passes_floats(address(name), sysv, &mut |stub| declared(stub));
+                assert_eq!(found, expected, "{name}, reversed: {reversed}");
+            }
+            let other = CallConvention::MicrosoftX64;
+            assert!(!reads.passes_floats(address("sum"), other, &mut |_| None));
+        }
+        // Without a declaration nothing says what the import takes; the one
+        // number that comes back says that `own_raised` returns one.
+        let reads = StoredReads::of_image(open());
+        let raised = reads
+            .vector_argument_reads(address("raised"), sysv, &mut |_| None)
+            .unwrap();
+        assert!(raised.read != 0 || raised.open != 0, "{raised:?}");
+        assert!(reads.passes_floats(address("own_raised"), sysv, &mut |_| None));
+    }
+}
+
+/// The graph of a callee that is only lifted is the whole one without its
+/// text and the notes on its own callees.
+#[test]
+fn a_callee_that_is_only_lifted_has_the_same_graph_without_text() {
+    use crate::callee_effects::{
+        CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX, CALLEE_PRESERVES_WARNING_PREFIX,
+        CALLEE_WRITES_WARNING_PREFIX,
+    };
+    let notes = [
+        CALLEE_PRESERVES_WARNING_PREFIX,
+        CALLEE_WRITES_WARNING_PREFIX,
+        CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
+        crate::analysis::SLOT_CALL_WARNING_PREFIX,
+    ];
+    let files: [(&str, &[u8]); 10] = [
+        (
+            "ELF i386",
+            include_bytes!("../../tests/fixtures/result_table/i386"),
+        ),
+        (
+            "ELF x86-64",
+            include_bytes!("../../tests/fixtures/classes/hier-gcc-O2"),
+        ),
+        (
+            "ELF x86-64, linked with stubs",
+            include_bytes!("../../tests/fixtures/elf_plt/libplt-gcc-O2.x64.so"),
+        ),
+        (
+            "ELF AArch64",
+            include_bytes!("../../tests/fixtures/noreturn/cycles-clang-O1.a64"),
+        ),
+        (
+            "ELF ARM32",
+            include_bytes!("../../tests/fixtures/arm32_apcs/apcs-O2.elf"),
+        ),
+        (
+            "Mach-O AArch64",
+            include_bytes!("../../tests/fixtures/macho_catch/lld-arm64-catch"),
+        ),
+        (
+            "Mach-O x86-64",
+            include_bytes!("../../tests/fixtures/macho_scalar/stack.macho"),
+        ),
+        (
+            "PE x86-64",
+            include_bytes!("../../tests/fixtures/classes/hier-msvc-O0.exe"),
+        ),
+        (
+            "PE x86-64 of GCC",
+            include_bytes!("../../tests/fixtures/classes/hier-mingw-O2.exe"),
+        ),
+        (
+            "PE i386",
+            include_bytes!("../../tests/fixtures/classes/hier-msvc-i686-O2.exe"),
+        ),
+    ];
+    let schema = super::super::profile::profile(super::super::profile::NATIVE_HIR_PROFILE)
+        .unwrap()
+        .ir_schema;
+    // The one the reads are found with, that of `callee_effects` and that of
+    // the i386 summaries.
+    let profiles = |image: &Image| {
+        [
+            pinned_analysis_profile(image),
+            crate::analysis::AnalysisProfile::PreFunctionBounds,
+            crate::analysis::AnalysisProfile::PreXbeKernelImports,
+        ]
+    };
+    let (mut without_text, mut without_notes) = (0, 0);
+    let (mut found, mut closed, mut summaries) = (0, 0, 0);
+    for (name, bytes) in files {
+        let image = Image::open_snapshot_bytes("program".as_ref(), bytes.into()).unwrap();
+        let convention = match (image.info.format.as_str(), image.info.architecture.as_str()) {
+            ("pe", "x86_64") => CallConvention::MicrosoftX64,
+            (_, "x86_64") => CallConvention::SysvAmd64,
+            (_, "aarch64") => CallConvention::Aapcs64,
+            _ => CallConvention::Aapcs32,
+        };
+        let mut work: Vec<u64> = image.info.entry.into_iter().collect();
+        work.extend(image.exported_entries(1 << 12).unwrap_or_default());
+        if let Ok(symbols) = image.function_symbols(1 << 12) {
+            work.extend(symbols.entries.into_values().map(|symbol| symbol.address));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut functions = 0;
+        while let Some(entry) = work.pop() {
+            if seen.len() == 300 || !seen.insert(entry) {
+                continue;
+            }
+            // Everything a caller is told of the function's code, and what is
+            // kept of it, from both graphs.
+            let answers = || {
+                (
+                    analyze(&image, entry, convention),
+                    analyze_pair(&image, entry, convention, false),
+                    analyze_pair(&image, entry, convention, true),
+                    crate::callee_effects::summarize_uncached(&image, entry),
+                )
+            };
+            let code = answers();
+            crate::analysis::WHOLE_CALLEES.set(true);
+            let whole = answers();
+            crate::analysis::WHOLE_CALLEES.set(false);
+            assert_eq!(whole, code, "{name} {entry:#x}");
+            found += usize::from(code.0.is_some());
+            closed += usize::from(code.1.1.is_some());
+            summaries += usize::from(code.3.0 != Default::default());
+            for (which, profile) in profiles(&image).into_iter().enumerate() {
+                let whole = crate::analysis::analyze_function_with_profile(
+                    &image, entry, LIMITS, profile, None,
+                );
+                let code = crate::analysis::analyze_callee_code(&image, entry, LIMITS, profile);
+                let (Ok(mut whole), Ok(mut code)) = (whole, code) else {
+                    continue;
+                };
+                let lifted = code.to_lift().clone();
+                if let Some(block) = code.only_block() {
+                    let texts = |block: &crate::analysis::Block| -> Vec<String> {
+                        let records = block.instructions.iter();
+                        records.map(|record| record.text.clone()).collect()
+                    };
+                    let shown = texts(&whole.blocks[0]);
+                    assert_eq!(shown, texts(block), "{name} {entry:#x} {which}");
+                }
+                let mut code = lifted;
+                functions += 1;
+                work.extend(&whole.call_targets);
+                let place = format!("{name} {entry:#x} {which}");
+                let lift = |graph| {
+                    let ir = crate::ir::lift_function_for_schema(graph, schema);
+                    serde_json::to_value(ir).unwrap()
+                };
+                assert_eq!(lift(&whole), lift(&code), "{place}");
+                let before = whole.warnings.len();
+                whole
+                    .warnings
+                    .retain(|warning| !notes.iter().any(|note| warning.starts_with(note)));
+                without_notes += before - whole.warnings.len();
+                for graph in [&mut whole, &mut code] {
+                    let blocks = graph.blocks.iter_mut();
+                    for record in blocks.flat_map(|block| &mut block.instructions) {
+                        without_text += usize::from(record.text.is_empty());
+                        record.text.clear();
+                    }
+                }
+                assert_eq!(
+                    serde_json::to_value(&whole).unwrap(),
+                    serde_json::to_value(&code).unwrap(),
+                    "{place}"
+                );
+            }
+        }
+        assert!(functions > 1, "{name}: {functions}");
+    }
+    assert!(
+        without_text > 500 && without_notes > 5,
+        "{without_text} {without_notes}"
+    );
+    assert!(
+        found > 50 && closed > 20 && summaries > 20,
+        "{found} {closed} {summaries}"
+    );
+}
+
+/// The PLT entries of GNU ld and LLD, far slots and the change from Thumb
+/// included; the header of the table and an ordinary jump are none.
+#[test]
+fn arm32_plt_entries_are_recognised() {
+    let code =
+        |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
+    let near = [0xe28f_c600, 0xe28c_ca01, 0xe5bc_fba4];
+    for words in [
+        &near[..],
+        &[0x46c0_4778, near[0], near[1], near[2]],
+        &[0xe7fd_4778, near[0], near[1], near[2]],
+        &[0xe28f_c200, 0xe28c_c600, 0xe28c_ca01, 0xe5bc_fba4],
+        &[0xe59f_c004, 0xe08c_c00f, 0xe59c_f000, 0x0000_1ba0],
+    ] {
+        assert!(super::is_arm32_plt_code(&code(words)), "{words:x?}");
+    }
+    for words in [
+        &[0xe52d_e004, 0xe59f_e004, 0xe08f_e00e, 0xe5be_f008][..],
+        &[near[0], near[2]],
+        &near[..2],
+        &[0xe59c_f000],
+        &[],
+    ] {
+        assert!(!super::is_arm32_plt_code(&code(words)), "{words:x?}");
+    }
+}
+
+/// `file`, a linked ARM ELF, with a dynamic relocation of `kind` at `word` in
+/// the place of its build attributes, which say nothing the tests ask.
+fn relocated(file: &[u8], word: u32, kind: u32) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let sections = u32_at(0x20) as usize;
+    let count = usize::from(u16::from_le_bytes([file[0x30], file[0x31]]));
+    // `SHT_ARM_ATTRIBUTES`.
+    let attributes = (0..count)
+        .map(|index| sections + 40 * index)
+        .find(|&header| u32_at(header + 4) == 0x7000_0003)
+        .unwrap();
+    let rows = u32_at(attributes + 16) as usize;
+    assert!(u32_at(attributes + 20) >= 8);
+    let mut changed = file.to_vec();
+    let mut put = |at: usize, value: u32| {
+        changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    // Type, flags, size and size of a row: `SHT_REL`, `SHF_ALLOC`.
+    for (field, value) in [(4, 9), (8, 2), (20, 8), (36, 8)] {
+        put(attributes + field, value);
+    }
+    put(rows, word);
+    put(rows + 4, kind);
+    changed
+}
+
+/// A function that ends with a jump into a linker's stub is known as far as
+/// the stub is: its constant has to be the one the program reads, and to lead
+/// to a function that the file names or calls.
+#[test]
+fn a_jump_into_a_stub_is_known_where_the_stub_leads_to_a_function() {
+    // `a_jumps_t` is `b` to `ldr pc, [pc, #-4]` with the address of `t_keeps`.
+    const A_JUMPS_T: u32 = 0x1010c;
+    const STUB: u32 = 0x10130;
+    let words = |first: u32, second: u32| [first.to_le_bytes(), second.to_le_bytes()].concat();
+    for file in [
+        &include_bytes!("../../tests/fixtures/second_registers/modes")[..],
+        include_bytes!("../../tests/fixtures/second_registers/modes.stripped"),
+    ] {
+        let stub = words(0xe51f_f004, 0x100e9);
+        let at = file.windows(8).position(|bytes| bytes == stub).unwrap();
+        let ask = |start: u32, bytes: &[u8]| {
+            let image = Image::open_snapshot_bytes("modes".as_ref(), bytes.into()).unwrap();
+            let start = (u64::from(start), ArmMode::Arm);
+            let answer =
+                StoredReads::of_image(image).second_register(start, CallConvention::Aapcs32);
+            answer.map(|answer| answer.after)
+        };
+        assert_eq!(ask(A_JUMPS_T, file), Some(AfterCall::Kept));
+        for changed in [
+            // The `bx lr` of `t_keeps`: no function starts there.
+            words(0xe51f_f004, 0x100eb),
+            // `ldr pc, [ip]`: no stub that is known.
+            words(0xe59c_f000, 0x100e9),
+        ] {
+            let mut bytes = file.to_vec();
+            bytes[at..at + 8].copy_from_slice(&changed);
+            assert_eq!(
+                ask(A_JUMPS_T, &bytes),
+                Some(AfterCall::Unsettled),
+                "{changed:x?}"
+            );
+        }
+        // The loader puts the address of a symbol there (`R_ARM_ABS32`), or
+        // the one that is there and the load address (`R_ARM_RELATIVE`).
+        for (kind, expected) in [(2, AfterCall::Unsettled), (23, AfterCall::Kept)] {
+            let bytes = relocated(file, STUB + 4, kind);
+            for start in [A_JUMPS_T, STUB] {
+                assert_eq!(ask(start, &bytes), Some(expected), "{kind} {start:#x}");
+            }
+        }
+    }
+}
+
+/// The image keeps the answers about its x86-64 stubs in fewer places than
+/// there are stubs here, and none stands for another target.
+#[test]
+fn a_kept_stub_slot_is_the_one_of_its_target() {
+    use crate::analysis::import_stub_slot;
+    // jmp qword ptr [rip+distance]; nop
+    let stubs = 6000u32;
+    let mut code = Vec::new();
+    for number in 0..stubs {
+        code.extend([0xff, 0x25]);
+        code.extend((16 * number).to_le_bytes());
+        code.extend([0x66, 0x90]);
+    }
+    let image = crate::decompile::float_look::tests::program(&code, 62, &[]);
+    for _ in 0..2 {
+        for number in 0..u64::from(stubs) {
+            let at = 0x1000 + 8 * number;
+            assert_eq!(import_stub_slot(&image, at), Some(at + 6 + 16 * number));
+            assert_eq!(import_stub_slot(&image, at), Some(at + 6 + 16 * number));
+            assert_eq!(import_stub_slot(&image, at + 6), None);
+        }
+    }
+    let behind = 0x1000 + 8 * u64::from(stubs);
+    assert_eq!(import_stub_slot(&image, behind), None);
+    assert_eq!(import_stub_slot(&image, u64::MAX), None);
 }

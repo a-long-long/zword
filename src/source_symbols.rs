@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -331,7 +331,7 @@ fn build_index(root: &Path, snapshot_id: &str, edition: RustEdition) -> Result<S
     drop(file);
     let (directory, handle) = source_index::symbol_directory(root, snapshot_id, true)?;
     let destination = source_index::directory_access(&handle, &directory).join(&id);
-    match fs::hard_link(&staged, &destination) {
+    match crate::store::publish_new(&staged, &destination) {
         Ok(()) => {
             let _ = handle.sync_all();
         }
@@ -528,6 +528,8 @@ pub fn page(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[cfg(windows)]

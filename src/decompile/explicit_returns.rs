@@ -275,7 +275,7 @@ pub(crate) fn sweep_keeps_bare_returns(graph: &crate::analysis::FunctionGraph) -
     graph
         .warnings
         .iter()
-        .any(|warning| warning == crate::analysis::BARE_RETURNS_WARNING)
+        .any(|warning| warning.starts_with(crate::analysis::BARE_RETURNS_WARNING_PREFIX))
 }
 
 /// Whether `graph` has two return instructions.

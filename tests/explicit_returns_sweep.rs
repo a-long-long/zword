@@ -16,6 +16,10 @@ use std::process::Command;
 use base64::Engine;
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -30,7 +34,7 @@ fn zword(store: &Path, arguments: &[&str]) -> String {
         .args(arguments)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),
@@ -83,16 +87,13 @@ fn one(scratch: &fixtures::Scratch, file: &str, address: &str) -> Value {
 }
 
 /// Every function of both images: the text and the status of `decompile`
-/// are those of the sweep's row. The little-endian image states the
-/// register at the returns of the four functions the layer changes; the
-/// big-endian one, whose sweep key has no such layer, prints `return;`
-/// there from both.
+/// are those of the sweep's row. Both images state the register at the
+/// returns of the four functions the layer changes (`scale_or_keep`,
+/// `hand_back`, `hand_join` and `skip`): the big-endian one since 0.2.5,
+/// through the shared results of bit 60, which its sweep key has.
 #[test]
 fn decompile_and_sweep_agree_on_both_byte_orders() {
-    for (file, stated) in [
-        ("returns-clang-O2.a64", true),
-        ("returns-clang-O2.a64be", false),
-    ] {
+    for file in ["returns-clang-O2.a64", "returns-clang-O2.a64be"] {
         let scratch = fixtures::Scratch::new(&format!("explicit-returns-{file}"));
         let rows = swept(&scratch, file);
         // The twelve functions of `returns.c` and the PLT stubs.
@@ -113,18 +114,17 @@ fn decompile_and_sweep_agree_on_both_byte_orders() {
                 .find(|line| line.ends_with(" {") && !line.starts_with([' ', '/']))
                 .is_some_and(|line| !line.starts_with("void "));
             if declared {
-                bare += text.matches("return;").count();
+                // A path that has only what a call of a function without a
+                // result left says so beside its `return;`.
+                bare += text
+                    .lines()
+                    .filter(|line| line.trim_end().ends_with("return;"))
+                    .count();
             }
             entry += text.matches("as the function received it */").count();
             entry += usize::from(text.contains("return x0;"));
         }
-        if stated {
-            assert_eq!(bare, 0, "{file}");
-            assert!(entry >= 3, "{file}: {entry}");
-        } else {
-            // `scale_or_keep`, `hand_back`, `hand_join` and `skip`.
-            assert_eq!(bare, 4, "{file}");
-            assert_eq!(entry, 0, "{file}");
-        }
+        assert_eq!(bare, 0, "{file}");
+        assert!(entry >= 3, "{file}: {entry}");
     }
 }

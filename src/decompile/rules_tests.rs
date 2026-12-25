@@ -54,9 +54,36 @@ impl Sketch {
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
                 function_ends: Vec::new(),
+                memory_orders: Vec::new(),
                 explicit_returns: false,
+                upper_part_dropped: false,
                 explicit_entry_returns: false,
+                shared_result: false,
+                undecided_result: false,
+                undecided_value: false,
+                result_read: None,
+                result_declared: false,
+                integer_left: None,
+                float_result_jump: None,
+                float_result_left: None,
+                narrow_result: None,
+                late_float_results: false,
+                float_moves: Vec::new(),
+                float_tail: None,
+                float_result_calls: None,
+                result_of_pointer: None,
+                pair_high_first: false,
+                float_leftover: None,
+                integer_beside: false,
+                result_in_d0: None,
+                float_width: None,
+                float_tails: Vec::new(),
+                float_handed: Vec::new(),
+                joined_lanes: false,
                 void_leftovers: Vec::new(),
+                device_memory: false,
+                leftovers: None,
+                made_room: Vec::new(),
             },
             block: 0,
             current: 0,
@@ -976,6 +1003,45 @@ fn width_cases() -> Vec<Case> {
             ))
         },
     ));
+    // An operation on the low half, written back over it.
+    for op in [
+        Some(BinaryOp::And),
+        Some(BinaryOp::Or),
+        Some(BinaryOp::Xor),
+        None,
+    ] {
+        cases.push(case(
+            INSERT_LOW_OPERATION,
+            format!("{op:?} on the low half"),
+            usize::from(op.is_some()),
+            move |s, bits, constants| {
+                let low = bits / 2;
+                let x = s.int(bits);
+                let part = s.op(Op::Extract { lo: 0, v: x }, low);
+                let field = match op {
+                    None => s.op(Op::Not(part), low),
+                    Some(op) => {
+                        let ones = low_mask(low);
+                        let constant = constants[0] & ones;
+                        // Another rule folds these.
+                        if constant == 0 || constant == ones {
+                            return None;
+                        }
+                        let constant = s.k(constant, low);
+                        s.op(Op::Bin(op, part, constant), low)
+                    }
+                };
+                Some(s.op(
+                    Op::Insert {
+                        lo: 0,
+                        into: x,
+                        v: field,
+                    },
+                    bits,
+                ))
+            },
+        ));
+    }
     // The upper insertion covers the lower one exactly, or more than it.
     for (name, under_lo, under_width, lo, width) in [
         ("the same field", 1u16, 2u16, 1u16, 2u16),
@@ -1167,6 +1233,42 @@ fn compare_cases() -> Vec<Case> {
             },
         ));
     }
+    // Neither arm a constant: the rule above leaves those alone.
+    for (outer, inner, swapped) in [
+        (Pred::Sge, Pred::Slt, false),
+        (Pred::Ult, Pred::Ugt, true),
+        (Pred::Eq, Pred::Ne, false),
+        (Pred::Sle, Pred::Sle, false),
+    ] {
+        for in_true_arm in [false, true] {
+            cases.push(case(
+                SELECT_OPPOSITE_CONDITION,
+                format!("{outer:?} over {inner:?}, swapped {swapped}, true arm {in_true_arm}"),
+                0,
+                move |s, bits, _| {
+                    let (x, y) = (s.int(bits), s.int(bits));
+                    let one = s.k(1, bits);
+                    let sum = s.op(Op::Bin(BinaryOp::Add, x, one), bits);
+                    let other = s.op(Op::Bin(BinaryOp::Xor, y, one), bits);
+                    let c = s.cmp(outer, x, y);
+                    let (a, b) = if swapped { (y, x) } else { (x, y) };
+                    let again = s.cmp(inner, a, b);
+                    let nested = Op::Select {
+                        c: again,
+                        t: sum,
+                        f: other,
+                    };
+                    let nested = s.op(nested, bits);
+                    let (t, f) = if in_true_arm {
+                        (nested, y)
+                    } else {
+                        (y, nested)
+                    };
+                    Some(s.op(Op::Select { c, t, f }, bits))
+                },
+            ));
+        }
+    }
     cases.push(case(
         SELECT_EQUAL_ZERO,
         "zero fallback under an inequality",
@@ -1249,7 +1351,7 @@ const X86_RULES: [FlagRule; 16] = [
     FlagRule::X86StoreAh,
 ];
 
-const NZCV_RULES: [FlagRule; 10] = [
+const NZCV_RULES: [FlagRule; 11] = [
     FlagRule::Aarch64Add,
     FlagRule::Aarch64Subtract,
     FlagRule::Aarch64AddCarry,
@@ -1260,6 +1362,7 @@ const NZCV_RULES: [FlagRule; 10] = [
     FlagRule::Arm32LogicKeepCv,
     FlagRule::Arm32LogicClearC,
     FlagRule::Arm32LogicSetC,
+    FlagRule::Arm32Shifter,
 ];
 
 const X86_CODES: [X86Cc; 16] = [
@@ -1907,6 +2010,8 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
             SELECT_REPEATED_INTEGER_COMPARE | SELECT_EQUAL_ZERO
         ),
         arm_subtract_zero_selects: case.rule == SELECT_EQUAL_SUBTRACT_ZERO,
+        opposite_selects: case.rule == SELECT_OPPOSITE_CONDITION,
+        low_part_operations: case.rule == INSERT_LOW_OPERATION,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -2016,6 +2121,8 @@ fn random(
             SELECT_REPEATED_INTEGER_COMPARE | SELECT_EQUAL_ZERO
         ),
         arm_subtract_zero_selects: case.rule == SELECT_EQUAL_SUBTRACT_ZERO,
+        opposite_selects: case.rule == SELECT_OPPOSITE_CONDITION,
+        low_part_operations: case.rule == INSERT_LOW_OPERATION,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -2593,6 +2700,127 @@ fn a_rewritten_value_cites_what_it_consumed_and_names_its_rule() {
     assert_eq!(after.insns[0].fate, Fate::Lowered);
 }
 
+/// Every relation of two floating-point numbers, by the four ways they can
+/// compare: the negated one holds in exactly the others.
+#[test]
+fn a_negated_float_relation_holds_where_the_relation_does_not() {
+    use crate::decompile::hir::FloatPred::{self, *};
+    // Less than, equal, greater than, unordered.
+    let holds = |pred: FloatPred| match pred {
+        Olt => [true, false, false, false],
+        Oeq => [false, true, false, false],
+        Ogt => [false, false, true, false],
+        Uno => [false, false, false, true],
+        Ole => [true, true, false, false],
+        Oge => [false, true, true, false],
+        Ult => [true, false, false, true],
+        Ugt => [false, false, true, true],
+        Ord => [true, true, true, false],
+        Ule => [true, true, false, true],
+        Uge => [false, true, true, true],
+        Une => [true, false, true, true],
+    };
+    for pred in [Oeq, Olt, Ole, Ogt, Oge, Ord, Une, Ult, Ule, Ugt, Uge, Uno] {
+        assert_eq!(
+            holds(pred).map(|holds| !holds),
+            holds(pred.negated()),
+            "{pred:?}"
+        );
+        assert_eq!(pred.negated().negated(), pred);
+    }
+}
+
+/// `vmovle d4, d7; vmovgt d4, d5` after one comparison, and what the
+/// register held before: read under no condition. Another comparison, a
+/// relation that is not the exact opposite and a memory read in the arm
+/// that goes keep the select, and so do earlier profiles.
+#[test]
+fn a_register_written_under_opposite_conditions_is_not_read() {
+    use crate::decompile::hir::FloatPred;
+
+    let options = Options {
+        opposite_selects: true,
+        ..rules_only()
+    };
+    let build_under = |outer: FloatPred, inner: FloatPred, other_compare: bool, load: bool| {
+        let mut s = Sketch::new();
+        let memory = s.memory();
+        let (d4, d5, d7, address) = (s.int(64), s.int(64), s.int(64), s.int(32));
+        let (first, second) = (s.int(64), s.int(64));
+        let old = if load {
+            let read = Op::Load {
+                mem: memory,
+                addr: address,
+            };
+            s.op(read, 64)
+        } else {
+            d4
+        };
+        let outer = Op::FloatCmp {
+            pred: outer,
+            compare: first,
+        };
+        let c = s.op(outer, 1);
+        let again = Op::FloatCmp {
+            pred: inner,
+            compare: if other_compare { second } else { first },
+        };
+        let again = s.op(again, 1);
+        let nested = Op::Select {
+            c: again,
+            t: d7,
+            f: old,
+        };
+        let f = s.op(nested, 64);
+        let root = s.op(Op::Select { c, t: d5, f }, 64);
+        (s.returning(root), d5, d7)
+    };
+    let build = |inner, other_compare, load| {
+        let (function, _, d7) = build_under(FloatPred::Ogt, inner, other_compare, load);
+        (function, d7)
+    };
+    let (function, d7) = build(FloatPred::Ule, false, false);
+    let name = |function: &Function, id: ValueId| match function.value(id).op {
+        Op::LiveIn(var) => var,
+        ref op => panic!("{op:?}"),
+    };
+    let wanted = name(&function, d7);
+    let pair = simplify_pattern_with_options(function.clone(), &options);
+    assert_eq!(pair.stats.fired(SELECT_OPPOSITE_CONDITION), 1);
+    let Op::Select { f, .. } = pair.after.value(returned(&pair.after, 0)).op else {
+        panic!("the outer select stays");
+    };
+    assert_eq!(name(&pair.after, f), wanted);
+    let before = simplify_pattern(function);
+    assert_eq!(before.stats.fired(SELECT_OPPOSITE_CONDITION), 0);
+    for (inner, other_compare, load) in [
+        // Less than or equal, but not where a NaN is compared.
+        (FloatPred::Ole, false, false),
+        (FloatPred::Ule, true, false),
+        (FloatPred::Ule, false, true),
+    ] {
+        let (function, _) = build(inner, other_compare, load);
+        let pair = simplify_pattern_with_options(function, &options);
+        assert_eq!(pair.stats.fired(SELECT_OPPOSITE_CONDITION), 0, "{inner:?}");
+    }
+    // `vmovgt d4, d7; vmovle d4, d5`: `a > b ? d7 : d5`.
+    let (function, d5, d7) = build_under(FloatPred::Ule, FloatPred::Ogt, false, false);
+    let wanted = (name(&function, d7), name(&function, d5));
+    let pair = simplify_pattern_with_options(function, &options);
+    assert_eq!(pair.stats.fired(SELECT_OPPOSITE_CONDITION), 1);
+    let Op::Select { c, t, f } = pair.after.value(returned(&pair.after, 0)).op else {
+        panic!("one select stays");
+    };
+    assert!(matches!(
+        pair.after.value(c).op,
+        Op::FloatCmp {
+            pred: FloatPred::Ogt,
+            ..
+        }
+    ));
+    assert_eq!((name(&pair.after, t), name(&pair.after, f)), wanted);
+}
+
 #[test]
 fn float_compare_conditions_become_relations_on_the_compare() {
     use crate::decompile::hir::{FloatPred, IntrinsicDef};
@@ -2842,6 +3070,7 @@ fn compare_exchange_and_bit_test_flags_become_comparisons() {
                     destination: memory(based("rcx", 0), bits),
                     source: read("rdx"),
                     bits,
+                    ia32: false,
                 },
                 branch(0x20, Some(code)),
             ],

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fs::File,
     io::{Read, Seek},
     path::Path,
@@ -9,11 +9,16 @@ use std::{
 
 use crate::image::input::ImageInput;
 
+mod import_index;
+
+pub(crate) use import_index::{
+    PARTIAL_IMPORTS_WARNING_PREFIX, PeImportIndex, UNREAD_IMPORT_WARNING_PREFIX,
+    exceeds_earlier_bounds,
+};
+
 pub const MAX_PAGE: usize = 256;
 const MAX_NAME: usize = 1024;
 const MAX_IMPORT_ENTRIES: usize = 262_144;
-const MAX_IMPORT_INDEX_SLOTS: usize = 8192;
-const MAX_IMPORT_INDEX_WORK: usize = 32_768;
 const MAX_EXPORT_NAMES: usize = 262_144;
 const MAX_EXPORT_SCAN: usize = 16_384;
 
@@ -36,8 +41,6 @@ pub struct PeString {
     pub text: String,
     pub file_offset: u64,
 }
-
-pub(crate) type PeImportIndex = BTreeMap<u64, PeImportTarget>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -921,7 +924,7 @@ mod delay_tests {
     /// `Layout::Loaded`. `read_import_index`, which analysis calls, reads
     /// `Layout::Declared`.
     fn loaded_import_index(path: &Path) -> Result<Option<PeImportIndex>> {
-        read_import_index_of_width(File::open(path)?.into(), 8, Layout::Loaded)
+        import_index::read(File::open(path)?.into(), 8, Layout::Loaded)
     }
 
     /// The fixture with a second section of 0x100 virtual bytes at `rva`,
@@ -1104,13 +1107,13 @@ mod delay_tests {
             let index =
                 read_import_index(File::open(path)?.into())?.context("missing import index")?;
             assert_eq!(index.len(), 3);
-            let normal = &index[&0x1_0000_1188];
+            let normal = index.get(&0x1_0000_1188).unwrap();
             assert_eq!(normal.table, PeImportTable::Ordinary);
             assert_eq!(normal.descriptor_file_offset, 0x340);
             assert_eq!(normal.lookup_file_offset, 0x370);
             assert_eq!(normal.iat_file_offset, 0x388);
             assert_eq!(normal.name.as_ref().unwrap().text, "Named");
-            let delay = &index[&0x1_0000_10a8];
+            let delay = index.get(&0x1_0000_10a8).unwrap();
             assert_eq!(delay.table, PeImportTable::DelayLoad);
             assert_eq!(delay.ordinal, Some(7));
             assert_eq!(delay.name, None);
@@ -1136,7 +1139,8 @@ mod delay_tests {
             pages(&bytes, suffix, |path| {
                 let index = loaded_import_index(path)?.context("missing import index")?;
                 assert_eq!(index.len(), 3);
-                assert_eq!(index[&0x1_0000_1188].descriptor_file_offset, 0x340);
+                let row = index.get(&0x1_0000_1188).unwrap();
+                assert_eq!(row.descriptor_file_offset, 0x340);
                 let page = read_imports(path, 0, 256)?;
                 assert_eq!(page.records.len(), 1);
                 assert_eq!(
@@ -1274,23 +1278,34 @@ pub fn read_imports(path: &Path, offset: usize, limit: usize) -> Result<PeImport
 }
 
 /// Identify on-disk import slots in preferred-address coordinates on PE32+.
-/// Neither table may be incomplete, since either could claim the same slot.
+/// An index that lacks slots says so ([`PeImportIndex::incomplete`]).
 pub(crate) fn read_import_index(file: ImageInput) -> Result<Option<PeImportIndex>> {
-    read_import_index_of_width(file, 8, Layout::Declared)
+    import_index::read(file, 8, Layout::Declared)
 }
 
 /// The same index for a PE32 image (4-byte slots), for the 32-bit x86 call
 /// evidence of `crate::x86_32_abi`. The image's shared index stays PE32+
 /// only, so every earlier profile reads PE32 images as it did.
 pub(crate) fn read_pe32_import_index(file: ImageInput) -> Result<Option<PeImportIndex>> {
-    read_import_index_of_width(file, 4, Layout::Declared)
+    import_index::read(file, 4, Layout::Declared)
 }
 
 /// The `GuardCFCheckFunctionPointer` slot of a PE32 image's load
-/// configuration (`IMAGE_LOAD_CONFIG_DIRECTORY32`, the virtual address at
-/// offset 72), when the directory is long enough to hold it.
+/// configuration.
 pub(crate) fn read_pe32_guard_check_slot(file: ImageInput) -> Result<Option<u64>> {
-    const FIELD: usize = 72;
+    read_pe32_load_config_address(file, 72)
+}
+
+/// The `SecurityCookie` of a PE32 image's load configuration: the address of
+/// the word MSVC's `__security_check_cookie` compares with.
+pub(crate) fn read_pe32_security_cookie(file: ImageInput) -> Result<Option<u64>> {
+    read_pe32_load_config_address(file, 60)
+}
+
+/// The virtual address at offset `field` of a PE32 image's load configuration
+/// (`IMAGE_LOAD_CONFIG_DIRECTORY32`), when the directory is long enough to
+/// hold it and it is not 0.
+fn read_pe32_load_config_address(file: ImageInput, field: u64) -> Result<Option<u64>> {
     let Some(mut pe) = Pe::parse(file, Layout::Declared)? else {
         return Ok(None);
     };
@@ -1300,13 +1315,12 @@ pub(crate) fn read_pe32_guard_check_slot(file: ImageInput) -> Result<Option<u64>
     }
     let start = pe.map(directory.rva, 4)?;
     let declared = u64::from(dword(&pe.read::<4>(start)?, 0)).min(u64::from(directory.size));
-    if declared < FIELD as u64 + 4 {
+    if declared < field + 4 {
         return Ok(None);
     }
-    let start = pe.map(directory.rva, FIELD as u64 + 4)?;
-    let fields = pe.read::<{ FIELD + 4 }>(start)?;
-    let slot = dword(&fields, FIELD);
-    Ok((slot != 0).then_some(u64::from(slot)))
+    let start = pe.map(directory.rva, field + 4)?;
+    let address = dword(&pe.read::<4>(start + field)?, 0);
+    Ok((address != 0).then_some(u64::from(address)))
 }
 
 /// What a PE32 image's base relocation directory says about its 32-bit
@@ -1392,100 +1406,6 @@ pub(crate) fn read_pe32_base_relocations(
     out.slots.sort_unstable();
     out.slots.dedup();
     Ok(Some(out))
-}
-
-fn read_import_index_of_width(
-    file: ImageInput,
-    thunk_size: u32,
-    layout: Layout,
-) -> Result<Option<PeImportIndex>> {
-    let Some(mut pe) = Pe::parse(file, layout)? else {
-        return Ok(None);
-    };
-    if pe.thunk_size != thunk_size || !(pe.directories[1].present() || pe.directories[13].present())
-    {
-        return Ok(None);
-    }
-    let mut index = PeImportIndex::new();
-    let mut ordinary = PeImportPage::new(0, MAX_IMPORT_INDEX_SLOTS);
-    scan_ordinary_import_rows(&mut pe, &mut ordinary, MAX_IMPORT_INDEX_WORK, true)
-        .context("reading PE ordinary import index")?;
-    require_complete_import_index(&ordinary, "ordinary")?;
-    for row in ordinary.records {
-        insert_import_target(
-            &mut index,
-            PeImportTarget {
-                slot_address: import_slot_address(pe.image_base, row.iat_rva)?,
-                iat_file_offset: row.iat_file_offset,
-                descriptor_file_offset: row.descriptor_file_offset,
-                lookup_file_offset: row.lookup_file_offset,
-                library: row.library,
-                name: row.name,
-                ordinal: row.ordinal,
-                table: PeImportTable::Ordinary,
-            },
-            u64::from(thunk_size),
-        )?;
-    }
-
-    let mut delay = PeDelayImportPage::new(0, MAX_IMPORT_INDEX_SLOTS - index.len());
-    scan_delay_import_rows(&mut pe, &mut delay, MAX_IMPORT_INDEX_WORK)
-        .context("reading PE delay import index")?;
-    require_complete_import_index(&delay, "delay")?;
-    for row in delay.records {
-        insert_import_target(
-            &mut index,
-            PeImportTarget {
-                slot_address: import_slot_address(pe.image_base, row.iat_rva)?,
-                iat_file_offset: row.iat_file_offset,
-                descriptor_file_offset: row.descriptor_file_offset,
-                lookup_file_offset: row.lookup_file_offset,
-                library: row.library,
-                name: row.name,
-                ordinal: row.ordinal,
-                table: PeImportTable::DelayLoad,
-            },
-            u64::from(thunk_size),
-        )?;
-    }
-    Ok((!index.is_empty()).then_some(index))
-}
-
-fn require_complete_import_index<T>(page: &PePage<T>, table: &str) -> Result<()> {
-    ensure!(
-        page.status == "complete" && page.next_offset.is_none(),
-        "incomplete PE {table} import index: {}",
-        page.diagnostic
-            .as_deref()
-            .unwrap_or("import slot limit reached")
-    );
-    Ok(())
-}
-
-fn import_slot_address(image_base: u64, rva: u32) -> Result<u64> {
-    image_base
-        .checked_add(u64::from(rva))
-        .context("PE import slot address overflow")
-}
-
-fn insert_import_target(
-    index: &mut PeImportIndex,
-    target: PeImportTarget,
-    width: u64,
-) -> Result<()> {
-    let address = target.slot_address;
-    let end = address
-        .checked_add(width)
-        .context("PE import slot extent overflow")?;
-    ensure!(
-        index
-            .range(..end)
-            .next_back()
-            .is_none_or(|(&previous, _)| previous + width <= address),
-        "duplicate or overlapping PE import slots at preferred address 0x{address:x}"
-    );
-    index.insert(address, target);
-    Ok(())
 }
 
 fn scan_imports(pe: &mut Pe, page: &mut PeImportPage) -> Result<()> {

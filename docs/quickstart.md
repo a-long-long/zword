@@ -6,9 +6,9 @@ The walkthrough uses an existing, small native executable you are authorized to 
 
 ## Desktop preview
 
-`zword-gui` starts the matching `zword-mcp` 0.2.4 server for you. You can skip the manual server setup below.
+`zword-gui` starts the matching `zword-mcp` 0.2.5 server for you. You can skip the manual server setup below.
 
-- **Windows.** Get the separate desktop preview from the 0.2.4 release. Keep `zword-gui.exe` and `zword-mcp.exe` together and open `zword-gui.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+- **Windows.** Get the separate desktop preview from the 0.2.5 release. Keep `zword-gui.exe` and `zword-mcp.exe` together and open `zword-gui.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 - **macOS and Linux.** [Build the GUI and server from source](install.md#desktop-preview) in the same directory, then run `./gui/target/release/zword-gui` from the source root.
 
 1. Choose **Open a binary…** or drag your sample onto the window. Zword stages a private copy of the file for analysis.
@@ -26,7 +26,7 @@ For public releases, the signed build attestation also binds the archive to the 
 ### Windows PowerShell
 
 ```powershell
-$archive = 'zword-v0.2.4-x86_64-pc-windows-msvc.zip'
+$archive = 'zword-v0.2.5-x86_64-pc-windows-msvc.zip'
 $checksums = 'SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 $expected = @(Get-Content -LiteralPath $checksums -ErrorAction Stop | ForEach-Object {
     $digest, $file = $_ -split '  ', 2
@@ -49,7 +49,7 @@ Set-Location -LiteralPath $root -ErrorAction Stop
 ### Linux or macOS shell
 
 ```sh
-archive='zword-v0.2.4-x86_64-unknown-linux-gnu.tar.gz'
+archive='zword-v0.2.5-x86_64-unknown-linux-gnu.tar.gz'
 checksums='SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 expected=$(awk -v name="$archive" '$2 == name { print tolower($1) }' "$checksums") || exit 1
 if command -v sha256sum >/dev/null 2>&1; then

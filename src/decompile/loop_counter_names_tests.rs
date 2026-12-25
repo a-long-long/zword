@@ -12,11 +12,11 @@ use super::ssa_build::BuildOptions;
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph, InstructionRecord};
 use crate::ir::lift_function_for_schema;
 
-const ENTRY: u64 = 0x1000;
+pub(super) const ENTRY: u64 = 0x1000;
 const RET: &[u8] = &[0xc3];
 
 /// An image that names functions by address and no data.
-struct Image(Vec<(u64, &'static str)>);
+pub(super) struct Image(pub(super) Vec<(u64, &'static str)>);
 
 impl CalleeSource for Image {
     fn name(&self, address: u64) -> Option<String> {
@@ -64,7 +64,10 @@ fn graph(blocks: &[(&[&[u8]], Option<(u64, bool)>)]) -> FunctionGraph {
     graph_for("x86_64", blocks)
 }
 
-fn graph_for(architecture: &str, blocks: &[(&[&[u8]], Option<(u64, bool)>)]) -> FunctionGraph {
+pub(super) fn graph_for(
+    architecture: &str,
+    blocks: &[(&[&[u8]], Option<(u64, bool)>)],
+) -> FunctionGraph {
     let ret: &[u8] = if architecture == "aarch64" {
         &[0xc0, 0x03, 0x5f, 0xd6]
     } else {
@@ -124,7 +127,11 @@ fn graph_for(architecture: &str, blocks: &[(&[&[u8]], Option<(u64, bool)>)]) -> 
     graph
 }
 
-fn run_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile, image: &Image) -> Output {
+pub(super) fn run_with(
+    graph: &FunctionGraph,
+    dispatcher: &'static SemanticProfile,
+    image: &Image,
+) -> Output {
     let selected = profile::for_graph(dispatcher, graph);
     let options = BuildOptions {
         call_results: true,

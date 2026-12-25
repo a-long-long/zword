@@ -516,6 +516,40 @@ fn a_c_scope_target_is_a_continuation_too_and_other_images_are_not() {
     assert!(!has_continuations(&none));
 }
 
+/// Two proofs of catch funclets that throw again, of three funclets and of
+/// one: a line each, in front of the continuations, which stay as they are.
+#[test]
+fn catch_funclets_that_throw_again_are_counted_in_front_of_the_continuations() {
+    let mut graph = function(&MOV_EAX_1);
+    let before = run(&graph).text();
+    graph.warnings.extend([
+        format!("{HANDLER_PROVENANCE_PREFIX}FH4 catch funclet at 0x{FUNCLET:x} rethrows through _CxxThrowException with both arguments null and has no normal continuation (3 proved catch funclets)"),
+        format!("{HANDLER_PROVENANCE_PREFIX}FH4 catch funclet at 0x140003400 rethrows through a local CRT routine and KERNEL32!RaiseException with a noncontinuable C++ exception record and has no normal continuation (1 proved catch funclets)"),
+    ]);
+    let text = run(&graph).text();
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("// exception handler"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "// exception handlers: an exception raised in this function can enter one of 3 catch funclets, the first at 0x140003000, functions of their own, which throw it again and never come back here",
+            "// exception handler: an exception raised in this function can enter the catch funclet 0x140003400, a function of its own, which throws it again and never comes back here",
+        ]
+    );
+    let continuation = text.find("exception_continuation_").unwrap();
+    assert!(
+        text.rfind("// exception handler").unwrap() < continuation,
+        "{text}"
+    );
+    let rest: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("// exception handler"))
+        .collect();
+    assert_eq!(rest, before.lines().collect::<Vec<_>>());
+}
+
 /// The fixture with the call in its ordinary block replaced by a five-byte
 /// `nop dword [rax+rax]`.
 fn function_without_call(head: &[u8]) -> FunctionGraph {
@@ -558,7 +592,8 @@ fn a_continuation_with_a_call_selects_row_75_and_keeps_its_routine() {
         profile::base_profile_id(row_73.id),
         profile::PE_CATCH_CONTINUATION_PROFILE
     );
-    // The same twin offsets over the two rows.
+    // The same twin offsets over the two rows. Row 73 shows no XMM values.
+    assert!(!row_73.renders_xmm_values());
     assert_eq!(
         selected.id - row_73.id,
         profile::X86_GUARD_DISPATCH_PROFILE - profile::PE_CATCH_CONTINUATION_PROFILE

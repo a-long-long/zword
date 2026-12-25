@@ -16,7 +16,10 @@ use super::{
     builtin::{self, Platform},
     c::{self, Resolver},
     layout,
-    model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, Signature, Ty, TypeDef},
+    model::{
+        Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, NO_FUNCTION_TYPE, Passed, Signature, Ty,
+        TypeDef,
+    },
 };
 use crate::annotations::AnnotationSet;
 
@@ -397,6 +400,27 @@ pub fn cut(text: &str, max: usize) -> String {
     format!("{} /* cut */", &text[..end])
 }
 
+/// Set where a debug file lists the parameters of the code in another order
+/// than those of the declaration.
+pub const REORDERED: &str = "reordered";
+
+/// Set for a function without a result and parameters where the debug file
+/// describes types: it says that the function has none.
+pub const DESCRIBED: &str = "described";
+/// The `language` of a function of 32-bit ARM code whose unit does not say
+/// that it is C (or Rust, which has a value of its own).
+pub const NOT_C: &str = "not_c";
+/// The `language` of a function of a Go unit.
+pub const GO: &str = "go";
+
+/// The words for [`Passed`] in an entry.
+const PASSED: [(&str, Passed); 4] = [
+    ("reference", Passed::Reference),
+    ("value", Passed::Value),
+    ("vector", Passed::Vector),
+    ("unknown", Passed::Unknown),
+];
+
 /// The value of a struct, union, enum or typedef entry.
 pub fn def_to_json(
     def: &TypeDef,
@@ -431,6 +455,10 @@ pub fn def_to_json(
     if let Some(pack) = def.pack {
         value.insert("pack".into(), json!(pack));
     }
+    if let Some(passed) = def.passed {
+        let how = PASSED.iter().find(|(_, known)| *known == passed);
+        value.insert("passed".into(), json!(how.map(|(name, _)| name)));
+    }
     match def.kind {
         DefKind::Struct | DefKind::Union => {
             let fields: Vec<Value> = def
@@ -464,7 +492,10 @@ pub fn def_to_json(
     }
     if let Some(target) = &def.target {
         value.insert("type".into(), ty_to_json(target));
-        value.insert("c".into(), json!(c::render(target, "")));
+        value.insert(
+            "c".into(),
+            json!(c::render_for(target, "", abi.pointer_size)),
+        );
     }
     if let Some(file) = debug_file {
         value.insert("debug_file".into(), json!(file));
@@ -473,7 +504,10 @@ pub fn def_to_json(
     if source != DEBUG_INFO {
         value.insert(
             "decl".into(),
-            json!(cut(&c::render_def(def), MAX_DECL_BYTES)),
+            json!(cut(
+                &c::render_def_for(def, abi.pointer_size),
+                MAX_DECL_BYTES
+            )),
         );
     }
     Value::Object(value)
@@ -577,6 +611,10 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.size = value["size"].as_u64();
     def.align = value["align"].as_u64().and_then(|n| u32::try_from(n).ok());
     def.pack = value["pack"].as_u64().and_then(|n| u32::try_from(n).ok());
+    def.passed = PASSED
+        .iter()
+        .find(|(name, _)| value["passed"] == *name)
+        .map(|(_, passed)| *passed);
     for field in value["fields"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         def.fields.push(Field {
             name: member_name(field["name"].as_str().unwrap_or(""))?,
@@ -606,13 +644,24 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
 
 /// The value of a function signature entry.
 pub fn signature_to_json(name: Option<&str>, signature: &Signature, source: &str) -> Value {
+    signature_to_json_for(name, signature, source, 8)
+}
+
+/// [`signature_to_json`] for a program whose pointers have `pointer_size`
+/// bytes: its texts say `__ptr64` where one of 32-bit code has eight.
+pub fn signature_to_json_for(
+    name: Option<&str>,
+    signature: &Signature,
+    source: &str,
+    pointer_size: u32,
+) -> Value {
     let params: Vec<Value> = signature
         .params
         .iter()
         .map(|(name, ty)| {
             let mut row = json!({"name": name, "type": ty_to_json(ty)});
             if source != DEBUG_INFO {
-                row["c"] = json!(c::render(ty, ""));
+                row["c"] = json!(c::render_for(ty, "", pointer_size));
             }
             row
         })
@@ -624,7 +673,7 @@ pub fn signature_to_json(name: Option<&str>, signature: &Signature, source: &str
     });
     if source != DEBUG_INFO {
         value["decl"] = json!(cut(
-            &c::render_signature(name.unwrap_or("f"), signature),
+            &c::render_signature_for(name.unwrap_or("f"), signature, pointer_size),
             MAX_DECL_BYTES
         ));
     }
@@ -642,7 +691,8 @@ pub fn signature_to_json(name: Option<&str>, signature: &Signature, source: &str
 
 pub fn signature_from_json(value: &Value) -> Result<Signature, String> {
     let value = &*unpack(value);
-    if value["name_only"] == true {
+    // An import before 0.2.5 stored a prototype for a record without a type.
+    if value["name_only"] == true || value["return"]["unknown"] == NO_FUNCTION_TYPE {
         return Err("the entry names the function but states no prototype".to_owned());
     }
     let ret = ty_from_json(&value["return"])?;
@@ -729,6 +779,20 @@ pub fn config_value(abi: &Abi, platform: Platform, format: &str, architecture: &
         "format": format,
         "architecture": architecture,
     })
+}
+
+/// The field of [`CONFIG_KEY`] with `hard` or `soft`, where a 32-bit ARM file
+/// says how its functions take floating-point parameters. Earlier versions did
+/// not store it.
+pub const FLOAT_ABI: &str = "float_abi";
+
+/// Whether they have registers of their own, by [`FLOAT_ABI`].
+pub fn hard_float_of(set: &AnnotationSet) -> Option<bool> {
+    match set.get(CONFIG, CONFIG_KEY)?.value[FLOAT_ABI].as_str()? {
+        "hard" => Some(true),
+        "soft" => Some(false),
+        _ => None,
+    }
 }
 
 /// The ABI and platform recorded in a set.
@@ -894,7 +958,7 @@ pub fn layout_rows(def: &TypeDef, abi: &Abi, resolver: &dyn Resolver) -> Vec<Val
         .map(|field| {
             let mut row = json!({
                 "name": field.name,
-                "type": c::render(&field.ty, ""),
+                "type": c::render_for(&field.ty, "", abi.pointer_size),
                 "offset": field.offset,
             });
             if let Some((bit, width)) = field.bits {

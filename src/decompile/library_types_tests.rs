@@ -30,6 +30,8 @@ struct Library {
     /// What the texts of the image's own functions say of their
     /// signatures (the callee-types layer), by entry.
     bodies: Vec<(u64, BodySignature)>,
+    /// The callers of the function overwrite its result.
+    unread: bool,
 }
 
 impl Library {
@@ -42,6 +44,7 @@ impl Library {
             own: None,
             own_symbol: None,
             bodies: Vec::new(),
+            unread: false,
         }
     }
 
@@ -86,6 +89,13 @@ impl CalleeSource for Library {
         }
     }
 
+    fn unread_result(
+        &self,
+        address: u64,
+    ) -> Option<Arc<crate::decompile::return_uses::UnreadResult>> {
+        (self.unread && address == 0).then(|| Arc::new(unread_at(&[0x1000])))
+    }
+
     fn body_signature(
         &self,
         address: u64,
@@ -97,6 +107,23 @@ impl CalleeSource for Library {
             .iter()
             .find(|(entry, _)| *entry == address)
             .map(|(_, body)| Arc::new(body.clone()))
+    }
+}
+
+/// What says that the calls at these addresses are followed by a write of the
+/// result registers.
+fn unread_at(calls: &[u64]) -> crate::decompile::return_uses::UnreadResult {
+    crate::decompile::return_uses::UnreadResult {
+        calls: calls.to_vec(),
+        jumps: Vec::new(),
+        float_handed_on: false,
+        reached_calls: Default::default(),
+        vector: None,
+        handed_on: Vec::new(),
+        entered_above: false,
+        entered_from: None,
+        past_switch: false,
+        jumps_in_own_row: false,
     }
 }
 
@@ -1650,6 +1677,79 @@ fn a_callee_whose_text_is_void_leaves_no_result() {
     assert_eq!(returns.via, ["sub_7000"]);
 }
 
+/// `void operator delete(void *p) { HeapFree(heap, 0, p); }` ends in a jump to a
+/// function with a typed result. Where no caller reads it the text is `void`, and
+/// that decides for a caller that ends in a call of the function. A call with the
+/// return behind it leaves the return without a value, and nothing to type.
+#[test]
+fn a_void_text_decides_over_the_type_of_what_its_last_call_left() {
+    let mut source = Library::new("elf", "x86_64");
+    source.symbols = vec![(0x9000, "strlen", true)];
+    source.unread = true;
+    // `strlen(rdi);` with a result nobody reads, as `jmp strlen` and as
+    // `call strlen; ret`.
+    let signature = |jumps: bool, dispatcher| {
+        let mut callee = Program::new();
+        let mut side = side(source.format, source.architecture);
+        if jumps {
+            side.tail_jumps = vec![callee.next()];
+            callee.push(Effect::Branch {
+                target: ControlTarget::Direct { address: 0x9000 },
+                condition: None,
+            });
+        } else {
+            callee.direct_call(0x9000, CallConvention::SysvAmd64).ret();
+        }
+        let mut ir = callee.ir();
+        if jumps {
+            ir.blocks[0].successors = vec![0x9000];
+        }
+        let options = crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..Default::default()
+        };
+        let profile = profile::without_callee_types(dispatcher);
+        let output = pipeline::native(ir, Some(side), profile, &options, &source);
+        let text = output.decompilation.text();
+        assert!(text.contains("void sub_0("), "{text}");
+        let signature = crate::decompile::callee_reads::signature_of_output(
+            &output,
+            0x7000,
+            source.format,
+            source.architecture,
+        )
+        .expect("a signature");
+        let named = signature.params[0].as_ref().map(SharedType::spelling);
+        assert_eq!(named, Some("const char *"), "{text}");
+        signature
+    };
+    // The outputs of 0.2.4 say nothing of the result where the jump has a type
+    // for it.
+    for (jumps, dispatcher, returns) in [
+        (true, profile::before_outputs_025(), BodyReturn::Unknown),
+        (true, profile::current(), BodyReturn::Void),
+        (false, profile::before_outputs_025(), BodyReturn::Void),
+        (false, profile::current(), BodyReturn::Void),
+    ] {
+        let found = signature(jumps, dispatcher);
+        assert_eq!(
+            found.returns, returns,
+            "{jumps} {:?}: {found:?}",
+            dispatcher.id
+        );
+    }
+    let quiet = signature(true, profile::current());
+    source.unread = false;
+    source.bodies = vec![(0x7000, quiet)];
+    let mut program = Program::new();
+    program.direct_call(0x7000, CallConvention::SysvAmd64).ret();
+    let text = decompile(&program.ir(), &source, profile::current())
+        .decompilation
+        .text();
+    assert!(text.contains("void sub_0("), "{text}");
+    assert!(!text.contains("return sub_7000("), "{text}");
+}
+
 // The wrapper-pointer layer (`PassSet::WRAPPER_STRUCT_POINTERS`), over
 // callee types.
 
@@ -1870,12 +1970,8 @@ fn a_frame_buffer_given_to_stat_reads_no_field_through_its_address() {
 fn the_unread_return_evidence_matches_the_emitted_form() {
     let mut typing = Typing::default();
     typing.unread_by_callers(Some(crate::decompile::return_uses::UnreadResult {
-        calls: vec![0x1000, 0x1010],
         jumps: vec![0x1004],
-        float_handed_on: false,
-        reached_calls: Default::default(),
-        vector: None,
-        handed_on: Vec::new(),
+        ..unread_at(&[0x1000, 0x1010])
     }));
     let returns = typing.unread_return().expect("the dropped result");
     assert_eq!(returns.ty, "void");

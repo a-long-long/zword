@@ -406,7 +406,11 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let prior = pipeline::Context::for_profile(profile::before_ssa_provenance());
     let verified = pipeline::run_with(&saved_x12, &prior, &Imports);
     assert!(!verified.profile.has_ssa_provenance());
-    assert_eq!(current_output.profile, verified.profile);
+    // Bit 60 stands over the graph's profile whichever layers lie below it.
+    assert_eq!(
+        *current_output.profile,
+        profile::with_outputs_025(verified.profile)
+    );
     let earlier = pipeline::run_with(&saved_x12, &prior, &NoCallees);
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     let previous = pipeline::run_with(
@@ -425,7 +429,16 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         earlier.profile,
         profile::with_aarch64_call_arguments(released)
     );
-    profile::assert_status_layer(earlier.profile, unverified.profile);
+    let before = pipeline::run_with(
+        &saved_x12,
+        &pipeline::Context::for_profile(profile::before_outputs_025()),
+        &NoCallees,
+    );
+    assert_eq!(
+        *unverified.profile,
+        profile::with_outputs_025(before.profile)
+    );
+    profile::assert_status_layer(earlier.profile, before.profile);
     assert_eq!(
         unverified.decompilation.text(),
         previous.decompilation.text()
