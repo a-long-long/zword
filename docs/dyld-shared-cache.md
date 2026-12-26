@@ -19,7 +19,9 @@ Other x1 header and slide layouts are `unsupported`. Missing or rejected
 companions, unresolved TPRO ranges and unknown mapping flags leave the
 cache summary `partial`. The image inventory lives in the main file and
 can still be paged. Selecting an x1 image for a sweep uses v147, the v117
-profile with x1 decoding and semantic profile bit 63.
+profile with x1 decoding and semantic profile bit 63. Since 0.2.6 a new
+sweep of any image of a cache reads and shows its functions by the rules
+`decompile` uses ([architecture](architecture.md#plans-that-share-the-rules-of-one-function-commands)).
 
 When the main x1 header declares a TPRO table, full cache `info` reports
 `tpro_mappings`. The reader checks up to 64 regions. Each row gives the

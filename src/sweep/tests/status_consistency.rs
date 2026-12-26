@@ -21,7 +21,7 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         (X64, MACHO_SLICE_SWEEP_PROFILE),
     ] {
         let old = before_ssa_provenance(cpu.newest_key(name));
-        let fresh = cpu.rendering_key(name);
+        let fresh = cpu.own_rendering_key(name);
         let mut expected = old.clone();
         expected.semantic_profile |= STATUS;
         let status = before_individual_frame_declarations(cpu.newest_key(name));
@@ -144,7 +144,7 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
             before_itanium_names(input.clone()),
             before_ssa_provenance(input)
         );
-        assert_eq!(cpu.rendering_key(name).semantic_profile & STATUS, 0);
+        assert_eq!(cpu.own_rendering_key(name).semantic_profile & STATUS, 0);
     }
     Ok(())
 }

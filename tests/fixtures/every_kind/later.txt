@@ -1,0 +1,147 @@
+=== rv64.elf 0x11246
+--- sweep, Partial
+// assumes: riscv_lp64 at 1 call with inferred arguments
+uint64_t guarded(uint64_t a0) {
+    if ((int64_t)a0 >= 0) return (int32_t)((uint32_t)a0 + (uint32_t)(a0 << 1));
+    stop(a0) /* arguments inferred */;
+    __function_end(); /* the call does not return here, or control continues outside this function */
+}
+--- alone, Partial
+// assumes: riscv_lp64 at 1 call with inferred arguments
+uint64_t guarded(uint64_t a0) {
+    if ((int64_t)a0 < 0) {
+        stop(a0) /* arguments inferred */;
+        __function_end(); /* the call does not return here, or control continues outside this function */
+    }
+    return (int32_t)((uint32_t)a0 + (uint32_t)(a0 << 1));
+}
+=== ppc32.elf 0x1001021c
+--- sweep, Complete
+// assumes: ppc32_sysv at 1 call with inferred arguments; saves of ppc32_r1, ppc32_lr not shown
+uint32_t guarded(uint32_t ppc32_r3) {
+    if ((int32_t)ppc32_r3 >= 0) return ppc32_r3 * 3;
+    stop(ppc32_r3) /* arguments inferred */;
+    __no_fallthrough(); /* inferred after call */
+}
+--- alone, Complete
+// assumes: ppc32_sysv at 1 call with inferred arguments; saves of ppc32_r1, ppc32_lr not shown
+uint32_t guarded(uint32_t ppc32_r3) {
+    if ((int32_t)ppc32_r3 < 0) {
+        stop(ppc32_r3) /* arguments inferred */;
+        __no_fallthrough(); /* inferred after call */
+    }
+    return ppc32_r3 * 3;
+}
+=== ppc64.elf 0x10010364
+--- sweep, Partial
+// assumes: ppc64_elfv1 at 1 call with inferred arguments; saves of ppc_r1, ppc_lr not shown
+uint64_t guarded(uint64_t ppc_r3) {
+    if ((int64_t)(uint64_t)(int32_t)(uint32_t)ppc_r3 >= 0) return (int32_t)(uint32_t)(ppc_r3 * 3);
+    sub_100306b0(/* unknown arguments */);
+    __function_end(); /* the call does not return here, or control continues outside this function */
+}
+--- alone, Partial
+// assumes: ppc64_elfv1 at 1 call with inferred arguments; saves of ppc_r1, ppc_lr not shown
+uint64_t guarded(uint64_t ppc_r3) {
+    if ((int64_t)(uint64_t)(int32_t)(uint32_t)ppc_r3 < 0) {
+        sub_100306b0(/* unknown arguments */);
+        __function_end(); /* the call does not return here, or control continues outside this function */
+    }
+    return (int32_t)(uint32_t)(ppc_r3 * 3);
+}
+=== ppc64le.elf 0x100103d0
+--- sweep, Complete
+// assumes: ppc64_elfv2 at 1 call with inferred arguments; saves of ppc_r1, ppc_lr not shown
+uint64_t guarded(uint64_t ppc_r3) {
+    if ((int64_t)(uint64_t)(int32_t)(uint32_t)ppc_r3 >= 0) return (int32_t)(uint32_t)(ppc_r3 + ((uint32_t)ppc_r3 << 1));
+    stop(ppc_r3) /* arguments inferred */;
+    __no_fallthrough(); /* inferred after call */
+}
+--- alone, Complete
+// assumes: ppc64_elfv2 at 1 call with inferred arguments; saves of ppc_r1, ppc_lr not shown
+uint64_t guarded(uint64_t ppc_r3) {
+    if ((int64_t)(uint64_t)(int32_t)(uint32_t)ppc_r3 < 0) {
+        stop(ppc_r3) /* arguments inferred */;
+        __no_fallthrough(); /* inferred after call */
+    }
+    return (int32_t)(uint32_t)(ppc_r3 + ((uint32_t)ppc_r3 << 1));
+}
+=== mix.xbe 0x11120
+--- sweep, Partial
+uint64_t sub_11120() {
+    uint128_t v2;
+    uint32_t v1 = *(uint32_t*)(esp + 4);
+    if (v1 == 0) {
+        v2 = 0;
+        *(uint64_t*)(esp - 0xc) = v2;
+        __opaque("instruction or operand form is not modeled for 32-bit x86: fld qword ptr [esp]");
+        return v1;
+    }
+    v2 = 0;
+    do {
+        uint128_t v3 = __x86_float_bits64_widen__xmm1(mxcsr=mxcsr, xmm1=(uint128_t)*(uint32_t*)(v1 + 8), src=(uint32_t)*(uint32_t*)(v1 + 8));
+        v2 = __x86_float_bits64_add__xmm0(mxcsr=mxcsr, xmm0=v2, src=(uint64_t)v3);
+        v1 = *(uint32_t*)v1;
+    } while (v1 != 0);
+    *(uint64_t*)(esp - 0xc) = v2;
+    __opaque("instruction or operand form is not modeled for 32-bit x86: fld qword ptr [esp]");
+    return v1;
+}
+--- alone, Partial
+uint64_t sub_11120() {
+    uint128_t v2;
+    uint32_t v1 = *(uint32_t*)(esp + 4);
+    if (v1 == 0) {
+        v2 = 0;
+    } else {
+        v2 = 0;
+        do {
+            uint128_t v3 = __x86_float_bits64_widen__xmm1(mxcsr=mxcsr, xmm1=(uint128_t)*(uint32_t*)(v1 + 8), src=(uint32_t)*(uint32_t*)(v1 + 8));
+            v2 = __x86_float_bits64_add__xmm0(mxcsr=mxcsr, xmm0=v2, src=(uint64_t)v3);
+            v1 = *(uint32_t*)v1;
+        } while (v1 != 0);
+    }
+    *(uint64_t*)(esp - 0xc) = v2;
+    __opaque("instruction or operand form is not modeled for 32-bit x86: fld qword ptr [esp]");
+    return v1;
+}
+=== mix.xbe 0x11170
+--- sweep, Partial
+uint64_t sub_11170() {
+    uint32_t v1 = *(uint32_t*)(esp + 4);
+    if ((int32_t)v1 >= 0) return v1 + v1 * 2;
+    *(uint32_t*)(esp - 0xc) = v1;
+    sub_11150(/* unknown arguments */); /* opaque memory: 32-bit call stack and ABI effects are not modeled */
+    __no_fallthrough(); /* inferred after call */
+}
+--- alone, Partial
+uint64_t sub_11170() {
+    uint32_t v1 = *(uint32_t*)(esp + 4);
+    if ((int32_t)v1 < 0) {
+        *(uint32_t*)(esp - 0xc) = v1;
+        sub_11150(/* unknown arguments */); /* opaque memory: 32-bit call stack and ABI effects are not modeled */
+        __no_fallthrough(); /* inferred after call */
+    }
+    return v1 + v1 * 2;
+}
+=== wiiu.elf 0x20001c4
+--- sweep, Partial
+// assumes: ppc32_sysv at 2 calls with inferred arguments; saves of ppc32_r1, ppc32_lr not shown; the result is what the call through a pointer left in r3; a floating-point result in f1 would not be shown, and not every caller was followed
+uint32_t allocate(/*?*/ uint32_t ppc32_r3, /*?*/ uint32_t ppc32_r4, /*?*/ uint32_t ppc32_r5, /*?*/ uint32_t ppc32_r6, /*?*/ uint32_t ppc32_r7, /*?*/ uint32_t ppc32_r8) {
+    uint32_t v1 = *(uint32_t*)0x10000308;
+    uint32_t v2 = ((uint32_t (*)())(v1 & 0xfffffffc))(/*?*/ ppc32_r3, /*?*/ ppc32_r4, /*?*/ ppc32_r5, /*?*/ ppc32_r6, /*?*/ ppc32_r7, /*?*/ ppc32_r8, /*?*/ v1) /* arguments inferred */;
+    if (v2 != 0) return v2;
+    OSFatal("out of memory" /* 0x1000000c */) /* arguments inferred */;
+    __function_end(); /* the call does not return here, or control continues outside this function */
+}
+--- alone, Partial
+// assumes: ppc32_sysv at 2 calls with inferred arguments; saves of ppc32_r1, ppc32_lr not shown; the result is what the call through a pointer left in r3; a floating-point result in f1 would not be shown, and not every caller was followed
+uint32_t allocate(/*?*/ uint32_t ppc32_r3, /*?*/ uint32_t ppc32_r4, /*?*/ uint32_t ppc32_r5, /*?*/ uint32_t ppc32_r6, /*?*/ uint32_t ppc32_r7, /*?*/ uint32_t ppc32_r8) {
+    uint32_t v1 = *(uint32_t*)0x10000308;
+    uint32_t v2 = ((uint32_t (*)())(v1 & 0xfffffffc))(/*?*/ ppc32_r3, /*?*/ ppc32_r4, /*?*/ ppc32_r5, /*?*/ ppc32_r6, /*?*/ ppc32_r7, /*?*/ ppc32_r8, /*?*/ v1) /* arguments inferred */;
+    if (v2 == 0) {
+        OSFatal("out of memory" /* 0x1000000c */) /* arguments inferred */;
+        __function_end(); /* the call does not return here, or control continues outside this function */
+    }
+    return v2;
+}

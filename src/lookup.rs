@@ -1194,9 +1194,10 @@ fn decompile_at_keeping_with_entry_sync(
                 &image,
                 address,
                 limits,
-                analysis::AnalysisProfile::Current,
+                crate::rules::current().graph,
                 inferred_arm_mode,
             )?;
+            store::note_stack_failure(binary_id, &image);
             drop(image);
             let (saved, decompiled, cached, output) = publish_graph_and_decompilation(
                 root,
@@ -1275,7 +1276,7 @@ fn publish_graph_and_decompilation(
         root,
         binary_id,
         &graph,
-        analysis::AnalysisProfile::Current,
+        crate::rules::current().graph,
         uniform_index_mode,
     )?;
     let graph_id = staged.artifact_id().to_owned();

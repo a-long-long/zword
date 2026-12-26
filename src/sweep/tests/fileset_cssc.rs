@@ -79,15 +79,10 @@ fn cssc_windows_distinguish_parent_and_sibling_without_changing_metadata() -> Re
         };
         assert_eq!(fs::read(&view.path)?, expected);
         if !mixed {
-            let key = before_itanium_names(newest_key(profile(
-                MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
-            )));
+            let key = SnapshotCpu::Other.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
             let limits = DiscoveryLimits::default();
             let plan = prepare_sweep(root, &view.binary_id, limits)?;
-            assert_eq!(
-                plan.sweep_id,
-                profile_id_for(limits, &with_outputs_025(key))?
-            );
+            assert_eq!(plan.sweep_id, profile_id_for(limits, &key)?);
             let alias = crate::native_view::publish(root, &descriptor(b"ZWFSV002", id, 0))?;
             assert!(open(root, &alias).is_err());
         }
@@ -152,6 +147,7 @@ fn read_pins(
     sweep: &str,
     pc: u64,
     extended: bool,
+    lifted: LiftStatus,
 ) -> Result<(String, String, Vec<String>)> {
     let done = run_sweep_slice(root, id, sweep, 16)?;
     assert_eq!(done.failed + done.pending + done.unsupported, 0);
@@ -197,7 +193,7 @@ fn read_pins(
         assert_eq!(graph.instruction_count, 1);
         assert_eq!(instructions[0].flow, "opaque");
         assert!(instructions[0].successors.is_empty());
-        assert_eq!(ir.blocks[0].instructions[0].status, LiftStatus::Opaque);
+        assert_eq!(ir.blocks[0].instructions[0].status, lifted);
     }
     let text = read_decompilation_page(root, id, pc, &text_id, 0, 128)?;
     assert_eq!(text.artifact.graph_artifact_id, graph_id);
@@ -227,10 +223,8 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
                 ImageSource::resolve_in_store(root, &legacy.path).map(SweepPlanImage::Stored)
             })?;
         let earlier = prepare_sweep(root, old, limits)?;
-        assert_eq!(
-            earlier.sweep_id,
-            profile_id_for(limits, &with_outputs_025(before_itanium_names(base)))?
-        );
+        let shared = SnapshotCpu::Other.rendering_key(&base.name);
+        assert_eq!(earlier.sweep_id, profile_id_for(limits, &shared)?);
         let latest = prepare_sweep(root, new, limits)?;
         let (_, manifest) = open_plan(root, new, &latest.sweep_id)?;
         let key = manifest.profile.context("new fileset key")?;
@@ -241,7 +235,7 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
                 .unwrap()
                 .ends_with("+image-sweep-v200")
         );
-        assert_eq!(key, fileset_x1_ldg_key());
+        assert_eq!(key, SnapshotCpu::FilesetX1.rendering_key(&key.name));
         assert!(semantic_profile_of(Some(&key)).has_arm64e_x1());
         assert_ne!(latest.sweep_id, earlier.sweep_id);
         let detached = |id: &str| {
@@ -250,8 +244,8 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
         assert_eq!(detached(old)?.sweep_id, earlier.sweep_id);
         assert_eq!(detached(new)?.sweep_id, latest.sweep_id);
 
-        let read_old = || read_pins(root, old, &old_plan.sweep_id, pc, false);
-        let read_new = || read_pins(root, new, &latest.sweep_id, pc, true);
+        let read_old = || read_pins(root, old, &old_plan.sweep_id, pc, false, LiftStatus::Opaque);
+        let read_new = || read_pins(root, new, &latest.sweep_id, pc, true, LiftStatus::Exact);
         let (before, after) = if new_first {
             let current = read_new()?;
             (read_old()?, current)
@@ -260,8 +254,12 @@ fn cssc_sweeps_keep_the_released_view_and_pins_in_either_order() -> Result<()> {
         };
         assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
-        let prior = read_pins(root, old, &earlier.sweep_id, pc, false)?;
-        assert_eq!(prior.0, before.0);
+        // Reading the word as `umax` belongs to the request of one-function
+        // commands. The graph of this view still ends at it.
+        let exact = LiftStatus::Exact;
+        let prior = read_pins(root, old, &earlier.sweep_id, pc, false, exact)?;
+        // Another analyzer: the graph is not the released one.
+        assert_ne!(prior.0, before.0);
         assert_eq!(read_old()?, before);
         assert_eq!(read_new()?, after);
     }

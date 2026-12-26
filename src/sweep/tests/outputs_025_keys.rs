@@ -214,7 +214,7 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
         assert!(plain == expected, "{at}");
         // With the bit, as new plans have it.
         for cpu in outputs_025_cpus(&name) {
-            let fresh = analysis(cpu.rendering_key(&name))?;
+            let fresh = analysis(cpu.own_rendering_key(&name))?;
             // Of the plans under the v70 name only those of ELF i386 images
             // read `Current`: the one CPU whose keys have bit 104.
             let i386 = name == SWEEP_PROFILE && *cpu == SnapshotCpu::I386;
@@ -226,7 +226,7 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
             };
             let released = cpu.outputs_025_rendering_key(&name);
             let marked = takes_outputs_026(&released);
-            assert_eq!(marked, cpu.rendering_key(&name) != released, "{at}");
+            assert_eq!(marked, cpu.own_rendering_key(&name) != released, "{at}");
             assert!(
                 analysis(released)? == at_025,
                 "{at} {cpu:?}: a plan of 0.2.5 moves with `Current`"
@@ -243,6 +243,10 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
                 let without = analysis(cpu.prior_rendering_key(&name))?;
                 assert!(without == prior, "{at} moves without bit 60");
             }
+        }
+        // New plans that share the rules of one-function commands.
+        for cpu in common_rules_cpus(&name) {
+            assert!(analysis(cpu.rendering_key(&name))? == AnalysisProfile::Current);
         }
     }
     assert!(undecided.is_empty(), "not declared: {undecided:?}");
@@ -382,19 +386,29 @@ pub(super) fn swept(fixture: &Fixture, id: &str, address: u64) -> Result<(String
 
 /// A sweep whose own analyzer is an earlier one shows the same code at a
 /// landing pad as one function decompiled alone. An Orbis image plans v74:
-/// the graphs of its functions do not settle calls over the call graph, and
-/// its landing pads have always been read with `Current`.
+/// until 0.2.6 the graphs of its functions did not settle calls over the call
+/// graph, but its landing pads have always been read with `Current`.
 #[test]
 fn an_orbis_sweep_and_one_function_alone_show_the_same_code_at_a_landing_pad() -> Result<()> {
     use crate::onecall::{DecompileOptions, Session, Subject, answered, decompile};
     const GUARDED: u64 = 0x40_1000;
     let bytes = orbis_with_a_cycle_behind_a_pad();
     let fixture = Fixture::build_with_bytes(&bytes);
-    let plan = fixture.prepare();
-    let (_, manifest) = open_sweep(&fixture.root, &fixture.binary_id, &plan.sweep_id)?;
+    let new = fixture.prepare();
+    let (_, manifest) = open_sweep(&fixture.root, &fixture.binary_id, &new.sweep_id)?;
     let key = manifest.profile.context("no key")?;
     assert_eq!(key, SnapshotCpu::X64.rendering_key(ORBIS_SWEEP_PROFILE));
+    let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
+    let key = SnapshotCpu::X64.own_rendering_key(ORBIS_SWEEP_PROFILE);
     assert!(made_with_outputs_025(Some(&key)));
+    let plan = prepare_sweep_profile(
+        &fixture.root,
+        &fixture.binary_id,
+        DiscoveryLimits::default(),
+        key,
+        Some(&snapshot),
+        || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+    )?;
     let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &plan.sweep_id)?;
     assert!(runner.context.analysis_profile == AnalysisProfile::PreXbeKernelImports);
     drop(runner);

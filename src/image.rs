@@ -3075,13 +3075,25 @@ impl Image {
             .collect()
     }
 
-    /// Stub targets and their corroborated slots from one verified capture.
+    /// [`Self::macho_stack_failure_slots`] of one verified capture. The key of
+    /// a sweep is chosen by it, and so the evidence and the functions come from
+    /// the same immutable bytes.
     pub(crate) fn macho_early_stack_failure_slots(&self) -> &BTreeMap<u64, u64> {
+        static NONE: BTreeMap<u64, u64> = BTreeMap::new();
+        if self.has_owned_snapshot() {
+            self.macho_stack_failure_slots()
+        } else {
+            &NONE
+        }
+    }
+
+    /// Stub targets of `___stack_chk_fail` and their corroborated slots in a
+    /// thin Intel Mac executable with chained fixups.
+    pub(crate) fn macho_stack_failure_slots(&self) -> &BTreeMap<u64, u64> {
         self.function_evidence
             .macho_early_stack_failure_slots
             .get_or_init(|| {
-                if !self.has_owned_snapshot()
-                    || self.info.format != "macho"
+                if self.info.format != "macho"
                     || self.info.architecture != "x86_64"
                     || self.macho_preview_chained_executable() != Some(true)
                 {
@@ -3113,6 +3125,54 @@ impl Image {
                     .into_iter()
                     .collect()
             })
+    }
+
+    /// Whether the header and the load commands of a stored file leave it open
+    /// that [`Self::macho_stack_failure_slots`] finds something. An error is one
+    /// of reading: a file too short for them has none.
+    pub(crate) fn admits_macho_stack_failure(file: &mut File) -> std::io::Result<bool> {
+        use macho::*;
+        const HEADER_BYTES: usize = size_of::<MachHeader64<object::LittleEndian>>();
+        let endian = object::LittleEndian;
+        let mut read = |bytes: &mut [u8]| match file.read_exact(bytes) {
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            read => read.map(|()| true),
+        };
+        let mut bytes = vec![0; HEADER_BYTES];
+        if !read(&mut bytes)? || bytes[..4] != MH_MAGIC_64.to_le_bytes() {
+            return Ok(false);
+        }
+        let Ok(header) = MachHeader64::<object::LittleEndian>::parse(bytes.as_slice(), 0) else {
+            return Ok(false);
+        };
+        let commands = header.sizeofcmds(endian);
+        if header.cputype(endian) != CPU_TYPE_X86_64
+            || header.filetype(endian) != MH_EXECUTE
+            || commands > 64 * 1024
+        {
+            return Ok(false);
+        }
+        bytes.resize(HEADER_BYTES + commands as usize, 0);
+        if !read(&mut bytes[HEADER_BYTES..])? {
+            return Ok(false);
+        }
+        Ok(
+            MachHeader64::<object::LittleEndian>::parse(bytes.as_slice(), 0)
+                .and_then(|header| header.load_commands(endian, bytes.as_slice(), 0))
+                .is_ok_and(|mut commands| {
+                    std::iter::from_fn(|| commands.next().ok().flatten())
+                        .any(|command| command.cmd() == LC_DYLD_CHAINED_FIXUPS)
+                }),
+        )
+    }
+
+    /// Whether [`Self::macho_stack_failure_slots`] of a stored file finds
+    /// something. An error is a file that could not be opened as an image.
+    pub(crate) fn proves_macho_stack_failure(file: &File) -> Result<bool> {
+        let mut file = file.try_clone()?;
+        file.seek(SeekFrom::Start(0))?;
+        let image = Self::open_input(Path::new("input.bin"), file.into())?;
+        Ok(!image.macho_stack_failure_slots().is_empty())
     }
 
     fn checked_macho_stack_failure_stubs(&self, targets: &[u64]) -> Vec<(u64, u64)> {

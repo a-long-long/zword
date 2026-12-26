@@ -49,6 +49,7 @@ use crate::ir::{
     WIDE_INTEGER_IR_SCHEMA_VERSION, X86_CORE_IR_SCHEMA_VERSION,
 };
 use crate::native_view::ImageSource;
+use crate::rules::{self, Rules};
 use crate::store::{
     CapturedDraftSnapshot, Published, cached_graph_with_exact_limits, cached_graph_with_profile,
     function_dir, open_snapshot, stage_function_in_batch, stage_function_unflushed, sync_directory,
@@ -1835,10 +1836,14 @@ fn writable_kernel_key(key: &ProfileKey) -> bool {
     key == &expected || (takes_outputs_025(&expected) && *key == with_outputs_025(expected))
 }
 
-/// Only a V2 fileset plan requests bit 63 under the ordinary v117 name.
-/// Recompute its exact key even when the descriptor is no longer available.
+/// Only a V2 fileset plan requests bit 63 under the ordinary v117 name, but
+/// for the plans that share the request of one-function commands, which has it
+/// for the code that needs it. Recompute the exact key even when the descriptor
+/// is no longer available.
 fn valid_fileset_x1_key(key: &ProfileKey) -> bool {
-    if plans_fileset_x1(key) {
+    if common_rules(key).is_some() {
+        true
+    } else if plans_fileset_x1(key) {
         writable_kernel_key(key)
     } else {
         // Under the v117 name only a v198 or v200 plan may carry bit 63,
@@ -2451,6 +2456,68 @@ enum SnapshotCpu {
     FilesetX1,
     I386,
     X64,
+    /// 64-bit code with 32-bit pointers: x32, AArch64 ILP32 and arm64_32. The
+    /// keys of its earlier plans are those of `Other`.
+    Narrow,
+}
+
+/// The CPUs whose new plans of the profile `name` share the rules of
+/// one-function commands ([`crate::rules`]) from 0.2.6 on. The plans made
+/// before kept the text request of an earlier release under these names, and
+/// all but those of x86-64 Mach-O code its graphs as well. The name, the way
+/// functions are found and the limits stay what they were.
+fn common_rules_cpus(name: &str) -> &'static [SnapshotCpu] {
+    match name {
+        SWEEP_PROFILE => &[SnapshotCpu::Narrow],
+        // A thin Intel Mac executable with a stack protector, the x86-64 slice
+        // of a universal file, x86-64 images of a dyld cache or a kernel
+        // collection, and Orbis.
+        MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+        | MACHO_SLICE_SWEEP_PROFILE
+        | MACHO_VIEW_SWEEP_PROFILE
+        | ORBIS_SWEEP_PROFILE => &[SnapshotCpu::X64],
+        // Big-endian AArch64 ELF.
+        AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE => &[SnapshotCpu::Other],
+        // arm64 images of a dyld cache or a kernel collection, and a
+        // kernelcache split into segments for its extensions.
+        MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE => &[
+            SnapshotCpu::Other,
+            SnapshotCpu::FilesetStarts,
+            SnapshotCpu::FilesetX1,
+        ],
+        MACHO_ARM64E_X1_SWEEP_PROFILE => &[SnapshotCpu::Other],
+        MACHO_BRANCH_PROOFS_SWEEP_PROFILE => &[SnapshotCpu::SplitArm64],
+        _ => &[],
+    }
+}
+
+/// The plans of this name that share the rules of one-function commands: the
+/// rules, and the key. Those of the newest release come first.
+fn common_plans(name: &str) -> Vec<(Rules, ProfileKey)> {
+    rules::releases()
+        .into_iter()
+        .flat_map(|rules| {
+            common_rules_cpus(name)
+                .iter()
+                .map(move |cpu| (rules, cpu.common_key(name, rules)))
+        })
+        .collect()
+}
+
+/// The rules of a plan that shares those of one-function commands. The key has
+/// to be the one such a plan is made with. Under the same names there are plans
+/// from before 0.2.6, which keep theirs, and the request tells the two apart:
+/// before, only keys of x86-64 code had bit 89, and none of them bit 97.
+fn common_rules(key: &ProfileKey) -> Option<Rules> {
+    if !valid_definition_digest(key) {
+        return None;
+    }
+    common_plans(&key.name)
+        .into_iter()
+        .find_map(|(rules, mut plan)| {
+            plan.user_definitions.clone_from(&key.user_definitions);
+            (plan == *key).then_some(rules)
+        })
 }
 
 impl SnapshotCpu {
@@ -2466,6 +2533,32 @@ impl SnapshotCpu {
 
     /// The key of new plans.
     fn rendering_key(self, name: &str) -> ProfileKey {
+        if common_rules_cpus(name).contains(&self) {
+            self.common_key(name, rules::current())
+        } else {
+            self.own_rendering_key(name)
+        }
+    }
+
+    /// The key with the request that belongs to `rules` in place of its own.
+    fn common_key(self, name: &str, rules: Rules) -> ProfileKey {
+        let mut key = self.own_rendering_key(name);
+        // One-function commands show the tag reads of arm64e.x1 kernels as
+        // unknown. v200 asks for them, and goes on to do so.
+        let text = if self == Self::FilesetX1 {
+            semantic_profiles::with_aarch64_ldg(rules.text)
+        } else {
+            rules.text
+        };
+        key.semantic_profile = text.id;
+        key.ir_schema_version = text.ir_schema;
+        key.callee_sources = Some(callees::source_digest_for_profile(text.id).to_owned());
+        key
+    }
+
+    /// The key with the text request the name itself stands for, as every plan
+    /// had it before some took the common rules.
+    fn own_rendering_key(self, name: &str) -> ProfileKey {
         let key = self.outputs_025_rendering_key(name);
         if takes_outputs_026(&key) {
             with_outputs_026(key)
@@ -4400,7 +4493,7 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
         let cpus = outputs_025_cpus(&key.name).iter();
         cpus.map(move |&cpu| of(cpu, &name))
     };
-    let newest = keys(SnapshotCpu::rendering_key).filter(takes_outputs_026);
+    let newest = keys(SnapshotCpu::own_rendering_key).filter(takes_outputs_026);
     let outputs = keys(SnapshotCpu::outputs_025_rendering_key);
     let listed = fresh.is_none().then(|| listed_expression_keys(key));
     newest
@@ -5944,6 +6037,16 @@ fn prepare_sweep_without_snapshot(
             return detached_sweep_progress(root, binary_id, &id);
         }
     }
+    // The marked kernel plans, new ones first.
+    let kernels = [
+        MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        MACHO_BRANCH_PROOFS_SWEEP_PROFILE,
+    ];
+    for (_, key) in kernels.into_iter().flat_map(common_plans) {
+        if let Some(id) = detached_sweep_id(root, binary_id, limits, key, &definitions)? {
+            return detached_sweep_progress(root, binary_id, &id);
+        }
+    }
     for x1 in [
         fileset_x1_ldg_key(),
         prior_fileset_x1_ldg_key(),
@@ -6060,7 +6163,10 @@ fn detached_profile_id(
     base: ProfileKey,
     definitions: &crate::function_definitions::Definitions,
 ) -> Result<Option<String>> {
-    for key in detached_semantic_keys(base) {
+    // New plans of a kind that shares the common rules come before those that
+    // were made with a request of their own.
+    let common = common_plans(&base.name).into_iter().map(|(_, key)| key);
+    for key in common.chain(detached_semantic_keys(base)) {
         if let Some(id) = detached_sweep_id(root, binary_id, limits, key, definitions)? {
             return Ok(Some(id));
         }
@@ -6411,6 +6517,7 @@ fn dyld_profile(magic: &[u8; 16]) -> ViewProfile {
             SnapshotCpu::Other,
         ),
         Some("x86_64" | "x86_64h") => (MACHO_VIEW_SWEEP_PROFILE, SnapshotCpu::X64),
+        Some("arm64_32") => (SWEEP_PROFILE, SnapshotCpu::Narrow),
         _ => (SWEEP_PROFILE, SnapshotCpu::Other),
     }
 }
@@ -6611,7 +6718,7 @@ fn snapshot_sweep_profile_for_id(
     path: &Path,
     binary_id: &str,
 ) -> Result<(&'static str, bool, SnapshotCpu)> {
-    use object::macho::{CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC_64};
+    use object::macho::{CPU_TYPE_ARM64_32, CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64};
     let ordinary = |name| Ok((name, false, SnapshotCpu::Other));
     let x86 = |name| {
         let mode = if matches!(
@@ -6766,6 +6873,10 @@ fn snapshot_sweep_profile_for_id(
                 return ordinary(ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE);
             }
             (2, 2, 1, [0, 183]) => return ordinary(AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE),
+            // x32 and AArch64 ILP32.
+            (1, 1, 1, [62 | 183, 0]) | (1, 2, 1, [0, 183]) => {
+                return Ok((SWEEP_PROFILE, false, SnapshotCpu::Narrow));
+            }
             _ => {}
         }
         if header[4..7] == [2, 1, 1]
@@ -6813,6 +6924,10 @@ fn snapshot_sweep_profile_for_id(
             thin_intel_executable,
             SnapshotCpu::X64,
         )
+    } else if header[..4] == MH_MAGIC.to_le_bytes()
+        && header[4..8] == CPU_TYPE_ARM64_32.0.to_le_bytes()
+    {
+        (SWEEP_PROFILE, false, SnapshotCpu::Narrow)
     } else {
         (SWEEP_PROFILE, false, SnapshotCpu::Other)
     })
@@ -7675,6 +7790,9 @@ struct CandidateContext {
     /// The plan is one of an image whose loader binds the stub of
     /// `__stack_chk_fail` at start (v88).
     early_stack_failure: bool,
+    /// The profile the store names the plan's graphs by, where it is another
+    /// than the one they are made under.
+    stored_profile: AnalysisProfile,
     fileset_x1: bool,
     semantic_profile: &'static SemanticProfile,
     function_limits: Limits,
@@ -8229,6 +8347,7 @@ impl SweepRunner {
             None => !crate::store::large_pe_imports(root, &manifest.binary_id),
             Some(marker) => marker == LARGE_PE_IMPORTS,
         };
+        let common = manifest.profile.as_ref().and_then(common_rules);
         let writable = manifest.profile.as_ref() == Some(&ne_sweep_key(SnapshotCpu::Other))
             || manifest.profile.as_ref().is_some_and(writable_kernel_key)
             || manifest.profile.as_ref().is_some_and(|key| {
@@ -8378,6 +8497,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(LEGACY_V14_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(LEGACY_V13_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(LEGACY_V12_SWEEP_PROFILE))
+            || common.is_some()
             || manifest.profile.as_ref().is_some_and(|key| {
                 is_sealed_profile(&key.name)
                     && (expression_keys(&profile(&key.name)).any(|candidate| candidate == *key)
@@ -8814,6 +8934,22 @@ impl SweepRunner {
             }
             profile => profile,
         };
+        // All of this is for plans with a request of their own. One that asks
+        // for the text of one-function commands reads their graphs.
+        let analysis_profile = common.map_or(analysis_profile, |rules| rules.graph);
+        let early_stack_failure =
+            manifest.profile_version.as_deref() == Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE);
+        // Every plan of v88 has the proof its graphs are named for, but one
+        // from before the name goes on as it began.
+        let stored_profile = match analysis_profile {
+            AnalysisProfile::Current if early_stack_failure && common.is_some() => {
+                AnalysisProfile::MachoStackFailure
+            }
+            AnalysisProfile::Current if early_stack_failure => {
+                AnalysisProfile::PreMachoStackFailure
+            }
+            profile => profile,
+        };
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
             && addresses.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -8840,8 +8976,8 @@ impl SweepRunner {
                 pe32: Arc::default(),
                 arm_modes: ArmModeCache::default(),
                 analysis_profile,
-                early_stack_failure: manifest.profile_version.as_deref()
-                    == Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE),
+                early_stack_failure,
+                stored_profile,
                 fileset_x1: manifest.profile.as_ref().is_some_and(plans_fileset_x1),
                 semantic_profile,
                 function_limits: summary.function_limits,
@@ -9932,6 +10068,7 @@ fn analyze_candidate(
 ) -> CandidateOutcome {
     let (root, binary_id) = (context.root.as_path(), context.binary_id.as_str());
     let (profile, semantic_profile) = (context.analysis_profile, context.semantic_profile);
+    let stored_profile = context.stored_profile;
     let (address, arm_mode) = candidate;
     // Callee signature reads under the current-signature-reads layer analyze
     // under this plan's analyzer, not the moving `Current`, so that a plan
@@ -10039,9 +10176,9 @@ fn analyze_candidate(
         } else if large_limits.is_some() {
             // Reuse the same graph ID whether the store is fresh or contains
             // a complete graph pinned to some other instruction limit.
-            cached_graph_with_exact_limits(root, binary_id, address, limits, profile)?
+            cached_graph_with_exact_limits(root, binary_id, address, limits, stored_profile)?
         } else {
-            cached_graph_with_profile(root, binary_id, address, limits, profile)?
+            cached_graph_with_profile(root, binary_id, address, limits, stored_profile)?
         };
         // What the limit checks of a fresh analysis read.
         let mut limit_use = None;
@@ -10070,8 +10207,13 @@ fn analyze_candidate(
                     } else {
                         Published::Files
                     };
-                    let (artifact_id, staged) =
-                        stage_function_in_batch(root, binary_id, &graph, profile, published)?;
+                    let (artifact_id, staged) = stage_function_in_batch(
+                        root,
+                        binary_id,
+                        &graph,
+                        stored_profile,
+                        published,
+                    )?;
                     reused |= staged.is_none();
                     packs.extend(staged);
                     // The graph commits with its batch even when the
@@ -10079,7 +10221,7 @@ fn analyze_candidate(
                     result.graph_artifact_id = Some(artifact_id.clone());
                     (graph, artifact_id, None)
                 } else {
-                    let staged = stage_function_unflushed(root, binary_id, &graph, profile)?;
+                    let staged = stage_function_unflushed(root, binary_id, &graph, stored_profile)?;
                     (graph, staged.artifact_id().to_owned(), Some(staged))
                 }
             }
@@ -11532,8 +11674,10 @@ pub(crate) mod pe32_fixture;
 #[cfg(test)]
 mod tests {
     mod dispatch_keys;
+    mod every_kind;
     mod explicit_returns_keys;
     mod fileset_x1;
+    mod in_pieces;
     mod macho_scalar;
     mod outputs_025_keys;
     mod outputs_026_keys;
@@ -13649,7 +13793,10 @@ user-definitions
         let latest = prepare_sweep(root, id, limits)?;
         let mut expected = with_outputs_025(legacy);
         expected.discovery = Some(MACHO_FILESET_STARTS_DISCOVERY.to_owned());
-        assert_eq!(profile_id_for(limits, &expected)?, latest.sweep_id);
+        let cpu = SnapshotCpu::FilesetStarts;
+        assert_eq!(expected, cpu.own_rendering_key(&expected.name));
+        let shared = cpu.rendering_key(&expected.name);
+        assert_eq!(profile_id_for(limits, &shared)?, latest.sweep_id);
         assert_ne!(old.sweep_id, latest.sweep_id);
         assert_eq!(latest.discovery_status, DiscoveryStatus::Partial);
         assert_eq!(latest.candidate_count, 6);
@@ -13678,10 +13825,10 @@ user-definitions
                 if seeded {
                     new_results.insert(entry.candidate.address, artifacts);
                 } else {
-                    // The new plan selects bit 60 for every graph: the same
-                    // graph, and an artifact of its own.
+                    // The new plan shares the rules of one-function commands:
+                    // its graph and its text are its own.
                     let (graph, decompilation) = &new_results[&entry.candidate.address];
-                    assert_eq!(*graph, artifacts.0);
+                    assert_ne!(*graph, artifacts.0);
                     assert_ne!(*decompilation, artifacts.1);
                 }
             }
@@ -13830,10 +13977,13 @@ user-definitions
         let legacy = before_itanium_names(newest_key(profile(
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         )));
+        let cpu = SnapshotCpu::Other;
         assert_eq!(
-            ordinary.sweep_id,
-            profile_id_for(limits, &with_outputs_025(legacy))?
+            with_outputs_025(legacy.clone()),
+            cpu.own_rendering_key(&legacy.name)
         );
+        let shared = cpu.rendering_key(&legacy.name);
+        assert_eq!(ordinary.sweep_id, profile_id_for(limits, &shared)?);
         Ok(())
     }
 
@@ -13859,7 +14009,10 @@ user-definitions
         assert!(MACHO_PRELINKED_DISCOVERY.ends_with("+image-sweep-v193"));
         let mut expected = with_outputs_025(legacy);
         expected.discovery = Some(MACHO_PRELINKED_DISCOVERY.to_owned());
-        assert_eq!(current.sweep_id, profile_id_for(limits, &expected)?);
+        let cpu = SnapshotCpu::SplitArm64;
+        assert_eq!(expected, cpu.own_rendering_key(&expected.name));
+        let shared = cpu.rendering_key(&expected.name);
+        assert_eq!(current.sweep_id, profile_id_for(limits, &shared)?);
         assert_ne!(current.sweep_id, old.sweep_id);
         assert_eq!(current.decoded_bytes, 8, "{current:?}");
         assert_eq!(current.unexplored_bytes, 0);
@@ -13947,12 +14100,12 @@ user-definitions
             })?;
         assert_eq!(detached.sweep_id, *id);
         let mut key = open_plan(root, binary, id)?.1.profile.unwrap();
-        assert!(writable_kernel_key(&key));
+        assert!(common_rules(&key).is_some());
         key.ir_schema_version ^= 1;
-        assert!(!writable_kernel_key(&key));
+        assert!(common_rules(&key).is_none());
         key.ir_schema_version ^= 1;
         key.user_definitions = Some("invalid".into());
-        assert!(!writable_kernel_key(&key));
+        assert!(common_rules(&key).is_none());
 
         // A change to the current definitions cannot disable the old pin.
         edit(true)?;
@@ -15793,7 +15946,7 @@ user-definitions
         assert_eq!(detached()?.sweep_id, old.sweep_id);
         let fresh = prepare_sweep(root, id, limits)?;
         assert_ne!(fresh.sweep_id, old.sweep_id);
-        let key = current_rendering(SnapshotCpu::X64.newest_key(MACHO_SLICE_SWEEP_PROFILE));
+        let key = SnapshotCpu::X64.rendering_key(MACHO_SLICE_SWEEP_PROFILE);
         assert_eq!(
             key.discovery.as_deref(),
             Some(MACHO_METADATA_STARTS_DISCOVERY)
@@ -15801,8 +15954,6 @@ user-definitions
         assert_eq!(fresh.sweep_id, profile_id_for(limits, &key)?);
         let semantic = semantic_profile_of(Some(&key));
         assert!(semantic.has_x64_call_evidence() && semantic.has_scalar_floats());
-        assert_eq!(key.semantic_profile & ((1 << 116) | (1 << 117)), 0);
-        assert!(!semantic.has_arm64e_x1());
         assert_eq!(detached()?.sweep_id, fresh.sweep_id);
         let read = |sweep_id: &str| -> Result<_> {
             let result = run_sweep_slice(root, id, sweep_id, 8)?;
@@ -15859,13 +16010,14 @@ user-definitions
         let armv7 = current_rendering(cpu.newest_key(name));
         assert_eq!(armv7.semantic_profile & (7 << 116), 0);
         assert!(detached_semantic_keys(profile(name)).any(|key| key == armv7));
-        for magic in [
-            b"dyld_v1arm64_32\0",
-            b"dyld_v1arm64ex2\0",
-            b"dyld_v2   arm64\0",
-        ] {
+        for magic in [b"dyld_v1arm64ex2\0", b"dyld_v2   arm64\0"] {
             assert_eq!(dyld_profile(magic), (SWEEP_PROFILE, SnapshotCpu::Other));
         }
+        // The cache reader opens no image of arm64_32 code yet, so there is no
+        // plan of one to compare in `every_kind`: only its key is checked.
+        let watch = (SWEEP_PROFILE, SnapshotCpu::Narrow);
+        assert_eq!(dyld_profile(b"dyld_v1arm64_32\0"), watch);
+        assert!(common_rules(&watch.1.rendering_key(watch.0)).is_some());
     }
 
     /// v162 and v163 are v160 and v161 under their own names, with graphs
@@ -18208,7 +18360,7 @@ user-definitions
             (XBE_SWEEP_PROFILE, SnapshotCpu::I386),
             (ARM32_ELF_CORE_SWEEP_PROFILE, SnapshotCpu::Other),
         ] {
-            let key = cpu.rendering_key(name);
+            let key = cpu.own_rendering_key(name);
             assert_eq!(key, current_rendering(cpu.newest_key(name)));
             assert_eq!(key.semantic_profile & (1 << 104), 0);
             if name != SWEEP_PROFILE {

@@ -19,6 +19,7 @@ use crate::analysis::{
 };
 use crate::android_jni::{self, BindingEvidence, BindingInput, BindingStatus};
 use crate::batch_pack::{self, PackSource};
+use crate::image::Image;
 use crate::io_stats::{self, Op};
 use crate::semantic_pack;
 
@@ -298,6 +299,18 @@ const OUTPUTS_025_ANALYZER: &str =
 const OUTPUTS_026_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-outputs-026-v1");
 
+/// `AnalysisProfile::Current` for a thin Intel Mac executable whose loader data
+/// proves where `___stack_chk_fail` is bound (`Image::macho_stack_failure_slots`).
+/// Every graph of such a program ends a path at the call as soon as it meets
+/// it. Before 0.2.6 was released, the graphs of one-function commands went on
+/// behind it, and could lose a `switch`, under the name above. Those are not
+/// read any more. What is kept beside a graph is found by the graph's digest,
+/// which the name is part of.
+const MACHO_STACK_FAILURE_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-outputs-026-stack-failure-v1"
+);
+
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
 // the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
 // (`analysis::noreturn_closure_applies`) together when renumbering. ----
@@ -360,13 +373,94 @@ const PE_ANY_SIZE_DIRECTORY_ANALYZER: &str = concat!(
 /// The row count comes from the headers of the binary's snapshot in this
 /// store, which is what the analyzer reads it from. A binary this store
 /// holds no snapshot of keeps its profile.
+///
+/// `Current` is two analyzers for Mach-O x86-64 in the same way
+/// ([`MACHO_STACK_FAILURE_ANALYZER`]).
 fn resolved_profile(root: &Path, binary_id: &str, profile: AnalysisProfile) -> AnalysisProfile {
-    if matches!(profile, AnalysisProfile::PrePeTolerantDirectory)
-        && large_pe_x64_exception_directory(root, binary_id)
+    match profile {
+        AnalysisProfile::PrePeTolerantDirectory
+            if large_pe_x64_exception_directory(root, binary_id) =>
+        {
+            AnalysisProfile::PeAnySizeDirectory
+        }
+        AnalysisProfile::Current if proves_stack_failure(root, binary_id) => {
+            AnalysisProfile::MachoStackFailure
+        }
+        profile => profile,
+    }
+}
+
+/// What is known of the loader data of a stored binary: whether it proves where
+/// `___stack_chk_fail` is bound.
+#[derive(Clone, Copy, PartialEq)]
+enum StackFailure {
+    Proven,
+    /// The load commands admit a proof, and nobody has looked for it yet.
+    Admitted,
+    No,
+}
+
+type KnownStackFailures = std::collections::HashMap<String, StackFailure>;
+static KNOWN_STACK_FAILURES: std::sync::Mutex<Option<KnownStackFailures>> =
+    std::sync::Mutex::new(None);
+
+fn remember_stack_failure(binary_id: &str, found: StackFailure) {
+    const MAX_KNOWN: usize = 4096;
+    if let Ok(mut known) = KNOWN_STACK_FAILURES.lock() {
+        let known = known.get_or_insert_with(Default::default);
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(binary_id.to_owned(), found);
+    }
+}
+
+/// Remembered per process, as `large_pe_x64_exception_directory` is, once it was
+/// read. `None` for a binary this store holds no readable snapshot of.
+fn stack_failure(root: &Path, binary_id: &str) -> Option<StackFailure> {
+    if let Ok(known) = KNOWN_STACK_FAILURES.lock()
+        && let Some(found) = known.as_ref().and_then(|known| known.get(binary_id))
     {
-        AnalysisProfile::PeAnySizeDirectory
+        return Some(*found);
+    }
+    let admitted = read_stored_input(root, binary_id, Image::admits_macho_stack_failure)?;
+    let found = match admitted.ok()? {
+        true => StackFailure::Admitted,
+        false => StackFailure::No,
+    };
+    remember_stack_failure(binary_id, found);
+    Some(found)
+}
+
+fn proves_stack_failure(root: &Path, binary_id: &str) -> bool {
+    match stack_failure(root, binary_id) {
+        Some(StackFailure::Admitted) => {}
+        found => return found == Some(StackFailure::Proven),
+    }
+    let read = |file: &mut File| Image::proves_macho_stack_failure(file);
+    // A failed read is no answer: the next call asks again.
+    let Some(Ok(proven)) = read_stored_input(root, binary_id, read) else {
+        return false;
+    };
+    let found = if proven {
+        StackFailure::Proven
     } else {
-        profile
+        StackFailure::No
+    };
+    remember_stack_failure(binary_id, found);
+    proven
+}
+
+/// Remember what `image`, which the graphs of `binary_id` are read from, says of
+/// `___stack_chk_fail`: the store then opens the file no second time to name one.
+pub(crate) fn note_stack_failure(binary_id: &str, image: &Image) {
+    if image.info.format == "macho" && image.info.architecture == "x86_64" {
+        let found = if image.macho_stack_failure_slots().is_empty() {
+            StackFailure::No
+        } else {
+            StackFailure::Proven
+        };
+        remember_stack_failure(binary_id, found);
     }
 }
 
@@ -639,9 +733,22 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    let profile = match profile {
+        AnalysisProfile::MachoStackFailure if (format, architecture) == ("macho", "x86_64") => {
+            return MACHO_STACK_FAILURE_ANALYZER;
+        }
+        AnalysisProfile::MachoStackFailure | AnalysisProfile::PreMachoStackFailure => {
+            AnalysisProfile::Current
+        }
+        profile => profile,
+    };
     // Only `Current` itself has the graphs of 0.2.6; below it is that of 0.2.5.
+    // Mach-O arm64_32 code has the graphs it had, but until 0.2.6 those of its
+    // sweeps, which read landing pads and system calls by older rules, had the
+    // same name.
     if profile == AnalysisProfile::Current
-        && crate::analysis::takes_outputs_026(format, architecture)
+        && (crate::analysis::takes_outputs_026(format, architecture)
+            || (format, architecture) == ("macho", "aarch64_ilp32"))
     {
         return OUTPUTS_026_ANALYZER;
     }
@@ -4297,6 +4404,7 @@ fn current_manifest(
                     | RISCV_ANALYZER
                     | OUTPUTS_025_ANALYZER
                     | OUTPUTS_026_ANALYZER
+                    | MACHO_STACK_FAILURE_ANALYZER
                     | POWER_ANALYZER
                     | MIPS_ANALYZER
                     | SPARC_ANALYZER
@@ -4512,6 +4620,7 @@ fn best_function_dir_manifest(
         Some(AnalysisProfile::PreExtendedDispatch) => BOUNDED_DISPATCH_ANALYZER,
         Some(AnalysisProfile::PreMachoCleanup) => EXTENDED_DISPATCH_ANALYZER,
         Some(AnalysisProfile::MachoEarlyStackFailure) => MACHO_EARLY_STACK_FAILURE_ANALYZER,
+        Some(AnalysisProfile::MachoStackFailure) => MACHO_STACK_FAILURE_ANALYZER,
         Some(AnalysisProfile::PreAarch64CalleeWrites) => MACHO_ACTION_PAD_ANALYZER,
         Some(AnalysisProfile::PrePeFh4Rethrows) => PE_HANDLER_KIND_ANALYZER,
         Some(AnalysisProfile::I386Abi) => PE_I386_ABI_ANALYZER,
@@ -4553,6 +4662,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreAuthSlots
             | AnalysisProfile::PreBranchProofs
             | AnalysisProfile::PreDylinkerTables
+            | AnalysisProfile::PreMachoStackFailure
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v17"),
@@ -4772,23 +4882,51 @@ fn cached_graph(
     profile: AnalysisProfile,
     filter: GraphFilter,
 ) -> Result<Option<StoredGraph>> {
-    let profile = resolved_profile(root, binary_id, profile);
     let filter = GraphFilter {
         large_pe_imports: known_large_pe_imports(root, binary_id),
         ..filter
     };
+    Ok(
+        best_graph_under(root, binary_id, address, limits, profile, filter)?
+            .filter(|found| trust::admits(root, &found.artifact_id)),
+    )
+}
+
+/// The best saved graph that the analyzer `profile` stands for would make of
+/// this binary ([`resolved_profile`]).
+fn best_graph_under(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    filter: GraphFilter,
+) -> Result<Option<StoredGraph>> {
     let dir = function_dir(root, binary_id, address)?;
-    let alike = directory_alike(root, binary_id, profile);
-    Ok(best_manifest_with_limits(
-        &dir,
-        binary_id,
-        address,
-        Some(limits),
-        Some(profile),
-        filter,
-        alike,
-    )?
-    .filter(|found| trust::admits(root, &found.artifact_id)))
+    let find = |profile| {
+        let alike = directory_alike(root, binary_id, profile);
+        best_manifest_with_limits(
+            &dir,
+            binary_id,
+            address,
+            Some(limits),
+            Some(profile),
+            filter,
+            alike,
+        )
+    };
+    if profile != AnalysisProfile::Current {
+        return find(resolved_profile(root, binary_id, profile));
+    }
+    // Whether the binary proves its stack failure takes the whole file to say.
+    // A graph that is named for it settles that, and where there is no graph
+    // at all nobody needs to know.
+    if stack_failure(root, binary_id) != Some(StackFailure::No)
+        && let Some(found) = find(AnalysisProfile::MachoStackFailure)?
+    {
+        return Ok(Some(found));
+    }
+    Ok(find(profile)?.filter(|_| !proves_stack_failure(root, binary_id)))
 }
 
 /// Whether `address` has no directory of per-function files: the
@@ -4817,27 +4955,19 @@ pub(crate) fn cached_graph_with_exact_limits(
     limits: Limits,
     profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
-    let profile = resolved_profile(root, binary_id, profile);
-    let dir = function_dir(root, binary_id, address)?;
-    let alike = directory_alike(root, binary_id, profile);
     // Under the recompute policy a graph of a store this installation did
     // not produce is a miss unless this process computed it: the caller
     // analyses the input bytes again (see `trust`).
-    Ok(best_manifest_with_limits(
-        &dir,
-        binary_id,
-        address,
-        Some(limits),
-        Some(profile),
-        GraphFilter {
-            exact_limits: true,
-            arm_mode: None,
-            uniform_index_mode: false,
-            large_pe_imports: known_large_pe_imports(root, binary_id),
-        },
-        alike,
-    )?
-    .filter(|found| trust::admits(root, &found.artifact_id)))
+    let filter = GraphFilter {
+        exact_limits: true,
+        arm_mode: None,
+        uniform_index_mode: false,
+        large_pe_imports: known_large_pe_imports(root, binary_id),
+    };
+    Ok(
+        best_graph_under(root, binary_id, address, limits, profile, filter)?
+            .filter(|found| trust::admits(root, &found.artifact_id)),
+    )
 }
 
 fn saved_from_manifest(
@@ -6400,8 +6530,10 @@ mod derived {
                 // `Current` names a Mach-O x86-64 graph with the 0.2.6
                 // analyzer; that of a plan without semantic bit 89 keeps the
                 // name of 0.2.5 (`PreOutputs026`), and that of one without bit
-                // 60 the function-bounds name (`PreOutputs025`).
+                // 60 the function-bounds name (`PreOutputs025`). A program
+                // that proves its stack failure has the name for that.
                 OUTPUTS_026_ANALYZER => &[
+                    AnalysisProfile::MachoStackFailure,
                     AnalysisProfile::PreOutputs026,
                     AnalysisProfile::MachoEarlyStackFailure,
                     AnalysisProfile::PreOutputs025,
@@ -7858,6 +7990,10 @@ mod tests {
         let mut rows = Vec::new();
         for (profile, version) in [
             (AnalysisProfile::Current, OUTPUTS_026_ANALYZER),
+            (
+                AnalysisProfile::MachoStackFailure,
+                MACHO_STACK_FAILURE_ANALYZER,
+            ),
             (AnalysisProfile::PreOutputs026, OUTPUTS_025_ANALYZER),
             (
                 AnalysisProfile::MachoEarlyStackFailure,
@@ -8051,6 +8187,16 @@ mod tests {
                 "{at}"
             );
         }
+        // Mach-O arm64_32 graphs say what they said, but the earlier name is
+        // also that of graphs which sweeps made by older rules until 0.2.6.
+        let watch = |profile| name(profile, "macho", "aarch64_ilp32");
+        assert_eq!(watch(AnalysisProfile::Current), "outputs-026-v1");
+        assert_eq!(watch(AnalysisProfile::PreOutputs026), "v14");
+        assert_eq!(watch(AnalysisProfile::PreXbeKernelImports), "v14");
+        assert!(!crate::analysis::takes_outputs_026(
+            "macho",
+            "aarch64_ilp32"
+        ));
     }
 
     /// ARM32 ELF graphs under `Current` (sweep v134, one-function commands),

@@ -2597,6 +2597,13 @@ pub(crate) enum AnalysisProfile {
     /// Sweep v88 before 0.2.6, with a loader-verified Intel stack-failure edge
     /// cut.
     MachoEarlyStackFailure,
+    /// `Current` of a thin Intel Mac executable whose loader data proves where
+    /// `___stack_chk_fail` is bound. No function is analyzed under it: the store
+    /// names the graphs apart (`store::MACHO_STACK_FAILURE_ANALYZER`).
+    MachoStackFailure,
+    /// The same for a plan of sweep v88 from before that name, which goes on
+    /// under the name it began with.
+    PreMachoStackFailure,
     /// Mach-O graphs before nonstandard preserved-register call evidence.
     PreAarch64CalleeWrites,
     /// PE x64 by-kind graphs before proof of FH4 rethrowing catches.
@@ -2836,6 +2843,8 @@ impl AnalysisProfile {
                 | Self::PreGoPanicRecovery
                 | Self::PreXbeKernelImports
                 | Self::MachoEarlyStackFailure
+                | Self::MachoStackFailure
+                | Self::PreMachoStackFailure
                 | Self::PrePeFh4Rethrows
                 | Self::PrePeUnwindInCode
                 | Self::PreElfPltExports
@@ -2880,6 +2889,8 @@ impl AnalysisProfile {
             | Self::PreGoPanicRecovery
             | Self::PreXbeKernelImports
             | Self::MachoEarlyStackFailure
+            | Self::MachoStackFailure
+            | Self::PreMachoStackFailure
             | Self::PrePeFh4Rethrows
             | Self::PrePeUnwindInCode
             | Self::PreElfPltExports
@@ -3458,10 +3469,11 @@ fn analyze_function_for(
         push_reason(&mut graph.warnings, warning);
     }
     wiiu::annotate(image, &mut graph);
-    // The graphs of one-function requests only, which ask for `Current`: a
-    // sweep of such an image plans a key without the explicit-returns layer
-    // and asks for an earlier profile (`PreXbeKernelImports`, which
-    // analyzes it as `Current` does), so its graphs keep their bytes.
+    // The graphs of one-function requests, which ask for `Current`, and since
+    // 0.2.6 those of new sweeps of such an image, which share their rules. A
+    // sweep planned before asks for an earlier profile (`PreXbeKernelImports`,
+    // which analyzes it as `Current` does) and a key without the
+    // explicit-returns layer, so its graphs keep their bytes.
     // `PreOutputs025` and `PreOutputs026` are what `Current` was.
     if matches!(
         profile,
@@ -4332,9 +4344,13 @@ fn analyze_function_as(
         && image.info.format == "macho"
         && image.info.architecture == "x86_64"
     {
-        // The name of the import ends such a call too, after a traversal
-        // that went on behind it. The graph is the same.
-        Some(image.macho_early_stack_failure_slots()).filter(|slots| !slots.is_empty())
+        // The name of the import ends such a call too, but only after a
+        // traversal that went on behind it. A jump table is tried once, with
+        // its cases added. If one of them leads to such a call, what stands
+        // behind it can reach the jump again without the test of its index,
+        // and the table is refused for good. So one function alone asks for
+        // the evidence as well, though its image is no verified capture.
+        Some(image.macho_stack_failure_slots()).filter(|slots| !slots.is_empty())
     } else {
         None
     };

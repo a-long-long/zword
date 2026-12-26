@@ -229,6 +229,7 @@ mod riscv;
 mod riscv_ir;
 mod riscv_jump_table;
 pub mod rtkit;
+mod rules;
 pub mod secret;
 mod selector_trace;
 mod semantic_pack;

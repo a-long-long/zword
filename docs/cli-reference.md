@@ -269,6 +269,16 @@ In a full answer to a call that named a path, `input.imported` is `true` when th
 
 The first `sweep-export` of a binary writes the rows while the sweep runs. It cannot always do that to the end, for example when an earlier run stored part of the results, or when more rows are finished than it may keep back while one before them is still analyzed. It then writes the file from the store after the sweep. Standard error has a line for that, `{"event":"export_from_store","reason":"…","candidate_count":N}`, and about once a second a line `{"event":"export_progress","written":N,"candidate_count":N,"elapsed_ms":N}`. A later export of a finished sweep prints the progress lines as well. The rows are the same either way.
 
+A sweep reads the code and does not apply what is known of the types. `decompile` does: it loads the DWARF of an ELF file or the matching PDB of a PE file, adds what the C++ classes tell (`Class::slot_N`, resolved virtual calls) and parameter types from C++ names, and shows saved annotations. So the text of a function can differ between the two, and its status as well. To get the text of the sweep from `decompile`:
+
+| Option | What it leaves out |
+| --- | --- |
+| `--no-debug-info` | The DWARF of an ELF file and the PDB of a PE file, for a store into which neither was loaded yet. |
+| `--no-pdb` | The PDB only. |
+| `--no-types` | All saved types, also those loaded by an earlier `decompile`. |
+| `--no-classes` | What the C++ classes tell, and parameter types from C++ names. |
+| `--no-annotations` | Saved names and comments. |
+
 For AArch64 register-width evidence, read the pinned decompilation's `ir` document with `read-semantic-document` or the MCP tool `read_semantic_document`. Base64-decode each `data_base64` page, concatenate bytes in order using `next_offset`, then parse the JSON. For a simple local witness, look for an exact `write` to the register slice `{"root":"x0","low_bit":0,"bits":32}` with `zero_extend_upper:true` immediately before an exact `register_return` in the same block. The instruction records include the original addresses and bytes. That write clears X0 bits 63–32 at the observed return. A write to the 64-bit slice supplies no such witness by itself.
 
 To describe every recorded exit, check the reachability and completeness of the IR and look for a witness at each reachable return. A return reached without a witness, an unresolved exit, or a tail call keeps the function-wide claim open. The pinned `ssa` document separately reports the calling convention and return and tail-call counts. These facts describe machine behavior. The original source declaration, typedef, and signedness can remain unknown.

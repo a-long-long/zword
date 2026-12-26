@@ -27,7 +27,7 @@ fn plans_of_x86_64_code_carry_the_outputs_over_their_025_key() {
         let detached: Vec<_> = detached_semantic_keys(profile(name)).collect();
         for &cpu in outputs_025_cpus(name) {
             let at = format!("{name} {cpu:?}");
-            let fresh = cpu.rendering_key(name);
+            let fresh = cpu.own_rendering_key(name);
             let prior = cpu.outputs_025_rendering_key(name);
             assert!(made_with_outputs_025(Some(&prior)), "{at}");
             if cpu != SnapshotCpu::X64 {
@@ -77,6 +77,74 @@ fn plans_of_x86_64_code_carry_the_outputs_over_their_025_key() {
         let mut keys = detached_semantic_keys(profile(name));
         assert!(keys.all(|key| key.semantic_profile & BIT == 0), "{name}");
     }
+}
+
+/// Under nine names, new plans of some CPUs share the rules of one-function
+/// commands since 0.2.6. Their key differs from the one such a plan had before
+/// in nothing but the request, and no key of an earlier plan has that request:
+/// it alone tells the two apart.
+#[test]
+fn plans_that_share_the_rules_carry_the_request_of_one_function() -> Result<()> {
+    let now = rules::current().text;
+    let limits = DiscoveryLimits::default();
+    for name in [
+        SWEEP_PROFILE,
+        MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE,
+        MACHO_SLICE_SWEEP_PROFILE,
+        MACHO_VIEW_SWEEP_PROFILE,
+        ORBIS_SWEEP_PROFILE,
+        AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE,
+        MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        MACHO_ARM64E_X1_SWEEP_PROFILE,
+        MACHO_BRANCH_PROOFS_SWEEP_PROFILE,
+    ] {
+        let earlier: Vec<_> = expression_keys(&profile(name))
+            .chain(detached_semantic_keys(profile(name)))
+            .collect();
+        assert!(
+            earlier.iter().all(|key| common_rules(key).is_none()),
+            "{name}"
+        );
+        assert!(!common_rules_cpus(name).is_empty(), "{name}");
+        for &cpu in common_rules_cpus(name) {
+            let at = format!("{name} {cpu:?}");
+            // v200 asks for the tag reads of arm64e.x1 kernels as well.
+            let tags = if cpu == SnapshotCpu::FilesetX1 {
+                semantic_profiles::AARCH64_LDG_PROFILE_OFFSET
+            } else {
+                0
+            };
+            let (key, before) = (cpu.rendering_key(name), cpu.own_rendering_key(name));
+            assert_eq!(key.semantic_profile, now.id | tags, "{at}");
+            assert_ne!(before.semantic_profile, key.semantic_profile, "{at}");
+            assert_eq!(before.semantic_profile & tags, tags, "{at}");
+            assert!(common_rules(&before).is_none(), "{at}");
+            assert!(earlier.contains(&before) || writable_kernel_key(&before));
+            let rules = common_rules(&key).context("no rules")?;
+            assert!(rules.graph == AnalysisProfile::Current, "{at}");
+            assert!(valid_fileset_x1_key(&key) && valid_fileset_x1_key(&before));
+            assert_eq!(plan_limits(limits, &key), plan_limits(limits, &before));
+            assert_ne!(
+                profile_id_for(limits, &key)?,
+                profile_id_for(limits, &before)?
+            );
+            let mut other = key.clone();
+            other.semantic_profile ^= semantic_profiles::AARCH64_LDG_PROFILE_OFFSET;
+            assert!(common_rules(&other).is_none(), "{at}");
+            other = key.clone();
+            other.callee_sources.clone_from(&before.callee_sources);
+            assert!(common_rules(&other).is_none(), "{at}");
+            other.semantic_profile = before.semantic_profile;
+            other.ir_schema_version = before.ir_schema_version;
+            assert_eq!(other, before, "{at}");
+        }
+        for cpu in outputs_025_cpus(name) {
+            if !common_rules_cpus(name).contains(cpu) {
+                assert_eq!(cpu.rendering_key(name), cpu.own_rendering_key(name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `calls_dies` of `tests/fixtures/noreturn/mac-x64.cpp` calls a function

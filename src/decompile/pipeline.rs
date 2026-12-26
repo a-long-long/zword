@@ -1556,7 +1556,7 @@ pub(crate) fn current_profile_for_graph(
     binary_id: &str,
     graph: &FunctionGraph,
 ) -> &'static SemanticProfile {
-    let requested = profile::current();
+    let requested = crate::rules::current().text;
     if profile::has_macho_callee_candidates(graph) {
         let callees = super::callees::for_binary(root, binary_id, None);
         profile::for_graph_with_callees(requested, graph, callees.as_ref())
@@ -1573,7 +1573,7 @@ pub(crate) fn current_profile_for_pinned_graph(
     binary_id: &str,
     graph: &FunctionGraph,
 ) -> &'static SemanticProfile {
-    let requested = profile::current();
+    let requested = crate::rules::current().text;
     if profile::has_macho_callee_candidates(graph) {
         let callees = super::callees::for_profile(root, binary_id);
         profile::for_graph_with_callees(requested, graph, &callees)
