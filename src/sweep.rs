@@ -977,6 +977,7 @@ fn is_sealed_profile(name: &str) -> bool {
     matches!(
         name,
         SWEEP_PROFILE
+            | NE_WIDE_FORMS_SWEEP_PROFILE
             | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
             | COFF_X64_OBJECT_SWEEP_PROFILE
             | MACHO_X64_DISPATCH_SWEEP_PROFILE
@@ -1321,6 +1322,7 @@ impl Manifest {
             self.profile_version.as_deref(),
             Some(
                 SWEEP_PROFILE
+                    | NE_WIDE_FORMS_SWEEP_PROFILE
                     | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                     | COFF_X64_OBJECT_SWEEP_PROFILE
                     | MACHO_X64_DISPATCH_SWEEP_PROFILE
@@ -1586,6 +1588,32 @@ const MACHO_METADATA_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+ima
 /// under v136 keep its marker, their sweep ids and their candidates, and
 /// are still found (`metadata_starts_newest_key`).
 const MACHO_UNWIND_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v143");
+
+/// Sweep v215: new plans for a 16-bit NE module carry this name. The plan
+/// pins NE wider operand forms and named 386/x87 boundaries (semantic profile
+/// 95, IR schema 71) that the one-function commands read. Discovery keeps the
+/// v190 far-call marker and the v194 export seeds.
+const NE_WIDE_FORMS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+ne-wide-forms");
+
+/// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
+/// seeds the internal targets of relocated far pointers
+/// (`DiscoveryPolicy::ne_far_calls`) and the entry points the module exports
+/// (`DiscoveryPolicy::ne_exports`).
+const NE_FAR_CALL_DISCOVERY: &str = concat!(identity_version!(), "+ne-far-call-discovery");
+
+fn ne_sweep_key() -> ProfileKey {
+    let mut key = newest_key(profile(NE_WIDE_FORMS_SWEEP_PROFILE));
+    key.discovery = Some(NE_FAR_CALL_DISCOVERY.to_owned());
+    key
+}
+
+fn sweep_profile_key(name: &str, cpu: SnapshotCpu) -> ProfileKey {
+    if name == NE_WIDE_FORMS_SWEEP_PROFILE {
+        ne_sweep_key()
+    } else {
+        cpu.rendering_key(name)
+    }
+}
 
 /// A split ARM64 kernelcache takes all of v143's seeds and also the
 /// instruction sections declared by the embedded kexts. No analysis or
@@ -4938,6 +4966,7 @@ fn profile(name: &str) -> ProfileKey {
         ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_INDIRECT_SWEEP_PROFILE | GBA_SWEEP_PROFILE => {
             crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
         }
+        NE_WIDE_FORMS_SWEEP_PROFILE => crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -5151,6 +5180,7 @@ fn profile(name: &str) -> ProfileKey {
             semantic_profiles::profile(semantic_profiles::NATIVE_HIR_PROFILE)
                 .expect("historical native profile")
         }
+        NE_WIDE_FORMS_SWEEP_PROFILE => semantic_profiles::x86_16_wide_forms(),
         _ => semantic_profiles::legacy_for_ir(ir_schema_version),
     };
     ProfileKey {
@@ -5166,6 +5196,7 @@ fn profile(name: &str) -> ProfileKey {
         large_pe_x64_function_limits: matches!(
             name,
             SWEEP_PROFILE
+                | NE_WIDE_FORMS_SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                 | GBA_SWEEP_PROFILE
@@ -5907,7 +5938,7 @@ fn prepare_earlier_sweep_without_snapshot(
         root,
         binary_id,
         limits,
-        cpu.rendering_key(name),
+        sweep_profile_key(name, cpu),
         None,
         || resolved.map(SweepPlanImage::Stored),
     )
@@ -6313,6 +6344,11 @@ fn snapshot_sweep_profile_for_id(
         return x86(XBE_SWEEP_PROFILE);
     }
     if header.starts_with(b"MZ") {
+        // A 16-bit NE module leads with an MZ header too: the `NE`
+        // signature at the DOS `e_lfanew` names its own header.
+        if matches!(crate::ne::probe(&mut file), Ok(Some(_))) {
+            return ordinary(NE_WIDE_FORMS_SWEEP_PROFILE);
+        }
         return match snapshot_pe32_plus_machine(&mut file) {
             // Every x64 image plans v185, whatever its exception
             // directory (v139 before; v129 for one the readers of v124
@@ -6509,7 +6545,7 @@ fn verified_snapshot_sweep_profile(
     binary_id: &str,
 ) -> Result<(ProfileKey, Option<Box<Image>>)> {
     let (name, thin_intel_executable, cpu) = snapshot_sweep_profile_for_id(root, path, binary_id)?;
-    let ordinary = || cpu.rendering_key(name);
+    let ordinary = || sweep_profile_key(name, cpu);
     if cpu == SnapshotCpu::PossibleThumbElf
         && let Some(image) = thumb_calls_snapshot(path, binary_id)?
     {
@@ -6835,6 +6871,8 @@ fn prepare_sweep_plan<'a, T>(
                             | R5900_FLOAT_MEMORY_SWEEP_PROFILE
                             | R5900_QUADWORD_MEMORY_SWEEP_PROFILE
                     ),
+                    ne_exports: profile.name == NE_WIDE_FORMS_SWEEP_PROFILE,
+                    ne_far_calls: profile.name == NE_WIDE_FORMS_SWEEP_PROFILE,
                 },
             ),
             Err(error) if ordered || fileset_x1 => return Err(error),
@@ -7858,7 +7896,8 @@ impl SweepRunner {
             None => !crate::store::large_pe_imports(root, &manifest.binary_id),
             Some(marker) => marker == LARGE_PE_IMPORTS,
         };
-        let writable = manifest.profile.as_ref().is_some_and(writable_kernel_key)
+        let writable = manifest.profile.as_ref() == Some(&ne_sweep_key())
+            || manifest.profile.as_ref().is_some_and(writable_kernel_key)
             || manifest.profile.as_ref().is_some_and(|key| {
                 key.discovery.as_deref() == Some(ARM32_THUMB_CALLS_DISCOVERY)
                     && (*key == thumb_calls_key()

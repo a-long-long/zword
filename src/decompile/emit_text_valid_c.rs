@@ -341,18 +341,6 @@ impl Printer<'_> {
         if !self.valid_c {
             return false;
         }
-        let (Effect::X86Divide { ia32, .. } | Effect::X86WideMultiply { ia32, .. }) = *effect
-        else {
-            return false;
-        };
-        let (rax, rdx) = (X86Implicit::A.root(ia32), X86Implicit::D.root(ia32));
-        let Some(low) = self.input_of(reads, args, rax) else {
-            return false;
-        };
-        let is_low = result == rax;
-        if !is_low && result != rdx {
-            return false;
-        }
         let start = line.text.len();
         let tokens = line.tokens.len();
         let printed = match *effect {
@@ -360,12 +348,32 @@ impl Printer<'_> {
                 ref divisor,
                 bits: bits @ (32 | 64),
                 signed,
+                ref dividend_low,
+                ref dividend_high,
+                ia32,
                 ..
             } => {
-                let Some(high) = self.input_of(reads, args, rdx) else {
+                let Some(pair) = crate::ir::x86_divide_registers(
+                    bits,
+                    dividend_low.as_ref(),
+                    dividend_high.as_ref(),
+                    ia32,
+                ) else {
                     return false;
                 };
-                let operator = if is_low { " / " } else { " % " };
+                let Some(low) = self.input_of(reads, args, pair.low.root.as_str()) else {
+                    return false;
+                };
+                let Some(high) = self.input_of(reads, args, pair.high.root.as_str()) else {
+                    return false;
+                };
+                let operator = if result == pair.low.root.as_str() {
+                    " / "
+                } else if result == pair.high.root.as_str() {
+                    " % "
+                } else {
+                    return false;
+                };
                 if !self.extends_dividend(low, high, bits, signed) {
                     return false;
                 }
@@ -380,36 +388,53 @@ impl Printer<'_> {
                 ref multiplier,
                 bits,
                 signed,
+                ref accumulator,
+                ref product_high,
+                ia32,
                 ..
-            } => match (is_low, bits) {
-                // The low half: the product modulo 2^bits.
-                (true, 32 | 64) => {
-                    let _ = write!(line.text, "(uint{bits}_t)(");
-                    self.typed_low(line, low, bits, false);
-                    line.text.push_str(" * ");
-                    let printed = self.typed_source(line, id, multiplier, bits, false, reads, args);
-                    line.text.push(')');
-                    printed
+            } => {
+                let Some(pair) = crate::ir::x86_wide_multiply_registers(
+                    bits,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                    ia32,
+                ) else {
+                    return false;
+                };
+                let Some(low) = self.input_of(reads, args, pair.low.root.as_str()) else {
+                    return false;
+                };
+                match (result, bits) {
+                    // The low half: the product modulo 2^bits.
+                    (name, 32 | 64) if name == pair.low.root.as_str() => {
+                        let _ = write!(line.text, "(uint{bits}_t)(");
+                        self.typed_low(line, low, bits, false);
+                        line.text.push_str(" * ");
+                        let printed =
+                            self.typed_source(line, id, multiplier, bits, false, reads, args);
+                        line.text.push(')');
+                        printed
+                    }
+                    // The high half: the product in the next wider type,
+                    // shifted down by the width.
+                    (name, 32 | 64) if name == pair.high.root.as_str() => {
+                        let (wide, narrow) = match (bits, signed) {
+                            (64, false) => ("unsigned __int128", "uint64_t"),
+                            (64, true) => ("__int128", "int64_t"),
+                            (_, false) => ("uint64_t", "uint32_t"),
+                            (_, true) => ("int64_t", "int32_t"),
+                        };
+                        let _ = write!(line.text, "(uint{bits}_t)((({wide})({narrow})");
+                        self.operand(line, low, UNARY);
+                        let _ = write!(line.text, " * ({wide})");
+                        let printed =
+                            self.typed_source(line, id, multiplier, bits, signed, reads, args);
+                        let _ = write!(line.text, ") >> {bits})");
+                        printed
+                    }
+                    _ => return false,
                 }
-                // The high half: the product in the next wider type,
-                // shifted down by the width.
-                (false, 32 | 64) => {
-                    let (wide, narrow) = match (bits, signed) {
-                        (64, false) => ("unsigned __int128", "uint64_t"),
-                        (64, true) => ("__int128", "int64_t"),
-                        (_, false) => ("uint64_t", "uint32_t"),
-                        (_, true) => ("int64_t", "int32_t"),
-                    };
-                    let _ = write!(line.text, "(uint{bits}_t)((({wide})({narrow})");
-                    self.operand(line, low, UNARY);
-                    let _ = write!(line.text, " * ({wide})");
-                    let printed =
-                        self.typed_source(line, id, multiplier, bits, signed, reads, args);
-                    let _ = write!(line.text, ") >> {bits})");
-                    printed
-                }
-                _ => return false,
-            },
+            }
             _ => return false,
         };
         if !printed {

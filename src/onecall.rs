@@ -2462,6 +2462,7 @@ fn named_by(function: Option<&Function>, name: &Name<'_>) -> Vec<&'static str> {
     let mut tables: Vec<&'static str> = [
         (bit::SYMBOL, "symbol"),
         (bit::EXPORT, "pe_export"),
+        (bit::NE_ENTRY_TABLE, "ne_entry_table"),
         (bit::GO_RUNTIME, "go_runtime_function"),
         (bit::OBJC_METADATA, "objc_metadata"),
         (bit::SWIFT_METADATA, "swift_metadata"),

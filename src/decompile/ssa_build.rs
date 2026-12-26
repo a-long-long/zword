@@ -27,7 +27,7 @@ use crate::ir::{
     Value, X86_MEMORY_OPERAND, X86BitUpdate, X86Flag, X86Implicit, X86Repeat, X86StringOp,
     X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
 };
-use crate::ssa::Variable;
+use crate::ssa::{Variable, segment_base_root};
 
 use super::calls::ObjcArcRegister;
 use super::dom::{self, DomTree};
@@ -101,6 +101,10 @@ pub struct BuildOptions {
     /// loaded in the same way, and the result is stored to the same
     /// address. Without it the text shows no operand at all.
     pub x86_memory_operands: bool,
+    /// Intern `*_base` segment pseudo-registers under their
+    /// `Variable::SegmentBase` key so renaming can find them (NE IR schema
+    /// 67 and later). Earlier profiles keep their saved text.
+    pub intern_segment_bases: bool,
 }
 
 /// An x86 effect whose explicit memory operand is a value of its own.
@@ -224,6 +228,7 @@ impl Default for BuildOptions {
             memory_order: None,
             late_float_results: false,
             x86_memory_operands: false,
+            intern_segment_bases: false,
         }
     }
 }
@@ -614,6 +619,36 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
             Unknowns::Call(*convention)
         };
     }
+    // A 16-bit far call defines `cs_base` before its ABI call (IR schema
+    // 68), and a callee that pops its arguments follows the call with a
+    // stack adjustment. Both forms lower normally: without this shape the
+    // call would be treated as unmodeled and an extra opaque effect would
+    // follow it.
+    if schema_version >= crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+        && let Some((
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            },
+            rest,
+        )) = effects.split_first()
+        && slice.root == "cs_base"
+        && let Some(convention) = match rest {
+            [Effect::AbiCall { convention, .. }] => Some(*convention),
+            [Effect::AbiCall { convention, .. }, adjustment]
+                if crate::x86_16_abi::is_stack_adjustment(adjustment) =>
+            {
+                Some(*convention)
+            }
+            _ => crate::callee_effects::kept_call(rest),
+        }
+        && matches!(
+            convention,
+            CallConvention::X86_16Cdecl | CallConvention::X86_16(_)
+        )
+    {
+        return Unknowns::Call(convention);
+    }
     // A call followed by the registers its callee hands back (see
     // `crate::callee_effects`).
     if let Some(convention) = crate::callee_effects::kept_call(effects) {
@@ -642,6 +677,7 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     }
     if instruction.status != LiftStatus::Exact
         && !crate::ir::mips_divide_partial(instruction)
+        && !crate::ir::x86_16_far_return_partial(instruction)
         && !crate::ir::r5900_float_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)
@@ -1187,7 +1223,7 @@ fn check_load_width(bits: u16) -> Result<(), Stop> {
 }
 
 fn register(root: &str) -> Variable {
-    Variable::Register { root: root.into() }
+    crate::ssa::register(root)
 }
 
 fn is_go_internal(convention: CallConvention) -> bool {
@@ -2536,8 +2572,7 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64)
-                {
+                if !crate::ssa::count_branch_counter(counter) {
                     return Err(Stop::Malformed);
                 }
                 let count = self.read_slice(counter)?;
@@ -3422,20 +3457,26 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
         Effect::X86Divide {
             divisor,
             bits,
+            dividend_low,
+            dividend_high,
             ia32,
             ..
         } => {
-            if !valid_implicit_width(*bits, *ia32) {
-                return Err(Stop::Malformed);
-            }
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+                *ia32,
+            )
+            .ok_or(Stop::Malformed)?;
             value_reads([divisor], &mut reads)?;
-            let rax = register(X86Implicit::A.root(*ia32));
-            reads.insert(rax.clone());
-            writes.push(rax);
+            let low = register(&pair.low.root);
+            reads.insert(low.clone());
+            writes.push(low);
             if *bits != 8 {
-                let rdx = register(X86Implicit::D.root(*ia32));
-                reads.insert(rdx.clone());
-                writes.push(rdx);
+                let high = register(&pair.high.root);
+                reads.insert(high.clone());
+                writes.push(high);
             }
             writes.push(Variable::Flags);
         }
@@ -3493,22 +3534,28 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
         Effect::X86WideMultiply {
             multiplier,
             bits,
+            accumulator,
+            product_high,
             ia32,
             ..
         } => {
-            if !valid_implicit_width(*bits, *ia32) {
-                return Err(Stop::Malformed);
-            }
+            let pair = crate::ir::x86_wide_multiply_registers(
+                *bits,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+                *ia32,
+            )
+            .ok_or(Stop::Malformed)?;
             value_reads([multiplier], &mut reads)?;
-            let rax = register(X86Implicit::A.root(*ia32));
-            reads.insert(rax.clone());
-            writes.push(rax);
+            let low = register(&pair.low.root);
+            reads.insert(low.clone());
+            writes.push(low);
             if *bits != 8 {
-                let rdx = register(X86Implicit::D.root(*ia32));
+                let high = register(&pair.high.root);
                 if *bits == 16 {
-                    reads.insert(rdx.clone());
+                    reads.insert(high.clone());
                 }
-                writes.push(rdx);
+                writes.push(high);
             }
             writes.push(Variable::Flags);
         }
@@ -3733,11 +3780,11 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(variable.clone());
             writes.push(variable);
         }
-        Effect::X86LoadAh { ia32 } => {
-            let rax = register(X86Implicit::A.root(*ia32));
+        Effect::X86LoadAh { ah, ia32, .. } => {
+            let root = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32).root;
             reads.insert(Variable::Flags);
-            reads.insert(rax.clone());
-            writes.push(rax);
+            reads.insert(register(root.as_str()));
+            writes.push(register(root.as_str()));
         }
         Effect::X86RotateCarry {
             destination,
@@ -3793,10 +3840,32 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            registers,
             ia32,
+            ..
         } => {
-            if !valid_implicit_width(*element_bits, *ia32) || !repeat.valid_for(*op) {
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || !repeat.valid_for(*op)
+                || !registers
+                    .as_ref()
+                    .is_none_or(crate::ir::X86StringRegisters::validate)
+            {
                 return Err(Stop::Malformed);
+            }
+            let layout = crate::ir::x86_string_registers(registers, *ia32);
+            for segment in layout
+                .source_segment
+                .map(crate::ir::X86Segment::as_str)
+                .into_iter()
+                .chain(
+                    layout
+                        .destination_segment
+                        .map(crate::ir::X86Segment::as_str),
+                )
+            {
+                reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
             }
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
@@ -3808,18 +3877,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update(X86Implicit::Si.root(*ia32), &mut reads);
+                update(layout.source_index.as_str(), &mut reads);
             }
             if op.reads_destination_index() {
-                update(X86Implicit::Di.root(*ia32), &mut reads);
+                update(layout.destination_index.as_str(), &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update(X86Implicit::C.root(*ia32), &mut reads);
+                update(layout.counter.as_str(), &mut reads);
             }
             if *op == X86StringOp::Load {
-                update(X86Implicit::A.root(*ia32), &mut reads);
+                update(layout.accumulator.as_str(), &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register(X86Implicit::A.root(*ia32)));
+                reads.insert(register(layout.accumulator.as_str()));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -3827,6 +3896,49 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if op.compares() {
                 writes.push(Variable::Flags);
             }
+        }
+        Effect::X86Enter { level, .. } => {
+            if !(*level >= 1 && *level <= 31) {
+                return Err(Stop::Malformed);
+            }
+            reads.insert(register("sp"));
+            reads.insert(register("bp"));
+            reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            reads.insert(Variable::Memory);
+            writes.push(register("bp"));
+            writes.push(register("sp"));
+            writes.push(Variable::Memory);
+        }
+        Effect::X86StackAll { pop } => {
+            let regs = ["ax", "cx", "dx", "bx", "bp", "si", "di"];
+            reads.insert(register("sp"));
+            reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            reads.insert(Variable::Memory);
+            if !pop {
+                reads.extend(regs.map(register));
+            }
+            writes.push(register("sp"));
+            writes.push(Variable::Memory);
+            writes.extend(regs.map(register));
+        }
+        Effect::X86Xlat { segment } => {
+            reads.insert(register("bx"));
+            reads.insert(register("ax"));
+            reads.insert(Variable::SegmentBase {
+                segment: segment.clone().unwrap_or_else(|| "ds".to_owned()),
+            });
+            reads.insert(Variable::Memory);
+            writes.push(register("ax"));
+        }
+        Effect::X86BcdAdjust { .. } => {
+            reads.insert(register("ax"));
+            reads.insert(Variable::Flags);
+            writes.push(register("ax"));
+            writes.push(Variable::Flags);
         }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {
@@ -4310,16 +4422,24 @@ struct Vars {
     other: BTreeMap<Variable, VarId>,
     // Every lookup path shares this first-seen ordering.
     list: Vec<Var>,
+    intern_segment_bases: bool,
 }
 
-impl Default for Vars {
-    fn default() -> Self {
+impl Vars {
+    fn new(intern_segment_bases: bool) -> Self {
         Self {
             register_slots: [NO_VAR; REGISTER_SLOTS],
             registers: BTreeMap::new(),
             other: BTreeMap::new(),
             list: Vec::new(),
+            intern_segment_bases,
         }
+    }
+}
+
+impl Default for Vars {
+    fn default() -> Self {
+        Self::new(false)
     }
 }
 
@@ -4335,6 +4455,9 @@ impl Vars {
     }
 
     fn lookup_register(&self, root: &str) -> Option<VarId> {
+        if segment_base_root(root).is_some() {
+            return self.lookup(&register(root));
+        }
         self.lookup_register_slot(root, register_slot(root))
     }
 
@@ -4353,11 +4476,17 @@ impl Vars {
     }
 
     fn intern_register(&mut self, root: &str, budget: &Budget) -> Result<VarId, Stop> {
-        let slot = register_slot(root);
-        if let Some(id) = self.lookup_register_slot(root, slot) {
+        let variable = register(root);
+        if let Some(id) = self.lookup(&variable) {
             return Ok(id);
         }
         let id = self.next_id(budget)?;
+        let segment_base = segment_base_root(root).is_some();
+        let slot = if segment_base {
+            None
+        } else {
+            register_slot(root)
+        };
         let bits = if let Some(slot) = slot {
             self.register_slots[slot] = id;
             if (VECTOR_REGISTER_START..STACK_POINTER_REGISTER).contains(&slot) {
@@ -4365,13 +4494,20 @@ impl Vars {
             } else {
                 64
             }
+        } else if segment_base {
+            // Segment-base pseudo-registers are looked up by their
+            // `Variable::SegmentBase` key, not by the raw `*_base` name.
+            if self.intern_segment_bases {
+                self.other.insert(variable.clone(), id);
+            }
+            var_type(&variable).0
         } else {
             self.registers
                 .insert(crate::ir::RegisterName::new(root), id);
             root_bits(root)
         };
         self.list.push(Var {
-            variable: register(root),
+            variable,
             bits,
             class: Class::Int,
         });
@@ -4654,7 +4790,7 @@ impl<'a> Builder<'a> {
             callee_overwrites_preserved,
             float_sites: &NO_FLOAT_SITES,
             budget,
-            vars: Vars::default(),
+            vars: Vars::new(options.intern_segment_bases),
             plans: Vec::new(),
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
@@ -6959,6 +7095,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoMorestackAmd64
         | CallConvention::GoMorestackArm64 => None,
         CallConvention::I386(_) => Some("eax"),
+        CallConvention::X86_16Cdecl | CallConvention::X86_16(_) => Some("ax"),
     }
 }
 

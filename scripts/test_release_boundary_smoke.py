@@ -46,7 +46,8 @@ class BoundarySmokeTests(unittest.TestCase):
             (parent / "child").write_bytes(b"x")
             alias = root / "redirected"
             created = subprocess.run(["cmd.exe", "/c", "mklink", "/J", alias, parent],
-                                     capture_output=True, text=True, encoding="utf-8")
+                                     capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace")
             self.assertEqual(created.returncode, 0, created.stderr)
             try:
                 self.assertFalse(archive.direct_child(alias / "child", parent))
@@ -105,12 +106,15 @@ class BoundarySmokeTests(unittest.TestCase):
         root = Path(os.environ["SystemRoot"]) / "System32"
         powershell = root / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         identity = subprocess.run([root / "whoami.exe", "/user", "/fo", "csv", "/nh"],
-                                  capture_output=True, text=True, check=True)
+                                  capture_output=True, text=True, errors="replace",
+                                  check=True)
         sid = identity.stdout.strip().rsplit(",", 1)[1].strip('"')
         groups = subprocess.run([root / "whoami.exe", "/groups", "/fo", "csv", "/nh"],
-                                capture_output=True, text=True, check=True).stdout
-        administrator = any("S-1-5-32-544" in row and "Enabled group" in row
-                            for row in groups.splitlines())
+                                capture_output=True, text=True, errors="replace",
+                                check=True).stdout
+        # An elevated token carries the high mandatory label regardless of
+        # the localized status text in `whoami /groups`.
+        administrator = "S-1-16-12288" in groups
 
         def run(target, control, account, mark=b"\xef\xbb\xbf"):
             body = child
@@ -147,7 +151,8 @@ class BoundarySmokeTests(unittest.TestCase):
             for denied, expected in (("(RD)", 30), ("(RD,WD)", 0)):
                 with self.subTest(denied=denied):
                     done = subprocess.run([icacls, target, "/deny", f"*{sid}:{denied}"],
-                                          capture_output=True, text=True)
+                                          capture_output=True, text=True,
+                                          errors="replace")
                     self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                     self.assertEqual(run(target, control, sid), expected)
             self.assertEqual(target.stat().st_size, len(b"private bytes"))
@@ -182,7 +187,8 @@ class BoundarySmokeTests(unittest.TestCase):
                 env["ZWORD_PARSE_SOURCE"] = script
                 result = subprocess.run([powershell, "-NoProfile", "-NonInteractive",
                                          "-Command", parser], capture_output=True,
-                                        text=True, encoding="utf-8", env=env, timeout=30)
+                                        text=True, encoding="utf-8", errors="replace",
+                                        env=env, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows DACL probes")
@@ -190,10 +196,12 @@ class BoundarySmokeTests(unittest.TestCase):
         icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
         whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
         user = subprocess.run([whoami, "/user", "/fo", "csv", "/nh"], capture_output=True,
-                              text=True, check=True).stdout.strip().rsplit(",", 1)[1].strip('"')
+                              text=True, errors="replace",
+                              check=True).stdout.strip().rsplit(",", 1)[1].strip('"')
 
         def run(*arguments):
-            done = subprocess.run([icacls, *arguments], capture_output=True, text=True)
+            done = subprocess.run([icacls, *arguments], capture_output=True, text=True,
+                                  errors="replace")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
         expected = {"status": "complete", "owner": "current_user", "dacl_protected": True,
@@ -326,7 +334,8 @@ class BoundarySmokeTests(unittest.TestCase):
             outside.mkdir()
             (outside / f"{0x450:016x}-{0x450:016x}-{'c' * 64}.zwb").write_bytes(b"x")
             created = subprocess.run(["cmd.exe", "/c", "mklink", "/J", item / "packs", outside],
-                                     capture_output=True, text=True, encoding="utf-8")
+                                     capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace")
             self.assertEqual(created.returncode, 0, created.stderr)
             try:
                 with self.assertRaisesRegex(ValueError, "missing or redirected"):

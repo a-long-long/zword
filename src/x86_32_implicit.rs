@@ -54,12 +54,16 @@ fn multiply_or_divide(operands: Operands<'_>) -> Option<Vec<Effect>> {
             bits,
             signed: mnemonic == Mnemonic::Imul,
             ia32: true,
+            accumulator: None,
+            product_high: None,
         },
         mnemonic => Effect::X86Divide {
             divisor: operand,
             bits,
             signed: mnemonic == Mnemonic::Idiv,
             ia32: true,
+            dividend_low: None,
+            dividend_high: None,
         },
     }])
 }

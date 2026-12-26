@@ -7,7 +7,7 @@ use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::ir::{
     Aarch64BtiTarget, Aarch64Condition, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
     CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr,
-    IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value,
+    IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BcdOp,
     X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, supports_schema,
 };
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
@@ -915,6 +915,7 @@ fn render_instructions(
             let mut expression = Expression {
                 ssa,
                 binding,
+                schema_version: stack.schema_version(),
                 missing: false,
                 missing_outputs: false,
             };
@@ -1122,8 +1123,18 @@ fn render_instructions(
                     divisor,
                     bits,
                     signed,
-                    ia32: false,
-                } => match expression.x86_divide(divisor, *bits, *signed) {
+                    dividend_low,
+                    dividend_high,
+                    ia32,
+                    ..
+                } => match expression.x86_divide(
+                    divisor,
+                    *bits,
+                    *signed,
+                    dividend_low.as_ref(),
+                    dividend_high.as_ref(),
+                    *ia32,
+                ) {
                     Some(text) => text,
                     None => {
                         output.result.unknown(
@@ -1156,13 +1167,23 @@ fn render_instructions(
                     multiplier,
                     bits,
                     signed,
-                    ia32: false,
-                } => expression.x86_multiply(multiplier, *bits, *signed),
+                    accumulator,
+                    product_high,
+                    ia32,
+                    ..
+                } => expression.x86_multiply(
+                    multiplier,
+                    *bits,
+                    *signed,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                    *ia32,
+                ),
                 // Profile bit 60 only, which no legacy profile has.
                 Effect::X86Divide { ia32: true, .. }
                 | Effect::X86WideMultiply { ia32: true, .. }
                 | Effect::X86String { ia32: true, .. }
-                | Effect::X86LoadAh { ia32: true }
+                | Effect::X86LoadAh { ia32: true, .. }
                 | Effect::X86CompareExchange { ia32: true, .. } => {
                     output.result.unknown(
                         Some(instruction.address),
@@ -1388,7 +1409,11 @@ fn render_instructions(
                         format!("if ({predicate}) {edge}")
                     }
                 }
-                Effect::Call { target } => format!("call({});", expression.target(target)),
+                Effect::Call { target } => format!(
+                    "call({});",
+                    resolved_far_target(instruction, target, expression.schema_version)
+                        .unwrap_or_else(|| expression.target(target))
+                ),
                 Effect::AbiCall {
                     target,
                     convention,
@@ -1399,7 +1424,9 @@ fn render_instructions(
                         Some(instruction.address),
                         "call signature, target effects, and return behavior remain unknown",
                     );
-                    let target = expression.target(target);
+                    let target =
+                        resolved_far_target(instruction, target, expression.schema_version)
+                            .unwrap_or_else(|| expression.target(target));
                     let call = if *convention == CallConvention::GoUnresolved {
                         format!("call({target}); /* Go calling convention unresolved */")
                     } else if *convention == CallConvention::GoStackI386
@@ -1470,12 +1497,15 @@ fn render_instructions(
                     let prior = expression.read(&variable);
                     assignment(binding, format!("x86_{update}_{flag}({prior})"))
                 }
-                Effect::X86LoadAh { ia32: false } => {
-                    let rax = expression.read(&Variable::Register { root: "rax".into() });
+                Effect::X86LoadAh { ah, ia32, .. } => {
+                    let root = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32).root;
+                    let accumulator = expression.read(&Variable::Register {
+                        root: root.to_string(),
+                    });
                     let flags = expression.read(&Variable::Flags);
                     assignment(
                         binding,
-                        format!("insert_bits({rax}, 8, 8, x86_lahf({flags}))"),
+                        format!("insert_bits({accumulator}, 8, 8, x86_lahf({flags}))"),
                     )
                 }
                 Effect::X86RotateCarry {
@@ -1562,8 +1592,16 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
-                    ia32: false,
-                } => expression.x86_string(*op, *element_bits, *repeat),
+                    registers,
+                    ia32,
+                    ..
+                } => expression.x86_string(*op, *element_bits, *repeat, registers, *ia32),
+                Effect::X86Enter { alloc, level } => expression.x86_enter(*alloc, *level),
+                Effect::X86StackAll { pop } => expression.x86_stack_all(*pop),
+                Effect::X86Xlat { segment } => expression.x86_xlat(segment.as_deref()),
+                Effect::X86BcdAdjust { op, immediate } => {
+                    expression.x86_bcd_adjust(*op, *immediate)
+                }
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -1653,7 +1691,7 @@ fn render_instructions(
                     Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Branch { .. }
                 )
             {
-                text.push_str(&import_annotation(&import.target));
+                text.push_str(&import_annotation(import));
             }
             if expression.missing {
                 output
@@ -1765,21 +1803,53 @@ fn assignment(binding: &EffectBindings, rhs: String) -> String {
     }
 }
 
-fn import_annotation(target: &PeImportTarget) -> String {
+fn ne_import_label(target: &PeImportTarget) -> String {
+    let symbol = match (&target.name, target.ordinal) {
+        (Some(name), _) => name.text.clone(),
+        (None, Some(ordinal)) => ordinal.to_string(),
+        (None, None) => "?".to_owned(),
+    };
+    let separator = if target.name.is_some() { "!" } else { "." };
+    format!("{}{separator}{symbol}", target.library.text).replace("*/", "* /")
+}
+
+/// A resolved NE import far transfer is rendered with the decoded import
+/// symbol in place of the computed `CS:IP` pointer expression. Internal far
+/// pointers are already `ControlTarget::Direct` from the 16-bit lifter.
+fn resolved_far_target(
+    instruction: &InstructionIr,
+    target: &ControlTarget,
+    schema_version: u32,
+) -> Option<String> {
+    if schema_version < crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION {
+        return None;
+    }
+    let import = &instruction.pe_import.as_deref()?.target;
+    if !matches!(target, ControlTarget::Indirect { .. })
+        || import.table != PeImportTable::NeRelocation
+        || import.library.text.is_empty()
+    {
+        return None;
+    }
+    Some(format!("ne_import({:?})", ne_import_label(import)))
+}
+
+fn import_annotation(transfer: &crate::pe_import_calls::PeImportTransfer) -> String {
+    let target = &transfer.target;
     let table = match target.table {
         PeImportTable::Ordinary => "PE import",
         PeImportTable::DelayLoad => "PE delay import",
         PeImportTable::NeRelocation => {
-            let symbol = match (&target.name, target.ordinal) {
-                (Some(name), _) => name.text.clone(),
-                (None, Some(ordinal)) => ordinal.to_string(),
-                (None, None) => "?".to_owned(),
-            };
-            let separator = if target.name.is_some() { "!" } else { "." };
-            let label = format!("{}{separator}{symbol}", target.library.text).replace("*/", "* /");
+            if target.library.text.is_empty() {
+                return format!(
+                    " /* NE far target 0x{:x} via relocated far pointer 0x{:x} */",
+                    target.slot_address, transfer.use_site.slot_address
+                );
+            }
             return format!(
-                " /* NE import {label:?} via relocated far pointer 0x{:x} */",
-                target.slot_address
+                " /* NE import {:?} via relocated far pointer 0x{:x} */",
+                ne_import_label(target),
+                transfer.use_site.slot_address
             );
         }
     };
@@ -1826,7 +1896,8 @@ fn transfer(
     match target {
         ControlTarget::Direct { address } => direct_transfer(*address, labels, instruction, output),
         ControlTarget::Indirect { value } => {
-            let target = expression.value(value);
+            let target = resolved_far_target(instruction, target, expression.schema_version)
+                .unwrap_or_else(|| expression.value(value));
             if successors.is_empty() || !successors.iter().all(|target| labels.contains(target)) {
                 output.result.unknown(
                     Some(instruction.address),
@@ -1915,6 +1986,7 @@ fn continuation(
 struct Expression<'a> {
     ssa: &'a FunctionSsa,
     binding: &'a EffectBindings,
+    schema_version: u32,
     missing: bool,
     missing_outputs: bool,
 }
@@ -2001,19 +2073,36 @@ impl Expression<'_> {
         }
     }
 
-    fn x86_multiply(&mut self, multiplier: &Value, bits: u16, signed: bool) -> String {
+    fn x86_multiply(
+        &mut self,
+        multiplier: &Value,
+        bits: u16,
+        signed: bool,
+        accumulator: Option<&crate::ir::RegisterSlice>,
+        product_high: Option<&crate::ir::RegisterSlice>,
+        ia32: bool,
+    ) -> String {
+        let Some(pair) =
+            crate::ir::x86_wide_multiply_registers(bits, accumulator, product_high, ia32)
+        else {
+            return self.unknown_outputs();
+        };
         let results = match (bits, self.binding.writes.as_slice()) {
-            (8, [rax, flags]) => format!("d{rax}, d{flags}"),
-            (16 | 32 | 64, [rax, rdx, flags]) => format!("d{rax}, d{rdx}, d{flags}"),
+            (8, [low, flags]) => format!("d{low}, d{flags}"),
+            (16 | 32 | 64, [low, high, flags]) => format!("d{low}, d{high}, d{flags}"),
             _ => return self.unknown_outputs(),
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
+        let low = self.read(&Variable::Register {
+            root: pair.low.root.as_str().to_owned(),
+        });
         let multiplier = self.value(multiplier);
         let args = if bits == 16 {
-            let rdx = self.read(&Variable::Register { root: "rdx".into() });
-            format!("{rax}, {rdx}, {multiplier}")
+            let high = self.read(&Variable::Register {
+                root: pair.high.root.as_str().to_owned(),
+            });
+            format!("{low}, {high}, {multiplier}")
         } else {
-            format!("{rax}, {multiplier}")
+            format!("{low}, {multiplier}")
         };
         let sign = if signed { 'S' } else { 'U' };
         format!("({results}) = x86_multiply{sign}{bits}({args});")
@@ -2050,30 +2139,55 @@ impl Expression<'_> {
         }
     }
 
-    /// Arguments are memory, then RSI, RDI, RCX and RAX when used, then the
-    /// direction flag and, for a compare, the incoming arithmetic flags.
-    /// Outputs follow the same register order, then memory and flags.
-    fn x86_string(&mut self, op: X86StringOp, bits: u16, repeat: X86Repeat) -> String {
-        let register = |root: &str| Variable::Register { root: root.into() };
+    /// Arguments are memory, then the source index, destination index,
+    /// counter and accumulator roots when used, then the direction flag and,
+    /// for a compare, the incoming arithmetic flags. Outputs follow the
+    /// register order, then memory and flags.
+    fn x86_string(
+        &mut self,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        registers: &Option<crate::ir::X86StringRegisters>,
+        ia32: bool,
+    ) -> String {
+        let layout = crate::ir::x86_string_registers(registers, ia32);
+        let register = |root: &crate::ir::RegisterName| Variable::Register {
+            root: root.as_str().into(),
+        };
         let mut arguments = vec![self.read(&Variable::Memory)];
+        for segment in layout
+            .source_segment
+            .map(crate::ir::X86Segment::as_str)
+            .into_iter()
+            .chain(
+                layout
+                    .destination_segment
+                    .map(crate::ir::X86Segment::as_str),
+            )
+        {
+            arguments.push(self.read(&Variable::SegmentBase {
+                segment: segment.to_owned(),
+            }));
+        }
         let mut outputs = 0;
         if op.reads_source_index() {
-            arguments.push(self.read(&register("rsi")));
+            arguments.push(self.read(&register(&layout.source_index)));
             outputs += 1;
         }
         if op.reads_destination_index() {
-            arguments.push(self.read(&register("rdi")));
+            arguments.push(self.read(&register(&layout.destination_index)));
             outputs += 1;
         }
         if repeat != X86Repeat::None {
-            arguments.push(self.read(&register("rcx")));
+            arguments.push(self.read(&register(&layout.counter)));
             outputs += 1;
         }
         if op == X86StringOp::Load {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(&layout.accumulator)));
             outputs += 1;
         } else if op.reads_accumulator() {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(&layout.accumulator)));
         }
         arguments.push(self.read(&Variable::DirectionFlag));
         if op.compares() {
@@ -2091,35 +2205,124 @@ impl Expression<'_> {
         )
     }
 
+    /// Arguments are memory, `ss_base`, `bp` and `sp`; outputs are the new
+    /// `bp`, `sp` and memory state, matching `effect_access`.
+    fn x86_enter(&mut self, alloc: u16, level: u8) -> String {
+        let memory = self.read(&Variable::Memory);
+        let ss_base = self.read(&Variable::SegmentBase {
+            segment: "ss".to_owned(),
+        });
+        let bp = self.read(&Variable::Register { root: "bp".into() });
+        let sp = self.read(&Variable::Register { root: "sp".into() });
+        self.x86_outputs(
+            3,
+            format!("x86_enter16({memory}, {ss_base}, {bp}, {sp}, {alloc}, {level})"),
+        )
+    }
+
+    /// Arguments are `sp`, `ss_base`, memory and, for PUSHA, the seven
+    /// general-purpose registers; outputs are `sp`, memory and those seven
+    /// registers, matching `effect_access`.
+    fn x86_stack_all(&mut self, pop: bool) -> String {
+        let sp = self.read(&Variable::Register { root: "sp".into() });
+        let ss_base = self.read(&Variable::SegmentBase {
+            segment: "ss".to_owned(),
+        });
+        let memory = self.read(&Variable::Memory);
+        let mut args = vec![sp, ss_base, memory];
+        if !pop {
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                args.push(self.read(&Variable::Register { root: root.into() }));
+            }
+        }
+        self.x86_outputs(9, format!("x86_stackall16({}, {})", args.join(", "), pop))
+    }
+
+    /// Arguments are `bx`, `ax`, the segment base and memory; the output is
+    /// `ax`, matching `effect_access`.
+    fn x86_xlat(&mut self, segment: Option<&str>) -> String {
+        let bx = self.read(&Variable::Register { root: "bx".into() });
+        let ax = self.read(&Variable::Register { root: "ax".into() });
+        let segment = segment.unwrap_or("ds");
+        let base = self.read(&Variable::SegmentBase {
+            segment: segment.to_owned(),
+        });
+        let memory = self.read(&Variable::Memory);
+        self.x86_outputs(
+            1,
+            format!("x86_xlat16({bx}, {ax}, {base}, {memory}, {segment})"),
+        )
+    }
+
+    /// Arguments are `ax` and the incoming flags; outputs are `ax` and the
+    /// flags, matching `effect_access`.
+    fn x86_bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) -> String {
+        let ax = self.read(&Variable::Register { root: "ax".into() });
+        let flags = self.read(&Variable::Flags);
+        self.x86_outputs(2, format!("x86_bcd_{op:?}({ax}, {flags}, {immediate})"))
+    }
+
     fn unknown_outputs(&mut self) -> String {
         self.missing_outputs = true;
         "unknown_effects();".to_owned()
     }
 
-    fn x86_divide(&mut self, divisor: &Value, bits: u16, signed: bool) -> Option<String> {
+    fn x86_divide(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        signed: bool,
+        dividend_low: Option<&crate::ir::RegisterSlice>,
+        dividend_high: Option<&crate::ir::RegisterSlice>,
+        ia32: bool,
+    ) -> Option<String> {
+        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high, ia32)?;
+        let archived = dividend_low.is_none() && dividend_high.is_none();
         let (results, register_semantics) = match (bits, self.binding.writes.as_slice()) {
-            (8, [rax, flags]) => (
-                format!("d{rax}, d{flags}"),
-                "AX dividend. Quotient in AL and remainder in AH, preserving upper RAX",
+            (8, [low, flags]) => (
+                format!("d{low}, d{flags}"),
+                if archived {
+                    "AX dividend. Quotient in AL and remainder in AH, preserving upper RAX"
+                } else {
+                    "low and high accumulator slices form the dividend; quotient in the low slice and remainder in the high slice"
+                },
             ),
-            (16 | 32 | 64, [rax, rdx, flags]) => {
-                let semantics = match bits {
-                    16 => {
-                        "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX"
+            (16 | 32 | 64, [low, high, flags]) => {
+                let semantics = if archived {
+                    match bits {
+                        16 => {
+                            "DX:AX dividend. Quotient in AX and remainder in DX, preserving upper RAX/RDX"
+                        }
+                        32 => {
+                            "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively"
+                        }
+                        _ => "RDX:RAX dividend. Quotient in RAX and remainder in RDX",
                     }
-                    32 => {
-                        "EDX:EAX dividend. Quotient and remainder zero-extend into RAX and RDX respectively"
+                } else {
+                    match bits {
+                        16 => {
+                            "high:low dividend; quotient in the low slice and remainder in the high slice, preserving the roots"
+                        }
+                        32 => {
+                            "high:low dividend; quotient and remainder zero-extend into their roots"
+                        }
+                        _ => {
+                            "high:low dividend; quotient in the low slice and remainder in the high slice"
+                        }
                     }
-                    _ => "RDX:RAX dividend. Quotient in RAX and remainder in RDX",
                 };
-                (format!("d{rax}, d{rdx}, d{flags}"), semantics)
+                (format!("d{low}, d{high}, d{flags}"), semantics)
             }
             _ => return None,
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
-        let mut arguments = vec![rax];
+        let low = self.read(&Variable::Register {
+            root: pair.low.root.as_str().to_owned(),
+        });
+        let mut arguments = vec![low];
         if bits != 8 {
-            arguments.push(self.read(&Variable::Register { root: "rdx".into() }));
+            arguments.push(self.read(&Variable::Register {
+                root: pair.high.root.as_str().to_owned(),
+            }));
         }
         arguments.push(self.value(divisor));
         let (sign, rounding) = if signed {

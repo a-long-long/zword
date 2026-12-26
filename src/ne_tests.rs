@@ -4,6 +4,7 @@
 use super::*;
 use crate::analysis::{InstructionDecoder, InstructionSet, Limits};
 use crate::image::Image;
+use crate::ir::{Effect, Location};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +23,17 @@ struct Seg {
 fn code(data: &[u8], relocations: Vec<[u8; 8]>) -> Seg {
     Seg {
         flags: if relocations.is_empty() { 0 } else { 0x0100 },
+        data: data.to_vec(),
+        relocations,
+        memory_size: 0,
+    }
+}
+
+/// One data segment (the type bits are non-zero), optionally with the
+/// relocation records that patch far pointers stored inside it.
+fn data(data: &[u8], relocations: Vec<[u8; 8]>) -> Seg {
+    Seg {
+        flags: 0x0001 | if relocations.is_empty() { 0 } else { 0x0100 },
         data: data.to_vec(),
         relocations,
         memory_size: 0,
@@ -113,7 +125,7 @@ fn open(file: &[u8]) -> Result<Image> {
 /// Segment 1: `push bp; mov bp,sp; mov ax,[bp+6]; call far KERNEL.91;
 /// call far 2:0010; jmp short +0; inc ax; pop bp; retf 2` with the two far
 /// pointers patched by relocation records.
-fn entry_module() -> Vec<u8> {
+pub(crate) fn entry_module() -> Vec<u8> {
     let mut one = vec![
         0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, // push bp; mov bp,sp; mov ax,[bp+6]
         0x9a, 0xff, 0xff, 0x00, 0x00, // call far (KERNEL.91) at 0x06
@@ -136,6 +148,69 @@ fn entry_module() -> Vec<u8> {
     )
 }
 
+/// A module with three exported ordinals: 1 and 2 are named by the resident
+/// name table, and 2 gets a longer name from the non-resident table. Segment
+/// 2 has two entry points, 0x0010 and 0x0020; segment 1 has one.
+/// A module whose second segment is data and holds a far pointer patched to
+/// an address inside the code segment. Used to prove a data pointer never
+/// seeds a function start.
+pub(crate) fn data_relocation_module() -> Vec<u8> {
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x02, 0xffff);
+    module(
+        &[
+            code(&[0xc3; 0x10], Vec::new()),
+            data(&data_bytes, vec![far(0, 0x02, 1, 0x0004)]),
+        ],
+        (1, 0),
+        &[],
+        &[],
+    )
+}
+
+pub(crate) fn named_module() -> Vec<u8> {
+    let one = vec![0xc3];
+    let mut two = vec![0x31, 0xc0, 0xcb]; // xor ax,ax; retf
+    two.resize(0x30, 0x90);
+    let entry_table = [
+        2, 2, 0, 0x10, 0, 0, 0x20, 0, // ordinals 1 and 2 in segment 2
+        1, 1, 0, 0x00, 0, // ordinal 3 in segment 1
+        0, 0,
+    ];
+    let mut file = module(
+        &[code(&one, Vec::new()), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &entry_table,
+    );
+    put16(&mut file, NE + 0x0c, 0x8002);
+    let resident_offset = (file.len() - NE) as u16;
+    file.extend_from_slice(&pascal_name("NAMED", 0));
+    file.extend_from_slice(&pascal_name("ExportOne", 1));
+    file.extend_from_slice(&pascal_name("ExportTwo", 2));
+    file.push(0);
+    put16(&mut file, NE + 0x26, resident_offset);
+    let nonresident_offset = u32::try_from(file.len()).unwrap();
+    file.extend_from_slice(&nonresident_name("ExportTwoFull", 2));
+    file.extend_from_slice(&[0, 0, 0]);
+    file[NE + 0x2c..NE + 0x30].copy_from_slice(&nonresident_offset.to_le_bytes());
+    file
+}
+
+fn pascal_name(name: &str, ordinal: u16) -> Vec<u8> {
+    let mut bytes = vec![u8::try_from(name.len()).unwrap()];
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    bytes
+}
+
+fn nonresident_name(name: &str, ordinal: u16) -> Vec<u8> {
+    let mut bytes = ordinal.to_le_bytes().to_vec();
+    bytes.push(u8::try_from(name.len()).unwrap());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes
+}
+
 #[test]
 fn parses_the_header_segments_and_entry() {
     let file = entry_module();
@@ -147,6 +222,33 @@ fn parses_the_header_segments_and_entry() {
     assert!(module.segment_at(0x2_0002).is_some());
     assert!(module.segment_at(0x3_0000).is_none());
     assert!(module.segment_at(0).is_none());
+}
+
+#[test]
+fn metadata_reads_entry_ordinals_and_both_name_tables() {
+    let file = named_module();
+    let module = parsed(&file);
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+
+    assert_eq!(metadata.status, "complete");
+    assert_eq!(metadata.module_name.as_deref(), Some("NAMED"));
+    assert!(metadata.library);
+    assert_eq!(metadata.export_count, 3);
+    assert_eq!(metadata.exports[0].address, Some(0x2_0010));
+    assert_eq!(metadata.exports[0].name.as_deref(), Some("ExportOne"));
+    assert_eq!(metadata.exports[0].name_source, Some("resident_name_table"));
+    // The non-resident name table overrides a shorter resident name.
+    assert_eq!(metadata.exports[1].address, Some(0x2_0020));
+    assert_eq!(metadata.exports[1].name.as_deref(), Some("ExportTwoFull"));
+    assert_eq!(
+        metadata.exports[1].name_source,
+        Some("nonresident_name_table")
+    );
+    assert_eq!(metadata.exports[2].address, Some(0x1_0000));
+    assert_eq!(metadata.exports[2].name, None);
+    assert!(metadata.imports.is_empty());
+    assert!(metadata.resource_table.is_none());
+    assert!(metadata.warnings.is_empty());
 }
 
 #[test]
@@ -239,6 +341,45 @@ fn relocations_resolve_imports_internal_targets_and_chains() {
     // The seekable reader gives the same map.
     let mut cursor = Cursor::new(&file[..]);
     assert_eq!(read_ne_relocations(&mut cursor, &module).unwrap(), map);
+}
+
+#[test]
+fn data_segment_relocations_are_read_and_first_places_are_bounded() {
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x02, 0xffff);
+    put16(&mut data_bytes, 0x04, 0xffff);
+    let records = vec![
+        far(0, 0x02, 1, 0x0004), // internal far pointer inside the data segment
+        far(1, 0x04, 1, 91),     // import through a data-segment far pointer
+        far(0, 0x10, 1, 0x0004), // first place equals the segment length: refused
+    ];
+    let file = module(
+        &[code(&[0xc3; 0x10], Vec::new()), data(&data_bytes, records)],
+        (1, 0),
+        &["KERNEL"],
+        &[],
+    );
+    let module = parsed(&file);
+
+    let map = read_ne_relocations_from_bytes(&file, &module).unwrap();
+    assert_eq!(
+        map.get(&0x2_0002),
+        Some(&NeRelocation::Internal { address: 0x1_0004 })
+    );
+    assert!(!map.contains_key(&0x2_0010), "out-of-range place was read");
+    let mut cursor = Cursor::new(&file[..]);
+    assert_eq!(read_ne_relocations(&mut cursor, &module).unwrap(), map);
+
+    let metadata = read_ne_metadata_from_bytes(&file, &module);
+    assert!(
+        metadata.imports.iter().any(|import| {
+            import.patch_address == 0x2_0004
+                && import.library == "KERNEL"
+                && import.ordinal == Some(91)
+        }),
+        "data-segment import was not reported: {:?}",
+        metadata.imports
+    );
 }
 
 #[test]
@@ -480,6 +621,461 @@ fn the_entry_decompiles_with_its_relocated_far_calls() {
     assert!(!listing.contains("PE import"), "{listing}");
 }
 
+#[test]
+fn a_far_return_is_a_partial_return_not_an_opaque_block() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x2_0000,
+        Limits {
+            max_instructions: 1000,
+            max_blocks: 100,
+        },
+    )
+    .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+    );
+    let ir = crate::ir::lift_function(&graph);
+    let ret = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x2_0002)
+        .expect("the far return is lifted");
+    assert_eq!(ret.status, crate::ir::LiftStatus::Partial);
+    assert!(matches!(
+        ret.effects.first(),
+        Some(crate::ir::Effect::Return { stack_pop_bytes: 0 })
+    ));
+    assert!(ret.effects.iter().any(|effect| matches!(
+        effect,
+        crate::ir::Effect::BoundedOpaque { reason, segment_bases, .. }
+            if reason.contains("far return pops CS") && segment_bases.as_slice() == ["cs"]
+    )));
+    let ssa = crate::ssa::build_ssa(&ir);
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let direct = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(direct.contains("return_to_caller(0)"), "{direct}");
+    let pipeline = decompiled(&graph);
+    assert!(
+        !pipeline.contains("far return pops CS") && !pipeline.contains("d0 = live_in("),
+        "{pipeline}"
+    );
+}
+
+#[test]
+fn one_operand_multiply_and_divide_are_rendered_for_ne() {
+    let body = [
+        0xb8, 0x05, 0x00, // mov ax, 5
+        0xbb, 0x03, 0x00, // mov bx, 3
+        0xf7, 0xe3, // mul bx
+        0xf7, 0xf3, // div bx
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let ssa = crate::ssa::build_ssa(&ir);
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let text = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("x86_multiplyU16"), "{text}");
+    assert!(text.contains("x86_divideU16"), "{text}");
+}
+
+#[test]
+fn les_and_lds_write_segment_registers_in_ne() {
+    let body = [
+        0xc4, 0x1e, 0x34, 0x12, // les bx, [0x1234]
+        0xc5, 0x1e, 0x34, 0x12, // lds bx, [0x1234]
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let writes_segment = |root: &str| {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|insn| {
+                insn.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Write {
+                            destination: Location::Register { slice },
+                            ..
+                        } if slice.root == root
+                    )
+                })
+            })
+    };
+    assert!(writes_segment("es"));
+    assert!(writes_segment("ds"));
+}
+
+#[test]
+fn interrupts_and_port_io_have_bounded_boundaries_in_ne() {
+    let body = [
+        0xe4, 0x60, // in al, 0x60
+        0xe6, 0x60, // out 0x60, al
+        0xcd, 0x21, // int 21h (the analysis stops at the interrupt)
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let reasons: Vec<&str> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::BoundedOpaque { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasons.iter().any(|reason| reason.contains("int 0x21")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|reason| reason.contains("in al")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("out imm8 0x60")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn rotates_and_enter_are_rendered_in_ne() {
+    let body = [
+        0xc8, 0x08, 0x00, 0x00, // enter 8, 0
+        0xb8, 0x01, 0x00, // mov ax, 1
+        0xd1, 0xc0, // rol ax, 1
+        0xd1, 0xd8, // rcr ax, 1
+        0xc9, // leave
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let ssa = crate::ssa::build_ssa(&ir);
+    // The far return is the only partial instruction; the enter and rotates
+    // must not add conflicting writes or malformed effects.
+    assert_eq!(ssa.status, crate::ssa::SsaStatus::Partial);
+    assert!(
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
+            && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
+        "{:?}",
+        ssa.issues
+    );
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let text = rendered
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("rol(16"), "{text}");
+    assert!(text.contains("x86_rotate_flags"), "{text}");
+    assert!(text.contains("x86_rcr16"), "{text}");
+    assert!(text.contains("u16(0xa)"), "{text}");
+}
+
+#[test]
+fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
+    // `loop` and `jcxz` count in the 16-bit `cx`, which is not the `rcx`
+    // the 64-bit forms use.
+    let body = [
+        0xb9, 0x02, 0x00, // mov cx, 2
+        0xe2, 0xfe, // loop $0x03
+        0xe3, 0x02, // jcxz $0x09
+        0x90, 0x90, // nop; nop
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let counters: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::X86CountBranch { counter, .. } => Some(counter.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counters.len(), 2, "{counters:?}");
+    for counter in &counters {
+        assert_eq!(counter.root, "cx");
+        assert_eq!(counter.bits, 16);
+        assert_eq!(counter.low_bit, 0);
+    }
+    let build = crate::decompile::ssa_build::build(
+        &ir,
+        &crate::decompile::ssa_build::BuildOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !build
+            .function
+            .has_issue(crate::decompile::hir::IssueKind::MalformedEffect),
+        "{:?}",
+        build.function.issues
+    );
+    let profile =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(profile.id),
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+    );
+    let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
+    // The count branch is a condition, not an opaque effect.
+    assert!(!text.contains("malformed effect"), "{text}");
+    assert!(text.contains("subtract16"), "{text}");
+    assert!(text.contains("goto L_10003"), "{text}");
+}
+
+#[test]
+fn rep_string_instructions_have_bounded_segment_boundaries_in_ne() {
+    let body = [
+        0xbe, 0x00, 0x02, // mov si, 0x200
+        0xbf, 0x00, 0x04, // mov di, 0x400
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xf3, 0xa4, // rep movsb
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function(&graph);
+    let string = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::X86String { .. }))
+        })
+        .expect("rep movsb is lifted");
+    assert_eq!(string.status, crate::ir::LiftStatus::Partial);
+    assert!(string.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::X86String {
+            registers: Some(layout),
+            ..
+        } if layout.address_bits == 16 && layout.source_index == "si" && layout.counter == "cx"
+    )));
+    assert!(string.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::BoundedOpaque { segment_bases, .. }
+            if segment_bases.as_slice() == ["ds", "es"]
+    )));
+    let ssa = crate::ssa::build_ssa(&ir);
+    assert!(
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
+            && !ssa.issues.contains(&crate::ssa::SsaIssue::SourceSchema),
+        "{:?}",
+        ssa.issues
+    );
+    let pipeline = decompiled(&graph);
+    assert!(
+        pipeline.contains("__x86_string_element_bits8_move_count"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("ds_base=ds_base") && pipeline.contains("es_base=es_base"),
+        "{pipeline}"
+    );
+    assert!(
+        !pipeline.contains("16-bit string operands use DS:SI and ES:DI"),
+        "{pipeline}"
+    );
+}
+
+#[test]
+fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
+    let body = [
+        0xf8, // clc
+        0xfc, // cld
+        0x9e, // sahf
+        0x9f, // lahf
+        0xf0, 0xff, 0x07, // lock inc word ptr [bx]
+        0xfa, // cli
+        0xfb, // sti
+        0x9c, // pushf
+        0x9d, // popf
+        0xcf, // iret
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.effects.contains(&Effect::X86Lock)),
+        "{:?}",
+        ir.blocks
+    );
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("__opaque(\"cli clears IF"), "{pipeline}");
+    assert!(pipeline.contains("__opaque(\"sti sets IF"), "{pipeline}");
+    assert!(
+        pipeline.contains("__opaque(\"pushf stores FLAGS"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("__opaque(\"popf loads FLAGS"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("__opaque(\"iret pops FLAGS"),
+        "{pipeline}"
+    );
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
+}
+
+#[test]
+fn nested_enter_is_exact_in_ne_profile_86() {
+    let body = [
+        0xc8, 0x08, 0x00, 0x02, // enter 8, 2
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("__x86_enter_alloc8_level2"), "{pipeline}");
+    assert!(!pipeline.contains("ConflictingWrites"), "{pipeline}");
+    assert!(!pipeline.contains("pushes a display chain"), "{pipeline}");
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
+}
+
+#[test]
+fn indirect_far_transfers_are_modeled_in_ne_profile_86() {
+    let body = [
+        0xbf, 0x00, 0x02, // mov di, 0x200
+        0xff, 0x2f, // jmp far [di]
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let pipeline = decompiled(&graph);
+    assert!(pipeline.contains("__jump_indirect("), "{pipeline}");
+    assert!(pipeline.contains("ds_base"), "{pipeline}");
+    assert!(!pipeline.contains("indirect far transfer"), "{pipeline}");
+    assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
+}
+
 /// A small deterministic generator for the mutation loop.
 struct XorShift(u64);
 
@@ -546,4 +1142,1370 @@ fn mutated_modules_never_panic_from_parse_to_pseudocode() {
     }
     assert!(opened > 500, "{opened}");
     assert!(decompiled_count > 500, "{decompiled_count}");
+}
+
+/// A module whose code transfers indirectly through two far pointers stored
+/// in a data segment: `call far [0x0004]` reaches internal `1:0010`, and
+/// `call far [0x0008]` reaches `KERNEL.91`.
+pub(crate) fn data_far_table_module() -> Vec<u8> {
+    let mut one = vec![
+        0xff, 0x1e, 0x04, 0x00, // call far [0x0004]
+        0xff, 0x1e, 0x08, 0x00, // call far [0x0008]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 mov ax,1; retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![far(0, 0x04, 1, 0x0010), far(1, 0x08, 1, 91)],
+            ),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+/// Like `named_module`, but ordinal 3 has no resident or non-resident name.
+pub(crate) fn ordinal_only_module() -> Vec<u8> {
+    let one = vec![0xc3];
+    let mut two = vec![0x31, 0xc0, 0xcb];
+    two.resize(0x30, 0x90);
+    let entry_table = [
+        2, 2, 0, 0x10, 0, 0, 0x20, 0, // ordinals 1 and 2 in segment 2
+        1, 1, 0, 0x00, 0, // ordinal 3 in segment 1 (no name)
+        1, 1, 0, 0x00, 0, // ordinal 4 in segment 1 (same address, no name)
+        0, 0,
+    ];
+    let mut file = module(
+        &[code(&one, Vec::new()), code(&two, Vec::new())],
+        (1, 0),
+        &[],
+        &entry_table,
+    );
+    put16(&mut file, NE + 0x0c, 0x8002);
+    let resident_offset = (file.len() - NE) as u16;
+    file.extend_from_slice(&pascal_name("NAMED", 0));
+    file.extend_from_slice(&pascal_name("ExportOne", 1));
+    file.extend_from_slice(&pascal_name("ExportTwo", 2));
+    file.push(0);
+    put16(&mut file, NE + 0x26, resident_offset);
+    let nonresident_offset = u32::try_from(file.len()).unwrap();
+    file.extend_from_slice(&nonresident_name("ExportTwoFull", 2));
+    file.extend_from_slice(&[0, 0, 0]);
+    file[NE + 0x2c..NE + 0x30].copy_from_slice(&nonresident_offset.to_le_bytes());
+    file
+}
+
+#[test]
+fn ordinal_only_entry_table_exports_get_inferred_names() {
+    let file = ordinal_only_module();
+    let module = parsed(&file);
+    let metadata = crate::ne::read_ne_metadata_from_bytes(&file, &module);
+    assert_eq!(metadata.exports.len(), 4);
+    assert_eq!(metadata.exports[2].ordinal, 3);
+    assert_eq!(metadata.exports[2].name, None);
+    assert_eq!(metadata.exports[2].address, Some(0x1_0000));
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-ordinal-only");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let image = open(&file).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    let names: Vec<_> = (0..index.name_count())
+        .map(|ordinal| index.name(ordinal))
+        .collect();
+    assert!(
+        names.iter().any(|name| name.name == "ne_ordinal_3"
+            && name.address == 0x1_0000
+            && name.kind == crate::function_index::NameKind::Function),
+        "missing ordinal-only name: {names:?}"
+    );
+    assert!(
+        index.at_entry(0x1_0000).is_some_and(
+            |function| function.has_evidence(crate::function_index::evidence::NE_ENTRY_TABLE)
+        ),
+        "ordinal-only export did not seed a function"
+    );
+}
+
+#[test]
+fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
+    let file = data_far_table_module();
+    let image = open(&file).unwrap();
+    let relocations = image.ne_relocation_index().unwrap().unwrap();
+    assert_eq!(
+        crate::ne_far_refs::indirect_far_referenced_slots(&image),
+        [0x2_0004, 0x2_0008].into_iter().collect()
+    );
+    assert_eq!(
+        relocations.get(&0x2_0004),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0010 })
+    );
+    assert!(matches!(
+        relocations.get(&0x2_0008),
+        Some(crate::ne::NeRelocation::Import { library, ordinal: Some(91), .. })
+            if library == "KERNEL"
+    ));
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let import = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0004)
+        .expect("indirect far import call");
+    let transfer = import.pe_import.as_deref().expect("annotated import");
+    assert_eq!(transfer.use_site.slot_address, 0x2_0008);
+    assert_eq!(transfer.use_site.load_address, 0x1_0004);
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert_eq!(transfer.target.ordinal, Some(91));
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 2 calls"),
+        "{listing}"
+    );
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
+    assert!(listing.contains("sub_10010("), "{listing}");
+    assert!(!listing.contains("d0 = live_in("), "{listing}");
+}
+
+/// A module whose entry pushes `pushes`, calls the relocated `KERNEL.91`
+/// import, executes `after`, then returns far.
+fn import_stack_module(pushes: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut one = pushes.to_vec();
+    one.extend_from_slice(&[0xff, 0x1e, 0x08, 0x00]); // call far [0x0008]
+    one.extend_from_slice(after);
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn relocated_import_calls_infer_pascal_callee_pops_from_pushed_arguments() {
+    // push bx; push ax; call far [0x0008] (KERNEL.91); retf
+    let file = import_stack_module(&[0x53, 0x50], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let find_call = |schema: u32| {
+        crate::ir::lift_function_for_schema(&graph, schema)
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| {
+                instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+            })
+            .expect("the import call is lifted")
+            .clone()
+    };
+    let call = find_call(crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION);
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.far && conv.callee_pops == 4
+                && conv.basis == crate::ir::X86_16Basis::ImportPascal
+        )),
+        "{:?}",
+        call.effects
+    );
+    assert!(
+        call.effects
+            .iter()
+            .any(crate::x86_16_abi::is_stack_adjustment)
+    );
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_pascal_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
+    // The previous schema keeps the assumed caller-cleanup convention.
+    let older = find_call(crate::ir::X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION);
+    assert!(
+        older.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.callee_pops == 0 && conv.basis == crate::ir::X86_16Basis::Assumed
+        )),
+        "{:?}",
+        older.effects
+    );
+}
+
+#[test]
+fn relocated_import_with_caller_cleanup_does_not_double_count() {
+    // push ax; call far [0x0008] (KERNEL.91); add sp, 2; retf
+    let file = import_stack_module(&[0x50], &[0x81, 0xc4, 0x02, 0x00]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }))
+        })
+        .expect("the import call is lifted");
+    assert!(
+        call.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(conv),
+                ..
+            } if conv.callee_pops == 0 && conv.basis == crate::ir::X86_16Basis::CallerCleanup
+        )),
+        "{:?}",
+        call.effects
+    );
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn ne_exports_seed_discovery_candidates() {
+    let file = named_module();
+    let image = open(&file).unwrap();
+    let seeded = |ne_exports: bool| {
+        crate::discovery::discover_with_policy(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+            crate::discovery::DiscoveryPolicy {
+                ne_exports,
+                ..crate::discovery::DiscoveryPolicy::CURRENT
+            },
+        )
+    };
+    let with = seeded(true);
+    let without = seeded(false);
+    // The entry table names three ordinals: two in segment 2 and one in
+    // segment 1. Every one of them is code, so every one of them starts a
+    // function.
+    for (address, ordinal) in [(0x2_0010_u64, 1_u16), (0x2_0020, 2), (0x1_0000, 3)] {
+        let found = with.candidates.iter().any(|candidate| {
+            candidate.address == address
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::NeExport { ordinal: seen }
+                            if *seen == ordinal
+                    )
+                })
+        });
+        assert!(
+            found,
+            "the export of ordinal {ordinal} did not seed {address:#x}: {:?}",
+            with.candidates
+        );
+    }
+    // The name the resident name table gives the first ordinal names the
+    // candidate.
+    let named = with
+        .candidates
+        .iter()
+        .find(|candidate| candidate.address == 0x2_0010)
+        .expect("the export of ordinal 1");
+    assert_eq!(named.name.as_deref(), Some("ExportOne"));
+    // Without the marker the exported ordinals are not candidates, except
+    // the one the module's own entry point names.
+    for address in [0x2_0010_u64, 0x2_0020] {
+        assert!(
+            !without
+                .candidates
+                .iter()
+                .any(|candidate| candidate.address == address),
+            "{address:#x} was a candidate without the export seeds"
+        );
+    }
+}
+
+#[test]
+fn indirect_far_calls_through_a_data_pointer_table_record_call_edges() {
+    let file = data_far_table_module();
+    let image = open(&file).unwrap();
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    assert!(
+        discovery.candidates.iter().any(|candidate| {
+            candidate.address == 0x1_0010
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::NeFarCall {
+                            patch_address: 0x2_0004
+                        }
+                    )
+                })
+        }),
+        "data far pointer table did not seed its internal target"
+    );
+    let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0000
+                && row.target == 0x1_0010
+                && row.kind == crate::quick_refs::RefKind::Call
+        }),
+        "missing internal call edge: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0000
+                && row.target == 0x2_0004
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing indirect slot xref: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0004
+                && row.target == 0x2_0008
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing import slot xref: {rows:?}"
+    );
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-data-far-table");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    let import = index.import_at(0x2_0008).expect("named import slot");
+    assert_eq!(import.name, "ordinal#91");
+    assert_eq!(import.detail.as_deref(), Some("KERNEL"));
+}
+
+/// Code loads `bx`/`si` with a far-pointer slot offset and then performs a
+/// register-indexed `call far [bx]` / `jmp far [si]`.
+pub(crate) fn register_far_module() -> Vec<u8> {
+    let mut one = vec![
+        0xbb, 0x08, 0x00, // mov bx, 0x0008 (KERNEL.91 import slot)
+        0xff, 0x1f, // call far [bx]
+        0x8d, 0x36, 0x04, 0x00, // lea si, [0x0004] (internal 1:0010 slot)
+        0xff, 0x2c, // jmp far [si]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 mov ax,1; retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![far(0, 0x04, 1, 0x0010), far(1, 0x08, 1, 91)],
+            ),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn register_indexed_indirect_far_transfers_resolve_and_annotate_imports() {
+    let file = register_far_module();
+    let image = open(&file).unwrap();
+    assert_eq!(
+        crate::ne_far_refs::indirect_far_referenced_slots(&image),
+        [0x2_0004, 0x2_0008].into_iter().collect()
+    );
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let import = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0003)
+        .expect("call far [bx]");
+    let transfer = import.pe_import.as_deref().expect("annotated import");
+    assert_eq!(transfer.use_site.slot_address, 0x2_0008);
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert_eq!(transfer.target.ordinal, Some(91));
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far"),
+        "{listing}"
+    );
+    assert!(listing.contains("KERNEL_ordinal_91("), "{listing}");
+    assert!(listing.contains("__jump_unrecovered(0x10010)"), "{listing}");
+    let rows = crate::quick_refs::ne_far_transfer_rows_for_test(&image);
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0009
+                && row.target == 0x1_0010
+                && row.kind == crate::quick_refs::RefKind::Jump
+        }),
+        "missing jump edge from jmp far [si]: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.source == 0x1_0003
+                && row.target == 0x2_0008
+                && row.kind == crate::quick_refs::RefKind::IndirectCallSlot
+        }),
+        "missing indirect slot xref: {rows:?}"
+    );
+}
+
+/// A data table of split `Offset16` + `Selector16` far pointers, plus a
+/// low-byte patch and an 80x87 OS fixup, referenced by `mov bx, 0x0004;
+/// call far [bx]`.
+pub(crate) fn split_fixup_table_module() -> Vec<u8> {
+    let mut one = vec![
+        0xbb, 0x04, 0x00, // mov bx, 0x0004
+        0xff, 0x1f, // call far [bx]
+        0xcb, // retf
+    ];
+    one.resize(0x10, 0x90);
+    one.extend_from_slice(&[0xb8, 0x01, 0x00, 0xcb]); // 1:0010 callback
+    one.resize(0x18, 0x90);
+    one.extend_from_slice(&[0xb8, 0x02, 0x00, 0xcb]); // 1:0018 callback
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    // offset 0x0004 -> 1:0010, selector 1 at 0x0006
+    put16(&mut data_bytes, 0x04, 0xffff);
+    put16(&mut data_bytes, 0x06, 0xffff);
+    // offset 0x0008 -> 1:0018, selector 1 at 0x000a
+    put16(&mut data_bytes, 0x08, 0xffff);
+    put16(&mut data_bytes, 0x0a, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(
+                &data_bytes,
+                vec![
+                    [5, 0, 0x04, 0x00, 1, 0, 0x10, 0], // Offset16 internal 1:0010
+                    [2, 0, 0x06, 0x00, 1, 0, 0, 0],    // Selector16 segment 1
+                    [5, 0, 0x08, 0x00, 1, 0, 0x18, 0], // Offset16 internal 1:0018
+                    [2, 0, 0x0a, 0x00, 1, 0, 0, 0],    // Selector16 segment 1
+                    [0, 0, 0x0c, 0x00, 1, 0, 0x01, 0], // Offset8 low byte
+                    [3, 3, 0x0e, 0x00, 0, 0, 0, 0],    // OS fixup
+                ],
+            ),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn split_offset_selector_relocations_reconstruct_callback_tables_and_fixup_counts() {
+    let file = split_fixup_table_module();
+    let image = open(&file).unwrap();
+    let inspection = read_ne_inspection(&mut Cursor::new(&file)).unwrap();
+    assert_eq!(inspection.fixup_counts.offset, 2);
+    assert_eq!(inspection.fixup_counts.selector, 2);
+    assert_eq!(inspection.fixup_counts.low_byte, 1);
+    assert_eq!(inspection.fixup_counts.os_fixup, 1);
+
+    let reconstructed = crate::ne_far_refs::reconstructed_far_pointers(&image);
+    assert_eq!(
+        reconstructed.get(&0x2_0004),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0010 })
+    );
+    assert_eq!(
+        reconstructed.get(&0x2_0008),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x1_0018 })
+    );
+    let fixups = image.ne_fixup_index().unwrap().unwrap();
+    assert_eq!(
+        fixups.get(&0x2_000c).unwrap().source,
+        crate::ne::NeFixupSource::LowByte
+    );
+    assert_eq!(
+        fixups.get(&0x2_000e).unwrap().target,
+        crate::ne::NeFixupTarget::OsFixup { reference: 0 }
+    );
+
+    let callbacks = crate::ne_far_refs::callback_pointer_targets(&image);
+    assert_eq!(callbacks, vec![(0x2_0004, 0x1_0010), (0x2_0008, 0x1_0018)]);
+
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    for address in [0x1_0010, 0x1_0018] {
+        assert!(
+            discovery.candidates.iter().any(|candidate| {
+                candidate.address == address
+                    && candidate.evidence.iter().any(|item| {
+                        matches!(item, crate::discovery::CandidateEvidence::NeCallback { .. })
+                    })
+            }),
+            "callback at {address:#x} was not seeded: {:?}",
+            discovery.candidates
+        );
+    }
+
+    let scratch = crate::strings::fixtures::Scratch::new("ne-split-fixups");
+    let root = scratch.0.clone();
+    let binary_id = crate::strings::import_fixture(&root, &file);
+    let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
+    let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
+    assert!(
+        index.at_entry(0x1_0010).is_some_and(
+            |function| function.has_evidence(crate::function_index::evidence::NE_CALLBACK)
+        ),
+        "callback evidence missing from the function index"
+    );
+    let names: Vec<_> = (0..index.name_count())
+        .map(|ordinal| index.name(ordinal))
+        .collect();
+    assert!(
+        names.iter().any(|name| name.name == "ne_callback_1_10"),
+        "callback name missing: {names:?}"
+    );
+}
+
+#[test]
+fn persistent_xref_index_records_ne_control_and_import_rows() {
+    let file = register_far_module();
+    let mut path = std::env::temp_dir();
+    path.push(format!("zword-ne-xref-{}.exe", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let scratch = crate::strings::fixtures::Scratch::new("ne-xref-build");
+    let root = scratch.0.clone();
+    let binary = crate::store::snapshot_input(&path, &root, 4096)
+        .unwrap()
+        .binary_id;
+    let prepared =
+        crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+            .unwrap();
+    while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
+        .unwrap()
+        .pending
+        != 0
+    {}
+    let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
+    let answer =
+        crate::references::page(&root, &binary, &index.index_id, 0x2_0008, 0, 100).unwrap();
+    assert!(
+        answer.references.iter().any(|row| {
+            row.source == 0x1_0003 && row.kind == crate::references::ReferenceKind::ImportCall
+        }),
+        "missing NE import call row: {:?}",
+        answer.references
+    );
+    let internal =
+        crate::references::page(&root, &binary, &index.index_id, 0x1_0010, 0, 100).unwrap();
+    assert!(
+        internal.references.iter().any(|row| {
+            row.source == 0x1_0009 && row.kind == crate::references::ReferenceKind::Jump
+        }),
+        "missing NE indirect jump row: {:?}",
+        internal.references
+    );
+    let _ = std::fs::remove_file(&path);
+
+    // Direct far transfers (`9a`/`ea`) also produce persistent call rows.
+    let file = entry_module();
+    std::fs::write(&path, &file).unwrap();
+    let binary = crate::store::snapshot_input(&path, &root, 4096)
+        .unwrap()
+        .binary_id;
+    let prepared =
+        crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+            .unwrap();
+    while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
+        .unwrap()
+        .pending
+        != 0
+    {}
+    let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
+    let direct =
+        crate::references::page(&root, &binary, &index.index_id, 0x2_0000, 0, 100).unwrap();
+    assert!(
+        direct.references.iter().any(|row| {
+            row.source == 0x1_000b && row.kind == crate::references::ReferenceKind::Call
+        }),
+        "missing NE direct far call row: {:?}",
+        direct.references
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let calls_at = |schema: u32| {
+        crate::ir::lift_function_for_schema(&graph, schema)
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| matches!(instruction.address, 0x1_0006 | 0x1_000b))
+            .map(|instruction| (instruction.status, instruction.effects.clone()))
+            .collect::<Vec<_>>()
+    };
+    let old = calls_at(crate::ir::X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION);
+    assert_eq!(old.len(), 2);
+    for (status, effects) in &old {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                crate::ir::Effect::Call { .. },
+                crate::ir::Effect::Opaque { .. }
+            ]
+        ));
+    }
+    let assumed = calls_at(crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION);
+    assert_eq!(assumed.len(), 2);
+    for (status, effects) in &assumed {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16Cdecl,
+                    link_address: None,
+                    go_evidence: None,
+                    ..
+                }]
+            ),
+            "unexpected ABI call effects: {effects:?}"
+        );
+    }
+    let inferred = calls_at(crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION);
+    assert_eq!(inferred.len(), 2);
+    for (status, effects) in &inferred {
+        assert_eq!(*status, crate::ir::LiftStatus::Partial);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                        far: true,
+                        callee_pops: 0,
+                        basis: crate::ir::X86_16Basis::Assumed,
+                    }),
+                    link_address: None,
+                    go_evidence: None,
+                    ..
+                }]
+            ),
+            "unexpected inferred call effects: {effects:?}"
+        );
+    }
+}
+
+#[test]
+fn sixteen_bit_assumed_abi_preserves_callee_saved_registers_and_segment_bases() {
+    use crate::ir::CallConvention;
+    let convention = CallConvention::X86_16Cdecl;
+    assert_eq!(convention.name(), "x86_16_cdecl");
+    assert_eq!(convention.input_registers(), &["sp"]);
+    for root in ["sp", "bx", "si", "di", "bp"] {
+        assert!(convention.preserves_register(root), "{root}");
+    }
+    for root in ["ax", "cx", "dx", "cs"] {
+        assert!(!convention.preserves_register(root), "{root}");
+    }
+    for segment in ["ds", "es", "ss"] {
+        assert!(convention.preserves_segment_base(segment), "{segment}");
+    }
+    assert!(!convention.preserves_segment_base("cs"));
+    assert_eq!(
+        crate::decompile::ssa_build::integer_return_register(convention),
+        Some("ax")
+    );
+    assert_eq!(
+        crate::decompile::calls::stack_argument_slot_bytes(convention),
+        2
+    );
+    assert_eq!(
+        crate::decompile::calls::stack_pointer(convention),
+        Some("sp")
+    );
+    assert_eq!(
+        crate::decompile::calls::outgoing_stack_base(convention),
+        Some(0)
+    );
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(convention),
+        Some(2)
+    );
+}
+
+#[test]
+fn profile_87_names_ne_calls_under_the_assumed_abi() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+    );
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far"),
+        "{listing}"
+    );
+    assert!(
+        !listing.contains("16-bit call stack and ABI effects are not modeled"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn segment_base_writes_stay_in_the_native_pipeline() {
+    // `rep movsb` carries a bounded opaque effect over `ds_base` and
+    // `es_base`: renaming must find those variables instead of failing the
+    // native SSA build and falling back to the legacy flat listing.
+    let body = [
+        0xbe, 0x00, 0x02, // mov si, 0x200
+        0xbf, 0x00, 0x04, // mov di, 0x400
+        0xb9, 0x04, 0x00, // mov cx, 4
+        0xf3, 0xa4, // rep movsb
+        0xcb, // retf
+    ];
+    let file = module(&[code(&body, Vec::new())], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        },
+    )
+    .unwrap();
+    let profile =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    let ir = crate::ir::lift_function(&graph);
+    let build = crate::decompile::ssa_build::build(
+        &ir,
+        &crate::decompile::pipeline::build_options(profile),
+    );
+    assert!(build.is_ok(), "{:?}", build.err());
+    let listing = decompiled(&graph);
+    assert!(listing.contains("es_base=es_base"), "{listing}");
+    assert!(!listing.contains("d0 = live_in("), "{listing}");
+}
+
+/// A far caller at 1:0000 calling a `__pascal` far callee at 2:0000 whose
+/// `retf 4` removes four bytes of stack arguments. The caller does not clean
+/// up the stack itself.
+fn pascal_module() -> Vec<u8> {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, // push bp; mov bp,sp
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far 2:0000 at 0x03
+        0x5d, 0xcb, // pop bp; retf
+    ];
+    one.resize(0x20, 0x90);
+    let mut two = vec![
+        0xb8, 0x01, 0x00, // mov ax,1
+        0xca, 0x04, 0x00, // retf 4
+    ];
+    two.resize(0x10, 0x90);
+    module(
+        &[
+            code(&one, vec![far(0, 0x04, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_address() {
+    let file = pascal_module();
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee stack: ")
+                && warning.contains("0x20000 far pops4")),
+        "missing callee summary: {:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0003)
+        .expect("far call");
+    assert_eq!(call.status, crate::ir::LiftStatus::Partial);
+    assert!(
+        matches!(
+            call.effects.as_slice(),
+            [
+                crate::ir::Effect::AbiCall {
+                    convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                        far: true,
+                        callee_pops: 4,
+                        basis: crate::ir::X86_16Basis::CalleeReturns,
+                    }),
+                    ..
+                },
+                adjustment,
+            ] if crate::x86_16_abi::is_stack_adjustment(adjustment)
+        ),
+        "unexpected pascal call effects: {:?}",
+        call.effects
+    );
+    assert_eq!(
+        crate::callee_effects::kept_call(&call.effects),
+        Some(crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+            far: true,
+            callee_pops: 4,
+            basis: crate::ir::X86_16Basis::CalleeReturns,
+        }))
+    );
+    let convention = crate::x86_16_abi::own_convention(&ir);
+    assert_eq!(
+        convention,
+        crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+            far: true,
+            callee_pops: 0,
+            basis: crate::ir::X86_16Basis::OwnReturns,
+        })
+    );
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(convention),
+        Some(4)
+    );
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(crate::ir::CallConvention::X86_16Cdecl),
+        Some(2)
+    );
+    let listing = decompiled(&graph);
+    assert!(
+        listing.contains("// assumes: x86_16_pascal_far"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, // push bp; mov bp,sp
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far 2:0000 at 0x03
+        0x83, 0xc4, 0x04, // add sp,4
+        0x5d, 0xcb, // pop bp; retf
+    ];
+    one.resize(0x20, 0x90);
+    let mut two = vec![0xb8, 0x01, 0x00, 0xca, 0x04, 0x00]; // mov ax,1; retf 4
+    two.resize(0x10, 0x90);
+    let file = module(
+        &[
+            code(&one, vec![far(0, 0x04, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0003)
+        .expect("far call");
+    assert!(
+        matches!(
+            call.effects.as_slice(),
+            [crate::ir::Effect::AbiCall {
+                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                    far: true,
+                    callee_pops: 0,
+                    basis: crate::ir::X86_16Basis::CallerCleanup,
+                }),
+                ..
+            }]
+        ),
+        "unexpected caller-cleanup effects: {:?}",
+        call.effects
+    );
+}
+
+#[test]
+fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
+    let mut one = vec![
+        0x60, // pusha
+        0x0f, 0xa4, 0xc3, 0x04, // shld bx, ax, 4
+        0x87, 0x07, // xchg [bx], ax (implicitly locked)
+        0xd7, // xlatb
+        0x27, // daa
+        0x61, // popa
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let file = module(&[code(&one, Vec::new())], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let selected =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(selected.id),
+        crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
+    );
+    assert_eq!(
+        selected.ir_schema,
+        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
+    );
+    let ir =
+        crate::ir::lift_function_for_schema(&graph, crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION);
+    assert_eq!(ir.partial_count, 0);
+    assert_eq!(ir.opaque_count, 0);
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        assert_eq!(
+            instruction.status,
+            crate::ir::LiftStatus::Exact,
+            "at 0x{:x}: {:?}",
+            instruction.address,
+            instruction.effects
+        );
+    }
+}
+
+/// Same-root 8-bit `xchg` aliases (`xchg al,ah`, `xchg bl,bh`) publish one
+/// 16-bit byte swap, so the SSA builder must not downgrade the instruction
+/// for writing the same variable twice.
+#[test]
+fn same_root_byte_xchg_does_not_conflict_in_ssa() {
+    let mut one = vec![
+        0x86, 0xc4, // xchg al, ah
+        0x86, 0xdf, // xchg bl, bh
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let file = module(&[code(&one, Vec::new())], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(ir.opaque_count, 0);
+    let ssa = crate::ssa::build_ssa(&ir);
+    assert!(
+        !ssa.issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites),
+        "{:?}",
+        ssa.issues
+    );
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("conflicting writes"), "{listing}");
+    // Schema 68 keeps the saved text of earlier profiles, where the same
+    // instruction downgraded on two writes to the same root variable.
+    let earlier = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+    );
+    assert!(
+        crate::ssa::build_ssa(&earlier)
+            .issues
+            .contains(&crate::ssa::SsaIssue::ConflictingWrites)
+    );
+}
+
+/// The NE loader zero-fills a segment from `file_size` to `memory_size`,
+/// while code reads stop at the file-backed bytes. A `retf imm16` at that
+/// edge loses its high immediate byte, and schema 70 completes it with the
+/// loader's zero byte.
+#[test]
+fn zero_filled_segment_tail_completes_truncated_return() {
+    let mut one = vec![
+        0x55, // push bp
+        0x8b, 0xec, // mov bp, sp
+        0x5d, // pop bp
+        0xca, 0x04, // retf 4; high immediate byte in the zero-filled tail
+    ];
+    let mut seg = code(&one, Vec::new());
+    seg.memory_size = one.len() as u16 + 2;
+    let file = module(&[seg], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let tail = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|insn| insn.address == 0x1_0004)
+        .expect("the segment-tail instruction");
+    assert_eq!(tail.flow.as_str(), "invalid");
+    assert_eq!(tail.bytes.as_str(), "ca04");
+    fn tail_insn(ir: &crate::ir::FunctionIr) -> &crate::ir::InstructionIr {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|insn| insn.address == 0x1_0004)
+            .expect("the segment-tail instruction is lifted")
+    }
+    // Schema 69 keeps the opaque "source bytes do not decode" text.
+    let earlier = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(tail_insn(&earlier).status, crate::ir::LiftStatus::Opaque);
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(tail_insn(&ir).status, crate::ir::LiftStatus::Exact);
+    assert!(
+        tail_insn(&ir)
+            .effects
+            .contains(&Effect::Return { stack_pop_bytes: 4 })
+    );
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("source bytes do not decode"), "{listing}");
+}
+
+/// `mov bx, 0x0004` followed by harmless instructions before `call far [bx]`:
+/// straight-line constant propagation must reach the far transfer.
+#[test]
+fn indirect_far_resolves_through_straight_line_constant_propagation() {
+    let mut one = vec![
+        0xbb, 0x04, 0x00, // mov bx, 0x0004
+        0x90, // nop
+        0x3d, 0x01, 0x00, // cmp ax, 1
+        0x51, // push cx
+        0xff, 0x1f, // call far [bx] at 0x0008
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let data_bytes = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let sites = crate::ne_far_refs::indirect_far_sites(&image);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0].source, 0x1_0008);
+    assert_eq!(sites[0].slot, 0x2_0004);
+    assert_eq!(sites[0].target, 0x1_0010);
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let call = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0008)
+        .expect("call far [bx]");
+    assert_eq!(
+        call.pe_import.as_deref().unwrap().target.slot_address,
+        0x1_0010
+    );
+    let listing = decompiled(&graph);
+    assert!(listing.contains("sub_10010("), "{listing}");
+}
+
+/// The bytes `ff 1e 04 00` inside `mov ax, 0x1eff; add al, 0` are not an
+/// instruction boundary, so the byte-wise scanner must not mistake them for
+/// `call far [0x0004]`.
+#[test]
+fn indirect_far_scan_follows_instruction_boundaries_not_immediates() {
+    let mut one = vec![
+        0xb8, 0xff, 0x1e, // mov ax, 0x1eff
+        0x04, 0x00, // add al, 0
+        0xcb, // retf
+    ];
+    one.resize(0x20, 0x90);
+    let data_bytes = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    assert!(crate::ne_far_refs::indirect_far_sites(&image).is_empty());
+    assert!(crate::ne_far_refs::callback_pointer_targets(&image).is_empty());
+}
+
+/// When two data segments expose a far pointer at the same 16-bit offset,
+/// `static_slot_candidates` orders data addresses ascending, so resolution is
+/// deterministic and does not depend on the order relocation rows were read.
+#[test]
+fn static_slot_disambiguation_is_deterministic_across_data_segments() {
+    let mut one = vec![0xff, 0x1e, 0x04, 0x00, 0xcb]; // call far [0x0004]; retf
+    one.resize(0x10, 0x90);
+    let low = vec![0_u8; 0x10];
+    let high = vec![0_u8; 0x10];
+    let file = module(
+        &[
+            code(&one, Vec::new()),
+            data(&high, vec![far(0, 0x04, 1, 0x0018)]),
+            data(&low, vec![far(0, 0x04, 1, 0x0010)]),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let candidates = crate::ne_far_refs::static_slot_candidates(&image, 0x0004);
+    assert_eq!(candidates, vec![0x2_0004, 0x3_0004, 0x1_0004]);
+    let slots = crate::ne_far_refs::far_pointer_slots(&image);
+    let (slot, target) =
+        crate::ne_far_refs::resolve_static_slot(&image, &slots, 0x0004).expect("resolved slot");
+    assert_eq!(slot, 0x2_0004);
+    assert_eq!(
+        target,
+        &crate::ne::NeRelocation::Internal { address: 0x1_0018 }
+    );
+}
+
+/// A module whose entry calls the relocated `KERNEL.91` far import and
+/// returns far with `add sp, 2` (caller cleanup).
+fn import_cdecl_module(pushes: &[u8]) -> Vec<u8> {
+    let mut one = pushes.to_vec();
+    one.extend_from_slice(&[0xff, 0x1e, 0x08, 0x00]); // call far [0x0008]
+    one.extend_from_slice(&[0x81, 0xc4, 0x02, 0x00]); // add sp, 2
+    one.push(0xcb); // retf
+    one.resize(0x20, 0x90);
+    let mut data_bytes = vec![0_u8; 0x10];
+    put16(&mut data_bytes, 0x08, 0xffff);
+    module(
+        &[
+            code(&one, Vec::new()),
+            data(&data_bytes, vec![far(1, 0x08, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+/// The text of the first call to `KERNEL_ordinal_91` in `listing`.
+fn first_import_call(listing: &str) -> &str {
+    let start =
+        listing.find("KERNEL_ordinal_91(").expect("the import call") + "KERNEL_ordinal_91(".len();
+    let mut depth = 0usize;
+    for (offset, byte) in listing.as_bytes()[start..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return &listing[start..start + offset],
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    panic!("the argument list closes");
+}
+
+#[test]
+fn ne_calls_show_their_recovered_stack_arguments() {
+    // push bx; push ax; call far [0x0008] (KERNEL.91); retf
+    let file = import_stack_module(&[0x53, 0x50], &[]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("/* unknown arguments */"), "{listing}");
+    let arguments = first_import_call(&listing);
+    assert!(arguments.contains("ax"), "{listing}");
+    assert!(arguments.contains("bx"), "{listing}");
+    assert!(listing.contains("/* arguments inferred */"), "{listing}");
+    // The far call lowers normally: no opaque effect follows it.
+    assert!(!listing.contains("unmodeled instruction"), "{listing}");
+    // The earlier profile (semantic row 91, IR schema 67) keeps the
+    // unknown argument list: the recovery is gated on the schema.
+    let older = crate::decompile::pipeline::run(
+        &graph,
+        &crate::decompile::pipeline::Context::for_profile(
+            crate::decompile::profile::with_explicit_call_arguments(
+                crate::decompile::profile::x86_16_segment_base_ssa(),
+            ),
+        ),
+    )
+    .decompilation
+    .lines
+    .iter()
+    .map(|line| line.text.as_str())
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(older.contains("KERNEL_ordinal_91(?)"), "{older}");
+}
+
+#[test]
+fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
+    // push ax; call far [0x0008] (KERNEL.91); add sp, 2; retf
+    let file = import_cdecl_module(&[0x50]);
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let listing = decompiled(&graph);
+    assert!(!listing.contains("/* unknown arguments */"), "{listing}");
+    let arguments = first_import_call(&listing);
+    assert!(arguments.contains("ax"), "{listing}");
+    assert!(!listing.contains("unmodeled instruction"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
+        "{listing}"
+    );
 }

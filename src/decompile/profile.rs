@@ -20,6 +20,11 @@ use crate::ir::{
     NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
+    X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+    X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+    X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+    X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION, X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
     X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
     graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
     graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
@@ -1600,6 +1605,46 @@ pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
 /// pointer at entry (`local_8`) as on x86 and AArch64. Every other
 /// architecture lifts under schema 61 as under schema 60.
 pub const ARM32_INDIRECT_PROFILE: ProfileId = 85;
+/// The dispatcher of `current()` after row 85, and the profile it selects for
+/// an NE graph with modeled segment bases (IR schema 62): every other graph
+/// keeps row 85's selection.
+pub const X86_16_SEGMENT_BASES_PROFILE: ProfileId = 86;
+/// The dispatcher of `current()` after row 86, and the profile it selects for
+/// an NE graph with an assumed 16-bit calling convention (IR schema 63): every
+/// other graph keeps row 86's selection.
+pub const X86_16_CALL_ABI_PROFILE: ProfileId = 87;
+/// The dispatcher of `current()` after row 87, and the profile it selects for
+/// an NE graph with an inferred per-call convention (IR schema 64): every
+/// other graph keeps row 87's selection.
+pub const X86_16_CALL_CONVENTION_PROFILE: ProfileId = 88;
+/// The dispatcher of `current()` after row 88, and the profile it selects for
+/// an NE graph with the extended 16-bit scalar lift (IR schema 65): every
+/// other graph keeps row 88's selection.
+pub const X86_16_SCALAR_EXTENSIONS_PROFILE: ProfileId = 89;
+/// The dispatcher of `current()` after row 89, and the profile it selects for
+/// an NE graph with inferred `__pascal` argument bytes on relocated import
+/// calls (IR schema 66): every other graph keeps row 89's selection.
+pub const X86_16_IMPORT_STACK_BALANCE_PROFILE: ProfileId = 90;
+/// The dispatcher of `current()` after row 90, and the profile it selects for
+/// an NE graph whose segment-base pseudo-registers are interned in the native
+/// SSA builder (IR schema 67): every other graph keeps row 90's selection.
+pub const X86_16_SEGMENT_BASE_SSA_PROFILE: ProfileId = 91;
+/// The dispatcher of `current()` after row 91, and the profile it selects for
+/// an NE graph with recovered stack arguments (IR schema 68): every other
+/// graph keeps row 91's selection.
+pub const X86_16_STACK_ARGUMENTS_PROFILE: ProfileId = 92;
+/// The dispatcher of `current()` after row 92, and the profile it selects for
+/// an NE graph with single-write same-root byte `XCHG` (IR schema 69): every
+/// other graph keeps row 92's selection.
+pub const X86_16_XCHG_BYTE_ALIAS_PROFILE: ProfileId = 93;
+/// The dispatcher of `current()` after row 93, and the profile it selects for
+/// an NE graph whose segment-tail truncated instructions use the loader's
+/// zero-filled tail (IR schema 70): every other graph keeps row 93's selection.
+pub const X86_16_ZERO_FILLED_TAIL_PROFILE: ProfileId = 94;
+/// The dispatcher of `current()` after row 94, and the profile it selects for
+/// an NE graph with wider 32-bit operand/address forms and named 386/x87
+/// boundaries (IR schema 71): every other graph keeps row 94's selection.
+pub const X86_16_WIDE_FORMS_PROFILE: ProfileId = 95;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -2068,7 +2113,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = ARM32_INDIRECT_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_16_WIDE_FORMS_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -2260,9 +2305,87 @@ static AARCH64_PE_GAPS: SemanticProfile =
 static ARM32_INDIRECT: SemanticProfile =
     native_row(ARM32_INDIRECT_PROFILE, ARM32_INDIRECT_IR_SCHEMA_VERSION);
 
+static X86_16_SEGMENT_BASES: SemanticProfile = native_row(
+    X86_16_SEGMENT_BASES_PROFILE,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+);
+
+static X86_16_CALL_ABI: SemanticProfile =
+    native_row(X86_16_CALL_ABI_PROFILE, X86_16_CALL_ABI_IR_SCHEMA_VERSION);
+
+static X86_16_CALL_CONVENTION: SemanticProfile = native_row(
+    X86_16_CALL_CONVENTION_PROFILE,
+    X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
+);
+
+static X86_16_SCALAR_EXTENSIONS: SemanticProfile = native_row(
+    X86_16_SCALAR_EXTENSIONS_PROFILE,
+    X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+);
+
+static X86_16_IMPORT_STACK_BALANCE: SemanticProfile = native_row(
+    X86_16_IMPORT_STACK_BALANCE_PROFILE,
+    X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION,
+);
+
+static X86_16_SEGMENT_BASE_SSA: SemanticProfile = native_row(
+    X86_16_SEGMENT_BASE_SSA_PROFILE,
+    X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
+);
+
+static X86_16_STACK_ARGUMENTS: SemanticProfile = native_row(
+    X86_16_STACK_ARGUMENTS_PROFILE,
+    X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
+);
+
+static X86_16_XCHG_BYTE_ALIAS: SemanticProfile = native_row(
+    X86_16_XCHG_BYTE_ALIAS_PROFILE,
+    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ZERO_FILLED_TAIL: SemanticProfile = native_row(
+    X86_16_ZERO_FILLED_TAIL_PROFILE,
+    X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+);
+
+static X86_16_WIDE_FORMS: SemanticProfile = native_row(
+    X86_16_WIDE_FORMS_PROFILE,
+    X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+);
+
 /// The native row of an id below 0x1000 with twins: 36 to `LAST_TWIN_ROW`.
 /// The slots of the unassigned ids hold row 75 and are never served.
 const fn twin_base(index: usize) -> SemanticProfile {
+    if index == (X86_16_WIDE_FORMS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_WIDE_FORMS;
+    }
+    if index == (X86_16_ZERO_FILLED_TAIL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ZERO_FILLED_TAIL;
+    }
+    if index == (X86_16_XCHG_BYTE_ALIAS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_XCHG_BYTE_ALIAS;
+    }
+    if index == (X86_16_STACK_ARGUMENTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_STACK_ARGUMENTS;
+    }
+    if index == (X86_16_SEGMENT_BASE_SSA_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_BASE_SSA;
+    }
+    if index == (X86_16_IMPORT_STACK_BALANCE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_IMPORT_STACK_BALANCE;
+    }
+    if index == (X86_16_SCALAR_EXTENSIONS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SCALAR_EXTENSIONS;
+    }
+    if index == (X86_16_CALL_CONVENTION_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CALL_CONVENTION;
+    }
+    if index == (X86_16_CALL_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CALL_ABI;
+    }
+    if index == (X86_16_SEGMENT_BASES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_BASES;
+    }
     if index == (ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return ARM32_INDIRECT;
     }
@@ -3534,6 +3657,16 @@ fn signed_add_dispatch_base(
             | SYSTEM_FLOAT_VALUES_PROFILE
             | PE_I386_IMPORT_THUNKS_PROFILE
             | ARM32_INDIRECT_PROFILE
+            | X86_16_SEGMENT_BASES_PROFILE
+            | X86_16_CALL_ABI_PROFILE
+            | X86_16_CALL_CONVENTION_PROFILE
+            | X86_16_SCALAR_EXTENSIONS_PROFILE
+            | X86_16_IMPORT_STACK_BALANCE_PROFILE
+            | X86_16_SEGMENT_BASE_SSA_PROFILE
+            | X86_16_STACK_ARGUMENTS_PROFILE
+            | X86_16_XCHG_BYTE_ALIAS_PROFILE
+            | X86_16_ZERO_FILLED_TAIL_PROFILE
+            | X86_16_WIDE_FORMS_PROFILE
     )
     .then(|| with_offsets(requested, 0, AARCH64_SIGNED_ADD_PROFILE_OFFSET))
 }
@@ -3673,6 +3806,68 @@ pub(crate) fn arm32_indirect() -> &'static SemanticProfile {
     &BASE_ROWS[(ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
+/// `current()`'s dispatcher after row 94, without call-site evidence or
+/// readability (IR schema 71, NE wider forms and named 386/x87 boundaries).
+pub(crate) fn x86_16_wide_forms() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_WIDE_FORMS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 93, without call-site evidence or
+/// readability (IR schema 70, NE zero-filled segment tail).
+pub(crate) fn x86_16_zero_filled_tail() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_ZERO_FILLED_TAIL_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 92, without call-site evidence or
+/// readability (IR schema 69, NE same-root byte `XCHG`).
+pub(crate) fn x86_16_xchg_byte_alias() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_XCHG_BYTE_ALIAS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 91, without call-site evidence or
+/// readability (IR schema 68, NE stack arguments).
+pub(crate) fn x86_16_stack_arguments() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_STACK_ARGUMENTS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 90, without call-site evidence or
+/// readability (IR schema 67, NE segment bases interned in the native SSA).
+pub(crate) fn x86_16_segment_base_ssa() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_SEGMENT_BASE_SSA_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 89, without call-site evidence or
+/// readability (IR schema 66, NE 16-bit inferred import stack balance).
+pub(crate) fn x86_16_import_stack_balance() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_IMPORT_STACK_BALANCE_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 87, without call-site evidence or
+/// readability (IR schema 64, NE 16-bit inferred calling convention).
+pub(crate) fn x86_16_scalar_extensions() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_SCALAR_EXTENSIONS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+pub(crate) fn x86_16_call_convention() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_CALL_CONVENTION_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 86, without call-site evidence or
+/// readability (IR schema 63, NE 16-bit call ABI).
+pub(crate) fn x86_16_call_abi() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_CALL_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 85, without call-site evidence or
+/// readability (IR schema 62, NE segment bases).
+pub(crate) fn x86_16_segment_bases() -> &'static SemanticProfile {
+    &BASE_ROWS[(X86_16_SEGMENT_BASES_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+fn is_ne_graph(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph.format == crate::ne::FORMAT && graph.architecture == crate::ne::ARCHITECTURE
+}
+
 /// Whether `graph` is one an ARM32 lift reads: a graph of the `arm`
 /// architecture with a verified code mode, of a format `ir` lifts ARM32
 /// code for (ELF, raw firmware, and a Thumb Mach-O of the ARMv7 schema).
@@ -3687,14 +3882,17 @@ fn is_arm32_graph(graph: &crate::analysis::FunctionGraph) -> bool {
             && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
 }
 
-/// Row 85 for an ARM32 graph whose earlier selection is the plain native
-/// row; otherwise the profile itself, so any other function keeps the
-/// bytes of its earlier profile (a Go ARM32 graph keeps its recovery row).
+/// Row 95 for an NE graph, row 85 for an ARM32 graph whose earlier selection
+/// is the plain native row; otherwise the profile itself, so any other
+/// function keeps the bytes of its earlier profile (a Go ARM32 graph keeps
+/// its recovery row).
 pub(crate) fn with_arm32_indirect(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if base == native() && is_arm32_graph(graph) {
+    if is_ne_graph(graph) {
+        x86_16_wide_forms()
+    } else if base == native() && is_arm32_graph(graph) {
         arm32_indirect()
     } else {
         base
@@ -6033,6 +6231,19 @@ fn select_with_callees(
         }
         return requested;
     }
+    if requested == x86_16_wide_forms()
+        || requested == x86_16_zero_filled_tail()
+        || requested == x86_16_xchg_byte_alias()
+        || requested == x86_16_stack_arguments()
+        || requested == x86_16_segment_base_ssa()
+        || requested == x86_16_import_stack_balance()
+        || requested == x86_16_scalar_extensions()
+        || requested == x86_16_call_convention()
+        || requested == x86_16_call_abi()
+        || requested == x86_16_segment_bases()
+    {
+        return requested;
+    }
     if requested == arm32_indirect() {
         let base = for_graph_with_callees(pe_i386_import_thunks(), graph, callees);
         return with_arm32_indirect(base, graph);
@@ -6413,6 +6624,16 @@ pub(crate) fn for_graph(
         return requested;
     }
     match requested.id {
+        X86_16_WIDE_FORMS_PROFILE
+        | X86_16_ZERO_FILLED_TAIL_PROFILE
+        | X86_16_XCHG_BYTE_ALIAS_PROFILE
+        | X86_16_STACK_ARGUMENTS_PROFILE
+        | X86_16_SEGMENT_BASE_SSA_PROFILE
+        | X86_16_IMPORT_STACK_BALANCE_PROFILE
+        | X86_16_SCALAR_EXTENSIONS_PROFILE
+        | X86_16_CALL_CONVENTION_PROFILE
+        | X86_16_CALL_ABI_PROFILE
+        | X86_16_SEGMENT_BASES_PROFILE => requested,
         ARM32_INDIRECT_PROFILE => {
             let base = for_graph(pe_i386_import_thunks(), graph);
             with_arm32_indirect(base, graph)

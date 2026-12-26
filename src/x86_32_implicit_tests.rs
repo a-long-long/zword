@@ -63,6 +63,7 @@ fn a_multiply_or_a_divide_names_its_operand_and_the_width() {
                     bits,
                     signed,
                     ia32,
+                    ..
                 },
             ] => (divisor, (*bits, true, *signed, *ia32)),
             [
@@ -71,6 +72,7 @@ fn a_multiply_or_a_divide_names_its_operand_and_the_width() {
                     bits,
                     signed,
                     ia32,
+                    ..
                 },
             ] => (multiplier, (*bits, false, *signed, *ia32)),
             other => panic!("{name}: {other:?}"),
@@ -241,6 +243,7 @@ fn a_string_instruction_uses_the_32_bit_registers() {
             element_bits,
             repeat,
             ia32: true,
+            registers: std::option::Option::None,
         };
         assert_eq!((status, effects), (LiftStatus::Exact, vec![effect]));
     }

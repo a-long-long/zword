@@ -1068,20 +1068,29 @@ fn effect_access(
         Effect::X86Divide {
             divisor,
             bits,
+            dividend_low,
+            dividend_high,
             ia32,
             ..
         } => {
             value_reads([divisor], &mut access.reads, remaining_nodes)?;
-            // Both outputs and the flags belong to one instruction. The old
-            // accumulator pair also supplies a divisor that aliases either root.
-            let rax = register(X86Implicit::A.root(*ia32));
-            access.reads.insert(rax.clone());
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+                *ia32,
+            )
+            .ok_or(SsaIssue::SourceSchema)?;
+            // Both outputs and the flags belong to one instruction. The
+            // accumulator pair also supplies a divisor that may alias a root.
+            let low = register(&pair.low.root);
+            access.reads.insert(low.clone());
             let mut outputs = Vec::with_capacity(if *bits == 8 { 2 } else { 3 });
-            outputs.push(rax);
+            outputs.push(low);
             if *bits != 8 {
-                let rdx = register(X86Implicit::D.root(*ia32));
-                access.reads.insert(rdx.clone());
-                outputs.push(rdx);
+                let high = register(&pair.high.root);
+                access.reads.insert(high.clone());
+                outputs.push(high);
             }
             outputs.push(Variable::Flags);
             access.writes = Writes::Many(outputs.into_boxed_slice());
@@ -1144,20 +1153,29 @@ fn effect_access(
         Effect::X86WideMultiply {
             multiplier,
             bits,
+            accumulator,
+            product_high,
             ia32,
             ..
         } => {
             value_reads([multiplier], &mut access.reads, remaining_nodes)?;
-            let rax = register(X86Implicit::A.root(*ia32));
-            access.reads.insert(rax.clone());
+            let pair = crate::ir::x86_wide_multiply_registers(
+                *bits,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+                *ia32,
+            )
+            .ok_or(SsaIssue::SourceSchema)?;
+            let low = register(&pair.low.root);
+            access.reads.insert(low.clone());
             access.writes = if *bits == 8 {
-                Writes::Many(Box::new([rax, Variable::Flags]))
+                Writes::Many(Box::new([low, Variable::Flags]))
             } else {
-                let rdx = register(X86Implicit::D.root(*ia32));
+                let high = register(&pair.high.root);
                 if *bits == 16 {
-                    access.reads.insert(rdx.clone());
+                    access.reads.insert(high.clone());
                 }
-                Writes::Many(Box::new([rax, rdx, Variable::Flags]))
+                Writes::Many(Box::new([low, high, Variable::Flags]))
             };
         }
         Effect::Aarch64Float {
@@ -1447,6 +1465,10 @@ fn effect_access(
         | Effect::X86CompareExchange { .. }
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
+        | Effect::X86Enter { .. }
+        | Effect::X86StackAll { .. }
+        | Effect::X86Xlat { .. }
+        | Effect::X86BcdAdjust { .. }
         | Effect::X86System { .. }
         | Effect::BoundedOpaque { .. } => {
             if schema_version < X86_CORE_IR_SCHEMA_VERSION {
@@ -1498,11 +1520,12 @@ fn x86_core_access(
             access.reads.insert(variable.clone());
             access.writes = Writes::One(variable);
         }
-        Effect::X86LoadAh { ia32 } => {
-            let rax = register(X86Implicit::A.root(*ia32));
+        Effect::X86LoadAh { ah, ia32, .. } => {
+            let root = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32).root;
+            let accumulator = register(root.as_str());
             access.reads.insert(Variable::Flags);
-            access.reads.insert(rax.clone());
-            access.writes = Writes::One(rax);
+            access.reads.insert(accumulator.clone());
+            access.writes = Writes::One(accumulator);
         }
         Effect::X86RotateCarry {
             destination,
@@ -1558,7 +1581,7 @@ fn x86_core_access(
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64) {
+            if !count_branch_counter(counter) {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -1570,15 +1593,37 @@ fn x86_core_access(
             op,
             element_bits,
             repeat,
+            registers,
             ia32,
+            ..
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || !repeat.valid_for(*op)
+                || !registers
+                    .as_ref()
+                    .is_none_or(crate::ir::X86StringRegisters::validate)
+            {
                 return Err(SsaIssue::SourceSchema);
             }
+            let layout = crate::ir::x86_string_registers(registers, *ia32);
+            for segment in layout
+                .source_segment
+                .map(crate::ir::X86Segment::as_str)
+                .into_iter()
+                .chain(
+                    layout
+                        .destination_segment
+                        .map(crate::ir::X86Segment::as_str),
+                )
+            {
+                access.reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
+            }
             let mut writes = Vec::with_capacity(5);
-            let mut update = |root: &str, access: &mut Access| {
-                access.reads.insert(register(root));
-                writes.push(register(root));
+            let mut update = |root: &crate::ir::RegisterName, access: &mut Access| {
+                access.reads.insert(register(root.as_str()));
+                writes.push(register(root.as_str()));
             };
             // The direction flag selects the address step. A compare
             // that runs zero iterations keeps the incoming flags.
@@ -1588,18 +1633,18 @@ fn x86_core_access(
             }
             access.reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update(X86Implicit::Si.root(*ia32), access);
+                update(&layout.source_index, access);
             }
             if op.reads_destination_index() {
-                update(X86Implicit::Di.root(*ia32), access);
+                update(&layout.destination_index, access);
             }
             if *repeat != X86Repeat::None {
-                update(X86Implicit::C.root(*ia32), access);
+                update(&layout.counter, access);
             }
             if *op == X86StringOp::Load {
-                update(X86Implicit::A.root(*ia32), access);
+                update(&layout.accumulator, access);
             } else if op.reads_accumulator() {
-                access.reads.insert(register(X86Implicit::A.root(*ia32)));
+                access.reads.insert(register(layout.accumulator.as_str()));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -1608,6 +1653,46 @@ fn x86_core_access(
                 writes.push(Variable::Flags);
             }
             access.writes = writes_from(writes);
+        }
+        Effect::X86Enter { level, .. } => {
+            if !(*level >= 1 && *level <= 31) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            access.reads.insert(register("sp"));
+            access.reads.insert(register("bp"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![register("bp"), register("sp"), Variable::Memory]);
+        }
+        Effect::X86StackAll { pop } => {
+            let regs = ["ax", "cx", "dx", "bx", "bp", "si", "di"];
+            access.reads.insert(register("sp"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".to_owned(),
+            });
+            access.reads.insert(Variable::Memory);
+            if !pop {
+                access.reads.extend(regs.map(register));
+            }
+            let mut writes = vec![register("sp"), Variable::Memory];
+            writes.extend(regs.map(register));
+            access.writes = writes_from(writes);
+        }
+        Effect::X86Xlat { segment } => {
+            access.reads.insert(register("bx"));
+            access.reads.insert(register("ax"));
+            access.reads.insert(Variable::SegmentBase {
+                segment: segment.clone().unwrap_or_else(|| "ds".to_owned()),
+            });
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![register("ax")]);
+        }
+        Effect::X86BcdAdjust { .. } => {
+            access.reads.insert(register("ax"));
+            access.reads.insert(Variable::Flags);
+            access.writes = writes_from(vec![register("ax"), Variable::Flags]);
         }
         Effect::X86System { op } => match op {
             X86SystemOp::Cpuid => {
@@ -1664,8 +1749,45 @@ fn x86_core_access(
     Ok(())
 }
 
-fn register(root: &str) -> Variable {
-    Variable::Register { root: root.into() }
+/// The segment named by a `*_base` pseudo-register root.
+pub(crate) fn segment_base_root(root: &str) -> Option<&'static str> {
+    match root {
+        "cs_base" => Some("cs"),
+        "ds_base" => Some("ds"),
+        "es_base" => Some("es"),
+        "ss_base" => Some("ss"),
+        "fs_base" => Some("fs"),
+        "gs_base" => Some("gs"),
+        _ => None,
+    }
+}
+
+/// The SSA variable of an IR register root. Segment-base pseudo-registers
+/// share the state read by `EffectiveAddressParts.segment`.
+pub(crate) fn register(root: &str) -> Variable {
+    match segment_base_root(root) {
+        Some(segment) => Variable::SegmentBase {
+            segment: segment.to_owned(),
+        },
+        None => Variable::Register { root: root.into() },
+    }
+}
+
+/// Whether a count branch (`jcxz`, `loop`, `loope`, `loopne`) counts in a
+/// counter this pipeline models.
+///
+/// The 64-bit forms count in `rcx` and the 32-bit form in `ecx`, which
+/// share the `rcx` root; the 16-bit form used by 16-bit NE modules counts
+/// in `cx`, a root of its own. The counter has to be the whole register: a
+/// narrower one would count with its own wrap-around, which the lowering
+/// does not model.
+pub(crate) fn count_branch_counter(counter: &RegisterSlice) -> bool {
+    counter.low_bit == 0
+        && match (counter.root.as_str(), counter.bits) {
+            ("rcx", 32 | 64) => true,
+            ("cx", 16) => true,
+            _ => false,
+        }
 }
 
 fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
@@ -2160,18 +2282,24 @@ mod tests {
                     bits: 8,
                     signed: false,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
             ],
         )]));
@@ -2201,6 +2329,59 @@ mod tests {
             [&rax, &rdx, &Variable::Flags]
         );
         assert_eq!(effects[4].reads, [effects[3].writes[0]]);
+    }
+
+    #[test]
+    fn explicit_x86_accumulator_slices_drive_ssa_roots() {
+        let ax = RegisterSlice {
+            root: "ax".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let dx = RegisterSlice {
+            root: "dx".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let result = build_ssa(&function(vec![block(
+            0,
+            &[],
+            vec![
+                Effect::X86WideMultiply {
+                    multiplier: constant(3),
+                    bits: 16,
+                    signed: false,
+                    ia32: false,
+                    accumulator: Some(ax.clone()),
+                    product_high: Some(dx.clone()),
+                },
+                Effect::X86Divide {
+                    divisor: constant(3),
+                    bits: 16,
+                    signed: false,
+                    ia32: false,
+                    dividend_low: Some(ax),
+                    dividend_high: Some(dx),
+                },
+            ],
+        )]));
+        assert_eq!(result.status, SsaStatus::Complete);
+        let effects: Vec<_> = result.blocks[0]
+            .instructions
+            .iter()
+            .map(|instruction| &instruction.effects[0])
+            .collect();
+        let variables = |ids: &[DefinitionId]| {
+            ids.iter()
+                .map(|&id| &result.definitions[id as usize].variable)
+                .collect::<Vec<_>>()
+        };
+        let ax = register("ax");
+        let dx = register("dx");
+        assert_eq!(variables(&effects[0].reads), [&ax, &dx]);
+        assert_eq!(variables(&effects[0].writes), [&ax, &dx, &Variable::Flags]);
+        assert_eq!(variables(&effects[1].reads), [&ax, &dx]);
+        assert_eq!(variables(&effects[1].writes), [&ax, &dx, &Variable::Flags]);
     }
 
     #[test]
@@ -2817,18 +2998,21 @@ mod tests {
                 element_bits: 8,
                 repeat: X86Repeat::Count,
                 ia32: false,
+                registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
                 ia32: false,
+                registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
                 ia32: false,
+                registers: None,
             },
             Effect::X86System {
                 op: X86SystemOp::Cpuid,
@@ -2849,7 +3033,10 @@ mod tests {
                 left: false,
                 bits: 64,
             },
-            Effect::X86LoadAh { ia32: false },
+            Effect::X86LoadAh {
+                ia32: false,
+                ah: None,
+            },
             Effect::X86CountBranch {
                 target: 0,
                 counter: slice("rcx", 64),
@@ -2872,6 +3059,7 @@ mod tests {
                 element_bits: 8,
                 repeat: X86Repeat::None,
                 ia32: false,
+                registers: None,
             },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
@@ -2935,6 +3123,7 @@ mod tests {
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
                 ia32: false,
+                registers: None,
             }],
         )]));
         assert!(invalid.issues.contains(&SsaIssue::SourceSchema));

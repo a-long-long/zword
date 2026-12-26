@@ -473,28 +473,53 @@ pub(crate) fn signed_literal(constant: u128, bits: u16) -> ShortText {
     }
 }
 
-/// The explicit operand of an x86 one-operand multiply or divide, its
-/// width, and the registers the instruction reads implicitly: DX:AX,
-/// EDX:EAX and RDX:RAX are a divide's dividend; a multiply reads only the
-/// accumulator, but at 16 bits it keeps the upper bits of RDX it writes.
-fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, [Option<&'static str>; 2])> {
-    let (operand, bits, high, ia32) = match effect {
+/// The explicit operand of an x86 one-operand multiply or divide, its width,
+/// and the roots it reads implicitly. Archived IR resolves to `rax` and
+/// `rdx`; explicit slices let a 16-bit NE operation name `ax` and `dx`.
+fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, Vec<String>)> {
+    match effect {
         Effect::X86WideMultiply {
             multiplier,
             bits,
+            accumulator,
+            product_high,
             ia32,
             ..
-        } => (multiplier, *bits, *bits == 16, *ia32),
+        } => {
+            let pair = crate::ir::x86_wide_multiply_registers(
+                *bits,
+                accumulator.as_ref(),
+                product_high.as_ref(),
+                *ia32,
+            )?;
+            let mut roots = vec![pair.low.root.as_str().to_owned()];
+            if *bits == 16 {
+                roots.push(pair.high.root.as_str().to_owned());
+            }
+            Some((multiplier, *bits, roots))
+        }
         Effect::X86Divide {
             divisor,
             bits,
+            dividend_low,
+            dividend_high,
             ia32,
             ..
-        } => (divisor, *bits, *bits != 8, *ia32),
-        _ => return None,
-    };
-    let high = high.then(|| X86Implicit::D.root(ia32));
-    Some((operand, bits, [Some(X86Implicit::A.root(ia32)), high]))
+        } => {
+            let pair = crate::ir::x86_divide_registers(
+                *bits,
+                dividend_low.as_ref(),
+                dividend_high.as_ref(),
+                *ia32,
+            )?;
+            let mut roots = vec![pair.low.root.as_str().to_owned()];
+            if *bits != 8 {
+                roots.push(pair.high.root.as_str().to_owned());
+            }
+            Some((divisor, *bits, roots))
+        }
+        _ => None,
+    }
 }
 
 /// A short name for an operation from the scalar fields of its serialized
@@ -4929,14 +4954,13 @@ impl Printer<'_> {
                 first = false;
             }
         } else if self.explicit_operands
-            && let Some((source, bits, implicit)) = wide_operand(effect.as_ref())
+            && let Some((source, bits, implicit_roots)) = wide_operand(effect.as_ref())
         {
-            // An x86 one-operand multiply or divide: the registers the
-            // instruction reads implicitly by name (RAX, and RDX where it
-            // reads the high half of the dividend or, at 16 bits, of the
-            // multiplicand's destination), then its explicit operand as the
-            // value it reads, `src=`. Naming every register read printed
-            // `mul rdx` and `mul qword ptr [rdx]` alike (issue #15).
+            // An x86 one-operand multiply or divide: the roots the instruction
+            // reads implicitly (RAX/RDX in archived IR, AX/DX in explicit
+            // 16-bit IR), then its explicit operand as the value it reads,
+            // `src=`. Naming every register read printed `mul rdx` and
+            // `mul qword ptr [rdx]` alike (issue #15).
             let text = format!("__{}{suffix}", label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
@@ -4945,7 +4969,7 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                if !implicit.contains(&Some(name.as_str())) {
+                if !implicit_roots.iter().any(|root| name == root.as_str()) {
                     continue;
                 }
                 if !std::mem::replace(&mut first, false) {

@@ -99,6 +99,10 @@ pub struct LegacyExecutable {
     pub cpu: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_count: Option<u32>,
+    /// NE-only entry, name, import and resource metadata. It is a bounded
+    /// inspection page; the full export rows are kept by the function index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ne: Option<crate::ne::NeInspection>,
 }
 
 /// Header bytes read after e_lfanew.
@@ -206,6 +210,7 @@ pub fn read(file: &mut File, format: LegacyFormat, lfanew: u32) -> io::Result<Le
         segment_count: None,
         cpu: None,
         object_count: None,
+        ne: None,
     };
     match format {
         LegacyFormat::Ne => {
@@ -229,6 +234,13 @@ pub fn read(file: &mut File, format: LegacyFormat, lfanew: u32) -> io::Result<Le
             if let Some(resident) = word(0x26).filter(|&offset| offset >= 0x40) {
                 report.module_name = pascal(file, length, start + u64::from(resident))?;
             }
+            report.ne = match crate::ne::read_ne_inspection(file) {
+                Ok(inspection) => Some(inspection),
+                Err(error) => {
+                    report.fields = "partial";
+                    Some(crate::ne::NeInspection::unreadable(format!("{error:#}")))
+                }
+            };
         }
         LegacyFormat::Le | LegacyFormat::Lx => {
             if header.len() < 0x5c {

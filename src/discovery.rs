@@ -304,6 +304,24 @@ pub enum CandidateEvidence {
         #[serde(flatten)]
         witness: Box<MachoObjcTailStubEvidence>,
     },
+    /// A relocated 16:16 far pointer at `patch_address` in an NE module
+    /// points to this address. The relocation row is observed; that its
+    /// target starts a function is inferred.
+    NeFarCall {
+        patch_address: u64,
+    },
+    /// An internal far pointer in an NE callback / procedure-instance table
+    /// at `slot` whose address is loaded into a register before an indirect
+    /// far transfer. The table slot is observed; that its target starts a
+    /// callback function is inferred.
+    NeCallback {
+        slot: u64,
+    },
+    /// The entry table of a 16-bit NE module gives ordinal `ordinal` the
+    /// entry point at this address. The entry table is observed.
+    NeExport {
+        ordinal: u16,
+    },
     /// A function start the user defined for this binary
     /// (crate::function_definitions). Not observed and not inferred.
     UserDefinition,
@@ -727,6 +745,17 @@ pub(crate) struct DiscoveryPolicy {
     /// Two bytes in front of a multiple of 16 they are alignment, unless the
     /// room for the patch stands before them.
     pub pe_i386_hotpatch_starts: bool,
+    /// Seed the internal targets of relocated 16:16 far pointers in a 16-bit
+    /// NE module (sweep plans carrying the NE far-call discovery marker and
+    /// the function index). A relocation row is observed; that its target
+    /// starts a function is inferred. Off in plans made before this marker.
+    pub ne_far_calls: bool,
+    /// Seed the entry points a 16-bit NE module exports (sweep plans
+    /// carrying the NE export discovery marker and the function index). The
+    /// entry table is observed, so the address of an exported ordinal starts
+    /// a function with the confidence of a symbol table. Off in plans made
+    /// before this marker.
+    pub ne_exports: bool,
 }
 
 impl DiscoveryPolicy {
@@ -756,6 +785,8 @@ impl DiscoveryPolicy {
         frame_starts: true,
         elf_header_starts: false,
         pe_i386_hotpatch_starts: true,
+        ne_far_calls: true,
+        ne_exports: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1818,6 +1849,99 @@ fn discover_core(
                 break;
             }
             state.traverse();
+        }
+    }
+
+    // Win16 code is reached mostly through relocated far calls. Their
+    // internal targets are observed relocation rows, so seed them as
+    // inferred function starts and traverse from them. Import targets keep
+    // their relocation-name semantics in the analysis pass and start no
+    // local function. A far pointer patched into a *data* segment is a data
+    // address, not a call: it is reported by quick refs and never seeds a
+    // function here — unless code actually performs an indirect far transfer
+    // through that slot, which makes it a call edge.
+    if policy.ne_far_calls && image.info.format == crate::ne::FORMAT {
+        match image.ne_relocation_index() {
+            Ok(Some(relocations)) => {
+                let indirect_slots = crate::ne_far_refs::indirect_far_referenced_slots(image);
+                let before = state.candidates.len();
+                for (patch_address, target) in relocations {
+                    if !image.is_executable_address(*patch_address)
+                        && !indirect_slots.contains(patch_address)
+                    {
+                        continue;
+                    }
+                    if let crate::ne::NeRelocation::Internal { address } = target {
+                        state.candidate(
+                            *address,
+                            CandidateConfidence::Inferred,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: *patch_address,
+                            },
+                        );
+                    }
+                }
+                if state.candidates.len() != before {
+                    state.traverse();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => discovery
+                .warnings
+                .push(format!("NE far-call seeds were not read: {error}")),
+        }
+        // Win16 callback / procedure-instance tables hold internal far
+        // pointers loaded into a register before an indirect far transfer.
+        let callbacks = crate::ne_far_refs::callback_pointer_targets(&image);
+        if !callbacks.is_empty() {
+            let before = state.candidates.len();
+            for (slot, address) in callbacks {
+                state.candidate(
+                    address,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::NeCallback { slot },
+                );
+            }
+            if state.candidates.len() != before {
+                state.traverse();
+            }
+        }
+    }
+
+    if policy.ne_exports && image.info.format == crate::ne::FORMAT {
+        match image.ne_exports() {
+            Ok(Some(exports)) => {
+                let before = state.candidates.len();
+                for export in &exports {
+                    let Some(address) = export.address else {
+                        continue;
+                    };
+                    // An entry table may name a segment that holds data; only
+                    // the executable ones start a function.
+                    if !image.is_executable_address(address) {
+                        continue;
+                    }
+                    state.candidate(
+                        address,
+                        CandidateConfidence::SymbolTable,
+                        CandidateEvidence::NeExport {
+                            ordinal: export.ordinal,
+                        },
+                    );
+                    if let Some(candidate) = state.candidates.get_mut(&address)
+                        && candidate.name.is_none()
+                    {
+                        candidate.name = export.name.clone();
+                    }
+                }
+                if state.candidates.len() != before {
+                    state.traverse();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => discovery
+                .warnings
+                .push(format!("NE export seeds were not read: {error}")),
         }
     }
 
@@ -4950,6 +5074,106 @@ mod tests {
 
     fn sectionless_image(entry: u64, machine: u16, code: &[u8]) -> Image {
         sectionless_image_with_unwind(entry, machine, code, None)
+    }
+
+    #[test]
+    fn ne_far_call_policy_seeds_a_relocated_internal_target() {
+        let bytes = crate::ne::tests::entry_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("far-calls.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let seeded = |ne_far_calls| {
+            discover_with_policy(
+                &image,
+                DiscoveryLimits::default(),
+                DiscoveryPolicy {
+                    ne_far_calls,
+                    ..DiscoveryPolicy::CURRENT
+                },
+            )
+        };
+        let before = seeded(false);
+        let after = seeded(true);
+        let evidence = |discovery: &Discovery| {
+            discovery.candidates.iter().find_map(|candidate| {
+                (candidate.address == 0x2_0000).then(|| {
+                    candidate.evidence.iter().any(|item| {
+                        matches!(
+                            item,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: 0x1_000c
+                            }
+                        )
+                    })
+                })
+            })
+        };
+        assert_ne!(evidence(&before), Some(true));
+        assert_eq!(evidence(&after), Some(true));
+    }
+
+    #[test]
+    fn ne_data_segment_far_pointers_do_not_seed_functions() {
+        let bytes = crate::ne::tests::data_relocation_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("data-far.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let discovery = discover_with_policy(
+            &image,
+            DiscoveryLimits::default(),
+            DiscoveryPolicy {
+                ne_far_calls: true,
+                ..DiscoveryPolicy::CURRENT
+            },
+        );
+        assert!(
+            !discovery.candidates.iter().any(|candidate| {
+                candidate.address == 0x1_0004
+                    && candidate
+                        .evidence
+                        .iter()
+                        .any(|item| matches!(item, CandidateEvidence::NeFarCall { .. }))
+            }),
+            "a data far pointer seeded a function: {:?}",
+            discovery.candidates
+        );
+    }
+
+    #[test]
+    fn ne_indirect_far_through_a_data_pointer_table_seeds_its_internal_target() {
+        let bytes = crate::ne::tests::data_far_table_module();
+        let image = Image::open_snapshot_bytes(
+            Path::new("data-far-table.exe"),
+            std::sync::Arc::from(bytes.as_slice()),
+        )
+        .unwrap();
+        let discovery = discover_with_policy(
+            &image,
+            DiscoveryLimits::default(),
+            DiscoveryPolicy {
+                ne_far_calls: true,
+                ..DiscoveryPolicy::CURRENT
+            },
+        );
+        assert!(
+            discovery.candidates.iter().any(|candidate| {
+                candidate.address == 0x1_0010
+                    && candidate.evidence.iter().any(|item| {
+                        matches!(
+                            item,
+                            CandidateEvidence::NeFarCall {
+                                patch_address: 0x2_0004
+                            }
+                        )
+                    })
+            }),
+            "indirect call through the data table did not seed 0x1_0010: {:?}",
+            discovery.candidates
+        );
     }
 
     /// v134 discovery (`arm32_elf_core`) reads the Thumb-only core a

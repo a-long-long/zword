@@ -1690,6 +1690,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
             element_bits: 8,
             repeat: crate::ir::X86Repeat::Count,
             ia32: false,
+            registers: None,
         }],
     )]);
     assert_eq!(
@@ -1823,6 +1824,8 @@ fn implicit_operands_of_32_bit_code_are_its_own_registers() {
             bits,
             signed,
             ia32: true,
+            dividend_low: None,
+            dividend_high: None,
         }])
     };
     let multiply = |bits, signed, multiplier| {
@@ -1831,6 +1834,8 @@ fn implicit_operands_of_32_bit_code_are_its_own_registers() {
             bits,
             signed,
             ia32: true,
+            accumulator: None,
+            product_high: None,
         }])
     };
     for (edx, eax, instruction, results) in [
@@ -1882,6 +1887,8 @@ fn x86_division_follows_the_manual_and_faults_before_writing() {
             bits,
             signed,
             ia32: false,
+            dividend_low: None,
+            dividend_high: None,
         }])
     };
     // DIV r64: 100 / 7 = 14 remainder 2.
@@ -2041,7 +2048,10 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
             right: constant(2, 8),
             bits: 8,
         }]),
-        exact(vec![Effect::X86LoadAh { ia32: false }]),
+        exact(vec![Effect::X86LoadAh {
+            ia32: false,
+            ah: None,
+        }]),
     ]);
     assert_eq!(trace.machine.register("rax"), Some(0x9700));
 }
@@ -2062,6 +2072,7 @@ fn string_instructions_of_32_bit_code_use_its_registers() {
             element_bits,
             repeat: X86Repeat::Count,
             ia32: true,
+            registers: None,
         }])
     };
     let trace = run_program(vec![
@@ -2103,6 +2114,7 @@ fn repeated_string_instructions_run_to_completion() {
             element_bits: 8,
             repeat: X86Repeat::Count,
             ia32: false,
+            registers: None,
         }]),
     ]);
     assert_eq!(
@@ -2136,11 +2148,66 @@ fn repeated_string_instructions_run_to_completion() {
             element_bits: 8,
             repeat: X86Repeat::WhileEqual,
             ia32: false,
+            registers: None,
         }]),
     ]);
     assert_eq!(trace.machine.register("rcx"), Some(1));
     assert_eq!(trace.machine.register("rsi"), Some(0x3003));
     assert_eq!((flags_of(&trace).zf, flags_of(&trace).cf), (F, T));
+}
+
+#[test]
+fn sixteen_bit_string_instructions_wrap_at_sixteen_bits() {
+    use crate::ir::{X86Repeat, X86StringOp, X86StringRegisters};
+    let trace = run_program(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        set("di", 0xfffe),
+        set("cx", 4),
+        set("ax", 0x12ab),
+        exact(vec![Effect::X86String {
+            op: X86StringOp::Store,
+            element_bits: 8,
+            repeat: X86Repeat::Count,
+            ia32: false,
+            registers: Some(X86StringRegisters::flat_16()),
+        }]),
+    ]);
+    assert_eq!(trace.machine.load(0xfffe, 16), Some(0xabab));
+    assert_eq!(trace.machine.load(0, 16), Some(0xabab));
+    assert_eq!(trace.machine.register("di"), Some(2));
+    assert_eq!(trace.machine.register("cx"), Some(0));
+    assert_eq!(trace.machine.register("ax"), Some(0x12ab));
+}
+
+#[test]
+fn nested_enter_builds_a_display_chain_and_frame() {
+    let trace = run_program(vec![
+        set("bp", 0x2000),
+        set("sp", 0x1000),
+        exact(vec![Effect::X86Enter { alloc: 8, level: 3 }]),
+    ]);
+    assert_eq!(trace.machine.register("bp"), Some(0x0ffe));
+    // 2 pushes for BP/display + 4 for 2 display iterations + alloc 8.
+    assert_eq!(trace.machine.register("sp"), Some(0x0fee));
+    let base = crate::decompile::eval::initial_segment(3, "ss");
+    let at = |offset: u64| ((base + u128::from(offset)) & 0xffff_ffff) as u64;
+    // push bp at SP - 2
+    assert_eq!(trace.machine.load(at(0x0ffe), 16), Some(0x2000));
+    // First display-chain iteration: BP = 0x1ffe, push [BP], push frame_temp.
+    assert_eq!(
+        trace.machine.load(at(0x0ffc), 16),
+        trace.machine.load(at(0x1ffe), 16)
+    );
+    assert_eq!(trace.machine.load(at(0x0ffa), 16), Some(0x0ffe));
+    // Second iteration: BP = 0x1ffc, push [BP], push frame_temp.
+    assert_eq!(
+        trace.machine.load(at(0x0ff8), 16),
+        trace.machine.load(at(0x1ffc), 16)
+    );
+    assert_eq!(trace.machine.load(at(0x0ff6), 16), Some(0x0ffe));
 }
 
 #[test]

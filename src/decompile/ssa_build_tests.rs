@@ -287,18 +287,24 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     bits: 8,
                     signed: false,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
                     ia32: false,
+                    accumulator: None,
+                    product_high: None,
                 },
             ],
         )]),
@@ -533,18 +539,21 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     element_bits: 8,
                     repeat: X86Repeat::Count,
                     ia32: false,
+                    registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Scan,
                     element_bits: 8,
                     repeat: X86Repeat::WhileNotEqual,
                     ia32: false,
+                    registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Load,
                     element_bits: 32,
                     repeat: X86Repeat::None,
                     ia32: false,
+                    registers: None,
                 },
                 Effect::X86System {
                     op: X86SystemOp::Cpuid,
@@ -565,7 +574,10 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     left: false,
                     bits: 64,
                 },
-                Effect::X86LoadAh { ia32: false },
+                Effect::X86LoadAh {
+                    ia32: false,
+                    ah: None,
+                },
                 Effect::X86CountBranch {
                     target: 0,
                     counter: slice("rcx", 0, 64),
@@ -588,6 +600,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     element_bits: 8,
                     repeat: X86Repeat::None,
                     ia32: false,
+                    registers: None,
                 },
             ],
         )]),
@@ -2164,6 +2177,8 @@ impl Generator {
                         bits,
                         signed: self.rng.below(2) == 0,
                         ia32: false,
+                        accumulator: None,
+                        product_high: None,
                     }],
                 )
             }
@@ -2708,6 +2723,7 @@ fn both_x86_64_conventions_return_with_the_direction_flag_clear() {
                     element_bits: 8,
                     repeat: X86Repeat::None,
                     ia32: false,
+                    registers: None,
                 },
             ],
         )]);
@@ -2871,5 +2887,44 @@ mod aarch64_dit {
             }
             assert_eq!(check_emitted("DIT reaching definition", &ir, &result), 6);
         }
+    }
+}
+
+mod segment_base_vars {
+    use super::*;
+    use crate::decompile::limits::{Budget, WORK_BUDGET};
+
+    #[test]
+    fn segment_base_pseudo_registers_are_interned_once_and_found_by_name() {
+        let mut vars = Vars::new(true);
+        let budget = Budget::new(WORK_BUDGET);
+        let first = vars.intern_register("es_base", &budget).unwrap();
+        assert_eq!(vars.lookup_register("es_base"), Some(first));
+        assert_eq!(
+            vars.lookup(&Variable::SegmentBase {
+                segment: "es".into()
+            }),
+            Some(first)
+        );
+        assert_eq!(vars.intern_register("es_base", &budget).unwrap(), first);
+        assert_eq!(vars.list.len(), 1);
+    }
+
+    #[test]
+    fn earlier_profiles_do_not_intern_segment_bases_in_other() {
+        let mut vars = Vars::new(false);
+        let budget = Budget::new(WORK_BUDGET);
+        let first = vars.intern_register("es_base", &budget).unwrap();
+        assert_eq!(
+            vars.lookup(&Variable::SegmentBase {
+                segment: "es".into()
+            }),
+            None
+        );
+        // Without the `self.other` entry, a second reference creates a new
+        // variable instead of resolving to the first one: renaming cannot
+        // find the segment-base variable by its `Variable::SegmentBase` key.
+        assert_eq!(vars.intern_register("es_base", &budget).unwrap(), first + 1);
+        assert_eq!(vars.list.len(), 2);
     }
 }

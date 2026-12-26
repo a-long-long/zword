@@ -32,81 +32,409 @@ no target, and a fall-through that leaves a window ends the block.
   for it. The image opens only when the segment table and every segment fit
   in the file; otherwise `inspect` reports it unsupported and `sweep`
   refuses it with the reason.
-- The relocation records that follow each code segment. Only records that
-  patch a 16:16 far pointer (source type 3) are named. Each resolves to an
-  internal place (a fixed segment and offset, or a movable segment's entry
-  through the entry table) or to an import (a module name and the function's
-  name or ordinal). A non-additive record's chain of patched places is
-  followed until `0xFFFF`, a link outside the segment, or a place patched
-  already. Internal targets outside every declared segment are dropped.
-  Selector, offset and low-byte records, operating-system fixups and 32-bit
-  forms are not named yet.
-- Bounds: the relocation pass reads at most 64 MiB of the file and refuses a
-  module with more than 2^20 records or 2^22 patched places, and an entry
-  table numbers at most 65,535 ordinals. A refused pass names no far calls;
-  they stay unsupported in the IR.
+- The entry table gives every ordinal its segment and offset, and the
+  resident and non-resident name tables give the ordinals their names. An
+  ordinal whose entry is a constant has no address. The entry point of an
+  exported ordinal is an executable address, so it seeds a function start
+  in discovery with the confidence of a symbol table (`ne_export` evidence)
+  and the name its name table gives it; an ordinal with no name is still an
+  exported entry point.
+- The relocation records that follow each code **or data** segment. Every
+  source type is named as a bounded fixup: `Offset8` (0), `Selector16` (2),
+  `Pointer32` (3, a 16:16 far pointer), `Offset16` (5), `Pointer48` (11),
+  `Offset32` (13), and 80x87 operating-system fixups. `inspect` reports how
+  many patched places of each kind were read (`fixup_counts`). A record
+  resolves to an internal place (a fixed segment and offset, a segment
+  selector, or a movable segment's entry through the entry table), to an
+  import (a module name and the function's name or ordinal, or a module
+  selector), or to an OS-fixup reference. A non-additive record's chain of
+  patched places is followed until `0xFFFF`, a link outside the segment, or a
+  place patched already; `Offset8` and OS fixups do not chain. Internal
+  targets outside every declared segment are dropped. A far pointer patched
+  into a **code** segment seeds an inferred function start in discovery
+  (`ne_far_call` evidence; the v195, v196, v197, v198 and v199 sweep plans carry
+  the v194 export discovery marker).
+  A far pointer patched into a **data** segment is ordinarily a data address
+  reported by `xrefs`, but when executable code loads its address into a
+  register and performs an indirect far transfer (`FF /3` CALL m16:16 or
+  `FF /5` JMP m16:16) through it, its internal target also seeds a function
+  and creates a call/jump edge. A contiguous 4-byte-stride table of far
+  pointers referenced that way is recognized as a Win16 callback /
+  procedure-instance table (`ne_callback` evidence, `ne_callback_S_O`
+  inferred names).   Import slots — from far-pointer, selector, offset and
+  low-byte records — are named in the function index (`import_at`), using the
+  imported name or `ordinal#N` with the library as detail. Under profile 89 an
+  indirect far transfer whose pointer slot resolves to a relocation is
+  rendered with its named target: an internal target becomes a concrete
+  `call(0x...)` / `jump_unrecovered(0x...)` `ControlTarget::Direct`, and an
+  import becomes `call(ne_import("KERNEL.91"))` / `jump_indirect(ne_import(...))`
+  with the resolved far-pointer record as a comment. Earlier profiles keep the
+  computed `CS:IP` pointer expression. In the native C-like emitter (profile 91
+  and later) a resolved import far call is named `KERNEL_ordinal_91(...)`, while
+  the legacy flat listing prints `call(ne_import("KERNEL.91"))`.
+- The entry table, the resident name table and the non-resident name table.
+  Ordinals with an entry become function names (`ordinal -> address`) in the
+  function index, so `find_function`, `function_at` and `decompile` accept an
+  exported name. An entry-table ordinal with no resident or non-resident name
+  still seeds a function with the inferred name `ne_ordinal_N`. The
+  non-resident table overrides a shorter resident name.
+  A bounded summary of the resource table (offset, alignment shift, group
+  and resource counts) is shown by `inspect`.
+- Bounds: the metadata and relocation passes read at most 64 MiB of the file
+  and refuse a module with more than 2^20 records or 2^22 patched places,
+  and an entry table numbers at most 65,535 ordinals. A refused pass names
+  no far calls; they stay unsupported in the IR. `inspect` pages at most 64
+  export and 64 import rows; the full export rows are used by the index.
 
-Relocations and the entry table are observed metadata. Function starts come
-from traversal only, so they and everything derived from them are inferred.
+Relocations, entry-table ordinals and name-table rows are observed metadata.
+That an exported entry or an internal far-pointer target is a liftable
+function start is inferred, as with a PE export. `inspect` reports the source of each name (`resident_name_table`,
+`nonresident_name_table` or `relocation`) and the resource table's read
+status.
 
 ## Lifting
 
 The 16-bit lift (`src/x86_16_ir.rs`) covers register and memory moves with
 8-bit halves (`al`/`ah` are bits 0 and 8 of `ax`), arithmetic and logic with
-flags, shifts, `imul` with two or three operands, `push`/`pop` against a
-16-bit `sp`, `leave`, `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
-segment-register moves (`mov ds,ax`, `push es`), near calls, jumps,
-conditional branches and `ret`/`ret N`.
+flags, shifts, `rol`/`ror` (with rotate CF/OF flags) and `rcl`/`rcr`
+(through CF), flag control (`clc`/`stc`/`cmc`/`cld`/`std`, `lahf`/`sahf`
+with an explicit `ax` AH slice), `lock` prefixes (an atomic marker over the
+underlying operation), two/three-operand `imul`, one-operand `mul`/`imul`/
+`div`/`idiv` with `al`/`ah` or `ax`/`dx` accumulators, `push`/`pop` against a
+16-bit `sp`, `leave`, `enter` with nesting level 0 (`push bp; mov bp, sp;
+sub sp, imm16`), `setcc`, `cmovcc`, `cbw`/`cwd`, `movsx`/`movzx`, `lea`,
+segment-register moves (`mov ds,ax`, `push es`) and far-pointer loads
+(`les`/`lds`, offset to the register and segment word to `es`/`ds`), near calls, jumps,
+conditional branches, `jcxz`/`loop`/`loope`/`loopne` with the `cx` decrement
+and ZF qualifier, and `ret`/`ret N`. From profile 89 the lift also covers the
+memory form of `xchg` (implicitly locked), `shld`/`shrd`, `pusha`/`popa`,
+`xlat`, and the BCD adjustments `daa`/`das`/`aaa`/`aas`/`aam`/`aad`. String
+instructions (`movs`, `stos`,
+`lods`, `cmps`, `scas`, byte and word, with or without `rep`/`repne` on
+compare/scan) are lifted with explicit 16-bit `si`/`di`/`cx`/`ax` index,
+counter and accumulator roots. String operands read `ds_base` and `es_base`,
+and segment-register writes define the matching `ds_base`, `es_base` or
+`ss_base`. `int`/`into`, `in`, `out`, `cli`/`sti`, `pushf`/`popf` and `iret`
+are lifted as explicit **bounded** boundaries (partial, with a named reason
+and the register/flag/memory effects they may have) instead of opaque
+instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
+`cs_base` from the stack. New NE decompilations use IR schema 71 and
+semantic profile 95, adding wider 32-bit operand/address forms, 386 bit
+tests, `fs`/`gs` and far-pointer loads, and named x87 and protected-mode
+boundaries on top of the profile-94 semantics: zero-filled segment-tail
+instruction recovery, single-write register-form `XCHG` between same-root
+byte aliases, and the profile-92 semantics: recovered stack arguments on NE calls, 32-bit
+operand-size forms (32-bit register slices, dword `push`/`pop`, 32-bit string
+operations, `0x66` near branches and calls, `wait`), unrelocated immediate
+far transfers, and bounded `ins`/`outs` port boundaries (below), on top of
+the inferred `__pascal` argument bytes on relocated import calls and the
+interned segment-base pseudo-registers of profile 91. NE functions analyzed
+before this support need a fresh sweep to replace cached decompilations.
+
+A sweep of an NE module plans the v203 profile, which pins that row and that
+IR schema, so a fresh plan writes the text of profile 95 under it. The
+decompilations stored under the v70 baseline keep their own files: they are
+no longer selected, because the semantic profile and the IR schema in their
+name no longer match the ones a function command reads. The plan carries the
+export discovery marker of v194, so the exported entry points and the
+relocated far-call targets are candidates of the sweep.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
-`ds:` override through `bp`, whose default segment is `ss`. Accesses with
-their default segment are modelled in one 16-bit offset space; the segment
-bases are unknown.
+`ds:` override through `bp`, whose default segment is `ss`. From profile 86 onward,
+an operand without an override also names its default base: `ds` for `bx`,
+`si` and `di`, and `ss` for `bp` and `sp`. The base is symbolic SSA state,
+not a value read from the image; earlier profiles keep the offset-only text.
 
 A far call or far jump whose inline pointer a relocation record patches is
 lifted with the record's target. An internal target is a direct transfer to
 its linearized address. An import is a transfer through the patched far
-pointer, the way a PE call goes through its IAT slot. The pseudocode names it
-like a PE import (`KERNEL_ordinal_91`, or the function's name) with the
-provenance comment `/* NE import "KERNEL.91" via relocated far pointer ... */`.
+pointer, the way a PE call goes through its IAT slot. An indirect far transfer
+through a static `[disp16]` operand or a constant-loaded register that
+resolves to a relocated import slot gets the same import annotation. The
+pseudocode names it like a PE import
+(`KERNEL_ordinal_91`, or the function's name) with the provenance comment
+`/* NE import "KERNEL.91" via relocated far pointer ... */`.
 
-Left unsupported, each as an explicit opaque effect: far returns (`retf`),
-`iret`, far transfers without a relocation record, indirect far transfers,
-string instructions and `rep`/`lock` prefixes, `int`, `in`/`out`,
-`jcxz`/`loop`, `les`/`lds`, `mul`/`div`/`idiv`, rotates, `enter`, flag and
-interrupt-control instructions, x87, and any instruction that uses a 32-bit
-register or 32-bit addressing.
+`src/x86_16_diff_tests.rs` runs the same lifted 16-bit instructions through
+the reference interpreter (`ir::x86_eval`), the decompiler evaluator
+(`decompile::eval`) and the emulator executor (`emulate::eval`), comparing
+16-bit registers, mapped memory bytes and arithmetic flags from a shared
+concrete state. This guards the scalar semantics shared by the NE decompiler
+and the emulator.
+
+A far return (`retf`, `retf imm16`) is exact from profile 86 onward: the control
+transfer and the caller-cleanup bytes are modeled, and the popped far-pointer
+segment word defines `cs_base` from the stack. The full pipeline prints
+`return_to_caller(n)` with `cs_base` as live state; earlier profiles still
+report the CS-pop reason as an explicit bounded boundary. From profile 86 onward
+`iret` is a partial return that likewise defines `cs_base` from the popped
+segment word and reports the FLAGS pop as a bounded boundary (earlier
+profiles keep it opaque).
+
+`enter` with a nonzero nesting level is exact from profile 86 onward: a single
+`Effect::X86Enter` encapsulates the ordered display-chain stack writes so the
+SSA state has no conflicting writes; older profiles keep the bounded partial
+boundary. `jmp far m16:16` and `call far m16:16` are likewise modeled from
+profile 86 onward for every addressing form, including register-indexed `[bx]`,
+`[si]`, `[di]` and `[bp+disp]`: the pointer's segment word defines `cs_base`,
+and the target is the 32-bit linear `cs_base + offset` computed from the two
+pointer words. A far call stays partial because its effect on the callee's
+registers and memory is not known; its return-address width is modeled in the
+calling convention below.
+
+### Calling convention (profiles 87 and 88)
+
+Under profile 87 / IR schema 63, every 16-bit call — near, far, direct and
+indirect — is summarized as `Effect::AbiCall` with the assumed
+`CallConvention::X86_16Cdecl` instead of an opaque call-stack boundary. The
+assumption is that arguments are on the stack in 2-byte slots, caller cleanup
+is used, the integer result is in `AX` (`DX:AX` for 32 bits),
+`BX`/`SI`/`DI`/`BP`/`SP` and the `DS`/`ES`/`SS` segment bases are callee-saved,
+and `AX`/`CX`/`DX`/`CS` and the flags are volatile. SSA clobber and decompiler
+call recovery follow that convention, so callee-saved registers and frame
+values survive calls, and the call's `AX` result is named. The lift still
+marks the call `Partial` because the IR alone cannot say what the callee does;
+the confidence summary counts it as an assumed ABI. Earlier profiles keep the
+`Effect::Call` + `Effect::Opaque` pair.
+
+Profile 88 / IR schema 64 refines that single assumption into an inferred
+per-call and per-function convention (`CallConvention::X86_16`):
+
+- A near call pushes a 2-byte `IP` return address and a far call pushes a
+  4-byte `CS:IP` return address. As on 32-bit x86, the return address is
+  implicit in the parameter offset rather than an explicit `SP` write:
+  a far function's first stack parameter sits 4 bytes above its entry `SP`
+  (`incoming_stack_base = 4`), a near function's 2 bytes (`incoming_stack_base
+  = 2`). The interface is read from the function's own `retf` / `ret` returns.
+- Where every return of a direct internal callee agrees on its immediate pop
+  bytes (`ret N` or `retf N`, the Win16 `__pascal` convention), the caller's
+  graph records an `ne callee stack:` evidence warning and the call becomes
+  `Effect::AbiCall` with that `callee_pops` followed by an explicit
+  `sp = sp + N` write. A caller that instead removes the bytes itself with
+  `add sp, N` or `lea sp, [sp+N]` keeps the caller-cleanup assumption, so the
+  same bytes are never counted twice. Calls with no cleaner evidence and
+  unresolved indirect calls keep the assumed caller-cleanup convention. From
+  profile 90, relocated import calls also infer their callee-pop bytes (see
+  below).
+- A modeled call is still `Partial` at the ABI boundary and is disclosed on
+  the `// assumes:` line and the `/* inferred x86_16_<...> ABI */` call
+  comment (`x86_16_cdecl`, `x86_16_cdecl_far`, `x86_16_pascal`,
+  `x86_16_pascal_far`).
+
+### Extended scalar lift (profile 89)
+
+Profile 89 / IR schema 65 adds the remaining common Win16 scalar forms:
+
+- `xchg [mem], r16` (and its 8-bit form) remembers that the memory form is
+  implicitly locked, and uses the pre-instruction register and memory values
+  for both writes.
+- `shld` / `shrd` on 16-bit operands use `Effect::X86DoubleShift` with the
+  documented modulo-32 count and undefined-above-width behavior.
+- `pusha` / `popa` are single `Effect::X86StackAll` effects whose ordered
+  `ss_base`-relative stack writes share one `Memory` state in SSA; `POPA`
+  discards the saved `SP` word.
+- `xlat` is `Effect::X86Xlat` (`AL = DS:[BX + AL]`, honoring a segment override).
+- `daa`/`das`/`aaa`/`aas`/`aam`/`aad` share one `x86_bcd_adjust` semantic
+  function through `Effect::X86BcdAdjust`, including their defined and
+  undefined flag updates.
+
+`src/x86_16_diff_tests.rs` evaluates all of these through the reference
+interpreter, the decompiler evaluator and the emulator executor from a shared
+state, comparing registers, memory and flags. Earlier profiles keep them
+unsupported.
+
+### Import stack balance (profile 90)
+
+Profile 90 / IR schema 66 infers the Win16 `__pascal` callee-pop byte count of
+a relocated NE import call (an import name or `LIB.ordinal`, rendered as
+`call(ne_import("..."))`). NE import metadata carries no argument count and
+there is no callee body to summarize, so the evidence comes from the call
+site: consecutive 16-bit `push` instructions immediately before the call give
+the pushed argument bytes (two bytes each), and the absence of a following
+`add sp, N` or `lea sp, [sp+N]` caller cleanup means the callee removes them
+with `retf N`. The call becomes `CallConvention::X86_16` with
+`X86_16Basis::ImportPascal` and that `callee_pops`, followed by an explicit
+`sp = sp + N` write, rendered as the `x86_16_pascal_far` ABI. A caller that
+cleans up the bytes itself (or a call with no preceding word pushes) keeps
+the earlier `x86_16_cdecl_far` / `CallerCleanup` / `Assumed` treatment, so the
+same bytes are never counted twice. Earlier profiles keep imports under the
+assumed caller-cleanup convention.
+
+### NE stack arguments and 32-bit operand-size forms (profile 92)
+
+Profile 92 / IR schema 68 recovers the stack arguments of a 16-bit NE call.
+Every argument is one 2-byte slot the caller stored below its `sp` before the
+call; the walk of outgoing stores gives the contiguous prefix, so the call
+prints `KERNEL_ordinal_91(/*?*/ (uint16_t)ax, /*?*/ (uint16_t)bx)` instead of
+`/* unknown arguments */` (or `(?)`). A `callee_pops` count from an inferred
+`__pascal` import bounds the list, and calls without stored slots keep the
+previous unknown list. The stack-offset recognizer follows 16-bit
+`ss_base + (uint16_t)(sp ± d)` addresses through `Extract`/`Insert` nodes, and
+the frame's escape analysis no longer treats the intermediate parts of such an
+address as escaped locals.
+
+Schema 68 also lifts the remaining 16-bit operand-size forms: 32-bit registers
+are the low 32 bits of the same root as their 16-bit names (`eax`..`edi` alias
+`ax`..`di`), so 32-bit `mov`/`xor`/`push`/`pop` and 32-bit string operations
+(`movsd`, `stosd`, `lodsd`, `cmpsd`, `scasd`) read and write through that
+root; `0x66`-prefixed near branches and calls decode as 32-bit targets and are
+modeled when the target stays in the instruction's 64 KiB window (a target
+outside it faults on a 16-bit CPU and remains unsupported); `wait` is a no-op.
+`ins`/`outs` (with or without `rep`) are bounded boundaries over their index
+register, repeat counter and memory side, like port `in`/`out`. An immediate
+`9a`/`ea` far transfer whose pointer has no relocation record now names the
+literal pointer target `(selector << 4) + offset` and defines `cs_base`, the
+same way an indirect `call far m16:16` does.
+
+### Same-root byte `XCHG` (profile 93)
+
+Profile 93 / IR schema 69 fixes the register form of `XCHG` between two byte
+aliases of the same root (`xchg al, ah`, `xchg bl, bh`, `xchg cl, ch`). From
+schema 65, `lift_extended` took every `XCHG` through the memory-form lowering,
+which published two writes to the same 16-bit root variable; the SSA builder
+downgraded those instructions with `conflicting writes`. Profile 93 takes only
+the implicitly locked memory form there and lets register-form `XCHG` fall
+through to `exchange_registers`, which publishes one 16-bit `ByteSwap` write.
+Earlier profiles keep their saved text.
+
+### Zero-filled segment tail (profile 94)
+
+The NE loader zero-fills each segment from its file length to its memory
+size, while code reads stop at the file-backed bytes. An instruction that
+straddles that edge — typically `retf imm16` / `retn imm16` (`ca iw` / `c2 iw`)
+or `jmp far ptr16:16` (`ea`) — loses its trailing immediate or pointer bytes
+and the analysis records it as `invalid`. Profile 94 / IR schema 70 completes
+such a truncated record with the loader's zero bytes when one valid 16-bit
+instruction consumes them, so `ca 06` at a segment's end lifts as an exact
+`retf 6` instead of an opaque `source bytes do not decode` boundary. Genuinely
+invalid byte sequences (such as `f0 f1`, `fe df`, `fe ff` and `ff ff`, which
+stay invalid with zero bytes appended) remain opaque. Earlier profiles keep
+their saved text.
+
+### Wider operand forms and named 386 boundaries (profile 95)
+
+Profile 95 / IR schema 71 removes the generic `instruction or operand form is
+not modeled` boundary for most 16-bit NE code:
+
+- **32-bit operand and address sizes.** `0x66` operand-size and `0x67`
+  address-size prefixes now lift through the same `mov`, `lea`, `push`/`pop`,
+  binary/rotate/shift/double-shift and multiply/divide paths as their 16-bit
+  forms, with 32-bit low register slices sharing the `ax`..`di` roots and
+  32-bit effective addresses. `call dword ptr` / `jmp dword ptr` and
+  `jcxz`/`jecxz` control flow lift exactly, `repne` on non-compare string
+  instructions repeats on `cx` like `rep`, and `f3 f4` (`pause`) is a no-op.
+- **386 bit tests.** `bt`, `bts`, `btr` and `btc` lift to `X86BitTest` with
+  the carry flag and optional bit update.
+- **Segment and far-pointer loads.** `fs`/`gs` join `ds`/`es`/`ss` in the
+  register slice and segment-base model, `les`/`lds`/`lgs`/`lfs` lift their
+  16- and 32-bit far pointers, and `pushad`/`popad`/`pushfd`/`popfd` adjust
+  `sp` exactly with a bounded register/flags boundary.
+- **Named boundaries.** x87 floating-point instructions, protected-mode
+  descriptor/privilege instructions (`lar`, `lsl`, `verr`, `verw`, `bound`,
+  `arpl`), SSE vector instructions, `hlt`, `salc`, `sysexit` and memory shifts
+  by `CL` become `BoundedOpaque` boundaries with a specific reason and exact
+  register/flag/memory clobber sets instead of whole-state opaque instructions.
+
+Earlier profiles keep their saved text.
+
+A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the current profile 95 / IR schema 71 plans, compared with the v199 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
+
+### Segment-base SSA variables (profile 91)
+
+Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
+`fs_base` and `gs_base` in the native SSA builder's `Variable::SegmentBase`
+table as well as by their `*_base` root name. Earlier profiles interned only the
+root name, so a rename that looked up a segment base failed the native build and
+fell back to the legacy flat listing (`d0 = live_in(...)`) for every NE function
+that wrote a segment base, including `retf` and string instructions. With
+profile 91 those functions stay in the native C-like emitter; profiles up to 90
+keep their saved text.
+
+A far pointer stored in a data table is either one 32-bit relocated field or
+an adjacent pair of `Offset16` + `Selector16` records; both forms are
+reconstructed into relocated far-pointer slots. For an indirect far transfer
+through a register, executable code is decoded on exact instruction boundaries
+and 16-bit register constants are propagated along straight-line runs (from
+`mov r16, imm16`, `lea r16, [disp16]`, register copies, and `xor`/`sub` self
+clears); any instruction with unknown side effects or a control-flow boundary
+clears the state. No target is guessed from arbitrary register values or from
+immediate bytes, and candidate slots are ordered data segments first, then by
+ascending linear address, so overlapping 16-bit offsets resolve deterministically.
+
+From profile 95 these remaining forms are no longer generic opaque
+instructions: `repne` on non-compare string operations, 32-bit addressing
+forms, `bt`/`bts`/`btr`/`btc` and 32-bit indirect calls are lifted exactly,
+and `pushad`/`popad`/`pushfd`/`popfd` adjust `sp` exactly with a bounded
+register/flags boundary; x87, protected-mode descriptor/privilege
+instructions (`lar`/`lsl`/`verr`/`verw`/`bound`/`arpl`), SSE, `hlt`, `salc`,
+`sysexit` and memory-destination shifts by `CL` become named `BoundedOpaque`
+boundaries with their clobber sets. Port I/O (`in`/`out`/`ins`/`outs`),
+DOS interrupts (`int N`/`int3`/`into`), flag control
+(`pushf`/`popf`/`cli`/`sti`), `iret`'s flags pop and x87/descriptor state
+remain partial boundaries because the device, handler, interrupt-flag or
+descriptor state they touch is outside the IR model. An immediate far
+transfer whose inline pointer has no relocation record is modeled through
+its literal pointer from profile 92 onward; earlier profiles keep it
+unsupported.
 
 ## References
 
 The quick reference index (`zword xrefs`) records near calls and jumps in
 their windows and, for each internal far pointer a relocation record
-patches, a `data_address` reference from the patched place to the target,
-attributed to no function. 16-bit memory displacements and immediates are
-segment offsets and are not matched to addresses. The persisted reference
-index (`xref-build`) has no NE-specific rows.
+patches — whether the patched place is in a code or a data segment — a
+`data_address` reference from the patched place to the target, attributed
+to no function, including selector, offset and low-byte fixups whose target
+is internal. It also records `call`/`jump` edges from direct far transfers
+(`9a`/`ea`) and from indirect far transfers (`FF /3`, `FF /5`) through a
+relocated slot or a constant-loaded register, plus
+`indirect_call_slot`/`indirect_jump_slot` references from an indirect
+transfer to the slot it reads. An unreferenced data-segment far pointer
+therefore appears only as a data reference and never as a function start.
+Other 16-bit memory displacements and immediates are segment offsets and are
+not matched to addresses. The persisted reference index (`xref-build`) also
+records NE direct far transfers and resolved indirect far transfers, with
+`import_call`/`import_jump` rows for import slots and `call`/`jump` rows for
+internal targets.
 
 ## Usage
 
 ```bash
-zword inspect APP.EXE                          # NE layout and segment table
+zword inspect APP.EXE                          # NE layout, entries, imports and resources
+zword find-function LIB.DLL ExportName         # exported ordinals are searchable names
 zword decompile --entry APP.EXE                # the entry point
+zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
+zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v203), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-95 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```
 
 ## Known limitations
 
-- No function names: the entry table's exported entry points and the
-  resident and non-resident name tables are not used as function starts or
-  names yet, so a library without an entry point needs `--assume-entry`.
-- Function discovery does not follow far calls, so a function reached only
-  by a relocated far call (as most Win16 code is) is not a sweep candidate;
-  decompile it by address with `--assume-entry`.
-- Data segments are mapped, but their relocation records are not read and
-  they are not scanned for pointers.
-- Far returns are unsupported, so a function that ends in `retf` is partial.
-- MCP `inspect_artifact` reports an NE module `partial`: inspection does not
-  list its entry, import and resource tables.
+- A sweep of an NE module seeds the exported entry points as candidates
+  since the v194 plan: the entry table gives every ordinal its address, so
+  an exported function that no other path reaches is decompiled by a sweep
+  too. The function index reads the entry table and the name tables, so
+  `find-function`, `function-at` and `decompile` accept an exported name and
+  `function-at` reports its extent. The discovery pass still seeds only the
+  entry-reachable code, the exported entry points, the relocated far-call
+  targets and the callback tables.
+- Internal 16:16 far-pointer relocations patched into a code segment seed
+  discovery, as do data-segment slots reached by an indirect far transfer
+  through a static displacement or a constant-loaded register, and internal
+  targets of callback / procedure-instance pointer tables. Other
+  data-segment far pointers are read and reported only as data references,
+  never as function starts. Imports keep their relocation names and do not
+  create local function starts; an import call through a patched pointer is
+  still `partial` at the call boundary. An indirect far transfer through a
+  register whose value is not a nearby constant is not resolved statically.
+- A function ending in `retf` is exact from profile 86 onward: the return and its
+  cleanup are modeled, and the popped segment word defines `cs_base`. Earlier
+  profiles keep the `partial` return with its explicit CS-pop boundary.
+- MCP `inspect_artifact` reports `complete` for an NE module whose image and
+  bounded metadata inspection both read cleanly. A truncated or unreadable
+  entry, name, import or resource table is reported `partial` with warnings;
+  no image is `unsupported`.

@@ -71,6 +71,10 @@ pub(super) struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
+    pub(super) fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
     pub fn new(
         blocks: &'a BTreeMap<u64, &'a IrBlock>,
         ssa_blocks: &'a BTreeMap<u64, &'a SsaBlock>,

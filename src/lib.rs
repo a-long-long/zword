@@ -235,6 +235,8 @@ mod semantic_pack;
 pub mod sep;
 pub mod slb2;
 pub mod snapshot_verify;
+#[cfg(test)]
+mod x86_16_diff_tests;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod source_index;
@@ -309,5 +311,7 @@ mod mips64_ir;
 pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
 pub mod ne;
+mod ne_far_refs;
+mod x86_16_abi;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;

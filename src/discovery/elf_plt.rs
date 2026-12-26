@@ -659,6 +659,8 @@ mod tests {
                     frame_starts: false,
                     elf_header_starts: true,
                     pe_i386_hotpatch_starts: false,
+                    ne_exports: false,
+                    ne_far_calls: false,
                 },
             );
             assert!(
@@ -696,6 +698,8 @@ mod tests {
                     frame_starts: false,
                     elf_header_starts: true,
                     pe_i386_hotpatch_starts: false,
+                    ne_exports: false,
+                    ne_far_calls: false,
                 },
             );
             let resolver = result

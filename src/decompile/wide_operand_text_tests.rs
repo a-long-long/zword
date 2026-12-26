@@ -21,6 +21,8 @@ fn multiply(multiplier: Value, bits: u16, signed: bool) -> Effect {
         bits,
         signed,
         ia32: false,
+        accumulator: None,
+        product_high: None,
     }
 }
 
@@ -30,6 +32,8 @@ fn divide(divisor: Value, bits: u16, signed: bool) -> Effect {
         bits,
         signed,
         ia32: false,
+        dividend_low: None,
+        dividend_high: None,
     }
 }
 

@@ -173,7 +173,10 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Cmc => flag(X86Flag::Carry, X86BitUpdate::Complement),
         Cld => flag(X86Flag::Direction, X86BitUpdate::Reset),
         Std => flag(X86Flag::Direction, X86BitUpdate::Set),
-        Lahf => Some(vec![Effect::X86LoadAh { ia32: false }]),
+        Lahf => Some(vec![Effect::X86LoadAh {
+            ia32: false,
+            ah: None,
+        }]),
         Sahf => Some(vec![Effect::Flags {
             op: BinaryOp::Or,
             rule: FlagRule::X86StoreAh,
@@ -853,6 +856,7 @@ pub(super) fn lift_string(
         element_bits,
         repeat,
         ia32,
+        registers: None,
     })
 }
 
@@ -1979,6 +1983,7 @@ mod tests {
                 element_bits: 8,
                 repeat: X86Repeat::None,
                 ia32: false,
+                registers: None,
             }]
         );
     }

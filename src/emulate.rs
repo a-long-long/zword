@@ -11,8 +11,8 @@
 //! Everything this module reports about values is inferred: it is the
 //! result of running zword's model of the code, not the code.
 
-mod eval;
-mod memory;
+pub(crate) mod eval;
+pub(crate) mod memory;
 mod stubs;
 #[cfg(test)]
 mod tests;

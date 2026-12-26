@@ -231,6 +231,7 @@ fn string_store(function: &Function, memory: ValueId, sp: VarId) -> Option<Strin
         element_bits,
         repeat,
         ia32: true,
+        ..
     } = effect.as_ref()
     else {
         return None;

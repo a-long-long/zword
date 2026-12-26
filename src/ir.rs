@@ -31,7 +31,7 @@ pub(crate) use aarch64_system_ir::TINDEX;
 mod arm32_ir;
 pub(crate) mod mips_delay;
 #[path = "x86_16_ir.rs"]
-mod x86_16_ir;
+pub(crate) mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]
@@ -40,7 +40,7 @@ mod x86_byte_order;
 mod x86_core;
 #[cfg(test)]
 #[path = "x86_eval.rs"]
-mod x86_eval;
+pub(crate) mod x86_eval;
 #[path = "x86_integer_bits.rs"]
 mod x86_integer_bits;
 #[path = "x86_simd.rs"]
@@ -134,6 +134,38 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// other architecture lifts as under schema 60.
 pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
 
+/// 16-bit NE segment bases are modeled as SSA variables. Segment-register
+/// writes also define the matching `*_base`, string operands read their
+/// `DS`/`ES` bases, and a far return pops the `CS` base instead of leaving
+/// an opaque boundary. Every other architecture lifts as under schema 61.
+pub(crate) const X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION: u32 = 62;
+/// 16-bit NE calls are summarized under the Win16 16-bit calling convention
+/// (`CallConvention::X86_16Cdecl`) instead of leaving an opaque boundary.
+pub(crate) const X86_16_CALL_ABI_IR_SCHEMA_VERSION: u32 = 63;
+/// 16-bit NE calls carry an inferred per-site convention: the far return
+/// `CS:IP` width and the callee's `__pascal` stack-argument cleanup.
+pub(crate) const X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION: u32 = 64;
+/// 16-bit NE lifts the remaining scalar instructions common in Win16 code.
+pub(crate) const X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION: u32 = 65;
+/// NE relocated import calls infer their Win16 `__pascal` callee-pop byte
+/// count from the caller's consecutive word pushes.
+pub(crate) const X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION: u32 = 66;
+/// NE segment-base pseudo-registers are interned once in the native SSA
+/// builder.
+pub(crate) const X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION: u32 = 67;
+/// NE decompilations show the stack arguments an NE call pushes.
+pub(crate) const X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION: u32 = 68;
+/// NE register-form `XCHG` between same-root byte aliases publishes one
+/// 16-bit `ByteSwap` write instead of two conflicting writes.
+pub(crate) const X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION: u32 = 69;
+/// NE instructions at the end of a segment's file-backed bytes use the
+/// loader's zero-filled tail for truncated immediates and far pointers.
+pub(crate) const X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION: u32 = 70;
+/// NE decompilations lift wider 32-bit operand/address forms, 386 bit tests,
+/// segment-register and far-pointer loads, and name x87 and protected-mode
+/// boundaries.
+pub(crate) const X86_16_WIDE_FORMS_IR_SCHEMA_VERSION: u32 = 71;
+
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
 pub(crate) const ARM32_FPSCR: &str = "arm_fpscr";
@@ -155,6 +187,7 @@ pub(crate) const ARM32_PC_STORE: &str = "arm_pc_store";
 /// leaves those registers unknown without an opaque statement.
 pub(crate) const ARM32_PROFILING_CLOBBER: &str = "registers a profiling entry may change";
 
+pub use crate::x86_16_abi::{X86_16Basis, X86_16Call};
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
@@ -205,6 +238,16 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION
+            | X86_16_CALL_ABI_IR_SCHEMA_VERSION
+            | X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
+            | X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION
+            | X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION
+            | X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
+            | X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
+            | X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
+            | X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     )
 }
 
@@ -1191,6 +1234,81 @@ pub(crate) fn r5900_gpr_slice(register: u8, bits: u8) -> RegisterSlice {
     }
 }
 
+/// The two implicit accumulator slices of an x86 double-width operation.
+/// `low` holds the low dividend/multiplicand and receives the quotient or
+/// low product; `high` holds the high dividend and receives the remainder or
+/// high product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X86ImplicitRegisters {
+    pub low: RegisterSlice,
+    pub high: RegisterSlice,
+}
+
+fn x86_slice(root: &str, low_bit: u8, bits: u8) -> RegisterSlice {
+    RegisterSlice {
+        root: root.to_owned().into(),
+        low_bit,
+        bits,
+    }
+}
+
+fn x86_implicit_valid(bits: u16, low: &RegisterSlice, high: &RegisterSlice) -> bool {
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return false;
+    }
+    if bits == 8 {
+        low.bits == 8 && high.bits == 8 && low.root == high.root && high.low_bit == low.low_bit + 8
+    } else {
+        low.bits == u8::try_from(bits).unwrap()
+            && high.bits == u8::try_from(bits).unwrap()
+            && low.low_bit == 0
+            && high.low_bit == 0
+    }
+}
+
+/// Resolve the implicit accumulator pair of `X86Divide`, falling back to
+/// `rax`/`rdx` for archived IR that has no explicit slices.
+pub(crate) fn x86_divide_registers(
+    bits: u16,
+    low: Option<&RegisterSlice>,
+    high: Option<&RegisterSlice>,
+    ia32: bool,
+) -> Option<X86ImplicitRegisters> {
+    let a = X86Implicit::A.root(ia32);
+    let d = X86Implicit::D.root(ia32);
+    let default_low = if bits == 8 {
+        x86_slice(a, 0, 8)
+    } else {
+        x86_slice(a, 0, u8::try_from(bits).ok()?)
+    };
+    let default_high = if bits == 8 {
+        x86_slice(a, 8, 8)
+    } else {
+        x86_slice(d, 0, u8::try_from(bits).ok()?)
+    };
+    let low = low.cloned().unwrap_or(default_low);
+    let high = high.cloned().unwrap_or(default_high);
+    x86_implicit_valid(bits, &low, &high).then_some(X86ImplicitRegisters { low, high })
+}
+
+/// Resolve the implicit accumulator pair of `X86WideMultiply`, falling back
+/// to `rax`/`rdx` for archived IR that has no explicit slices.
+pub(crate) fn x86_wide_multiply_registers(
+    bits: u16,
+    accumulator: Option<&RegisterSlice>,
+    product_high: Option<&RegisterSlice>,
+    ia32: bool,
+) -> Option<X86ImplicitRegisters> {
+    x86_divide_registers(bits, accumulator, product_high, ia32)
+}
+
+/// Resolve the AH slice written by `X86LoadAh`, falling back to `rax[8..16]`
+/// for archived IR that has no explicit slice.
+pub(crate) fn x86_load_ah_slice(ah: Option<&RegisterSlice>, ia32: bool) -> RegisterSlice {
+    ah.cloned()
+        .unwrap_or_else(|| x86_slice(X86Implicit::A.root(ia32), 8, 8))
+}
+
 fn r5900_register_index(root: &str, prefix: &str) -> Option<u8> {
     match *root.strip_prefix(prefix)?.as_bytes() {
         [ones @ b'0'..=b'9'] => Some(ones - b'0'),
@@ -1982,6 +2100,15 @@ pub enum CallConvention {
     /// A2-A6 and the stack pointer preserved, D0, D1, A0, A1 and the
     /// condition codes not.
     M68kGcc,
+    /// The 16-bit x86 stack convention assumed for NE calls under IR schema
+    /// 63: arguments on the stack in 2-byte slots, caller cleanup, result in
+    /// `AX` (`DX:AX` for 32 bits), and `BX`, `SI`, `DI`, `BP`, `SP` plus the
+    /// `DS`, `ES` and `SS` segment bases callee-saved.
+    X86_16Cdecl,
+    /// An inferred 16-bit NE call or function interface (IR schema 64).
+    /// `far` records a 4-byte `CS:IP` return address; `callee_pops` records
+    /// the bytes a `__pascal` callee removes with `ret N` / `retf N`.
+    X86_16(X86_16Call),
 }
 
 impl CallConvention {
@@ -2022,6 +2149,8 @@ impl CallConvention {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::M68kGcc => "m68k_gcc",
+            Self::X86_16Cdecl => "x86_16_cdecl",
+            Self::X86_16(call) => call.name(),
             Self::SysvAmd64 => "sysv_amd64",
             Self::MicrosoftX64 => "microsoft_x64",
             Self::Aapcs64 => "aapcs64",
@@ -2162,6 +2291,7 @@ impl CallConvention {
                 "arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_d0", "arm_d1", "arm_d2",
                 "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
             ],
+            Self::X86_16Cdecl | Self::X86_16(_) => &["sp"],
         }
     }
 
@@ -2429,6 +2559,11 @@ impl CallConvention {
                         number.parse::<u8>().is_ok_and(|n| (8..=15).contains(&n))
                     })
             }
+            // 16-bit Windows / OS/2 1.x: BX, SI, DI, BP and SP are
+            // callee-saved; AX, CX, DX, CS and the flags are not.
+            Self::X86_16Cdecl | Self::X86_16(_) => {
+                matches!(root, "sp" | "bx" | "si" | "di" | "bp")
+            }
         }
     }
 
@@ -2442,6 +2577,9 @@ impl CallConvention {
         // 32-bit Windows keeps the thread environment block in FS.
         matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
             || matches!(self, Self::I386(_)) && segment == "fs"
+            // Win16 callees preserve DS, ES and SS; CS may change on a far call.
+            || matches!(self, Self::X86_16Cdecl | Self::X86_16(_))
+                && matches!(segment, "ds" | "es" | "ss")
     }
 }
 
@@ -2461,6 +2599,147 @@ pub enum X86BitCountOp {
     Population,
     LeadingZeros,
     TrailingZeros,
+}
+
+/// A packed or unpacked BCD adjustment (`Effect::X86BcdAdjust`) on `AL`/`AX`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86BcdOp {
+    /// DAA: adjust `AL` after adding two packed BCD bytes.
+    DecimalAdjustAfterAddition,
+    /// DAS: adjust `AL` after subtracting two packed BCD bytes.
+    DecimalAdjustAfterSubtraction,
+    /// AAA: adjust `AX` after adding two unpacked BCD bytes.
+    AsciiAdjustAfterAddition,
+    /// AAS: adjust `AX` after subtracting two unpacked BCD bytes.
+    AsciiAdjustAfterSubtraction,
+    /// AAM imm8 (default 10): split `AL` into `AH = AL / imm8`, `AL = AL % imm8`.
+    AsciiAdjustAfterMultiply,
+    /// AAD imm8 (default 10): merge `AL = (AH * imm8 + AL) & 0xff`, `AH = 0`.
+    AsciiAdjustBeforeDivision,
+}
+
+/// The six arithmetic flags a BCD adjustment may define, in the order
+/// `(CF, PF, AF, ZF, SF, OF)`. `None` means undefined.
+pub(crate) type X86BcdFlags = [Option<bool>; 6];
+
+/// Execute one 16-bit x86 BCD adjustment on `AX`, returning the new `AX` and
+/// the six arithmetic flags. Shared by the three evaluators so their decimal
+/// semantics cannot drift.
+pub(crate) fn x86_bcd_adjust(
+    old_ax: u16,
+    old_cf: Option<bool>,
+    old_af: Option<bool>,
+    op: X86BcdOp,
+    immediate: u8,
+) -> (u16, X86BcdFlags) {
+    let old_cf = old_cf.unwrap_or(false);
+    let old_af = old_af.unwrap_or(false);
+    let mut al = (old_ax & 0xff) as u8;
+    let mut ah = (old_ax >> 8) as u8;
+    let cf: Option<bool>;
+    let af: Option<bool>;
+    let pf: Option<bool>;
+    let zf: Option<bool>;
+    let sf: Option<bool>;
+    let of: Option<bool>;
+    match op {
+        X86BcdOp::DecimalAdjustAfterAddition => {
+            let old_al = al;
+            if (al & 0x0f) > 9 || old_af {
+                al = al.wrapping_add(6);
+                af = Some(true);
+            } else {
+                af = Some(false);
+            }
+            if old_al > 0x99 || old_cf {
+                al = al.wrapping_add(0x60);
+            }
+            cf = Some(old_cf || old_al > 0x99);
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+            of = None;
+        }
+        X86BcdOp::DecimalAdjustAfterSubtraction => {
+            let old_al = al;
+            let adjust = (al & 0x0f) > 9 || old_af;
+            if adjust {
+                al = al.wrapping_sub(6);
+                af = Some(true);
+            } else {
+                af = Some(false);
+            }
+            if old_al > 0x99 || old_cf {
+                al = al.wrapping_sub(0x60);
+            }
+            cf = Some(old_cf || old_al > 0x99 || (adjust && old_al < 6));
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterAddition => {
+            let mut ax = old_ax;
+            if (al & 0x0f) > 9 || old_af {
+                ax = ax.wrapping_add(0x106);
+                af = Some(true);
+                cf = Some(true);
+            } else {
+                af = Some(false);
+                cf = Some(false);
+            }
+            al = (ax & 0xff) as u8 & 0x0f;
+            ah = (ax >> 8) as u8;
+            sf = None;
+            zf = None;
+            pf = None;
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterSubtraction => {
+            let mut ax = old_ax;
+            if (al & 0x0f) > 9 || old_af {
+                ax = ax.wrapping_sub(0x106);
+                af = Some(true);
+                cf = Some(true);
+            } else {
+                af = Some(false);
+                cf = Some(false);
+            }
+            al = (ax & 0xff) as u8 & 0x0f;
+            ah = (ax >> 8) as u8;
+            sf = None;
+            zf = None;
+            pf = None;
+            of = None;
+        }
+        X86BcdOp::AsciiAdjustAfterMultiply => {
+            let divisor = u32::from(if immediate == 0 { 10 } else { immediate });
+            ah = (u32::from(al) / divisor) as u8;
+            al = (u32::from(al) % divisor) as u8;
+            cf = None;
+            af = None;
+            of = None;
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+        }
+        X86BcdOp::AsciiAdjustBeforeDivision => {
+            let divisor = u32::from(if immediate == 0 { 10 } else { immediate });
+            al = ((u32::from(ah) * divisor + u32::from(al)) & 0xff) as u8;
+            ah = 0;
+            cf = None;
+            af = None;
+            of = None;
+            sf = Some((al & 0x80) != 0);
+            zf = Some(al == 0);
+            pf = Some((al as u8).count_ones().is_multiple_of(2));
+        }
+    }
+    (
+        (u16::from(ah) << 8) | u16::from(al),
+        [cf, pf, af, zf, sf, of],
+    )
 }
 
 /// An x86 SSE scalar floating-point operation ([`Effect::X86Float`]), as
@@ -2653,6 +2932,112 @@ impl X86Repeat {
             Self::WhileNotEqual => "repne_",
         }
     }
+}
+
+/// A segment whose base is named in the SSA state.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86Segment {
+    Cs,
+    Ds,
+    Es,
+    Ss,
+    Fs,
+    Gs,
+}
+
+impl X86Segment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cs => "cs",
+            Self::Ds => "ds",
+            Self::Es => "es",
+            Self::Ss => "ss",
+            Self::Fs => "fs",
+            Self::Gs => "gs",
+        }
+    }
+}
+
+/// The register roots and index address width of an x86 string instruction.
+/// Absent on `Effect::X86String` means the 64-bit flat form: `rsi`, `rdi`,
+/// `rcx`, `rax` and 64-bit index arithmetic. The segment names, when present,
+/// are the bases added to those indices (IR schema 62).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86StringRegisters {
+    pub source_index: RegisterName,
+    pub destination_index: RegisterName,
+    pub counter: RegisterName,
+    pub accumulator: RegisterName,
+    pub address_bits: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_segment: Option<X86Segment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_segment: Option<X86Segment>,
+}
+
+impl X86StringRegisters {
+    pub(crate) fn flat_64() -> Self {
+        Self {
+            source_index: RegisterName::new("rsi"),
+            destination_index: RegisterName::new("rdi"),
+            counter: RegisterName::new("rcx"),
+            accumulator: RegisterName::new("rax"),
+            address_bits: 64,
+            source_segment: None,
+            destination_segment: None,
+        }
+    }
+
+    pub(crate) fn flat_32() -> Self {
+        Self {
+            source_index: RegisterName::new("esi"),
+            destination_index: RegisterName::new("edi"),
+            counter: RegisterName::new("ecx"),
+            accumulator: RegisterName::new("eax"),
+            address_bits: 32,
+            source_segment: None,
+            destination_segment: None,
+        }
+    }
+
+    pub(crate) fn flat_16() -> Self {
+        Self {
+            source_index: RegisterName::new("si"),
+            destination_index: RegisterName::new("di"),
+            counter: RegisterName::new("cx"),
+            accumulator: RegisterName::new("ax"),
+            address_bits: 16,
+            source_segment: None,
+            destination_segment: None,
+        }
+    }
+
+    /// The 16-bit NE form: `DS:SI` and `ES:DI` with named segment bases.
+    pub(crate) fn segmented_16() -> Self {
+        Self {
+            source_segment: Some(X86Segment::Ds),
+            destination_segment: Some(X86Segment::Es),
+            ..Self::flat_16()
+        }
+    }
+
+    pub(crate) fn validate(&self) -> bool {
+        matches!(self.address_bits, 16 | 32 | 64)
+    }
+}
+
+pub(crate) fn x86_string_registers(
+    registers: &Option<X86StringRegisters>,
+    ia32: bool,
+) -> X86StringRegisters {
+    registers.clone().unwrap_or_else(|| {
+        if ia32 {
+            X86StringRegisters::flat_32()
+        } else {
+            X86StringRegisters::flat_64()
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3251,6 +3636,10 @@ pub enum Effect {
         signed: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ia32: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dividend_low: Option<RegisterSlice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dividend_high: Option<RegisterSlice>,
     },
     /// Select a bit with the index reduced modulo the operand width. CF
     /// receives the original bit and ZF is preserved. OF/SF/AF/PF are undefined.
@@ -3282,6 +3671,10 @@ pub enum Effect {
         signed: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ia32: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accumulator: Option<RegisterSlice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_high: Option<RegisterSlice>,
     },
     /// An x86 SSE scalar floating-point operation on the successful path
     /// (IR schema 33). `bits` is the width of the floating-point value the
@@ -3494,6 +3887,8 @@ pub enum Effect {
     X86LoadAh {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ia32: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ah: Option<RegisterSlice>,
     },
     /// RCL (`left`) or RCR: rotate the destination through CF. The count
     /// is masked to 6 bits for a 64-bit operand and 5 bits otherwise, then
@@ -3570,6 +3965,23 @@ pub enum Effect {
         repeat: X86Repeat,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ia32: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registers: Option<X86StringRegisters>,
+    },
+    X86Enter {
+        alloc: u16,
+        level: u8,
+    },
+    X86StackAll {
+        pop: bool,
+    },
+    X86Xlat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segment: Option<String>,
+    },
+    X86BcdAdjust {
+        op: X86BcdOp,
+        immediate: u8,
     },
     X86System {
         op: X86SystemOp,
@@ -4349,6 +4761,10 @@ pub(crate) fn r5900_quadword_address_valid(value: &Value) -> bool {
 
 /// A successful R5900 COP1 word access has only the recorded write.
 /// The partial status keeps its unmodeled exception path visible.
+pub(crate) fn x86_16_far_return_partial(instruction: &InstructionIr) -> bool {
+    x86_16_ir::far_return_partial(instruction)
+}
+
 pub(crate) fn r5900_float_memory_partial(instruction: &InstructionIr) -> bool {
     if instruction.status != LiftStatus::Partial || instruction.size != 4 {
         return false;
@@ -5527,6 +5943,9 @@ fn lift_function_with_layers(
         exact_count += exact;
         partial_count -= exact;
     }
+    if schema_version >= X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION {
+        crate::x86_16_abi::model_calls(graph, &mut blocks, schema_version);
+    }
     FunctionIr {
         schema_version: document_schema,
         source_schema_version: graph.schema_version,
@@ -6559,6 +6978,8 @@ fn lift_divide(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             bits,
             signed: instruction.mnemonic() == Mnemonic::Idiv,
             ia32: false,
+            dividend_low: None,
+            dividend_high: None,
         }],
     )
 }
@@ -6576,6 +6997,8 @@ fn lift_wide_multiply(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             bits,
             signed: instruction.mnemonic() == Mnemonic::Imul,
             ia32: false,
+            accumulator: None,
+            product_high: None,
         }],
     )
 }
@@ -7469,6 +7892,7 @@ mod tests {
                     bits: width,
                     signed: is_signed,
                     ia32: false,
+                    ..
                 },
             ] = instruction.effects.as_slice()
             else {
@@ -7600,6 +8024,8 @@ mod tests {
                     bits,
                     signed,
                     ia32: false,
+                    dividend_low: None,
+                    dividend_high: None,
                 }],
             );
             assert_eq!(
@@ -7612,7 +8038,7 @@ mod tests {
         assert_eq!(ir.status, LiftStatus::Exact);
         assert!(matches!(
             ir.effects.as_slice(),
-            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true, ia32: false }]
+            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true, ia32: false, .. }]
                 if matches!(location.as_ref(), Location::Memory { address, bits: 64 }
                     if address.segment.as_deref() == Some("fs")
                         && address.base.as_ref().is_some_and(|base| base.root == "rax")

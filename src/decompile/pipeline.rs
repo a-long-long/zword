@@ -160,7 +160,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 17] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -172,6 +172,7 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 17] = [
     crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX,
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
+    crate::x86_16_abi::CALLEE_STACK_WARNING_PREFIX,
     crate::analysis::PLT_EXPORT_WARNING_PREFIX,
     // Transfers resolved from the image's own encodings and fixups.
     crate::analysis::REGISTER_BRANCH_WARNING_PREFIX,
@@ -1805,6 +1806,8 @@ pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
         win64_xmm0_joins: profile.has_win64_xmm0_joins(),
         late_float_results: profile.has_outputs_025_later(),
         x86_memory_operands: profile.has_outputs_025_later(),
+        intern_segment_bases: profile.ir_schema
+            >= crate::ir::X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
         ..BuildOptions::default()
     }
 }

@@ -8,12 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
+    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BcdOp,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Flags {
+pub(crate) struct Flags {
     pub cf: Option<bool>,
     pub pf: Option<bool>,
     pub af: Option<bool>,
@@ -39,7 +39,7 @@ impl Flags {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Machine {
+pub(crate) struct Machine {
     /// 64-bit register roots. An absent root reads as zero.
     pub registers: BTreeMap<String, u64>,
     /// Roots whose value an effect left undefined.
@@ -55,6 +55,22 @@ fn mask(bits: u16) -> u64 {
 
 fn msb(value: u64, bits: u16) -> bool {
     (value >> (bits - 1)) & 1 == 1
+}
+
+fn sized_signed(value: u128, bits: u16) -> i128 {
+    if bits >= 128 {
+        return value as i128;
+    }
+    let field = if bits == 64 {
+        u64::MAX as u128
+    } else {
+        mask(bits) as u128
+    };
+    if (value >> (bits - 1)) & 1 == 1 {
+        (value | !field) as i128
+    } else {
+        (value & field) as i128
+    }
 }
 
 fn even_parity(value: u64) -> bool {
@@ -81,6 +97,93 @@ impl Machine {
 
     pub fn register(&self, root: &str) -> u64 {
         self.registers.get(root).copied().unwrap_or(0)
+    }
+
+    /// 16-bit ENTER with a nonzero nesting level. Stack offsets are used as
+    /// flat addresses; display-chain reads observe earlier pushes.
+    pub fn enter(&mut self, alloc: u16, level: u8) {
+        assert!((1..=31).contains(&level), "enter nesting level");
+        let m16 = mask(16);
+        let mut bp = self.register("bp") & m16;
+        let mut sp = self.register("sp") & m16;
+        self.store(sp.wrapping_sub(2), 16, bp);
+        sp = sp.wrapping_sub(2) & m16;
+        let frame_temp = sp;
+        for _ in 1..level {
+            bp = bp.wrapping_sub(2) & m16;
+            let entry = self.load(bp, 16);
+            self.store(sp.wrapping_sub(2), 16, entry);
+            sp = sp.wrapping_sub(2) & m16;
+            self.store(sp.wrapping_sub(2), 16, frame_temp);
+            sp = sp.wrapping_sub(2) & m16;
+        }
+        bp = frame_temp;
+        sp = sp.wrapping_sub(u64::from(alloc)) & m16;
+        self.registers.insert("bp".to_owned(), bp);
+        self.registers.insert("sp".to_owned(), sp);
+    }
+
+    /// 16-bit PUSHA / POPA with flat stack addresses.
+    pub fn stack_all(&mut self, pop: bool) {
+        let m16 = mask(16);
+        let mut sp = self.register("sp") & m16;
+        if !pop {
+            let saved_sp = sp;
+            for root in ["ax", "cx", "dx", "bx", "bp", "si", "di"] {
+                let value = self.register(root) & m16;
+                self.store(sp.wrapping_sub(2), 16, value);
+                sp = sp.wrapping_sub(2) & m16;
+            }
+            self.store(sp.wrapping_sub(2), 16, saved_sp);
+            sp = sp.wrapping_sub(2) & m16;
+        } else {
+            for root in ["di", "si", "bp"] {
+                self.registers.insert(root.to_owned(), self.load(sp, 16));
+                sp = sp.wrapping_add(2) & m16;
+            }
+            // The saved SP word is discarded.
+            sp = sp.wrapping_add(2) & m16;
+            for root in ["bx", "dx", "cx", "ax"] {
+                self.registers.insert(root.to_owned(), self.load(sp, 16));
+                sp = sp.wrapping_add(2) & m16;
+            }
+            self.registers.insert("sp".to_owned(), sp);
+            return;
+        }
+        self.registers.insert("sp".to_owned(), sp);
+    }
+
+    /// 16-bit XLAT with a flat table address.
+    pub fn xlat(&mut self) {
+        let address =
+            ((self.register("bx") & mask(16)) + (self.register("ax") & mask(8))) & mask(16);
+        let byte = self.load(address, 8);
+        let ax = (self.register("ax") & !mask(8)) | byte;
+        self.registers.insert("ax".to_owned(), ax);
+    }
+
+    /// A packed or unpacked BCD adjustment of `AL`/`AX` and the arithmetic
+    /// flags. Undefined flags are `None`.
+    /// A packed or unpacked BCD adjustment of `AL`/`AX` and the arithmetic
+    /// flags. Undefined flags are `None`.
+    pub fn bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) {
+        let (ax, [cf, pf, af, zf, sf, of]) = crate::ir::x86_bcd_adjust(
+            (self.register("ax") & mask(16)) as u16,
+            self.flags.cf,
+            self.flags.af,
+            op,
+            immediate,
+        );
+        self.registers.insert("ax".to_owned(), u64::from(ax));
+        self.flags = Flags {
+            cf,
+            pf,
+            af,
+            zf,
+            sf,
+            of,
+            df: self.flags.df,
+        };
     }
 
     pub fn load(&self, address: u64, bits: u16) -> u64 {
@@ -113,7 +216,6 @@ impl Machine {
     }
 
     fn address(&self, address: &EffectiveAddress) -> u64 {
-        assert!(address.segment.is_none(), "segment bases are not evaluated");
         let offset = match address.absolute {
             Some(absolute) => absolute,
             None => {
@@ -126,7 +228,19 @@ impl Machine {
                     .wrapping_add(address.displacement as u64)
             }
         };
-        offset & mask(u16::from(address.address_bits))
+        let offset = offset & mask(u16::from(address.address_bits));
+        match address.segment.as_deref() {
+            Some(segment) => {
+                let base = self.register(&format!("{segment}_base"));
+                let linear = base.wrapping_add(offset);
+                if address.linear_bits == Some(32) {
+                    linear & mask(32)
+                } else {
+                    linear
+                }
+            }
+            None => offset,
+        }
     }
 
     fn read(&self, location: &Location) -> u64 {
@@ -280,6 +394,31 @@ impl Machine {
                 after.flags =
                     self.flag_rule(*rule, *op, self.value(left), self.value(right), *bits);
             }
+            Effect::X86BitTest {
+                target,
+                index,
+                update,
+                bits,
+            } => {
+                let value = self.read(target);
+                let position = self.value(index) % u64::from(*bits);
+                let old = (value >> position) & 1 == 1;
+                after.flags = Flags {
+                    cf: Some(old),
+                    ..self.flags.clone()
+                };
+                let new = match update {
+                    None => value,
+                    Some(X86BitUpdate::Set) => value | (1 << position),
+                    Some(X86BitUpdate::Reset) => value & !(1 << position),
+                    Some(X86BitUpdate::Complement) => value ^ (1 << position),
+                };
+                if update.is_some() {
+                    let zero_upper = matches!(target, Location::Register { slice }
+                        if slice.bits == 32 && slice.low_bit == 0);
+                    self.write(after, target, new & mask(*bits), zero_upper);
+                }
+            }
             Effect::X86FlagUpdate { flag, update } => {
                 let target = match flag {
                     X86Flag::Carry => &mut after.flags.cf,
@@ -291,42 +430,22 @@ impl Machine {
                     X86BitUpdate::Complement => Some(!target.expect("defined flag")),
                 };
             }
-            Effect::X86LoadAh { ia32 } => {
-                let root = super::X86Implicit::A.root(*ia32);
+            Effect::X86LoadAh { ah, ia32, .. } => {
                 let flags = &self.flags;
                 let bit = |flag: Option<bool>, position: u32| {
                     u64::from(flag.expect("defined flag")) << position
                 };
-                let ah = bit(flags.sf, 7)
+                let ah_value = bit(flags.sf, 7)
                     | bit(flags.zf, 6)
                     | bit(flags.af, 4)
                     | bit(flags.pf, 2)
                     | 2
                     | bit(flags.cf, 0);
-                let rax = (self.register(root) & !0xff00) | (ah << 8);
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32);
+                let mask = !(0xff_u64 << slice.low_bit);
+                let root = slice.root.as_str();
+                let rax = (self.register(root) & mask) | (ah_value << slice.low_bit);
                 after.registers.insert(root.to_owned(), rax);
-            }
-            // The Intel SDM: CF is the bit, ZF stays, the others are undefined.
-            Effect::X86BitTest {
-                target,
-                index,
-                update,
-                bits,
-            } => {
-                let old = self.read(target);
-                let bit = 1 << (self.value(index) % u64::from(*bits));
-                after.flags = Flags {
-                    cf: Some(old & bit != 0),
-                    zf: self.flags.zf,
-                    df: self.flags.df,
-                    ..Flags::default()
-                };
-                match update {
-                    None => {}
-                    Some(X86BitUpdate::Set) => self.update(after, target, old | bit),
-                    Some(X86BitUpdate::Reset) => self.update(after, target, old & !bit),
-                    Some(X86BitUpdate::Complement) => self.update(after, target, old ^ bit),
-                }
             }
             Effect::X86BitCount {
                 op,
@@ -494,23 +613,186 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
-                ia32: false,
-            } => self.string(after, *op, *element_bits, *repeat),
+                registers,
+                ia32,
+                ..
+            } => self.string(after, *op, *element_bits, *repeat, registers, *ia32),
+            Effect::X86Enter { alloc, level } => after.enter(*alloc, *level),
+            Effect::X86StackAll { pop } => after.stack_all(*pop),
+            Effect::X86Xlat { .. } => after.xlat(),
+            Effect::X86BcdAdjust { op, immediate } => after.bcd_adjust(*op, *immediate),
+            Effect::X86WideMultiply {
+                multiplier,
+                bits,
+                signed,
+                accumulator,
+                product_high,
+                ia32,
+                ..
+            } => {
+                let bits = *bits;
+                let Some(pair) = crate::ir::x86_wide_multiply_registers(
+                    bits,
+                    accumulator.as_ref(),
+                    product_high.as_ref(),
+                    *ia32,
+                ) else {
+                    panic!("wide multiply accumulator slices");
+                };
+                let bit_mask = u128::from(mask(bits));
+                let multiplicand = u128::from(self.read(&Location::Register {
+                    slice: pair.low.clone(),
+                })) & bit_mask;
+                let multiplier = u128::from(self.value(multiplier)) & bit_mask;
+                let product: u128 = if *signed {
+                    (sized_signed(multiplicand, bits) * sized_signed(multiplier, bits)) as u128
+                } else {
+                    multiplicand * multiplier
+                };
+                let low = product & bit_mask;
+                let high = (product >> bits) & bit_mask;
+                let overflow = if *signed {
+                    sized_signed(low, bits) != product as i128
+                } else {
+                    product >> bits != 0
+                };
+                after.flags = Flags {
+                    cf: Some(overflow),
+                    of: Some(overflow),
+                    df: self.flags.df,
+                    ..Flags::default()
+                };
+                if bits == 8 && accumulator.is_none() && product_high.is_none() {
+                    self.write(
+                        after,
+                        &Location::Register {
+                            slice: pair.low.clone(),
+                        },
+                        (low | (high << 8)) as u64,
+                        false,
+                    );
+                } else {
+                    self.write(
+                        after,
+                        &Location::Register {
+                            slice: pair.low.clone(),
+                        },
+                        low as u64,
+                        bits == 32 && !*ia32,
+                    );
+                    if bits != 8 || product_high.is_some() {
+                        self.write(
+                            after,
+                            &Location::Register {
+                                slice: pair.high.clone(),
+                            },
+                            high as u64,
+                            bits == 32 && !*ia32,
+                        );
+                    }
+                }
+            }
+            Effect::X86Divide {
+                divisor,
+                bits,
+                signed,
+                dividend_low,
+                dividend_high,
+                ia32,
+                ..
+            } => {
+                let bits = *bits;
+                let Some(pair) = crate::ir::x86_divide_registers(
+                    bits,
+                    dividend_low.as_ref(),
+                    dividend_high.as_ref(),
+                    *ia32,
+                ) else {
+                    panic!("divide accumulator slices");
+                };
+                let bit_mask = u128::from(mask(bits));
+                let low = u128::from(self.read(&Location::Register {
+                    slice: pair.low.clone(),
+                })) & bit_mask;
+                let high = u128::from(self.read(&Location::Register {
+                    slice: pair.high.clone(),
+                })) & bit_mask;
+                let divisor = u128::from(self.value(divisor)) & bit_mask;
+                let dividend = if bits == 8 {
+                    low | (high << 8)
+                } else {
+                    (high << bits) | low
+                };
+                let width = bits * 2;
+                let outcome = if divisor == 0 {
+                    Err(())
+                } else if *signed {
+                    let dividend = sized_signed(dividend, width);
+                    let divisor = sized_signed(divisor, bits);
+                    match dividend.checked_div(divisor) {
+                        Some(quotient) if sized_signed(quotient as u128, bits) == quotient => Ok((
+                            quotient as u128 & bit_mask,
+                            (dividend % divisor) as u128 & bit_mask,
+                        )),
+                        _ => Err(()),
+                    }
+                } else {
+                    let quotient = dividend / divisor;
+                    if quotient > bit_mask {
+                        Err(())
+                    } else {
+                        Ok((quotient, dividend % divisor))
+                    }
+                };
+                let Ok((quotient, remainder)) = outcome else {
+                    panic!("divide error (#DE)");
+                };
+                after.flags = Flags {
+                    df: self.flags.df,
+                    ..Flags::default()
+                };
+                self.write(
+                    after,
+                    &Location::Register {
+                        slice: pair.low.clone(),
+                    },
+                    quotient as u64,
+                    bits == 32 && !*ia32,
+                );
+                self.write(
+                    after,
+                    &Location::Register {
+                        slice: pair.high.clone(),
+                    },
+                    remainder as u64,
+                    bits == 32 && !*ia32,
+                );
+            }
             other => panic!("effect is not evaluated: {other:?}"),
         }
     }
 
-    fn string(&self, after: &mut Machine, op: X86StringOp, bits: u16, repeat: X86Repeat) {
+    fn string(
+        &self,
+        after: &mut Machine,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        registers: &Option<crate::ir::X86StringRegisters>,
+        ia32: bool,
+    ) {
+        let layout = crate::ir::x86_string_registers(registers, ia32);
+        let address_mask = mask(layout.address_bits);
         let bytes = u64::from(bits / 8);
         let step = if self.flags.df.expect("defined DF") {
             bytes.wrapping_neg()
         } else {
             bytes
         };
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let accumulator = self.register("rax") & mask(bits);
+        let mut rsi = self.register(layout.source_index.as_str()) & address_mask;
+        let mut rdi = self.register(layout.destination_index.as_str()) & address_mask;
+        let mut rcx = self.register(layout.counter.as_str()) & address_mask;
+        let accumulator = self.register(layout.accumulator.as_str()) & mask(bits);
         loop {
             if repeat != X86Repeat::None && rcx == 0 {
                 break;
@@ -527,9 +809,11 @@ impl Machine {
                     let rax = if bits == 32 {
                         element
                     } else {
-                        (after.register("rax") & !mask(bits)) | element
+                        (after.register(layout.accumulator.as_str()) & !mask(bits)) | element
                     };
-                    after.registers.insert("rax".to_owned(), rax);
+                    after
+                        .registers
+                        .insert(layout.accumulator.as_str().to_owned(), rax & address_mask);
                 }
                 X86StringOp::Compare => {
                     let flags =
@@ -541,15 +825,15 @@ impl Machine {
                 }
             }
             if op.reads_source_index() {
-                rsi = rsi.wrapping_add(step);
+                rsi = rsi.wrapping_add(step) & address_mask;
             }
             if op.reads_destination_index() {
-                rdi = rdi.wrapping_add(step);
+                rdi = rdi.wrapping_add(step) & address_mask;
             }
             if repeat == X86Repeat::None {
                 break;
             }
-            rcx = rcx.wrapping_sub(1);
+            rcx = rcx.wrapping_sub(1) & address_mask;
             let zero = after.flags.zf;
             if (repeat == X86Repeat::WhileEqual && zero == Some(false))
                 || (repeat == X86Repeat::WhileNotEqual && zero == Some(true))
@@ -558,13 +842,19 @@ impl Machine {
             }
         }
         if op.reads_source_index() {
-            after.registers.insert("rsi".to_owned(), rsi);
+            after
+                .registers
+                .insert(layout.source_index.as_str().to_owned(), rsi);
         }
         if op.reads_destination_index() {
-            after.registers.insert("rdi".to_owned(), rdi);
+            after
+                .registers
+                .insert(layout.destination_index.as_str().to_owned(), rdi);
         }
         if repeat != X86Repeat::None {
-            after.registers.insert("rcx".to_owned(), rcx);
+            after
+                .registers
+                .insert(layout.counter.as_str().to_owned(), rcx);
         }
     }
 
@@ -628,6 +918,39 @@ impl Machine {
                 af: None,
                 ..self.result_flags(binary(op, left, right, bits), bits)
             },
+            FlagRule::X86Shift => {
+                let count = right & if bits == 64 { 63 } else { 31 };
+                if count == 0 {
+                    return self.flags;
+                }
+                let width = u64::from(bits);
+                let result = binary(op, left, right, bits);
+                let (carry, overflow) = match op {
+                    BinaryOp::X86ShiftLeft | BinaryOp::ShiftLeft => {
+                        let carry = (count < width).then(|| (left >> (width - count)) & 1 == 1);
+                        (carry, carry.map(|carry| msb(result, bits) != carry))
+                    }
+                    BinaryOp::X86ShiftRight | BinaryOp::ShiftRight => (
+                        (count < width).then(|| (left >> (count - 1)) & 1 == 1),
+                        Some(msb(left, bits)),
+                    ),
+                    BinaryOp::X86ShiftArithmeticRight | BinaryOp::ShiftArithmeticRight => (
+                        Some(if count >= width {
+                            msb(left, bits)
+                        } else {
+                            (u128::from(left) >> (count - 1)) & 1 == 1
+                        }),
+                        Some(false),
+                    ),
+                    other => panic!("shift flag rule with {other:?}"),
+                };
+                Flags {
+                    cf: carry,
+                    of: if count == 1 { overflow } else { None },
+                    af: None,
+                    ..self.result_flags(result, bits)
+                }
+            }
             FlagRule::X86Rotate => {
                 let masked = right & if bits == 64 { 63 } else { 31 };
                 if masked == 0 {
@@ -678,6 +1001,17 @@ impl Machine {
                     None,
                     Some(msb(result, bits)),
                 )
+            }
+            FlagRule::X86SignedMultiply => {
+                let product =
+                    sized_signed(u128::from(left), bits) * sized_signed(u128::from(right), bits);
+                let fits = sized_signed(product as u128, bits) == product;
+                Flags {
+                    cf: Some(!fits),
+                    of: Some(!fits),
+                    df: self.flags.df,
+                    ..Flags::default()
+                }
             }
             FlagRule::X86StoreAh => Flags {
                 cf: Some(left & 1 != 0),

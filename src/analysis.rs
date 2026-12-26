@@ -3851,6 +3851,7 @@ fn analyze_whole_function(
     {
         annotate_profiling_calls(image, &mut graph);
     }
+    crate::x86_16_abi::annotate(image, &mut graph, profile);
     Ok(graph)
 }
 
@@ -5388,17 +5389,17 @@ fn aarch64_slot_jump(block: &Block, index: usize) -> Option<pe_import_calls::PeI
 /// inline pointer sits at a patched place becomes a call to the record's
 /// target — an internal address, or an import the decompiler names.
 fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
-    let relocations = match image.ne_relocation_index() {
-        Ok(Some(relocations)) => relocations,
-        Ok(None) => return,
-        Err(error) => {
-            // Far calls and jumps stay unsupported in the lift; say why.
-            graph.warnings.push(format!(
-                "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
-            ));
-            return;
-        }
-    };
+    if let Err(error) = image.ne_relocation_index() {
+        // Far calls and jumps stay unsupported in the lift; say why.
+        graph.warnings.push(format!(
+            "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
+        ));
+        return;
+    }
+    let relocations = crate::ne_far_refs::far_pointer_slots(image);
+    if relocations.is_empty() {
+        return;
+    }
     for block in &mut graph.blocks {
         for record in &mut block.instructions {
             // A far call (`9a`) or far jump (`ea`) with its inline 4-byte
@@ -5412,6 +5413,54 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
                 continue;
             };
             record.pe_import = Some(Box::new(ne_relocation_transfer(pointer, target)));
+        }
+    }
+    // An indirect far transfer (`FF /3` CALL m16:16, `FF /5` JMP m16:16)
+    // through a static `[disp16]` or a register loaded by straight-line
+    // constant propagation (`mov bx, imm16`, `lea bx, [disp16]`, ...) reads a
+    // relocated far pointer, typically from a data-segment pointer table.
+    // Resolve the slot through the module's segment layout so the decompiler
+    // names its import target.
+    for block in &mut graph.blocks {
+        let mut state = crate::ne_far_refs::ConstantState::default();
+        for record in &mut block.instructions {
+            let mut buffer = [0u8; 15];
+            let Some(bytes) = record_bytes(record, &mut buffer) else {
+                state = crate::ne_far_refs::ConstantState::default();
+                continue;
+            };
+            let Some(insn) = crate::ne_far_refs::decode_instruction(bytes) else {
+                state = crate::ne_far_refs::ConstantState::default();
+                continue;
+            };
+            let Some(operand) = crate::ne_far_refs::far_operand(&insn) else {
+                crate::ne_far_refs::advance_state(&mut state, &insn);
+                continue;
+            };
+
+            let Some(disp16) = operand.effective_disp(&state.regs) else {
+                crate::ne_far_refs::advance_state(&mut state, &insn);
+                continue;
+            };
+            crate::ne_far_refs::advance_state(&mut state, &insn);
+            let Some((slot, target)) =
+                crate::ne_far_refs::resolve_static_slot(image, &relocations, disp16)
+            else {
+                continue;
+            };
+            if !matches!(
+                target,
+                crate::ne::NeRelocation::Import { .. } | crate::ne::NeRelocation::Internal { .. }
+            ) {
+                continue;
+            }
+            let mut transfer = ne_relocation_transfer(slot, target);
+            transfer.use_site = crate::pe_import_calls::PeImportUse {
+                slot_address: slot,
+                load_address: record.address,
+                setup_address: None,
+            };
+            record.pe_import = Some(Box::new(transfer));
         }
     }
 }

@@ -128,7 +128,10 @@ impl Translation<'_> {
     fn effect(&self, effect: Effect) -> Option<Effect> {
         Some(match effect {
             Effect::Nop | Effect::X86Lock | Effect::X86FlagUpdate { .. } => effect,
-            Effect::X86LoadAh { .. } => Effect::X86LoadAh { ia32: true },
+            Effect::X86LoadAh { .. } => Effect::X86LoadAh {
+                ia32: true,
+                ah: None,
+            },
             Effect::Write {
                 destination, value, ..
             } => Effect::Write {
