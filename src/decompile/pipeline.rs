@@ -160,7 +160,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 19] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
