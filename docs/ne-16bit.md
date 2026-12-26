@@ -143,7 +143,9 @@ interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
 A sweep of an NE module plans the v218 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 96 under it. The
+IR schema, so a fresh plan writes the text of profile 96 under it. The NE
+sweep profiles are named `+ne-sweep-v207` through `+ne-sweep-v218`, apart from
+the numeric `+image-sweep-vNNN` namespace of the other formats. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the

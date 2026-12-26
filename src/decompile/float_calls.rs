@@ -41,21 +41,27 @@ use crate::ssa::Variable;
 /// The 64-bit general register a one-byte `push r64` (`50+r`, with
 /// `41 50+r` for R8-R15) stores, from the instruction's bytes.
 fn pushed_register(bytes: &str) -> Option<&'static str> {
+    stack_register(bytes, 0x50)
+}
+
+/// The 64-bit general register of a one-byte `push r64` (`base` 0x50) or
+/// `pop r64` (0x58), with the prefix `41` for R8-R15.
+fn stack_register(bytes: &str, base: u8) -> Option<&'static str> {
     const LOW: [&str; 8] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
     const HIGH: [&str; 8] = ["r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
     let byte = |at: usize| u8::from_str_radix(bytes.get(at..at + 2)?, 16).ok();
     match bytes.len() {
         2 => {
             let opcode = byte(0)?;
-            (0x50..=0x57)
+            (base..=base + 7)
                 .contains(&opcode)
-                .then(|| LOW[usize::from(opcode - 0x50)])
+                .then(|| LOW[usize::from(opcode - base)])
         }
         4 if byte(0)? == 0x41 => {
             let opcode = byte(2)?;
-            (0x50..=0x57)
+            (base..=base + 7)
                 .contains(&opcode)
-                .then(|| HIGH[usize::from(opcode - 0x50)])
+                .then(|| HIGH[usize::from(opcode - base)])
         }
         _ => None,
     }
@@ -65,27 +71,31 @@ fn pushed_register(bytes: &str) -> Option<&'static str> {
 /// register, with the register: the stores the layer may take for
 /// alignment pushes. Only x86-64 code has them.
 pub(crate) fn pushes(ir: &FunctionIr, function: &Function) -> Vec<(InsnIx, &'static str)> {
-    let mut found = Vec::new();
-    for (index, insn) in function.insns.iter().enumerate() {
-        // `push r64` is one byte, or two with a REX prefix.
-        if insn.size > 2 {
-            continue;
-        }
-        let Some(instruction) = ir
-            .blocks
-            .get(insn.ir_block as usize)
-            .and_then(|block| block.instructions.get(insn.ir_index as usize))
-        else {
-            continue;
-        };
-        if instruction.address != insn.address {
-            continue;
-        }
-        if let Some(register) = pushed_register(instruction.bytes.as_str()) {
-            found.push((index as InsnIx, register));
-        }
+    (0..function.insns.len() as InsnIx)
+        .filter_map(|index| Some((index, pushed_by(ir, function, index)?)))
+        .collect()
+}
+
+/// The register the instruction `at` pushes, when it is a `push r64`.
+pub(crate) fn pushed_by(ir: &FunctionIr, function: &Function, at: InsnIx) -> Option<&'static str> {
+    short_instruction(ir, function, at).and_then(pushed_register)
+}
+
+/// The register the instruction `at` pops, when it is a `pop r64`.
+pub(crate) fn popped_by(ir: &FunctionIr, function: &Function, at: InsnIx) -> Option<&'static str> {
+    short_instruction(ir, function, at).and_then(|bytes| stack_register(bytes, 0x58))
+}
+
+/// The bytes of the instruction `at` if it is no longer than a `push r64` or
+/// `pop r64`: one byte, or two with a REX prefix.
+fn short_instruction<'a>(ir: &'a FunctionIr, function: &Function, at: InsnIx) -> Option<&'a str> {
+    let insn = function.insns.get(at as usize)?;
+    if insn.size > 2 {
+        return None;
     }
-    found
+    let block = ir.blocks.get(insn.ir_block as usize)?;
+    let instruction = block.instructions.get(insn.ir_index as usize)?;
+    (instruction.address == insn.address).then_some(instruction.bytes.as_str())
 }
 
 /// Whether `id` is the store of an alignment push: a push (one of

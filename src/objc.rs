@@ -15,6 +15,7 @@
 //! a function is the runtime's contract, and the function's extent stays
 //! inferred by discovery.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -28,6 +29,8 @@ use crate::objc_types;
 pub const MAX_LIST_ENTRIES: usize = 262_144;
 /// Entries of one method, ivar or property list.
 pub const MAX_LIST_COUNT: u32 = 65_536;
+/// Method lists of one list of lists.
+pub(crate) const MAX_LISTS_PER_LIST: u32 = 4096;
 /// Methods read in all.
 pub const MAX_TOTAL_METHODS: usize = 2_000_000;
 /// Ivar, property and protocol-list entries read across all records of one
@@ -44,6 +47,8 @@ pub const MAX_TOTAL_MEMBERS: usize = 2_000_000;
 pub struct ParseLimits {
     pub total_methods: usize,
     pub total_members: usize,
+    /// Class and superclass references of the code that are named.
+    pub class_references: usize,
 }
 
 impl Default for ParseLimits {
@@ -51,6 +56,7 @@ impl Default for ParseLimits {
         Self {
             total_methods: MAX_TOTAL_METHODS,
             total_members: MAX_TOTAL_MEMBERS,
+            class_references: usize::MAX,
         }
     }
 }
@@ -82,12 +88,18 @@ pub const METHOD_LIST_DIRECT_SELECTORS: u32 = 0x4000_0000;
 /// `objc_image_info::flags` bit: categories carry class properties.
 pub const IMAGE_HAS_CATEGORY_CLASS_PROPERTIES: u32 = 1 << 6;
 
-/// A class an entry names: one of this image, an imported one, or none.
+/// A class an entry names: one of this image, one of another, or none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClassTarget {
     /// A `class_t` in this image.
     Local {
+        address: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// A `class_t` in another image of the same dyld shared cache.
+    OtherImage {
         address: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -107,7 +119,9 @@ pub enum ClassTarget {
 impl ClassTarget {
     pub fn name(&self) -> Option<&str> {
         match self {
-            ClassTarget::Local { name, .. } | ClassTarget::Imported { name, .. } => name.as_deref(),
+            ClassTarget::Local { name, .. }
+            | ClassTarget::OtherImage { name, .. }
+            | ClassTarget::Imported { name, .. } => name.as_deref(),
             _ => None,
         }
     }
@@ -181,6 +195,11 @@ pub struct ObjcClass {
     pub protocols: Vec<String>,
     /// Whether the method lists use relative entries.
     pub relative_methods: bool,
+    /// Method lists that categories of other images add to the class. The
+    /// builder of a dyld shared cache puts them beside the class's own list.
+    /// Their methods are listed with the image that has the category.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub method_lists_of_other_images: usize,
     pub status: MetaStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
@@ -256,6 +275,10 @@ pub struct ObjcMetadata {
     /// Entries each list section declares (observed: section size / 8).
     pub declared: BTreeMap<String, u64>,
     pub warnings: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 struct Parser<'a> {
@@ -346,22 +369,56 @@ impl<'a> Parser<'a> {
 
     fn string_at(&self, address: u64, what: &str, problems: &mut Problems<'_>) -> Option<String> {
         let target = self.local(address, what, problems)?;
-        match self.meta.c_string(target) {
-            Some(text) => Some(text.to_owned()),
-            None => {
-                problems.add(format!("{what} {target:#x} is not a readable string"));
-                None
-            }
+        let text = self.text(target);
+        if text.is_none() {
+            problems.add(format!("{what} {target:#x} is not a readable string"));
         }
+        text
+    }
+
+    /// The string at `address`, in the image or in the shared cache around it.
+    fn text(&self, address: u64) -> Option<String> {
+        match self.meta.c_string(address) {
+            Some(text) => Some(text.to_owned()),
+            None => self.pointers.string_outside(address),
+        }
+    }
+
+    /// `length` bytes at `address`, in the image or in the shared cache around
+    /// it.
+    fn bytes(&self, address: u64, length: usize) -> Option<Cow<'a, [u8]>> {
+        match self.meta.bytes(address, length) {
+            Some(bytes) => Some(Cow::Borrowed(bytes)),
+            None => self.pointers.bytes_outside(address, length).map(Cow::Owned),
+        }
+    }
+
+    fn u32(&self, address: u64) -> Option<u32> {
+        let bytes = self.bytes(address, 4)?;
+        Some(u32::from_le_bytes(bytes.as_ref().try_into().ok()?))
+    }
+
+    fn u64(&self, address: u64) -> Option<u64> {
+        let bytes = self.bytes(address, 8)?;
+        Some(u64::from_le_bytes(bytes.as_ref().try_into().ok()?))
+    }
+
+    /// The 32-bit offset stored at `address`.
+    fn offset(&self, address: u64) -> Option<i64> {
+        self.u32(address).map(|value| i64::from(value as i32))
     }
 
     fn class_target(&mut self, slot: u64) -> ClassTarget {
         match self.ptr(slot) {
             PtrRead::Null => ClassTarget::Null,
-            PtrRead::Target { address, .. } => ClassTarget::Local {
-                address,
-                name: self.class_name(address),
-            },
+            PtrRead::Target { address, .. } => {
+                let name = self.class_name(address);
+                if self.pointers.in_shared_cache() && !self.in_image(address) {
+                    ClassTarget::OtherImage { address, name }
+                } else {
+                    ClassTarget::Local { address, name }
+                }
+            }
             PtrRead::Bind { symbol, .. } => {
                 let symbol = symbol.unwrap_or_default();
                 ClassTarget::Imported {
@@ -371,6 +428,15 @@ impl<'a> Parser<'a> {
             }
             PtrRead::Failed { reason } => ClassTarget::Unresolved { reason },
         }
+    }
+
+    /// Whether a segment of the image covers `address`.
+    fn in_image(&self, address: u64) -> bool {
+        self.meta.segments.iter().any(|segment| {
+            address
+                .checked_sub(segment.address)
+                .is_some_and(|offset| offset < segment.size)
+        })
     }
 
     /// The name of the class at `address`, read through its `class_ro_t`.
@@ -413,7 +479,7 @@ impl<'a> Parser<'a> {
             }
         };
         let ro = data & FAST_DATA_MASK;
-        if self.meta.bytes(ro, 72).is_none() {
+        if self.bytes(ro, 72).is_none() {
             problems.add(format!("class_ro_t {ro:#x} is outside the copied sections"));
             return None;
         }
@@ -439,15 +505,14 @@ impl<'a> Parser<'a> {
         problems: &mut Problems<'_>,
     ) -> (Vec<ObjcMethod>, bool) {
         let mut out = Vec::new();
-        // Bit 0 marks a list of lists (shared cache only).
+        // Bit 0 marks a list of lists (shared cache only, `class_methods_at`).
         if address & 1 != 0 {
             problems.add(format!(
                 "method list {address:#x} is a list of lists, not read"
             ));
             return (out, false);
         }
-        let (Some(flags), Some(count)) = (self.meta.u32(address), self.meta.u32(address + 4))
-        else {
+        let (Some(flags), Some(count)) = (self.u32(address), self.u32(address + 4)) else {
             problems.add(format!(
                 "method list {address:#x} is outside the copied sections"
             ));
@@ -474,7 +539,6 @@ impl<'a> Parser<'a> {
             return (out, relative);
         }
         if self
-            .meta
             .bytes(address + 8, (entsize * u64::from(count)) as usize)
             .is_none()
         {
@@ -492,42 +556,38 @@ impl<'a> Parser<'a> {
                 // dyld shared cache lists with direct selectors offset the
                 // name from the cache's selector base, not from the entry.
                 // Otherwise the name offset points to a selector reference
-                // (objc4 `method_t::getSmallNameAsSELRef`); an offset
-                // anywhere else is not read as a name.
+                // (objc4 `method_t::getSmallNameAsSELRef`); in one image on
+                // its own an offset anywhere else is not read as a name.
                 let selector = if direct {
-                    self.meta.relative_selector_base.and_then(|base| {
-                        let offset = self.meta.i32(entry)?;
-                        self.meta
-                            .c_string(base.checked_add_signed(i64::from(offset))?)
-                    })
+                    self.meta
+                        .relative_selector_base
+                        .and_then(|base| self.text(base.checked_add_signed(self.offset(entry)?)?))
                 } else {
-                    self.meta.relative(entry).and_then(|target| {
+                    self.relative(entry).and_then(|target| {
                         if self.meta.in_section(target, "__objc_selrefs") {
                             match self.ptr(target) {
-                                PtrRead::Target { address, .. } => self.meta.c_string(address),
+                                PtrRead::Target { address, .. } => self.text(address),
                                 _ => None,
                             }
                         } else {
-                            None
+                            // Caches before direct selectors (iOS 14 and 15)
+                            // reach the string itself.
+                            self.pointers.string_outside(target)
                         }
                     })
                 };
                 let types = self
-                    .meta
                     .relative(entry + 4)
-                    .and_then(|target| self.meta.c_string(target));
+                    .and_then(|target| self.text(target));
                 let imp = self
-                    .meta
-                    .relative_nonnull(entry + 8)
-                    .flatten()
-                    .filter(|_| with_imps);
-                (selector.map(str::to_owned), types.map(str::to_owned), imp)
+                    .offset(entry + 8)
+                    .filter(|&offset| offset != 0 && with_imps)
+                    .and_then(|offset| (entry + 8).checked_add_signed(offset));
+                (selector, types, imp)
             } else {
                 let selector = self.string_at(entry, "selector", problems);
                 let types = match self.ptr(entry + 8) {
-                    PtrRead::Target { address, .. } => {
-                        self.meta.c_string(address).map(str::to_owned)
-                    }
+                    PtrRead::Target { address, .. } => self.text(address),
                     _ => None,
                 };
                 let imp = match self.ptr(entry + 16) {
@@ -576,12 +636,68 @@ impl<'a> Parser<'a> {
         (methods, relative)
     }
 
+    /// The target of the 32-bit offset at `address` from its own address.
+    fn relative(&self, address: u64) -> Option<u64> {
+        address.checked_add_signed(self.offset(address)?)
+    }
+
+    /// The methods of a class. Its list can be one of lists
+    /// (`relative_list_list_t`), its own and those of the categories that
+    /// other images add; the latter are counted in `others`, not read.
+    fn class_methods_at(
+        &mut self,
+        slot: u64,
+        class_method: bool,
+        others: &mut usize,
+        problems: &mut Problems<'_>,
+    ) -> (Vec<ObjcMethod>, bool) {
+        let lists = match self.ptr(slot) {
+            PtrRead::Target { address, .. } if address & 1 != 0 => self.lists_at(address & !1),
+            _ => None,
+        };
+        let Some(lists) = lists else {
+            return self.methods_at(slot, true, class_method, problems);
+        };
+        let (mut methods, mut relative) = (Vec::new(), false);
+        for list in lists {
+            if !self.in_image(list) {
+                *others += 1;
+                continue;
+            }
+            // An empty one carries no entry size.
+            if self.u32(list + 4) == Some(0) {
+                continue;
+            }
+            let (own, is_relative) = self.method_list(list, true, problems);
+            methods.extend(own);
+            relative |= is_relative;
+        }
+        Self::sign_methods(&mut methods, class_method);
+        (methods, relative)
+    }
+
+    /// The addresses in the list of lists at `address`: its entry size and
+    /// count, then for each list the number of its image in the low 16 bits
+    /// and its distance from the entry in the others.
+    fn lists_at(&self, address: u64) -> Option<Vec<u64>> {
+        let (entsize, count) = (self.u32(address)?, self.u32(address + 4)?);
+        if entsize != 8 || count > MAX_LISTS_PER_LIST {
+            return None;
+        }
+        (0..u64::from(count))
+            .map(|index| {
+                let entry = address + 8 + index * 8;
+                entry.checked_add_signed(self.u64(entry)? as i64 >> 16)
+            })
+            .collect()
+    }
+
     fn properties_at(&mut self, slot: u64, problems: &mut Problems<'_>) -> Vec<ObjcProperty> {
         let mut out = Vec::new();
         let Some(list) = self.local(slot, "property list", problems) else {
             return out;
         };
-        let (Some(flags), Some(count)) = (self.meta.u32(list), self.meta.u32(list + 4)) else {
+        let (Some(flags), Some(count)) = (self.u32(list), self.u32(list + 4)) else {
             problems.add(format!(
                 "property list {list:#x} is outside the copied sections"
             ));
@@ -619,7 +735,7 @@ impl<'a> Parser<'a> {
         let Some(list) = self.local(slot, "ivar list", problems) else {
             return out;
         };
-        let (Some(flags), Some(count)) = (self.meta.u32(list), self.meta.u32(list + 4)) else {
+        let (Some(flags), Some(count)) = (self.u32(list), self.u32(list + 4)) else {
             problems.add(format!(
                 "ivar list {list:#x} is outside the copied sections"
             ));
@@ -646,19 +762,19 @@ impl<'a> Parser<'a> {
             };
             let name = self.string_at(entry + 8, "ivar name", problems);
             let types = match self.ptr(entry + 16) {
-                PtrRead::Target { address, .. } => self.meta.c_string(address).map(str::to_owned),
+                PtrRead::Target { address, .. } => self.text(address),
                 _ => None,
             };
             let Some(name) = name else {
                 continue;
             };
-            let alignment_raw = self.meta.u32(entry + 24).unwrap_or(0);
+            let alignment_raw = self.u32(entry + 24).unwrap_or(0);
             out.push(ObjcIvar {
                 decoded_type: types.as_deref().and_then(objc_types::decode),
                 types,
-                offset: offset_slot.and_then(|slot| self.meta.u32(slot)),
+                offset: offset_slot.and_then(|slot| self.u32(slot)),
                 offset_slot,
-                size: self.meta.u32(entry + 28).unwrap_or(0),
+                size: self.u32(entry + 28).unwrap_or(0),
                 alignment: if alignment_raw == u32::MAX {
                     8
                 } else {
@@ -675,7 +791,7 @@ impl<'a> Parser<'a> {
             return name.clone();
         }
         let name = match self.ptr(address + 8) {
-            PtrRead::Target { address, .. } => self.meta.c_string(address).map(str::to_owned),
+            PtrRead::Target { address, .. } => self.text(address),
             _ => None,
         };
         if self.protocol_cache.len() < MAX_PROTOCOLS {
@@ -689,14 +805,13 @@ impl<'a> Parser<'a> {
         let Some(list) = self.local(slot, "protocol list", problems) else {
             return out;
         };
-        let Some(count) = self.meta.u64(list) else {
+        let Some(count) = self.u64(list) else {
             problems.add(format!(
                 "protocol list {list:#x} is outside the copied sections"
             ));
             return out;
         };
-        if count > u64::from(MAX_LIST_COUNT)
-            || self.meta.bytes(list + 8, (count * 8) as usize).is_none()
+        if count > u64::from(MAX_LIST_COUNT) || self.bytes(list + 8, (count * 8) as usize).is_none()
         {
             problems.add(format!("protocol list {list:#x} declares {count} entries"));
             return out;
@@ -742,6 +857,7 @@ impl<'a> Parser<'a> {
             class_properties: Vec::new(),
             protocols: Vec::new(),
             relative_methods: false,
+            method_lists_of_other_images: 0,
             status: MetaStatus::Complete,
             problems: Vec::new(),
         };
@@ -750,7 +866,7 @@ impl<'a> Parser<'a> {
                 list: &mut list,
                 status: &mut status,
             };
-            if self.meta.bytes(address, 40).is_none() {
+            if self.bytes(address, 40).is_none() {
                 problems.add(format!(
                     "class_t {address:#x} is outside the copied sections"
                 ));
@@ -758,15 +874,17 @@ impl<'a> Parser<'a> {
             } else if let Some((ro, swift_bits)) = self.data_bits(address, &mut problems) {
                 class.ro = Some(ro);
                 class.swift = swift_bits != 0;
-                class.ro_flags = self.meta.u32(ro).unwrap_or(0);
-                class.instance_start = self.meta.u32(ro + 4).unwrap_or(0);
-                class.instance_size = self.meta.u32(ro + 8).unwrap_or(0);
+                class.ro_flags = self.u32(ro).unwrap_or(0);
+                class.instance_start = self.u32(ro + 4).unwrap_or(0);
+                class.instance_size = self.u32(ro + 8).unwrap_or(0);
                 class.root = class.ro_flags & RO_ROOT != 0;
                 if class.ro_flags & RO_META != 0 {
                     problems.add("class list entry is a metaclass".into());
                 }
                 class.name = self.string_at(ro + 24, "class name", &mut problems);
-                let (instance, relative) = self.methods_at(ro + 32, true, false, &mut problems);
+                let mut others = 0;
+                let (instance, relative) =
+                    self.class_methods_at(ro + 32, false, &mut others, &mut problems);
                 class.methods.instance = instance;
                 class.relative_methods = relative;
                 class.protocols = self.protocol_list(ro + 40, &mut problems);
@@ -782,14 +900,18 @@ impl<'a> Parser<'a> {
                         class.metaclass = Some(meta);
                         match self.data_bits(meta, &mut problems) {
                             Some((meta_ro, _)) => {
-                                let flags = self.meta.u32(meta_ro).unwrap_or(0);
+                                let flags = self.u32(meta_ro).unwrap_or(0);
                                 if flags & RO_META == 0 {
                                     problems.add(format!(
                                         "isa {meta:#x} does not point to a metaclass"
                                     ));
                                 } else {
-                                    let (methods, _) =
-                                        self.methods_at(meta_ro + 32, true, true, &mut problems);
+                                    let (methods, _) = self.class_methods_at(
+                                        meta_ro + 32,
+                                        true,
+                                        &mut others,
+                                        &mut problems,
+                                    );
                                     class.methods.class = methods;
                                     class.class_properties =
                                         self.properties_at(meta_ro + 64, &mut problems);
@@ -802,6 +924,7 @@ impl<'a> Parser<'a> {
                     PtrRead::Bind { .. } => problems.add("class isa is bound to an import".into()),
                     PtrRead::Failed { reason } => problems.add(format!("isa: {reason}")),
                 }
+                class.method_lists_of_other_images = others;
             } else {
                 *problems.status = MetaStatus::Failed;
             }
@@ -833,7 +956,7 @@ impl<'a> Parser<'a> {
                 list: &mut list,
                 status: &mut status,
             };
-            if self.meta.bytes(address, 48).is_none() {
+            if self.bytes(address, 48).is_none() {
                 problems.add(format!(
                     "category_t {address:#x} is outside the copied sections"
                 ));
@@ -875,7 +998,7 @@ impl<'a> Parser<'a> {
                 list: &mut list,
                 status: &mut status,
             };
-            if self.meta.bytes(address, 72).is_none() {
+            if self.bytes(address, 72).is_none() {
                 problems.add(format!(
                     "protocol_t {address:#x} is outside the copied sections"
                 ));
@@ -892,13 +1015,13 @@ impl<'a> Parser<'a> {
                 protocol.optional.class =
                     self.methods_at(address + 48, false, true, &mut problems).0;
                 protocol.properties = self.properties_at(address + 56, &mut problems);
-                protocol.flags = self.meta.u32(address + 68).unwrap_or(0);
+                protocol.flags = self.u32(address + 68).unwrap_or(0);
                 // objc4 protocol_t stores a pointer to an array of type
                 // string pointers after size and flags. Its order is the
                 // four method lists above: required instance/class, then
                 // optional instance/class. Read only when the declared
                 // protocol_t size includes this field.
-                if self.meta.u32(address + 64).is_some_and(|size| size >= 80) {
+                if self.u32(address + 64).is_some_and(|size| size >= 80) {
                     if let Some(types) =
                         self.local(address + 72, "extended method types", &mut problems)
                     {
@@ -911,7 +1034,7 @@ impl<'a> Parser<'a> {
                             .map(|offset| match self.ptr(address + offset) {
                                 PtrRead::Null => Some(0_u64),
                                 PtrRead::Target { address, .. } => {
-                                    self.meta.u32(address + 4).map(u64::from)
+                                    self.u32(address + 4).map(u64::from)
                                 }
                                 _ => None,
                             })
@@ -924,7 +1047,7 @@ impl<'a> Parser<'a> {
                             // Its extended array still has one slot per
                             // declared method, so indexes would not match.
                             problems.add("extended method types do not match method lists".into());
-                        } else if self.meta.bytes(types, count.saturating_mul(8)).is_none() {
+                        } else if self.bytes(types, count.saturating_mul(8)).is_none() {
                             problems.add(format!(
                                 "extended method types {types:#x} run past their section"
                             ));
@@ -1211,9 +1334,9 @@ pub fn parse_with_limits(
     }
     for slot in parser.slots("__objc_selrefs") {
         match parser.ptr(slot) {
-            PtrRead::Target { address, .. } => match meta.c_string(address) {
+            PtrRead::Target { address, .. } => match parser.text(address) {
                 Some(selector) => {
-                    out.selrefs.insert(slot, selector.to_owned());
+                    out.selrefs.insert(slot, selector);
                 }
                 None => {
                     parser
@@ -1230,7 +1353,7 @@ pub fn parse_with_limits(
         }
     }
     for (name, into) in [("__objc_classrefs", 0), ("__objc_superrefs", 1)] {
-        for slot in parser.slots(name) {
+        for slot in parser.slots(name).into_iter().take(limits.class_references) {
             let target = parser.class_target(slot);
             let row = ClassRef { slot, target };
             if into == 0 {
@@ -1245,8 +1368,7 @@ pub fn parse_with_limits(
             parser
                 .ptr(selref)
                 .target()
-                .and_then(|target| meta.c_string(target))
-                .map(str::to_owned)
+                .and_then(|target| parser.text(target))
         });
         out.stubs.push(ObjcStub {
             address,
@@ -1348,6 +1470,10 @@ impl ObjcMetadata {
                         return (chain, true);
                     }
                     current = by_address.get(address).map(|class| &class.superclass);
+                }
+                ClassTarget::OtherImage { address, name } => {
+                    chain.push(name.clone().unwrap_or_else(|| format!("class_{address:x}")));
+                    break;
                 }
                 ClassTarget::Imported { symbol, name } => {
                     chain.push(name.clone().unwrap_or_else(|| symbol.clone()));

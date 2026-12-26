@@ -4,6 +4,7 @@
 //! This does not check C expression syntax or try to infer types.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -304,6 +305,49 @@ fn split_commas<'w, 'a>(words: &'w [&'a str]) -> impl Iterator<Item = &'w [&'a s
     })
 }
 
+/// What [`references`] finds in the text.
+pub(super) struct Found<'a> {
+    /// The names the function uses and does not declare.
+    pub names: HashSet<&'a str>,
+    pub inputs: Vec<Input>,
+}
+
+/// A register that a call shows by its name behind its arguments, as in
+/// `f(x0, x8=v1)`. C reads that as an assignment, and has no way to pass it.
+pub(super) struct Input {
+    /// What the comment takes the place of: the comma in front as well, or
+    /// the one behind where there is no argument in front.
+    pub range: Range<usize>,
+    pub name: Range<usize>,
+    pub value: Range<usize>,
+}
+
+/// The delimiter that ends a group, and what stands in it.
+struct Group {
+    close: &'static str,
+    /// The arguments of a call whose place in the text is known, where a
+    /// global address can be a macro (`addresses`).
+    call: bool,
+    /// The arguments of any call, but not of an intrinsic.
+    arguments: bool,
+    /// Where the parenthesis or the last comma stands, in the text and among
+    /// the words of the statement.
+    at: usize,
+    word: usize,
+}
+
+/// An input that is being read.
+struct Open {
+    depth: usize,
+    /// How many words of the statement stand in front.
+    words: usize,
+    /// Whether an argument stands in front.
+    behind: bool,
+    from: usize,
+    name: Range<usize>,
+    value: usize,
+}
+
 enum Scope {
     Record { alias: bool },
     Block { mark: usize },
@@ -312,13 +356,18 @@ enum Scope {
 pub(super) fn references<'a>(
     mut text: &'a str,
     addresses: &mut Addresses,
-) -> Result<HashSet<&'a str>> {
+    intrinsic: impl Fn(&str) -> bool,
+) -> Result<Found<'a>> {
     check_lines(text)?;
     let bytes = text.len();
     let mut names = Names::default();
-    let mut groups = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     let mut scopes = Vec::new();
-    let mut words = Vec::new();
+    let mut words: Vec<&'a str> = Vec::new();
+    let mut inputs = Vec::new();
+    let mut open: Option<Open> = None;
+    // The place of the token in front.
+    let mut last = 0..0;
     let mut finished = false;
     while !text.is_empty() {
         text = text.trim_start_matches([' ', '\t', '\n', '\r']);
@@ -340,30 +389,88 @@ pub(super) fn references<'a>(
         let start = bytes - text.len();
         let (word, rest) = text.split_at(token_len(text)?);
         text = rest;
+        let previous = std::mem::replace(&mut last, start..bytes - text.len());
+        if matches!(word, "," | ")")
+            && let Some(input) = open.take_if(|input| input.depth == groups.len())
+        {
+            words.truncate(input.words);
+            // With no argument in front, the comma behind goes.
+            let alone = word == "," && !input.behind;
+            inputs.push(Input {
+                range: input.from..if alone { last.end } else { previous.end },
+                name: input.name,
+                value: input.value..previous.end,
+            });
+            if alone {
+                continue;
+            }
+        }
         match word {
             "(" => {
                 let call = addresses.call(start)
                     && words.last().is_some_and(|&name| {
                         identifier(name) && !reserved(name) && !header_name(name)
                     });
-                groups.push((")", call));
+                let arguments = words.last().is_some_and(|&name| {
+                    matches!(name, ")" | "]")
+                        || (identifier(name) && !reserved(name) && !intrinsic(name))
+                });
+                groups.push(Group {
+                    close: ")",
+                    call,
+                    arguments,
+                    at: start,
+                    word: words.len(),
+                });
             }
             "[" => {
                 ensure!(
                     words.last() != Some(&"["),
                     "--emit-c does not support attributes"
                 );
-                groups.push(("]", false));
+                groups.push(Group {
+                    close: "]",
+                    call: false,
+                    arguments: false,
+                    at: start,
+                    word: words.len(),
+                });
             }
             ")" | "]" => ensure!(
-                groups.pop().is_some_and(|(close, _)| close == word),
+                groups.pop().is_some_and(|group| group.close == word),
                 "--emit-c found unmatched delimiters"
             ),
+            "," => {
+                if let Some(group) = groups.last_mut() {
+                    group.at = start;
+                    group.word = words.len();
+                }
+            }
+            // The printer puts spaces around an assignment, and none here.
+            "=" if open.is_none()
+                && previous.end == start
+                && !text.starts_with(['=', ' '])
+                && let Some(group) = groups.last()
+                && group.arguments
+                && let [.., place, name] = words.as_slice()
+                && group.word + 2 == words.len()
+                && identifier(name) =>
+            {
+                let behind = *place == ",";
+                open = Some(Open {
+                    depth: groups.len(),
+                    words: words.len() - if behind { 2 } else { 1 },
+                    behind,
+                    from: if behind { group.at } else { previous.start },
+                    name: previous,
+                    value: last.end,
+                });
+            }
             // A comma in the middle of a conditional need not separate
             // arguments. Do not classify further addresses at this level.
             "?" => {
-                if let Some((_, call)) = groups.last_mut() {
-                    *call = false;
+                if let Some(group) = groups.last_mut() {
+                    group.call = false;
                 }
             }
             "{" | "}" => ensure!(groups.is_empty(), "--emit-c found an unexpected brace"),
@@ -372,7 +479,8 @@ pub(super) fn references<'a>(
                 bytes - text.len(),
                 &words,
                 text,
-                groups.last().is_some_and(|&(_, call)| call),
+                groups.last().is_some_and(|group| group.call),
+                open.is_some(),
             ),
             _ => {}
         }
@@ -505,5 +613,8 @@ pub(super) fn references<'a>(
     }
     ensure!(finished, "--emit-c requires one whole native function");
     names.used.retain(|&name| !names.callees.contains(name));
-    Ok(names.used)
+    Ok(Found {
+        names: names.used,
+        inputs,
+    })
 }

@@ -1,0 +1,25 @@
+binary	kind	what	rows
+pe-x64-notepad.exe	status_change	complete to partial	4
+elf-x64-tar	status_change	complete to partial	7
+elf-x64-tar	status_change	partial to complete	2
+macho-arm64-gofmt	status_change	complete to partial	43
+macho-arm64-gofmt	status_change	partial to complete	4
+elf-a64-gofmt	status_change	complete to partial	41
+elf-a64-gofmt	status_change	partial to complete	6
+pe-x64-ntdll.dll	status_change	complete to partial	12
+pe-x64-ntdll.dll	status_change	partial to complete	8
+elf-x64-python3.12	status_change	complete to partial	31
+elf-x64-python3.12	status_change	partial to complete	48
+macho-arm64-BootabilityBrain	status_change	complete to partial	1496
+macho-arm64-BootabilityBrain	status_change	partial to complete	286
+pe-x64-shell32.dll	status_change	complete to partial	49
+pe-x64-shell32.dll	status_change	partial to complete	6
+all	complete_to_partial_reason	floating-point call argument is not rendered	1100
+all	complete_to_partial_reason	a register that the function called reads holds what an earlier call or instruction left there, which is not known	399
+all	complete_to_partial_reason	a second result register may hold half of the result	142
+all	complete_to_partial_reason	unknown values are read	141
+all	complete_to_partial_reason	the order between integer and floating-point parameters is not determined by the registers the body reads	19
+all	complete_to_partial_reason	floating-point return value is not rendered	11
+all	complete_to_partial_reason	the function reads the value it leaves in the result register itself; whether that is a result is not known	6
+all	complete_to_partial_reason	a caller reads a floating-point result in xmm0, which is not shown	3
+all	complete_to_partial_reason	an argument the call's format string takes is not rendered	2

@@ -44,8 +44,9 @@ use crate::{
     discovery::{
         DecodedSet, Discovery, DiscoveryLimitReached, DiscoveryLimits, DiscoveryStatus,
         ExtentSource, FunctionCandidate, MachoInlineDataEntry, discover_with_decoded,
-        executable_code_ranges,
+        executable_code_ranges, searches_frame_starts,
     },
+    function_index::is_pe_i386,
     image::Image,
     native_view::ImageSource,
     store::{
@@ -59,13 +60,32 @@ pub const CODE_INDEX_SCHEMA_VERSION: u32 = 1;
 // on-disk schema used by existing content-addressed indexes.
 const CODE_INDEX_DISCOVERY_VERSION: u32 = 2;
 const XBE_CODE_INDEX_DISCOVERY_VERSION: u32 = 3;
-/// x86-64 ELF and PE indexes made with the discovery of sweep v125 on.
-const X86_64_CODE_INDEX_DISCOVERY_VERSION: u32 = 4;
+/// x86-64 ELF and PE indexes made with the discovery of sweep v125 on (4), in
+/// which a call that only reads its own address starts no function either
+/// (`analysis::only_reads_own_address`, 6).
+const X86_64_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
+/// i386 and RISC-V ELF indexes in which a call that only reads its own address
+/// starts no function (`analysis::only_reads_own_address`).
+const LATER_ELF_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
+/// MIPS and SPARC ELF indexes made with the starts of
+/// [`searches_frame_starts`].
+const FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
+/// PE i386 indexes made with hot-patchable functions that start at their
+/// `mov edi, edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). (5 names the
+/// discovery of other images.)
+const PE_I386_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
 
 /// Whether discovery seeds import stubs from PLT sections (ELF) or refuses
 /// padding starts (PE) for an image of this format and architecture.
 fn x86_64_stub_discovery(format: &str, architecture: &str) -> bool {
     architecture == "x86_64" && matches!(format, "elf" | "pe")
+}
+
+/// Whether the index of such an image has a
+/// [`LATER_ELF_CODE_INDEX_DISCOVERY_VERSION`].
+fn later_elf_discovery(format: &str, architecture: &str) -> bool {
+    !x86_64_stub_discovery(format, architecture)
+        && crate::analysis::knows_own_address_reads(format, architecture)
 }
 pub const MAX_CODE_INDEX_PAGE: usize = 256;
 const ROWS_PER_CHUNK: usize = 4096;
@@ -280,9 +300,49 @@ struct Manifest {
     xbe_discovery_version: Option<u32>,
     /// Set for x86-64 ELF and PE images indexed with the import-stub and
     /// padding discovery of sweep v125. An index of such an image without
-    /// it is rebuilt.
+    /// it, or of another version, is rebuilt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     x86_64_discovery_version: Option<u32>,
+    /// Set for the images of [`later_elf_discovery`]. An index of such an
+    /// image without it, made before 0.2.5, takes the code behind `call $+5`
+    /// for a function, and is rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    later_elf_discovery_version: Option<u32>,
+    /// Set for MIPS and SPARC ELF images indexed with the functions found by
+    /// the instructions that open them. An index of such an image without it
+    /// is rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame_starts_discovery_version: Option<u32>,
+    /// Set for PE i386 images indexed with the first instruction of a
+    /// hot-patchable function as its start. An index of such an image
+    /// without it is rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pe_i386_discovery_version: Option<u32>,
+    /// Set for the ELF images whose packed relocation tables `elf_relr`
+    /// reads. An index without it, or of another version, is used only for
+    /// an image whose stored input shows that it has no such table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elf_relr_version: Option<u32>,
+    /// Set for a PE image whose import tables are larger than releases up
+    /// to 0.2.4 read (`store::large_pe_imports`). An index of such an image
+    /// without it lists import calls as calls through plain slots, and is
+    /// rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    large_pe_imports: bool,
+    /// Set for an ELF image whose file header releases up to 0.2.4 took for
+    /// a function (`discovery::elf_header`). An index of such an image
+    /// without it can hold references decoded from the header, and is
+    /// rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    elf_header_left_out: bool,
+}
+
+/// Whether releases up to 0.2.4 took the file header of the stored input in
+/// `directory` for a function.
+fn started_at_elf_header(directory: &Path) -> bool {
+    crate::elf_relr::of_stored_input(directory, crate::discovery::elf_header::earlier_start)
+        .flatten()
+        .is_some()
 }
 
 impl Manifest {
@@ -756,7 +816,12 @@ impl Walk<'_> {
         let target = decoded.direct_target(address);
         match flow {
             FlowControl::Call => {
-                if let Some(target) = target {
+                // `call $+5` calls nothing.
+                let own = |target| {
+                    let size = size as u64;
+                    crate::analysis::only_reads_own_address(self.image, address, size, target)
+                };
+                if let Some(target) = target.filter(|&target| !own(target)) {
                     self.emit(CodeReferenceKind::Call, address, size, target)?;
                 }
             }
@@ -899,10 +964,20 @@ fn code_pointers(
         }
     }
     match image.elf_relative_relocations(MAX_POINTERS - pointers.len()) {
-        Ok((relocations, truncated)) => {
-            coverage.budget_limited |= truncated;
+        Ok(found) => {
+            if let Some(reason) = found.incomplete {
+                // The bound is a budget; so is a table that cannot be read
+                // to its end, as far as the index status goes.
+                coverage.budget_limited = true;
+                if reason != crate::elf_relr::LIMIT {
+                    coverage
+                        .warnings
+                        .push(format!("ELF relative relocations are incomplete: {reason}"));
+                }
+            }
             pointers.extend(
-                relocations
+                found
+                    .rows
                     .into_iter()
                     .filter(|&(_, target)| is_code(target)),
             );
@@ -994,7 +1069,7 @@ pub fn build_or_open_with_source(
         .open(&temporary)?;
     staged.write_all(index.index_id.as_bytes())?;
     drop(staged);
-    fs::hard_link(&temporary, &pointer).context("publishing code index pointer")?;
+    crate::store::publish_new(&temporary, &pointer).context("publishing code index pointer")?;
     Ok(index)
 }
 
@@ -1030,11 +1105,29 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
     .filter(|(_, manifest)| {
         (manifest.metadata.format != crate::xbe::FORMAT
             || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.large_pe_imports
+                || manifest.metadata.format != "pe"
+                || !crate::store::large_pe_imports(root, binary_id))
             && (!x86_64_stub_discovery(&manifest.metadata.format, &manifest.metadata.architecture)
                 || manifest.x86_64_discovery_version == Some(X86_64_CODE_INDEX_DISCOVERY_VERSION))
+            && (!later_elf_discovery(&manifest.metadata.format, &manifest.metadata.architecture)
+                || manifest.later_elf_discovery_version
+                    == Some(LATER_ELF_CODE_INDEX_DISCOVERY_VERSION))
+            && (!searches_frame_starts(&manifest.metadata.format, &manifest.metadata.architecture)
+                || manifest.frame_starts_discovery_version
+                    == Some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.elf_header_left_out
+                || manifest.metadata.format != "elf"
+                || !started_at_elf_header(directory))
+            && (!is_pe_i386(&manifest.metadata.format, &manifest.metadata.architecture)
+                || manifest.pe_i386_discovery_version == Some(PE_I386_CODE_INDEX_DISCOVERY_VERSION))
             && !(manifest.metadata.format == "elf"
                 && manifest.metadata.architecture == "mips"
                 && crate::mips::is_r5900_file(&directory.join("input.bin")))
+            && (!crate::elf_relr::reads(&manifest.metadata.format, &manifest.metadata.architecture)
+                || manifest.elf_relr_version == Some(crate::elf_relr::VERSION)
+                || crate::elf_relr::StoredInput::in_directory(directory)
+                    == crate::elf_relr::StoredInput::Plain)
     })
     .map(|(file, manifest)| CodeIndex {
         file_bytes: file.metadata().map_or(0, |stat| stat.len()),
@@ -1134,6 +1227,20 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
         None => {}
     }
     drop(decoded);
+    // A call through a slot of the part that was not read is listed as one
+    // through a plain slot.
+    let imports_partial = match image.pe_import_index() {
+        Ok(Some(imports)) => imports.incomplete(),
+        _ => None,
+    };
+    if let Some(reason) = imports_partial {
+        coverage.warnings.push(format!(
+            "{}{reason}; a call or jump through a slot that is not listed as an import may still \
+             be one",
+            crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX
+        ));
+    }
+    let imports_partial = imports_partial.is_some();
     coverage.references = rows.count;
     coverage.budget_limited |= rows.limited;
     let status = match discovery_status {
@@ -1142,6 +1249,7 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
         DiscoveryStatus::Complete
             if !coverage.budget_limited
                 && !reference_walk_unsupported
+                && !imports_partial
                 && coverage.indirect_sites == 0
                 && coverage.unreadable_instructions == 0 =>
         {
@@ -1201,6 +1309,23 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
             &image.info.architecture,
         )
         .then_some(X86_64_CODE_INDEX_DISCOVERY_VERSION),
+        later_elf_discovery_version: later_elf_discovery(
+            &image.info.format,
+            &image.info.architecture,
+        )
+        .then_some(LATER_ELF_CODE_INDEX_DISCOVERY_VERSION),
+        frame_starts_discovery_version: searches_frame_starts(
+            &image.info.format,
+            &image.info.architecture,
+        )
+        .then_some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION),
+        pe_i386_discovery_version: is_pe_i386(&image.info.format, &image.info.architecture)
+            .then_some(PE_I386_CODE_INDEX_DISCOVERY_VERSION),
+        elf_relr_version: crate::elf_relr::reads(&image.info.format, &image.info.architecture)
+            .then_some(crate::elf_relr::VERSION),
+        large_pe_imports: image.info.format == "pe"
+            && crate::store::large_pe_imports(root, binary_id),
+        elf_header_left_out: image.info.format == "elf" && started_at_elf_header(directory),
     };
     let encoded = serde_json::to_vec(&manifest)?;
     ensure!(
@@ -1219,14 +1344,15 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
     let file_bytes = file.metadata()?.len();
     drop(file);
     let path = index_path(directory, &index_id);
-    match fs::hard_link(&temporary, &path) {
+    match crate::store::publish_new(&temporary, &path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             // The ID names the content. A damaged file of that name is
             // replaced; an intact one is the index that was just built.
             if verify_file(root, &path, binary_id, &index_id).is_err() {
                 fs::remove_file(&path)?;
-                fs::hard_link(&temporary, &path).context("replacing damaged code index")?;
+                crate::store::publish_new(&temporary, &path)
+                    .context("replacing damaged code index")?;
             }
         }
         Err(error) => return Err(error).context("publishing code index"),
@@ -1778,5 +1904,268 @@ fn mixed_fileset_code_index_redecodes_and_reopens_under_its_own_id() -> Result<(
     assert_eq!(page.total, 1);
     assert_eq!(page.references[0].source, entry + 4);
     assert_eq!(page.references[0].target, entry);
+    Ok(())
+}
+
+/// Store `index` with the manifest an earlier build wrote. Returns its ID
+/// and the manifest's text.
+#[cfg(test)]
+fn store_older(
+    root: &Path,
+    index: &CodeIndex,
+    older: impl FnOnce(&mut Manifest),
+) -> Result<(String, String)> {
+    let directory = object_directory(root, &index.metadata.binary_id, false)?;
+    let bytes = fs::read(index_path(&directory, &index.index_id))?;
+    let trailer = bytes.len() - TRAILER_BYTES as usize;
+    let length = u64::from_le_bytes(bytes[trailer..trailer + 8].try_into()?) as usize;
+    let mut manifest: Manifest = serde_json::from_slice(&bytes[trailer - length..trailer])?;
+    older(&mut manifest);
+    let encoded = serde_json::to_vec(&manifest)?;
+    let id = digest(&encoded);
+    let mut old = bytes[..trailer - length].to_vec();
+    old.extend_from_slice(&encoded);
+    old.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    old.extend_from_slice(TRAILER_MAGIC);
+    fs::remove_file(index_path(&directory, &index.index_id))?;
+    fs::write(index_path(&directory, &id), old)?;
+    fs::remove_file(pointer_path(&directory))?;
+    fs::write(pointer_path(&directory), &id)?;
+    Ok((id, String::from_utf8(encoded)?))
+}
+
+/// An index that took the file header of a library for code is built again;
+/// one of an image whose header no code maps keeps its ID.
+#[test]
+fn an_index_with_an_elf_header_as_code_is_rebuilt() -> Result<()> {
+    use crate::discovery::elf_header::tests::{CODE, library};
+
+    for (entry, header) in [(0, true), (0x40_0080, false)] {
+        let scratch = crate::strings::fixtures::Scratch::new("elf-header-code-index");
+        let root = &scratch.0;
+        let file = library(entry, 0x40_0000, &CODE);
+        let binary_id = crate::native_view::publish(root, &file)?.binary_id;
+        let first = build_or_open(root, &binary_id)?;
+        assert!(!build_or_open(root, &binary_id)?.built);
+        let (old, text) = store_older(root, &first, |manifest| {
+            assert_eq!(manifest.elf_header_left_out, header);
+            manifest.elf_header_left_out = false;
+        })?;
+        assert!(!text.contains("elf_header"));
+        assert_eq!(old != first.index_id, header);
+        let again = build_or_open(root, &binary_id)?;
+        assert_eq!((again.built, again.index_id), (header, first.index_id));
+    }
+    Ok(())
+}
+
+/// The references of a function that only a register reaches are in the
+/// index of a MIPS or SPARC program; one built before such functions were
+/// found is built again.
+#[test]
+fn an_index_without_the_functions_found_by_their_opening_is_rebuilt() -> Result<()> {
+    use crate::discovery::frame_starts_tests::{mips, sparc64};
+
+    // The entry returns; behind it a function that calls it.
+    let programs = [
+        (
+            mips(&[0x03e0_0008, 0, 0x27bd_ffe0, 0xafbf_001c, 0x0c10_0000, 0]),
+            0x40_0010,
+        ),
+        (
+            sparc64(&[
+                0x81c3_e008,
+                0x0100_0000,
+                0x9de3_bf50,
+                0x7fff_fffd,
+                0x0100_0000,
+            ]),
+            0x40_000c,
+        ),
+    ];
+    for (bytes, source) in programs {
+        let scratch = crate::strings::fixtures::Scratch::new("frame-starts-code-index");
+        let root = &scratch.0;
+        let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+        let first = build_or_open(root, &binary_id)?;
+        assert!(first.built);
+        assert!(!build_or_open(root, &binary_id)?.built);
+        let page = references_to(
+            root,
+            &binary_id,
+            &first.index_id,
+            0x40_0000,
+            Some(&[CodeReferenceKind::Call]),
+            0,
+            10,
+        )?;
+        assert_eq!(page.references.len(), 1);
+        assert_eq!(page.references[0].source, source);
+        let (old, text) = store_older(root, &first, |manifest| {
+            manifest.frame_starts_discovery_version = None;
+        })?;
+        assert!(!text.contains("frame_starts"));
+        assert_ne!(old, first.index_id);
+        let again = build_or_open(root, &binary_id)?;
+        assert!(again.built);
+        assert_eq!(again.index_id, first.index_id);
+    }
+    Ok(())
+}
+
+/// A call to a hot-patchable function of 32-bit Windows code is one from the
+/// function that starts at the `mov edi, edi` before it; an index built when
+/// that function started two bytes late is built again.
+#[test]
+fn an_index_with_late_starts_of_hot_patchable_functions_is_rebuilt() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("hotpatch-code-index");
+    let root = &scratch.0;
+    // ret; and: mov edi, edi; push ebp; mov ebp, esp; call +0; pop ebp; ret
+    let bytes = crate::discovery::padding_tests::pe32_with_code(&[
+        (0x00, &[0xc3]),
+        (
+            0x10,
+            &[
+                0x8b, 0xff, 0x55, 0x8b, 0xec, 0xe8, 0xe6, 0xff, 0xff, 0xff, 0x5d, 0xc3,
+            ],
+        ),
+    ]);
+    let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+    let first = build_or_open(root, &binary_id)?;
+    assert!(first.built);
+    assert!(!build_or_open(root, &binary_id)?.built);
+    let calls = Some(&[CodeReferenceKind::Call][..]);
+    let page = references_to(root, &binary_id, &first.index_id, 0x40_1000, calls, 0, 10)?;
+    assert_eq!(page.references.len(), 1);
+    assert_eq!(page.references[0].source, 0x40_1015);
+    let function = page.references[0].function.as_ref();
+    assert_eq!(function.map(|function| function.entry), Some(0x40_1010));
+    let (old, text) = store_older(root, &first, |manifest| {
+        manifest.pe_i386_discovery_version = None;
+    })?;
+    assert!(!text.contains("pe_i386"));
+    assert_ne!(old, first.index_id);
+    let again = build_or_open(root, &binary_id)?;
+    assert!(again.built);
+    assert_eq!(again.index_id, first.index_id);
+    Ok(())
+}
+
+/// In an i386 ELF image a call that only reads its own address starts no
+/// function. An index stored before that was known is built again.
+#[test]
+fn an_i386_index_with_functions_behind_own_address_reads_is_rebuilt() -> Result<()> {
+    use crate::function_index::i386_elf::{Function, Linkage, Starts, addresses, image};
+    // call +0; pop ebx; ret
+    const CODE: [Function; 1] = [("reads_itself", &|code| {
+        code.put(&[0xe8, 0, 0, 0, 0, 0x5b, 0xc3]);
+    })];
+    let scratch = crate::strings::fixtures::Scratch::new("i386-code-index");
+    let root = &scratch.0;
+    let bytes = image(Linkage::Independent, false, Starts::Both, &CODE);
+    let start = u64::from(addresses(Linkage::Independent, &CODE)[0]);
+    let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+    let first = build_or_open(root, &binary_id)?;
+    assert!(first.built);
+    assert_eq!(first.metadata.coverage.call_references, 0);
+    let page = functions(root, &binary_id, &first.index_id, 0, MAX_CODE_INDEX_PAGE)?;
+    let listed = |entry: u64| {
+        page.functions
+            .iter()
+            .any(|function| function.entry == entry)
+    };
+    assert!(listed(start) && !listed(start + 5));
+    assert!(!build_or_open(root, &binary_id)?.built);
+    let (old, text) = store_older(root, &first, |manifest| {
+        manifest.later_elf_discovery_version = None;
+    })?;
+    assert!(!text.contains("later_elf"));
+    assert_ne!(old, first.index_id);
+    let reopened = build_or_open(root, &binary_id)?;
+    assert!(reopened.built);
+    assert_eq!(reopened.index_id, first.index_id);
+    Ok(())
+}
+
+/// The same in x86-64 ELF and PE images: 0.2.4 stored their indexes with a
+/// function behind each such call.
+#[test]
+fn an_x86_64_index_with_functions_behind_own_address_reads_is_rebuilt() -> Result<()> {
+    let elf = &include_bytes!("../tests/fixtures/own_address/x86_64.elf")[..];
+    let pe = &include_bytes!("../tests/fixtures/own_address/x86_64.exe")[..];
+    for (bytes, starts, behind) in [
+        (elf, [0x40_1000, 0x40_1040], 5),
+        (pe, [0x1_4000_1000, 0x1_4000_1050], 9),
+    ] {
+        let scratch = crate::strings::fixtures::Scratch::new("x86-64-code-index");
+        let root = &scratch.0;
+        let binary_id = crate::native_view::publish(root, bytes)?.binary_id;
+        let first = build_or_open(root, &binary_id)?;
+        assert!(first.built);
+        let page = functions(root, &binary_id, &first.index_id, 0, MAX_CODE_INDEX_PAGE)?;
+        let listed = |entry: u64| {
+            page.functions
+                .iter()
+                .any(|function| function.entry == entry)
+        };
+        for start in starts {
+            assert!(listed(start) && !listed(start + behind), "0x{start:x}");
+        }
+        assert!(!build_or_open(root, &binary_id)?.built);
+        let (old, _) = store_older(root, &first, |manifest| {
+            // That of 0.2.4.
+            manifest.x86_64_discovery_version = Some(4);
+        })?;
+        assert_ne!(old, first.index_id);
+        let reopened = build_or_open(root, &binary_id)?;
+        assert!(reopened.built);
+        assert_eq!(reopened.index_id, first.index_id);
+    }
+    Ok(())
+}
+
+/// An index stored before the packed relative relocations were read is
+/// built again for an image that has them, and kept for one that has not.
+/// Without the input nobody can tell, so such an index is refused, while
+/// one that names what it was built with is still answered.
+#[test]
+fn an_index_from_before_the_packed_relocations_is_rebuilt_only_with_them() -> Result<()> {
+    use crate::elf_relr::tests::{CODE, DATA, Elf};
+
+    /// Store `index` as the build before `elf_relr` wrote it.
+    fn age(root: &Path, index: &CodeIndex) -> Result<String> {
+        let (id, text) = store_older(root, index, |manifest| manifest.elf_relr_version = None)?;
+        assert!(!text.contains("elf_relr"));
+        Ok(id)
+    }
+
+    let scratch = crate::strings::fixtures::Scratch::new("relr-code-index");
+    let root = &scratch.0;
+    let packed = Elf::packed(&[DATA]).word(DATA, CODE).bytes();
+    let plain = Elf::unpacked(&[(DATA, CODE)]).bytes();
+    for (bytes, has_table) in [(packed, true), (plain, false)] {
+        let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+        let first = build_or_open(root, &binary_id)?;
+        assert!(first.built);
+        assert!(first.metadata.coverage.pointer_references > 0);
+        assert!(!build_or_open(root, &binary_id)?.built);
+        let input = object_directory(root, &binary_id, false)?.join("input.bin");
+        let aside = root.join("input-aside");
+        fs::rename(&input, &aside)?;
+        let detached = build_or_open(root, &binary_id)?;
+        assert!(!detached.built);
+        assert_eq!(detached.index_id, first.index_id);
+        let old = age(root, &first)?;
+        assert_ne!(old, first.index_id);
+        let refused = build_or_open(root, &binary_id).expect_err("an index of unknown age");
+        assert!(refused.to_string().contains("no verified input snapshot"));
+        fs::rename(&aside, &input)?;
+        let reopened = build_or_open(root, &binary_id)?;
+        assert_eq!(reopened.built, has_table);
+        assert_eq!(
+            reopened.index_id,
+            if has_table { first.index_id } else { old }
+        );
+    }
     Ok(())
 }

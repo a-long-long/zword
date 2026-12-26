@@ -407,9 +407,16 @@ fn named_load(
     assert_eq!(
         status.profile.id ^ new.profile.id,
         if version == 7 {
-            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 96)
+                | (1 << 98)
+                | (1 << 106)
+                | (1 << 107)
+                | (1 << 108)
         } else {
-            0
+            1 << 60
         }
     );
     assert_eq!(status_log, new_log);
@@ -516,7 +523,8 @@ fn named_load(
     reject_prior()?;
     let intermediate = save(&status, &status_log, &bytes)?;
     let after = save(&new, &new_log, &bytes)?;
-    assert_eq!(intermediate != after, version == 7);
+    // The graphs whose two profiles differ, as listed above.
+    assert_eq!(intermediate != after, status.profile.id != new.profile.id);
     for id in [&intermediate, &after] {
         assert_ne!(&before, id);
         let path = pack_path(&directory, id);

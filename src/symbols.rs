@@ -39,6 +39,9 @@ const MAX_RELOCATION_SECTIONS: usize = 16;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
 const SHT_REL: u32 = 9;
+/// Android's older packed relocations (`elf_aps2`).
+const SHT_ANDROID_REL: u32 = 0x6000_0001;
+const SHT_ANDROID_RELA: u32 = 0x6000_0002;
 const SHT_DYNSYM: u32 = 11;
 const MH_TWOLEVEL: u32 = 0x80;
 
@@ -867,6 +870,7 @@ fn page_from_source_bounded(
         partial: false,
         budget,
         budget_spent: false,
+        packed_relocations: None,
         keep_bytes,
         full,
         underscored: false,
@@ -878,6 +882,12 @@ fn page_from_source_bounded(
                 binary_id,
                 "PE images have dedicated tools. Use read_pe_imports, read_pe_delay_imports, \
                  and read_pe_exports (CLI: pe-imports, pe-delay-imports, pe-exports).",
+            ));
+        }
+        Details::Gba => {
+            return Ok(unsupported(
+                binary_id,
+                "A Game Boy Advance ROM has no symbol table.",
             ));
         }
         Details::Elf(elf) => {
@@ -944,6 +954,7 @@ fn page_from_source_bounded(
         file_offset_base: match origin {
             ViewOrigin::Binary => "binary",
             ViewOrigin::MachoSliceParent { .. } => "universal_parent",
+            ViewOrigin::LaidOut(base) => base,
         },
         view: query.view,
         address_kind,
@@ -971,6 +982,9 @@ struct Reader<'a> {
     /// Table bytes this call may still read.
     budget: u64,
     budget_spent: bool,
+    /// Relocations Android's packed tables may still give this call: all of
+    /// them share the words of the file. `None` before the first table.
+    packed_relocations: Option<u64>,
     /// Name bytes the kept rows may still hold.
     keep_bytes: usize,
     /// The work a listing may spend decoding Itanium names in full
@@ -1322,8 +1336,9 @@ impl Reader<'_> {
         }
         let mut searched = 0;
         for section in &elf.sections {
-            let rela = section.kind == SHT_RELA;
-            if !(rela || section.kind == SHT_REL) || section.link as usize != dynsym {
+            let rela = matches!(section.kind, SHT_RELA | SHT_ANDROID_RELA);
+            let android = matches!(section.kind, SHT_ANDROID_REL | SHT_ANDROID_RELA);
+            if !(rela || android || section.kind == SHT_REL) || section.link as usize != dynsym {
                 continue;
             }
             if searched == MAX_RELOCATION_SECTIONS {
@@ -1341,12 +1356,65 @@ impl Reader<'_> {
                 (false, true) => 12,
                 (false, false) => 8,
             };
-            if section.entry_size != entry_size {
+            if !android && section.entry_size != entry_size {
                 continue;
             }
             let Some(entries) = self.read_table(&section.name, section.offset, section.size) else {
                 continue;
             };
+            let base = self.source.base.wrapping_add(section.offset);
+            let rows = &mut self.rows;
+            let mut bind = |address: u64, symbol: u32, kind: u32, at: u64| {
+                let Some(position) = wanted.get(&symbol) else {
+                    return;
+                };
+                let row = &mut rows[*position];
+                if row.slots.len() == MAX_SLOTS_PER_SYMBOL {
+                    row.slots_truncated = true;
+                    return;
+                }
+                row.slots.push(ImportSlot {
+                    address,
+                    relocation_file_offset: base.wrapping_add(at),
+                    relocation_type: kind,
+                    relocation_section: section.name.clone(),
+                });
+            };
+            if android {
+                let form = crate::elf_aps2::Form {
+                    wide: elf.is_64,
+                    addends: rela,
+                };
+                let room = self
+                    .packed_relocations
+                    .get_or_insert_with(|| form.words(self.source.size));
+                let incomplete = crate::elf_aps2::read_bytes(
+                    &entries,
+                    form,
+                    room,
+                    &mut crate::elf_aps2::Reader {
+                        emit: &mut |row| {
+                            let (symbol, kind) = if elf.is_64 {
+                                ((row.info >> 32) as u32, row.info as u32)
+                            } else {
+                                ((row.info >> 8) as u32, row.info as u32 & 0xff)
+                            };
+                            bind(row.offset, symbol, kind, row.at);
+                            true
+                        },
+                        full: crate::elf_relr::LIMIT,
+                        stop: &|| false,
+                    },
+                );
+                if let Some(reason) = incomplete {
+                    self.partial = true;
+                    self.warnings.push(format!(
+                        "{}: {reason}; import slots can be missing",
+                        section.name
+                    ));
+                }
+                continue;
+            }
             for (index, raw) in entries.chunks_exact(entry_size as usize).enumerate() {
                 let e = elf.endian;
                 let (address, symbol, kind) = if elf.is_64 {
@@ -1356,24 +1424,12 @@ impl Reader<'_> {
                     let info = e.u32(raw, 4);
                     (e.u32(raw, 0) as u64, info >> 8, info & 0xff)
                 };
-                let Some(position) = wanted.get(&symbol) else {
-                    continue;
-                };
-                let row = &mut self.rows[*position];
-                if row.slots.len() == MAX_SLOTS_PER_SYMBOL {
-                    row.slots_truncated = true;
-                    continue;
-                }
-                row.slots.push(ImportSlot {
+                bind(
                     address,
-                    relocation_file_offset: self
-                        .source
-                        .base
-                        .wrapping_add(section.offset)
-                        .wrapping_add((index as u64).wrapping_mul(entry_size)),
-                    relocation_type: kind,
-                    relocation_section: section.name.clone(),
-                });
+                    symbol,
+                    kind,
+                    (index as u64).wrapping_mul(entry_size),
+                );
             }
         }
         if crate::mips64::Variant::for_architecture(&layout.architecture).is_some() {

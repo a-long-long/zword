@@ -593,7 +593,8 @@ fn is_volatile_kw(s: &str) -> bool {
     matches!(s, "volatile" | "__volatile" | "__volatile__")
 }
 
-/// Qualifiers and pointer modifiers that change nothing in the model.
+/// Qualifiers and pointer modifiers that change nothing in the model, but
+/// for `__ptr64` behind a `*`: a pointer of eight bytes, also in 32-bit code.
 fn is_ignored_qualifier(s: &str) -> bool {
     matches!(
         s,
@@ -1020,6 +1021,8 @@ enum Op {
     Ptr {
         c: bool,
         v: bool,
+        /// `__ptr64`.
+        wide: bool,
     },
     Array(Option<u64>),
     Func {
@@ -2279,7 +2282,7 @@ impl<'a> Parser<'a> {
         let mut attrs = Attrs::default();
         loop {
             if self.eat_punct("*") {
-                let (mut c, mut v) = (false, false);
+                let (mut c, mut v, mut wide) = (false, false, false);
                 loop {
                     let Some(id) = self.peek_ident(0).map(str::to_string) else {
                         break;
@@ -2289,6 +2292,7 @@ impl<'a> Parser<'a> {
                     } else if is_volatile_kw(&id) {
                         v = true;
                     } else if is_ignored_qualifier(&id) {
+                        wide |= id == "__ptr64";
                     } else if let Some(cc) = cc_keyword(&id).filter(|_| !self.is_type_name(&id)) {
                         own_cc = Some(cc.to_string());
                     } else if matches!(id.as_str(), "__attribute__" | "__attribute" | "__declspec")
@@ -2302,7 +2306,7 @@ impl<'a> Parser<'a> {
                     }
                     self.bump();
                 }
-                ptrs.push(Op::Ptr { c, v });
+                ptrs.push(Op::Ptr { c, v, wide });
                 if ptrs.len() > MAX_TYPE_DEPTH {
                     return Err(self.err(format!(
                         "type is nested more than {MAX_TYPE_DEPTH} levels deep"
@@ -2491,10 +2495,10 @@ impl<'a> Parser<'a> {
         let mut t = base_ty.clone();
         for op in ops {
             t = match op {
-                Op::Ptr { c, v } => {
+                Op::Ptr { c, v, wide } => {
                     let p = Ty::Pointer {
                         to: Box::new(t),
-                        size: self.abi.pointer_size,
+                        size: if wide { 8 } else { self.abi.pointer_size },
                         reference: false,
                     };
                     if c || v {
@@ -2987,10 +2991,25 @@ fn cc_text(cc: &str) -> String {
 /// `render(&ptr_to_fn, "cb") == "int (*cb)(int, char *)"`, arrays
 /// `char name[16]`, unknown types `__unknown(8) /* reason */`.
 pub fn render(ty: &Ty, declarator: &str) -> String {
-    render_d(ty, declarator.to_string(), 0)
+    render_d(ty, declarator.to_string(), 0, false)
 }
 
-fn render_d(ty: &Ty, d: String, depth: usize) -> String {
+/// [`render`] for a program whose pointers have `pointer_size` bytes: in
+/// 32-bit code a pointer of eight is `T *__ptr64 p`.
+pub fn render_for(ty: &Ty, declarator: &str, pointer_size: u32) -> String {
+    render_d(ty, declarator.to_string(), 0, pointer_size == 4)
+}
+
+fn star(reference: bool, wide: bool) -> &'static str {
+    match (reference, wide) {
+        (false, false) => "*",
+        (false, true) => "*__ptr64",
+        (true, false) => "&",
+        (true, true) => "&__ptr64",
+    }
+}
+
+fn render_d(ty: &Ty, d: String, depth: usize, narrow: bool) -> String {
     if depth > MAX_TYPE_DEPTH + 4 {
         return join("__unknown /* too deeply nested */", &d);
     }
@@ -2999,9 +3018,18 @@ fn render_d(ty: &Ty, d: String, depth: usize) -> String {
         Ty::Base { name, .. } => join(name, &d),
         Ty::Named { kind, name } => join(&named_text(*kind, name), &d),
         Ty::Unknown { reason, size } => join(&unknown_text(reason, *size), &d),
-        Ty::Pointer { to, reference, .. } => {
-            let star = if *reference { "&" } else { "*" };
-            render_pointee(to, format!("{star}{d}"), depth)
+        Ty::Pointer {
+            to,
+            reference,
+            size,
+        } => {
+            let star = star(*reference, narrow && *size == 8);
+            let d = if star.len() > 1 && !d.is_empty() {
+                format!("{star} {d}")
+            } else {
+                format!("{star}{d}")
+            };
+            render_pointee(to, d, depth, narrow)
         }
         Ty::Qualified {
             ty: inner,
@@ -3010,16 +3038,22 @@ fn render_d(ty: &Ty, d: String, depth: usize) -> String {
         } => {
             let q = quals(*is_const, *is_volatile);
             match inner.as_ref() {
-                Ty::Pointer { to, reference, .. } => {
-                    let star = if *reference { "&" } else { "*" };
-                    let d2 = if q.is_empty() {
-                        format!("{star}{d}")
-                    } else if d.is_empty() {
-                        format!("{star}{q}")
-                    } else {
-                        format!("{star}{q} {d}")
-                    };
-                    render_pointee(to, d2, depth)
+                Ty::Pointer {
+                    to,
+                    reference,
+                    size,
+                } => {
+                    let star = star(*reference, narrow && *size == 8);
+                    let words = [star, q, d.as_str()];
+                    // `*const p`, `*__ptr64 const p`
+                    let mut d2 = star.to_owned();
+                    for word in words[1..].iter().filter(|word| !word.is_empty()) {
+                        if d2.len() > 1 {
+                            d2.push(' ');
+                        }
+                        d2.push_str(word);
+                    }
+                    render_pointee(to, d2, depth, narrow)
                 }
                 Ty::Array { of, count } => {
                     // Qualifiers of an array apply to its elements.
@@ -3029,16 +3063,16 @@ fn render_d(ty: &Ty, d: String, depth: usize) -> String {
                         is_volatile: *is_volatile,
                     };
                     let d2 = format!("{d}[{}]", count.map(|n| n.to_string()).unwrap_or_default());
-                    render_d(&q_el, d2, depth + 1)
+                    render_d(&q_el, d2, depth + 1, narrow)
                 }
-                Ty::Function(_) => render_d(inner, d, depth + 1),
-                _ if q.is_empty() => render_d(inner, d, depth + 1),
-                _ => format!("{q} {}", render_d(inner, d, depth + 1)),
+                Ty::Function(_) => render_d(inner, d, depth + 1, narrow),
+                _ if q.is_empty() => render_d(inner, d, depth + 1, narrow),
+                _ => format!("{q} {}", render_d(inner, d, depth + 1, narrow)),
             }
         }
         Ty::Array { of, count } => {
             let d2 = format!("{d}[{}]", count.map(|n| n.to_string()).unwrap_or_default());
-            render_d(of, d2, depth + 1)
+            render_d(of, d2, depth + 1, narrow)
         }
         Ty::Function(sig) => {
             let mut d2 = d;
@@ -3047,31 +3081,31 @@ fn render_d(ty: &Ty, d: String, depth: usize) -> String {
             {
                 d2 = join(&cc_text(cc), &d2);
             }
-            let params = render_params(sig, depth);
+            let params = render_params(sig, depth, narrow);
             match &sig.ret {
-                Some(r) => render_d(r, format!("{d2}({params})"), depth + 1),
+                Some(r) => render_d(r, format!("{d2}({params})"), depth + 1, narrow),
                 None => join("void", &format!("{d2}({params})")),
             }
         }
     }
 }
 
-fn render_pointee(to: &Ty, d: String, depth: usize) -> String {
+fn render_pointee(to: &Ty, d: String, depth: usize, narrow: bool) -> String {
     match to {
-        Ty::Array { .. } => render_d(to, format!("({d})"), depth + 1),
+        Ty::Array { .. } => render_d(to, format!("({d})"), depth + 1, narrow),
         Ty::Function(sig) => {
             let cc = sig
                 .calling_convention
                 .as_deref()
                 .map(|c| format!("{} ", cc_text(c)))
                 .unwrap_or_default();
-            render_d(to, format!("({cc}{d})"), depth + 1)
+            render_d(to, format!("({cc}{d})"), depth + 1, narrow)
         }
-        _ => render_d(to, d, depth + 1),
+        _ => render_d(to, d, depth + 1, narrow),
     }
 }
 
-fn render_params(sig: &Signature, depth: usize) -> String {
+fn render_params(sig: &Signature, depth: usize, narrow: bool) -> String {
     if sig.params.is_empty() {
         return if sig.variadic {
             "...".into()
@@ -3082,7 +3116,7 @@ fn render_params(sig: &Signature, depth: usize) -> String {
     let mut parts: Vec<String> = sig
         .params
         .iter()
-        .map(|(n, t)| render_d(t, n.clone(), depth + 1))
+        .map(|(n, t)| render_d(t, n.clone(), depth + 1, narrow))
         .collect();
     if sig.variadic {
         parts.push("...".into());
@@ -3095,9 +3129,21 @@ pub fn render_signature(name: &str, sig: &Signature) -> String {
     render(&Ty::Function(Box::new(sig.clone())), name)
 }
 
+/// [`render_signature`] for a program whose pointers have `pointer_size`
+/// bytes, as in [`render_for`].
+pub fn render_signature_for(name: &str, sig: &Signature, pointer_size: u32) -> String {
+    render_for(&Ty::Function(Box::new(sig.clone())), name, pointer_size)
+}
+
 /// C text of a definition, with offsets as comments; bounded (members past
 /// [`MAX_RENDER_MEMBERS`] are cut with `/* ... N more */`).
 pub fn render_def(def: &TypeDef) -> String {
+    render_def_for(def, 8)
+}
+
+/// [`render_def`] for a program whose pointers have `pointer_size` bytes, as
+/// in [`render_for`].
+pub fn render_def_for(def: &TypeDef, pointer_size: u32) -> String {
     let mut s = String::new();
     match def.kind {
         DefKind::Typedef => {
@@ -3106,7 +3152,7 @@ pub fn render_def(def: &TypeDef) -> String {
                 size: None,
             });
             s.push_str("typedef ");
-            s.push_str(&render(&target, &def.name));
+            s.push_str(&render_for(&target, &def.name, pointer_size));
             s.push(';');
         }
         DefKind::Enum => {
@@ -3117,7 +3163,7 @@ pub fn render_def(def: &TypeDef) -> String {
             s.push_str(&def.name);
             if let Some(t) = &def.target {
                 s.push_str(" : ");
-                s.push_str(&render(t, ""));
+                s.push_str(&render_for(t, "", pointer_size));
             }
             s.push_str(" {\n");
             for (n, v) in def.enumerators.iter().take(MAX_RENDER_MEMBERS) {
@@ -3144,7 +3190,7 @@ pub fn render_def(def: &TypeDef) -> String {
             }
             s.push_str(&format!("{kw} {} {{\n", def.name));
             for f in def.fields.iter().take(MAX_RENDER_MEMBERS) {
-                let decl = render(&f.ty, &f.name);
+                let decl = render_for(&f.ty, &f.name, pointer_size);
                 match f.bits {
                     Some((_, 0)) => {
                         s.push_str(&format!("    {decl} : 0; // 0x{:x}\n", f.offset));
@@ -3727,6 +3773,31 @@ mod tests {
         .unwrap();
         assert_eq!(s.calling_convention.as_deref(), Some("stdcall"));
         assert!(parse_type("HANDLE", &X64, &NoTypes).is_err());
+    }
+
+    /// `__ptr64` makes a pointer of 32-bit code eight bytes long, in a
+    /// parameter as in a structure, and is printed there.
+    #[test]
+    fn a_ptr64_of_32_bit_code_is_read_and_printed() {
+        let abi = &Abi::WIN32_X86;
+        let text = "struct shared { int *__ptr64 own; int *low; };";
+        let parsed = parse(text, abi, &NoTypes, ParseOptions::default()).unwrap();
+        let fields = &parsed.types[0].fields;
+        assert_eq!(fields[1].offset, 8);
+        let shown = render_def_for(&parsed.types[0], 4);
+        assert!(shown.contains("int *__ptr64 own;"), "{shown}");
+        assert!(shown.contains("int *low;"), "{shown}");
+        let prototype = "void f(int *__ptr64 a, int *const __ptr64 b, void **__ptr64, int c)";
+        let (name, read) = parse_prototype(prototype, abi, &NoTypes).unwrap();
+        assert_eq!(
+            render_signature_for(&name, &read, 4),
+            "void f(int *__ptr64 a, int *__ptr64 const b, void **__ptr64, int c)"
+        );
+        let (name, read) = parse_prototype(prototype, &X64, &NoTypes).unwrap();
+        assert_eq!(
+            render_signature_for(&name, &read, 8),
+            "void f(int *a, int *const b, void **, int c)"
+        );
     }
 
     // -- hostile input

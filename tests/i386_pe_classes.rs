@@ -17,6 +17,10 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 #[path = "common/pe32_rtti.rs"]
@@ -33,7 +37,7 @@ fn zword(store: &Path, args: &[&str]) -> Value {
         .args(args)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
@@ -920,7 +920,7 @@ fn publish_pack(
     crate::windows_path_trust::windows_profile::verify_private_file(output.get_ref())?;
     drop(output);
 
-    fs::hard_link(&temporary, path).context("publishing the Android resource pack")?;
+    crate::store::publish_new(&temporary, path).context("publishing the Android resource pack")?;
     #[cfg(windows)]
     crate::windows_path_trust::windows_profile::verify_private_file(&File::open(path)?)?;
     store::sync_store_path(
@@ -988,6 +988,8 @@ fn write_blocks(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn test_root() -> std::path::PathBuf {
@@ -996,11 +998,14 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
 
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join(format!(
+            let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            let root = base.join(format!(
                 "zword-android-resource-tests-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            ))
+            ));
+            crate::store::trust::tests::remove_after_test(&root);
+            root
         }
         #[cfg(not(windows))]
         {

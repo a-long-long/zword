@@ -187,6 +187,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gba"
+path = "fuzz_targets/gba.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "slb2"
 path = "fuzz_targets/slb2.rs"
 test = false

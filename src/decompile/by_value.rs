@@ -6,7 +6,15 @@
 //! allocations rather than a map entry and a list per value. The list of a
 //! value keeps the order its entries were found in.
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use super::hir::ValueId;
+
+/// A list that keeps each entry once is searched for a new one while it is
+/// shorter than this. The entry stack pointer of a large function has
+/// thousands of readers: the entries of such a list are kept in a set as well.
+const SEARCHED: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ByValue<T> {
@@ -30,7 +38,7 @@ impl<T> Default for ByValue<T> {
     }
 }
 
-impl<T: Copy + PartialEq> ByValue<T> {
+impl<T: Copy> ByValue<T> {
     /// Add `entry` to the list of `value`. The lists are read after
     /// [`Self::settle`] or [`Self::settle_unique`].
     pub(crate) fn push(&mut self, value: ValueId, entry: T) {
@@ -39,16 +47,28 @@ impl<T: Copy + PartialEq> ByValue<T> {
 
     /// Lay the lists out by value.
     pub(crate) fn settle(&mut self) {
-        self.lay_out(false);
+        self.lay_out(|_, _, _| false);
     }
 
     /// Lay the lists out by value, keeping the first of equal entries of
     /// one value.
-    pub(crate) fn settle_unique(&mut self) {
-        self.lay_out(true);
+    pub(crate) fn settle_unique(&mut self)
+    where
+        T: Eq + Hash,
+    {
+        let mut long: Option<Seen<T>> = None;
+        self.lay_out(|value, list, entry| {
+            if list.len() < SEARCHED {
+                list.contains(&entry)
+            } else {
+                long.get_or_insert_default().has(value, list, entry)
+            }
+        });
     }
 
-    fn lay_out(&mut self, unique: bool) {
+    /// Lay the lists out, leaving out an entry that `known` finds in the list
+    /// of its value so far.
+    fn lay_out(&mut self, mut known: impl FnMut(ValueId, &[T], T) -> bool) {
         let found = std::mem::take(&mut self.found);
         let Some(&(_, filler)) = found.first() else {
             return;
@@ -73,7 +93,7 @@ impl<T: Copy + PartialEq> ByValue<T> {
             let start = starts[value as usize] as usize;
             let count = &mut counts[value as usize];
             let end = start + *count as usize;
-            if !unique || !entries[start..end].contains(&entry) {
+            if !known(value, &entries[start..end], entry) {
                 entries[end] = entry;
                 *count += 1;
             }
@@ -92,6 +112,33 @@ impl<T: Copy + PartialEq> ByValue<T> {
             }
             _ => &[],
         }
+    }
+}
+
+/// The entries of the lists that are too long to search.
+struct Seen<T> {
+    lists: HashSet<ValueId>,
+    entries: HashSet<(ValueId, T)>,
+}
+
+impl<T> Default for Seen<T> {
+    fn default() -> Self {
+        Self {
+            lists: HashSet::new(),
+            entries: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Copy + Eq + Hash> Seen<T> {
+    /// Whether `list`, that of `value`, has `entry`. If not, it will.
+    #[cold]
+    fn has(&mut self, value: ValueId, list: &[T], entry: T) -> bool {
+        if self.lists.insert(value) {
+            self.entries
+                .extend(list.iter().map(|&entry| (value, entry)));
+        }
+        !self.entries.insert((value, entry))
     }
 }
 
@@ -119,5 +166,22 @@ mod tests {
         let mut empty: ByValue<u32> = ByValue::default();
         empty.settle();
         assert!(empty.of(0).is_empty());
+    }
+
+    /// Two long lists found in turn, with equal entries next to each other
+    /// and far apart.
+    #[test]
+    fn a_long_list_has_each_entry_once_in_the_order_found() {
+        let mut lists: ByValue<usize> = ByValue::default();
+        let long = 5 * SEARCHED;
+        for entry in (0..long).chain([3, long - 1, long]).chain(0..long) {
+            for _ in 0..2 {
+                lists.push(1, entry);
+            }
+            lists.push(4, entry / 2);
+        }
+        lists.settle_unique();
+        assert_eq!(lists.of(1), (0..=long).collect::<Vec<_>>());
+        assert_eq!(lists.of(4), (0..=long / 2).collect::<Vec<_>>());
     }
 }

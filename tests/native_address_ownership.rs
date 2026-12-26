@@ -9,6 +9,10 @@ use zword::{
     store,
 };
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -137,7 +141,7 @@ fn cli(root: &Path, args: &[&str]) -> Value {
         .args(args)
         .arg("--store")
         .arg(root)
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),

@@ -24,6 +24,8 @@ mod bit;
 mod bitfield;
 #[path = "arm32_block_ir.rs"]
 mod block;
+#[path = "arm32_carry_ir.rs"]
+pub(super) mod carry;
 #[path = "arm32_float_ir.rs"]
 mod float;
 #[path = "arm32_indexed_ir.rs"]
@@ -36,6 +38,8 @@ mod multiply;
 mod narrow;
 #[path = "arm32_packed_ir.rs"]
 mod packed;
+#[path = "arm32_predicated_ir.rs"]
+pub(super) mod predicated;
 #[path = "arm32_stack_ir.rs"]
 mod stack;
 #[path = "arm32_system_ir.rs"]
@@ -46,6 +50,16 @@ mod transfers;
 mod vfp;
 #[path = "arm32_wide_alu_ir.rs"]
 mod wide_alu;
+
+/// The effects a VFP instruction has without its condition
+/// (`float::unconditional`).
+pub(super) fn unconditional_float(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: u64,
+) -> Option<Vec<Effect>> {
+    float::unconditional(mode, bytes, address)
+}
 
 /// Whether schema 61 lifts the VFP word `word` (see `float::modeled`).
 pub(super) fn vfp_modeled(mode: ArmMode, word: u32) -> bool {
@@ -150,7 +164,10 @@ pub(super) fn lift_record_with(
     } else {
         DecodeProfile::Legacy
     };
-    let decoded = arm32::decode_with_profile(mode, bytes, record.address, profile);
+    // An extra load or store that only the 0.2.5 decoder reads: its graph
+    // says it continues, where an earlier graph recorded no flow for it.
+    let extra_loads = schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION && record.flow == "next";
+    let decoded = arm32::decode_with_extra_loads(mode, bytes, record.address, profile, extra_loads);
     if length != record.size as usize || decoded.len() != length {
         return opaque(record, "ARM32 source byte length or alignment mismatch");
     }

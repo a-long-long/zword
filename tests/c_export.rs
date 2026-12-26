@@ -5,6 +5,10 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 #[path = "common/onecall_fixtures.rs"]
@@ -33,7 +37,7 @@ impl Cli {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("running zword")
+        self.command(args).answer().expect("running zword")
     }
 
     fn stdout(&self, args: &[&str]) -> String {
@@ -47,7 +51,14 @@ impl Cli {
     }
 
     fn refused(&self, args: &[&str], code: i32, reason: &str) {
-        let output = self.run(&[&["decompile", "--emit-c"][..], args].concat());
+        let mut command = self.command(&[&["decompile", "--emit-c"][..], args].concat());
+        // "preparing" is what the test of an unfinished reply is about.
+        let output = if reason == "preparing" {
+            command.output()
+        } else {
+            command.answer()
+        }
+        .expect("running zword");
         assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
         let error = String::from_utf8(output.stderr).unwrap();
@@ -78,7 +89,7 @@ fn c_wraps_the_original_text_and_leaves_targeted_and_sweep_pins_alone() {
     let before = answer();
     let body = "uint64_t sub_1000(uint64_t rdi) {\n    *(uint64_t*)rdi = rsp;\n    return 0;\n}\n";
     assert_eq!(before["detail"], "brief");
-    assert_eq!(before["analysis_status"], "complete");
+    assert_eq!(before["analysis_status"], "complete", "{before}");
     assert_eq!(before["pseudocode"], body);
     assert!(before["decompilation"]["graph_artifact_id"].is_string());
     assert!(before["decompilation"]["artifact_id"].is_string());
@@ -217,7 +228,7 @@ fn saved_comments_follow_the_selected_view_and_its_byte_budget() {
 }
 
 #[test]
-fn an_unresolved_pointer_step_requires_export_without_the_saved_type() {
+fn a_step_of_a_typed_pointer_is_exported_in_bytes() {
     // mov eax, [rsi + rdi*4]; ret. Under the saved signature C would
     // scale that four-byte step again by the size of a uint32_t.
     let mut code = [0x90; 16];
@@ -231,21 +242,43 @@ fn an_unresolved_pointer_step_requires_export_without_the_saved_type() {
         "--address",
         "0x1000",
         "--signature",
-        "uint32_t *f(uint64_t n, uint32_t *out)",
+        "uint32_t f(uint64_t n, uint32_t *out)",
     ]);
-    assert_eq!(applied["status"], "partial");
-    let answer = || cli.json(&["decompile", "image", "0x1000"]);
-    let typed = answer();
-    assert_eq!(typed["status"], "partial");
-    assert_eq!(typed["analysis_status"], "complete");
-    assert_eq!(
-        typed["types"]["pointer_steps"]["unresolved"][0]["variable"],
-        "rsi"
-    );
-    cli.refused(&["image", "0x1000"], 1, "--no-types");
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let typed = cli.json(&["decompile", "image", "0x1000"]);
+    assert_eq!(typed["status"], "complete", "{typed}");
+    assert!(typed["types"]["pointer_steps"]["unresolved"].is_null());
+    let source = cli.stdout(&["decompile", "image", "0x1000", "--emit-c"]);
+    assert!(source.contains("(char*)out + n * 4"), "{source}");
     let source = cli.stdout(&["decompile", "image", "0x1000", "--no-types", "--emit-c"]);
     assert!(source.ends_with(&plain), "{source}");
-    assert_eq!(answer(), typed);
+}
+
+#[test]
+fn a_function_declared_void_exports_no_value() {
+    // 0x1000: call 0x1010; ret. 0x1010: lea rax, [rdi + 4]; ret.
+    let mut code = [0x90; 32];
+    code[..6].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+    code[16..21].copy_from_slice(&[0x48, 0x8d, 0x47, 0x04, 0xc3]);
+    let cli = Cli::new(&fixtures::elf64_code(&code));
+    let plain = cli.stdout(&["decompile", "image", "0x1010", "--text"]);
+    assert!(plain.contains("return rdi + 4;"), "{plain}");
+    for (address, name) in [("0x1010", "last"), ("0x1000", "first")] {
+        let signature = format!("void {name}(uint64_t n)");
+        let args = ["types-apply", "image", "--address", address];
+        let applied = cli.json(&[&args[..], &["--signature", &signature]].concat());
+        assert_eq!(applied["status"], "applied", "{applied}");
+    }
+    let last = cli.stdout(&["decompile", "image", "0x1010", "--emit-c"]);
+    let (_, body) = last.split_once("void last(uint64_t n) {").unwrap();
+    assert!(
+        body.contains("return;") && !body.contains("return "),
+        "{last}"
+    );
+    let first = cli.json(&["decompile", "image", "0x1000"]);
+    let text = first["pseudocode"].as_str().unwrap();
+    assert!(text.contains("(n)"), "{text}");
+    assert!(!text.contains("return "), "{text}");
 }
 
 #[test]

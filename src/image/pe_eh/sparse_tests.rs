@@ -320,14 +320,19 @@ fn fixture() -> Vec<u8> {
     fixture_with(|_| {})
 }
 
-#[test]
-fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
+/// Where [`throws_again`] names the routine that throws.
+const THROW_NAME: u32 = META + 0x700;
+
+/// The fixture with a catch funclet that only throws the exception again:
+/// `xor edx, edx; xor ecx, ecx; call _CxxThrowException`. Its record gives no
+/// continuation.
+fn throws_again() -> Vec<u8> {
     const CATCH: u32 = SCOPE_CATCH as u32;
     const THUNK: u32 = CATCH + 0x20;
     const SLOT: u32 = 0x6340a0;
     const LOOKUP: u32 = META + 0xd00;
     const LIBRARY: u32 = META + 0xf00;
-    const NAME: u32 = META + 0x700;
+    const NAME: u32 = THROW_NAME;
     const IMPORT_SIZE: usize = 0x98 + 112 + 8 + 4;
     let mut catch = vec![0x33, 0xd2, 0x33, 0xc9, 0xe8];
     catch.extend((THUNK - (CATCH + 9)).to_le_bytes());
@@ -354,7 +359,55 @@ fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
         .unwrap();
     let end = pdata + row * 12 + 4;
     bytes[end..end + 4].copy_from_slice(&(CATCH + catch.len() as u32).to_le_bytes());
+    bytes
+}
 
+/// The text names the funclet of such a catch: no continuation follows it, so
+/// nothing else says that the function has a handler. The line changes neither
+/// the rest of the text nor the status, and a plan of 0.2.4 has no such line.
+#[test]
+fn a_catch_funclet_that_throws_again_is_named_in_the_text() {
+    use crate::decompile::{calls::NoCallees, pipeline, profile};
+
+    let opened = open(&throws_again(), "throw-text");
+    let graph = analyze_function(&opened.0, BASE + SCOPE_BEGIN, LIMITS).unwrap();
+    assert_eq!(
+        crate::analysis::rethrowing_catches(&graph),
+        [(BASE + SCOPE_CATCH, 1)]
+    );
+    let shown = |graph: &FunctionGraph, dispatcher| {
+        let context = pipeline::Context::for_profile(dispatcher);
+        let output = pipeline::run_with(graph, &context, &NoCallees).decompilation;
+        (output.status, output.text())
+    };
+    let (status, text) = shown(&graph, profile::current());
+    let line = format!(
+        "// exception handler: an exception raised in this function can enter the catch funclet 0x{:x}, a function of its own, which throws it again and never comes back here",
+        BASE + SCOPE_CATCH
+    );
+    assert_eq!(
+        text.lines().filter(|found| *found == line).count(),
+        1,
+        "{text}"
+    );
+
+    let mut without = graph.clone();
+    without
+        .warnings
+        .retain(|warning| !warning.contains("rethrows through"));
+    let (plain_status, plain) = shown(&without, profile::current());
+    assert_eq!(status, plain_status);
+    let rest: Vec<&str> = text.lines().filter(|found| *found != line).collect();
+    assert_eq!(rest, plain.lines().collect::<Vec<_>>());
+
+    let (_, old) = shown(&graph, profile::before_outputs_025());
+    assert!(!old.contains("// exception handler:"), "{old}");
+}
+
+#[test]
+fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
+    let mut bytes = throws_again();
+    let layout = Builder::new();
     let examine = |bytes: &[u8], suffix: &str, enabled| {
         let image = open(bytes, suffix);
         let found = super::scope_table_by_kind_with_rethrows(
@@ -407,7 +460,7 @@ fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
         serde_json::to_vec(&current.blocks).unwrap()
     );
 
-    bytes[layout.offset(NAME + 2, 1)] = b'F';
+    bytes[layout.offset(THROW_NAME + 2, 1)] = b'F';
     let wrong_import = examine(&bytes, "throw-other-import", true).fh4.unwrap();
     assert_eq!(wrong_import.partial, original_fh4.partial);
     assert!(wrong_import.rethrow_catches.is_empty());

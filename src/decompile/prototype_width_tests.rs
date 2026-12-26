@@ -55,12 +55,24 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
     assert!(!current.profile.has_explicit_returns());
     assert_eq!(
         current.profile.id ^ status.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
-    assert_eq!(status.decompilation.text(), current.decompilation.text());
-    assert_eq!(slots.decompilation.text(), current.decompilation.text());
+    // Nothing sets RAX in front of `call rax`, and bit 60 says so.
+    let text = current.decompilation.text().replace(
+        "; rax is read as the function received it, and is not declared as a parameter",
+        "",
+    );
+    assert_eq!(status.decompilation.text(), text);
+    assert_eq!(slots.decompilation.text(), text);
     assert_eq!(prior.decompilation.text(), new.decompilation.text());
-    assert_eq!(current.decompilation.text(), new.decompilation.text());
+    assert_eq!(text, new.decompilation.text());
     (old.decompilation.text(), new)
 }
 

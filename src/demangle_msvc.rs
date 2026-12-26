@@ -310,6 +310,29 @@ pub fn function_signature(name: &str, pointer_size: u32) -> Option<Signature> {
     signature
 }
 
+/// What the decorated name of a function says of `this`: its type, or that
+/// there is none. `None` for a name that does not tell. A virtual function
+/// of a second base class is entered with a pointer into the object, and
+/// the name does not say so: `this` of a virtual function is untyped.
+pub fn receiver(name: &str, pointer_size: u32) -> Option<Option<Ty>> {
+    let parsed = parse(name)?;
+    let untyped = Ty::Pointer {
+        to: Box::new(Ty::Void),
+        size: pointer_size,
+        reference: false,
+    };
+    Some(match name.as_bytes().get(parsed.at)? {
+        b'A' | b'B' | b'I' | b'J' | b'Q' | b'R' => Some(
+            function_signature(name, pointer_size)
+                .and_then(|signature| signature.params.into_iter().next())
+                .map_or(untyped, |(_, ty)| ty),
+        ),
+        b'E' | b'F' | b'M' | b'N' | b'U' | b'V' => Some(untyped),
+        b'C' | b'D' | b'K' | b'L' | b'S' | b'T' | b'Y' | b'Z' => None,
+        _ => return None,
+    })
+}
+
 impl Reader<'_> {
     /// The function's kind, `this`, calling convention, return and
     /// parameter types, from the start of the type encoding to its end.
@@ -636,8 +659,13 @@ impl<'a> Reader<'a> {
                 reference,
             });
         }
+        // `__ptr64` is eight bytes in 32-bit code too, where Windows' own
+        // files have it for what the kernel shares with them.
+        let mut size = self.pointer_size;
         while matches!(self.peek()?, b'E' | b'I' | b'F') {
-            self.at += 1;
+            if self.next()? == b'E' {
+                size = 8;
+            }
         }
         let (is_const, is_volatile) = match self.next()? {
             b'A' => (false, false),
@@ -654,7 +682,7 @@ impl<'a> Reader<'a> {
         let to = self.qualify(to, is_const, is_volatile)?;
         Some(Ty::Pointer {
             to: Box::new(to),
-            size: self.pointer_size,
+            size,
             reference,
         })
     }
@@ -970,6 +998,29 @@ mod tests {
         );
     }
 
+    /// `struct tagWND *__ptr64 __stdcall GetParentDialog(struct tagWND
+    /// *__ptr64, int *)`, as the 32-bit user32.dll has them.
+    #[test]
+    fn a_ptr64_of_32_bit_code_has_eight_bytes() {
+        let read = function_signature("?GetParentDialog@@YGPEAUtagWND@@PEAU1@PAH@Z", 4).unwrap();
+        let size = |ty: &Ty| match ty {
+            Ty::Pointer { size, .. } => *size,
+            _ => panic!("{ty:?}"),
+        };
+        assert_eq!(size(read.ret.as_ref().unwrap()), 8);
+        let sizes: Vec<u32> = read.params.iter().map(|(_, ty)| size(ty)).collect();
+        assert_eq!(sizes, [8, 4]);
+        let shown = crate::types::c::render_signature_for("GetParentDialog", &read, 4);
+        assert_eq!(
+            shown,
+            "struct tagWND *__ptr64 __stdcall GetParentDialog(struct tagWND *__ptr64, int *)"
+        );
+        // In 64-bit code every pointer has eight, and nothing says so.
+        let read = function_signature("?m@@YAXPEAH@Z", 8).unwrap();
+        let shown = crate::types::c::render_signature_for("m", &read, 8);
+        assert_eq!(shown, "void __cdecl m(int *)");
+    }
+
     #[test]
     fn reads_nothing_it_cannot_read_in_full() {
         // C names, data, templates, thunks, member pointers, arrays,
@@ -1252,6 +1303,35 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(20),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_name_says_whether_there_is_an_object() {
+        let render = |name: &str, size: u32| {
+            let this = receiver(name, size)?;
+            Some(this.map(|ty| crate::types::c::render(&ty, "this")))
+        };
+        let object = |text: &str| Some(Some(text.to_owned()));
+        for (name, expected) in [
+            ("?area@Box@@QEBA_J_J@Z", object("const struct Box *this")),
+            ("??0token@@QEAA@_J@Z", object("struct token *this")),
+            ("?hide@Box@@AEAAXXZ", object("struct Box *this")),
+            ("?second@Both@@UEAA_J_J@Z", object("void *this")),
+            ("?twice@Box@@SA_J_J0@Z", Some(None)),
+            ("?scale@ns@@YA_J_J0@Z", Some(None)),
+            // A template, a thunk, data, and no decorated name.
+            ("??$pick@H@Box@@QEBAHH@Z", None),
+            ("?second@Both@@WBA@EAA_J_J@Z", None),
+            ("?g_box@@3UBox@@A", None),
+            ("copy_unused", None),
+            ("", None),
+        ] {
+            assert_eq!(render(name, 8), expected, "{name}");
+        }
+        assert_eq!(
+            render("?area@Box@@QBE_J_J@Z", 4),
+            object("const struct Box *this")
         );
     }
 }

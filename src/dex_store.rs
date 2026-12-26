@@ -284,7 +284,7 @@ pub fn build_with_snapshot(
     drop(output);
 
     let destination = artifact_path(&directory, class_index, method_index, &artifact_id);
-    match fs::hard_link(&temporary, &destination) {
+    match crate::store::publish_new(&temporary, &destination) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             open_artifact(
@@ -307,7 +307,7 @@ pub fn build_with_snapshot(
     id_file.write_all(artifact_id.as_bytes())?;
     id_file.sync_all()?;
     drop(id_file);
-    fs::hard_link(&staged_id, &lookup).context("publishing DEX artifact lookup")?;
+    crate::store::publish_new(&staged_id, &lookup).context("publishing DEX artifact lookup")?;
     if let Ok(directory) = File::open(&directory) {
         let _ = directory.sync_all();
     }

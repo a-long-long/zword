@@ -10,6 +10,10 @@ use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/arm32_semantics"
@@ -26,7 +30,7 @@ fn scratch(name: &str) -> PathBuf {
 fn zword(args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -153,7 +157,9 @@ fn register_calls_and_branches_are_indirect_transfers() {
     // argument in r0, and the call rests on that convention. Valid C casts
     // the loaded word to a function pointer of the convention's width.
     has(&text, "local_10 = g_20000000;");
-    has(&text, "((uint32_t (*)())v2)(arm_r0");
+    // R1 has the pointer and is no argument.
+    has(&text, "((uint32_t (*)())local_10)(arm_r0");
+    lacks(&text, "arm_r0, v");
     has(&text, "// assumes: aapcs32 at 1 call");
     lacks(&text, "(?)");
     let o2 = Flash::select("register", "O2");

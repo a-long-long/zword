@@ -1666,11 +1666,10 @@ fn decode_compressed(xlen: Xlen, address: u64, parcel: u16) -> Option<Instructio
     }
 }
 
-/// The GOT slot an RV64 PLT entry at `address` jumps through: `auipc t3,
-/// hi`, `ld t3, lo(t3)`, `jalr t1, t3` (any registers, as long as the three
-/// agree), as GNU ld and lld emit it.
-pub(crate) fn plt_entry_slot(address: u64, bytes: &[u8]) -> Option<u64> {
-    let xlen = Xlen::Rv64;
+/// The GOT slot a PLT entry at `address` jumps through: `auipc t3, hi`, `ld
+/// t3, lo(t3)` (`lw` on RV32), `jalr t1, t3` (any registers, as long as the
+/// three agree), as GNU ld and lld emit it.
+pub(crate) fn plt_entry_slot(xlen: Xlen, address: u64, bytes: &[u8]) -> Option<u64> {
     let (Some(auipc), 4) = decode(xlen, address, bytes) else {
         return None;
     };
@@ -1683,16 +1682,24 @@ pub(crate) fn plt_entry_slot(address: u64, bytes: &[u8]) -> Option<u64> {
     let base = auipc.rd;
     (auipc.mnemonic == "auipc"
         && base != ZERO
-        && load.mnemonic == "ld"
+        && load.mnemonic
+            == match xlen {
+                Xlen::Rv64 => "ld",
+                Xlen::Rv32 => "lw",
+            }
         && load.rs1 == base
         && load.rd != ZERO
         && jump.mnemonic == "jalr"
         && jump.rs1 == load.rd
         && jump.imm == 0)
         .then(|| {
-            address
+            let slot = address
                 .wrapping_add_signed(auipc.imm)
-                .wrapping_add_signed(load.imm)
+                .wrapping_add_signed(load.imm);
+            match xlen {
+                Xlen::Rv64 => slot,
+                Xlen::Rv32 => u64::from(slot as u32),
+            }
         })
 }
 
@@ -1724,7 +1731,7 @@ impl Compact {
         let len = len.clamp(1, bytes.len().max(1));
         match &mut decoded {
             Some(instruction) => pairing.observe(xlen, address, instruction),
-            None => *pairing = Pairing::default(),
+            None => *pairing = Pairing::default().with_plt_jumps(pairing.plt_jumps),
         }
         let mut raw = [0; 4];
         let kept = len.min(4).min(bytes.len());
@@ -1785,19 +1792,54 @@ impl Compact {
 /// two instructions' bytes and their adjacency; a branch that enters the
 /// JALR from elsewhere would see another base, which a linear decode cannot
 /// rule out.
+///
+/// The JALR of a PLT entry (`auipc t3, hi`; `ld t3, lo(t3)`; `jalr t1, t3`,
+/// `lw` on RV32) is a jump if `plt_jumps` is set: `t1` tells the lazy
+/// resolver which entry was used, and the function it reaches returns to
+/// the caller of the entry. No compiler links a call with `t1`. Without it
+/// the entry seems to continue in the one behind it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Pairing {
     auipc: Option<(u8, u64, u64)>,
+    /// The address behind the load of a PLT entry.
+    plt_load: Option<u64>,
+    plt_jumps: bool,
 }
 
+/// The register a PLT entry links, and the one it loads its target into.
+const PLT_LINK: u8 = 6;
+const PLT_TARGET: u8 = 28;
+
 impl Pairing {
+    pub(crate) fn with_plt_jumps(self, plt_jumps: bool) -> Self {
+        Self { plt_jumps, ..self }
+    }
+
     pub(crate) fn observe(&mut self, xlen: Xlen, address: u64, instruction: &mut Instruction) {
         let previous = self.auipc.take();
+        let plt_load = self.plt_load.take();
         match instruction.mnemonic {
             "auipc" if instruction.rd != ZERO => {
                 let value = xlen.wrap(address.wrapping_add_signed(instruction.imm));
                 let next = xlen.wrap(address.wrapping_add(u64::from(instruction.len)));
                 self.auipc = Some((instruction.rd, value, next));
+            }
+            "ld" | "lw"
+                if self.plt_jumps
+                    && (instruction.mnemonic == "ld") == (xlen == Xlen::Rv64)
+                    && (instruction.rd, instruction.rs1) == (PLT_TARGET, PLT_TARGET)
+                    && previous.is_some_and(|(register, _, next)| {
+                        (register, next) == (PLT_TARGET, address)
+                    }) =>
+            {
+                self.plt_load = Some(xlen.wrap(address.wrapping_add(u64::from(instruction.len))));
+            }
+            "jalr"
+                if plt_load == Some(address)
+                    && (instruction.rd, instruction.rs1, instruction.imm)
+                        == (PLT_LINK, PLT_TARGET, 0) =>
+            {
+                instruction.flow = FlowControl::IndirectBranch;
             }
             "jalr" => {
                 if let Some((register, value, next)) = previous
@@ -1924,6 +1966,45 @@ mod tests {
         pairing.observe(x, 0x1004, &mut other);
         assert_eq!(other.target, None);
         assert_eq!(other.flow, FlowControl::IndirectCall);
+    }
+
+    #[test]
+    fn a_plt_entry_ends_in_a_jump() {
+        let last = |xlen: Xlen, plt_jumps: bool, words: &[u32]| {
+            let mut pairing = Pairing::default().with_plt_jumps(plt_jumps);
+            let mut flow = None;
+            for (index, &value) in words.iter().enumerate() {
+                let address = 0x1000 + 4 * index as u64;
+                let mut instruction = word(xlen, address, value);
+                pairing.observe(xlen, address, &mut instruction);
+                flow = Some(instruction.flow);
+            }
+            flow.unwrap()
+        };
+        // auipc t3, 0x2; ld t3, 0x178(t3) or lw; jalr t1, t3
+        let (auipc, ld, lw, jalr) = (0x0000_2e17, 0x178e_3e03, 0x178e_2e03, 0x000e_0367);
+        let (x32, x64) = (Xlen::Rv32, Xlen::Rv64);
+        let (jump, call) = (FlowControl::IndirectBranch, FlowControl::IndirectCall);
+        assert_eq!(last(x64, true, &[auipc, ld, jalr]), jump);
+        assert_eq!(last(x32, true, &[auipc, lw, jalr]), jump);
+        assert_eq!(last(x64, false, &[auipc, ld, jalr]), call);
+        for other in [
+            // `lw` loads no address on RV64.
+            &[auipc, lw, jalr][..],
+            &[ld, jalr],
+            // A nop between them; lpad does not come there.
+            &[auipc, 0x13, ld, jalr],
+            &[auipc, ld, 0x13, jalr],
+            // jalr ra, t3; jalr t1, 8(t3); jalr t1, t2
+            &[auipc, ld, 0x000e_00e7],
+            &[auipc, ld, 0x008e_0367],
+            &[auipc, ld, 0x0003_8367],
+            // ld t2, 0x178(t3); ld t3, 0x178(t2)
+            &[auipc, 0x178e_3383, jalr],
+            &[auipc, 0x1783_be03, jalr],
+        ] {
+            assert_eq!(last(x64, true, other), call, "{other:x?}");
+        }
     }
 
     #[test]

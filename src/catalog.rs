@@ -263,8 +263,11 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
     let current = crate::function_definitions::load(root, binary_id)?
         .digest
         .clone();
-    let mut best: Option<(bool, usize, String)> = None;
+    let mut best: Option<(bool, bool, usize, String)> = None;
     let mut arm32_object = None;
+    let mut rpx = None;
+    let mut large_imports = None;
+    let mut vita = None;
     for sweep_id in native_sweep_ids(root, binary_id)? {
         let Ok(progress) = sweep::sweep_status_progress(root, binary_id, &sweep_id) else {
             continue;
@@ -276,16 +279,49 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
         {
             continue;
         }
+        // A plan of a Wii U RPX/RPL as it is stored, from before it was laid
+        // out.
+        if progress.candidate_count == 0
+            && progress.discovery_status == crate::discovery::DiscoveryStatus::Unsupported
+            && *rpx.get_or_insert_with(|| {
+                crate::store::open_snapshot(root, binary_id)
+                    .is_ok_and(|snapshot| crate::wiiu_rpx::is_rpx_file(&snapshot))
+            })
+            && !sweep::plan_has_wiiu_rpx_profile(root, binary_id, &sweep_id)
+        {
+            continue;
+        }
+        // Likewise of a PlayStation Vita module.
+        if progress.candidate_count == 0
+            && progress.discovery_status == crate::discovery::DiscoveryStatus::Unsupported
+            && *vita.get_or_insert_with(|| {
+                crate::store::open_snapshot(root, binary_id)
+                    .is_ok_and(|snapshot| matches!(crate::vita::probe_file(&snapshot), Ok(Some(_))))
+            })
+            && !sweep::plan_has_vita_profile(root, binary_id, &sweep_id)
+        {
+            continue;
+        }
+        // A plan of a PE image with large import tables from before they
+        // were read: its calls have no import names.
+        // Without the input the store cannot tell, and a plan that did read
+        // such tables is preferred to one that may be older.
+        let large = *large_imports
+            .get_or_insert_with(|| crate::store::known_large_pe_imports(root, binary_id));
+        let reads_imports =
+            large != Some(false) && sweep::plan_reads_large_pe_imports(root, binary_id, &sweep_id);
+        if large == Some(true) && !reads_imports {
+            continue;
+        }
         let matches = progress.user_definitions == current;
         let done = progress.candidate_count - progress.pending;
-        if best
-            .as_ref()
-            .is_none_or(|(matched, most, _)| (matches, done) > (*matched, *most))
-        {
-            best = Some((matches, done, sweep_id));
+        if best.as_ref().is_none_or(|(matched, reads, most, _)| {
+            (matches, reads_imports, done) > (*matched, *reads, *most)
+        }) {
+            best = Some((matches, reads_imports, done, sweep_id));
         }
     }
-    Ok(best.map(|(_, _, sweep_id)| sweep_id))
+    Ok(best.map(|(_, _, _, sweep_id)| sweep_id))
 }
 
 /// Whether the stored input is a little-endian ELF32 ARM relocatable object.

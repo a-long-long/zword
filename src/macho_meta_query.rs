@@ -256,6 +256,9 @@ fn target_json(target: &ClassTarget) -> Value {
         ClassTarget::Local { address, name } => {
             json!({"kind": "local", "address": hex(*address), "name": name})
         }
+        ClassTarget::OtherImage { address, name } => {
+            json!({"kind": "other_image", "address": hex(*address), "name": name})
+        }
         ClassTarget::Imported { symbol, name } => {
             json!({"kind": "imported", "symbol": symbol, "name": name})
         }
@@ -508,6 +511,10 @@ pub fn answer(binary_id: &str, md: &ImageMetadata, request: &Request) -> Result<
                 "status": class.status,
                 "problems": class.problems,
             });
+            if class.method_lists_of_other_images != 0 {
+                out["class"]["method_lists_of_other_images"] =
+                    json!(class.method_lists_of_other_images);
+            }
             out["methods_total"] = json!(methods.len());
             out["methods"] = json!(shown);
             out["next_offset"] = json!(next);

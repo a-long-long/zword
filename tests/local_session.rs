@@ -11,6 +11,8 @@ use std::{
 
 use serde_json::{Value, json};
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 #[path = "common/onecall_fixtures.rs"]
@@ -91,9 +93,18 @@ impl Server {
         }
     }
 
+    /// The answer of a tool call, which is repeated as it is while the reply
+    /// says that its budget ended.
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        let asking = ask_again::Asking::new();
+        loop {
+            let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+            let text = result["content"][0]["text"].as_str().unwrap();
+            let reply = serde_json::from_str(text).unwrap();
+            if asking.again(&reply).is_none() {
+                return reply;
+            }
+        }
     }
 }
 

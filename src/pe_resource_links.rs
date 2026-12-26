@@ -179,7 +179,7 @@ pub(crate) fn record_with_language(
         staged.sync_all()?;
         #[cfg(windows)]
         crate::windows_path_trust::windows_profile::verify_private_file(&staged)?;
-        match fs::hard_link(&temporary, &path) {
+        match crate::store::publish_new(&temporary, &path) {
             Ok(()) => {
                 #[cfg(windows)]
                 crate::windows_path_trust::windows_profile::verify_private_file(&File::open(

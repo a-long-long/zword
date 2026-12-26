@@ -22,6 +22,38 @@ fn printed_names_are_c_identifiers() {
     assert!(c_identifier(&"y".repeat(4000)).len() <= MAX_NAME_BYTES);
 }
 
+/// Which integer argument registers a declaration fills: those of its integers
+/// and pointers, and under the base AAPCS32 those of its numbers. Microsoft x64
+/// counts places, whatever is in them.
+#[test]
+fn a_declared_number_fills_an_integer_register_only_where_it_is_passed_in_one() {
+    use crate::ir::CallConvention;
+    let registers = |name: &str, abi, convention| {
+        let found = protos::lookup(Family::Posix, None, name).expect(name);
+        integer_registers(found.prototype, abi, calls::argument_registers(convention))
+    };
+    for (name, system_v, microsoft, aapcs64, hard, soft) in [
+        ("exp", 0, 0, 0, 0, 0b11),
+        ("pow", 0, 0, 0, 0, 0b1111),
+        ("ldexp", 0b1, 0b10, 0b1, 0b1, 0b111),
+        // `jn(int, double)` leaves R1 empty.
+        ("jn", 0b1, 0b1, 0b1, 0b1, 0b1101),
+        ("strtod", 0b11, 0b11, 0b11, 0b11, 0b11),
+    ] {
+        for (abi, convention, expected) in [
+            (AbiId::SysvAmd64, CallConvention::SysvAmd64, system_v),
+            (AbiId::MicrosoftX64, CallConvention::MicrosoftX64, microsoft),
+            (AbiId::Aapcs64, CallConvention::Aapcs64, aapcs64),
+            (AbiId::Aapcs32Vfp, CallConvention::Aapcs32Vfp, hard),
+            (AbiId::Aapcs32Vfp, CallConvention::Aapcs32, hard),
+            (AbiId::Aapcs32, CallConvention::Aapcs32, soft),
+        ] {
+            let found = registers(name, abi, convention);
+            assert_eq!(found, Some(expected), "{name} {convention:?}");
+        }
+    }
+}
+
 #[test]
 fn only_verbatim_single_address_definitions_can_stand_for_a_value() {
     use super::super::literals::{FunctionValue, LiteralSource};
@@ -546,6 +578,237 @@ fn a_contradicting_stdcall_byte_count_rejects_the_row() {
         names.prototype_for(Some("KERNEL32.dll"), "CreateFileW@12"),
         None
     );
+}
+
+const WIN64: crate::ir::CallConvention = crate::ir::CallConvention::MicrosoftX64;
+
+/// The rows kept for the imports of a PE image are the ones a new source
+/// answers with, whatever the order of the questions, from several workers
+/// at once and past the bound of what is kept.
+#[test]
+fn kept_import_rows_answer_as_a_new_source_does() {
+    let source = || CalleeNames {
+        format: "pe".to_owned(),
+        architecture: "x86_64".to_owned(),
+        ..CalleeNames::default()
+    };
+    let mut asked = Vec::new();
+    for library in ["msvcrt.dll", "KERNEL32.dll", "mine.dll"] {
+        for name in ["floor", "pow", "printf", "abs", "CreateFileW", "nothing"] {
+            asked.push((library, name));
+        }
+    }
+    let answer = |names: &CalleeNames, (library, name): (&str, &str)| {
+        let callee = Callee::Import {
+            library,
+            name: Some(name),
+            ordinal: None,
+        };
+        (
+            names.prototype(&callee),
+            names.fixed_prototype(&callee, Some(WIN64)),
+            names.fixed_prototype(&callee, None),
+        )
+    };
+    let alone: Vec<_> = asked.iter().map(|&key| answer(&source(), key)).collect();
+    assert!(alone.iter().any(|row| row.0.is_some() && row.1.is_none()));
+    assert!(alone.iter().any(|row| row.1.is_some()));
+    let shared = source();
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let (asked, alone, shared) = (&asked, &alone, &shared);
+            scope.spawn(move || {
+                for round in 0..50 {
+                    for step in 0..asked.len() {
+                        // Each worker and round has its own order.
+                        let forward = (step + round + 5 * worker) % asked.len();
+                        let at = match worker % 2 {
+                            0 => forward,
+                            _ => asked.len() - 1 - forward,
+                        };
+                        assert_eq!(answer(shared, asked[at]), alone[at], "{:?}", asked[at]);
+                    }
+                }
+            });
+        }
+    });
+    let held = |names: &CalleeNames| names.import_rows.lock().unwrap().held;
+    assert_eq!(held(&shared), asked.len());
+    let long = "f".repeat(protos::MAX_SYMBOL_BYTES + 1);
+    assert_eq!(answer(&shared, ("msvcrt.dll", &long)), (None, None, None));
+    assert_eq!(held(&shared), asked.len());
+    let full = source();
+    for index in 0..=MAX_IMPORT_ROWS {
+        full.import_row("mine.dll", &format!("f{index}"));
+    }
+    assert_eq!(held(&full), MAX_IMPORT_ROWS);
+    for (&key, alone) in asked.iter().zip(&alone) {
+        assert_eq!(answer(&full, key), *alone, "{key:?}");
+    }
+    assert_eq!(held(&full), MAX_IMPORT_ROWS);
+}
+
+/// An import of an x86-64 ELF or Mach-O image has the declaration of the
+/// function it names, on the terms on which it has one without a
+/// floating-point parameter; a function of the image with the name has none.
+#[test]
+fn an_import_of_an_elf_or_mach_o_image_has_its_declaration() {
+    use crate::ir::CallConvention;
+    for (format, prefix) in [("elf", ""), ("macho", "_")] {
+        let mut names = CalleeNames {
+            format: format.to_owned(),
+            architecture: "x86_64".to_owned(),
+            ..CalleeNames::default()
+        };
+        for (index, (name, source)) in [
+            ("pow", NameSource::ImportStub),
+            ("ldexp", NameSource::ImportStub),
+            ("abs", NameSource::ImportStub),
+            ("printf", NameSource::ImportStub),
+            ("sinl", NameSource::ImportStub),
+            ("nothing", NameSource::ImportStub),
+            ("pow", NameSource::Symbol),
+            ("pow", NameSource::Export),
+            ("pow", NameSource::JumpThunk),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let raw = format!("{prefix}{name}");
+            let entry = Entry::new(name, &raw, None, source);
+            names.functions.insert(0x1000 + 0x10 * index as u64, entry);
+        }
+        let slot = Entry::new(
+            "floor",
+            &format!("{prefix}floor"),
+            None,
+            NameSource::ImportSlot,
+        );
+        names.slots.insert(0x2000, slot);
+        let floats = |callee| {
+            names
+                .fixed_prototype(&callee, Some(CallConvention::SysvAmd64))
+                .map(|prototype| prototype.parameters)
+        };
+        // Twice: what is kept answers as the tables did.
+        for _ in 0..2 {
+            let found = (0..9).map(|index| floats(Callee::Address(0x1000 + 0x10 * index)));
+            let expected = [Some(2), Some(2), None, None, None, None, None, None, None];
+            assert_eq!(found.collect::<Vec<_>>(), expected, "{format}");
+            assert_eq!(floats(Callee::Slot(0x2000)), Some(1), "{format}");
+            assert_eq!(floats(Callee::Slot(0x1000)), None, "{format}");
+        }
+        // One without a floating-point parameter has its count already.
+        let abs = Callee::Address(0x1020);
+        assert_eq!(names.prototype(&abs).map(|row| row.parameters), Some(1));
+        assert_eq!(names.prototype(&Callee::Address(0x1000)), None);
+        // Another CPU's image has no such registers.
+        names.architecture = "aarch64".to_owned();
+        assert_eq!(names.fixed_prototype(&abs, None), None);
+    }
+}
+
+/// Only an import the tables bind to a library that exports the symbol has
+/// a fixed declaration: not a function of the image with the same name, an
+/// import without a library, or a name another library is said to hold.
+#[test]
+fn a_fixed_declaration_needs_a_library_binding() {
+    let image = |format: &str, architecture: &str| {
+        let mut names = CalleeNames {
+            format: format.to_owned(),
+            architecture: architecture.to_owned(),
+            ..CalleeNames::default()
+        };
+        for (address, name, library, source) in [
+            (0x1000, "floor", Some("msvcrt.dll"), NameSource::ImportStub),
+            (0x1010, "floor", Some("msvcrt.dll"), NameSource::JumpThunk),
+            (0x1020, "floor", None, NameSource::JumpThunk),
+            (0x1030, "floor", None, NameSource::Symbol),
+            (0x1040, "floor", Some("mine.dll"), NameSource::ImportStub),
+            (0x1050, "printf", Some("msvcrt.dll"), NameSource::ImportStub),
+            (0x1060, "abs", Some("msvcrt.dll"), NameSource::ImportStub),
+            (0x1070, "floor", None, NameSource::Export),
+        ] {
+            let entry = Entry::new(name, name, library.map(Into::into), source);
+            names.functions.insert(address, entry);
+        }
+        let slot = |name: &str| {
+            let library = Some("api-ms-win-crt-math-l1-1-0.dll".into());
+            Entry::new(name, name, library, NameSource::ImportSlot)
+        };
+        names.slots.insert(0x2000, slot("_o_floor"));
+        names.slots.insert(0x2008, slot("floor"));
+        names
+    };
+    let names = image("pe", "x86_64");
+    let floats = |callee: &Callee<'_>| {
+        names
+            .fixed_prototype(callee, Some(WIN64))
+            .map(|prototype| prototype.parameters)
+    };
+    let import = |library: &'static str| Callee::Import {
+        library,
+        name: Some("floor"),
+        ordinal: None,
+    };
+    for bound in [
+        Callee::Address(0x1000),
+        Callee::Address(0x1010),
+        Callee::Slot(0x2008),
+        import("msvcrt.dll"),
+    ] {
+        assert_eq!(floats(&bound), Some(1), "{bound:?}");
+        // The count the older rule gives is none.
+        assert_eq!(names.prototype(&bound), None, "{bound:?}");
+    }
+    for unbound in [
+        Callee::Address(0x1020),
+        Callee::Address(0x1030),
+        Callee::Address(0x1040),
+        Callee::Address(0x1050),
+        Callee::Address(0x1060),
+        Callee::Address(0x1070),
+        Callee::Address(0x1080),
+        import("mine.dll"),
+    ] {
+        assert_eq!(floats(&unbound), None, "{unbound:?}");
+    }
+    // An all-integer declaration is an answer to the other question only.
+    let integers = names.fixed_prototype(&Callee::Address(0x1060), None);
+    assert_eq!(integers.map(|prototype| prototype.parameters), Some(1));
+    // What an import answered it answers again, whichever question came
+    // first, and the two questions keep their own answers.
+    for first in [true, false] {
+        let names = image("pe", "x86_64");
+        for floats in [first, !first, first] {
+            let ask = |callee| {
+                names
+                    .fixed_prototype(&callee, floats.then_some(WIN64))
+                    .is_some()
+            };
+            assert!(ask(Callee::Address(0x1000)) && ask(Callee::Slot(0x2008)));
+            assert!(ask(import("msvcrt.dll")));
+            assert_eq!(ask(Callee::Address(0x1060)), !floats);
+            assert!(!ask(Callee::Address(0x1040)) && !ask(Callee::Address(0x1050)));
+            assert!(!ask(import("mine.dll")));
+            // A stub and a slot at one address are two questions.
+            assert!(!ask(Callee::Slot(0x1000)) && !ask(Callee::Address(0x2008)));
+            // The declaration call recovery asks for is a third answer: a
+            // variadic one, and one bound by name alone, fix no position.
+            for (address, parameters) in [(0x1050, 1), (0x1060, 1)] {
+                let declared = names.prototype(&Callee::Address(address));
+                assert_eq!(declared.map(|row| row.parameters), Some(parameters));
+                assert_eq!(declared.map(|row| row.variadic), Some(address == 0x1050));
+            }
+            assert_eq!(names.prototype(&Callee::Address(0x1000)), None);
+        }
+    }
+    // The convention of i386 has no such positions, that of AArch64 its own.
+    for (architecture, parameters) in [("i386", None), ("aarch64", Some(1))] {
+        let names = image("pe", architecture);
+        let answer = names.fixed_prototype(&Callee::Address(0x1000), Some(WIN64));
+        assert_eq!(answer.map(|row| row.parameters), parameters);
+    }
 }
 
 #[test]
@@ -1347,5 +1610,106 @@ fn a_name_whose_identifier_ends_in_plt_ends_so_itself() {
         if c_identifier(name).ends_with("_plt") && name.len() <= MAX_NAME_BYTES {
             assert!(trimmed.ends_with("plt"), "{name:?}");
         }
+    }
+}
+
+/// The code of a function shows on each CPU that it does not touch the register
+/// of a result, whether an argument is passed there or not.
+#[test]
+fn a_function_that_does_not_touch_the_register_keeps_it_on_each_cpu() {
+    use super::super::callee_reads::StoredReads;
+    use super::super::void_callees::NoResult;
+    let files: [(&str, &[u8]); 6] = [
+        (
+            "aarch64",
+            include_bytes!("../../tests/fixtures/void_callees/aarch64.so"),
+        ),
+        (
+            "arm",
+            include_bytes!("../../tests/fixtures/void_callees/arm.so"),
+        ),
+        (
+            "mips",
+            include_bytes!("../../tests/fixtures/void_callees/mips.elf"),
+        ),
+        (
+            "powerpc",
+            include_bytes!("../../tests/fixtures/void_callees/powerpc.so"),
+        ),
+        (
+            "riscv64",
+            include_bytes!("../../tests/fixtures/void_callees/riscv64.so"),
+        ),
+        (
+            "x86_64",
+            include_bytes!("../../tests/fixtures/void_callees/x86_64.so"),
+        ),
+    ];
+    for (file, bytes) in files {
+        let bytes: Arc<[u8]> = bytes.into();
+        let open = || Image::open_snapshot_bytes(file.as_ref(), bytes.clone()).unwrap();
+        let tables = Some(CalleeTables::Compact(&bytes));
+        let mut names = CalleeNames::build_with_tables(&open(), tables);
+        names.reads = Some(StoredReads::of_image(open()));
+        let left = |name: &str| {
+            let mut functions = names.functions.iter();
+            let found = functions.find(|(_, entry)| entry.raw() == name);
+            let (&address, _) = found.unwrap_or_else(|| panic!("no {name} in {file}"));
+            names.no_result(address)
+        };
+        assert_eq!(left("sets_shared"), Some(NoResult::Kept), "{file}");
+        assert_eq!(left("only_sets"), Some(NoResult::Kept), "{file}");
+        // They leave a number, the second one that of a callee.
+        assert_eq!(left("counted"), None, "{file}");
+        assert_eq!(left("counts_then_sets"), None, "{file}");
+        assert_eq!(left("sets_if_none"), None, "{file}");
+    }
+}
+
+/// The code of a function shows on each CPU that it returns nothing. The stub
+/// of `free` that it calls last is known by its slot alone on ARM32 and
+/// PowerPC, and by its row in the table of names on the other two.
+#[test]
+fn a_function_that_calls_free_last_leaves_nothing_on_each_cpu() {
+    use super::super::callee_reads::StoredReads;
+    use super::super::void_callees::NoResult;
+    let files: [(&str, &[u8]); 4] = [
+        (
+            "aarch64",
+            include_bytes!("../../tests/fixtures/void_callees/aarch64.so"),
+        ),
+        (
+            "arm",
+            include_bytes!("../../tests/fixtures/void_callees/arm.so"),
+        ),
+        (
+            "powerpc",
+            include_bytes!("../../tests/fixtures/void_callees/powerpc.so"),
+        ),
+        (
+            "riscv64",
+            include_bytes!("../../tests/fixtures/void_callees/riscv64.so"),
+        ),
+    ];
+    for (file, bytes) in files {
+        let bytes: Arc<[u8]> = bytes.into();
+        let open = || Image::open_snapshot_bytes(file.as_ref(), bytes.clone()).unwrap();
+        let tables = Some(CalleeTables::Compact(&bytes));
+        let mut names = CalleeNames::build_with_tables(&open(), tables);
+        names.reads = Some(StoredReads::of_image(open()));
+        let left = |name: &str| {
+            let mut functions = names.functions.iter();
+            let found = functions.find(|(_, entry)| entry.raw() == name);
+            let (&address, _) = found.unwrap_or_else(|| panic!("no {name} in {file}"));
+            names.no_result(address)
+        };
+        assert_eq!(left("frees_field"), Some(NoResult::Leftover), "{file}");
+        assert_eq!(left("calls_it"), Some(NoResult::Leftover), "{file}");
+        // It returns 7 on one path.
+        assert_eq!(left("picks"), None, "{file}");
+        // It does not touch the register, and its caller sets it first.
+        assert_eq!(left("clears_second"), Some(NoResult::Kept), "{file}");
+        assert_eq!(left("number_behind"), None, "{file}");
+        assert_eq!(left("stores_own"), Some(NoResult::Kept), "{file}");
     }
 }

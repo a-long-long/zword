@@ -252,6 +252,7 @@ fn late_unwind_owner_evidence_withholds_scalar_arguments() {
                 end: entry + 5,
                 record: None,
                 record_file_offset: None,
+                record_kind: None,
                 part: Some(self.0.clone()),
                 exceptions: None,
             }))

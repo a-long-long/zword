@@ -48,12 +48,18 @@
 //! instruction orders every access around it, and other threads may write
 //! its word between two separate reads.
 //!
+//! From semantic profile bit 60 an instruction that orders the accesses
+//! around it is a barrier by itself (`memory_order`), whether or not both
+//! halves are left: `xchg [rcx], edx` whose old value nobody uses is a store
+//! alone. The same holds for a fence, which is given here as `store`. Only a
+//! load of a slot in the function's own frame that nobody else can reach
+//! passes them.
+//!
 //! `eval::run_tree` evaluates a moved load where the text reads it and fails
 //! the run when a store in between wrote any byte it reads.
 
-use std::collections::HashMap;
-
 use super::hir::{Function, Op, ValueId, VarId};
+use super::id_hash::InputMap;
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
@@ -125,10 +131,26 @@ fn access(function: &Function, id: ValueId) -> Option<(ValueId, i128)> {
     (bits > 0).then_some((addr, i128::from(bits.div_ceil(8))))
 }
 
+/// The stores that order the accesses around them, in rising order.
+#[cold]
+fn ordered_stores(function: &Function) -> Vec<ValueId> {
+    let body = function.blocks.iter().flat_map(|block| &block.body);
+    let mut ordered: Vec<ValueId> = body
+        .copied()
+        .filter(|&id| {
+            matches!(function.value(id).op, Op::Store { .. }) && function.memory_order(id).is_some()
+        })
+        .collect();
+    ordered.sort_unstable();
+    ordered
+}
+
 /// What one function's loads and stores may overlap, decided once.
 pub(crate) struct Aliasing {
     /// Loads and stores that are halves of a read-modify-write instruction.
     rmw: Vec<bool>,
+    /// The stores that order the accesses around them, in rising order.
+    ordered: Vec<ValueId>,
     /// The stack pointer, under the function's convention.
     sp: Option<VarId>,
     /// Lowest entry-relative frame offset whose address is used as a value.
@@ -249,8 +271,8 @@ impl Aliasing {
         // (address, instruction) -> (accesses, has a load, has a store).
         // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
         // Most pairs have one or two accesses: held inline.
-        let mut halves: HashMap<(ValueId, u32), (smallvec::SmallVec<[ValueId; 2]>, bool, bool)> =
-            HashMap::new();
+        let mut halves: InputMap<(ValueId, u32), (smallvec::SmallVec<[ValueId; 2]>, bool, bool)> =
+            InputMap::default();
         for block in &function.blocks {
             for &id in &block.body {
                 let value = function.value(id);
@@ -270,6 +292,11 @@ impl Aliasing {
                 }
             }
         }
+        let ordered = if function.memory_orders.is_empty() {
+            Vec::new()
+        } else {
+            ordered_stores(function)
+        };
         for (ids, loads, stores) in halves.into_values() {
             if loads && stores {
                 for id in ids {
@@ -291,6 +318,7 @@ impl Aliasing {
         });
         Self {
             rmw,
+            ordered,
             sp,
             lowest_escape,
             home: convention == Some(CallConvention::MicrosoftX64),
@@ -318,6 +346,11 @@ impl Aliasing {
         self.rmw.get(id as usize).copied().unwrap_or(true)
     }
 
+    #[inline]
+    fn orders(&self, store: ValueId) -> bool {
+        !self.ordered.is_empty() && self.ordered.binary_search(&store).is_ok()
+    }
+
     fn private_frame(&self, base: Base, at: i128, bytes: i128) -> bool {
         let own = at + bytes <= 0 || (self.home && at >= 8 && at + bytes <= 0x28);
         matches!(base, Base::Entry(var) if Some(var) == self.sp)
@@ -338,17 +371,22 @@ impl Aliasing {
     }
 
     /// Whether running the plain store `store` leaves the bytes the load
-    /// `load` reads unchanged, whatever the addresses' values.
+    /// `load` reads unchanged, whatever the addresses' values. For a store or
+    /// a fence that orders the accesses around it: whether nobody else can
+    /// see that the load runs after it instead of before.
     pub(crate) fn store_misses_load(
         &self,
         function: &Function,
         store: ValueId,
         load: ValueId,
     ) -> bool {
+        if !matches!(function.value(store).op, Op::Store { .. }) {
+            return function.fence(store).is_some() && self.private_stack_access(function, load);
+        }
         if self.is_rmw(store)
             || self.is_rmw(load)
             || !matches!(function.value(load).op, Op::Load { .. })
-            || !matches!(function.value(store).op, Op::Store { .. })
+            || (self.orders(store) && !self.private_stack_access(function, load))
         {
             return false;
         }
@@ -366,18 +404,24 @@ impl Aliasing {
         if bits != function.value(store_addr).bits || !matches!(bits, 32 | 64) {
             return false;
         }
+        let private = || self.private_frame(load_base, load_at, load_bytes);
+        if function.store_may_start_transfer(store, load, &private) {
+            return false;
+        }
         if load_base == store_base {
             // Addresses wrap at their width: the store starts `gap` bytes
             // after the load, counted round the address space.
             let modulus = 1i128 << bits;
             let gap = (store_at - load_at).rem_euclid(modulus);
-            return gap >= load_bytes && modulus - gap >= store_bytes;
+            return gap >= load_bytes
+                && modulus - gap >= store_bytes
+                && !function.may_mirror((load_addr, load_bytes), (store_addr, store_bytes), gap);
         }
         // Not the stack pointer plus a constant, nor anything else computed
         // from it that may reach below an escaped frame address.
         let unrelated = |base: Base| !self.may_be_stack(base);
         (self.private_frame(store_base, store_at, store_bytes) && unrelated(load_base))
-            || (self.private_frame(load_base, load_at, load_bytes) && unrelated(store_base))
+            || (private() && unrelated(store_base))
     }
 }
 
@@ -400,10 +444,11 @@ impl Aliasing {
             || self.is_rmw(load)
             || !matches!(function.value(load).op, Op::Load { .. })
             || !matches!(function.value(store).op, Op::Store { .. })
+            || self.orders(store)
         {
             return false;
         }
-        let (Some((load_addr, _)), Some((store_addr, _))) =
+        let (Some((load_addr, load_bytes)), Some((store_addr, _))) =
             (access(function, load), access(function, store))
         else {
             return false;
@@ -413,6 +458,10 @@ impl Aliasing {
         else {
             return false;
         };
+        let private = || self.private_frame(load_base, load_at, load_bytes);
+        if function.store_may_start_transfer(store, load, &private) {
+            return false;
+        }
         let stack = |base: Base, at: i128| {
             matches!(base, Base::Entry(var) if Some(var) == self.sp) && at.abs() < 1 << 24
         };

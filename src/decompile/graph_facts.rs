@@ -120,12 +120,34 @@ impl Default for GraphFacts {
 struct Selected {
     /// The address of the source's data, or `None` before the first.
     source: Option<usize>,
-    profiles: super::id_hash::IdMap<profile::ProfileId, &'static SemanticProfile>,
+    /// The number the profiles of this graph and source are kept under in
+    /// [`CHOSEN`].
+    number: u64,
 }
 
-/// The most selections one graph keeps. A selection peels some fifty
-/// profiles, and a sweep selects about fifteen times from one graph.
-const MAX_SELECTED: usize = 4096;
+/// A profile that was asked for, and what was chosen for it.
+#[derive(Clone, Copy)]
+struct Chosen {
+    /// [`Selected::number`], from 1 on.
+    number: u64,
+    requested: profile::ProfileId,
+    chosen: Option<&'static SemanticProfile>,
+}
+
+/// The places of [`CHOSEN`]. A selection peels some hundred profiles, and a
+/// sweep selects about fifteen times from one graph.
+const CHOSEN_PLACES: usize = 512;
+
+fn chosen_place(requested: profile::ProfileId) -> usize {
+    let mixed = (requested as u64 ^ (requested >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> (64 - CHOSEN_PLACES.ilog2())) as usize
+}
+
+fn next_number() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The graph whose answers the thread holds, by the address of the
 /// reference its selection borrows, and the answers.
@@ -137,6 +159,17 @@ struct Held {
 
 thread_local! {
     static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+    /// The last profile chosen at each place. One that another took the place
+    /// of is selected again, with the same result.
+    static CHOSEN: [std::cell::Cell<Chosen>; CHOSEN_PLACES] = const {
+        [const {
+            std::cell::Cell::new(Chosen {
+                number: 0,
+                requested: 0,
+                chosen: None,
+            })
+        }; CHOSEN_PLACES]
+    };
 }
 
 fn address_of(graph: &FunctionGraph) -> usize {
@@ -275,29 +308,34 @@ pub(crate) fn selected_once(
             let selected = &mut held.selected;
             if selected.source != Some(source) {
                 selected.source = Some(source);
-                selected.profiles.clear();
+                selected.number = next_number();
             }
-            Some(selected.profiles.get(&requested.id).copied())
+            Some(selected.number)
         }
         _ => None,
     });
-    let Some(known) = known else {
+    let Some(number) = known else {
         return select();
     };
-    if let Some(chosen) = known {
+    let place = chosen_place(requested.id);
+    let last = CHOSEN.with(|chosen| chosen[place].get());
+    if last.number == number
+        && last.requested == requested.id
+        && let Some(chosen) = last.chosen
+    {
         return chosen;
     }
     // `select` selects again for the profiles it peels to: nothing is
     // borrowed while it runs.
     let chosen = select();
-    HELD.with(|held| {
-        if let Some(held) = &mut *held.borrow_mut()
-            && held.graph == address
-            && held.selected.source == Some(source)
-            && held.selected.profiles.len() < MAX_SELECTED
-        {
-            held.selected.profiles.insert(requested.id, chosen);
-        }
+    // What was asked meanwhile of another graph or source has a number of its
+    // own.
+    CHOSEN.with(|places| {
+        places[place].set(Chosen {
+            number,
+            requested: requested.id,
+            chosen: Some(chosen),
+        });
     });
     chosen
 }

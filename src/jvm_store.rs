@@ -1,7 +1,7 @@
 //! Immutable, paged pseudocode for selected JVM methods.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -496,7 +496,7 @@ fn publish(
     drop(output);
     // The profile and method select one immutable pack. The manifest hash is the
     // client pin, so a second mutable lookup record is unnecessary.
-    fs::hard_link(&temporary, path).context("publishing the JVM pseudocode pack")?;
+    crate::store::publish_new(&temporary, path).context("publishing the JVM pseudocode pack")?;
     Ok(JvmArtifact {
         artifact_id: format!("{checksum:x}"),
         metadata: manifest.metadata,
@@ -770,6 +770,8 @@ fn pack_path(directory: &Path, method_index: usize, profile: Profile) -> PathBuf
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::{jvm::tests::class_with_method, store::snapshot_input};
 

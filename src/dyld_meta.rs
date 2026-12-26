@@ -4,33 +4,39 @@
 //! A cache image's data pointers are slide-info encodings, not loader
 //! fixups, so [`DyldPointers`] answers the parsers' pointer reads through
 //! the cache's slide info (observed encodings, decoded targets at slide
-//! zero, with arm64e authentication fields). Cache method lists with direct
-//! selectors name their selectors from the cache's relative method selector
-//! base, so the view carries that base and a copy of the selector strings it
-//! points into, which live outside the image.
+//! zero, with arm64e authentication fields).
+//!
+//! The builder of a cache stores every selector, class name and method type
+//! once, in strings that all images share, and can move class data out of an
+//! image as well. [`DyldPointers`] reads those from the rest of the cache, and
+//! [`outside_blocks`] tells which parts of it an image needs.
+
+use anyhow::Result;
 
 use crate::{
+    dyld_macho::ImageLayout,
+    dyld_objc::{self, CacheReads},
     dyld_reader::DyldFiles,
     dyld_slide::PointerKind,
+    dyld_symbols::MAX_IMAGE_SYMBOLS,
     image::Image,
-    macho_meta::{MAX_SECTION_BYTES, MachoMeta, MetaSection, PointerSource, PtrAuth, PtrRead},
+    macho_meta::{MachoMeta, PointerSource, PtrAuth, PtrRead},
     macho_meta_query::ImageMetadata,
     objc, swift,
 };
 
-/// Bytes of the shared selector strings copied when no section names them.
-const SELECTOR_WINDOW: u64 = 16 << 20;
 /// Largest load command area read.
 const MAX_COMMAND_BYTES: usize = 1 << 20;
 
-/// Pointer reads of a cache image through the cache's slide info.
-pub struct DyldPointers<'a> {
-    pub files: &'a DyldFiles,
+/// Pointer reads of a cache image through the cache's slide info, and reads of
+/// its strings and structures that lie elsewhere in the cache.
+struct DyldPointers<'a> {
+    reads: CacheReads<'a>,
 }
 
 impl PointerSource for DyldPointers<'_> {
     fn read_ptr(&self, address: u64) -> PtrRead {
-        let read = match self.files.pointer_at(address) {
+        let read = match self.reads.pointer_at(address) {
             Ok(read) => read,
             Err(error) => {
                 return PtrRead::Failed {
@@ -75,6 +81,18 @@ impl PointerSource for DyldPointers<'_> {
     fn describe(&self) -> &'static str {
         "dyld shared cache slide info"
     }
+
+    fn in_shared_cache(&self) -> bool {
+        true
+    }
+
+    fn bytes_outside(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        self.reads.read_vm_vec(address, length).ok()
+    }
+
+    fn string_outside(&self, address: u64) -> Option<String> {
+        self.reads.read_cstring(address).ok()?
+    }
 }
 
 /// The metadata of a cache-aware dyld view, or `None` for other images.
@@ -84,10 +102,18 @@ pub fn read_image(image: &Image) -> Option<Result<Option<ImageMetadata>, String>
 }
 
 /// Parse the ObjC and Swift metadata of one cache image.
-pub fn read(
-    files: &DyldFiles,
-    layout: &crate::dyld_macho::ImageLayout,
-) -> Result<ImageMetadata, String> {
+pub fn read(files: &DyldFiles, layout: &ImageLayout) -> Result<ImageMetadata, String> {
+    let meta = sections(files, layout)?;
+    let pointers = DyldPointers {
+        reads: CacheReads::new(files),
+    };
+    let objc = objc::parse(&meta, &pointers);
+    let swift = swift::parse(&meta, &pointers);
+    Ok(ImageMetadata { meta, objc, swift })
+}
+
+/// The metadata sections of one cache image.
+fn sections(files: &DyldFiles, layout: &ImageLayout) -> Result<MachoMeta, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let first = files.read_vm_vec(layout.address, 32).map_err(error)?;
     let commands = u32::from_le_bytes(first[20..24].try_into().unwrap_or([0; 4])) as usize;
@@ -99,56 +125,41 @@ pub fn read(
         .map_err(error)?;
     let mut reader = |address: u64, length: usize| files.read_vm_vec(address, length).ok();
     let mut meta = MachoMeta::parse(&header, &mut reader)?;
-    if let Ok(Some(optimization)) = files.objc_optimization()
-        && let Some(base) = optimization.relative_method_selector_base
-    {
-        meta.relative_selector_base = Some(base);
-        if meta.section_at(base).is_none()
-            && let Some(section) = selector_strings(files, base)
-        {
-            meta.sections.push(section);
-        }
+    if let Ok(Some(optimization)) = files.objc_optimization() {
+        meta.relative_selector_base = optimization.relative_method_selector_base;
     }
-    let pointers = DyldPointers { files };
-    let objc = objc::parse(&meta, &pointers);
-    let swift = swift::parse(&meta, &pointers);
-    Ok(ImageMetadata { meta, objc, swift })
+    Ok(meta)
 }
 
-/// A copy of the shared selector strings at `base`: the section of the
-/// image holding them, or a bounded window of their mapping.
-fn selector_strings(files: &DyldFiles, base: u64) -> Option<MetaSection> {
-    let (segment, name, start, end) = match files
-        .image_for_address(base)
-        .ok()
-        .flatten()
-        .and_then(|index| files.layout(index).ok())
-        .and_then(|layout| layout.section_at(base).cloned())
+/// The blocks outside of the image that its Objective-C classes, categories,
+/// protocols and selectors are read from: `(address, length)`, sorted. They
+/// are what the parser reads, so a view that holds them has the same names.
+///
+/// The names of the classes that code refers to do not count: they lead to
+/// most of the frameworks an image uses.
+pub(crate) fn outside_blocks(files: &DyldFiles, layout: &ImageLayout) -> Result<Vec<(u64, u64)>> {
+    if !layout
+        .sections
+        .iter()
+        .any(|section| section.name.starts_with("__objc_"))
     {
-        Some(section) if section.size <= MAX_SECTION_BYTES => (
-            section.segment,
-            section.name,
-            section.address,
-            section.address + section.size,
-        ),
-        _ => {
-            let (_, mapping) = files.mapping(base)?;
-            let end = (mapping.address + mapping.size).min(base + SELECTOR_WINDOW);
-            (
-                "__CACHE".to_owned(),
-                "__objc_methname".to_owned(),
-                base,
-                end,
-            )
-        }
-    };
-    let data = files.read_vm_vec(start, (end - start) as usize).ok()?;
-    Some(MetaSection {
-        segment,
-        name,
-        address: start,
-        size: end - start,
-        flags: 0x2,
-        data: Some(data),
-    })
+        return Ok(Vec::new());
+    }
+    let reads = CacheReads::noting(files, layout);
+    if !layout.is_64 {
+        // The parser is for 64-bit images; these have their methods named.
+        dyld_objc::method_names_with(&reads, layout, MAX_IMAGE_SYMBOLS)?;
+        return reads.into_blocks();
+    }
+    let meta = sections(files, layout).map_err(anyhow::Error::msg)?;
+    let pointers = DyldPointers { reads };
+    objc::parse_with_limits(
+        &meta,
+        &pointers,
+        objc::ParseLimits {
+            class_references: 0,
+            ..objc::ParseLimits::default()
+        },
+    );
+    pointers.reads.into_blocks()
 }

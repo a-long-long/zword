@@ -36,18 +36,16 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
-
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
 
 use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
 use super::dom::{self, DomTree, NONE};
 use super::hir::{
-    BlockId, Class, Function, IntrinsicDef, IssueKind, Op, RetLoc, Target, Terminator, ValueId,
+    BlockId, Class, Function, IntrinsicDef, IntrinsicId, Op, RetLoc, Target, Terminator, ValueId,
     ValueOp, VarId,
 };
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, InputMap};
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix, SparseRows};
 use super::origin::InsnIx;
@@ -292,6 +290,12 @@ pub struct Tree {
     /// The floats-and-saves layer: registers whose alignment pushes are
     /// not printed (`float_calls`), in the order of the pushes.
     pub hidden_pushes: Vec<String>,
+    /// Pushes of 32-bit x86 code that only make room, not printed either
+    /// (`i386_pushes`).
+    pub room_pushes: usize,
+    /// The registers whose value at entry is printed only for pushes that
+    /// make room and stay in the text.
+    pub entry_names: Vec<VarId>,
     pub stats: TreeStats,
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
@@ -384,6 +388,7 @@ pub fn printed_operands(
             if let Some(call) = call {
                 out.extend(call.args.iter().map(|arg| arg.value));
                 out.extend(call.carried.map(|arg| arg.value));
+                out.extend(call.inputs.iter().map(|arg| arg.value));
             }
         }
         Op::CallResult { .. }
@@ -455,8 +460,9 @@ pub fn terminator_operands(
                 Some((low, high)) => out.extend([low, high]),
                 None => out.extend(returned(function, values)),
             }
+            out.extend(left_for_the_caller(function, values));
         }
-        Terminator::TailCall { site, .. } => {
+        Terminator::TailCall { site, values, .. } => {
             let call = calls.of_block(block);
             if let Target::Indirect { value } = site.target
                 && call.is_none_or(|call| call.name.is_none())
@@ -465,10 +471,22 @@ pub fn terminator_operands(
             }
             if let Some(call) = call {
                 out.extend(call.args.iter().map(|arg| arg.value));
+                out.extend(call.register_inputs().map(|arg| arg.value));
             }
+            out.extend(left_for_the_caller(function, values));
         }
         Terminator::IndirectJump { target, .. } => out.push(*target),
     }
+}
+
+/// The values that a comment behind a return or a tail call names
+/// (`left_registers`), each of them twice: a value with more than one use has
+/// a statement of its own, so that the comment holds nothing that runs.
+fn left_for_the_caller<'a>(
+    function: &'a Function,
+    values: &'a [(RetLoc, ValueId)],
+) -> impl Iterator<Item = ValueId> + 'a {
+    super::left_registers::shown(function, values).flat_map(|value| [value, value])
 }
 
 /// A PAC-LR authentication that still determines the return target after
@@ -547,6 +565,20 @@ fn returned_under(
     values: &[(RetLoc, ValueId)],
     explicit: bool,
 ) -> Option<(RetLoc, ValueId)> {
+    // A function that returns a floating-point value on every path
+    // (`Function::float_tail`) returns the one it set behind its last call.
+    if function.float_tail.is_some() {
+        let later = values.iter().find_map(|&(loc, value)| match loc {
+            RetLoc::Vector(var) if set_by_function(function, values, value) == Some(true) => {
+                let shown = vector_lane(function, var, value).map_or(value, |(shown, _)| shown);
+                Some((loc, shown))
+            }
+            _ => None,
+        });
+        if later.is_some() {
+            return later;
+        }
+    }
     let pair = values
         .iter()
         .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
@@ -559,7 +591,7 @@ fn returned_under(
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
                 || function.var_is(var, "arm_d0"))
-                && returned_value(function, var, value) =>
+                && (function.result_in_d0.is_some() || returned_value(function, var, value)) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.
@@ -577,10 +609,115 @@ fn returned_under(
         }
         // The explicit-returns layer: a return that would show nothing
         // states what the integer return register holds.
+        (None, None)
+            if joined_with_leftover(
+                function,
+                values,
+                explicit && function.explicit_entry_returns,
+            ) =>
+        {
+            let integer = |(loc, _): &(RetLoc, ValueId)| matches!(loc, RetLoc::Integer(_));
+            values.iter().copied().find(integer)
+        }
         (None, None) if explicit => left_integer(function, values, function.explicit_entry_returns),
         (None, float) => float,
         (integer, None) => integer,
     }
+}
+
+/// Whether the value of a floating-point result register at a return is one
+/// that the function put there, or on every path what a call or an unmodeled
+/// instruction left. `None` where paths differ.
+///
+/// What a call left there is the function's own as well where the integer result
+/// register holds what other, later calls left: a call writes both registers,
+/// so the function kept the value meanwhile and put it back (`vmov d0, d8`).
+pub(super) fn set_by_function(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    value: ValueId,
+) -> Option<bool> {
+    let last = values
+        .iter()
+        .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))
+        .and_then(|&(_, value)| calls_behind(function, value));
+    let kept = |cause: Option<InsnIx>| match (&last, cause) {
+        (Some(last), Some(cause)) => !last.contains(&cause),
+        _ => false,
+    };
+    let mut set = None;
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[ValueId; 16]> = smallvec::smallvec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return None;
+        }
+        seen.push(id);
+        let here = match &function.value(id).op {
+            Op::Phi { inputs, .. } => {
+                work.extend(inputs.iter().map(|&(_, input)| input));
+                continue;
+            }
+            Op::Unknown { cause, .. } => kept(Some(*cause)),
+            Op::CallResult { call, .. } => kept(call_instruction(function, *call)),
+            _ => true,
+        };
+        if set.is_some_and(|set| set != here) {
+            return None;
+        }
+        set = Some(here);
+    }
+    set
+}
+
+/// The instruction of a call.
+fn call_instruction(function: &Function, call: ValueId) -> Option<InsnIx> {
+    match function.origins.members(function.value(call).origin) {
+        &[instruction] => Some(instruction),
+        _ => None,
+    }
+}
+
+/// The calls whose results `value` is, on every path. `None` where it is
+/// something else on some path.
+fn calls_behind(function: &Function, value: ValueId) -> Option<smallvec::SmallVec<[InsnIx; 4]>> {
+    let mut calls = smallvec::SmallVec::new();
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[ValueId; 16]> = smallvec::smallvec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return None;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::CallResult { call, .. } => calls.push(call_instruction(function, *call)?),
+            Op::Result { of, .. } => match &function.value(*of).op {
+                Op::CallResult { call, .. } => calls.push(call_instruction(function, *call)?),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(calls)
+}
+
+/// Whether a return holds a value of the function that one path does not set:
+/// there the register has only what a callee without a result left. The text
+/// shows the value, and names what is there on the other path. `entry` as for
+/// [`left_integer`].
+pub(super) fn joined_with_leftover(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    entry: bool,
+) -> bool {
+    super::void_callees::left_at_return(function, values, entry).is_some_and(|left| left.joined)
 }
 
 /// The integer return register of a return and the value it holds, where
@@ -592,7 +729,9 @@ fn returned_under(
 /// that leaves the register as it is. Under either, what a callee
 /// declared without a result left in the register
 /// (`Function::void_leftovers`) is not stated, alone or joined: the callee
-/// set no result, so the path returns none either.
+/// set no result, so the path returns none either. Only what
+/// `void_callees::forget` took out is stated in a join, because the text names
+/// it there.
 pub(super) fn left_integer(
     function: &Function,
     values: &[(RetLoc, ValueId)],
@@ -605,6 +744,9 @@ pub(super) fn left_integer(
     let RetLoc::Integer(var) = loc else {
         return None;
     };
+    if joined_with_leftover(function, values, entry) {
+        return Some((loc, value));
+    }
     let unset = reaches(function, value, |op| match *op {
         Op::LiveIn(same) => !entry && same == var,
         Op::Unknown { var: same, cause } => same == var && function.void_leftovers.contains(&cause),
@@ -683,18 +825,22 @@ pub fn pair_returned(
 /// pair-results layer (`pair_results::settle`) left no issue of a second
 /// register that may or may not hold a result.
 pub fn pair_proven(function: &Function) -> bool {
-    !function.issues.iter().any(|issue| {
-        matches!(
-            issue.kind,
-            IssueKind::SecondResultInX1 | IssueKind::SecondResultInRdx
-        )
-    })
+    !function
+        .issues
+        .iter()
+        .any(|issue| super::pair_results::is_second_result(issue.kind))
 }
 
-/// The halves a return statement prints as `zw_pair(low, high)`: a
-/// [`pair_returned`] pair the evidence proves.
+/// The low and the high half a return statement prints, as `zw_pair(low, high)`
+/// or, for 32-bit registers, joined with a shift: a [`pair_returned`] pair the
+/// evidence proves.
 pub fn shown_pair(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(ValueId, ValueId)> {
-    pair_returned(function, values).filter(|_| pair_proven(function))
+    let (first, second) = pair_returned(function, values).filter(|_| pair_proven(function))?;
+    Some(if function.pair_high_first {
+        (second, first)
+    } else {
+        (first, second)
+    })
 }
 
 /// The second register's value and name at a return whose pair is not
@@ -715,12 +861,18 @@ pub fn unproven_second(
     Some((high, register))
 }
 
-/// Whether some return of the function prints a pair ([`shown_pair`]):
-/// the function is declared `uint128_t`.
-pub fn returns_pair(function: &Function) -> bool {
-    function.blocks.iter().any(|block| {
-        matches!(&block.term, Terminator::Return { values, .. }
-            if shown_pair(function, values).is_some())
+/// The type a function is declared with where some return prints a pair
+/// ([`shown_pair`]): two halves of 64 bits, or of 32 in 32-bit code.
+pub fn returned_pair_type(function: &Function) -> Option<&'static str> {
+    function.blocks.iter().find_map(|block| {
+        let Terminator::Return { values, .. } = &block.term else {
+            return None;
+        };
+        let (low, _) = shown_pair(function, values)?;
+        Some(match function.value(low).bits {
+            32 => "uint64_t",
+            _ => "uint128_t",
+        })
     })
 }
 
@@ -732,14 +884,103 @@ pub fn float_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Opti
     }
 }
 
-/// The lane of the XMM0 value a return statement shows.
+/// Whether a return statement shows what a call left in the integer return
+/// register, on every path that leads there.
+pub fn call_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    calls_returned(function, values).is_some()
+}
+
+/// Whether a return shows what a call left in the floating-point return
+/// register (`Function::float_tail`) where the function itself put the value
+/// back into that register: one value stands for both registers there.
+pub fn put_back_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    let of = |vector: bool| {
+        values.iter().find_map(|&(loc, value)| match loc {
+            RetLoc::Vector(_) if vector => Some(value),
+            RetLoc::Integer(_) if !vector => Some(value),
+            _ => None,
+        })
+    };
+    function.float_tail.is_some()
+        && of(true).is_some()
+        && of(true) == of(false)
+        && call_returned(function, values)
+}
+
+/// The calls whose results such a return statement shows.
+pub fn calls_returned(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<smallvec::SmallVec<[ValueId; 4]>> {
+    let Some((RetLoc::Integer(_), value)) = returned_at(function, values) else {
+        return None;
+    };
+    if pair_returned(function, values).is_some() {
+        return None;
+    }
+    let mut calls = smallvec::SmallVec::new();
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::CallResult { call, .. } => calls.push(*call),
+            Op::Result { of, .. } => match &function.value(*of).op {
+                Op::CallResult { call, .. } => calls.push(*call),
+                _ => return None,
+            },
+            Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            _ => return None,
+        }
+    }
+    Some(calls)
+}
+
+/// The result of a call in the floating-point return register that `shown`,
+/// the value a return shows from it, is: the register as a whole, or its low
+/// part.
+pub fn handed_float(function: &Function, shown: ValueId) -> Option<ValueId> {
+    let mut value = shown;
+    for _ in 0..3 {
+        match function.value(value).op {
+            Op::CallResult {
+                loc: RetLoc::Live(_),
+                ..
+            } => return Some(value),
+            Op::Ext { signed: false, v } | Op::Extract { lo: 0, v } => value = v,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The lane of the XMM0 value a return statement shows, or of the result of
+/// the call it shows (`Function::float_tail`).
 pub fn float_returned_lane(
     function: &Function,
     values: &[(RetLoc, ValueId)],
 ) -> Option<super::calls::FloatLane> {
+    if function.float_tail.is_some() && call_returned(function, values) {
+        return function.float_tail;
+    }
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var) => vector_lane(function, var, value).map(|(_, lane)| lane),
+        // The register as the function received it, put back behind a call,
+        // and one that shows no width have that of the other results. A
+        // constant does not tell the width it was written in.
+        RetLoc::Vector(var) => {
+            let lane = vector_lane(function, var, value).map(|(_, lane)| lane);
+            let shows = lane.filter(|&lane| lane != super::calls::FloatLane::Register);
+            let written = function
+                .float_width
+                .filter(|_| lane.is_some() && matches!(function.value(value).op, Op::Const(_)));
+            shows.or(written).or(function.float_tail).or(lane)
+        }
         _ => None,
     })
 }
@@ -753,7 +994,7 @@ fn vector_lane(
     value: ValueId,
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     if function.var_is(var, "arm_d0") {
-        arm32_d0_lane(function, value, 0)
+        arm32_d0_lane(function, var, value, 0)
     } else {
         super::calls::float_lane(function, value)
     }
@@ -764,8 +1005,13 @@ fn vector_lane(
 /// alone, the double-precision D0 where it wrote the whole register; at a
 /// join, the lane every path agrees on, shown as the joined register.
 /// Nothing where the last write was of S1 alone, or the paths disagree.
+/// What another argument register held at entry is a value the function
+/// moved to D0 (`Function::late_float_results`); D0's own entry value is
+/// none, but where another return tells that D0 has the result
+/// (`Function::result_in_d0`).
 fn arm32_d0_lane(
     function: &Function,
+    var: VarId,
     value: ValueId,
     depth: u8,
 ) -> Option<(ValueId, super::calls::FloatLane)> {
@@ -777,14 +1023,24 @@ fn arm32_d0_lane(
         Op::Insert { lo: 0, v, .. } if function.value(*v).bits == 32 => {
             Some((*v, FloatLane::Float))
         }
-        Op::Insert { .. } | Op::LiveIn(_) | Op::Unknown { .. } => None,
+        Op::LiveIn(source) if function.late_float_results && *source != var => {
+            Some((value, FloatLane::Double))
+        }
+        Op::LiveIn(_) if function.result_in_d0.is_some() => Some((value, function.result_in_d0?)),
+        // What a call left there is the call's to show, named or not
+        // (`arm32_float_results::name_results`).
+        Op::Insert { .. } | Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. } => None,
+        Op::Phi { .. } if function.joined_lanes => {
+            let own = |value| arm32_d0_lane(function, var, value, depth).map(|(_, lane)| lane);
+            super::float_lanes::joined_d0_lane(function, value, own).map(|lane| (value, lane))
+        }
         Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
             let mut lane = None;
             for &(_, input) in inputs.iter() {
                 if input == value {
                     continue;
                 }
-                let (_, here) = arm32_d0_lane(function, input, depth + 1)?;
+                let (_, here) = arm32_d0_lane(function, var, input, depth + 1)?;
                 if lane.is_some_and(|lane| lane != here) {
                     return None;
                 }
@@ -824,22 +1080,30 @@ pub(crate) fn writes_memory(function: &Function, id: ValueId) -> bool {
     match &function.value(id).op {
         Op::Store { .. } | Op::Call(_) | Op::Aarch64DitWrite { .. } => true,
         Op::OpaqueEffect { memory, .. } => *memory,
-        Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
-            Some(IntrinsicDef::Effect {
-                writes,
-                side_effect,
-                ..
-            }) => {
-                *side_effect
-                    || writes.iter().any(|&var| {
-                        function
-                            .vars
-                            .get(usize::from(var))
-                            .is_some_and(|var| var.class == Class::Mem)
-                    })
-            }
-            _ => false,
-        },
+        Op::Intrinsic { name, .. } => intrinsic_writes_memory(function, *name),
+        _ => false,
+    }
+}
+
+/// [`writes_memory`] for an intrinsic. Apart, so that the test of the other
+/// operations stays short.
+#[inline(never)]
+fn intrinsic_writes_memory(function: &Function, name: IntrinsicId) -> bool {
+    match function.intrinsics.get(name as usize) {
+        Some(IntrinsicDef::Effect {
+            writes,
+            side_effect,
+            ..
+        }) => {
+            *side_effect
+                || writes.iter().any(|&var| {
+                    function
+                        .vars
+                        .get(usize::from(var))
+                        .is_some_and(|var| var.class == Class::Mem)
+                })
+        }
+        Some(IntrinsicDef::Fence { fence }) => fence.holds_reads(),
         _ => false,
     }
 }
@@ -1204,6 +1468,8 @@ struct Plan {
     binds: IdMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
     hidden_pushes: Vec<String>,
+    room_pushes: usize,
+    entry_names: Vec<VarId>,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -1279,6 +1545,9 @@ pub struct FrameSaves {
     /// The values recovered calls take as stack arguments: a push of one
     /// of them may pass it, and is no alignment push.
     pub stack_arguments: Vec<ValueId>,
+    /// The instructions of 32-bit x86 code that push EAX, ECX or EDX, with
+    /// the register (`i386_pushes::pushes`).
+    pub volatile_pushes: Vec<(InsnIx, &'static str)>,
 }
 
 /// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
@@ -1313,7 +1582,8 @@ fn hide_saves(
     let frame = Frame::new(function, sp);
     // Slots something printed loads from, including a callee's own reads
     // when mixed System V arguments left a stack argument unplaced.
-    let mut pushes = saves.filter(|saves| !saves.pushes.is_empty());
+    let mut pushes =
+        saves.filter(|saves| !saves.pushes.is_empty() || !function.made_room.is_empty());
     let mut read: Vec<(i64, i64)> = Vec::new();
     for (slot, value) in function.values.iter().enumerate() {
         if marked[slot]
@@ -1348,11 +1618,16 @@ fn hide_saves(
     }
     let mut hidden = Vec::new();
     let mut pushed = Vec::new();
+    let mut halves: Vec<ValueId> = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };
+            // An access that orders the others is more than a save.
+            if function.memory_order(id).is_some() {
+                continue;
+            }
             // A big-endian store writes the swapped register value; the
             // swap is then part of the save.
             let stored = v;
@@ -1363,6 +1638,26 @@ fn hide_saves(
                 Some(inner) => (inner, Some(stored)),
                 None => (v, None),
             };
+            // A save of D8 to D15 in ARM code stores a part of the register
+            // of the IR, in its place in the eight bytes of the slot.
+            if let Some((var, byte)) = function.saved_half(convention, v)
+                && let Some(offset) =
+                    entry_stack_offset(function, addr, sp).map(|offset| offset.saturating_sub(byte))
+                && offset <= -8
+                && !frame.escapes(offset)
+                && !read.iter().any(|&(start, bytes)| {
+                    start < offset + 8 && offset < start.saturating_add(bytes)
+                })
+                && !is_stack_argument(calls, v)
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                halves.push(v);
+                let register = function.var_name(var);
+                if !hidden.contains(&register) {
+                    hidden.push(register);
+                }
+                continue;
+            }
             // The word an APCS frame push stores for the PC (`arm32_apcs_ir`)
             // is part of the frame as the saves are, with a value the
             // function does not know.
@@ -1472,10 +1767,12 @@ fn hide_saves(
             }
             // The floats-and-saves layer: an alignment push of a register
             // the convention does not preserve, whose slot nothing printed
-            // reads.
+            // reads. The 0.2.5 outputs know such a push outside the entry
+            // block too (`made_room`).
             if let Some(saves) = pushes
                 && let Some(register) =
                     super::float_calls::alignment_push(function, id, convention, &saves.pushes)
+                        .or_else(|| function.makes_room(id).then(|| root.clone()))
                 && !frame.escapes(offset)
                 && !read
                     .iter()
@@ -1524,7 +1821,40 @@ fn hide_saves(
             }
         }
     }
+    // Two saves on two paths store one value, which the text would name for
+    // them: where nothing else prints it, it needs no statement either.
+    if !halves.is_empty() {
+        let mut operands = Vec::new();
+        for (number, block) in function.blocks.iter().enumerate() {
+            for &id in block.phis.iter().chain(&block.body) {
+                if marked[id as usize] && kind[id as usize] != Kind::HiddenSave {
+                    match &function.value(id).op {
+                        Op::Phi { inputs, .. } => {
+                            operands.clear();
+                            operands.extend(inputs.iter().map(|&(_, input)| input));
+                        }
+                        _ => printed_operands(function, calls, id, &mut operands),
+                    }
+                    halves.retain(|half| !operands.contains(half));
+                }
+            }
+            terminator_operands(function, calls, number as u32, &mut operands);
+            halves.retain(|half| !operands.contains(half));
+        }
+        for half in halves {
+            kind[half as usize] = Kind::Skip;
+        }
+    }
     (hidden, pushed)
+}
+
+/// Whether a call takes `value` as an argument on the stack.
+fn is_stack_argument(calls: &CallTable, value: ValueId) -> bool {
+    calls.calls.iter().any(|call| {
+        call.args.iter().any(|arg| {
+            arg.value == value && matches!(arg.place, super::calls::ArgPlace::Stack { .. })
+        })
+    })
 }
 
 /// Whether the function loads the 16 bytes at entry offset `offset` back
@@ -1577,6 +1907,9 @@ fn plan(
             work.push(id);
         }
     };
+    if function.device_memory {
+        function.mark_device_roots(&mut marked, &mut work);
+    }
     for (number, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             budget.spend(1)?;
@@ -1684,6 +2017,8 @@ fn plan(
                 Op::Intrinsic { .. } if value.class == Class::Tuple => Kind::Effect,
                 Op::CallResult { .. } | Op::Result { .. } => Kind::Bound,
                 _ if is_trivial(function, id) => Kind::Trivial,
+                // One read of a device is one statement, in its place.
+                Op::Load { .. } if function.device_load(id) => Kind::Var,
                 _ if uses[slot] == 1 && use_block[slot] == positions.block[slot] => Kind::Fold,
                 _ => Kind::Var,
             };
@@ -1733,6 +2068,13 @@ fn plan(
         lane_loads,
         saves,
     );
+    let room = saves.map_or_else(Default::default, |saves| {
+        let pushes = &saves.volatile_pushes;
+        super::i386_pushes::find(function, calls, convention, pushes, &marked)
+    });
+    for &id in &room.unread {
+        kind[id as usize] = Kind::HiddenSave;
+    }
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -1751,6 +2093,8 @@ fn plan(
         binds,
         hidden_saves,
         hidden_pushes,
+        room_pushes: room.unread.len(),
+        entry_names: room.shown,
     })
 }
 
@@ -1885,7 +2229,7 @@ fn coalesce(
     let mut defs = SparseRows::new(total);
     let mut exit_uses = BitMatrix::new(blocks, total);
     // Last position in each block at which a candidate is read.
-    let mut last_use: HashMap<(u32, u32), i64> = HashMap::new();
+    let mut last_use: InputMap<(u32, u32), i64> = InputMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut SparseRows| {
             let candidate = number[operand as usize];
@@ -2360,8 +2704,9 @@ struct Builder<'a> {
 }
 
 /// Whether a pending tree must be written out before `store` runs: it
-/// reads memory that the store may write. Any other memory write than a
-/// plain store is passed as `None` and writes everything.
+/// reads memory that the store may write, or must be read before it by the
+/// order it keeps (a fence is passed as `store` too). Any other memory write
+/// than a store is passed as `None` and writes everything.
 fn clobbered(
     aliasing: &super::condense_alias::Aliasing,
     function: &Function,
@@ -2418,6 +2763,32 @@ impl Builder<'_> {
                 self.pending.push(entry);
             }
         }
+    }
+
+    /// Before the load `id` where devices are mapped: write out the pending
+    /// trees with a load that must not be read after it. That is a load
+    /// that may reach a device, before one that does or before another of
+    /// the same address.
+    #[cold]
+    #[inline(never)]
+    fn flush_unordered(&mut self, id: ValueId, out: &mut Vec<Node>) {
+        let function = self.function;
+        if !function.maybe_device_load(id) {
+            return;
+        }
+        let device = function.device_load(id);
+        let address = |id: ValueId| match function.value(id).op {
+            Op::Load { addr, .. } => Some(addr),
+            _ => None,
+        };
+        self.flush_where(
+            |entry| {
+                entry.loads.iter().any(|&load| {
+                    function.maybe_device_load(load) && (device || address(load) == address(id))
+                })
+            },
+            out,
+        );
     }
 
     fn flush_all(&mut self, out: &mut Vec<Node>) {
@@ -2526,6 +2897,9 @@ impl Builder<'_> {
             };
             if self.reads_memory(id) {
                 reads.loads.push(id);
+                if self.function.device_memory {
+                    self.flush_unordered(id, out);
+                }
             }
             let consumed = self.consume_all(&operands, &mut reads, out);
             self.scratch = operands;
@@ -2560,8 +2934,11 @@ impl Builder<'_> {
                         .filter(|&var| var != NONE && self.plan.vars[var as usize].web)
                         .collect();
                     let writes = writes_memory(function, id);
-                    // A plain store passes the folded loads of other bytes.
-                    let store = matches!(function.value(id).op, Op::Store { .. }).then_some(id);
+                    // A plain store passes the folded loads of other bytes,
+                    // a fence those of slots only this function can reach.
+                    let store = (matches!(function.value(id).op, Op::Store { .. })
+                        || (writes && function.fence(id).is_some()))
+                    .then_some(id);
                     let aliasing = self.aliasing;
                     self.flush_where(
                         |entry| {
@@ -5804,6 +6181,8 @@ fn build_inner(
         label_used,
         hidden_saves: builder.plan.hidden_saves,
         hidden_pushes: builder.plan.hidden_pushes,
+        room_pushes: builder.plan.room_pushes,
+        entry_names: builder.plan.entry_names,
         stats,
         source_returns,
     })

@@ -2325,6 +2325,48 @@ pub fn slb2_seeds() -> Vec<Seed> {
 }
 
 // ---------------------------------------------------------------------------
+// Game Boy Advance cartridge image (header, then ARM and Thumb code)
+// ---------------------------------------------------------------------------
+
+pub fn gba() -> Vec<u8> {
+    let mut bytes = vec![0_u8; 0x400];
+    // B 0x080000c0; the logo is left blank.
+    le32(&mut bytes, 0, 0xea00_002e);
+    put(&mut bytes, 0xa0, b"HOSTILE");
+    put(&mut bytes, 0xac, b"ZWHEZW");
+    bytes[0xb2] = 0x96;
+    bytes[0xbd] = bytes[0xa0..0xbd]
+        .iter()
+        .fold(0_u8, |sum, byte| sum.wrapping_sub(*byte))
+        .wrapping_sub(0x19);
+    // ADR R0, thumb + 1; BX R0.
+    le32(&mut bytes, 0xc0, 0xe28f_0001);
+    le32(&mut bytes, 0xc4, 0xe12f_ff10);
+    // PUSH {LR}; CMP R0, #1; BHI; LSLS R0, #2; LDR R1, =table; ADDS R0, R1;
+    // LDR R0, [R0]; MOV PC, R0; the pool; the table; its two rows.
+    for (index, half) in [
+        0xb500_u16, 0x2801, 0xd80d, 0x0080, 0x4902, 0x1840, 0x6800, 0x4687, 0, 0, 0x00e0, 0x0800,
+        0x00e9, 0x0800, 0x00ed, 0x0800, 0xdf06, 0xbd00, 0xdf08, 0xbd00,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        le16(&mut bytes, 0xc8 + index * 2, half);
+    }
+    put(&mut bytes, 0x200, b"FLASH1M_V102");
+    bytes
+}
+
+pub fn gba_seeds() -> Vec<Seed> {
+    vec![
+        Seed::new("gba", gba())
+            .words(0..4, 4, false)
+            .words(0xc0..0xf0, 2, false)
+            .cuts(&[4, 0xa0, 0xbd, 0xc0, 0xc4, 0xca, 0xe0, 0xe4, 0x208]),
+    ]
+}
+
+// ---------------------------------------------------------------------------
 // DEX (Android dex-format: header, id tables, class data, code items)
 // ---------------------------------------------------------------------------
 

@@ -708,7 +708,7 @@ pub(crate) fn plan(ir: &FunctionIr, cpu: Cpu, abi: Abi) -> Plan {
     plan
 }
 
-fn add_issue(function: &mut Function, kind: IssueKind, address: u64) {
+pub(super) fn add_issue(function: &mut Function, kind: IssueKind, address: u64) {
     let issue = Issue {
         kind,
         address: Some(address),

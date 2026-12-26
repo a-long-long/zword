@@ -69,8 +69,9 @@ fn bl(pc: u64, target: u64) -> u32 {
     0x9400_0000 | ((((target as i64 - pc as i64) / 4) as u32) & 0x03ff_ffff)
 }
 const RET: u32 = 0xd65f_03c0;
-/// `orr x16, x0, x1`: reads the receiver and the selector.
-const READ_X0_X1: u32 = 0xaa01_0010;
+/// `orr x0, x0, x1`: reads the receiver and the selector and leaves another
+/// value, as a method does whose result nothing is known of.
+const READ_X0_X1: u32 = 0xaa01_0000;
 
 /// The Objective-C metadata shared by both architectures.
 fn metadata(m: &mut MachO) {
@@ -217,7 +218,9 @@ fn arm64() -> Vec<u8> {
         m.u32(a(entry), READ_X0_X1);
         m.u32(a(entry + 4), RET);
     }
-    m.u32(a(ALLOC), mov(16, 0));
+    // add x0, x0, #16: reads the class and leaves another value, as the
+    // allocator does.
+    m.u32(a(ALLOC), 0x9100_4000);
     m.u32(a(ALLOC + 4), RET);
     // -[Foo run]
     let mut pc = a(IMP_RUN);

@@ -1,0 +1,102 @@
+==== 0x2000000 complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r14 not shown; the result is what the function called last left in arm_r0: nothing shows that it is for the caller
+uint32_t sub_2000000() {
+    uint32_t v4, v5;
+    uint32_t v1 = 0;
+    uint32_t v2 = 0x200003c;
+    uint32_t v3 = 4;
+    while (true) {
+        v4 = *(uint32_t*)v2;
+        v2 = v2 + 4;
+        v1 = v1 + v4;
+        v5 = v3 - 1;
+        if (v3 == 1) break;
+        v3 = v5;
+    }
+    return sub_2000034(v1, /*?*/ v5, v2, v4) /* arguments inferred */;
+}
+==== 0x2000034 complete
+uint32_t sub_2000034(uint32_t arm_r0) {
+    return arm_r0 & 0xffffff;
+}
+==== 0x8000000 partial
+void sub_8000000() {
+    __gba_swi_cpu_fast_set_0xc(arm_r0=0x80001fc, arm_r1=0x2000000, arm_r2=0x18);
+    __jump_unrecovered(0x80000ec);
+}
+==== 0x80000c0 partial
+void sub_80000c0() {
+    __gba_swi_cpu_fast_set_0xc(arm_r0=0x80001fc, arm_r1=0x2000000, arm_r2=0x18);
+    __jump_unrecovered(0x80000ec);
+}
+==== 0x80000ec complete
+// assumes: aapcs32 at 4 calls with inferred arguments
+void sub_80000ec(uint32_t arm_r0, uint32_t arm_r1) {
+    *(uint16_t*)&REG_DISPCNT /* 0x4000000 */ = 0x80;
+    uint32_t v1 = 0x80;
+    uint32_t v2 = arm_r1;
+    while (true) {
+        uint32_t v3 = sub_800011c(sub_800010c(v1, v2) /* arguments inferred */) /* arguments inferred */;
+        sub_8000162(sub_8000180(v3) /* arguments inferred */) /* arguments inferred */;
+        __gba_swi_vblank_intr_wait_0x5__arm_r0__arm_r1(&v1, &v2);
+    }
+}
+==== 0x800010c complete
+uint32_t sub_800010c() {
+    return (((*(uint16_t*)&REG_KEYINPUT /* 0x4000130 */) ^ 0xffffffff) << 0x16) >> 0x16;
+}
+==== 0x800011c complete
+// assumes: saves of arm_r4, arm_r14 not shown
+uint32_t sub_800011c(uint32_t arm_r0) {
+    uint32_t v1;
+    switch (arm_r0) {
+    case 0: case 4:
+        return 0xb;
+    case 1:
+        return 0x16;
+    case 2:
+        v1 = __gba_swi_div_0x6__arm_r0(arm_r0=0x64, arm_r1=7);
+        return v1;
+    case 3:
+        v1 = __gba_swi_sqrt_0x8__arm_r0(arm_r0=0x51);
+        return v1;
+    default:
+        return 0;
+    }
+}
+==== 0x8000162 complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r5, arm_r14 not shown
+void sub_8000162() {
+    uint32_t v1 = 0x80001d0;
+    uint32_t v2 = 3;
+    while (true) {
+        uint32_t v3 = *(uint32_t*)v1;
+        v1 = v1 + 4;
+        ((uint32_t (*)())v3)(v2) /* arguments inferred */;
+        if (v2 == 1) break;
+        v2 = v2 - 1;
+    }
+}
+==== 0x8000180 complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r14 not shown; the result is what the function called last left in arm_r0: nothing shows that it is for the caller
+uint32_t sub_8000180(/*?*/ uint32_t arm_r0, /*?*/ uint32_t arm_r1) {
+    return sub_2000000(/*?*/ arm_r0, /*?*/ arm_r1) /* arguments inferred */;
+}
+==== 0x8000194 partial
+void sub_8000194() {
+    __unknown_continuation(); /* opaque memory: ARM32 control or predication effect is unsupported */
+}
+==== 0x80001a4 complete
+// assumes: saves of arm_r4, arm_r14 not shown
+uint32_t sub_80001a4(uint32_t arm_r0) {
+    return __gba_swi_div_0x6__arm_r0(arm_r0=arm_r0, arm_r1=3) + arm_r0;
+}
+==== 0x80001c0 complete
+// assumes: the result is a value that the code itself reads and left in arm_r0: nothing shows that it is for the caller
+uint32_t sub_80001c0(uint32_t arm_r0) {
+    extern uint8_t g_e000000;
+    uint8_t v1 = g_e000000;
+    uint32_t v2 = arm_r0 + v1;
+    g_e000000 = v2;
+    return v2;
+}

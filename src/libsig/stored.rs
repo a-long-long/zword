@@ -223,7 +223,7 @@ fn publish(root: &Path, directory: &Path, target: &Path, bytes: &[u8]) -> Result
         let _ = fs::remove_file(&staged);
         return Err(error).context("staging a library signature file");
     }
-    let linked = fs::hard_link(&staged, target);
+    let linked = crate::store::publish_new(&staged, target);
     let _ = fs::remove_file(&staged);
     match linked {
         Ok(()) => {

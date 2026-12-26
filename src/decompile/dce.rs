@@ -27,6 +27,22 @@ pub struct Outcome {
 /// Remove what nothing observable depends on. `records` describes the
 /// instructions before simplification.
 pub fn run(function: &mut Function, records: &Records) -> Outcome {
+    if function.device_memory {
+        return run_with_devices(function, records);
+    }
+    remove::<false>(function, records)
+}
+
+#[cold]
+#[inline(never)]
+fn run_with_devices(function: &mut Function, records: &Records) -> Outcome {
+    remove::<true>(function, records)
+}
+
+/// `DEVICES`: loads may reach a device, and those are kept. Compiled apart,
+/// because the call that marks them costs this pass, which every function
+/// runs several times, its registers.
+fn remove<const DEVICES: bool>(function: &mut Function, records: &Records) -> Outcome {
     let count = function.values.len();
     let mut live = vec![false; count];
     let mut pending: Vec<ValueId> = Vec::new();
@@ -46,6 +62,9 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
         block
             .term
             .for_each_operand(|operand| mark(operand, &mut live, &mut pending));
+    }
+    if DEVICES {
+        function.mark_device_roots(&mut live, &mut pending);
     }
     while let Some(id) = pending.pop() {
         function.values[id as usize]

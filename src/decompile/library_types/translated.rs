@@ -234,13 +234,14 @@ pub(in crate::decompile) fn parameters(
         let Some(strings) = calls::printf_string_arguments(row.symbol(), text) else {
             continue;
         };
-        if strings.len() + fixed > call.args.len()
+        let others = || call.args[fixed..].iter().filter(|arg| arg.float.is_none());
+        if strings.len() > others().count()
             || !strings.contains(&true)
             || !only_use(function, table, format.value)
         {
             continue;
         }
-        for (is_string, arg) in strings.into_iter().zip(&call.args[fixed..]) {
+        for (is_string, arg) in strings.into_iter().zip(others()) {
             let value = function.value(arg.value);
             if is_string
                 && value.bits == 64

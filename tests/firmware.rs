@@ -13,6 +13,10 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 const BASE: u64 = 0x1_8000_0000;
 
 fn scratch(name: &str) -> PathBuf {
@@ -25,7 +29,7 @@ fn scratch(name: &str) -> PathBuf {
 fn zword(args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -346,7 +350,7 @@ fn cortex_m_flash() -> [u8; 0x54] {
 fn zword_fails(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let text = format!(
         "{}{}",

@@ -14,11 +14,22 @@
 //! definitions are merged by content and named definitions deduplicated
 //! across units.
 
+use crate::elf_rel::dwarf::{Place, Places, Relocated};
 use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
-    MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    MAX_NAME_BYTES, MAX_TYPE_DEPTH, NOT_PASSED, Passed, Signature, Ty, TypeDef, Variable,
 };
-use std::collections::HashMap;
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+
+/// The function symbols of the file whose DWARF is read.
+pub trait FunctionSymbols: std::fmt::Debug {
+    /// Whether a function symbol of exactly this name is at `address`.
+    fn has(&self, address: u64, name: &str) -> bool;
+}
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
 /// by the caller. Absent = None.
@@ -32,8 +43,16 @@ pub struct Sections<'a> {
     pub addr: Option<&'a [u8]>,
     pub ranges: Option<&'a [u8]>,
     pub rnglists: Option<&'a [u8]>,
+    /// Location lists of DWARF 2 to 4, and of DWARF 5.
+    pub loc: Option<&'a [u8]>,
+    pub loclists: Option<&'a [u8]>,
     /// DWARF 4 `.debug_types`.
     pub types: Option<&'a [u8]>,
+    /// For a relocatable object: what relocating these sections did to them.
+    pub relocated: Option<&'a Relocated>,
+    /// The symbols, to find the entry of a function with code in several
+    /// places.
+    pub symbols: Option<&'a dyn FunctionSymbols>,
 }
 
 /// The target architecture, for register names.
@@ -108,6 +127,9 @@ const MAX_NESTING: usize = 256;
 const MAX_ABBREV_ATTRS: usize = 256;
 const MAX_ABBREVS_PER_TABLE: usize = 1 << 20;
 const MAX_RANGES: usize = 4096;
+/// Entries of a location list read to find the one at a function's entry,
+/// which compilers list first.
+const MAX_LOCATIONS: usize = 64;
 const MAX_CHAIN: usize = 8;
 const MAX_DUPLICATE_DEFS: usize = 64;
 const MAX_SIGNATURES: usize = 1 << 22;
@@ -163,11 +185,14 @@ mod tag {
     pub const CONST_TYPE: u16 = 0x26;
     pub const ENUMERATOR: u16 = 0x28;
     pub const SUBPROGRAM: u16 = 0x2e;
+    pub const VARIANT: u16 = 0x19;
+    pub const VARIANT_PART: u16 = 0x33;
     pub const VARIABLE: u16 = 0x34;
     pub const VOLATILE_TYPE: u16 = 0x35;
     pub const RESTRICT_TYPE: u16 = 0x37;
     pub const NAMESPACE: u16 = 0x39;
     pub const UNSPECIFIED_TYPE: u16 = 0x3b;
+    pub const IMPORTED_UNIT: u16 = 0x3d;
     pub const PARTIAL_UNIT: u16 = 0x3c;
     pub const TYPE_UNIT: u16 = 0x41;
     pub const RVALUE_REFERENCE_TYPE: u16 = 0x42;
@@ -187,6 +212,13 @@ mod at {
     pub const LOWER_BOUND: u16 = 0x22;
     pub const UPPER_BOUND: u16 = 0x2f;
     pub const ABSTRACT_ORIGIN: u16 = 0x31;
+    pub const LANGUAGE: u16 = 0x13;
+    pub const PRODUCER: u16 = 0x25;
+    pub const PROTOTYPED: u16 = 0x27;
+    pub const ARTIFICIAL: u16 = 0x34;
+    pub const VIRTUALITY: u16 = 0x4c;
+    pub const DELETED: u16 = 0x8a;
+    pub const DEFAULTED: u16 = 0x8b;
     pub const CALLING_CONVENTION: u16 = 0x36;
     pub const COUNT: u16 = 0x37;
     pub const DATA_MEMBER_LOCATION: u16 = 0x38;
@@ -196,6 +228,7 @@ mod at {
     pub const FRAME_BASE: u16 = 0x40;
     pub const SPECIFICATION: u16 = 0x47;
     pub const TYPE: u16 = 0x49;
+    pub const VARIABLE_PARAMETER: u16 = 0x4b;
     pub const ENTRY_PC: u16 = 0x52;
     pub const RANGES: u16 = 0x55;
     pub const DATA_BIT_OFFSET: u16 = 0x6b;
@@ -204,9 +237,11 @@ mod at {
     pub const STR_OFFSETS_BASE: u16 = 0x72;
     pub const ADDR_BASE: u16 = 0x73;
     pub const RNGLISTS_BASE: u16 = 0x74;
+    pub const LOCLISTS_BASE: u16 = 0x8c;
     pub const DWO_NAME: u16 = 0x76;
     pub const ALIGNMENT: u16 = 0x88;
     pub const MIPS_LINKAGE_NAME: u16 = 0x2007;
+    pub const GNU_VECTOR: u16 = 0x2107;
     pub const GNU_DWO_NAME: u16 = 0x2130;
     pub const GNU_RANGES_BASE: u16 = 0x2132;
     pub const GNU_ADDR_BASE: u16 = 0x2133;
@@ -273,7 +308,16 @@ mod op {
     pub const FBREG: u8 = 0x91;
     pub const BREGX: u8 = 0x92;
     pub const CALL_FRAME_CFA: u8 = 0x9c;
+    pub const IMPLICIT_VALUE: u8 = 0x9e;
+    pub const STACK_VALUE: u8 = 0x9f;
+    pub const IMPLICIT_POINTER: u8 = 0xa0;
     pub const ADDRX: u8 = 0xa1;
+    pub const ENTRY_VALUE: u8 = 0xa3;
+    pub const CONSTX: u8 = 0xa2;
+    pub const GNU_IMPLICIT_POINTER: u8 = 0xf2;
+    pub const GNU_ENTRY_VALUE: u8 = 0xf3;
+    pub const GNU_PARAMETER_REF: u8 = 0xfa;
+    pub const GNU_CONST_INDEX: u8 = 0xfc;
     pub const GNU_ADDR_INDEX: u8 = 0xfb;
 }
 
@@ -439,11 +483,39 @@ struct Unit {
     str_offsets_base: Option<u64>,
     addr_base: Option<u64>,
     rnglists_base: Option<u64>,
-    base_addr: Option<u64>,
+    loclists_base: Option<u64>,
+    language: Language,
+    /// What the unit's range and location lists count from; None when its
+    /// relocation is not resolved.
+    base: Option<Stated>,
     type_die: Option<u64>,
     signature: Option<u64>,
+    /// The offsets of this unit of a relocatable object have no relocations
+    /// because a tool resolved them ([`Reader::offsets_stand`]).
+    stands: bool,
+    /// The first range of a function need not hold its entry
+    /// ([`Reader::code_range`]).
+    entry_unstated: bool,
     /// The header and root were read; DIEs can be parsed.
     ok: bool,
+}
+
+/// The languages whose classes say how they are passed only by what they
+/// hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Language {
+    /// `members`: a copy constructor or destructor without a mark is the
+    /// programmer's.
+    Cpp {
+        members: bool,
+    },
+    Rust,
+    C,
+    /// Go's own compiler: lists the results of a function among its
+    /// parameters, and has a calling convention of its own.
+    Go,
+    /// Another one, or none is stated.
+    Other,
 }
 
 impl Unit {
@@ -565,11 +637,23 @@ impl AbbrevTable {
     }
 }
 
+/// An address-sized number as a section states it.
+#[derive(Debug, Clone, Copy)]
+struct Stated {
+    value: u64,
+    /// It is an address: every one in a linked file, and in a relocatable
+    /// object one that a relocation placed in the layout.
+    placed: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Val<'a> {
     U(u64),
     S(i64),
     Addr(u64),
+    /// An address-sized number of a relocatable object with no relocation:
+    /// no address of its layout.
+    Unplaced(u64),
     AddrX(u64),
     Str(&'a [u8]),
     StrX(u64),
@@ -578,11 +662,14 @@ enum Val<'a> {
     Block(&'a [u8]),
     Flag(bool),
     SecOff(u64),
-    LocX(#[allow(dead_code)] u64),
+    LocX(u64),
     RngX(u64),
     /// A form whose value lives elsewhere (supplementary file) or is not
     /// used (data16).
     Unavailable,
+    /// A relocatable object's value whose relocation was not applied or is
+    /// missing.
+    Unresolved,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -662,9 +749,263 @@ struct Reader<'a> {
     by_sect: [Vec<usize>; 2],
     tables: Vec<AbbrevTable>,
     sigs: HashMap<u64, DieRef>,
+    /// The places of a relocatable object's sections; None for a linked file.
+    places: Option<SectionPlaces<'a>>,
+    /// A name or a type, and an address, that was needed and is not resolved.
+    lost_name: Cell<bool>,
+    lost_address: Cell<bool>,
+    /// An offset other than 0 was read that no relocation wrote.
+    offset_stated: Cell<bool>,
+    /// [`Reader::disturbed`] was met, or a DIE of a relocatable object that
+    /// cannot be read.
+    spoiled: Cell<bool>,
+    /// Functions left out because nothing states their entry.
+    no_entry: Cell<u64>,
+}
+
+/// Attributes whose value may be an offset into a section in a data form,
+/// before DWARF 4: DW_AT_location, DW_AT_stmt_list, DW_AT_string_length,
+/// DW_AT_return_addr, DW_AT_frame_base, DW_AT_macro_info, DW_AT_static_link,
+/// DW_AT_use_location and DW_AT_vtable_elem_location. No section they name
+/// is read. (DW_AT_data_member_location is a constant in every known file.)
+const OFFSET_IN_DATA: [u16; 9] = [0x02, 0x10, 0x19, 0x2a, 0x40, 0x43, 0x48, 0x4a, 0x4d];
+
+/// Whether the attribute `name` in the form `fm` states an offset into a
+/// debug section, and into which: None for one that is not read.
+fn offset_into(u: &Unit, name: u16, fm: u16) -> Option<Option<&'static str>> {
+    match fm {
+        form::STRP => return Some(Some(".debug_str")),
+        form::LINE_STRP => return Some(Some(".debug_line_str")),
+        form::REF_ADDR => return Some(Some(".debug_info")),
+        form::SEC_OFFSET | form::DATA4 | form::DATA8 => {}
+        _ => return None,
+    }
+    Some(Some(match name {
+        at::RANGES if u.version >= 5 => ".debug_rnglists",
+        at::RANGES | at::GNU_RANGES_BASE => ".debug_ranges",
+        at::STR_OFFSETS_BASE => ".debug_str_offsets",
+        at::ADDR_BASE | at::GNU_ADDR_BASE => ".debug_addr",
+        at::RNGLISTS_BASE => ".debug_rnglists",
+        at::LOCATION if u.version >= 5 => ".debug_loclists",
+        at::LOCATION => ".debug_loc",
+        at::LOCLISTS_BASE => ".debug_loclists",
+        _ if fm == form::SEC_OFFSET => return Some(None),
+        _ => return None,
+    }))
+}
+
+/// Whether an address is one of the two that linkers write for code they
+/// left out.
+fn is_no_address(u: &Unit, address: u64) -> bool {
+    let last = match u.addr_size {
+        8.. => u64::MAX,
+        size => (1u64 << (8 * u32::from(size))) - 1,
+    };
+    address == last || address == last.wrapping_sub(1)
+}
+
+/// The base of a unit's table when its relocation is not resolved: every
+/// entry lies outside the section.
+const NO_BASE: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+struct SectionPlaces<'a> {
+    info: Option<&'a Places>,
+    types: Option<&'a Places>,
+    str_offsets: Option<&'a Places>,
+    addr: Option<&'a Places>,
+    ranges: Option<&'a Places>,
+    rnglists: Option<&'a Places>,
+    loc: Option<&'a Places>,
+    loclists: Option<&'a Places>,
 }
 
 impl<'a> Reader<'a> {
+    /// The places of the section a unit lies in.
+    fn unit_places(&self, sect: u8) -> Option<&'a Places> {
+        let places = self.places?;
+        if sect == SECT_INFO {
+            places.info
+        } else {
+            places.types
+        }
+    }
+
+    /// Read an address-sized number. None when its relocation is not
+    /// resolved.
+    fn stated(&self, places: Option<&Places>, r: &mut Rd<'a>, n: usize) -> R<Option<Stated>> {
+        let at = r.pos;
+        let value = r.un(n)?;
+        let Some(places) = places else {
+            return Ok(Some(Stated {
+                value,
+                placed: true,
+            }));
+        };
+        Ok(match places.place(at..r.pos) {
+            Place::Address => Some(Stated {
+                value,
+                placed: true,
+            }),
+            Place::Plain => Some(Stated {
+                value,
+                placed: false,
+            }),
+            Place::Offset(_) | Place::Unresolved => {
+                self.lost_address.set(true);
+                None
+            }
+        })
+    }
+
+    /// The address `base` + `distance`. In a relocatable object one of the
+    /// two is an address and the other is not.
+    fn sum(&self, base: Option<Stated>, distance: Stated) -> Option<u64> {
+        let base = base.filter(|base| self.places.is_none() || base.placed != distance.placed);
+        if base.is_none() {
+            self.lost_address.set(true);
+        }
+        Some(base?.value.wrapping_add(distance.value))
+    }
+
+    /// The address of a value that states one by itself.
+    fn placed(&self, stated: Option<Stated>) -> Option<u64> {
+        match stated {
+            Some(Stated {
+                value,
+                placed: true,
+            }) => Some(value),
+            _ => {
+                self.lost_address.set(true);
+                None
+            }
+        }
+    }
+
+    /// Whether an offset into the debug section `into`, read at `range`, is
+    /// one: exactly what a relocation wrote and into that section, or one of
+    /// a unit whose offsets a tool resolved.
+    fn is_offset(
+        &self,
+        places: &Places,
+        u: &Unit,
+        range: Range<usize>,
+        value: u64,
+        into: Option<&'static str>,
+    ) -> bool {
+        match places.place(range) {
+            Place::Offset(target) => into.is_none() || target == into,
+            Place::Plain => {
+                if value != 0 {
+                    self.offset_stated.set(true);
+                }
+                u.stands
+            }
+            Place::Address | Place::Unresolved => false,
+        }
+    }
+
+    /// A relocation names bytes that hold no address and no offset: neither
+    /// they nor what follows them can be trusted.
+    fn disturbed<T>(&self) -> R<T> {
+        self.spoiled.set(true);
+        self.lost_name.set(true);
+        Err("a relocation names bytes that hold no address and no offset")
+    }
+
+    /// What relocation left of the value `val`, which the attribute `name`
+    /// has in the form `fm` and which was read from `start` on, for a
+    /// relocatable object.
+    fn relocated(
+        &self,
+        places: &Places,
+        u: &Unit,
+        (name, fm): (u16, u16),
+        r: &Rd<'a>,
+        start: usize,
+        val: Val<'a>,
+    ) -> R<Val<'a>> {
+        let end = r.pos;
+        if start == end {
+            // The value stands in the abbreviation.
+            return Ok(val);
+        }
+        let range = start..end;
+        if let Some(into) = offset_into(u, name, fm) {
+            let raw = Rd::new(r.buf, start, r.le).un(end - start)?;
+            let resolved = self.is_offset(places, u, range, raw, into)
+                // A string past the end of its section has no name.
+                && !(matches!(fm, form::STRP | form::LINE_STRP)
+                    && matches!(val, Val::Unavailable));
+            return Ok(if resolved { val } else { Val::Unresolved });
+        }
+        match (fm, val) {
+            // The inner form was checked where it was read.
+            (form::INDIRECT, _) => {
+                let mut inner = Rd::new(r.buf, start, r.le);
+                inner.uleb()?;
+                if places.disturbed(start..inner.pos) {
+                    return self.disturbed();
+                }
+                Ok(val)
+            }
+            (_, Val::Addr(value)) => Ok(match places.place(range) {
+                Place::Address => val,
+                Place::Plain => Val::Unplaced(value),
+                Place::Offset(_) | Place::Unresolved => Val::Unresolved,
+            }),
+            (_, Val::Block(b)) => {
+                let body = end - b.len();
+                let disturbed = places.disturbed(body..end);
+                if places.disturbed(start..body) || disturbed && name == at::DATA_MEMBER_LOCATION {
+                    return self.disturbed();
+                }
+                if b.first() != Some(&op::ADDR) {
+                    // A row over the operation itself: it may have been a
+                    // DW_OP_addr. One behind it states another value, such
+                    // as the offset of a thread-local variable.
+                    return Ok(if disturbed && places.disturbed(body..body + 1) {
+                        Val::Unresolved
+                    } else if disturbed {
+                        Val::Unavailable
+                    } else {
+                        val
+                    });
+                }
+                // Only a lone DW_OP_addr is read as an address.
+                let first = body + 1;
+                let last = (first + u.addr_size as usize).min(end);
+                let address = first < last
+                    && places.place(first..last) == Place::Address
+                    && !places.disturbed(body..first)
+                    && !places.disturbed(last..end);
+                Ok(if address { val } else { Val::Unresolved })
+            }
+            _ if u.version < 4
+                && matches!(fm, form::DATA4 | form::DATA8)
+                && OFFSET_IN_DATA.contains(&name) =>
+            {
+                Ok(match places.place(range) {
+                    Place::Plain | Place::Offset(_) => val,
+                    Place::Address | Place::Unresolved => Val::Unresolved,
+                })
+            }
+            _ if places.disturbed(start..end) => self.disturbed(),
+            _ => Ok(val),
+        }
+    }
+
+    /// Whether the unit `u` has offsets into debug sections that a tool
+    /// resolved without leaving a relocation. The root names several strings,
+    /// and they are not all at offset 0; where relocations are missing for
+    /// another reason, an assembler left zeros. (With `SHT_REL` it left the
+    /// offsets themselves, which are then right.)
+    fn offsets_stand(&self, u: &Unit) -> bool {
+        self.offset_stated.set(false);
+        let u = Unit { stands: true, ..*u };
+        self.parse_die(&u, u.die_start, &mut Vec::new()).is_ok() && self.offset_stated.get()
+    }
+
     fn sect(&self, s: u8) -> &'a [u8] {
         let v = if s == SECT_INFO {
             self.s.info
@@ -692,7 +1033,47 @@ impl<'a> Reader<'a> {
         &self,
         u: &Unit,
         r: &mut Rd<'a>,
-        fm: u16,
+        (name, fm): (u16, u16),
+        implicit: i64,
+        indirect: bool,
+    ) -> R<Val<'a>> {
+        if self.places.is_none() {
+            return self.read_stored(u, r, (name, fm), implicit, indirect);
+        }
+        let start = r.pos;
+        let stored = self.read_stored(u, r, (name, fm), implicit, indirect)?;
+        let Some(places) = self.unit_places(u.sect) else {
+            return Ok(stored);
+        };
+        let val = self.relocated(places, u, (name, fm), r, start, stored)?;
+        if let Val::Unresolved = val {
+            match stored {
+                // An expression counts where it is used.
+                Val::Block(_) | Val::Unresolved => {}
+                Val::Addr(_) => self.lost_address.set(true),
+                _ if matches!(
+                    name,
+                    at::RANGES
+                        | at::ADDR_BASE
+                        | at::RNGLISTS_BASE
+                        | at::GNU_ADDR_BASE
+                        | at::GNU_RANGES_BASE
+                ) =>
+                {
+                    self.lost_address.set(true)
+                }
+                _ => self.lost_name.set(true),
+            }
+        }
+        Ok(val)
+    }
+
+    /// The value of a form as the section holds it.
+    fn read_stored(
+        &self,
+        u: &Unit,
+        r: &mut Rd<'a>,
+        (name, fm): (u16, u16),
         implicit: i64,
         indirect: bool,
     ) -> R<Val<'a>> {
@@ -799,7 +1180,7 @@ impl<'a> Reader<'a> {
                 if f == form::IMPLICIT_CONST {
                     return Err("DW_FORM_implicit_const through DW_FORM_indirect");
                 }
-                return self.read_form(u, r, f, 0, true);
+                return self.read_form(u, r, (name, f), 0, true);
             }
             _ => return Err("unknown attribute form"),
         })
@@ -813,11 +1194,32 @@ impl<'a> Reader<'a> {
         pos: usize,
         out: &mut Vec<Attr<'a>>,
     ) -> R<(Option<(u16, bool)>, usize)> {
+        let read = self.read_die(u, pos, out);
+        if read.is_err() && self.unit_places(u.sect).is_some() {
+            // A relocation may have written what cannot be read, such as a
+            // length, and then what stands before it may lack a parameter.
+            self.spoiled.set(true);
+            self.lost_name.set(true);
+        }
+        read
+    }
+
+    fn read_die(
+        &self,
+        u: &Unit,
+        pos: usize,
+        out: &mut Vec<Attr<'a>>,
+    ) -> R<(Option<(u16, bool)>, usize)> {
         out.clear();
         let sec = self.sect(u.sect);
         let body = sec.get(..u.end).ok_or("unit past the end")?;
         let mut r = Rd::new(body, pos, self.le);
         let code = r.uleb()?;
+        if let Some(places) = self.unit_places(u.sect)
+            && places.disturbed(pos..r.pos)
+        {
+            return self.disturbed();
+        }
         if code == 0 {
             return Ok((None, r.pos));
         }
@@ -829,7 +1231,7 @@ impl<'a> Reader<'a> {
             .get(start..start + ab.len as usize)
             .ok_or("bad abbreviation")?;
         for sp in specs {
-            let val = self.read_form(u, &mut r, sp.form, sp.implicit, false)?;
+            let val = self.read_form(u, &mut r, (sp.name, sp.form), sp.implicit, false)?;
             out.push(Attr {
                 name: sp.name,
                 form: sp.form,
@@ -968,8 +1370,19 @@ impl<'a> Reader<'a> {
                 let os: u64 = if u.dwarf64 { 8 } else { 4 };
                 let base = u.str_offsets_base.unwrap_or(if u.dwarf64 { 16 } else { 8 });
                 let off = base.checked_add(i.checked_mul(os)?)?;
-                let mut r = Rd::new(sec, usize::try_from(off).ok()?, self.le);
+                let at = usize::try_from(off).ok()?;
+                let mut r = Rd::new(sec, at, self.le);
                 let so = r.offset(u.dwarf64).ok()?;
+                let resolved = self
+                    .places
+                    .and_then(|places| places.str_offsets)
+                    .is_none_or(|places| {
+                        self.is_offset(places, u, at..r.pos, so, Some(".debug_str"))
+                    });
+                if !resolved {
+                    self.lost_name.set(true);
+                    return None;
+                }
                 cstr_at(self.s.str, so)
             }
             _ => None,
@@ -981,18 +1394,26 @@ impl<'a> Reader<'a> {
         self.string(u, a.val).map(name_string)
     }
 
-    fn addr_index(&self, u: &Unit, i: u64) -> Option<u64> {
+    /// Entry `i` of the unit's address table.
+    fn addr_stated(&self, u: &Unit, i: u64) -> Option<Stated> {
         let sec = self.s.addr?;
         let base = u.addr_base.unwrap_or(if u.dwarf64 { 16 } else { 8 });
         let off = base.checked_add(i.checked_mul(u.addr_size as u64)?)?;
         let mut r = Rd::new(sec, usize::try_from(off).ok()?, self.le);
-        r.un(u.addr_size as usize).ok()
+        let places = self.places.and_then(|places| places.addr);
+        self.stated(places, &mut r, u.addr_size as usize).ok()?
+    }
+
+    fn addr_index(&self, u: &Unit, i: u64) -> Option<u64> {
+        let stated = self.addr_stated(u, i)?;
+        self.placed(Some(stated))
     }
 
     fn address(&self, u: &Unit, v: Val<'a>) -> Option<u64> {
         match v {
             Val::Addr(a) => Some(a),
             Val::AddrX(i) => self.addr_index(u, i),
+            Val::Unplaced(_) | Val::Unresolved => self.placed(None),
             _ => None,
         }
     }
@@ -1003,7 +1424,9 @@ impl<'a> Reader<'a> {
         if let Some(lo) = find(attrs, at::LOW_PC) {
             let low = self.address(u, lo.val)?;
             let high = find(attrs, at::HIGH_PC).and_then(|h| match h.val {
-                Val::Addr(_) | Val::AddrX(_) => self.address(u, h.val),
+                Val::Addr(_) | Val::AddrX(_) | Val::Unplaced(_) | Val::Unresolved => {
+                    self.address(u, h.val)
+                }
                 Val::U(v) => low.checked_add(v),
                 Val::S(v) => u64::try_from(v).ok().and_then(|v| low.checked_add(v)),
                 _ => None,
@@ -1011,26 +1434,84 @@ impl<'a> Reader<'a> {
             return Some((low, high));
         }
         // Non-contiguous code (GCC's hot/cold split): the entry is
-        // DW_AT_entry_pc when given, else the start of the first range listed
-        // (as GDB takes it: GCC lists the entry range first, and the cold
-        // part usually lies at a lower address).
+        // DW_AT_entry_pc when given, else where the function's symbol is,
+        // else the start of the first range listed (as GDB takes it: GCC
+        // lists the entry range first, and the cold part usually lies at a
+        // lower address). LLVM lists the entry range last, and tools that
+        // move code afterwards list it first: without one of the first two
+        // such a function gets no address.
         let ra = find(attrs, at::RANGES)?;
-        let list = self.ranges(u, ra)?;
-        let mut nonempty = list.into_iter().filter(|(a, b)| b > a);
+        let mut list = self.ranges(u, ra)?;
+        list.retain(|(a, b)| b > a);
         let entry = find(attrs, at::ENTRY_PC).and_then(|e| match e.val {
             Val::Addr(_) | Val::AddrX(_) => self.address(u, e.val),
             _ => None,
         });
-        let first = nonempty.next()?;
-        if let Some(e) = entry {
-            if let Some((_, hi)) = std::iter::once(first)
-                .chain(nonempty)
-                .find(|(a, b)| *a <= e && e < *b)
-            {
-                return Some((e, Some(hi)));
+        let &(low, high) = list.first()?;
+        if let Some(e) = entry
+            && let Some(&(_, hi)) = list.iter().find(|(a, b)| *a <= e && e < *b)
+        {
+            return Some((e, Some(hi)));
+        }
+        if list.len() > 1 {
+            if let Some((low, high)) = self.range_of_symbol(u, attrs, &list) {
+                return Some((low, Some(high)));
+            }
+            if u.entry_unstated {
+                // A copy the linker left out keeps its DIE. GNU ld writes 0
+                // as the address of its parts, lld a number that is none.
+                // The other parts then count from such an address.
+                let left_out = self.places.is_none()
+                    && list
+                        .iter()
+                        .any(|&(low, _)| low == 0 || is_no_address(u, low));
+                if !left_out {
+                    self.no_entry.set(self.no_entry.get() + 1);
+                }
+                return None;
             }
         }
-        Some((first.0, Some(first.1)))
+        Some((low, Some(high)))
+    }
+
+    /// The one range that starts at the symbol of the function. The parts of
+    /// it that are no entry have symbols of other names, such as `name.cold`.
+    fn range_of_symbol(
+        &self,
+        u: &Unit,
+        attrs: &[Attr<'a>],
+        ranges: &[(u64, u64)],
+    ) -> Option<(u64, u64)> {
+        let symbols = self.s.symbols?;
+        let name = self.symbol_name(u, attrs)?;
+        let mut found = ranges.iter().filter(|(low, _)| symbols.has(*low, &name));
+        let range = *found.next()?;
+        found.next().is_none().then_some(range)
+    }
+
+    /// The name of the symbol of a function: its linkage name, or in C its
+    /// name, from its DIE or those it completes.
+    fn symbol_name(&self, u: &Unit, attrs: &[Attr<'a>]) -> Option<String> {
+        let (mut unit, mut attrs) = (*u, attrs.to_vec());
+        let mut plain = None;
+        for _ in 0..MAX_CHAIN {
+            let linkage = self
+                .name(&unit, &attrs, at::LINKAGE_NAME)
+                .or_else(|| self.name(&unit, &attrs, at::MIPS_LINKAGE_NAME));
+            if linkage.is_some() {
+                return linkage;
+            }
+            plain = plain.or_else(|| self.name(&unit, &attrs, at::NAME));
+            let Some((next, die)) = ref_of(&attrs, at::SPECIFICATION)
+                .or_else(|| ref_of(&attrs, at::ABSTRACT_ORIGIN))
+                .and_then(|r| self.resolve_ref(r))
+                .and_then(|d| self.die_at(d))
+            else {
+                break;
+            };
+            (unit, attrs) = (next, die.attrs);
+        }
+        plain
     }
 
     fn ranges(&self, u: &Unit, a: &Attr<'a>) -> Option<Vec<(u64, u64)>> {
@@ -1044,15 +1525,24 @@ impl<'a> Reader<'a> {
                     let os: u64 = if u.dwarf64 { 8 } else { 4 };
                     let at = base.checked_add(i.checked_mul(os)?)?;
                     let mut r = Rd::new(sec, usize::try_from(at).ok()?, self.le);
-                    base.checked_add(r.offset(u.dwarf64).ok()?)?
+                    let first = r.pos;
+                    let offset = r.offset(u.dwarf64).ok()?;
+                    let places = self.places.and_then(|places| places.rnglists);
+                    if places.is_some_and(|places| places.disturbed(first..r.pos)) {
+                        return self.no_ranges();
+                    }
+                    base.checked_add(offset)?
                 }
+                Val::Unresolved => return self.no_ranges(),
                 _ => return None,
             };
             self.rnglist(u, sec, off)
         } else {
             let sec = self.s.ranges?;
+            let places = self.places.and_then(|places| places.ranges);
             let off = match a.val {
                 Val::SecOff(o) | Val::U(o) => o,
+                Val::Unresolved => return self.no_ranges(),
                 _ => return None,
             };
             let mut r = Rd::new(sec, usize::try_from(off).ok()?, self.le);
@@ -1062,34 +1552,57 @@ impl<'a> Reader<'a> {
             } else {
                 (1u64 << (8 * n)) - 1
             };
-            let mut base = u.base_addr.unwrap_or(0);
+            let mut base = u.base;
             let mut out = Vec::new();
             for _ in 0..MAX_RANGES {
-                let a = r.un(n).ok()?;
-                let b = r.un(n).ok()?;
-                if a == 0 && b == 0 {
+                let a = self.stated(places, &mut r, n).ok()??;
+                let b = self.stated(places, &mut r, n).ok()??;
+                if a.value == 0 && b.value == 0 {
                     break;
                 }
-                if a == max {
-                    base = b;
+                if a.value == max {
+                    base = Some(b);
                     continue;
                 }
-                out.push((base.wrapping_add(a), base.wrapping_add(b)));
+                out.push((self.sum(base, a)?, self.sum(base, b)?));
             }
             Some(out)
         }
     }
 
+    /// The range list of a function whose place is not resolved.
+    fn no_ranges(&self) -> Option<Vec<(u64, u64)>> {
+        self.lost_address.set(true);
+        None
+    }
+
     fn rnglist(&self, u: &Unit, sec: &'a [u8], off: u64) -> Option<Vec<(u64, u64)>> {
         let mut r = Rd::new(sec, usize::try_from(off).ok()?, self.le);
         let n = u.addr_size as usize;
-        let mut base = u.base_addr.unwrap_or(0);
+        let places = self.places.and_then(|places| places.rnglists);
+        let mut base = u.base;
         let mut out = Vec::new();
         for _ in 0..MAX_RANGES {
+            let at = r.pos;
             let kind = r.u8().ok()?;
+            if let Some(places) = places {
+                // The kind and the LEB128 numbers of the entry are no place
+                // of a relocation.
+                let mut own = r;
+                if kind == 7 {
+                    own.take(n).ok()?;
+                }
+                let first = own.pos;
+                for _ in 0..[0, 1, 2, 2, 2, 0, 0, 1].get(kind as usize).copied()? {
+                    own.uleb().ok()?;
+                }
+                if places.disturbed(at..r.pos) || places.disturbed(first..own.pos) {
+                    return self.no_ranges();
+                }
+            }
             match kind {
                 0 => break,
-                1 => base = self.addr_index(u, r.uleb().ok()?)?,
+                1 => base = Some(self.addr_stated(u, r.uleb().ok()?)?),
                 2 => {
                     let a = self.addr_index(u, r.uleb().ok()?)?;
                     let b = self.addr_index(u, r.uleb().ok()?)?;
@@ -1101,18 +1614,26 @@ impl<'a> Reader<'a> {
                     out.push((a, a.wrapping_add(l)));
                 }
                 4 => {
-                    let a = r.uleb().ok()?;
-                    let b = r.uleb().ok()?;
-                    out.push((base.wrapping_add(a), base.wrapping_add(b)));
+                    let mut distance = || -> Option<u64> {
+                        let value = r.uleb().ok()?;
+                        self.sum(
+                            base,
+                            Stated {
+                                value,
+                                placed: false,
+                            },
+                        )
+                    };
+                    out.push((distance()?, distance()?));
                 }
-                5 => base = r.un(n).ok()?,
+                5 => base = Some(self.stated(places, &mut r, n).ok()??),
                 6 => {
-                    let a = r.un(n).ok()?;
-                    let b = r.un(n).ok()?;
+                    let a = self.placed(self.stated(places, &mut r, n).ok()?)?;
+                    let b = self.placed(self.stated(places, &mut r, n).ok()?)?;
                     out.push((a, b));
                 }
                 7 => {
-                    let a = r.un(n).ok()?;
+                    let a = self.placed(self.stated(places, &mut r, n).ok()?)?;
                     let l = r.uleb().ok()?;
                     out.push((a, a.wrapping_add(l)));
                 }
@@ -1120,6 +1641,162 @@ impl<'a> Reader<'a> {
             }
         }
         Some(out)
+    }
+
+    /// The expression a location list has for `address`; None when it has
+    /// none there or does not read.
+    fn location_at(&self, u: &Unit, a: &Attr<'a>, address: u64) -> Option<&'a [u8]> {
+        if u.version >= 5 {
+            let sec = self.s.loclists?;
+            let off = match a.val {
+                Val::SecOff(o) => o,
+                Val::LocX(i) => {
+                    let base = u.loclists_base.unwrap_or(if u.dwarf64 { 20 } else { 12 });
+                    let os: u64 = if u.dwarf64 { 8 } else { 4 };
+                    let at = base.checked_add(i.checked_mul(os)?)?;
+                    let mut r = Rd::new(sec, usize::try_from(at).ok()?, self.le);
+                    let first = r.pos;
+                    let offset = r.offset(u.dwarf64).ok()?;
+                    let places = self.places.and_then(|places| places.loclists);
+                    if !self.no_place(places, first..r.pos) {
+                        return None;
+                    }
+                    base.checked_add(offset)?
+                }
+                _ => return None,
+            };
+            return self.loclist(u, sec, off, address);
+        }
+        let off = match a.val {
+            Val::SecOff(o) => o,
+            Val::U(o) if u.version < 4 => o,
+            _ => return None,
+        };
+        let places = self.places.and_then(|places| places.loc);
+        let mut r = Rd::new(self.s.loc?, usize::try_from(off).ok()?, self.le);
+        let n = u.addr_size as usize;
+        let max = if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * n)) - 1
+        };
+        let mut base = u.base;
+        for _ in 0..MAX_LOCATIONS {
+            let a = self.stated(places, &mut r, n).ok()??;
+            let b = self.stated(places, &mut r, n).ok()??;
+            if a.value == 0 && b.value == 0 {
+                return None;
+            }
+            if a.value == max {
+                base = Some(b);
+                continue;
+            }
+            let at = r.pos;
+            let length = r.u16().ok()?;
+            let whole = self.no_place(places, at..r.pos);
+            let expression = r.take(length.into()).ok()?;
+            let holds = (self.sum(base, a)?..self.sum(base, b)?).contains(&address);
+            if !whole || holds {
+                return (whole && self.no_place(places, at..r.pos)).then_some(expression);
+            }
+        }
+        None
+    }
+
+    /// Whether no relocation touches a part of a list, so that it stands as
+    /// the section has it.
+    fn no_place(&self, places: Option<&Places>, range: Range<usize>) -> bool {
+        places.is_none_or(|places| !places.disturbed(range))
+    }
+
+    fn loclist(&self, u: &Unit, sec: &'a [u8], off: u64, address: u64) -> Option<&'a [u8]> {
+        let places = self.places.and_then(|places| places.loclists);
+        let mut r = Rd::new(sec, usize::try_from(off).ok()?, self.le);
+        let n = u.addr_size as usize;
+        let mut base = u.base;
+        let mut default = None;
+        for _ in 0..MAX_LOCATIONS {
+            let at = r.pos;
+            // None: the entry that holds where no other does.
+            let kind = r.u8().ok()?;
+            let addresses = r.pos;
+            let range = match kind {
+                0 => {
+                    return default.filter(|_| self.no_place(places, at..r.pos));
+                }
+                1 => {
+                    base = Some(self.addr_stated(u, r.uleb().ok()?)?);
+                    if !self.no_place(places, at..r.pos) {
+                        return None;
+                    }
+                    continue;
+                }
+                2 => {
+                    let a = self.addr_index(u, r.uleb().ok()?)?;
+                    Some(a..self.addr_index(u, r.uleb().ok()?)?)
+                }
+                3 => {
+                    let a = self.addr_index(u, r.uleb().ok()?)?;
+                    Some(a..a.wrapping_add(r.uleb().ok()?))
+                }
+                4 => {
+                    let mut distance = || -> Option<u64> {
+                        let value = r.uleb().ok()?;
+                        self.sum(
+                            base,
+                            Stated {
+                                value,
+                                placed: false,
+                            },
+                        )
+                    };
+                    Some(distance()?..distance()?)
+                }
+                5 => None,
+                6 => {
+                    base = Some(self.stated(places, &mut r, n).ok()??);
+                    if !self.no_place(places, at..addresses) {
+                        return None;
+                    }
+                    continue;
+                }
+                7 => {
+                    let a = self.placed(self.stated(places, &mut r, n).ok()?)?;
+                    Some(a..self.placed(self.stated(places, &mut r, n).ok()?)?)
+                }
+                8 => {
+                    let a = self.placed(self.stated(places, &mut r, n).ok()?)?;
+                    Some(a..a.wrapping_add(r.uleb().ok()?))
+                }
+                // GCC's numbers for the views of the next entry.
+                9 => {
+                    r.uleb().ok()?;
+                    r.uleb().ok()?;
+                    if !self.no_place(places, at..r.pos) {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => return None,
+            };
+            let length = usize::try_from(r.uleb().ok()?).ok()?;
+            let expression = r.take(length).ok()?;
+            // Where the numbers of the entry begin, behind its addresses.
+            let own = match kind {
+                7 => addresses + 2 * n,
+                8 => addresses + n,
+                _ => addresses,
+            };
+            if !self.no_place(places, at..addresses) || !self.no_place(places, own..r.pos) {
+                return None;
+            }
+            match range {
+                Some(range) if range.contains(&address) => return Some(expression),
+                Some(_) => {}
+                None => default = Some(expression),
+            }
+        }
+        None
     }
 }
 
@@ -1297,6 +1974,83 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
     if r.at_end() { loc } else { complex() }
 }
 
+/// The register an expression reads that holds at a function's entry: the
+/// value lies in it, or is what it held at the entry.
+fn whole_register(rd: &Reader, expression: &[u8]) -> Option<u64> {
+    let mut r = Rd::new(expression, 0, rd.le);
+    let register = match r.u8().ok()? {
+        o @ op::REG0..=op::REG31 => u64::from(o - op::REG0),
+        op::REGX => r.uleb().ok()?,
+        op::ENTRY_VALUE | op::GNU_ENTRY_VALUE => {
+            let length = usize::try_from(r.uleb().ok()?).ok()?;
+            let inner = r.take(length).ok()?;
+            if !r.at_end() && r.u8().ok()? != op::STACK_VALUE {
+                return None;
+            }
+            match *inner {
+                [o @ op::REG0..=op::REG31] => u64::from(o - op::REG0),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    r.at_end().then_some(register)
+}
+
+/// Where a parameter lies: [`location`], or the register it has at the
+/// entry `low` of its function when it lies elsewhere later.
+fn parameter_location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase, low: u64) -> Location {
+    let stated = location(rd, u, attrs, fb);
+    if !matches!(stated, Location::Complex { .. }) {
+        return stated;
+    }
+    let register = find(attrs, at::LOCATION).and_then(|a| {
+        let expression = match a.val {
+            Val::Block(expression) => expression,
+            _ => rd.location_at(u, a, low)?,
+        };
+        let name = register_name(rd.arch, whole_register(rd, expression)?.try_into().ok()?)?;
+        Some(name.to_owned())
+    });
+    register.map_or(stated, |name| Location::Entry { name })
+}
+
+/// Whether an expression gives a value that no register or memory of the
+/// function has: a constant, or a parameter of the function this one is a copy
+/// of (`DW_OP_GNU_parameter_ref`).
+fn known_value(rd: &Reader, u: &Unit, expression: &[u8]) -> bool {
+    let mut r = Rd::new(expression, 0, rd.le);
+    let constant = match r.u8() {
+        Ok(op::IMPLICIT_VALUE | op::IMPLICIT_POINTER | op::GNU_IMPLICIT_POINTER) => return true,
+        Ok(op::GNU_PARAMETER_REF) => return true,
+        Ok(op::ADDR) => r.un(u.addr_size as usize).is_ok(),
+        // `DW_OP_const1u` to `DW_OP_const8s`, two for each size.
+        Ok(o @ 0x08..=0x0f) => r.take(1 << ((o - 0x08) / 2)).is_ok(),
+        Ok(0x10 | op::ADDRX | op::CONSTX | op::GNU_ADDR_INDEX | op::GNU_CONST_INDEX) => {
+            r.uleb().is_ok()
+        }
+        Ok(0x11) => r.sleb().is_ok(),
+        // `DW_OP_lit0` to `DW_OP_lit31`.
+        Ok(0x30..=0x4f) => true,
+        _ => false,
+    };
+    constant && r.u8() == Ok(op::STACK_VALUE) && r.at_end()
+}
+
+/// Whether the function that starts at `low` does not get a parameter,
+/// because the compiler knows its value or passes something else for it.
+fn not_passed(rd: &Reader, u: &Unit, attrs: &[Attr], low: u64) -> bool {
+    match find(attrs, at::LOCATION) {
+        Some(a) => match a.val {
+            Val::Block(expression) => known_value(rd, u, expression),
+            _ => rd
+                .location_at(u, a, low)
+                .is_some_and(|expression| known_value(rd, u, expression)),
+        },
+        None => find(attrs, at::CONST_VALUE).is_some(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Raw items of one unit
 
@@ -1305,6 +2059,8 @@ struct RawVar {
     ty: Option<RefOrSig>,
     origin: Option<DieRef>,
     loc: Location,
+    /// Marked as one the function gives back (`DW_AT_variable_parameter`).
+    output: bool,
 }
 
 struct RawFunc {
@@ -1312,12 +2068,15 @@ struct RawFunc {
     linkage: Option<String>,
     chain: Option<DieRef>,
     ret: Option<RefOrSig>,
+    prototyped: bool,
     low: u64,
     high: Option<u64>,
     external: bool,
     cc: Option<String>,
     variadic: bool,
     params: Vec<RawVar>,
+    /// An instance of the function another DIE declares.
+    instance: bool,
     locals: Vec<RawVar>,
     frame_base: FrameBase,
     vars_cut: bool,
@@ -1348,6 +2107,7 @@ struct RawField {
 }
 
 struct RawDef {
+    die: DieRef,
     kind: DefKind,
     name: String,
     anonymous: bool,
@@ -1357,6 +2117,7 @@ struct RawDef {
     fields: Vec<RawField>,
     enumerators: Vec<(String, Attr<'static>)>,
     target: Option<RefOrSig>,
+    passed: Option<Passed>,
     cut: bool,
 }
 
@@ -1452,6 +2213,10 @@ struct Ctx<'a, 'l> {
     scope_names_types: HashMap<DieRef, String>,
     /// Resolved types by DIE, with their node counts.
     memo: HashMap<DieRef, (Ty, usize)>,
+    /// How the classes of the unit are passed ([`Ctx::passed`]).
+    passed: HashMap<DieRef, Option<Passed>>,
+    /// Whether a unit describes types ([`Ctx::describes_types`]).
+    described: HashMap<DieRef, bool>,
     ty_nodes: usize,
     unit_ty_budget: usize,
     unit_ty_cut: bool,
@@ -1464,6 +2229,8 @@ struct Ctx<'a, 'l> {
     globals: Vec<RawGlobal>,
     // merging
     def_index: HashMap<(DefKind, String), Vec<usize>>,
+    /// Types of which two units say that they are passed differently.
+    disputed: HashSet<usize>,
     anon_index: HashMap<String, String>,
     seen_funcs: HashMap<(u64, String), ()>,
     seen_globals: HashMap<(u64, String), ()>,
@@ -1503,6 +2270,8 @@ pub fn read(
     cut(".debug_ranges", &mut s.ranges, &mut out);
     cut(".debug_rnglists", &mut s.rnglists, &mut out);
     cut(".debug_types", &mut s.types, &mut out);
+    cut(".debug_loc", &mut s.loc, &mut out);
+    cut(".debug_loclists", &mut s.loclists, &mut out);
 
     if s.info.is_none() && s.types.is_none() {
         out.problem("no .debug_info section");
@@ -1513,6 +2282,21 @@ pub fn read(
         return out;
     }
     let rd = Reader {
+        places: s.relocated.map(|relocated| SectionPlaces {
+            info: relocated.places(".debug_info"),
+            types: relocated.places(".debug_types"),
+            str_offsets: relocated.places(".debug_str_offsets"),
+            addr: relocated.places(".debug_addr"),
+            ranges: relocated.places(".debug_ranges"),
+            rnglists: relocated.places(".debug_rnglists"),
+            loc: relocated.places(".debug_loc"),
+            loclists: relocated.places(".debug_loclists"),
+        }),
+        lost_name: Cell::new(false),
+        lost_address: Cell::new(false),
+        offset_stated: Cell::new(false),
+        spoiled: Cell::new(false),
+        no_entry: Cell::new(0),
         s,
         le: little_endian,
         arch,
@@ -1530,6 +2314,8 @@ pub fn read(
         scope_names: HashMap::new(),
         scope_names_types: HashMap::new(),
         memo: HashMap::new(),
+        passed: HashMap::new(),
+        described: HashMap::new(),
         ty_nodes: 0,
         unit_ty_budget: 0,
         unit_ty_cut: false,
@@ -1540,6 +2326,7 @@ pub fn read(
         defs: Vec::new(),
         globals: Vec::new(),
         def_index: HashMap::new(),
+        disputed: HashSet::new(),
         anon_index: HashMap::new(),
         seen_funcs: HashMap::new(),
         seen_globals: HashMap::new(),
@@ -1581,10 +2368,37 @@ pub fn read(
         }
         cx.unit(ui);
     }
+    cx.finish_relocated();
+    let no_entry = cx.rd.no_entry.get();
+    if no_entry > 0 {
+        cx.out.note(format!(
+            "{no_entry} function{} with code in several places left out: neither the debug \
+             information nor a symbol says which place is the entry",
+            if no_entry == 1 { "" } else { "s" }
+        ));
+    }
     cx.out
 }
 
 impl<'a, 'l> Ctx<'a, 'l> {
+    /// Say what a relocatable object's sections do not resolve.
+    fn finish_relocated(&mut self) {
+        let Some(relocated) = self.rd.s.relocated else {
+            return;
+        };
+        let lost = match (self.rd.lost_name.get(), self.rd.lost_address.get()) {
+            (false, false) => return,
+            (true, false) => "names or types",
+            (false, true) => "addresses",
+            (true, true) => "names or types, and some addresses,",
+        };
+        self.out.problem(format!(
+            "some {lost} in the debug information of this relocatable object are not resolved, \
+             so what they belong to is not named: {}",
+            relocated.note()
+        ));
+    }
+
     fn sect_name(s: u8) -> &'static str {
         if s == SECT_INFO {
             ".debug_info"
@@ -1647,6 +2461,16 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     break;
                 }
             };
+            let places = self.rd.unit_places(sect);
+            if places.is_some_and(|places| places.disturbed(start..r.pos)) {
+                self.out.units_failed += 1;
+                self.unit_problem(
+                    sect,
+                    start as u64,
+                    "a relocation names its length; the units from here on were not read",
+                );
+                break;
+            }
             pos = end;
             if len == 0 {
                 continue;
@@ -1664,12 +2488,34 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 str_offsets_base: None,
                 addr_base: None,
                 rnglists_base: None,
-                base_addr: None,
+                loclists_base: None,
+                language: Language::Other,
+                base: Some(Stated {
+                    value: 0,
+                    placed: false,
+                }),
                 type_die: None,
                 signature: None,
+                stands: false,
+                entry_unstated: false,
                 ok: false,
             };
             let mut hr = Rd::new(&buf[..end], r.pos, self.rd.le);
+            let first = hr.pos;
+            // The offset of the unit's abbreviations. The units of a linked
+            // object file (`ld -r`) each have their own.
+            let mut abbreviations = 0..0;
+            let mut abbreviation_offset = |hr: &mut Rd| -> R<u64> {
+                let at = hr.pos;
+                let offset = hr.offset(dwarf64)?;
+                abbreviations = at..hr.pos;
+                match places.map(|places| (places, places.place(at..hr.pos))) {
+                    None | Some((_, Place::Offset(Some(".debug_abbrev")))) => Ok(offset),
+                    // Whether it does is decided when the root is read.
+                    Some((places, Place::Plain)) if places.offsets_may_stand() => Ok(offset),
+                    Some(_) => Err("the relocation of its abbreviation offset is not resolved"),
+                }
+            };
             let res: R<u64> = (|| {
                 u.version = hr.u16()?;
                 if !(2..=5).contains(&u.version) {
@@ -1679,7 +2525,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 if u.version >= 5 {
                     u.unit_type = hr.u8()?;
                     u.addr_size = hr.u8()?;
-                    abbrev_off = hr.offset(dwarf64)?;
+                    abbrev_off = abbreviation_offset(&mut hr)?;
                     match u.unit_type {
                         UT_COMPILE | UT_PARTIAL => {}
                         UT_TYPE | UT_SPLIT_TYPE => {
@@ -1693,7 +2539,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         _ => return Err("unknown unit type"),
                     }
                 } else {
-                    abbrev_off = hr.offset(dwarf64)?;
+                    abbrev_off = abbreviation_offset(&mut hr)?;
                     u.addr_size = hr.u8()?;
                     if sect == SECT_TYPES {
                         u.unit_type = UT_TYPE;
@@ -1706,7 +2552,14 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     return Err("bad address size");
                 }
                 Ok(abbrev_off)
-            })();
+            })()
+            .and_then(|offset| {
+                let disturbed = |range| places.is_some_and(|places| places.disturbed(range));
+                if disturbed(first..abbreviations.start) || disturbed(abbreviations.end..hr.pos) {
+                    return Err("a relocation names other bytes of its header");
+                }
+                Ok(offset)
+            });
             let abbrev_off = match res {
                 Ok(a) => a,
                 Err(e) => {
@@ -1776,9 +2629,26 @@ impl<'a, 'l> Ctx<'a, 'l> {
     fn read_roots(&mut self) {
         let mut attrs = Vec::new();
         for i in 0..self.rd.units.len() {
-            let u = self.rd.units[i];
+            let mut u = self.rd.units[i];
             if !u.ok {
                 continue;
+            }
+            if self
+                .rd
+                .unit_places(u.sect)
+                .is_some_and(Places::offsets_may_stand)
+            {
+                u.stands = self.rd.offsets_stand(&u);
+                if !u.stands {
+                    self.rd.units[i].ok = false;
+                    self.out.units_failed += 1;
+                    self.unit_problem(
+                        u.sect,
+                        u.off,
+                        "the relocations of its offsets into other debug sections are missing",
+                    );
+                    continue;
+                }
             }
             let (h, _) = match self.rd.parse_die(&u, u.die_start, &mut attrs) {
                 Ok(x) => x,
@@ -1796,6 +2666,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let get_off = |n: u16| {
                 find(&attrs, n).and_then(|a| match a.val {
                     Val::SecOff(v) | Val::U(v) => Some(v),
+                    Val::Unresolved => Some(NO_BASE),
                     _ => None,
                 })
             };
@@ -1806,8 +2677,51 @@ impl<'a, 'l> Ctx<'a, 'l> {
             m.str_offsets_base = get_off(at::STR_OFFSETS_BASE);
             m.addr_base = get_off(at::ADDR_BASE).or_else(|| get_off(at::GNU_ADDR_BASE));
             m.rnglists_base = get_off(at::RNGLISTS_BASE).or_else(|| get_off(at::GNU_RANGES_BASE));
+            // A linked file whose producer is not read is taken as GCC's: a
+            // file `dwz` made names it in another file.
+            m.entry_unstated = match self.rd.name(&m, &attrs, at::PRODUCER) {
+                Some(producer) => producer.contains("clang") || producer.contains("LLVM"),
+                None => self.rd.places.is_some(),
+            };
+            m.loclists_base = get_off(at::LOCLISTS_BASE);
+            m.language = match find(&attrs, at::LANGUAGE).and_then(const_u) {
+                // DW_LANG_Rust, and the number rustc used before it had one.
+                Some(0x1c | 0x9000) => Language::Rust,
+                // DW_LANG_C89, C, and those of C99, C11, C17 and C23.
+                Some(0x01 | 0x02 | 0x0c | 0x1d | 0x2c | 0x3e) => Language::C,
+                // gccgo compiles for the convention of C.
+                Some(0x16) => match self.rd.name(&m, &attrs, at::PRODUCER) {
+                    Some(by) if by.starts_with("GNU ") => Language::Other,
+                    _ => Language::Go,
+                },
+                // DW_LANG_C_plus_plus and those of its years (03, 11, 14, 17,
+                // 20, 23), and Objective-C++, which has the same classes.
+                Some(0x04 | 0x11 | 0x19 | 0x1a | 0x21 | 0x2a | 0x2b | 0x3a) => {
+                    let by = self.rd.name(&m, &attrs, at::PRODUCER).unwrap_or_default();
+                    Language::Cpp {
+                        // From DWARF 5 on GCC says what is defaulted.
+                        members: m.version >= 5 && by.starts_with("GNU "),
+                    }
+                }
+                _ => Language::Other,
+            };
             if let Some(lo) = find(&attrs, at::LOW_PC) {
-                m.base_addr = self.rd.address(&m, lo.val);
+                m.base = match lo.val {
+                    Val::Addr(value) => Some(Stated {
+                        value,
+                        placed: true,
+                    }),
+                    Val::Unplaced(value) => Some(Stated {
+                        value,
+                        placed: false,
+                    }),
+                    Val::AddrX(i) => self
+                        .rd
+                        .addr_stated(&m, i)
+                        .or(m.base.filter(|_| self.rd.places.is_none())),
+                    Val::Unresolved => None,
+                    _ => m.base,
+                };
             }
             self.rd.units[i] = m;
         }
@@ -1820,14 +2734,25 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.globals.clear();
         self.scope_names.clear();
         self.memo.clear();
+        self.passed.clear();
         self.unit_ty_budget = (u.end - u.die_start)
             .saturating_mul(16)
             .saturating_add(1 << 16);
         self.unit_ty_cut = false;
         self.prefix.clear();
         self.out.units += 1;
+        self.rd.spoiled.set(false);
         if let Err(e) = self.walk(&u) {
             self.out.units_failed += 1;
+            if self.rd.spoiled.get() {
+                // A structure or a prototype may lack what followed.
+                self.unit_problem(u.sect, u.off, &format!("{e}; nothing of it was taken"));
+                self.rd.units[ui].ok = false;
+                self.funcs.clear();
+                self.defs.clear();
+                self.globals.clear();
+                return;
+            }
             self.unit_problem(u.sect, u.off, &format!("{e}; the DIEs before it were kept"));
         }
         self.resolve_unit(&u);
@@ -1976,10 +2901,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 frame.top = true;
             }
             tag::NAMESPACE => {
-                let n = self
-                    .rd
-                    .name(u, attrs, at::NAME)
-                    .unwrap_or_else(|| "(anonymous namespace)".into());
+                let n = self.rd.name(u, attrs, at::NAME).unwrap_or_else(|| {
+                    if self.rd.places.is_some() && find(attrs, at::NAME).is_some() {
+                        "(name not resolved)".into()
+                    } else {
+                        "(anonymous namespace)".into()
+                    }
+                });
                 self.push_prefix(&n);
                 frame.top = true;
             }
@@ -2036,6 +2964,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     return frame;
                 }
                 self.defs.push(RawDef {
+                    die: d,
                     kind,
                     name,
                     anonymous,
@@ -2049,6 +2978,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     fields: Vec::new(),
                     enumerators: Vec::new(),
                     target,
+                    passed: match find(attrs, at::CALLING_CONVENTION).and_then(const_u) {
+                        Some(4) => Some(Passed::Reference),
+                        Some(5) => Some(Passed::Value),
+                        _ => None,
+                    },
                     cut: false,
                 });
                 if kind != DefKind::Typedef {
@@ -2143,6 +3077,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::ENUMERATOR => {
                 let Some(di) = parent.def else { return frame };
                 let name = self.rd.name(u, attrs, at::NAME).unwrap_or_default();
+                if name.is_empty() && self.rd.places.is_some() {
+                    // Its name is not resolved.
+                    return frame;
+                }
                 let v = find(attrs, at::CONST_VALUE).copied();
                 let def = &mut self.defs[di];
                 if def.fields.len() + def.enumerators.len() >= MAX_MEMBERS {
@@ -2179,16 +3117,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::SUBPROGRAM => {
                 let own = self.rd.name(u, attrs, at::NAME);
                 let range = self.rd.code_range(u, attrs);
-                let tomb = |a: u64| {
-                    let m = if u.addr_size >= 8 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (8 * u.addr_size as u32)) - 1
-                    };
-                    a == m || a == m - 1
-                };
                 match range {
-                    Some((low, high)) if !tomb(low) && !has_flag(attrs, at::DECLARATION) => {
+                    Some((low, high))
+                        if !is_no_address(u, low) && !has_flag(attrs, at::DECLARATION) =>
+                    {
                         let name = own.as_ref().map(|n| self.qualified(n));
                         if let Some(n) = &name {
                             self.note_scope(d, u, n);
@@ -2211,12 +3143,15 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             linkage,
                             chain,
                             ret: ref_of(attrs, at::TYPE),
+                            prototyped: has_flag(attrs, at::PROTOTYPED),
                             low,
                             high,
                             external: has_flag(attrs, at::EXTERNAL),
                             cc,
                             variadic: false,
                             params: Vec::new(),
+                            instance: find(attrs, at::SPECIFICATION).is_none()
+                                && find(attrs, at::ABSTRACT_ORIGIN).is_some(),
                             locals: Vec::new(),
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
@@ -2241,7 +3176,18 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         return frame;
                     }
                     let fb = self.funcs[fi].frame_base.clone();
-                    let loc = location(&self.rd, u, attrs, &fb);
+                    let (low, instance) = (self.funcs[fi].low, self.funcs[fi].instance);
+                    let loc = if tg == tag::FORMAL_PARAMETER {
+                        if instance && not_passed(&self.rd, u, attrs, low) {
+                            Location::Complex {
+                                what: NOT_PASSED.into(),
+                            }
+                        } else {
+                            parameter_location(&self.rd, u, attrs, &fb, low)
+                        }
+                    } else {
+                        location(&self.rd, u, attrs, &fb)
+                    };
                     let origin =
                         ref_of(attrs, at::ABSTRACT_ORIGIN).and_then(|r| self.rd.resolve_ref(r));
                     let v = RawVar {
@@ -2249,6 +3195,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         ty: ref_of(attrs, at::TYPE),
                         origin,
                         loc,
+                        output: has_flag(attrs, at::VARIABLE_PARAMETER),
                     };
                     let max = self.limits.max_variables_per_function;
                     let f = &mut self.funcs[fi];
@@ -2267,6 +3214,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     }
                     if !parent.top || has_flag(attrs, at::DECLARATION) {
                         return frame;
+                    }
+                    if let Some(Val::Unresolved) = find(attrs, at::LOCATION).map(|a| a.val) {
+                        self.rd.lost_address.set(true);
                     }
                     let address = match location(&self.rd, u, attrs, &FrameBase::Unknown) {
                         Location::Static { address } => address,
@@ -2390,6 +3340,16 @@ impl<'a, 'l> Ctx<'a, 'l> {
         t
     }
 
+    /// A type whose description a relocation disturbs.
+    fn unread_type(&mut self, size: Option<u64>) -> Ty {
+        self.cuts += 1;
+        Ty::Unknown {
+            reason: "a relocation names bytes of this type that hold no address and no offset"
+                .into(),
+            size,
+        }
+    }
+
     fn build_ty(&mut self, d: DieRef, u: &Unit, die: &Die<'a>, depth: usize) -> Ty {
         let a = &die.attrs;
         let size = find(a, at::BYTE_SIZE).and_then(const_u);
@@ -2397,6 +3357,12 @@ impl<'a, 'l> Ctx<'a, 'l> {
         match die.tag {
             tag::BASE_TYPE => {
                 let name = self.rd.name(u, a, at::NAME).unwrap_or_default();
+                if name.is_empty() && self.rd.places.is_some() {
+                    return Ty::Unknown {
+                        reason: "the name of this base type is not resolved".into(),
+                        size,
+                    };
+                }
                 let size = size
                     .or_else(|| {
                         find(a, at::BIT_SIZE)
@@ -2473,7 +3439,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::ARRAY_TYPE => {
                 let elem = self.ty_opt(inner, depth + 1);
                 let mut counts: Vec<Option<u64>> = Vec::new();
-                for (_, c) in self.type_children(u, die) {
+                let Some(children) = self.type_children(u, die) else {
+                    return self.unread_type(size);
+                };
+                for (_, c) in children {
                     if c.tag != tag::SUBRANGE_TYPE {
                         continue;
                     }
@@ -2514,7 +3483,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         .and_then(const_u)
                         .and_then(calling_convention),
                 };
-                for (_, c) in self.type_children(u, die) {
+                let Some(children) = self.type_children(u, die) else {
+                    return self.unread_type(size);
+                };
+                for (_, c) in children {
                     match c.tag {
                         tag::FORMAL_PARAMETER => {
                             let n = self.rd.name(u, &c.attrs, at::NAME).unwrap_or_default();
@@ -2563,20 +3535,24 @@ impl<'a, 'l> Ctx<'a, 'l> {
     /// 4,096 of them and 65,536 skipped descendants for that one unit. With
     /// the walk charged, the DIEs parsed for types in a unit stay within
     /// its budget (16 per unit byte plus 65,536) and one last walk.
-    fn type_children(&mut self, u: &Unit, die: &Die<'a>) -> Vec<(DieRef, Die<'a>)> {
+    ///
+    /// None when a relocation names bytes of theirs that are no place of
+    /// one (only of a type in another unit: such a unit is not read itself).
+    fn type_children(&mut self, u: &Unit, die: &Die<'a>) -> Option<Vec<(DieRef, Die<'a>)>> {
         let mut parsed = 0usize;
+        self.rd.spoiled.set(false);
         let children = self.rd.children_counted(u, die, &mut parsed);
         self.unit_ty_budget = self.unit_ty_budget.saturating_sub(parsed);
-        children
+        (!self.rd.spoiled.get()).then_some(children)
     }
 
     /// The byte size of a type DIE, through typedefs and qualifiers.
-    fn type_size(&self, r: Option<RefOrSig>, depth: usize) -> Option<u64> {
+    fn type_size(&mut self, r: Option<RefOrSig>, depth: usize) -> Option<u64> {
         if depth > MAX_TYPE_DEPTH {
             return None;
         }
         let d = self.rd.resolve_ref(r?)?;
-        let (_, die) = self.rd.die_at(d)?;
+        let (u, die) = self.rd.die_at(d)?;
         if let Some(s) = find(&die.attrs, at::BYTE_SIZE).and_then(const_u) {
             return Some(s);
         }
@@ -2584,12 +3560,299 @@ impl<'a, 'l> Ctx<'a, 'l> {
             return self.type_size(Some(s), depth + 1);
         }
         match die.tag {
+            // GCC and Clang state no size of a vector.
+            tag::ARRAY_TYPE if has_flag(&die.attrs, at::GNU_VECTOR) => {
+                let mut size = self.type_size(ref_of(&die.attrs, at::TYPE), depth + 1)?;
+                for (_, child) in self.type_children(&u, &die)? {
+                    if child.tag == tag::SUBRANGE_TYPE {
+                        size = size.checked_mul(subrange_count(&child.attrs)?)?;
+                    }
+                }
+                Some(size)
+            }
             tag::TYPEDEF
             | tag::CONST_TYPE
             | tag::VOLATILE_TYPE
             | tag::RESTRICT_TYPE
             | tag::ATOMIC_TYPE => self.type_size(ref_of(&die.attrs, at::TYPE), depth + 1),
             _ => None,
+        }
+    }
+
+    /// How the C++ ABI passes a class, from its members, for a compiler that
+    /// does not state it. By its address: a class with a copy or move
+    /// constructor or a destructor of its own, one whose copies are all
+    /// deleted, one with something virtual, and one that holds such a class.
+    /// None where the file does not say it.
+    fn passed(&mut self, class: Option<RefOrSig>, depth: usize) -> Option<Passed> {
+        let d = self.rd.resolve_ref(class?)?;
+        if let Some(known) = self.passed.get(&d) {
+            return *known;
+        }
+        if depth > 8 || self.unit_ty_budget == 0 {
+            return None;
+        }
+        let (u, die) = self.rd.die_at(d)?;
+        if let Some(signature) = ref_of(&die.attrs, at::SIGNATURE) {
+            return self.passed(Some(signature), depth + 1);
+        }
+        let Language::Cpp { members } = u.language else {
+            return None;
+        };
+        match die.tag {
+            tag::TYPEDEF | tag::CONST_TYPE | tag::VOLATILE_TYPE | tag::ARRAY_TYPE => {
+                return self.passed(ref_of(&die.attrs, at::TYPE), depth + 1);
+            }
+            tag::STRUCTURE_TYPE | tag::CLASS_TYPE | tag::UNION_TYPE => {}
+            _ => return Some(Passed::Value),
+        }
+        // Damaged references can lead back here.
+        self.passed.insert(d, None);
+        if has_flag(&die.attrs, at::DECLARATION) {
+            return None;
+        }
+        let own = match find(&die.attrs, at::NAME) {
+            Some(_) => self.rd.name(&u, &die.attrs, at::NAME)?,
+            None => String::new(),
+        };
+        let own = own.split('<').next().unwrap_or_default();
+        let (mut known, mut by_address, mut assigned) = (true, false, false);
+        let (mut copies, mut deleted) = (0, 0);
+        for (_, child) in self.type_children(&u, &die)? {
+            if self.unit_ty_budget == 0 {
+                return None;
+            }
+            let attrs = &child.attrs;
+            let how = find(attrs, at::VIRTUALITY).and_then(const_u);
+            by_address |= how.is_some_and(|how| how != 0);
+            let artificial = has_flag(attrs, at::ARTIFICIAL);
+            match child.tag {
+                tag::MEMBER | tag::INHERITANCE
+                    if !has_flag(attrs, at::EXTERNAL) && !has_flag(attrs, at::DECLARATION) =>
+                {
+                    let held = self.passed(ref_of(attrs, at::TYPE), depth + 1);
+                    known &= held.is_some();
+                    by_address |= held == Some(Passed::Reference);
+                }
+                tag::SUBPROGRAM => {
+                    let Some(name) = self.rd.name(&u, attrs, at::NAME) else {
+                        known = false;
+                        continue;
+                    };
+                    let destructor = name.starts_with('~');
+                    if name == "operator=" {
+                        // A move assignment that is declared deletes the
+                        // copy constructor that is not.
+                        assigned |= !artificial
+                            && self
+                                .copied_from(&u, &child, d)
+                                .is_some_and(|(tag, _)| tag == tag::RVALUE_REFERENCE_TYPE);
+                    }
+                    if !destructor {
+                        if own.is_empty() || name != own {
+                            continue;
+                        }
+                        match self.copied_from(&u, &child, d) {
+                            None => continue,
+                            Some((_, true)) => {}
+                            // It copies only if the others have defaults,
+                            // which is not stated.
+                            Some((_, false)) => {
+                                known = false;
+                                continue;
+                            }
+                        }
+                        copies += 1;
+                        deleted += usize::from(has_flag(attrs, at::DELETED));
+                    }
+                    // DW_DEFAULTED_in_class
+                    let defaulted = find(attrs, at::DEFAULTED).and_then(const_u) == Some(1);
+                    if !artificial && !defaulted && !has_flag(attrs, at::DELETED) {
+                        by_address |= members;
+                        known &= members;
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_address |= known && copies == deleted && (copies > 0 || assigned);
+        let passed = match by_address {
+            true => Some(Passed::Reference),
+            false => known.then_some(Passed::Value),
+        };
+        self.passed.insert(d, passed);
+        passed
+    }
+
+    /// The kind of reference to `class` a member function of it takes, and
+    /// whether that is all it takes.
+    fn copied_from(&mut self, u: &Unit, function: &Die<'a>, class: DieRef) -> Option<(u16, bool)> {
+        let Some(children) = self.type_children(u, function) else {
+            return Some((tag::REFERENCE_TYPE, false));
+        };
+        let mut taken = children
+            .iter()
+            .filter(|(_, child)| child.tag == tag::FORMAL_PARAMETER)
+            .skip(1); // the object
+        let target = |die: &Die| {
+            let to = self.rd.resolve_ref(ref_of(&die.attrs, at::TYPE)?)?;
+            Some((to, self.rd.die_at(to)?.1))
+        };
+        let (_, reference) = target(&taken.next()?.1)?;
+        let alone = taken.next().is_none();
+        if !matches!(
+            reference.tag,
+            tag::REFERENCE_TYPE | tag::RVALUE_REFERENCE_TYPE
+        ) {
+            return None;
+        }
+        let (mut at, mut die) = target(&reference)?;
+        for _ in 0..8 {
+            if at == class {
+                return Some((reference.tag, alone));
+            }
+            if !matches!(die.tag, tag::CONST_TYPE | tag::VOLATILE_TYPE | tag::TYPEDEF) {
+                return None;
+            }
+            (at, die) = target(&die)?;
+        }
+        None
+    }
+
+    /// Whether rustc keeps a type as a pair of scalars, which a function
+    /// returns in two registers.
+    fn pair(&mut self, r: Option<RefOrSig>) -> bool {
+        self.scalars(r, 0, 0).is_some_and(|parts| parts.len() == 2)
+    }
+
+    /// The one or two scalars a Rust type consists of, with their offsets
+    /// from `base` on; none for a type without a size. None for every other
+    /// type. An enum has its tag and one scalar, the same in each variant
+    /// that has data, or no tag of its own and data in one variant only.
+    fn scalars(
+        &mut self,
+        r: Option<RefOrSig>,
+        base: u64,
+        depth: usize,
+    ) -> Option<Vec<(u64, u64, u64)>> {
+        if depth > 12 || self.unit_ty_budget == 0 {
+            return None;
+        }
+        self.unit_ty_budget -= 1;
+        let size = self.type_size(r, 0);
+        let d = self.rd.resolve_ref(r?)?;
+        let (u, die) = self.rd.die_at(d)?;
+        let encoding = find(&die.attrs, at::ENCODING).and_then(const_u);
+        match (die.tag, size) {
+            // 0 is no encoding of a base type.
+            (tag::POINTER_TYPE, _) => return Some(vec![(base, u.addr_size.into(), 0)]),
+            (_, Some(0)) => return Some(Vec::new()),
+            (tag::BASE_TYPE, _) => return Some(vec![(base, size?, encoding?)]),
+            // Without data an enum is its unsigned tag.
+            (tag::ENUMERATION_TYPE, _) => return Some(vec![(base, size?, 7)]),
+            (tag::STRUCTURE_TYPE, Some(_)) => {}
+            _ => return None,
+        }
+        let mut own = Vec::new();
+        let mut enumerated = None;
+        for (_, child) in self.type_children(&u, &die)? {
+            match child.tag {
+                tag::MEMBER => own.extend(self.member_scalars(&child, base, depth)?),
+                tag::VARIANT_PART => enumerated = Some(child),
+                _ => {}
+            }
+        }
+        let Some(part) = enumerated else {
+            return (own.len() <= 2).then_some(own);
+        };
+        if !own.is_empty() {
+            return None;
+        }
+        let mut tag_of = None;
+        let mut data: Vec<Vec<(u64, u64, u64)>> = Vec::new();
+        for (_, child) in self.type_children(&u, &part)? {
+            match child.tag {
+                tag::MEMBER => tag_of = Some(self.member_scalars(&child, base, depth)?),
+                tag::VARIANT => {
+                    let mut parts = Vec::new();
+                    for (_, member) in self.type_children(&u, &child)? {
+                        if member.tag == tag::MEMBER {
+                            parts.extend(self.member_scalars(&member, base, depth)?);
+                        }
+                    }
+                    if !parts.is_empty() {
+                        data.push(parts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let first = data.first().cloned();
+        let mut tag_of = tag_of.unwrap_or_default();
+        let in_data = data
+            .iter()
+            .flatten()
+            .any(|part| tag_of.first().is_none_or(|tag| tag.0 == part.0));
+        if in_data {
+            return first.filter(|parts| data.len() == 1 && parts.len() <= 2);
+        }
+        if data
+            .iter()
+            .any(|parts| parts.len() != 1 || Some(parts) != first.as_ref())
+        {
+            return None;
+        }
+        tag_of.extend(first.unwrap_or_default());
+        (tag_of.len() <= 2).then_some(tag_of)
+    }
+
+    fn member_scalars(
+        &mut self,
+        member: &Die<'a>,
+        base: u64,
+        depth: usize,
+    ) -> Option<Vec<(u64, u64, u64)>> {
+        let offset = find(&member.attrs, at::DATA_MEMBER_LOCATION).and_then(const_u);
+        let at = base.checked_add(offset.unwrap_or(0))?;
+        self.scalars(ref_of(&member.attrs, at::TYPE), at, depth + 1)
+    }
+
+    /// Whether a type is a vector, or a class that may be nothing else. What
+    /// was not looked into, for its depth or because the work for the unit is
+    /// used up, may be one.
+    fn is_vector(&mut self, r: Option<RefOrSig>, depth: usize) -> bool {
+        if depth >= 8 || self.unit_ty_budget == 0 {
+            return true;
+        }
+        self.unit_ty_budget -= 1;
+        let Some(d) = r.and_then(|r| self.rd.resolve_ref(r)) else {
+            return false;
+        };
+        let Some((u, die)) = self.rd.die_at(d) else {
+            return false;
+        };
+        let signature = ref_of(&die.attrs, at::SIGNATURE);
+        if signature.is_some() {
+            return self.is_vector(signature, depth + 1);
+        }
+        match die.tag {
+            tag::ARRAY_TYPE => has_flag(&die.attrs, at::GNU_VECTOR),
+            tag::TYPEDEF | tag::CONST_TYPE | tag::VOLATILE_TYPE => {
+                self.is_vector(ref_of(&die.attrs, at::TYPE), depth + 1)
+            }
+            tag::STRUCTURE_TYPE | tag::CLASS_TYPE | tag::UNION_TYPE => {
+                let size = self.type_size(r, 0);
+                let Some(members) = self.type_children(&u, &die) else {
+                    return true;
+                };
+                members.iter().any(|(_, member)| {
+                    let ty = ref_of(&member.attrs, at::TYPE);
+                    matches!(member.tag, tag::MEMBER | tag::INHERITANCE)
+                        && self.type_size(ty, 0) == size
+                        && self.is_vector(ty, depth + 1)
+                })
+            }
+            _ => false,
         }
     }
 
@@ -2640,17 +3903,21 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 ci.ty = ref_of(&die.attrs, at::TYPE);
             }
             ci.external |= has_flag(&die.attrs, at::EXTERNAL);
+            ci.prototyped |= has_flag(&die.attrs, at::PROTOTYPED);
             if ci.cc.is_none() {
                 ci.cc = find(&die.attrs, at::CALLING_CONVENTION)
                     .and_then(const_u)
                     .and_then(calling_convention);
             }
-            if die.children && !ci.variadic {
-                ci.variadic = self
-                    .rd
-                    .children(&u, &die)
-                    .iter()
-                    .any(|(_, c)| c.tag == tag::UNSPECIFIED_PARAMETERS);
+            let first = ci.params.is_empty();
+            if die.children && (first || !ci.variadic) {
+                for (at, child) in self.rd.children(&u, &die) {
+                    match child.tag {
+                        tag::UNSPECIFIED_PARAMETERS => ci.variadic = true,
+                        tag::FORMAL_PARAMETER if first => ci.params.push(at),
+                        _ => {}
+                    }
+                }
             }
             cur = ref_of(&die.attrs, at::SPECIFICATION)
                 .or_else(|| ref_of(&die.attrs, at::ABSTRACT_ORIGIN))
@@ -2679,6 +3946,160 @@ impl<'a, 'l> Ctx<'a, 'l> {
         }
     }
 
+    /// Take the results of a Go function out of its parameters: they are
+    /// variables of its body. C has a type for one result only.
+    fn go_result(&mut self, params: &mut Vec<RawVar>, locals: &mut Vec<RawVar>) -> Option<Ty> {
+        let mut count = 0;
+        let mut result = None;
+        for param in std::mem::take(params) {
+            let marked = |at| {
+                let die = self.rd.die_at(at);
+                die.is_some_and(|(_, die)| has_flag(&die.attrs, at::VARIABLE_PARAMETER))
+            };
+            if param.output || param.origin.is_some_and(marked) {
+                count += 1;
+                let of = self.chain_info(param.origin).ty;
+                result = param.ty.or(of);
+                locals.push(param);
+            } else {
+                params.push(param);
+            }
+        }
+        match count {
+            0 => None,
+            1 => Some(self.ty_opt(result, 0)),
+            _ => Some(Ty::Unknown {
+                reason: format!("{count} results of a Go function"),
+                size: None,
+            }),
+        }
+    }
+
+    /// Put the parameters of an instance into the order of its declaration,
+    /// with those it leaves out. True if they were in another: GCC lists one
+    /// last whose value it knows, whether or not the function still gets it,
+    /// and in a copy of a variadic function in both places.
+    fn reorder(&mut self, params: &mut Vec<RawVar>, declared: &[DieRef]) -> bool {
+        let listed = params.len();
+        let mut first: HashMap<DieRef, usize> = HashMap::new();
+        let mut contradicted = Vec::new();
+        for param in std::mem::take(params) {
+            match param.origin.and_then(|at| first.get(&at).copied()) {
+                Some(index) => {
+                    if !params[index].loc.agree(param.loc) {
+                        contradicted.push(index);
+                    }
+                }
+                None => {
+                    first.extend(param.origin.map(|at| (at, params.len())));
+                    params.push(param);
+                }
+            }
+        }
+        for index in contradicted {
+            params[index].loc = Location::None;
+        }
+        // GCC declares a constructor of a class with a virtual base with two
+        // parameters after `this` that only some of its versions get. Those
+        // that do list them.
+        let mut declared = declared.to_vec();
+        for index in [2, 1] {
+            if declared.get(index).is_some_and(|at| {
+                self.for_a_virtual_base(*at) && params.iter().all(|param| param.origin != Some(*at))
+            }) {
+                declared.remove(index);
+            }
+        }
+        if params
+            .iter()
+            .map(|param| param.origin)
+            .eq(declared.iter().map(|at| Some(*at)))
+        {
+            return params.len() != listed;
+        }
+        let missing = declared.len().saturating_sub(params.len());
+        let mut places: HashMap<DieRef, usize> = declared
+            .iter()
+            .enumerate()
+            .map(|(index, at)| (*at, index))
+            .collect();
+        let found: Option<Vec<usize>> = params
+            .iter()
+            .map(|param| places.remove(&param.origin?))
+            .collect();
+        let Some(found) = found.filter(|_| missing <= self.unit_ty_budget) else {
+            return true;
+        };
+        self.unit_ty_budget -= missing;
+        let mut all: Vec<RawVar> = declared
+            .iter()
+            .map(|at| RawVar {
+                name: None,
+                ty: None,
+                origin: Some(*at),
+                loc: Location::None,
+                output: false,
+            })
+            .collect();
+        for (index, param) in found.into_iter().zip(params.drain(..)) {
+            all[index] = param;
+        }
+        *params = all;
+        true
+    }
+
+    fn for_a_virtual_base(&self, parameter: DieRef) -> bool {
+        self.rd.die_at(parameter).is_some_and(|(u, die)| {
+            has_flag(&die.attrs, at::ARTIFICIAL)
+                && self
+                    .rd
+                    .name(&u, &die.attrs, at::NAME)
+                    .is_some_and(|name| matches!(&*name, "__in_chrg" | "__vtt_parm"))
+        })
+    }
+
+    /// Whether anything in the unit describes a type or a parameter. Where
+    /// nothing does, as with line tables only, a function without a result
+    /// and parameters does not say that it has none.
+    fn describes_types(&mut self, u: &Unit) -> bool {
+        let key = DieRef {
+            sect: u.sect,
+            off: u.off,
+        };
+        if let Some(&known) = self.described.get(&key) {
+            return known;
+        }
+        let (mut pos, mut attrs, mut found) = (u.die_start, Vec::new(), false);
+        while pos < u.end && !found {
+            let Ok((die, next)) = self.rd.parse_die(u, pos, &mut attrs) else {
+                break;
+            };
+            if next <= pos {
+                break;
+            }
+            pos = next;
+            found = find(&attrs, at::TYPE).is_some()
+                || die.is_some_and(|(tag, _)| {
+                    matches!(
+                        tag,
+                        tag::BASE_TYPE
+                            | tag::STRUCTURE_TYPE
+                            | tag::CLASS_TYPE
+                            | tag::UNION_TYPE
+                            | tag::ENUMERATION_TYPE
+                            | tag::POINTER_TYPE
+                            | tag::SUBROUTINE_TYPE
+                            | tag::UNSPECIFIED_TYPE
+                            | tag::FORMAL_PARAMETER
+                            | tag::UNSPECIFIED_PARAMETERS
+                            | tag::IMPORTED_UNIT
+                    )
+                });
+        }
+        self.described.insert(key, found);
+        found
+    }
+
     fn resolve_unit(&mut self, u: &Unit) {
         let defs = std::mem::take(&mut self.defs);
         let funcs = std::mem::take(&mut self.funcs);
@@ -2699,6 +4120,39 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.size = rd.size;
             td.align = rd.align;
             td.declaration_only = rd.decl;
+            // A larger class goes through memory unless it is one vector.
+            // 32-bit ARM code with hard float has a register for a short one.
+            let vector_size = match rd.size {
+                Some(32 | 64) => true,
+                Some(8 | 16) => self.rd.arch == Arch::Arm,
+                _ => false,
+            };
+            let one_vector = vector_size
+                && rd.fields.iter().any(|f| {
+                    f.offset == 0 && self.type_size(f.ty, 0) == rd.size && self.is_vector(f.ty, 0)
+                });
+            let class = matches!(rd.kind, DefKind::Struct | DefKind::Union);
+            td.passed = match rd.size {
+                _ if one_vector => Some(Passed::Vector),
+                Some(size @ 1..=16) if class && rd.passed.is_none() => {
+                    let class = Some(RefOrSig::Ref(rd.die));
+                    match u.language {
+                        Language::Cpp { .. } => {
+                            Some(self.passed(class, 0).unwrap_or(Passed::Unknown))
+                        }
+                        Language::Rust if size > 8 && self.pair(class) => Some(Passed::Value),
+                        _ => None,
+                    }
+                }
+                Some(0..=16) => rd.passed,
+                _ => None,
+            };
+            // 32-bit ARM code can have a larger class in registers, too. Only
+            // of C it is known that every one is passed by value.
+            if self.rd.arch == Arch::Arm && class && !rd.decl && u.language != Language::C {
+                let said = td.passed.or(rd.passed);
+                td.passed = said.or(Some(Passed::Unknown));
+            }
             if rd.kind == DefKind::Typedef || rd.kind == DefKind::Enum {
                 if rd.target.is_some() || rd.kind == DefKind::Typedef {
                     td.target = Some(self.ty_opt(rd.target, 0));
@@ -2767,13 +4221,14 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 ChainInfo::default()
             };
             let linkage = f.linkage.or(ci.linkage);
-            let name = f
-                .name
-                .or(ci.name)
-                .or_else(|| linkage.clone())
-                .unwrap_or_else(|| format!("__anon_func_{:x}", f.low));
+            let name = match f.name.or(ci.name).or_else(|| linkage.clone()) {
+                Some(name) => name,
+                // Its name is not resolved.
+                None if self.rd.places.is_some() => continue,
+                None => format!("__anon_func_{:x}", f.low),
+            };
             let ret_ref = f.ret.or(ci.ty);
-            let ret = match ret_ref {
+            let mut ret = match ret_ref {
                 None => None,
                 Some(_) => Some(self.ty_opt(ret_ref, 0)),
             };
@@ -2783,8 +4238,23 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     self.limits.max_variables_per_function
                 ));
             }
-            let params: Vec<Variable> = f.params.into_iter().map(|v| self.var(v)).collect();
-            let locals: Vec<Variable> = f.locals.into_iter().map(|v| self.var(v)).collect();
+            let mut params = f.params;
+            let mut locals = f.locals;
+            let reordered = f.instance && self.reorder(&mut params, &ci.params);
+            let name_only = ret_ref.is_none()
+                && params.is_empty()
+                && ci.params.is_empty()
+                && !(f.variadic || ci.variadic || f.prototyped || ci.prototyped)
+                && !self.describes_types(u)
+                && !f
+                    .chain
+                    .and_then(|die| self.rd.unit_of(die).copied())
+                    .is_some_and(|unit| self.describes_types(&unit));
+            if u.language == Language::Go && ret.is_none() {
+                ret = self.go_result(&mut params, &mut locals);
+            }
+            let params: Vec<Variable> = params.into_iter().map(|v| self.var(v)).collect();
+            let locals: Vec<Variable> = locals.into_iter().map(|v| self.var(v)).collect();
             let signature = Signature {
                 ret,
                 params: params
@@ -2802,8 +4272,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 high: f.high,
                 signature,
                 params,
+                reordered,
+                name_only,
                 locals,
                 external: f.external || ci.external,
+                rust: u.language == Language::Rust,
+                c: u.language == Language::C,
+                go: u.language == Language::Go,
             });
         }
 
@@ -2966,7 +4441,20 @@ impl<'a, 'l> Ctx<'a, 'l> {
         if td.declaration_only {
             return;
         }
-        if list.iter().any(|&i| same_def(&self.out.types[i], &td)) {
+        if let Some(&i) = list.iter().find(|&&i| same_def(&self.out.types[i], &td)) {
+            // One unit can say more about a class than another. Two that
+            // contradict each other settle nothing, nor does a third.
+            let said = &mut self.out.types[i].passed;
+            *said = match (*said, td.passed) {
+                _ if self.disputed.contains(&i) => return,
+                (None, other) | (other, None) => other,
+                (Some(Passed::Unknown), other) | (other, Some(Passed::Unknown)) => other,
+                (one, other) if one == other => one,
+                _ => {
+                    self.disputed.insert(i);
+                    Some(Passed::Unknown)
+                }
+            };
             return;
         }
         if let Some(&i) = list.iter().find(|&&i| self.out.types[i].declaration_only) {
@@ -2988,7 +4476,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             return;
         }
         let new_name = format!("{}#{}", td.name, n + 1);
-        self.out.problem(format!(
+        self.out.note(format!(
             "{} {} is defined differently in the unit at 0x{:x}; kept as {new_name}",
             kind_word(td.kind),
             td.name,
@@ -3011,7 +4499,10 @@ struct ChainInfo {
     ty: Option<RefOrSig>,
     external: bool,
     cc: Option<String>,
+    /// The declaration states its parameters, if it has any.
+    prototyped: bool,
     variadic: bool,
+    params: Vec<DieRef>,
 }
 
 fn subrange_count(a: &[Attr]) -> Option<u64> {
@@ -3106,6 +4597,7 @@ fn rename_def(td: &mut TypeDef, map: &HashMap<String, String>) {
     }
 }
 
+/// How the class is passed is left out: units tell it to different depths.
 fn same_def(a: &TypeDef, b: &TypeDef) -> bool {
     a.kind == b.kind
         && a.size == b.size
@@ -3118,7 +4610,7 @@ fn same_def(a: &TypeDef, b: &TypeDef) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::types::model::DebugLimits;
 
@@ -3207,7 +4699,11 @@ mod tests {
                 addr: self.get(".debug_addr"),
                 ranges: self.get(".debug_ranges"),
                 rnglists: self.get(".debug_rnglists"),
+                loc: self.get(".debug_loc"),
+                loclists: self.get(".debug_loclists"),
                 types: self.get(".debug_types"),
+                relocated: None,
+                symbols: None,
             }
         }
 
@@ -3560,12 +5056,12 @@ mod tests {
         let main = func(&d, "main");
         assert_eq!((main.low, main.high), (0x1060, Some(0x10e8)));
         let p = func(&d, "process");
-        assert_eq!(
-            p.params[0].location,
-            Location::Complex {
-                what: "location list".into()
-            }
-        );
+        // n and label: lists whose first range, the entry, has DW_OP_reg5
+        // and DW_OP_reg1.
+        for (index, name) in [(0, "rdi"), (2, "rdx")] {
+            let at = Location::Entry { name: name.into() };
+            assert_eq!(p.params[index].location, at);
+        }
         // count: DW_OP_reg4 RSI.
         assert_eq!(
             p.params[1].location,
@@ -3712,6 +5208,196 @@ mod tests {
             assert_eq!(w.params.len(), 2);
             let r = func(&d, "report");
             assert!(r.low != 0 && r.high.is_some());
+        }
+    }
+
+    #[test]
+    fn parameters_have_their_registers_at_the_entry() {
+        let at_entry = |name: &str| Location::Entry { name: name.into() };
+        // The entry of `work` is in the first of its two ranges; `why` is
+        // in rbx at the end of the second.
+        for n in ["ranges_gcc_dwarf4_O2.debug", "ranges_gcc_dwarf5_O2.debug"] {
+            let d = load(n);
+            for name in ["main", "work", "report"] {
+                let places: Vec<_> = func(&d, name).params.iter().map(|p| &p.location).collect();
+                assert_eq!(places, [&at_entry("rdi"), &at_entry("rsi")], "{n} {name}");
+            }
+        }
+        // `count` is in one register for the whole function.
+        let d = load("c_gcc_dwarf5_O2.debug");
+        let places: Vec<_> = func(&d, "process")
+            .params
+            .iter()
+            .map(|p| p.location.clone())
+            .collect();
+        let count = Location::Register { name: "rsi".into() };
+        assert_eq!(places, [at_entry("rdi"), count, at_entry("rdx")]);
+    }
+
+    #[test]
+    fn a_register_holds_at_the_entry_in_a_few_forms_only() {
+        let e = fixture("c_gcc_dwarf5_O2.debug");
+        let rd = reader(e.sections());
+        for (expression, register) in [
+            (&[0x55][..], Some(5)),
+            (&[0x90, 0x11], Some(17)),
+            // entry_value(reg1), with and without stack_value.
+            (&[0xa3, 1, 0x51, 0x9f], Some(1)),
+            (&[0xf3, 1, 0x51, 0x9f], Some(1)),
+            (&[0xa3, 1, 0x51], Some(1)),
+            // breg5 0; breg5 -8, stack_value; reg5 piece 8 reg4 piece 8.
+            (&[0x75, 0], None),
+            (&[0x75, 0x78, 0x9f], None),
+            (&[0x55, 0x93, 8, 0x54, 0x93, 8], None),
+            // entry_value(breg5 8); entry_value(reg1), plus_uconst 1.
+            (&[0xa3, 2, 0x75, 8, 0x9f], None),
+            (&[0xa3, 1, 0x51, 0x23, 1, 0x9f], None),
+            (&[0xa3, 9, 0x51], None),
+            (&[0x90], None),
+            (&[], None),
+        ] {
+            assert_eq!(whole_register(&rd, expression), register, "{expression:x?}");
+        }
+    }
+
+    fn reader(s: Sections<'_>) -> Reader<'_> {
+        Reader {
+            s,
+            le: true,
+            arch: Arch::X86_64,
+            units: Vec::new(),
+            by_sect: [Vec::new(), Vec::new()],
+            tables: Vec::new(),
+            sigs: HashMap::new(),
+            places: None,
+            lost_name: Cell::new(false),
+            lost_address: Cell::new(false),
+            offset_stated: Cell::new(false),
+            spoiled: Cell::new(false),
+            no_entry: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn a_location_list_is_read_at_one_address() {
+        let u8s = |values: &[u64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let mut unit = Unit {
+            sect: SECT_INFO,
+            off: 0,
+            end: 0,
+            die_start: 0,
+            version: 5,
+            unit_type: UT_COMPILE,
+            addr_size: 8,
+            dwarf64: false,
+            abbrev: 0,
+            str_offsets_base: None,
+            addr_base: Some(8),
+            rnglists_base: None,
+            loclists_base: Some(4),
+            language: Language::Other,
+            base: Some(Stated {
+                value: 0x1000,
+                placed: true,
+            }),
+            stands: false,
+            entry_unstated: false,
+            type_die: None,
+            signature: None,
+            ok: true,
+        };
+        // After a header of 8 bytes: 0x2000, 0x2010.
+        let addr = [vec![0; 8], u8s(&[0x2000, 0x2010])].concat();
+        let start_end = [&[7][..], &u8s(&[0x2000, 0x2010]), &[1, 0x55]].concat();
+        let start_length = [&[8][..], &u8s(&[0x2000]), &[0x10, 1, 0x55]].concat();
+        let new_base = [&[6][..], &u8s(&[0x1ff0]), &[4, 0x10, 0x20, 1, 0x55]].concat();
+        for list in [
+            &[2, 0, 1, 1, 0x55][..],
+            &[3, 0, 0x10, 1, 0x55],
+            &[1, 0, 4, 0, 0x10, 1, 0x55],
+            // Offsets from the unit's own base.
+            &[4, 0x80, 0x20, 0x90, 0x20, 1, 0x55],
+            &start_end,
+            &start_length,
+            &new_base,
+            // The views of the next entry; an empty range before it.
+            &[9, 0, 1, 3, 0, 0x10, 1, 0x55],
+            &[3, 0, 0, 1, 0x51, 3, 0, 0x10, 1, 0x55],
+            // Where no other holds, wherever it stands.
+            &[5, 1, 0x55, 3, 1, 0x10, 1, 0x51],
+        ] {
+            let list = [&[0; 8][..], list, &[0]].concat();
+            let attr = |val| Attr {
+                name: at::LOCATION,
+                form: form::SEC_OFFSET,
+                val,
+            };
+            let rd = reader(Sections {
+                addr: Some(&addr),
+                loclists: Some(&list),
+                ..Default::default()
+            });
+            let found = rd.location_at(&unit, &attr(Val::SecOff(8)), 0x2000);
+            assert_eq!(found, Some(&[0x55][..]), "{list:x?}");
+            // The offset table: its first word leads 4 bytes on, to the list.
+            let mut indexed = list.clone();
+            indexed[4] = 4;
+            let rd = reader(Sections {
+                addr: Some(&addr),
+                loclists: Some(&indexed),
+                ..Default::default()
+            });
+            assert_eq!(rd.location_at(&unit, &attr(Val::LocX(0)), 0x2000), found);
+            assert_eq!(
+                rd.location_at(&unit, &attr(Val::LocX(u64::MAX)), 0x2000),
+                None
+            );
+            for n in 0..list.len() - 1 {
+                let rd = reader(Sections {
+                    addr: Some(&addr),
+                    loclists: Some(&list[..n]),
+                    ..Default::default()
+                });
+                // A list that is cut has no entry past the cut.
+                let cut = rd.location_at(&unit, &attr(Val::SecOff(8)), 0x2000);
+                assert!(cut.is_none() || cut == found, "{n}: {list:x?}");
+            }
+        }
+        // DWARF 4: pairs from the unit's base, a new base, the end.
+        unit.version = 4;
+        let list = [
+            u8s(&[0, 0x10]),
+            vec![1, 0, 0x51],
+            u8s(&[u64::MAX, 0x1ff0, 0x10, 0x20]),
+            vec![1, 0, 0x55],
+            u8s(&[0, 0]),
+        ]
+        .concat();
+        let rd = reader(Sections {
+            loc: Some(&list),
+            ..Default::default()
+        });
+        let attr = Attr {
+            name: at::LOCATION,
+            form: form::SEC_OFFSET,
+            val: Val::SecOff(0),
+        };
+        let at = |address| rd.location_at(&unit, &attr, address);
+        assert_eq!(at(0x1000), Some(&[0x51][..]));
+        assert_eq!(at(0x2000), Some(&[0x55][..]));
+        assert_eq!(at(0x2010), None);
+        for n in 0..list.len() {
+            let rd = reader(Sections {
+                loc: Some(&list[..n]),
+                ..Default::default()
+            });
+            let cut = rd.location_at(&unit, &attr, 0x2000);
+            assert!(cut.is_none() || cut == Some(&[0x55][..]), "{n}");
         }
     }
 
@@ -3887,6 +5573,1090 @@ mod tests {
             ..Default::default()
         };
         read(&sec, true, Arch::X86_64, limits)
+    }
+
+    /// A unit written DIE by DIE, each with an abbreviation of its own.
+    struct Dies {
+        version: u16,
+        info: Vec<u8>,
+        abbrev: Vec<u8>,
+        count: u64,
+    }
+
+    /// An attribute: a number, a text, a reference, a flag, an address, or
+    /// an expression.
+    enum A<'a> {
+        N(u16, u64),
+        S(u16, &'a str),
+        R(u16, u32),
+        F(u16),
+        P(u16, u64),
+        /// A reference to a unit before this one.
+        G(u16, u32),
+        X(u16, &'a [u8]),
+    }
+
+    impl Dies {
+        fn new(version: u16, language: u64, producer: &str) -> Self {
+            let mut dies = Dies {
+                version,
+                info: vec![0; if version >= 5 { 12 } else { 11 }],
+                abbrev: Vec::new(),
+                count: 0,
+            };
+            let attrs = [A::N(at::LANGUAGE, language), A::S(at::PRODUCER, producer)];
+            // 0 is no language: the unit does not state one.
+            let stated = usize::from(language == 0);
+            dies.die(tag::COMPILE_UNIT, true, &attrs[stated..]);
+            dies
+        }
+
+        /// Returns its offset, for references to it.
+        fn die(&mut self, tag: u16, children: bool, attrs: &[A]) -> u32 {
+            let offset = self.info.len() as u32;
+            self.count += 1;
+            leb(self.count, &mut self.info);
+            for value in [self.count, tag.into(), children.into()] {
+                leb(value, &mut self.abbrev);
+            }
+            for attr in attrs {
+                let (name, form) = match *attr {
+                    A::N(name, value) => {
+                        leb(value, &mut self.info);
+                        (name, form::UDATA)
+                    }
+                    A::S(name, text) => {
+                        s(text, &mut self.info);
+                        (name, form::STRING)
+                    }
+                    A::R(name, to) => {
+                        r4(to, &mut self.info);
+                        (name, form::REF4)
+                    }
+                    A::G(name, to) => {
+                        r4(to, &mut self.info);
+                        (name, form::REF_ADDR)
+                    }
+                    A::F(name) => (name, form::FLAG_PRESENT),
+                    A::P(name, address) => {
+                        self.info.extend(address.to_le_bytes());
+                        (name, form::ADDR)
+                    }
+                    A::X(name, expression) => {
+                        leb(expression.len() as u64, &mut self.info);
+                        self.info.extend(expression);
+                        (name, form::EXPRLOC)
+                    }
+                };
+                leb(name.into(), &mut self.abbrev);
+                leb(form.into(), &mut self.abbrev);
+            }
+            self.abbrev.extend([0, 0]);
+            offset
+        }
+
+        fn end(&mut self) {
+            self.info.push(0);
+        }
+
+        fn base(&mut self, name: &str, encoding: u64, size: u64) -> u32 {
+            let attrs = [
+                A::S(at::NAME, name),
+                A::N(at::ENCODING, encoding),
+                A::N(at::BYTE_SIZE, size),
+            ];
+            self.die(tag::BASE_TYPE, false, &attrs)
+        }
+
+        /// The start of a struct, up to its members.
+        fn class(&mut self, name: &str, size: u64) -> u32 {
+            let attrs = [A::S(at::NAME, name), A::N(at::BYTE_SIZE, size)];
+            self.die(tag::STRUCTURE_TYPE, true, &attrs)
+        }
+
+        fn member(&mut self, ty: u32, offset: u64) {
+            let attrs = [
+                A::S(at::NAME, "m"),
+                A::R(at::TYPE, ty),
+                A::N(at::DATA_MEMBER_LOCATION, offset),
+            ];
+            self.die(tag::MEMBER, false, &attrs);
+        }
+
+        fn read(self) -> DebugInfo {
+            let read = read_units([self]);
+            assert!(!read.is_partial(), "{:?}", read.problems);
+            read
+        }
+    }
+
+    #[test]
+    fn a_second_definition_of_a_name_is_nothing_unread() {
+        let units = [4, 8].map(|size| {
+            let mut d = Dies::new(4, 0x04, "clang version 18.1.3");
+            let attrs = [A::S(at::NAME, "S"), A::N(at::BYTE_SIZE, size)];
+            d.die(tag::STRUCTURE_TYPE, false, &attrs);
+            d
+        });
+        let read = read_units(units);
+        assert_eq!(
+            (read.types.len(), read.notes),
+            (2, 1),
+            "{:?}",
+            read.problems
+        );
+        assert!(read.is_partial() && read.is_whole());
+    }
+
+    fn read_units(units: impl IntoIterator<Item = Dies>) -> DebugInfo {
+        read_units_of(Arch::X86_64, units)
+    }
+
+    fn read_units_of(arch: Arch, units: impl IntoIterator<Item = Dies>) -> DebugInfo {
+        let (info, abbrev) = units_of(units);
+        let sections = Sections {
+            info: Some(&info),
+            abbrev: Some(&abbrev),
+            ..Default::default()
+        };
+        read(&sections, true, arch, &DebugLimits::default())
+    }
+
+    fn units_of(units: impl IntoIterator<Item = Dies>) -> (Vec<u8>, Vec<u8>) {
+        let (mut info, mut abbrev) = (Vec::new(), Vec::new());
+        for mut unit in units {
+            unit.end();
+            let length = unit.info.len() as u32 - 4;
+            unit.info[..4].copy_from_slice(&length.to_le_bytes());
+            unit.info[4..6].copy_from_slice(&unit.version.to_le_bytes());
+            let table = (abbrev.len() as u32).to_le_bytes();
+            if unit.version >= 5 {
+                // DW_UT_compile, and the size of an address.
+                unit.info[6..8].copy_from_slice(&[1, 8]);
+                unit.info[8..12].copy_from_slice(&table);
+            } else {
+                unit.info[6..10].copy_from_slice(&table);
+                unit.info[10] = 8;
+            }
+            info.append(&mut unit.info);
+            abbrev.append(&mut unit.abbrev);
+            abbrev.push(0);
+        }
+        (info, abbrev)
+    }
+
+    #[derive(Debug)]
+    struct Named(Vec<(&'static str, u64)>);
+
+    impl FunctionSymbols for Named {
+        fn has(&self, address: u64, name: &str) -> bool {
+            self.0.iter().any(|row| row.0 == name && row.1 == address)
+        }
+    }
+
+    /// GCC lists the entry of a function with several ranges first, Clang
+    /// last. A stated entry decides, then the symbol of the function.
+    #[test]
+    fn the_entry_of_a_function_with_code_in_several_places() {
+        use A::{F, N, P, R, S};
+        let last = u64::MAX;
+        let lists = [
+            [0x1000, 0x1010, 0x2000, 0x2010, 0, 0],
+            // What linkers leave of a copy of the function they left out.
+            [0, 0x10, 0, 0x20, 0, 0],
+            [0, 0x10, 0x20, 0x30, 0, 0],
+            [last - 1, last, last - 1, last, 0, 0],
+        ];
+        let ranges: Vec<u8> = lists
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let (gcc, clang) = ("GNU C++14 13.2.0", "clang version 18.1.3");
+        let here = |(producer, entry, symbols, expected)| (0, producer, entry, symbols, expected);
+        let gone = (1..lists.len()).map(|list| (list, clang, None, vec![], None));
+        let cases = [
+            (gcc, None, vec![], Some(0x1000)),
+            (clang, None, vec![], None),
+            (clang, Some(0x2000), vec![], Some(0x2000)),
+            (clang, Some(0x2004), vec![("_Z1fv", 0x1000)], Some(0x2004)),
+            // It lies in none of the ranges.
+            (clang, Some(0x3000), vec![], None),
+            (clang, None, vec![("_Z1fv", 0x2000)], Some(0x2000)),
+            (gcc, None, vec![("_Z1fv", 0x2000)], Some(0x2000)),
+            // Not at the start of a range; other names; two places.
+            (clang, None, vec![("_Z1fv", 0x2004)], None),
+            (
+                clang,
+                None,
+                vec![("f", 0x2000), ("_Z1fv.cold", 0x1000)],
+                None,
+            ),
+            (
+                clang,
+                None,
+                vec![("_Z1fv", 0x1000), ("_Z1fv", 0x2000)],
+                None,
+            ),
+        ];
+        for (list, producer, entry, symbols, expected) in cases.map(here).into_iter().chain(gone) {
+            let mut d = Dies::new(4, 0x04, producer);
+            let attrs = [
+                S(at::NAME, "f"),
+                S(at::LINKAGE_NAME, "_Z1fv"),
+                F(at::DECLARATION),
+            ];
+            let declared = d.die(tag::SUBPROGRAM, false, &attrs);
+            let mut attrs = vec![
+                R(at::SPECIFICATION, declared),
+                N(at::RANGES, list as u64 * 48),
+            ];
+            attrs.extend(entry.map(|entry| P(at::ENTRY_PC, entry)));
+            d.die(tag::SUBPROGRAM, false, &attrs);
+            let (info, abbrev) = units_of([d]);
+            let symbols = Named(symbols);
+            let sections = Sections {
+                info: Some(&info),
+                abbrev: Some(&abbrev),
+                ranges: Some(&ranges),
+                symbols: Some(&symbols),
+                ..Default::default()
+            };
+            let read = read(&sections, true, Arch::X86_64, &DebugLimits::default());
+            let case = format!("{list}, {producer}, {entry:?}, {symbols:?}");
+            let low: Vec<u64> = read.functions.iter().map(|function| function.low).collect();
+            assert_eq!(low, Vec::from_iter(expected), "{case}");
+            let counted = read
+                .problems
+                .iter()
+                .any(|problem| problem.starts_with("1 function with code in several places"));
+            let missing = list == 0 && expected.is_none();
+            assert_eq!(counted, missing, "{case}: {:?}", read.problems);
+            assert_eq!(read.is_partial(), missing, "{case}: {:?}", read.problems);
+            // The one an earlier version chose is taken back.
+            assert!(read.is_whole(), "{case}: {:?}", read.problems);
+        }
+    }
+
+    /// GCC does not state how a class is passed. Its members say it, those
+    /// written by the programmer only from DWARF 5 on.
+    #[test]
+    fn the_members_of_a_class_say_how_it_is_passed() {
+        use A::{F, N, R, S};
+        let (value, reference) = (Some(Passed::Value), Some(Passed::Reference));
+        let unknown = Some(Passed::Unknown);
+        // A class, a function of it, what that takes (a reference to copy
+        // or to move from, a number), a mark, and the result in DWARF 5.
+        let cases = [
+            ("plain area", "n", 0, value),
+            ("made made", "n", 0, value),
+            ("copied copied", "c", 0, reference),
+            ("moved moved", "m", 0, reference),
+            ("ended ~ended", "", 0, reference),
+            ("implicit implicit", "c", at::ARTIFICIAL, value),
+            ("defaulted defaulted", "c", at::DEFAULTED, value),
+            ("deleted deleted", "c", at::DELETED, reference),
+            // The number may have a default, which is not stated.
+            ("loose loose", "cn", 0, unknown),
+            // Without a copy constructor it has a deleted one.
+            ("assigned operator=", "m", 0, reference),
+            ("replaced operator=", "c", 0, value),
+            ("shape area", "", at::VIRTUALITY, reference),
+        ];
+        for (version, producer) in [(5, "GNU C++17 13.2.0"), (4, "GNU C++17 13.2.0"), (5, "c++")] {
+            let mut d = Dies::new(version, 0x21, producer);
+            let long = d.base("long long", 5, 8);
+            let mut classes = HashMap::new();
+            for (names, takes, mark, _) in cases {
+                let (class, function) = names.split_once(' ').unwrap();
+                let own = d.class(class, 8);
+                d.member(long, 0);
+                let constant = d.die(tag::CONST_TYPE, false, &[R(at::TYPE, own)]);
+                let copy = d.die(tag::REFERENCE_TYPE, false, &[R(at::TYPE, constant)]);
+                let from = d.die(tag::RVALUE_REFERENCE_TYPE, false, &[R(at::TYPE, own)]);
+                let mut attrs = vec![S(at::NAME, function), F(at::DECLARATION)];
+                match mark {
+                    0 => {}
+                    at::DEFAULTED | at::VIRTUALITY => attrs.push(N(mark, 1)),
+                    _ => attrs.push(F(mark)),
+                }
+                d.die(tag::SUBPROGRAM, true, &attrs);
+                d.die(tag::FORMAL_PARAMETER, false, &[F(at::ARTIFICIAL)]);
+                for taken in takes.chars() {
+                    let ty = match taken {
+                        'c' => copy,
+                        'm' => from,
+                        _ => long,
+                    };
+                    d.die(tag::FORMAL_PARAMETER, false, &[R(at::TYPE, ty)]);
+                }
+                d.end();
+                d.end();
+                classes.insert(class, own);
+            }
+            let opaque = d.die(
+                tag::STRUCTURE_TYPE,
+                false,
+                &[S(at::NAME, "opaque"), F(at::DECLARATION)],
+            );
+            let mut held = Vec::new();
+            for (name, base, passed) in [
+                ("of_plain", classes["plain"], value),
+                ("of_deleted", classes["deleted"], reference),
+                ("of_shape", classes["shape"], reference),
+                ("of_opaque", opaque, unknown),
+            ] {
+                d.class(name, 16);
+                d.die(tag::INHERITANCE, false, &[R(at::TYPE, base)]);
+                d.member(long, 8);
+                d.end();
+                held.push((name, passed));
+            }
+            let read = d.read();
+            for (names, _, mark, passed) in cases {
+                let (class, function) = names.split_once(' ').unwrap();
+                // Without a mark it may be `= default`, too.
+                let written = mark == 0 && passed == reference && function.contains(class);
+                let known = version == 5 && producer != "c++" || !written;
+                let found = ty(&read, DefKind::Struct, class).passed;
+                assert_eq!(
+                    found,
+                    if known { passed } else { unknown },
+                    "{names} {version} {producer}"
+                );
+            }
+            for (name, passed) in held {
+                assert_eq!(ty(&read, DefKind::Struct, name).passed, passed, "{name}");
+            }
+        }
+    }
+
+    /// A NEON vector in a structure has a floating-point register in 32-bit
+    /// ARM code with hard float; an array of the same size has not. Compilers
+    /// do not write the size of a vector.
+    #[test]
+    fn a_structure_of_one_vector_says_so() {
+        use A::{F, R};
+        let vector = Some(Passed::Vector);
+        for (arch, short) in [
+            (Arch::Arm, vector),
+            (Arch::Aarch64, None),
+            (Arch::X86_64, None),
+        ] {
+            let mut d = Dies::new(5, 0x0c, "GNU 13.2.0");
+            let int = d.base("int", 5, 4);
+            let arrays = [("two", 2, true), ("four", 4, true), ("eight", 8, true)];
+            for (name, count, vector) in arrays.into_iter().chain([("list", 2, false)]) {
+                let attrs = [R(at::TYPE, int), F(at::GNU_VECTOR)];
+                let attrs = &attrs[..1 + usize::from(vector)];
+                let held = d.die(tag::ARRAY_TYPE, true, attrs);
+                d.die(tag::SUBRANGE_TYPE, false, &[A::N(at::COUNT, count)]);
+                d.end();
+                d.class(name, count * 4);
+                d.member(held, 0);
+                d.end();
+            }
+            let read = read_units_of(arch, [d]);
+            let classes = [
+                ("two", short),
+                ("four", short),
+                ("eight", vector),
+                ("list", None),
+            ];
+            for (name, passed) in classes {
+                assert_eq!(ty(&read, DefKind::Struct, name).passed, passed, "{name}");
+            }
+        }
+    }
+
+    /// `int f(struct four q, int n, double x)`, or with `result`
+    /// `struct four f(int n, double x)`, without a linkage name, in a unit of
+    /// `language` (0: it does not state one). `four` is 32 bytes of `double`s
+    /// and has a destructor unless the unit is C.
+    pub(in crate::types) fn four_doubles(language: u64, result: bool) -> DebugInfo {
+        use A::{F, N, P, R, S};
+        let mut d = Dies::new(5, language, "GNU 13.2.0");
+        let (int, double) = (d.base("int", 5, 4), d.base("double", 4, 8));
+        let four = d.class("four", 32);
+        for at in 0..4 {
+            d.member(double, at * 8);
+        }
+        if language != 0x0c {
+            let ended = [S(at::NAME, "~four"), F(at::DECLARATION)];
+            d.die(tag::SUBPROGRAM, true, &ended);
+            d.die(tag::FORMAL_PARAMETER, false, &[F(at::ARTIFICIAL)]);
+            d.end();
+        }
+        d.end();
+        let returned = if result { four } else { int };
+        let named = [S(at::NAME, "f"), R(at::TYPE, returned)];
+        let [name, ty] = named;
+        let place = [P(at::LOW_PC, 0x1000), N(at::HIGH_PC, 16)];
+        let [low, high] = place;
+        d.die(tag::SUBPROGRAM, true, &[name, ty, low, high]);
+        let params = [("q", four), ("n", int), ("x", double)];
+        for (name, ty) in &params[usize::from(result)..] {
+            let param = [S(at::NAME, name), R(at::TYPE, *ty)];
+            d.die(tag::FORMAL_PARAMETER, false, &param);
+        }
+        d.end();
+        let read = read_units_of(Arch::Arm, [d]);
+        assert!(!read.is_partial(), "{:?}", read.problems);
+        read
+    }
+
+    /// Only a unit that says it is C is known to pass every class by value.
+    /// In an ARM file the others say of each class that it is not known.
+    #[test]
+    fn a_function_says_whether_its_unit_is_c() {
+        for language in [0x01, 0x02, 0x0c, 0x1d, 0x2c, 0x3e] {
+            let read = four_doubles(language, false);
+            assert!(func(&read, "f").c, "{language:#x}");
+            assert_eq!(ty(&read, DefKind::Struct, "four").passed, None);
+        }
+        // None, C++, Objective-C, Rust, Go and an assembler.
+        for language in [0, 0x04, 0x21, 0x2b, 0x10, 0x1c, 0x16, 0x8001] {
+            let read = four_doubles(language, false);
+            assert!(!func(&read, "f").c, "{language:#x}");
+            let passed = ty(&read, DefKind::Struct, "four").passed;
+            assert_eq!(passed, Some(Passed::Unknown), "{language:#x}");
+        }
+    }
+
+    /// C and Objective-C have no classes of that kind. C17 and C++17 have
+    /// numbers side by side.
+    #[test]
+    fn only_the_languages_of_cpp_have_such_classes() {
+        let cpp = [0x04, 0x11, 0x19, 0x1a, 0x21, 0x2a, 0x2b, 0x3a];
+        let c = [0x01, 0x02, 0x0c, 0x10, 0x1d, 0x2c, 0x3e];
+        let units = cpp.iter().chain(&c).map(|&language| {
+            let mut d = Dies::new(5, language, "GNU 13.2.0");
+            let long = d.base("long long", 5, 8);
+            d.class(&format!("of_{language:x}"), 8);
+            d.member(long, 0);
+            d.end();
+            d
+        });
+        let read = read_units(units);
+        assert!(!read.is_partial(), "{:?}", read.problems);
+        for language in cpp.iter().chain(&c) {
+            let passed = ty(&read, DefKind::Struct, &format!("of_{language:x}")).passed;
+            let expected = cpp.contains(language).then_some(Passed::Value);
+            assert_eq!(passed, expected, "{language:#x}");
+        }
+    }
+
+    /// Units that describe one class to different depths describe one class.
+    #[test]
+    fn what_units_say_of_one_class_is_joined() {
+        use A::{F, N, R, S};
+        // Clang states it, GCC shows the copy constructor.
+        let stated = |how: u64| {
+            let mut d = Dies::new(5, 0x21, "clang version 18.1.3");
+            let long = d.base("long long", 5, 8);
+            let attrs = [
+                S(at::NAME, "one"),
+                N(at::BYTE_SIZE, 8),
+                N(at::CALLING_CONVENTION, how),
+            ];
+            d.die(tag::STRUCTURE_TYPE, true, &attrs);
+            d.member(long, 0);
+            d.end();
+            d
+        };
+        let shown = |version| {
+            let mut d = Dies::new(version, 0x21, "GNU C++14 13.2.0");
+            let long = d.base("long long", 5, 8);
+            let own = d.class("one", 8);
+            d.member(long, 0);
+            let copy = d.die(tag::REFERENCE_TYPE, false, &[R(at::TYPE, own)]);
+            d.die(tag::SUBPROGRAM, true, &[S(at::NAME, "one")]);
+            d.die(tag::FORMAL_PARAMETER, false, &[F(at::ARTIFICIAL)]);
+            d.die(tag::FORMAL_PARAMETER, false, &[R(at::TYPE, copy)]);
+            d.end();
+            d.end();
+            d
+        };
+        let c = || {
+            let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+            let long = d.base("long long", 5, 8);
+            d.class("one", 8);
+            d.member(long, 0);
+            d.end();
+            d
+        };
+        let (reference, value) = (4, 5);
+        for (units, passed) in [
+            (vec![c(), c()], None),
+            (vec![shown(4), c()], Some(Passed::Unknown)),
+            (vec![shown(4), shown(5)], Some(Passed::Reference)),
+            (vec![shown(5), shown(4)], Some(Passed::Reference)),
+            (vec![c(), stated(value), shown(4)], Some(Passed::Value)),
+            (
+                vec![stated(value), stated(reference), stated(value)],
+                Some(Passed::Unknown),
+            ),
+        ] {
+            let read = read_units(units);
+            assert!(!read.is_partial(), "{:?}", read.problems);
+            assert_eq!(read.types.len(), 1, "{:?}", read.types);
+            assert_eq!(read.types[0].passed, passed);
+        }
+    }
+
+    /// Each union holds a hundred of the one before, which are as large. To
+    /// follow them all would take a hundred steps to the seventh power.
+    #[test]
+    fn unions_of_one_size_are_not_followed_without_end() {
+        let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+        let long = d.base("long long", 5, 8);
+        let mut last = d.class("last", 32);
+        for offset in [0, 8, 16, 24] {
+            d.member(long, offset);
+        }
+        d.end();
+        for level in 0..7 {
+            let attrs = [
+                A::S(at::NAME, &format!("u{level}")),
+                A::N(at::BYTE_SIZE, 32),
+            ];
+            let union = d.die(tag::UNION_TYPE, true, &attrs);
+            for _ in 0..100 {
+                d.member(last, 0);
+            }
+            d.end();
+            last = union;
+        }
+        let read = read_units([d]);
+        assert_eq!(ty(&read, DefKind::Union, "u0").passed, None);
+        // Not looked into to the end, so it may be a vector.
+        let top = ty(&read, DefKind::Union, "u6").passed;
+        assert_eq!(top, Some(Passed::Vector));
+    }
+
+    /// GCC lists a parameter last whose value it knows. The register each one
+    /// has stays with it.
+    #[test]
+    fn the_parameters_of_a_copy_are_in_the_order_of_the_declaration() {
+        use A::{N, P, R, S, X};
+        for (listed, expected, reordered) in [
+            (&[0usize, 1][..], "a rdi, b rsi", false),
+            (&[1, 0], "a rsi, b rdi", true),
+            (&[1], "a -, b rdi", true),
+            (&[], "a -, b -", true),
+            // Listed twice, and in two places.
+            (&[1, 1], "a -, b -", true),
+            // This does not say which it is; the order stays.
+            (&[1, 2], "b rdi, x rsi", true),
+        ] {
+            let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+            let long = d.base("long long", 5, 8);
+            let f = d.die(tag::SUBPROGRAM, true, &[S(at::NAME, "f")]);
+            let declared = ["a", "b"].map(|name| {
+                let attrs = [S(at::NAME, name), R(at::TYPE, long)];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs)
+            });
+            d.end();
+            let attrs = [
+                R(at::ABSTRACT_ORIGIN, f),
+                P(at::LOW_PC, 0x1000),
+                N(at::HIGH_PC, 16),
+            ];
+            d.die(tag::SUBPROGRAM, true, &attrs);
+            for (&which, register) in listed.iter().zip([5, 4]) {
+                let place = [op::REG0 + register];
+                let own = match declared.get(which) {
+                    Some(origin) => R(at::ABSTRACT_ORIGIN, *origin),
+                    None => S(at::NAME, "x"),
+                };
+                d.die(
+                    tag::FORMAL_PARAMETER,
+                    false,
+                    &[own, X(at::LOCATION, &place)],
+                );
+            }
+            d.end();
+            let read = d.read();
+            let f = func(&read, "f");
+            let shown: Vec<String> = f
+                .params
+                .iter()
+                .map(|param| match &param.location {
+                    Location::Register { name } => format!("{} {name}", param.name),
+                    Location::None => format!("{} -", param.name),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(shown.join(", "), expected);
+            assert_eq!(f.reordered, reordered, "{expected}");
+            let names = f.signature.params.iter().map(|(name, _)| name);
+            assert!(names.eq(f.params.iter().map(|param| &param.name)));
+            assert!(!expected.contains('-') || f.signature.params[0].1 == f.signature.params[1].1);
+        }
+    }
+
+    /// GCC lists a parameter of a copy where it is, and once more with the
+    /// value it always has. It is one parameter.
+    #[test]
+    fn a_parameter_listed_twice_is_one() {
+        use A::{N, P, R, S, X};
+        let (rdi, rsi, value) = ([op::REG0 + 5], [op::REG0 + 4], [0x30, op::STACK_VALUE]);
+        let (rdi, rsi, value) = (&rdi[..], &rsi[..], &value[..]);
+        for (listed, expected) in [
+            (&[(0usize, rdi), (1, rsi), (1, value)][..], "a rdi, b rsi"),
+            (&[(0, rdi), (1, value), (1, rsi)], "a rdi, b rsi"),
+            (&[(0, rdi), (1, rsi), (1, rsi), (0, value)], "a rdi, b rsi"),
+            (&[(1, rdi), (1, value)], "a -, b rdi"),
+            (&[(0, rdi), (0, rsi), (1, value)], "a -, b -"),
+            (&[(0, rdi), (0, rsi), (0, rdi)], "a -, b -"),
+            (&[(0, rdi), (0, rsi), (0, value), (0, rsi)], "a -, b -"),
+        ] {
+            let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+            let int = d.base("int", 5, 4);
+            let f = d.die(tag::SUBPROGRAM, true, &[S(at::NAME, "f")]);
+            let declared = ["a", "b"].map(|name| {
+                let attrs = [S(at::NAME, name), R(at::TYPE, int)];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs)
+            });
+            d.die(tag::UNSPECIFIED_PARAMETERS, false, &[]);
+            d.end();
+            let attrs = [
+                R(at::ABSTRACT_ORIGIN, f),
+                P(at::LOW_PC, 0x1000),
+                N(at::HIGH_PC, 16),
+            ];
+            d.die(tag::SUBPROGRAM, true, &attrs);
+            for &(which, place) in listed {
+                let origin = R(at::ABSTRACT_ORIGIN, declared[which]);
+                let attrs = [origin, X(at::LOCATION, place)];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs);
+            }
+            d.die(tag::UNSPECIFIED_PARAMETERS, false, &[]);
+            d.end();
+            let read = d.read();
+            let f = func(&read, "f");
+            let shown: Vec<String> = f
+                .params
+                .iter()
+                .map(|param| match &param.location {
+                    Location::Register { name } => format!("{} {name}", param.name),
+                    _ => format!("{} -", param.name),
+                })
+                .collect();
+            assert_eq!(shown.join(", "), expected);
+            assert!(f.reordered && f.signature.variadic, "{expected}");
+            assert_eq!(f.signature.params.len(), 2);
+        }
+    }
+
+    /// GCC passes `strm->state` in place of `strm` to `handle_compress` of
+    /// bzip2, and says so.
+    #[test]
+    fn a_parameter_whose_value_is_known_is_not_passed() {
+        use A::{N, P, R, S, X};
+        let reference = [op::GNU_PARAMETER_REF, 1, 0, 0, 0, op::STACK_VALUE];
+        let text = [op::ADDR, 0xe6, 0x11, 0x20, 8, 0, 0, 0, 0, op::STACK_VALUE];
+        let moved = [op::BREG0 + 5, 8, op::STACK_VALUE];
+        let entry = [op::GNU_ENTRY_VALUE, 1, op::REG0 + 5, op::STACK_VALUE];
+        for (place, copy, expected) in [
+            (X(at::LOCATION, &reference), true, true),
+            (X(at::LOCATION, &text), true, true),
+            (X(at::LOCATION, &[0x30, op::STACK_VALUE]), true, true),
+            (X(at::LOCATION, &[0x08, 0x9f, op::STACK_VALUE]), true, true),
+            (X(at::LOCATION, &[0x11, 0x7f, op::STACK_VALUE]), true, true),
+            (X(at::LOCATION, &[op::IMPLICIT_VALUE, 1, 7]), true, true),
+            (N(at::CONST_VALUE, 3), true, true),
+            // Another function's constant may still be passed.
+            (N(at::CONST_VALUE, 3), false, false),
+            // These read a register, a place in memory, or are cut short.
+            (X(at::LOCATION, &[op::REG0 + 5]), true, false),
+            (X(at::LOCATION, &moved), true, false),
+            (X(at::LOCATION, &entry), true, false),
+            (X(at::LOCATION, &text[..9]), true, false),
+            (X(at::LOCATION, &[0x08, op::STACK_VALUE]), true, false),
+            (X(at::LOCATION, &[]), true, false),
+        ] {
+            let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+            let int = d.base("int", 5, 4);
+            let f = d.die(tag::SUBPROGRAM, true, &[S(at::NAME, "f")]);
+            let attrs = [S(at::NAME, "a"), R(at::TYPE, int)];
+            let a = d.die(tag::FORMAL_PARAMETER, false, &attrs);
+            d.end();
+            let own = if copy {
+                R(at::ABSTRACT_ORIGIN, f)
+            } else {
+                S(at::NAME, "f")
+            };
+            let attrs = [own, P(at::LOW_PC, 0x1000), N(at::HIGH_PC, 16)];
+            d.die(tag::SUBPROGRAM, true, &attrs);
+            d.die(
+                tag::FORMAL_PARAMETER,
+                false,
+                &[R(at::ABSTRACT_ORIGIN, a), place],
+            );
+            d.end();
+            let read = d.read();
+            let location = &func(&read, "f").params[0].location;
+            let said = matches!(location, Location::Complex { what } if what == NOT_PASSED);
+            assert_eq!(said, expected, "{location:?}");
+        }
+    }
+
+    /// Four functions of Debian's busybox for i386, by address: GCC lists the
+    /// parameters of the copy where they are, on the stack, and behind them
+    /// those whose value it knows once more.
+    #[test]
+    fn the_copies_in_busybox_have_the_parameters_of_their_source() {
+        use A::{N, P, R, S, X};
+        let text = [op::ADDR, 0xe6, 0x11, 0x20, 8, 0, 0, 0, 0, op::STACK_VALUE];
+        let (by_address, by_number) = (X(at::LOCATION, &text), N(at::CONST_VALUE, 3));
+        let copies = [
+            (
+                0x81431de,
+                "bc_error_fmt",
+                &["fmt"][..],
+                &[(0usize, &by_address)][..],
+            ),
+            (0x8149d6d, "log7", &["msg"], &[(0, &by_address)]),
+            (
+                0x815f4d6,
+                "hmac_blocks",
+                &["out", "key", "key_size"],
+                &[(2, &by_number)],
+            ),
+            (
+                0x817c9fb,
+                "ash_msg_and_raise",
+                &["cond", "msg"],
+                &[(1, &by_address), (0, &by_number)],
+            ),
+        ];
+        for (address, name, declared, again) in copies {
+            let mut d = Dies::new(5, 0x0c, "GNU C17 13.2.0");
+            let int = d.base("int", 5, 4);
+            let f = d.die(tag::SUBPROGRAM, true, &[S(at::NAME, name)]);
+            let origins: Vec<u32> = declared
+                .iter()
+                .map(|name| {
+                    let attrs = [S(at::NAME, name), R(at::TYPE, int)];
+                    d.die(tag::FORMAL_PARAMETER, false, &attrs)
+                })
+                .collect();
+            d.die(tag::UNSPECIFIED_PARAMETERS, false, &[]);
+            d.end();
+            let attrs = [
+                R(at::ABSTRACT_ORIGIN, f),
+                P(at::LOW_PC, address),
+                N(at::HIGH_PC, 16),
+                X(at::FRAME_BASE, &[op::CALL_FRAME_CFA]),
+            ];
+            d.die(tag::SUBPROGRAM, true, &attrs);
+            for (word, origin) in origins.iter().enumerate() {
+                let place = [op::FBREG, 4 * word as u8];
+                let attrs = [R(at::ABSTRACT_ORIGIN, *origin), X(at::LOCATION, &place)];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs);
+            }
+            d.die(tag::UNSPECIFIED_PARAMETERS, false, &[]);
+            for (which, value) in again {
+                let value = match value {
+                    X(name, expression) => X(*name, expression),
+                    N(name, value) => N(*name, *value),
+                    _ => unreachable!(),
+                };
+                let attrs = [R(at::ABSTRACT_ORIGIN, origins[*which]), value];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs);
+            }
+            d.end();
+            let read = d.read();
+            let f = func(&read, name);
+            let shown: Vec<_> = f
+                .params
+                .iter()
+                .map(|param| (param.name.as_str(), param.location.clone()))
+                .collect();
+            let expected: Vec<_> = (0i64..)
+                .zip(declared)
+                .map(|(word, name)| {
+                    let (base, offset) = ("cfa".to_owned(), 4 * word);
+                    (*name, Location::Frame { base, offset })
+                })
+                .collect();
+            assert_eq!(shown, expected, "{name}");
+            let names: Vec<_> = f.signature.params.iter().map(|(name, _)| name).collect();
+            assert_eq!(names, declared.iter().collect::<Vec<_>>());
+            assert!(f.signature.variadic, "{name}");
+        }
+    }
+
+    /// With line tables only, a function has a name and no more. That it
+    /// lists no result and no parameters does not say that it has none.
+    #[test]
+    fn a_unit_without_types_has_functions_with_a_name_only() {
+        use A::{F, G, N, P, R, S};
+        let place = |low| [P(at::LOW_PC, low), N(at::HIGH_PC, 16)];
+        let named = |name, low| {
+            let [low, high] = place(low);
+            [S(at::NAME, name), low, high]
+        };
+        let start = |language| Dies::new(4, language, "clang version 18.1.3");
+        let name_only = |read: &DebugInfo, name: &str| {
+            let f = func(read, name);
+            assert!(f.signature.ret.is_none() && f.params.is_empty(), "{name}");
+            f.name_only
+        };
+        let (c, cpp, rust) = (0x0c, 0x1a, 0x1c);
+
+        for language in [c, cpp, rust] {
+            let mut d = start(language);
+            d.die(tag::SUBPROGRAM, false, &named("f", 0x1000));
+            // An instance of a function that is inlined elsewhere.
+            let inlined = d.die(tag::SUBPROGRAM, false, &[S(at::NAME, "g")]);
+            let [low, high] = place(0x2000);
+            let instance = [R(at::ABSTRACT_ORIGIN, inlined), low, high];
+            d.die(tag::SUBPROGRAM, false, &instance);
+            // C says of each function whether it is prototyped.
+            let [name, low, high] = named("h", 0x3000);
+            d.die(
+                tag::SUBPROGRAM,
+                false,
+                &[name, low, high, F(at::PROTOTYPED)],
+            );
+            let read = d.read();
+            assert!(name_only(&read, "f") && name_only(&read, "g"));
+            assert!(!name_only(&read, "h"));
+        }
+
+        // One type or parameter anywhere in the unit, also behind it.
+        let long = |d: &mut Dies| {
+            d.base("long", 5, 8);
+        };
+        let parameter = |d: &mut Dies| {
+            d.die(tag::SUBPROGRAM, true, &named("other", 0x2000));
+            d.die(tag::FORMAL_PARAMETER, false, &[S(at::NAME, "a")]);
+            d.end();
+        };
+        let imported = |d: &mut Dies| {
+            d.die(tag::IMPORTED_UNIT, false, &[]);
+        };
+        let others: [&dyn Fn(&mut Dies); 3] = [&long, &parameter, &imported];
+        for described in others {
+            let mut d = start(cpp);
+            d.die(tag::SUBPROGRAM, false, &named("f", 0x1000));
+            described(&mut d);
+            assert!(!name_only(&d.read(), "f"));
+        }
+
+        // The declaration is in another unit, as after link-time
+        // optimization: that one says it.
+        for described in [false, true] {
+            let mut first = start(cpp);
+            let declared = first.die(tag::SUBPROGRAM, false, &[S(at::NAME, "f")]);
+            if described {
+                long(&mut first);
+            }
+            let mut second = start(cpp);
+            let [low, high] = place(0x1000);
+            let instance = [G(at::ABSTRACT_ORIGIN, declared), low, high];
+            second.die(tag::SUBPROGRAM, false, &instance);
+            let read = read_units([first, second]);
+            assert!(!read.is_partial(), "{:?}", read.problems);
+            assert_eq!(name_only(&read, "f"), !described);
+        }
+    }
+
+    /// Go lists what a function gives back among its parameters. Such a
+    /// function is not one without a result.
+    #[test]
+    fn the_results_of_a_go_function_are_no_parameters() {
+        use A::{F, N, P, R, S};
+        let (go, ada) = (0x16, 0x0d);
+        for (language, results, expected) in [
+            (go, 0, "void f(int64 a)"),
+            (go, 1, "int64 f(int64 a)"),
+            (
+                go,
+                2,
+                "__unknown /* 2 results of a Go function */ f(int64 a)",
+            ),
+            // A parameter by reference, as in Ada, has the same mark.
+            (ada, 1, "void f(int64 a, int64 r)"),
+        ] {
+            for inlined in [false, true] {
+                let mut d = Dies::new(4, language, "Go cmd/compile");
+                let ty = d.base("int64", 5, 8);
+                let place = [P(at::LOW_PC, 0x1000), N(at::HIGH_PC, 16)];
+                let named = [S(at::NAME, "f")];
+                let mut parameters = Vec::new();
+                let names = ["a", "r", "ok"].into_iter().take(1 + results).enumerate();
+                let list = names.map(|(index, name)| (name, index > 0));
+                let [low, high] = place;
+                if inlined {
+                    let declared = d.die(tag::SUBPROGRAM, true, &named);
+                    for (name, output) in list {
+                        let attrs = [
+                            S(at::NAME, name),
+                            R(at::TYPE, ty),
+                            F(at::VARIABLE_PARAMETER),
+                        ];
+                        let marked = attrs.len() - usize::from(!output);
+                        parameters.push(d.die(tag::FORMAL_PARAMETER, false, &attrs[..marked]));
+                    }
+                    d.end();
+                    let instance = [R(at::ABSTRACT_ORIGIN, declared), low, high];
+                    d.die(tag::SUBPROGRAM, true, &instance);
+                    for at in parameters {
+                        d.die(tag::FORMAL_PARAMETER, false, &[R(at::ABSTRACT_ORIGIN, at)]);
+                    }
+                } else {
+                    let [name] = named;
+                    d.die(tag::SUBPROGRAM, true, &[name, low, high]);
+                    for (name, output) in list {
+                        let attrs = [
+                            S(at::NAME, name),
+                            R(at::TYPE, ty),
+                            F(at::VARIABLE_PARAMETER),
+                        ];
+                        let marked = attrs.len() - usize::from(!output);
+                        d.die(tag::FORMAL_PARAMETER, false, &attrs[..marked]);
+                    }
+                }
+                d.end();
+                let read = d.read();
+                let f = func(&read, "f");
+                let shown = crate::types::c::render_signature("f", &f.signature);
+                assert_eq!(shown, expected, "inlined: {inlined}");
+                assert_eq!(f.params.len(), f.signature.params.len());
+                assert_eq!(f.go, language == go);
+            }
+        }
+        // gccgo follows the convention of C.
+        let mut d = Dies::new(4, go, "GNU Go 13.2.0");
+        let place = [P(at::LOW_PC, 0x1000), N(at::HIGH_PC, 16)];
+        let [low, high] = place;
+        d.die(tag::SUBPROGRAM, false, &[S(at::NAME, "f"), low, high]);
+        assert!(!func(&d.read(), "f").go);
+    }
+
+    /// The constructor of a whole object does not get what the one for a
+    /// base gets, and its list does not have it.
+    #[test]
+    fn a_constructor_lists_what_it_gets_for_a_virtual_base() {
+        use A::{F, N, P, R, S, X};
+        for (listed, expected, reordered) in [
+            (&[0usize, 3][..], "this rdi, a rsi", false),
+            (&[0, 2, 3], "this rdi, __vtt_parm rsi, a rdx", false),
+            (&[0, 3, 2], "this rdi, __vtt_parm rdx, a rsi", true),
+            (&[0], "this rdi, a -", true),
+        ] {
+            let mut d = Dies::new(5, 0x21, "GNU C++14 13.2.0");
+            let long = d.base("long long", 5, 8);
+            let f = d.die(tag::SUBPROGRAM, true, &[S(at::NAME, "Mid")]);
+            let declared = ["this", "__in_chrg", "__vtt_parm", "a"].map(|name| {
+                let attrs = [S(at::NAME, name), R(at::TYPE, long), F(at::ARTIFICIAL)];
+                let shown = attrs.len() - usize::from(name == "a");
+                d.die(tag::FORMAL_PARAMETER, false, &attrs[..shown])
+            });
+            d.end();
+            let attrs = [
+                R(at::ABSTRACT_ORIGIN, f),
+                P(at::LOW_PC, 0x1000),
+                N(at::HIGH_PC, 16),
+            ];
+            d.die(tag::SUBPROGRAM, true, &attrs);
+            for (&which, register) in listed.iter().zip([5, 4, 1]) {
+                let place = [op::REG0 + register];
+                let origin = R(at::ABSTRACT_ORIGIN, declared[which]);
+                let attrs = [origin, X(at::LOCATION, &place)];
+                d.die(tag::FORMAL_PARAMETER, false, &attrs);
+            }
+            d.end();
+            let read = d.read();
+            let f = func(&read, "Mid");
+            let shown: Vec<String> = f
+                .params
+                .iter()
+                .map(|param| match &param.location {
+                    Location::Register { name } => format!("{} {name}", param.name),
+                    _ => format!("{} -", param.name),
+                })
+                .collect();
+            assert_eq!(shown.join(", "), expected);
+            assert_eq!(f.reordered, reordered, "{expected}");
+        }
+    }
+
+    /// rustc returns a pair of scalars in two registers, and other types of
+    /// 9 to 16 bytes not in every version.
+    #[test]
+    fn a_pair_of_scalars_is_told_from_other_rust_types() {
+        let mut d = Dies::new(4, 0x1c, "clang LLVM (rustc version 1.90.0)");
+        let [long, signed, int] =
+            [("u64", 7, 8), ("i64", 5, 8), ("u32", 7, 4)].map(|(n, e, s)| d.base(n, e, s));
+        let pointer = d.die(tag::POINTER_TYPE, false, &[A::R(at::TYPE, long)]);
+        let attrs = [A::S(at::NAME, "either"), A::N(at::BYTE_SIZE, 8)];
+        let either = d.die(tag::UNION_TYPE, true, &attrs);
+        d.member(long, 0);
+        d.end();
+        let mut structs = Vec::new();
+        for (name, members) in [
+            ("&str", &[(pointer, 0), (long, 8)][..]),
+            ("three", &[(int, 0), (int, 4), (long, 8)]),
+            ("raw", &[(either, 0), (long, 8)]),
+            ("one", &[(long, 0)]),
+        ] {
+            structs.push(d.class(name, 16));
+            for &(ty, offset) in members {
+                d.member(ty, offset);
+            }
+            d.end();
+        }
+        d.class("outer", 16);
+        d.member(structs[0], 0);
+        d.end();
+        // Each with a variant that has no data.
+        for (name, tag_type, variants) in [
+            ("tagged", long, &[&[(long, 8)][..]][..]),
+            ("same", int, &[&[(long, 8)], &[(long, 8)]]),
+            ("mixed", long, &[&[(long, 8)], &[(signed, 8)]]),
+            ("fields", int, &[&[(int, 4), (long, 8)]]),
+            ("niche", long, &[&[(pointer, 0), (long, 8)]]),
+        ] {
+            d.class(name, 16);
+            let mut bodies = vec![d.class("Empty", 16)];
+            d.end();
+            for members in variants {
+                bodies.push(d.class(&format!("V{}", bodies.len()), 16));
+                for &(ty, offset) in *members {
+                    d.member(ty, offset);
+                }
+                d.end();
+            }
+            d.die(tag::VARIANT_PART, true, &[]);
+            d.member(tag_type, 0);
+            for body in bodies {
+                d.die(tag::VARIANT, true, &[]);
+                d.member(body, 0);
+                d.end();
+            }
+            d.end();
+            d.end();
+        }
+        let read = d.read();
+        for (name, pair) in [
+            ("&str", true),
+            ("outer", true),
+            ("three", false),
+            ("raw", false),
+            ("one", false),
+            ("tagged", true),
+            ("same", true),
+            ("mixed", false),
+            ("fields", false),
+            ("niche", true),
+        ] {
+            let passed = ty(&read, DefKind::Struct, name).passed;
+            assert_eq!(passed, pair.then_some(Passed::Value), "{name}");
+        }
     }
 
     /// A small valid unit: int, a struct with a pointer to itself, a
@@ -4142,7 +6912,7 @@ mod tests {
         let mut info = small_unit();
         info[0..4].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
         let d = read_synthetic(&info, &ab, &DebugLimits::default());
-        assert!(d.truncated && d.units_failed == 1);
+        assert!(d.truncated && d.units_failed == 1 && !d.is_whole());
         // Reserved length, 64-bit length past the end, bad version, bad address size.
         for patch in [
             vec![0xf0, 0xff, 0xff, 0xff],

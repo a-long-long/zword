@@ -680,6 +680,16 @@ impl LiteralSource for ItaniumNames<'_> {
             .constant_literals()?
             .read_only_value(address, bits)
     }
+
+    fn narrow_addresses(&self) -> bool {
+        self.inner
+            .constant_literals()
+            .is_some_and(|literals| literals.narrow_addresses())
+    }
+
+    fn literal_pool_word(&self, address: u64) -> Option<u32> {
+        self.inner.constant_literals()?.literal_pool_word(address)
+    }
 }
 
 impl CalleeSource for ItaniumNames<'_> {
@@ -689,6 +699,18 @@ impl CalleeSource for ItaniumNames<'_> {
 
     fn arm32_output_layout(&self) -> bool {
         self.inner.arm32_output_layout()
+    }
+
+    fn names_globals(&self) -> bool {
+        self.inner.names_globals()
+    }
+
+    fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+        self.inner.imported_place(address)
+    }
+
+    fn assumes_vfp_arguments(&self) -> bool {
+        self.inner.assumes_vfp_arguments()
     }
 
     fn name(&self, address: u64) -> Option<String> {
@@ -755,6 +777,14 @@ impl CalleeSource for ItaniumNames<'_> {
         self.inner.prototype(callee)
     }
 
+    fn fixed_prototype(
+        &self,
+        callee: &Callee<'_>,
+        floats: Option<CallConvention>,
+    ) -> Option<Prototype> {
+        self.inner.fixed_prototype(callee, floats)
+    }
+
     fn forwarding_prototype(&self, entry: u64, target: Option<u64>) -> Option<Prototype> {
         self.inner.forwarding_prototype(entry, target)
     }
@@ -767,8 +797,20 @@ impl CalleeSource for ItaniumNames<'_> {
         self.inner.plt_forwarded_rows(entry, stub)
     }
 
+    fn export_definition(&self, stub: u64) -> Option<u64> {
+        self.inner.export_definition(stub)
+    }
+
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
         self.inner.returns_void(callee)
+    }
+
+    fn declared_void(&self, callee: &Callee<'_>) -> bool {
+        self.inner.declared_void(callee)
+    }
+
+    fn no_result(&self, address: u64) -> Option<super::void_callees::NoResult> {
+        self.inner.no_result(address)
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -813,6 +855,10 @@ impl CalleeSource for ItaniumNames<'_> {
             .unwind_entry_with(entry, x64_evidence, branch_owner)
     }
 
+    fn unwind_entry_later(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry_later(entry)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.inner.unwind_owner(address)
     }
@@ -851,12 +897,40 @@ impl CalleeSource for ItaniumNames<'_> {
         self.inner.stack_argument_widths(address, convention)
     }
 
+    fn stack_arguments_end(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.inner.stack_arguments_end(address, convention)
+    }
+
     fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
         self.inner.float_argument_reads(address, convention)
     }
 
+    fn vector_argument_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        self.inner.vector_argument_reads(address, convention)
+    }
+
+    fn passes_floats(&self, address: u64, convention: CallConvention) -> bool {
+        self.inner.passes_floats(address, convention)
+    }
+
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
         self.inner.saved_vector_registers(entry)
+    }
+
+    fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
+        self.inner.result_address(address, own)
+    }
+
+    fn side_registers(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::entry_registers::SideRegisters> {
+        self.inner.side_registers(address, convention)
     }
 
     fn objc_selector(&self, slot: u64) -> Option<String> {
@@ -869,6 +943,26 @@ impl CalleeSource for ItaniumNames<'_> {
 
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.inner.argument_reads(address, convention)
+    }
+
+    fn reads_argument_from(&self, address: u64, convention: CallConvention, place: usize) -> bool {
+        self.inner.reads_argument_from(address, convention, place)
+    }
+
+    fn guarded_reads(&self, address: u64, convention: CallConvention) -> Option<(u32, bool)> {
+        self.inner.guarded_reads(address, convention)
+    }
+
+    fn used_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::calls::UsedReads> {
+        self.inner.used_reads(address, convention)
+    }
+
+    fn argument_reads_at_most(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.inner.argument_reads_at_most(address, convention)
     }
 
     fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
@@ -909,6 +1003,27 @@ impl CalleeSource for ItaniumNames<'_> {
 
     fn unread_result(&self, address: u64) -> Option<Arc<super::return_uses::UnreadResult>> {
         self.inner.unread_result(address)
+    }
+
+    fn result_read(&self, address: u64) -> Option<super::pair_results::ResultRead> {
+        self.inner.result_read(address)
+    }
+
+    fn float_result(
+        &self,
+        address: u64,
+        shown: super::return_uses::float_results::Shown,
+    ) -> Option<super::return_uses::float_results::FloatResult> {
+        self.inner.float_result(address, shown)
+    }
+
+    fn second_register(
+        &self,
+        address: u64,
+        mode: crate::arm32::ArmMode,
+        convention: CallConvention,
+    ) -> Option<super::second_registers::SecondRegister> {
+        self.inner.second_register(address, mode, convention)
     }
 
     fn second_result(

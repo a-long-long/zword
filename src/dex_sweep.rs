@@ -276,7 +276,7 @@ fn prepare_profile(
                     file.write_all(&inventory)?;
                     file.sync_all()?;
                     drop(file);
-                    fs::hard_link(&temporary, &destination)?;
+                    crate::store::publish_new(&temporary, &destination)?;
                     #[cfg(windows)]
                     crate::windows_path_trust::windows_profile::verify_private_file(&File::open(
                         &destination,

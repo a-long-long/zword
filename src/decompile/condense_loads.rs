@@ -47,7 +47,8 @@
 //! addresses one base plus constants whose ranges do not overlap, or one
 //! of them in the function's own unescaped frame and the other not relative
 //! to the stack pointer. A call, any other memory effect and either half of
-//! a read-modify-write instruction still stop it.
+//! a read-modify-write instruction still stop it, and so does an instruction
+//! that orders the accesses around it (`memory_order`).
 //!
 //! Under the loads-read-once layer (`read_once`, issue #46) a load with
 //! more than one reader is not read again at each of them when one reader
@@ -129,6 +130,7 @@ pub(crate) fn rematerialize(
                 continue;
             };
             if kind[slot] != Kind::Var
+                || function.maybe_device_load(id)
                 || !matches!(value.bits, 8 | 16 | 32 | 64)
                 || value.class != Class::Int
                 || function
@@ -313,8 +315,16 @@ pub(crate) fn rematerialize(
             ),
             _ => (None, false),
         };
+        // A comment behind the statement names these, and reads nothing.
+        let left = |operand: ValueId| match &block.term {
+            Terminator::Return { values, .. } | Terminator::TailCall { values, .. } => {
+                super::left_registers::shown(function, values).any(|value| value == operand)
+            }
+            _ => false,
+        };
         for &operand in &operands {
             let access = match block.term {
+                _ if left(operand) => Access::Denied,
                 Terminator::IndirectJump { .. } => Access::Denied,
                 Terminator::TailCall { .. } if hides_arguments || pointer == Some(operand) => {
                     Access::Denied
@@ -501,7 +511,9 @@ impl ReadOnce {
             let clobbers = match kind[writer as usize] {
                 Kind::HiddenSave => !misses(),
                 Kind::Effect if writes_memory(function, writer) => {
-                    !matches!(function.value(writer).op, Op::Store { .. }) || !misses()
+                    (!matches!(function.value(writer).op, Op::Store { .. })
+                        && function.fence(writer).is_none())
+                        || !misses()
                 }
                 _ => false,
             };

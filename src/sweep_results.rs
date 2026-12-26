@@ -878,7 +878,7 @@ impl Listed {
 
     fn is_file(&self) -> std::io::Result<bool> {
         match self {
-            Self::Entry(entry) => Ok(entry.file_type()?.is_file()),
+            Self::Entry(entry) => crate::store::entry_is_file(entry),
             #[cfg(windows)]
             Self::Indexed(listed) => Ok(listed.is_file()),
         }
@@ -1419,21 +1419,33 @@ impl ResultIndex {
             .get(range.clone())
             .context("invalid sweep result range")?;
         let mut seen = HashSet::new();
+        // One check of the directory for all of the files read below; each
+        // of them has its own.
+        #[cfg(windows)]
+        let local_root = match self.local_root.as_deref() {
+            Some(root)
+                if files.iter().any(Option::is_some)
+                    && crate::store::trust::admit_local_cached_listing(root, results)? =>
+            {
+                Some(root)
+            }
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let local_root = None;
         for &file in files.iter().flatten() {
             if !seen.insert(file) {
                 continue;
             }
             let file = &self.files[file];
             let path = results.join(&file.name);
-            let rows = file
-                .read(&path, self.local_root.as_deref())
-                .map_err(|error| {
-                    if error.is::<crate::store::trust::UnsafeLocalCache>() {
-                        error
-                    } else {
-                        error.context(format!("reading {}", path.display()))
-                    }
-                })?;
+            let rows = file.read_listed(&path, local_root).map_err(|error| {
+                if error.is::<crate::store::trust::UnsafeLocalCache>() {
+                    error
+                } else {
+                    error.context(format!("reading {}", path.display()))
+                }
+            })?;
             for ((index, _), row) in file.entries.iter().copied().zip(rows) {
                 if range.contains(&index) {
                     visitor(index, row)?;
@@ -1454,6 +1466,18 @@ impl ResultFile {
         if let Some(root) = root {
             crate::store::trust::admit_local_cached_file(root, path, &file)?;
         }
+        self.read_from(file)
+    }
+
+    /// [`Self::read`] for a file of a directory that was just checked: with
+    /// `root`, by `trust::admit_local_cached_listing`.
+    fn read_listed<R: BatchRecord>(&self, path: &Path, root: Option<&Path>) -> Result<Vec<R>> {
+        let file = File::open(path)?;
+        #[cfg(windows)]
+        if let Some(root) = root {
+            crate::store::trust::admit_local_cached_listed_file(root, path, &file)?;
+        }
+        let _ = root;
         self.read_from(file)
     }
 
@@ -1796,7 +1820,7 @@ impl StagedBatch {
         );
         drop(self.file.take());
         match io_stats::timed(Op::Link, || {
-            fs::hard_link(&self.temporary, &self.destination)
+            crate::store::publish_new(&self.temporary, &self.destination)
         }) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => self.keep_or_replace(),
             linked => Ok(linked?),
@@ -2335,6 +2359,40 @@ mod tests {
         let rows = [(0, complete(100)), (2, complete(102))];
         assert!(stage_dex_result_run(&results, &rows).is_err());
         assert!(fs::read_dir(results)?.next().is_none());
+        Ok(())
+    }
+
+    /// The name and the bytes of a batch are right and only the entry is a
+    /// link: to a batch in the store, to one outside it, or to nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_among_the_results_is_refused() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let staging = test_materialization()?;
+        let source = checked_directory(staging.directory(), "source", true)?;
+        let results = checked_directory(staging.directory(), "results", true)?;
+        let outside = crate::strings::fixtures::Scratch::new("batch-outside-the-store");
+        publish_batch(&source, &[(0, complete(7))])?;
+        let batch = fs::read_dir(&source)?.next().context("no batch")??;
+        let planted = results.join(batch.file_name());
+        let copy = outside.0.join("copy");
+        fs::copy(batch.path(), &copy)?;
+
+        for target in [batch.path(), copy, outside.0.join("gone")] {
+            symlink(&target, &planted)?;
+            let error = scan_batch_statuses(&results, 1, 0).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid sweep result file"),
+                "{}: {error:#}",
+                target.display()
+            );
+            fs::remove_file(&planted)?;
+        }
+        fs::copy(batch.path(), &planted)?;
+        assert_eq!(
+            scan_batch_statuses(&results, 1, 0)?,
+            [Some(SweepResultStatus::Complete)]
+        );
         Ok(())
     }
 

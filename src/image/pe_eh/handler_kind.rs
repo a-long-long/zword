@@ -301,7 +301,7 @@ impl<'data> Roles<'_, '_, 'data> {
 
     /// The ordinary import the slot at `slot_rva` belongs to, with the
     /// slot's original bytes.
-    fn import(&self, slot_rva: u64) -> Option<(&PeImportTarget, u64, &'data [u8])> {
+    fn import(&self, slot_rva: u64) -> Option<(PeImportTarget, u64, &'data [u8])> {
         let lookup = self.lookup;
         let slot = lookup.base.checked_add(slot_rva)?;
         let import = lookup.imports.get(&slot)?;
@@ -311,6 +311,17 @@ impl<'data> Roles<'_, '_, 'data> {
             && import.iat_file_offset == file_offset
             && bytes.len() == 8)
             .then_some((import, file_offset, bytes))
+    }
+
+    /// Whether the slot may be an import that the readable part of the
+    /// import table does not name: such a slot is not known to be a pointer
+    /// in the image's data.
+    fn may_be_import(&self, slot_rva: u64) -> bool {
+        let lookup = self.lookup;
+        lookup
+            .base
+            .checked_add(slot_rva)
+            .is_none_or(|slot| lookup.imports.unread(slot))
     }
 
     /// The slot an import thunk at `rva` jumps through.
@@ -566,6 +577,11 @@ impl<'data> Roles<'_, '_, 'data> {
             {
                 return Err(format!(
                     "it transfers through the slot at 0x{:x}, which is neither the unwinder's import nor a pointer in the image's data",
+                    self.address(slot)
+                ));
+            } else if self.may_be_import(slot) {
+                return Err(format!(
+                    "it transfers through the slot at 0x{:x}, which is not in the readable part of the import table",
                     self.address(slot)
                 ));
             } else {
@@ -1600,7 +1616,7 @@ mod tests {
         // TerminateProcess imported from a library that is not a system
         // module is any routine.
         let mut image = load(&import_handlers());
-        for import in image.imports.values_mut() {
+        image.imports.update_all(|import| {
             if import
                 .name
                 .as_ref()
@@ -1608,7 +1624,7 @@ mod tests {
             {
                 import.library.text = "arbitrary.dll".to_owned();
             }
-        }
+        });
         assert!(
             identify_in(&image, COOKIE_HANDLER)
                 .unwrap_err()
@@ -1721,11 +1737,11 @@ mod tests {
         );
         // The same thunk into a library that is not a runtime module.
         let mut image = load(&import_handlers());
-        for import in image.imports.values_mut() {
+        image.imports.update_all(|import| {
             if import.library.text.starts_with("api-ms-win-crt-private") {
                 import.library.text = "arbitrary.dll".to_owned();
             }
-        }
+        });
         assert!(
             identify_in(&image, FH4_WRAPPER)
                 .unwrap_err()
@@ -1907,6 +1923,28 @@ mod tests {
                 "it is this image's own export msvcrt.dll!__CxxFrameHandler3 #{} (a name the loader does not check); a self-named export is accepted only for __C_specific_handler, after a scan of its code",
                 fixture.exports[0].ordinal
             )
+        );
+    }
+
+    /// PR #65: a slot that the import table does not list is a pointer in
+    /// the image's data only when all of the table was read.
+    #[test]
+    fn a_dispatcher_that_calls_through_an_unread_import_slot_is_refused() {
+        const POINTER: u64 = 0x91_0000;
+        // `call rax; call rdx; mov [r9+0x48], eax` becomes a call through
+        // the slot; the function's end stays.
+        let call = DISPATCHER + 16;
+        let mut bytes = vec![0x66, 0x90];
+        bytes.extend(relative(call, &[0xff, 0x15], POINTER));
+        bytes.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        let mut image = patched(&export_handlers(), call - 2, &bytes);
+        image.data.push((POINTER, POINTER, vec![0; 8]));
+        identify_in(&image, DISPATCHER).unwrap();
+        image.imports.mark_incomplete("a reason");
+        assert!(
+            identify_in(&image, DISPATCHER)
+                .unwrap_err()
+                .ends_with("which is not in the readable part of the import table")
         );
     }
 

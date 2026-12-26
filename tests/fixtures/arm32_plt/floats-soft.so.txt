@@ -1,0 +1,227 @@
+
+floats-soft.so:     file format elf32-littlearm
+
+
+Disassembly of section .plt:
+
+00000538 <.plt>:
+ 538:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 53c:	e59fe004 	ldr	lr, [pc, #4]	@ 548 <.plt+0x10>
+ 540:	e08fe00e 	add	lr, pc, lr
+ 544:	e5bef008 	ldr	pc, [lr, #8]!
+ 548:	00001ab8 	.word	0x00001ab8
+
+0000054c <strtod@plt>:
+ 54c:	e28fc600 	add	ip, pc, #0, 12
+ 550:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 554:	e5bcfab8 	ldr	pc, [ip, #2744]!	@ 0xab8
+
+00000558 <atof@plt>:
+ 558:	e28fc600 	add	ip, pc, #0, 12
+ 55c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 560:	e5bcfab0 	ldr	pc, [ip, #2736]!	@ 0xab0
+
+00000564 <__aeabi_dadd@plt>:
+ 564:	e28fc600 	add	ip, pc, #0, 12
+ 568:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 56c:	e5bcfaa8 	ldr	pc, [ip, #2728]!	@ 0xaa8
+
+00000570 <__aeabi_d2iz@plt>:
+ 570:	e28fc600 	add	ip, pc, #0, 12
+ 574:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 578:	e5bcfaa0 	ldr	pc, [ip, #2720]!	@ 0xaa0
+
+0000057c <atoi@plt>:
+ 57c:	e28fc600 	add	ip, pc, #0, 12
+ 580:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 584:	e5bcfa98 	ldr	pc, [ip, #2712]!	@ 0xa98
+
+00000588 <atoll@plt>:
+ 588:	e28fc600 	add	ip, pc, #0, 12
+ 58c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 590:	e5bcfa90 	ldr	pc, [ip, #2704]!	@ 0xa90
+
+Disassembly of section .text:
+
+00000594 <atof_int>:
+ 594:	e92d4010 	push	{r4, lr}
+ 598:	ebffffee 	bl	558 <atof@plt>
+ 59c:	ebfffff3 	bl	570 <__aeabi_d2iz@plt>
+ 5a0:	e8bd8010 	pop	{r4, pc}
+
+000005a4 <atof_low>:
+ 5a4:	e92d4010 	push	{r4, lr}
+ 5a8:	ebffffea 	bl	558 <atof@plt>
+ 5ac:	e8bd8010 	pop	{r4, pc}
+
+000005b0 <atof_high>:
+ 5b0:	e92d4010 	push	{r4, lr}
+ 5b4:	ebffffe7 	bl	558 <atof@plt>
+ 5b8:	e1a00001 	mov	r0, r1
+ 5bc:	e8bd8010 	pop	{r4, pc}
+
+000005c0 <atof_plus>:
+ 5c0:	e92d4010 	push	{r4, lr}
+ 5c4:	ebffffe3 	bl	558 <atof@plt>
+ 5c8:	e3a02000 	mov	r2, #0
+ 5cc:	e3a03000 	mov	r3, #0
+ 5d0:	e3433ff0 	movt	r3, #16368	@ 0x3ff0
+ 5d4:	ebffffe2 	bl	564 <__aeabi_dadd@plt>
+ 5d8:	e8bd8010 	pop	{r4, pc}
+
+000005dc <atof_kept>:
+ 5dc:	e92d4010 	push	{r4, lr}
+ 5e0:	ebffffdc 	bl	558 <atof@plt>
+ 5e4:	e59f2010 	ldr	r2, [pc, #16]	@ 5fc <atof_kept+0x20>
+ 5e8:	e08f2002 	add	r2, pc, r2
+ 5ec:	e5923000 	ldr	r3, [r2]
+ 5f0:	e2833001 	add	r3, r3, #1
+ 5f4:	e5823000 	str	r3, [r2]
+ 5f8:	e8bd8010 	pop	{r4, pc}
+ 5fc:	00001a38 	.word	0x00001a38
+
+00000600 <atof_tail>:
+ 600:	eaffffd4 	b	558 <atof@plt>
+
+00000604 <atof_unused>:
+ 604:	e92d4010 	push	{r4, lr}
+ 608:	ebffffd2 	bl	558 <atof@plt>
+ 60c:	e3a00005 	mov	r0, #5
+ 610:	e8bd8010 	pop	{r4, pc}
+
+00000614 <atof_store>:
+ 614:	e92d4010 	push	{r4, lr}
+ 618:	ebffffce 	bl	558 <atof@plt>
+ 61c:	e59f3008 	ldr	r3, [pc, #8]	@ 62c <atof_store+0x18>
+ 620:	e08f3003 	add	r3, pc, r3
+ 624:	e1c300f8 	strd	r0, [r3, #8]
+ 628:	e8bd8010 	pop	{r4, pc}
+ 62c:	00001a00 	.word	0x00001a00
+
+00000630 <atof_both>:
+ 630:	e92d4070 	push	{r4, r5, r6, lr}
+ 634:	ebffffc7 	bl	558 <atof@plt>
+ 638:	e59f3010 	ldr	r3, [pc, #16]	@ 650 <atof_both+0x20>
+ 63c:	e1a04000 	mov	r4, r0
+ 640:	e1a05001 	mov	r5, r1
+ 644:	e08f3003 	add	r3, pc, r3
+ 648:	e1c340f8 	strd	r4, [r3, #8]
+ 64c:	e8bd8070 	pop	{r4, r5, r6, pc}
+ 650:	000019dc 	.word	0x000019dc
+
+00000654 <atof_again>:
+ 654:	e92d41f0 	push	{r4, r5, r6, r7, r8, lr}
+ 658:	e1a06000 	mov	r6, r0
+ 65c:	e59f702c 	ldr	r7, [pc, #44]	@ 690 <atof_again+0x3c>
+ 660:	ebffffbc 	bl	558 <atof@plt>
+ 664:	e1a04000 	mov	r4, r0
+ 668:	e08f7007 	add	r7, pc, r7
+ 66c:	e1a05001 	mov	r5, r1
+ 670:	e1a00006 	mov	r0, r6
+ 674:	e1c740f8 	strd	r4, [r7, #8]
+ 678:	ebffffbf 	bl	57c <atoi@plt>
+ 67c:	e1a01005 	mov	r1, r5
+ 680:	e1a03000 	mov	r3, r0
+ 684:	e1a00004 	mov	r0, r4
+ 688:	e5873000 	str	r3, [r7]
+ 68c:	e8bd81f0 	pop	{r4, r5, r6, r7, r8, pc}
+ 690:	000019b8 	.word	0x000019b8
+
+00000694 <strtod_int>:
+ 694:	e92d4010 	push	{r4, lr}
+ 698:	ebffffab 	bl	54c <strtod@plt>
+ 69c:	ebffffb3 	bl	570 <__aeabi_d2iz@plt>
+ 6a0:	e8bd8010 	pop	{r4, pc}
+
+000006a4 <strtod_low>:
+ 6a4:	e92d4010 	push	{r4, lr}
+ 6a8:	ebffffa7 	bl	54c <strtod@plt>
+ 6ac:	e8bd8010 	pop	{r4, pc}
+
+000006b0 <strtod_high>:
+ 6b0:	e92d4010 	push	{r4, lr}
+ 6b4:	ebffffa4 	bl	54c <strtod@plt>
+ 6b8:	e1a00001 	mov	r0, r1
+ 6bc:	e8bd8010 	pop	{r4, pc}
+
+000006c0 <strtod_plus>:
+ 6c0:	e92d4010 	push	{r4, lr}
+ 6c4:	ebffffa0 	bl	54c <strtod@plt>
+ 6c8:	e3a02000 	mov	r2, #0
+ 6cc:	e3a03000 	mov	r3, #0
+ 6d0:	e3433ff0 	movt	r3, #16368	@ 0x3ff0
+ 6d4:	ebffffa2 	bl	564 <__aeabi_dadd@plt>
+ 6d8:	e8bd8010 	pop	{r4, pc}
+
+000006dc <strtod_kept>:
+ 6dc:	e92d4010 	push	{r4, lr}
+ 6e0:	ebffff99 	bl	54c <strtod@plt>
+ 6e4:	e59f2010 	ldr	r2, [pc, #16]	@ 6fc <strtod_kept+0x20>
+ 6e8:	e08f2002 	add	r2, pc, r2
+ 6ec:	e5923000 	ldr	r3, [r2]
+ 6f0:	e2833001 	add	r3, r3, #1
+ 6f4:	e5823000 	str	r3, [r2]
+ 6f8:	e8bd8010 	pop	{r4, pc}
+ 6fc:	00001938 	.word	0x00001938
+
+00000700 <strtod_tail>:
+ 700:	eaffff91 	b	54c <strtod@plt>
+
+00000704 <strtod_unused>:
+ 704:	e92d4010 	push	{r4, lr}
+ 708:	ebffff8f 	bl	54c <strtod@plt>
+ 70c:	e3a00005 	mov	r0, #5
+ 710:	e8bd8010 	pop	{r4, pc}
+
+00000714 <strtod_store>:
+ 714:	e92d4010 	push	{r4, lr}
+ 718:	ebffff8b 	bl	54c <strtod@plt>
+ 71c:	e59f3008 	ldr	r3, [pc, #8]	@ 72c <strtod_store+0x18>
+ 720:	e08f3003 	add	r3, pc, r3
+ 724:	e1c300f8 	strd	r0, [r3, #8]
+ 728:	e8bd8010 	pop	{r4, pc}
+ 72c:	00001900 	.word	0x00001900
+
+00000730 <strtod_both>:
+ 730:	e92d4070 	push	{r4, r5, r6, lr}
+ 734:	ebffff84 	bl	54c <strtod@plt>
+ 738:	e59f3010 	ldr	r3, [pc, #16]	@ 750 <strtod_both+0x20>
+ 73c:	e1a04000 	mov	r4, r0
+ 740:	e1a05001 	mov	r5, r1
+ 744:	e08f3003 	add	r3, pc, r3
+ 748:	e1c340f8 	strd	r4, [r3, #8]
+ 74c:	e8bd8070 	pop	{r4, r5, r6, pc}
+ 750:	000018dc 	.word	0x000018dc
+
+00000754 <strtod_again>:
+ 754:	e92d41f0 	push	{r4, r5, r6, r7, r8, lr}
+ 758:	e1a06000 	mov	r6, r0
+ 75c:	e59f702c 	ldr	r7, [pc, #44]	@ 790 <strtod_again+0x3c>
+ 760:	ebffff79 	bl	54c <strtod@plt>
+ 764:	e1a04000 	mov	r4, r0
+ 768:	e08f7007 	add	r7, pc, r7
+ 76c:	e1a05001 	mov	r5, r1
+ 770:	e1a00006 	mov	r0, r6
+ 774:	e1c740f8 	strd	r4, [r7, #8]
+ 778:	ebffff7f 	bl	57c <atoi@plt>
+ 77c:	e1a01005 	mov	r1, r5
+ 780:	e1a03000 	mov	r3, r0
+ 784:	e1a00004 	mov	r0, r4
+ 788:	e5873000 	str	r3, [r7]
+ 78c:	e8bd81f0 	pop	{r4, r5, r6, r7, r8, pc}
+ 790:	000018b8 	.word	0x000018b8
+
+00000794 <atoll_high>:
+ 794:	e92d4010 	push	{r4, lr}
+ 798:	ebffff7a 	bl	588 <atoll@plt>
+ 79c:	e1a00001 	mov	r0, r1
+ 7a0:	e8bd8010 	pop	{r4, pc}
+
+Relocation section '.rel.plt' at offset 0x508 contains 6 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+0000200c  00000116 R_ARM_JUMP_SLOT        00000000   strtod
+00002010  00000216 R_ARM_JUMP_SLOT        00000000   atof
+00002014  00000316 R_ARM_JUMP_SLOT        00000000   __aeabi_dadd
+00002018  00000416 R_ARM_JUMP_SLOT        00000000   __aeabi_d2iz
+0000201c  00000516 R_ARM_JUMP_SLOT        00000000   atoi
+00002020  00000616 R_ARM_JUMP_SLOT        00000000   atoll

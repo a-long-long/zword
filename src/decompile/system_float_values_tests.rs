@@ -590,6 +590,10 @@ fn unread(float_handed_on: bool) -> super::return_uses::UnreadResult {
         reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
+        entered_above: false,
+        entered_from: None,
+        past_switch: false,
+        jumps_in_own_row: false,
     }
 }
 

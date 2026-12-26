@@ -315,7 +315,7 @@ fn publish(
     output.get_ref().sync_all()?;
     drop(output);
     let target = directory.join(format!("{stem}-{id}.bin"));
-    match fs::hard_link(&temp, target) {
+    match crate::store::publish_new(&temp, &target) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
@@ -327,7 +327,7 @@ fn publish(
         .open(&temp_id)?;
     file.write_all(id.as_bytes())?;
     file.sync_all()?;
-    match fs::hard_link(&temp_id, lookup) {
+    match crate::store::publish_new(&temp_id, lookup) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),

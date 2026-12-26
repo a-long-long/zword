@@ -1,0 +1,133 @@
+{
+  "kernel": "6.18.58.1-microsoft-standard-WSL2",
+  "cpu_model": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "rounds": 3,
+  "corpus": [
+    {
+      "name": "pe-x64-notepad.exe",
+      "size": 360448,
+      "sha256": "468ffe129c395abf6b21a09efdf261910a95fb98aa982ead73caa7b2b684577e"
+    },
+    {
+      "name": "elf-x64-tar",
+      "size": 440264,
+      "sha256": "3ee2c3c0b4dd9aacebfd2f0fbae44bad36348203acff78a44888dd58c05f811c"
+    },
+    {
+      "name": "macho-arm64-gofmt",
+      "size": 4194514,
+      "sha256": "c12f60a5053c83f508a0de9380f65fee05b114c6c1e23a7f63a39a14b557b10b"
+    },
+    {
+      "name": "elf-a64-gofmt",
+      "size": 2818208,
+      "sha256": "40e4f006b0a87e478583b2248ccfabffa63ad97f0ba1885ea3ccff95059e8900"
+    },
+    {
+      "name": "pe-x64-ntdll.dll",
+      "size": 2558392,
+      "sha256": "651ac9041af8e6b5ebd331d53163244c0a27d36d1433f0f15cac1f28c5f2e82c"
+    },
+    {
+      "name": "elf-x64-python3.12",
+      "size": 8020928,
+      "sha256": "e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f"
+    },
+    {
+      "name": "macho-arm64-BootabilityBrain",
+      "size": 6032784,
+      "sha256": "df0ab0fad1c77f50a6f4ea431df7f384677498257340caece639e43216e46058"
+    },
+    {
+      "name": "pe-x64-shell32.dll",
+      "size": 8101864,
+      "sha256": "c55a5f3b6ef059871fe2a0c8d82f086e0998d1154023e3ecf49698b97f9341f6"
+    }
+  ],
+  "os": "Ubuntu 24.04 on WSL2",
+  "cpu": 16,
+  "gate": "borer-compare-batch11",
+  "steps": [
+    "setup",
+    "peers_m1"
+  ],
+  "borer": {
+    "version": "0.3.0",
+    "sha256": "7c160f4d5dc067855576567774b328539315986dd8aab5950176d8974c20cf6a"
+  },
+  "runs": {
+    "0.2.4": {
+      "version": "zword 0.2.4 (commit 1ba4e3e21b6c, x86_64-unknown-linux-gnu)",
+      "commit": "1ba4e3e21b6c4e7c78670511b64b63745b335266",
+      "zword_sha256": "fc5818a25f5b90d1fe32f7d7fa049f96c1c297c1dda37ae6b8777980e6e6071b",
+      "zword_mcp_sha256": "44d6b277a9761d258f5c3e377b2acedbf25f66b0dffadef1fc25a8b2a96bc72e",
+      "harness_commit": "7c2a4b5f210e9f8067d620135996a1365f871515",
+      "start": "2026-12-26T03:10:11+07:00",
+      "timed_step_start": "2026-12-26T03:10:12+07:00",
+      "end": "2026-12-26T03:27:33+07:00",
+      "load_average_1m_at_setup": 0.60009765625,
+      "build_info": {
+        "profile": "dist",
+        "pgo": true,
+        "features": "",
+        "target": "x86_64-unknown-linux-gnu",
+        "link_flags": "-Clink-arg=-Wl,-z,pack-relative-relocs -Clink-arg=-Wl,-z,max-page-size=65536",
+        "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+        "training_record_sha256": "cfb77473f8be3b5c3cf8bf5fac362a8f3cc1c31bf2ee4b889889988d7c3cf93d",
+        "symbol_order_sha256": "d2b27bebce2a95d51917d718d4f729f55c789dd0c62802ec9834b29f98710339",
+        "built_by": "scripts/pgo-build.sh"
+      }
+    },
+    "0.2.5": {
+      "version": "zword 0.2.5 (commit 674ace3f9b62, x86_64-unknown-linux-gnu)",
+      "commit": "674ace3f9b620ec54b7a9cbb99152a2adfb08f6b",
+      "zword_sha256": "e6d7ac133be25f449a9686d4d8d4f2d7389f1174bfb3608d35527eb691fcfe44",
+      "zword_mcp_sha256": "af1eaf8dadebceaa2ca5487d64c7cea890aee1c603a379ffa4a64981422d19d4",
+      "harness_commit": "7c2a4b5f210e9f8067d620135996a1365f871515",
+      "start": "2026-12-26T03:27:33+07:00",
+      "timed_step_start": "2026-12-26T03:27:34+07:00",
+      "end": "2026-12-26T03:45:10+07:00",
+      "load_average_1m_at_setup": 1.60400390625,
+      "build_info": {
+        "profile": "dist",
+        "pgo": true,
+        "features": "",
+        "target": "x86_64-unknown-linux-gnu",
+        "link_flags": "-Clink-arg=-Wl,-z,pack-relative-relocs -Clink-arg=-Wl,-z,max-page-size=65536",
+        "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+        "training_record_sha256": "750a89472fa9197d1adbccc9c4b7988db0294804e855dce4723005083b2af973",
+        "symbol_order_sha256": "243853a3b670c3352a5f1d9c867cffe4a03fa871c223ec17d6ccc2065e5e5e2b",
+        "built_by": "scripts/pgo-build.sh"
+      }
+    }
+  },
+  "native_replay": {
+    "seeds": [
+      20261119,
+      20261120
+    ],
+    "sampled_per_binary_per_seed": 100,
+    "runs": {
+      "0.2.4": {
+        "commit": "1ba4e3e21b6c4e7c78670511b64b63745b335266",
+        "version": "zword 0.2.4 (commit 1ba4e3e21b6c, x86_64-unknown-linux-gnu)",
+        "zword_sha256": "fc5818a25f5b90d1fe32f7d7fa049f96c1c297c1dda37ae6b8777980e6e6071b",
+        "zword_mcp_sha256": "44d6b277a9761d258f5c3e377b2acedbf25f66b0dffadef1fc25a8b2a96bc72e",
+        "harness_commit": "f0a80e3bcad20a1a54c8142c74750383034f2380",
+        "end": "2026-12-25T18:09:56+07:00",
+        "cpu_groups": 4,
+        "note": "the executable timed above"
+      },
+      "0.2.5": {
+        "commit": "674ace3f9b620ec54b7a9cbb99152a2adfb08f6b",
+        "version": "zword 0.2.5 (commit 674ace3f9b62, x86_64-unknown-linux-gnu)",
+        "zword_sha256": "e6d7ac133be25f449a9686d4d8d4f2d7389f1174bfb3608d35527eb691fcfe44",
+        "zword_mcp_sha256": "af1eaf8dadebceaa2ca5487d64c7cea890aee1c603a379ffa4a64981422d19d4",
+        "harness_commit": "f0a80e3bcad20a1a54c8142c74750383034f2380",
+        "end": "2026-12-25T21:44:26+07:00",
+        "cpu_groups": 4,
+        "note": "the executable timed above"
+      }
+    }
+  }
+}

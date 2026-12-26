@@ -31,7 +31,7 @@
 //! format change.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     ops::Bound,
@@ -146,9 +146,13 @@ const SNAPSHOT_FORMAT: &str = "zword-annotations-snapshot";
 pub const MAX_ENTRIES: usize = 1_000_000;
 /// Bytes of kinds, keys and serialized values one set may hold.
 pub const MAX_SET_BYTES: usize = 256 * 1024 * 1024;
-/// Bytes of one revision, snapshot excluded.
-pub const MAX_REVISION_BYTES: u64 = 64 * 1024 * 1024;
+/// Bytes of one revision: room for a batch that fills the set, as a
+/// snapshot has. A batch is one file, so it is saved whole or not at all.
+/// Versions before 0.2.5 read revisions of up to 64 MiB.
+pub const MAX_REVISION_BYTES: u64 = MAX_SNAPSHOT_BYTES;
 const MAX_SNAPSHOT_BYTES: u64 = 2 * MAX_SET_BYTES as u64;
+/// Bytes of a JSON document that is read as a tree in memory.
+const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_KIND_BYTES: usize = 48;
 pub const MAX_KEY_BYTES: usize = 512;
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
@@ -226,6 +230,10 @@ pub struct AnnotationSet {
     derived: OnceLock<Derived>,
     /// Values other layers derive from this (immutable) set, by key.
     memo: Memo,
+    /// The entries [`shown`] left out.
+    left_out: usize,
+    /// The last values too large for `memo`.
+    recent: Recent,
 }
 
 /// Bounded store of values derived from a set. A clone starts empty.
@@ -244,8 +252,37 @@ impl std::fmt::Debug for Memo {
     }
 }
 
+/// The values last asked of [`AnnotationSet::recent`], the newest at the
+/// end. A clone starts empty.
+#[derive(Default)]
+struct Recent(Mutex<Vec<RecentValue>>);
+
+struct RecentValue {
+    key: String,
+    bytes: usize,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl Clone for Recent {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for Recent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Recent")
+    }
+}
+
 /// Values kept per set by [`AnnotationSet::memo`].
 const MAX_MEMO: usize = 4096;
+
+/// Values kept per set by [`AnnotationSet::recent`], so that a few clients
+/// can page a function each.
+pub(crate) const MAX_RECENT: usize = 4;
+/// The bytes all of them may have. The newest is kept whatever its size.
+const MAX_RECENT_BYTES: usize = 1 << 20;
 
 /// Lookups by address and by name, built on first use.
 #[derive(Debug, Clone, Default)]
@@ -279,23 +316,83 @@ impl AnnotationSet {
         key: &str,
         build: impl FnOnce() -> T,
     ) -> Arc<T> {
+        let Ok(value) = self.try_memo(key, || Ok::<_, std::convert::Infallible>(build()));
+        value
+    }
+
+    /// [`Self::memo`] of a value that cannot always be built. A failure is
+    /// not kept.
+    pub fn try_memo<T: std::any::Any + Send + Sync, E>(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
         if let Ok(memo) = self.memo.0.lock()
             && let Some(known) = memo.get(key)
             && let Ok(known) = known.clone().downcast::<T>()
         {
-            return known;
+            return Ok(known);
         }
-        let value = Arc::new(build());
+        let value = Arc::new(build()?);
         if let Ok(mut memo) = self.memo.0.lock()
             && memo.len() < MAX_MEMO
         {
             memo.insert(key.to_owned(), value.clone());
         }
-        value
+        Ok(value)
+    }
+
+    /// A value derived from this set that is too large to keep for every
+    /// key ([`Self::memo`]): the last [`MAX_RECENT`] asked for are kept, in
+    /// [`MAX_RECENT_BYTES`] by what `size` says of each.
+    pub fn recent<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &str,
+        size: impl FnOnce(&T) -> usize,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if let Ok(mut recent) = self.recent.0.lock()
+            && let Some(at) = recent.iter().position(|known| known.key == key)
+            && let Ok(value) = recent[at].value.clone().downcast::<T>()
+        {
+            recent[at..].rotate_left(1);
+            return Ok(value);
+        }
+        let value = Arc::new(build()?);
+        let bytes = size(&value);
+        if let Ok(mut recent) = self.recent.0.lock() {
+            recent.retain(|known| known.key != key);
+            while recent.len() >= MAX_RECENT
+                || !recent.is_empty()
+                    && recent
+                        .iter()
+                        .fold(bytes, |sum, known| sum.saturating_add(known.bytes))
+                        > MAX_RECENT_BYTES
+            {
+                recent.remove(0);
+            }
+            recent.push(RecentValue {
+                key: key.to_owned(),
+                bytes,
+                value: value.clone(),
+            });
+        }
+        Ok(value)
     }
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Say in `answer`, in its `debug_info` block, that wrong entries were
+    /// left out of this set.
+    pub fn note_left_out(&self, answer: &mut Value) {
+        if self.left_out > 0 && answer.is_object() {
+            answer["debug_info"]["left_out"] = json!(format!(
+                "{} entries that an earlier version read from the debug information of this relocatable object are not shown: their names or addresses are wrong. The next decompile removes them, and reads the object's own debug information again if it has any.",
+                self.left_out
+            ));
+        }
     }
 
     pub fn get(&self, kind: &str, key: &str) -> Option<&Entry> {
@@ -444,10 +541,14 @@ impl AnnotationSet {
         entries.get(&address_key(address))?.value.as_str()
     }
 
-    /// Insert an entry into an in-memory set (tests of other modules).
+    /// Insert an entry into an in-memory set (tests of other modules). What
+    /// was derived from the set without it goes: elsewhere a set that is
+    /// shown never changes.
     #[cfg(test)]
     pub(crate) fn insert_for_tests(&mut self, kind: &str, key: &str, entry: Entry) {
         let _ = self.insert(kind, key, entry);
+        self.memo = Memo::default();
+        self.recent = Recent::default();
     }
 
     /// Insert or replace an entry. Returns the entry it replaced.
@@ -601,6 +702,11 @@ const RESERVED_WORDS: &[&str] = &[
     "uint128_t",
     "flags",
 ];
+
+/// Whether a name is a keyword or type of the pseudocode.
+pub(crate) fn is_reserved_word(name: &str) -> bool {
+    RESERVED_WORDS.contains(&name)
+}
 
 /// Check an annotated function or global name: 1 to 128 bytes of letters,
 /// digits and `_ $ . : @ ? ~ < >`, not starting with a digit, and not a
@@ -1326,7 +1432,7 @@ fn publish(
         let _ = fs::remove_file(&staged);
         return Err(error).context("staging an annotation file");
     }
-    let linked = fs::hard_link(&staged, target);
+    let linked = crate::store::publish_new(&staged, target);
     let _ = fs::remove_file(&staged);
     match linked {
         Ok(()) => {
@@ -1542,6 +1648,55 @@ pub fn read_revision(root: &Path, binary_id: &str, revision: u64) -> Result<Opti
     read_log(&directory, binary_id, revision)
 }
 
+/// Whether an entry of `kind` that the set does not hold at `revision` was
+/// removed: the newest batch of the log with a key that `is` the one asked
+/// for decides. Reads back to that batch, or the whole log when there is
+/// none; `is` gets only keys the log has.
+pub fn was_removed(
+    root: &Path,
+    binary_id: &str,
+    revision: u64,
+    kind: &str,
+    mut is: impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    for revision in (1..=revision).rev() {
+        let batch = read_revision(root, binary_id, revision)?
+            .with_context(|| format!("annotation revision {revision} is gone"))?;
+        for edit in batch.edits.iter().rev().filter(|edit| edit.kind == kind) {
+            if is(&edit.key)? {
+                return Ok(edit.value.is_none());
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The entries removed after `revision` that `set` does not hold again, by
+/// kind and key. What the writer `except` removed is left out: an import does
+/// not take its own removals for those of a user. A removal without an author
+/// counts. The log keeps every batch, so one that is missing is an error and
+/// not an empty answer.
+pub fn removed_since(
+    root: &Path,
+    binary_id: &str,
+    set: &AnnotationSet,
+    revision: u64,
+    except: Option<&str>,
+) -> Result<HashSet<(String, String)>> {
+    let mut removed = HashSet::new();
+    for revision in revision.saturating_add(1)..=set.revision() {
+        let batch = read_revision(root, binary_id, revision)?
+            .with_context(|| format!("annotation revision {revision} is gone"))?;
+        let gone = batch
+            .edits
+            .into_iter()
+            .filter(|edit| edit.value.is_none() && set.get(&edit.kind, &edit.key).is_none())
+            .filter(|edit| except.is_none() || edit.author.as_deref() != except);
+        removed.extend(gone.map(|edit| (edit.kind, edit.key)));
+    }
+    Ok(removed)
+}
+
 fn read_log(directory: &Path, binary_id: &str, revision: u64) -> Result<Option<Revision>> {
     let path = log_path(directory, revision);
     let Some(bytes) = read_framed(directory, &path, MAX_REVISION_BYTES)
@@ -1725,10 +1880,36 @@ fn remember(root: &Path, binary_id: &str, set: &Arc<AnnotationSet>) {
     }
 }
 
-/// The current annotation set of a binary. A binary without annotations has
-/// an empty set at revision 0. A set this process loaded before is checked
-/// with one file lookup and extended by the revisions published since.
+/// The current annotation set of a binary, as every answer shows it
+/// ([`shown`]).
 pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
+    Ok(shown(root, binary_id, load_stored(root, binary_id)?))
+}
+
+/// `stored` without the wrong entries an earlier version read from a
+/// relocatable object. They stay in the store until it is read again.
+pub(crate) fn shown(root: &Path, id: &str, stored: Arc<AnnotationSet>) -> Arc<AnnotationSet> {
+    let shown = stored.memo("shown", || {
+        let id = id.to_ascii_lowercase();
+        let wrong = crate::types::embedded::wrong_entries(root, &id, &stored);
+        (!wrong.is_empty()).then(|| {
+            let mut shown = (*stored).clone();
+            for edit in &wrong {
+                shown.remove(edit.kind(), edit.key());
+            }
+            shown.derived = OnceLock::new();
+            shown.left_out = wrong.len();
+            Arc::new(shown)
+        })
+    });
+    (*shown).clone().unwrap_or(stored)
+}
+
+/// The current annotation set of a binary as it is stored, for a writer. A
+/// binary without annotations has an empty set at revision 0. A set this
+/// process loaded before is checked with one file lookup and extended by
+/// the revisions published since.
+pub fn load_stored(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
     let binary_id = binary_id.to_ascii_lowercase();
     // A set this process holds is current when its directory is still a
     // directory and the next revision is not published: two lookups. Any
@@ -1781,7 +1962,7 @@ fn empty() -> Arc<AnnotationSet> {
 
 /// The change counter of a binary's annotations: 0 when it has none.
 pub fn revision(root: &Path, binary_id: &str) -> Result<u64> {
-    Ok(load(root, binary_id)?.revision())
+    Ok(load_stored(root, binary_id)?.revision())
 }
 
 /// Whether a key is plain text: letters, digits and printable ASCII other
@@ -2684,7 +2865,7 @@ pub fn apply_owned_at(
     let (edits, mut values) = split_batch(edits);
     let mut directory = None;
     for _ in 0..MAX_PUBLISH_ATTEMPTS {
-        let current = load(root, &binary_id)?;
+        let current = load_stored(root, &binary_id)?;
         if let Some(expected) = options.expected_revision
             && expected != current.revision
         {

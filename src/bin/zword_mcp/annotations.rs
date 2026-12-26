@@ -140,7 +140,8 @@ pub(crate) struct ExportAnnotationsRequest {
 pub(crate) struct ImportAnnotationsRequest {
     #[serde(flatten)]
     pub binary: BinaryRef,
-    /// A document returned by export_annotations.
+    /// A document returned by export_annotations. For a PlayStation Vita
+    /// module, also the text of a VitaSDK NID database (YAML) as a string.
     pub document: Value,
     /// merge (default) or replace.
     pub mode: Option<String>,

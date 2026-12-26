@@ -466,6 +466,8 @@ fn probe_checked(
         current_image.index,
         omitted_files,
         sources,
+        max_input_bytes,
+        max_cache_bytes,
     )?;
     // Coverage replay reads original family members, including members not
     // selected into the sparse view. Recheck every admitted handle afterward.

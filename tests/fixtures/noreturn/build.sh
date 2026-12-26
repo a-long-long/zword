@@ -27,3 +27,22 @@ gcc $free -O2 -fno-reorder-functions -fPIE -pie -s -o "$out/chain-gcc-O2-strippe
 gcc $free -O2 -fno-reorder-functions -fPIE -pie -o "$out/unproven-gcc-O2.x64" "$here/unproven.c" "$tmp/x64-libc.so.6"
 gcc $free -O2 -fno-reorder-functions -fPIE -pie -s -o "$out/unproven-gcc-O2-stripped.x64" "$here/unproven.c" "$tmp/x64-libc.so.6"
 clang $a64 $free -O2 -fPIE -pie -o "$out/unproven-clang-O2.a64" "$here/unproven.c" "$tmp/a64-libc.so.6"
+# Cycles of functions that do not return, with callers that catch.
+cxx="-O1 -g0 -fPIC -shared -nostdlib -fexceptions -fasynchronous-unwind-tables -Wl,--build-id=none -Wl,--eh-frame-hdr"
+g++ $cxx -fno-reorder-functions -fcf-protection=none -o "$out/cycles-gcc-O1.x64" "$here/cycles.cpp"
+clang++ $a64 $cxx -fno-optimize-sibling-calls -o "$out/cycles-clang-O1.a64" "$here/cycles.cpp"
+# Mach-O: the callee is compiled apart, so that its callers do not know that it
+# never returns.
+macho="-target arm64-apple-macos13 -O1 -fno-inline -fno-builtin -nostdinc++ -fexceptions"
+clang++ $macho -DCALLEE -c -o "$tmp/callee.o" "$here/handlers.cpp"
+clang++ $macho -c -o "$tmp/caller.o" "$here/handlers.cpp"
+ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains -e _main -o "$out/handlers-clang-O1.macho" "$tmp/callee.o" "$tmp/caller.o" "$here/libc++.tbd"
+# 32-bit ARM, as Thumb and as A32 code. The first also with its symbols.
+arm="--target=armv7-linux-gnueabihf -O2 -fPIC -mno-movt -fno-builtin -fno-optimize-sibling-calls"
+for mode in thumb arm; do
+    clang++ $arm -m$mode -c -o "$tmp/$mode.o" "$here/arm32.cpp"
+    ld.lld -shared -Bsymbolic -z max-page-size=4096 --build-id=none -o "$tmp/$mode.so" "$tmp/$mode.o"
+    llvm-strip -o "$out/arm32-$mode.so" "$tmp/$mode.so"
+done
+cp "$tmp/thumb.so" "$out/arm32-thumb-names.so"
+arm-linux-gnueabihf-gcc -nostdlib -shared -s -Wl,--build-id=none -Wl,-z,max-page-size=4096 -o "$out/arm32-words.so" "$here/arm32-words.s"

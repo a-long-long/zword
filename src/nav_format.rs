@@ -26,6 +26,8 @@ pub struct Source {
     backing: Backing,
     pub base: u64,
     pub size: u64,
+    /// The layout of an image whose bytes do not state one.
+    layout: Option<Vec<Region>>,
 }
 
 enum Backing {
@@ -44,6 +46,7 @@ impl Source {
             backing: Backing::File(file),
             base,
             size,
+            layout: None,
         })
     }
 
@@ -53,12 +56,22 @@ impl Source {
             base: 0,
             size: bytes.len() as u64,
             backing: Backing::Memory(std::io::Cursor::new(bytes)),
+            layout: None,
         }
     }
 
     #[cfg(test)]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self::from_owned(bytes.into())
+    }
+
+    /// As [`layout_base`], for this image.
+    fn layout_base(&mut self, header: &[u8]) -> Option<&'static str> {
+        match &mut self.backing {
+            Backing::File(file) if self.base == 0 => layout_base(header, file),
+            Backing::File(_) => None,
+            Backing::Memory(bytes) => layout_base(header, bytes),
+        }
     }
 
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
@@ -113,12 +126,41 @@ pub(crate) enum ViewOrigin {
     Binary,
     /// File offsets are relative to the universal parent of a slice view.
     MachoSliceParent { index: usize },
+    /// File offsets are relative to the image zword laid out from the
+    /// binary: the offset base of `wiiu_rpx` or `vita::layout`.
+    LaidOut(&'static str),
+}
+
+/// The offset base of `image`, which starts with `header`, when it is one
+/// zword laid out from a Wii U RPX/RPL or a PlayStation Vita module. Other
+/// files are told by their header alone.
+fn layout_base(
+    header: &[u8],
+    image: &mut (impl std::io::Read + std::io::Seek),
+) -> Option<&'static str> {
+    if crate::wiiu_rpx::is_laid_out(header, image) {
+        Some(crate::wiiu_rpx::OFFSET_BASE)
+    } else {
+        crate::vita::layout::is_laid_out(header, image).then_some(crate::vita::layout::OFFSET_BASE)
+    }
 }
 
 /// Resolve a verified snapshot path to the thin image it denotes. A
 /// relocatable object is read as it is stored (see [`open_analysis`]).
 pub(crate) fn open(root: &Path, snapshot: &Path) -> Result<Opened> {
-    open_source(resolve_observed(root, snapshot)?)
+    match resolve_observed(root, snapshot) {
+        Ok(source) => open_source(source),
+        Err(error) => observed_unsupported(error),
+    }
+}
+
+/// An input whose bytes no listing can show, such as an encrypted SELF, is
+/// unsupported, not a failure.
+pub(crate) fn observed_unsupported(error: anyhow::Error) -> Result<Opened> {
+    match crate::image::unsupported_object(&error) {
+        Some(reason) => Ok(Opened::Unsupported(reason.to_owned())),
+        None => Err(error),
+    }
 }
 
 /// The source [`open`] reads: as `ImageSource::resolve_in_store`, but a
@@ -165,6 +207,21 @@ pub(crate) fn open_source(source: ImageSource) -> Result<Opened> {
              the view for byte access."
                 .to_owned(),
         ),
+        // Its offsets are those of the ROM itself.
+        ImageSource::RawFirmware { parent, view } if view.is_gba() => {
+            let mut file = Source::new(File::open(&parent)?, 0, view.parent_size(&parent)?)?;
+            file.layout = Some(gba_regions(view.segments.iter().map(|segment| {
+                (
+                    segment.name.clone(),
+                    segment.address,
+                    segment.file_offset,
+                    segment.file_size,
+                    segment.writable,
+                    segment.executable,
+                )
+            })));
+            Opened::Image(file, ViewOrigin::Binary)
+        }
         ImageSource::RawFirmware { .. } => Opened::Unsupported(
             "raw firmware views have no file format headers for this tool. Use \
              read_native_bytes or the apple_firmware operations on the view."
@@ -185,9 +242,14 @@ fn open_native(path: &PathBuf) -> Result<Opened> {
                 .to_owned(),
         ));
     }
+    let mut header = [0; 20];
+    file.seek(SeekFrom::Start(0))?;
+    let laid_out = (size >= header.len() as u64 && file.read_exact(&mut header).is_ok())
+        .then(|| layout_base(&header, &mut file))
+        .flatten();
     Ok(Opened::Image(
         Source::new(file, 0, size)?,
-        ViewOrigin::Binary,
+        laid_out.map_or(ViewOrigin::Binary, ViewOrigin::LaidOut),
     ))
 }
 
@@ -325,6 +387,9 @@ pub(crate) enum Details {
     Elf(Elf),
     Pe,
     Mach(Mach),
+    /// A Game Boy Advance ROM, whose layout is the console's memory map or
+    /// that of a view: no sections, symbols or imports.
+    Gba,
 }
 
 pub(crate) struct Layout {
@@ -336,13 +401,79 @@ pub(crate) struct Layout {
     pub details: Details,
 }
 
-/// Parse the header tables of an ELF, PE, or thin Mach-O image. `Ok(None)`
-/// means the bytes are not one of those formats.
+/// The regions of a Game Boy Advance image from its segments: `(name,
+/// address, file offset, file size, writable, executable)`. The ROM bytes a
+/// view maps to work RAM are shown at the address they run at.
+fn gba_regions(segments: impl Iterator<Item = (String, u64, u64, u64, bool, bool)>) -> Vec<Region> {
+    segments
+        .filter(|segment| segment.0 != crate::gba_view::COPY_SOURCE)
+        .map(
+            |(name, address, file_offset, file_size, writable, executable)| Region {
+                name,
+                segment: None,
+                file_offset,
+                file_size,
+                address: Some(address),
+                loaded: true,
+                writable,
+                executable,
+            },
+        )
+        .collect()
+}
+
+/// The layout of a Game Boy Advance ROM, or `None` for anything else.
+fn gba_layout(source: &mut Source) -> Result<Option<Layout>> {
+    let segments = match source.layout.take() {
+        Some(regions) => regions,
+        None => {
+            let size = source.size.min(crate::gba::HEADER_SIZE as u64) as usize;
+            let header = source.read(0, size)?;
+            if !crate::gba::parse_header(&header, source.size)
+                .is_some_and(|header| crate::gba::recognized(&header))
+            {
+                return Ok(None);
+            }
+            gba_regions(crate::gba::rom_parts(source.size).into_iter().map(
+                |(name, offset, size, executable)| {
+                    (
+                        name.to_owned(),
+                        crate::gba::ROM_BASE + offset,
+                        offset,
+                        size,
+                        false,
+                        executable,
+                    )
+                },
+            ))
+        }
+    };
+    source.layout = Some(segments.clone());
+    Ok(Some(Layout {
+        format: crate::gba::FORMAT,
+        architecture: crate::gba::ARCHITECTURE.to_owned(),
+        sections: Vec::new(),
+        segments,
+        warnings: Vec::new(),
+        details: Details::Gba,
+    }))
+}
+
+/// Parse the header tables of an ELF, PE, or thin Mach-O image, or take the
+/// layout of a Game Boy Advance ROM. `Ok(None)` means the bytes are not one
+/// of those formats.
 pub(crate) fn parse(source: &mut Source) -> Result<Option<Layout>> {
     if source.size < 4 {
         return Ok(None);
     }
     let magic = source.read(0, 4)?;
+    // Before the magics of two bytes: the first word of a ROM is a branch,
+    // whose displacement may spell one.
+    if (source.layout.is_some() || magic[3] == crate::gba::ENTRY_OPCODE)
+        && let Some(layout) = gba_layout(source)?
+    {
+        return Ok(Some(layout));
+    }
     match magic.as_slice() {
         b"\x7fELF" => parse_elf(source).map(Some),
         [b'M', b'Z', ..] => parse_pe(source),
@@ -427,6 +558,24 @@ fn parse_elf(source: &mut Source) -> Result<Layout> {
         warnings.push(
             "relocatable object (ET_REL): sections have no preferred virtual addresses until \
              the object is linked, so none are reported"
+                .to_owned(),
+        );
+    }
+    let laid_out = source.layout_base(&header);
+    if laid_out == Some(crate::vita::layout::OFFSET_BASE) {
+        warnings.push(
+            "this is the image zword laid out from a PlayStation Vita module: segments are \
+             inflated and relocated, file offsets are those of the laid-out image, and names of \
+             the form Library_0xNID are zword's"
+                .to_owned(),
+        );
+    }
+    let wiiu_layout = laid_out == Some(crate::wiiu_rpx::OFFSET_BASE);
+    if wiiu_layout {
+        warnings.push(
+            "this is the image zword laid out from a Wii U RPX/RPL: contents are decompressed \
+             and relocated, file offsets are those of the laid-out image, and names of imported \
+             functions are at stubs zword synthesized"
                 .to_owned(),
         );
     }
@@ -593,12 +742,13 @@ fn parse_elf(source: &mut Source) -> Result<Layout> {
                     .to_owned()
             }
             8 => "mips".to_owned(),
+            20 if wiiu_layout => crate::power::ESPRESSO_ARCHITECTURE.to_owned(),
             // Cell OS images (OSABI 0x66) keep their earlier name here.
             20 | 21
                 if ident[7] != 0x66
                     && crate::power::Variant::for_elf(machine, ident[4], ident[5]).is_some() =>
             {
-                crate::power::Variant::for_elf(machine, ident[4], ident[5])
+                crate::power::Variant::for_elf_header(&header)
                     .map(crate::power::Variant::architecture)
                     .unwrap_or_default()
                     .to_owned()

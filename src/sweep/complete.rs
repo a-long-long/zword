@@ -820,6 +820,31 @@ impl SweepRunner {
         )
     }
 
+    /// Why [`SweepRunner::run_to_completion_with_export`] gave no archive for
+    /// a sweep it finished. The rows are in the store all the same.
+    pub fn export_lost(&self) -> Option<&str> {
+        self.export_lost.get().map(String::as_str)
+    }
+
+    /// Write the export of this run no further. The first reason counts.
+    fn lose_export(&self, export: &mut Option<StagedPseudocodeExport>, reason: &str) {
+        if export.take().is_some() {
+            let _ = self.export_lost.set(reason.to_owned());
+        }
+    }
+
+    /// Note the batch that holds rows of the export, which its publication
+    /// checks.
+    pub(super) fn record_exported_batch(
+        &self,
+        export: &mut Option<StagedPseudocodeExport>,
+        batch: &sweep_results::StagedBatch,
+    ) {
+        if let Err(error) = StagedPseudocodeExport::record_batch(export, batch) {
+            self.lose_export(export, &format!("{error:#}"));
+        }
+    }
+
     pub(crate) fn run_to_completion_with_retained_export(
         &self,
         options: &SweepRunOptions,
@@ -866,13 +891,24 @@ impl SweepRunner {
                     pack_dir,
                     function.parent()?.to_owned(),
                 )
+                .map_err(|error| {
+                    let _ = self.export_lost.set(format!("{error:#}"));
+                })
                 .ok()
             });
         let report = self.run_from_store(options, on_progress, &mut export, capture)?;
-        export = export.filter(|archive| {
-            report.stop_reason == SweepStopReason::Finished
-                && archive.next_index == self.addresses.len()
-        });
+        if let Some(written) = export.as_ref().map(|archive| archive.next_index)
+            && (report.stop_reason != SweepStopReason::Finished || written != self.addresses.len())
+        {
+            self.lose_export(
+                &mut export,
+                &format!(
+                    "this run wrote {written} of {} rows; another run stored the rest or the run \
+                     stopped",
+                    self.addresses.len()
+                ),
+            );
+        }
         Ok((report, export))
     }
 
@@ -1870,7 +1906,7 @@ impl SweepRunner {
                         group.staged_results = remaining.into();
                     }
                     while let Some(batch) = group.staged_results.pop_front() {
-                        StagedPseudocodeExport::record_batch(export, &batch);
+                        self.record_exported_batch(export, &batch);
                         batch.link()?;
                         group.linked += 1;
                     }
@@ -1883,7 +1919,7 @@ impl SweepRunner {
                     return Ok(());
                 }
                 Err(error) if attempt < PUBLISH_ATTEMPTS && sweep_results::is_transient(&error) => {
-                    *export = None;
+                    self.lose_export(export, &format!("storing results took a retry: {error:#}"));
                     thread::sleep(RETRY_BACKOFF.saturating_mul(attempt));
                     attempt += 1;
                 }
@@ -1921,8 +1957,8 @@ impl SweepRunner {
                 archive.record_pack(digest)?;
                 Ok(())
             })();
-            if appended.is_err() {
-                *export = None;
+            if let Err(error) = appended {
+                self.lose_export(export, &format!("{error:#}"));
             }
         }
         if export.is_none() {
@@ -2111,7 +2147,13 @@ impl SweepRunner {
         // The capsule draft's archive file sync is already deferred.
         // Keep ordinary tee buffering and its final validation in this case.
         let mut early = if rows.len() <= publication_rows && !inline_draft_barriers(&self.root) {
-            StagedPseudocodeExport::stage_final_group(export, &rows, &mut fresh)
+            match StagedPseudocodeExport::stage_final_group(export, &rows, &mut fresh) {
+                Ok(seal) => seal,
+                Err(error) => {
+                    self.lose_export(export, &format!("{error:#}"));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -2134,7 +2176,7 @@ impl SweepRunner {
                 {
                     archive.finish_early_sync(seal);
                 } else {
-                    *export = None;
+                    self.lose_export(export, "the written rows could not be synced");
                 }
             } else {
                 self.publish_with_retry(results, batch, &mut container, export)?;
@@ -2155,8 +2197,8 @@ impl SweepRunner {
                     }
                     Ok(())
                 })();
-                if buffered.is_err() {
-                    *export = None;
+                if let Err(error) = buffered {
+                    self.lose_export(export, &format!("{error:#}"));
                     fresh_export.store(false, Ordering::Relaxed);
                 }
             }
@@ -2176,12 +2218,11 @@ impl SweepRunner {
             }
         }
         if let Some(archive) = export
-            && container
+            && let Err(error) = container
                 .export_pack_digest()
                 .and_then(|pack| archive.record_pack(pack))
-                .is_err()
         {
-            *export = None;
+            self.lose_export(export, &format!("{error:#}"));
             fresh_export.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -2276,7 +2317,7 @@ impl SweepRunner {
             }
             // A failed attempt may leave a durable prefix or observe a
             // preexisting row. The regular export reopens those records.
-            *archive = None;
+            self.lose_export(archive, &format!("storing results took a retry: {error:#}"));
             thread::sleep(RETRY_BACKOFF.saturating_mul(attempt));
             attempt += 1;
             if grouped {
@@ -2634,6 +2675,63 @@ mod tests {
         Ok(())
     }
 
+    /// More rows than an export written during the sweep may keep back wait
+    /// for the first one. The run says so, the store has every row, and the
+    /// export from it reports each page and equals one more export.
+    #[test]
+    fn an_export_past_its_row_limit_says_why_it_starts_again_from_the_store() -> Result<()> {
+        let store = Store::new(500);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_release = Arc::clone(&release);
+        let runner = store.runner(Some(Arc::new(move |index| {
+            if index == 0 {
+                let (released, signal) = &*hook_release;
+                let (released, _) = signal
+                    .wait_timeout_while(lock(released), Duration::from_secs(20), |ready| !*ready)
+                    .unwrap();
+                assert!(*released, "the later rows should be stored first");
+            }
+            None
+        })));
+        assert_eq!(runner.export_lost(), None);
+        let output = store.root.join("fresh.tsv");
+        let (report, staged) = runner.run_to_completion_with_export(
+            &SweepRunOptions {
+                workers: Some(4),
+                progress_interval: Duration::ZERO,
+                ..SweepRunOptions::default()
+            },
+            &mut |update| {
+                if update.published > 416 {
+                    let (released, signal) = &*release;
+                    *lock(released) = true;
+                    signal.notify_one();
+                }
+            },
+            &output,
+        )?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.published, store.candidates);
+        assert!(staged.is_none() && !output.try_exists()?);
+        assert_eq!(runner.export_lost(), Some("fresh export row limit reached"));
+
+        let mut pages = Vec::new();
+        let exported = super::super::export_pseudocode_with_progress(
+            &store.root,
+            &store.binary_id,
+            &store.sweep_id,
+            &output,
+            &mut |progress| pages.push((progress.written, progress.candidate_count)),
+        )?;
+        assert_eq!(exported, store.candidates);
+        let pages_of = |ends: [usize; 4]| ends.map(|end| (end, store.candidates));
+        assert_eq!(pages, pages_of([128, 256, 384, store.candidates]));
+        let again = store.root.join("again.tsv");
+        super::super::export_pseudocode(&store.root, &store.binary_id, &store.sweep_id, &again)?;
+        assert_eq!(fs::read(output)?, fs::read(again)?);
+        Ok(())
+    }
+
     #[test]
     fn damaged_pending_spool_falls_back_to_checked_export() -> Result<()> {
         let store = Store::new(320);
@@ -2702,6 +2800,11 @@ mod tests {
         assert!(staged.is_none());
         assert!(!spool.try_exists()?);
         assert!(!output.try_exists()?);
+        assert!(
+            runner
+                .export_lost()
+                .is_some_and(|reason| reason.contains("spool"))
+        );
         fs::remove_file(&store.snapshot)?;
         let exported = super::super::export_pseudocode(
             &store.root,
@@ -3159,6 +3262,7 @@ mod tests {
             store.candidates
         );
         assert!(staged.is_none() && !output.exists());
+        assert!(runner.export_lost().is_some());
         assert_eq!(store.rows(), store.reference_rows());
         store.assert_claims_released(&runner);
         store.assert_claims_released(&peer);
@@ -3201,6 +3305,7 @@ mod tests {
         if let Some(staged) = staged {
             assert_eq!(staged.publish()?, Some(store.candidates));
         } else {
+            assert!(runner.export_lost().is_some());
             super::super::export_pseudocode(
                 &store.root,
                 &store.binary_id,
@@ -4374,11 +4479,13 @@ mod tests {
 
     #[test]
     fn a_metadata_page_changed_after_capture_publishes_no_row_computed_without_it() {
-        // 200 leaves; the symbol table calls the last one `abort`, which the
+        // 200 leaves; the symbol table calls the last one `_Exit`, which the
         // analysis takes as a call that does not return, so the entry's
-        // graph depends on the table: with another name its row differs.
+        // graph depends on the table: with another name its row differs. The
+        // name is one that no program defines with another meaning, as it can
+        // `abort`: the leaf returns.
         const LEAVES: usize = 200;
-        let elf = Store::elf_with_symbols(LEAVES, "abort");
+        let elf = Store::elf_with_symbols(LEAVES, "_Exit");
         let clean = clean_capture_rows(&elf, LEAVES + 1);
         // Under another name the last call returns and the entry's final
         // `ret` is reached: one instruction more in its graph.
@@ -4394,7 +4501,7 @@ mod tests {
                 .instruction_count
         };
         assert_eq!(
-            (entry_instructions("abort"), entry_instructions("abart")),
+            (entry_instructions("_Exit"), entry_instructions("_Exat")),
             (LEAVES, LEAVES + 1),
             "the symbol table decides the entry's graph"
         );

@@ -5,7 +5,7 @@
 //! control flow, and a text that shows neither would claim more than it
 //! shows:
 //!
-//! - Landing pads. An x86-64 ELF function's frame description entry (FDE)
+//! - Landing pads. An ELF function's frame description entry (FDE)
 //!   may name a language-specific data area (LSDA, the Itanium C++ ABI's
 //!   exception table): its call-site rows name, for each range of calls,
 //!   the landing pad the unwinder enters when a call there raises. The
@@ -13,7 +13,14 @@
 //!   that runs a destructor and resumes unwinding, and every path that
 //!   starts there are not in the text. A function with such a pad is
 //!   partial, and the text says how many pads it does not show, of which
-//!   kind, and where the table is.
+//!   kind, and where the table is. x86-64 ELF images with an index of their
+//!   frame descriptions have had this since the layer was made. Under
+//!   semantic bit 60 (`PassSet::OUTPUTS_025_LATER`, [`has_tables_only`]) so
+//!   have the ELF images of every other CPU, x86-64 ones without that index,
+//!   whose frame descriptions are read one after the other, and x86-64
+//!   Mach-O images, whose tables the compact unwind index names or the frame
+//!   description does. 32-bit ARM has an index of its own (`.ARM.exidx`).
+//!   On x86-64 and AArch64 the pads are shown as routines after the body.
 //! - Parts of another function. A compiler moves the unlikely blocks of a
 //!   function into a part of their own (GCC's and LLVM's `.cold` parts,
 //!   MSVC's chained unwind parts) and the unwind tables describe the part
@@ -49,8 +56,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::FunctionGraph;
-use crate::image::Image;
-use crate::unwind_fragments::{self, LsdaActions};
+use crate::image::{FrameRows, Image};
+use crate::unwind_fragments::{self, Layout, LsdaActions};
 
 use super::Decompilation;
 use super::calls::CalleeSource;
@@ -91,10 +98,23 @@ pub struct UnwindEntry {
     pub record: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_file_offset: Option<u64>,
+    /// What the record is, where it is not an FDE or a directory entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<RecordKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<PartEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exceptions: Option<ExceptionTable>,
+}
+
+/// A record other than a frame description that names an exception table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    /// The descriptor of a Mach-O compact-unwind index.
+    CompactUnwind,
+    /// The row of a 32-bit ARM exception index.
+    ArmExidx,
 }
 
 /// Why the row is a part of another function.
@@ -315,6 +335,21 @@ type BranchScan = Result<std::sync::Arc<BranchOwners>, &'static str>;
 pub(crate) enum UnwindIndex {
     /// ELF x86-64: the unwind index rows.
     Elf(ElfRows),
+    /// ELF of another architecture ([`has_tables_only`]). Only the exception
+    /// tables are read from its frame descriptions, each when its function is
+    /// asked about.
+    ElfTables(FrameRows),
+    /// ELF x86-64 without an index that reads: as `ElfTables`, but only a
+    /// profile with semantic bit 60 asks ([`UnwindIndex::later`]).
+    ElfLater(FrameRows),
+    /// 32-bit ARM ELF: each function start with its row of the exception
+    /// index, sorted.
+    ArmExidx(Vec<(u64, u64)>),
+    /// Mach-O x86-64.
+    Macho(crate::image::MachoExceptionRows),
+    /// The tables of the image do not read: what they say of any function is
+    /// not known.
+    Unread(String),
     /// PE32+ x64: the exception directory.
     Pe(PeRows),
 }
@@ -520,8 +555,14 @@ impl ElfRows {
                             }
                         }
                     } else {
-                        let (table, bytes) =
-                            read_lsda(image, lsda, start..end, &mut read_bytes, &mut steps)?;
+                        let (table, bytes) = read_lsda(
+                            image,
+                            lsda,
+                            start..end,
+                            Layout::LE64,
+                            &mut read_bytes,
+                            &mut steps,
+                        )?;
                         if table.stopped_at.is_some() {
                             candidates = candidates.checked_sub(1).ok_or(OWNER_READ_LIMIT)?;
                         }
@@ -948,24 +989,41 @@ fn file_offset(image: &Image, address: u64) -> Option<u64> {
 }
 
 impl UnwindIndex {
-    /// The rows of an x86-64 ELF or PE32+ image; `None` for any other
-    /// image and for one without rows.
+    /// The rows of an x86-64 ELF or PE32+ image, or of an ELF image whose
+    /// exception tables alone are read; `None` for any other image and for
+    /// one without rows.
     pub(crate) fn build(image: &Image) -> Option<Self> {
-        if image.info.architecture != "x86_64" {
-            return None;
-        }
-        match image.info.format.as_str() {
-            "elf" => {
-                let mut rows = image.unwind_index_rows().ok()?;
-                if rows.is_empty() {
-                    return None;
-                }
-                // Keep folded aliases for cover checks, but choose the
-                // first FDE per start for the strictly ordered part index.
-                rows.dedup_by_key(|row| row.0);
-                ElfRows::read(image, rows).map(Self::Elf)
-            }
-            "pe" => PeRows::read(image).map(Self::Pe),
+        let elf_rows = || {
+            let mut rows = image.unwind_index_rows().ok()?;
+            // Keep folded aliases for cover checks, but choose the
+            // first FDE per start for the strictly ordered part index.
+            rows.dedup_by_key(|row| row.0);
+            (!rows.is_empty()).then_some(rows)
+        };
+        let unread = |error: anyhow::Error| Some(Self::Unread(format!("{error:#}")));
+        let frames = |kind: fn(FrameRows) -> Self| match image.frame_rows() {
+            Ok(rows) => rows.map(kind),
+            Err(error) => unread(error),
+        };
+        let (format, architecture) = (&image.info.format, &image.info.architecture);
+        match (format.as_str(), architecture.as_str()) {
+            ("elf", "x86_64") => match elf_rows() {
+                // No answer here is a cancelled read, not a missing index.
+                Some(rows) => ElfRows::read(image, rows).map(Self::Elf),
+                None => frames(Self::ElfLater),
+            },
+            ("pe", "x86_64") => PeRows::read(image).map(Self::Pe),
+            ("macho", "x86_64") => match image.macho_exception_rows() {
+                Ok(rows) => rows.map(Self::Macho),
+                Err(error) => unread(error),
+            },
+            ("elf", "arm") => match image.arm_exidx_rows() {
+                Ok(Some(rows)) => Some(Self::ArmExidx(rows)),
+                // The older ABI of 32-bit ARM Linux used frame descriptions.
+                Ok(None) => frames(Self::ElfTables),
+                Err(error) => unread(error),
+            },
+            _ if has_tables_only(format, architecture) => frames(Self::ElfTables),
             _ => None,
         }
     }
@@ -997,6 +1055,28 @@ impl UnwindIndex {
         match self {
             Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, branch_owner),
             Self::Pe(rows) => rows.entry(image, entry),
+            _ if image.info.format == "elf" && image.info.architecture == "x86_64" => None,
+            _ => self.table(image, entry),
+        }
+    }
+
+    /// See `CalleeSource::unwind_entry_later`.
+    pub(crate) fn later(&self, image: &Image, entry: u64) -> Option<UnwindEntry> {
+        match self {
+            Self::Elf(_) | Self::Pe(_) => None,
+            _ => self.table(image, entry),
+        }
+    }
+
+    /// What the exception table of the function at `entry` says, for an image
+    /// whose tables alone are read.
+    fn table(&self, image: &Image, entry: u64) -> Option<UnwindEntry> {
+        match self {
+            Self::Elf(_) | Self::Pe(_) => None,
+            Self::ElfTables(rows) | Self::ElfLater(rows) => frame_table(rows, image, entry),
+            Self::ArmExidx(rows) => arm_table(rows, image, entry),
+            Self::Macho(rows) => macho_table(rows, image, entry),
+            Self::Unread(reason) => Some(unread_entry(entry, entry, None, reason)),
         }
     }
 
@@ -1007,8 +1087,8 @@ impl UnwindIndex {
     /// not decode.
     pub(crate) fn saved_vector_registers(&self, image: &Image, entry: u64) -> Option<u16> {
         match self {
-            Self::Elf(_) => None,
             Self::Pe(rows) => rows.saved_vector_registers(image, entry),
+            _ => None,
         }
     }
 
@@ -1026,6 +1106,226 @@ impl UnwindIndex {
             record: fde,
         })
     }
+}
+
+/// Whether the exception tables of an image's functions are read, and
+/// nothing else of its unwind rows. x86-64 ELF and PE images have rules of
+/// their own.
+pub(crate) fn has_tables_only(format: &str, architecture: &str) -> bool {
+    match format {
+        "elf" => architecture != "x86_64",
+        "macho" => architecture == "x86_64",
+        _ => false,
+    }
+}
+
+const FDE_UNREAD: &str = "the function's frame description entry does not read";
+
+/// The start of an exception table or of its record that did not read.
+fn unread_entry(entry: u64, end: u64, record: Option<u64>, reason: &str) -> UnwindEntry {
+    UnwindEntry {
+        start: entry,
+        end,
+        record,
+        record_file_offset: None,
+        record_kind: None,
+        part: None,
+        exceptions: Some(ExceptionTable {
+            lsda: None,
+            lsda_file_offset: None,
+            unread: Some(reason.to_owned()),
+            pads: Vec::new(),
+            rows: 0,
+            stopped_at: None,
+            split_header: false,
+        }),
+    }
+}
+
+/// What the exception table `lsda` of the function at `region` says, named by
+/// `record`; `None` when it names no landing pad.
+fn table_entry(
+    image: &Image,
+    region: std::ops::Range<u64>,
+    record: u64,
+    record_kind: Option<RecordKind>,
+    lsda: Result<u64, &'static str>,
+    layout: Layout,
+) -> Option<UnwindEntry> {
+    let exceptions = exception_table(None, image, lsda, region.clone(), layout, false);
+    let speaks = exceptions.unread.is_some()
+        || !exceptions.pads.is_empty()
+        || exceptions.stopped_at.is_some();
+    speaks.then(|| UnwindEntry {
+        start: region.start,
+        end: region.end,
+        record: Some(record),
+        record_file_offset: file_offset(image, record),
+        record_kind,
+        part: None,
+        exceptions: Some(exceptions),
+    })
+}
+
+/// What the exception table of the function at `entry` says. `None` for one
+/// without a row of its own, without a table and without a landing pad. An
+/// FDE that does not read may name a table, so it is reported as one unread,
+/// and so is a function without a row where some record of the section does
+/// not say whose it is.
+fn frame_table(frames: &FrameRows, image: &Image, entry: u64) -> Option<UnwindEntry> {
+    let FrameRows {
+        rows,
+        unread,
+        layout,
+    } = frames;
+    let Ok(index) = rows.binary_search_by_key(&entry, |row| row.0) else {
+        return (*unread > 0).then(|| {
+            let reason = format!(
+                "{unread} frame description{} of the file {} not read, and may be this function's",
+                if *unread == 1 { "" } else { "s" },
+                if *unread == 1 { "does" } else { "do" },
+            );
+            unread_entry(entry, entry, None, &reason)
+        });
+    };
+    let fde = rows[index].1;
+    let description =
+        unwind_fragments::describe_table(entry, fde, *layout, |at, limit| read(image, at, limit));
+    let (end, lsda) = match description {
+        Some(description) => (description.end, description.lsda?),
+        None => (
+            rows.get(index + 1).map_or(entry, |next| next.0),
+            Err(FDE_UNREAD),
+        ),
+    };
+    table_entry(image, entry..end, fde, None, lsda, *layout)
+}
+
+/// What the compact-unwind index of an x86-64 Mach-O image, or the frame
+/// description it leaves the function to, says about the function at `entry`.
+fn macho_table(
+    rows: &crate::image::MachoExceptionRows,
+    image: &Image,
+    entry: u64,
+) -> Option<UnwindEntry> {
+    let mut index_unread = None;
+    let row = match &rows.compact {
+        Ok(rows) => rows.as_deref().and_then(|rows| {
+            let index = rows.binary_search_by_key(&entry, |row| row.start).ok()?;
+            Some(rows[index])
+        }),
+        Err(reason) => {
+            index_unread = Some(format!(
+                "the file's compact unwind index does not read: {reason}"
+            ));
+            None
+        }
+    };
+    if let Some(row) = row.filter(|row| !row.framed || row.table.is_some()) {
+        let Some((descriptor, lsda)) = row.table else {
+            let reason = "its compact unwind row has one and the index does not list it";
+            return row
+                .unlisted
+                .then(|| unread_entry(entry, row.end, None, reason));
+        };
+        return table_entry(
+            image,
+            entry..row.end,
+            descriptor,
+            Some(RecordKind::CompactUnwind),
+            Ok(lsda),
+            Layout::LE64,
+        );
+    }
+    let frames = match &rows.frames {
+        Ok(frames) => frames.as_ref(),
+        Err(reason) => {
+            let reason = format!("the file's frame descriptions do not read: {reason}");
+            // The index says that the function has one.
+            return (index_unread.is_some() || row.is_some_and(|row| row.in_frames))
+                .then(|| unread_entry(entry, entry, None, &reason));
+        }
+    };
+    let found = frames.filter(|frames| {
+        frames.unread > 0
+            || frames
+                .rows
+                .binary_search_by_key(&entry, |row| row.0)
+                .is_ok()
+    });
+    match found {
+        Some(frames) => frame_table(frames, image, entry),
+        None => match index_unread {
+            Some(reason) => Some(unread_entry(entry, entry, None, &reason)),
+            None => row.filter(|row| row.in_frames).map(|row| {
+                let reason = "the frame description its compact unwind row refers to was not found";
+                unread_entry(entry, row.end, None, reason)
+            }),
+        },
+    }
+}
+
+/// What the exception index of a 32-bit ARM image says about the function at
+/// `entry` (Exception Handling ABI for the Arm Architecture).
+fn arm_table(rows: &[(u64, u64)], image: &Image, entry: u64) -> Option<UnwindEntry> {
+    const CANT_UNWIND: u32 = 1;
+    let layout = image.frame_layout()?;
+    // Of several rows for one start the last one covers its code.
+    let next = rows.partition_point(|row| row.0 <= entry);
+    let (start, at) = *rows.get(next.checked_sub(1)?)?;
+    if start != entry {
+        return None;
+    }
+    let end = rows.get(next).map_or_else(
+        || {
+            let segments = image.info.segments.iter();
+            let mut ends = segments.map(|segment| (segment.address, segment.memory_size));
+            ends.find(|&(address, size)| entry.wrapping_sub(address) < size)
+                .map_or(entry, |(address, size)| address.saturating_add(size))
+        },
+        |row| row.0,
+    );
+    let kind = Some(RecordKind::ArmExidx);
+    let word = |at: u64| layout.u32(&read(image, at, 4)?);
+    let unread = |reason: &'static str| {
+        let mut entry = unread_entry(entry, end, Some(at), reason);
+        entry.record_file_offset = file_offset(image, at);
+        entry.record_kind = kind;
+        Some(entry)
+    };
+    let Some(content) = word(at + 4) else {
+        return unread("the row of the exception index does not read");
+    };
+    // Unwinding stops here, or the row itself holds the unwind instructions
+    // of a function without handlers.
+    if content == CANT_UNWIND || content & 0x8000_0000 != 0 {
+        return None;
+    }
+    let table = unwind_fragments::prel31(content, at + 4);
+    let Some(first) = word(table) else {
+        return unread("the exception table entry is not in mapped bytes");
+    };
+    if first & 0x8000_0000 != 0 {
+        // A personality routine of the ABI: the unwind instructions, then the
+        // ABI's own descriptors up to a zero word.
+        let more = match first >> 24 & 0x0f {
+            0 => 0,
+            1 | 2 => first >> 16 & 0xff,
+            _ => return unread("the exception table entry names a reserved personality routine"),
+        };
+        return match word(table + 4 + 4 * u64::from(more)) {
+            Some(0) => None,
+            Some(_) => unread("its handlers are in the ARM ABI's own descriptors"),
+            None => unread("the exception table entry runs past mapped bytes"),
+        };
+    }
+    // The C++ personality routine: its address, the count of further words of
+    // unwind instructions in the top byte, and the table behind them.
+    let Some(instructions) = word(table + 4) else {
+        return unread("the exception table entry runs past mapped bytes");
+    };
+    let lsda = table + 8 + 4 * u64::from(instructions >> 24);
+    table_entry(image, entry..end, at, kind, Ok(lsda), layout)
 }
 
 fn elf_entry(
@@ -1056,7 +1356,10 @@ fn elf_entry(
     });
     let exceptions = description
         .lsda
-        .map(|lsda| exception_table(elf, image, lsda, start..description.end, x64_evidence))
+        .map(|lsda| {
+            let region = start..description.end;
+            exception_table(Some(elf), image, lsda, region, Layout::LE64, x64_evidence)
+        })
         .filter(|table| {
             table.unread.is_some()
                 || !table.pads.is_empty()
@@ -1070,6 +1373,7 @@ fn elf_entry(
         end: description.end,
         record: Some(fde),
         record_file_offset: file_offset(image, fde),
+        record_kind: None,
         part,
         exceptions,
     })
@@ -1112,10 +1416,11 @@ fn read_owner_lsda(
         // An action used only by the cold part can lie beyond a prefix
         // sufficient for every hot row. Retry both headers together.
         let parsed =
-            unwind_fragments::parse_lsda(bytes, address, region.clone(), steps).and_then(|table| {
-                let split = split_header(elf, image, &table, bytes, address, steps, true)?;
-                Ok((table, split))
-            });
+            unwind_fragments::parse_lsda(bytes, address, region.clone(), Layout::LE64, steps)
+                .and_then(|table| {
+                    let split = split_header(elf, image, &table, bytes, address, steps, true)?;
+                    Ok((table, split))
+                });
         match parsed {
             Ok(result) => return Ok(result),
             Err(reason)
@@ -1144,6 +1449,7 @@ fn read_lsda(
     image: &Image,
     address: u64,
     region: std::ops::Range<u64>,
+    layout: Layout,
     read_bytes: &mut usize,
     steps: &mut usize,
 ) -> Result<(unwind_fragments::Lsda, Vec<u8>), &'static str> {
@@ -1155,13 +1461,13 @@ fn read_lsda(
     if bytes.is_empty() {
         return Err("the exception table is not in mapped bytes");
     }
-    let mut parsed = unwind_fragments::parse_lsda(&bytes, address, region.clone(), steps);
+    let mut parsed = unwind_fragments::parse_lsda(&bytes, address, region.clone(), layout, steps);
     if parsed.is_err() && bytes.len() == READ_CHUNK {
         if *steps == 0 {
             return Err(unwind_fragments::LSDA_WORK_LIMIT);
         }
         bytes = budgeted_read(unwind_fragments::MAX_LSDA_BYTES)?;
-        parsed = unwind_fragments::parse_lsda(&bytes, address, region, steps);
+        parsed = unwind_fragments::parse_lsda(&bytes, address, region, layout, steps);
     }
     Ok((parsed?, bytes))
 }
@@ -1217,6 +1523,7 @@ fn split_header(
         bytes.get(offset..).ok_or(OWNER_TABLE_STOP)?,
         header,
         region,
+        Layout::LE64,
         steps,
     )?;
     Ok(other.landing_pad_base == table.landing_pad_base
@@ -1225,12 +1532,14 @@ fn split_header(
 
 /// The exception table the FDE names, read as `unwind_fragments::parse_lsda`
 /// reads it: first the bytes of one read, then up to its bound when the
-/// table runs past them.
+/// table runs past them. `elf` has the rows that tell the header of a split
+/// part from a damaged table.
 fn exception_table(
-    elf: &ElfRows,
+    elf: Option<&ElfRows>,
     image: &Image,
     lsda: Result<u64, &'static str>,
     region: std::ops::Range<u64>,
+    layout: Layout,
     x64_evidence: bool,
 ) -> ExceptionTable {
     let unread = |lsda: Option<u64>, reason: &str| ExceptionTable {
@@ -1248,10 +1557,11 @@ fn exception_table(
     };
     let mut read_bytes = MAX_OWNER_LSDA_BYTES;
     let mut steps = MAX_OWNER_STEPS;
-    let (table, bytes) = match read_lsda(image, address, region, &mut read_bytes, &mut steps) {
-        Ok(table) => table,
-        Err(reason) => return unread(Some(address), reason),
-    };
+    let (table, bytes) =
+        match read_lsda(image, address, region, layout, &mut read_bytes, &mut steps) {
+            Ok(table) => table,
+            Err(reason) => return unread(Some(address), reason),
+        };
     let mut pads: BTreeMap<u64, LandingPad> = BTreeMap::new();
     let mut rows = 0_u32;
     for row in &table.rows {
@@ -1298,16 +1608,18 @@ fn exception_table(
         pads: pads.into_values().collect(),
         rows,
         stopped_at,
-        split_header: split_header(
-            elf,
-            image,
-            &table,
-            &bytes,
-            address,
-            &mut steps,
-            x64_evidence,
-        )
-        .unwrap_or(false),
+        split_header: elf.is_some_and(|elf| {
+            split_header(
+                elf,
+                image,
+                &table,
+                &bytes,
+                address,
+                &mut steps,
+                x64_evidence,
+            )
+            .unwrap_or(false)
+        }),
     }
 }
 
@@ -1444,6 +1756,7 @@ impl PeRows {
             end: address(end)?,
             record,
             record_file_offset: record.and_then(|record| file_offset(image, record)),
+            record_kind: None,
             part: Some(part),
             exceptions: None,
         })
@@ -1503,18 +1816,19 @@ pub(super) struct Report {
 }
 
 /// The report for `graph` under `profile`, from the image's answers;
-/// `None` when the profile has no unwind-parts layer, the graph is not an
-/// x86-64 ELF or PE function, or the tables say nothing the text must
-/// account for.
+/// `None` when the profile has no unwind-parts layer, the graph is of an
+/// image whose rows are not read under it, or the tables say nothing the
+/// text must account for.
 pub(super) fn report(
     graph: &FunctionGraph,
     profile: &SemanticProfile,
     callees: &dyn CalleeSource,
 ) -> Option<Report> {
-    if !profile.has_unwind_parts()
-        || graph.architecture != "x86_64"
-        || !matches!(graph.format.as_str(), "elf" | "pe")
-    {
+    let (format, architecture) = (graph.format.as_str(), graph.architecture.as_str());
+    let later = profile.has_outputs_025_later();
+    let read = architecture == "x86_64" && matches!(format, "elf" | "pe")
+        || later && has_tables_only(format, architecture);
+    if !read || !profile.has_unwind_parts() {
         return None;
     }
     let mut report = Report::default();
@@ -1524,10 +1838,15 @@ pub(super) fn report(
     } else {
         callees.unwind_entry_for(graph.entry, profile.has_x64_call_evidence())
     };
+    let entry = entry.or_else(|| {
+        (later && (format, architecture) == ("elf", "x86_64"))
+            .then(|| callees.unwind_entry_later(graph.entry))
+            .flatten()
+    });
     if let Some(entry) = entry.filter(|entry| entry.start == graph.entry) {
         from_unwind_entry(&mut report, &entry, graph, callees, owners);
     }
-    if let Some((at, depth)) = x87_result(graph) {
+    if let Some((at, depth)) = x87_result(graph, later) {
         report.lines.push(format!(
             "{RESULT_NOTE}the return at 0x{at:x} leaves {depth} value{} on the x87 register stack: a long double result in st(0) under the System V x86-64 ABI, which this text does not show",
             if depth == 1 { "" } else { "s" }
@@ -1916,16 +2235,27 @@ pub(super) struct Pads {
     at: String,
     /// The observed line of the table.
     observed: String,
+    /// The architecture of the function.
+    architecture: String,
+}
+
+/// The registers that hold the exception object, the selector and the stack
+/// pointer when a landing pad is entered; `None` for an architecture whose
+/// pads are not shown.
+fn entry_registers(architecture: &str) -> Option<[&'static str; 3]> {
+    match architecture {
+        "x86_64" => Some(["rax", "edx", "rsp"]),
+        "aarch64" => Some(["x0", "x1", "sp"]),
+        _ => None,
+    }
 }
 
 impl Pads {
     /// The pads to show after the body, at most [`MAX_PAD_ROUTINES`], in
-    /// address order.
+    /// address order; none on an architecture whose pads are not shown.
     pub(super) fn to_show(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pads
-            .iter()
-            .take(MAX_PAD_ROUTINES)
-            .map(|pad| pad.address)
+        let shown = entry_registers(&self.architecture).map_or(0, |_| MAX_PAD_ROUTINES);
+        self.pads.iter().take(shown).map(|pad| pad.address)
     }
 
     /// The pad's kind, and where its code is.
@@ -1941,6 +2271,7 @@ impl Pads {
 
     /// The comment lines in front of a pad's routine.
     fn notes(&self, pad: &LandingPad) -> Vec<String> {
+        let [object, selector, stack] = entry_registers(&self.architecture).unwrap_or_default();
         let sites = listed(pad.sites.iter(), |&(start, end)| {
             format!("0x{start:x}..0x{end:x}")
         });
@@ -1959,7 +2290,9 @@ impl Pads {
                 self.at,
                 pad.kind()
             ),
-            "// inferred: the unwinder enters it in this function's frame as the raising call left it, rax = the exception object (struct _Unwind_Exception *), edx = the selector of the clause that matched (0 for a cleanup), as the C++ personality routine sets them; its rsp is this frame's at that call, not the entry rsp of the body".to_owned(),
+            format!(
+                "// inferred: the unwinder enters it in this function's frame as the raising call left it, {object} = the exception object (struct _Unwind_Exception *), {selector} = the selector of the clause that matched (0 for a cleanup), as the C++ personality routine sets them; its {stack} is this frame's at that call, not the entry {stack} of the body"
+            ),
         ]
     }
 }
@@ -1983,8 +2316,18 @@ fn landing_pads(
     table: &ExceptionTable,
     graph: &FunctionGraph,
 ) {
-    let named_by = entry.record.map_or_else(String::new, |fde| {
-        format!(", named by the FDE at 0x{fde:x}")
+    let record = match entry.record_kind {
+        None => "FDE",
+        Some(RecordKind::CompactUnwind) => "compact unwind descriptor",
+        Some(RecordKind::ArmExidx) => "exception index row",
+    };
+    let row_name = if entry.record_kind.is_none() {
+        "FDE"
+    } else {
+        "function"
+    };
+    let named_by = entry.record.map_or_else(String::new, |at| {
+        format!(", named by the {record} at 0x{at:x}")
     });
     let at = match (table.lsda, table.lsda_file_offset) {
         (Some(lsda), Some(offset)) => format!(" at 0x{lsda:x} (file offset 0x{offset:x})"),
@@ -2007,7 +2350,7 @@ fn landing_pads(
         && !table.split_header
     {
         let reason = format!(
-            "reading the exception table{at} stopped at 0x{row:x}, where a call-site range is outside the FDE or overlaps an earlier range. Further landing pads may be missing"
+            "reading the exception table{at} stopped at 0x{row:x}, where a call-site range is outside the {row_name} or overlaps an earlier range. Further landing pads may be missing"
         );
         if table.pads.is_empty() {
             report.lines.push(format!("{TABLE_NOTE}{reason}"));
@@ -2040,7 +2383,7 @@ fn landing_pads(
     );
     let stopped = table.stopped_at.map_or_else(String::new, |row| {
         format!(
-            "; its rows end at 0x{row:x}, where a row lies outside the FDE's range or before the row above it"
+            "; its rows end at 0x{row:x}, where a row lies outside the {row_name}'s range or before the row above it"
         )
     });
     let observed = format!(
@@ -2054,6 +2397,7 @@ fn landing_pads(
         in_graph,
         at,
         observed,
+        architecture: graph.architecture.clone(),
     });
 }
 
@@ -2131,6 +2475,9 @@ pub(super) fn apply(
                     }
                 }
                 Some(Err(reason)) => Err(reason),
+                None if entry_registers(&pads.architecture).is_none() => {
+                    Err("not shown for this architecture".to_owned())
+                }
                 None => Err(format!(
                     "more than {MAX_PAD_ROUTINES} landing pads are not shown as routines"
                 )),
@@ -2309,8 +2656,10 @@ fn x87_change(bytes: &[u8]) -> Option<i32> {
 /// no indirect branch, and one depth on every path into each block;
 /// `None` otherwise, and for a function whose returns leave the stack
 /// empty.
-fn x87_result(graph: &FunctionGraph) -> Option<(u64, i32)> {
-    if graph.format != "elf" || graph.architecture != "x86_64" {
+fn x87_result(graph: &FunctionGraph, later: bool) -> Option<(u64, i32)> {
+    if !(graph.format == "elf" || later && graph.format == "macho")
+        || graph.architecture != "x86_64"
+    {
         return None;
     }
     let records = || graph.blocks.iter().flat_map(|block| &block.instructions);

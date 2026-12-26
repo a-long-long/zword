@@ -10,6 +10,10 @@
 //! branch islands, image stubs, direct cross-image calls, and the ObjC
 //! optimization tables.
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "dyld_builder/mod.rs"]
 mod dyld_builder;
 
@@ -592,6 +596,234 @@ fn selection_pins_only_selected_backing_and_reports_omitted_cache_files() {
     assert_eq!(found["matches"][0]["address"], hex(BAR));
 }
 
+/// The names of `FooClass` in a view of image 1: the class and its methods as
+/// `metadata` answers them, and the functions that carry the names.
+fn assert_shared_names(store: &Path, id: &str, name: &str) {
+    let class = zword(
+        store,
+        &["metadata", id, "--kind", "class", "--name", "FooClass"],
+    );
+    assert_eq!(class["class"]["status"], "complete", "{name}: {class}");
+    assert_eq!(class["methods_total"], 2, "{name}: {class}");
+    let methods = class["methods"].as_array().unwrap();
+    let method = |name: &str| methods.iter().find(|row| row["name"] == name).unwrap();
+    let instance = method("-[FooClass doThing]");
+    assert_eq!(instance["imp"], hex(METHOD), "{name}");
+    assert_eq!(instance["types"], "v16@0:8", "{name}");
+    assert_eq!(method("+[FooClass init]")["imp"], hex(META_METHOD));
+    // The list of lists also has one of image 0, whose method is not shown.
+    assert_eq!(class["class"]["method_lists_of_other_images"], 1, "{name}");
+    let superclass = &class["class"]["superclass"];
+    assert_eq!(superclass["kind"], "other_image", "{name}: {class}");
+    assert_eq!(superclass["address"], hex(SUPERCLASS));
+    assert_eq!(superclass["name"], "BaseClass");
+    let protocol = zword(
+        store,
+        &["metadata", id, "--kind", "protocol", "--name", "Drawable"],
+    );
+    assert_eq!(protocol["protocol"]["address"], hex(PROTOCOL), "{protocol}");
+    assert_eq!(protocol["protocol"]["status"], "complete", "{protocol}");
+    for (function, address) in [
+        ("-[FooClass doThing]", METHOD),
+        ("+[FooClass init]", META_METHOD),
+    ] {
+        let found = zword(store, &["find-function", id, function]);
+        assert_eq!(
+            found["matches"][0]["address"],
+            hex(address),
+            "{name}: {found}"
+        );
+    }
+}
+
+/// Current caches keep the selectors, class names and method types of all
+/// images in a subcache of their own, and add the categories of other images
+/// to a class with a list of method lists that also lies outside of the image.
+#[test]
+fn selection_pins_the_shared_strings_of_an_images_classes() {
+    for (name, spec) in [
+        ("names-arm64e", Spec::new(Arch::Arm64e, Slide::V5)),
+        ("names-arm64", Spec::new(Arch::Arm64, Slide::V2)),
+        ("names-x86_64", Spec::new(Arch::X86_64, Slide::V2)),
+    ] {
+        let path = write(&spec.shared_names(), name);
+        let store = path.parent().unwrap().join("store");
+        let copied = dyld_cli::select(&store, &path, &copy_query("libfoo"), u64::MAX).unwrap();
+        // The main file, .01, .02 and .04; nothing of the image is in .03.
+        assert_eq!(copied["cache_files"], 4, "{name}: {copied}");
+        assert_eq!(copied["family_files"], 5, "{name}");
+        assert_eq!(copied["omitted_files"], 1, "{name}");
+        let id = copied["binary_id"].as_str().unwrap();
+        assert_shared_names(&store, id, name);
+        let in_place = path.parent().unwrap().join("in-place");
+        let selected = dyld_cli::select(&in_place, &path, &query("libfoo"), u64::MAX).unwrap();
+        assert_eq!(selected["binary_id"], id, "{name}");
+        assert_shared_names(&in_place, id, name);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// Without room for the file of shared strings the image is still selected.
+/// Its methods then have no names, and the answers say so.
+#[test]
+fn a_limit_keeps_out_the_shared_strings_and_not_the_image() {
+    let path = write(
+        &Spec::new(Arch::Arm64e, Slide::V5).shared_names(),
+        "names-limit",
+    );
+    let store = path.parent().unwrap().join("store");
+    let size = |suffix: &str| {
+        let file = path.with_file_name(format!("dyld_shared_cache_test{suffix}"));
+        std::fs::metadata(file).unwrap().len()
+    };
+    let needed = size("") + size(".01") + size(".02");
+    let selected =
+        dyld_cli::select_with_limit(&store, &path, &copy_query("libfoo"), u64::MAX, Some(needed))
+            .unwrap();
+    assert_eq!(selected["cache_files"], 3, "{selected}");
+    let warning = format!(
+        "1 cache files ({} bytes) with Objective-C names",
+        size(".04")
+    );
+    assert!(
+        selected["warnings"].to_string().contains(&warning),
+        "{selected}"
+    );
+    let id = selected["binary_id"].as_str().unwrap();
+    let classes = zword(&store, &["metadata", id, "--kind", "classes"]);
+    assert_eq!(classes["classes"][0]["address"], hex(CLASS), "{classes}");
+    assert_eq!(classes["classes"][0]["name"], Value::Null, "{classes}");
+    assert_eq!(classes["classes"][0]["status"], "partial", "{classes}");
+    let found = zword(&store, &["find-function", id, "_bar"]);
+    assert_eq!(found["matches"][0]["address"], hex(BAR));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The names are an addition: a file of them above the limit for one input
+/// stays out, whichever way the image is selected, and so do names that do not
+/// fit in what a sparse view may capture.
+#[test]
+fn a_names_file_above_a_limit_never_fails_the_selection() {
+    let path = write(
+        &Spec::new(Arch::Arm64e, Slide::V5).shared_names(),
+        "names-input-limit",
+    );
+    let size = |suffix: &str| {
+        let file = path.with_file_name(format!("dyld_shared_cache_test{suffix}"));
+        std::fs::metadata(file).unwrap().len()
+    };
+    let own = ["", ".01", ".02"].map(size).into_iter().max().unwrap();
+    let names = path.with_file_name("dyld_shared_cache_test.04");
+    let mut bytes = std::fs::read(&names).unwrap();
+    bytes.resize(own as usize + 1, 0);
+    std::fs::write(&names, bytes).unwrap();
+    let select = |way: &str, max_input: u64, max_cache: Option<u64>| {
+        let query = DyldQuery {
+            copy: way == "copy",
+            sparse: way == "sparse",
+            ..query("libfoo")
+        };
+        // A store of its own: a repeated sparse selection may be answered
+        // from the first.
+        let limits = format!("{way}-{max_input}-{max_cache:?}").replace(['(', ')'], "");
+        let store = path.parent().unwrap().join(limits);
+        let selected = dyld_cli::select_with_limit(&store, &path, &query, max_input, max_cache)
+            .unwrap_or_else(|error| panic!("{way}: {error:#}"));
+        (store, selected)
+    };
+    let assert_unnamed = |store: &Path, selected: &Value| {
+        assert_eq!(selected["status"], "partial", "{selected}");
+        let id = selected["binary_id"].as_str().unwrap();
+        let classes = zword(store, &["metadata", id, "--kind", "classes"]);
+        assert_eq!(classes["classes"][0]["address"], hex(CLASS), "{classes}");
+        assert_eq!(classes["classes"][0]["name"], Value::Null, "{classes}");
+    };
+    let warning = format!(
+        "1 cache files ({} bytes) with Objective-C names of the image are not pinned: each has more than max_input_bytes ({own})",
+        own + 1
+    );
+    let mut ids = Vec::new();
+    for way in ["copy", "in place", "sparse"] {
+        let (store, whole) = select(way, own + 1, None);
+        assert_eq!(whole["omitted_files"], 1, "{way}: {whole}");
+        assert_shared_names(&store, whole["binary_id"].as_str().unwrap(), way);
+        let (store, selected) = select(way, own, None);
+        assert_eq!(selected["omitted_files"], 2, "{way}: {selected}");
+        let warnings = selected["warnings"].to_string();
+        assert!(warnings.contains(&warning), "{way}: {selected}");
+        assert_unnamed(&store, &selected);
+        ids.push(selected["binary_id"].clone());
+        // A file of the image itself above the limit is an error, as before.
+        let refused = dyld_cli::select_with_limit(
+            &store,
+            &path,
+            &DyldQuery {
+                copy: way == "copy",
+                sparse: way == "sparse",
+                ..query("libfoo")
+            },
+            own - 1,
+            None,
+        );
+        assert!(refused.is_err(), "{way}");
+    }
+    assert_eq!(ids[0], ids[1]);
+
+    let (_, whole) = select("sparse", u64::MAX, None);
+    let captured = whole["captured_bytes"].as_u64().unwrap();
+    let (store, selected) = select("sparse", u64::MAX, Some(captured - 1));
+    assert!(selected["captured_bytes"].as_u64().unwrap() < captured);
+    let warnings = selected["warnings"].to_string();
+    assert!(warnings.contains("or in max_cache_bytes"), "{selected}");
+    assert_unnamed(&store, &selected);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Damaged shared data ends in a partial class, in bounded time.
+#[test]
+fn damaged_shared_names_leave_the_rest_of_the_class() {
+    type Damage = fn(&mut Vec<u8>);
+    let at = |address: u64| (address - NAMES_REGION) as usize;
+    let cases: [(&str, Damage, bool); 4] = [
+        // 2^32 - 1 method lists.
+        ("count", |file| file[0x1104..0x1108].fill(0xff), false),
+        // Lists that lie before the first address.
+        ("distance", |file| file[0x1108..0x1118].fill(0x80), false),
+        // A class name that runs to the end of the file.
+        ("name", |file| file[0x1040..].fill(b'A'), false),
+        // A class name that is no UTF-8.
+        ("text", |file| file[0x1040..0x1048].fill(0xff), true),
+    ];
+    assert_eq!(at(LIST_OF_LISTS), 0x1100);
+    assert_eq!(at(SHARED_CLASS_NAME), 0x1040);
+    for (name, damage, has_methods) in cases {
+        let mut built = build(&Spec::new(Arch::Arm64e, Slide::V5).shared_names());
+        let file = built.files.iter_mut().find(|(suffix, _)| suffix == ".04");
+        damage(&mut file.unwrap().1);
+        let path = built.write(
+            &scratch(&format!("names-damaged-{name}")),
+            "dyld_shared_cache_test",
+        );
+        let files = DyldFiles::open(&path).unwrap();
+        let layout = files.layout(1).unwrap();
+        let read = zword::dyld_meta::read(&files, &layout).unwrap();
+        let class = &read.objc.classes[0];
+        assert_eq!(class.address, CLASS, "{name}");
+        assert_ne!(class.status, zword::macho_meta::MetaStatus::Complete);
+        assert_eq!(!class.methods.instance.is_empty(), has_methods, "{name}");
+        // The metaclass has a list of its own in the image.
+        assert_eq!(class.methods.class[0].selector, "init", "{name}");
+        let (names, _) = dyld_objc::method_names(&files, &layout, 100).unwrap();
+        let thing = names.iter().find(|(address, _)| *address == METHOD);
+        if has_methods {
+            assert_eq!(thing.unwrap().1, "-[? doThing]", "{name}");
+        } else {
+            assert_eq!(thing, None, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
 #[test]
 fn warm_selection_does_not_reuse_a_same_size_modified_stored_cache() {
     let mut spec = Spec::new(Arch::Arm64e, Slide::V5).split();
@@ -949,7 +1181,7 @@ fn zword(store: &Path, arguments: &[&str]) -> Value {
         .args(arguments)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1409,10 +1641,12 @@ fn the_mcp_dyld_cache_tool_answers_and_selects() {
         .as_str()
         .unwrap_or_else(|| panic!("{selected}"))
         .to_owned();
-    let decompiled = call(
-        "decompile",
-        serde_json::json!({"binary_id": id, "name": "_foo"}),
-    );
+    let arguments = serde_json::json!({"binary_id": id, "name": "_foo"});
+    let asking = ask_again::Asking::new();
+    let mut decompiled = call("decompile", arguments.clone());
+    while asking.again(&decompiled).is_some() {
+        decompiled = call("decompile", arguments.clone());
+    }
     assert!(
         decompiled
             .to_string()

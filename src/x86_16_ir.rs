@@ -12,15 +12,14 @@ use iced_x86::{
 };
 
 use super::{
-    BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BcdOp,
-    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86StringRegisters,
-    CallConvention, X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
+    BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
+    FlagRule, InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value,
+    X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
     X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
     X86_16_WIDE_FORMS_IR_SCHEMA_VERSION, X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
-    X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION, X86BcdOp, X86BitCountOp, X86BitUpdate, X86Flag,
+    X86Repeat, X86StringOp, X86StringRegisters, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -307,9 +306,7 @@ fn lift(
             }
             let target = match (instruction.code(), instruction.op0_kind()) {
                 (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
-                (_, OpKind::NearBranch32) => {
-                    near_target(record, instruction, schema_version)
-                }
+                (_, OpKind::NearBranch32) => near_target(record, instruction, schema_version),
                 (Code::Jmp_rm16, OpKind::Register | OpKind::Memory) => operands
                     .value(0, 16)
                     .map(|value| ControlTarget::Indirect { value }),
@@ -428,7 +425,9 @@ fn lift(
                         ],
                     );
                 }
-                Code::Sysexitd if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
+                Code::Sysexitd
+                    if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
+                {
                     return (
                         LiftStatus::Partial,
                         vec![Effect::BoundedOpaque {
@@ -533,8 +532,9 @@ fn lift(
             (LiftStatus::Exact, effects)
         }
         None if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
-            lift_named_boundary(operands)
-                .unwrap_or_else(|| unsupported("instruction or operand form is not modeled for 16-bit x86"))
+            lift_named_boundary(operands).unwrap_or_else(|| {
+                unsupported("instruction or operand form is not modeled for 16-bit x86")
+            })
         }
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
@@ -548,8 +548,8 @@ fn lift(
 fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect>)> {
     let instruction = operands.instruction;
     let code = format!("{:?}", instruction.code());
-    let memory = instruction.op0_kind() == OpKind::Memory
-        || instruction.op1_kind() == OpKind::Memory;
+    let memory =
+        instruction.op0_kind() == OpKind::Memory || instruction.op1_kind() == OpKind::Memory;
     let mnemonic = format!("{:?}", instruction.mnemonic()).to_lowercase();
     let (reason, registers, flags) = if code.starts_with('F') {
         // x87 instructions touch the FPU stack and status word, not EFLAGS.
@@ -560,7 +560,9 @@ fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect
             Vec::new()
         };
         (
-            format!("{mnemonic} uses the x87 floating-point stack; x87 register and status state is not modeled"),
+            format!(
+                "{mnemonic} uses the x87 floating-point stack; x87 register and status state is not modeled"
+            ),
             registers,
             false,
         )
@@ -573,8 +575,12 @@ fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect
             )
         } else {
             match instruction.mnemonic() {
-                Mnemonic::Lar | Mnemonic::Lsl | Mnemonic::Verr | Mnemonic::Verw
-                | Mnemonic::Arpl | Mnemonic::Bound => {
+                Mnemonic::Lar
+                | Mnemonic::Lsl
+                | Mnemonic::Verr
+                | Mnemonic::Verw
+                | Mnemonic::Arpl
+                | Mnemonic::Bound => {
                     let registers = if matches!(
                         instruction.mnemonic(),
                         Mnemonic::Lar | Mnemonic::Lsl | Mnemonic::Arpl
@@ -589,7 +595,9 @@ fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect
                         Vec::new()
                     };
                     (
-                        format!("{mnemonic} uses protected-mode descriptor and privilege state; 16-bit descriptor and privilege state is not modeled"),
+                        format!(
+                            "{mnemonic} uses protected-mode descriptor and privilege state; 16-bit descriptor and privilege state is not modeled"
+                        ),
                         registers,
                         true,
                     )
@@ -604,14 +612,21 @@ fn lift_named_boundary(operands: Operands<'_>) -> Option<(LiftStatus, Vec<Effect
                     vec!["ax".to_owned()],
                     false,
                 ),
-                Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
-                | Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcl | Mnemonic::Rcr
+                Mnemonic::Shl
+                | Mnemonic::Shr
+                | Mnemonic::Sar
+                | Mnemonic::Rol
+                | Mnemonic::Ror
+                | Mnemonic::Rcl
+                | Mnemonic::Rcr
                     if instruction.op0_kind() == OpKind::Memory
                         && instruction.op1_kind() == OpKind::Register
                         && instruction.op1_register() == Register::CL =>
                 {
                     (
-                        format!("{mnemonic} of a memory operand by CL has a conditional store; 16-bit operand form is not modeled"),
+                        format!(
+                            "{mnemonic} of a memory operand by CL has a conditional store; 16-bit operand form is not modeled"
+                        ),
                         Vec::new(),
                         true,
                     )
@@ -698,7 +713,11 @@ fn lift_string_port_io(
         return unsupported("repeat prefix form is not modeled for 16-bit x86");
     }
     let repeated = instruction.has_rep_prefix();
-    let mut registers = vec![if input { "di".to_owned() } else { "si".to_owned() }];
+    let mut registers = vec![if input {
+        "di".to_owned()
+    } else {
+        "si".to_owned()
+    }];
     if repeated {
         registers.push("cx".to_owned());
     }
@@ -753,9 +772,7 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
         (true, false, false) => X86Repeat::Count,
         (false, true, true) => X86Repeat::WhileNotEqual,
         // REPNE on a non-compare string instruction repeats on CX, like REP.
-        (false, true, false)
-            if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
-        {
+        (false, true, false) if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
             X86Repeat::Count
         }
         // REPNE is reserved for compare/scan in x86.
@@ -768,6 +785,7 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
                 op,
                 element_bits,
                 repeat,
+                ia32: false,
                 registers: Some(X86StringRegisters::segmented_16()),
             }],
         );
@@ -779,6 +797,7 @@ fn lift_string(operands: Operands<'_>, schema_version: u32) -> (LiftStatus, Vec<
                 op,
                 element_bits,
                 repeat,
+                ia32: false,
                 registers: Some(X86StringRegisters::flat_16()),
             },
             Effect::BoundedOpaque {
@@ -802,18 +821,19 @@ fn lift_flag_boundary(operands: Operands<'_>) -> (LiftStatus, Vec<Effect>) {
     let (name, adjust) = match instruction.mnemonic() {
         Mnemonic::Cli => ("cli clears IF", None),
         Mnemonic::Sti => ("sti sets IF", None),
-        Mnemonic::Pushf => ("pushf stores FLAGS on the stack", Some((BinaryOp::Subtract, 2))),
+        Mnemonic::Pushf => (
+            "pushf stores FLAGS on the stack",
+            Some((BinaryOp::Subtract, 2)),
+        ),
         Mnemonic::Popf => ("popf loads FLAGS from the stack", Some((BinaryOp::Add, 2))),
-        Mnemonic::Pushfd
-            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
-        {
-            ("pushfd stores EFLAGS on the stack", Some((BinaryOp::Subtract, 4)))
-        }
-        Mnemonic::Popfd
-            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
-        {
-            ("popfd loads EFLAGS from the stack", Some((BinaryOp::Add, 4)))
-        }
+        Mnemonic::Pushfd if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => (
+            "pushfd stores EFLAGS on the stack",
+            Some((BinaryOp::Subtract, 4)),
+        ),
+        Mnemonic::Popfd if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => (
+            "popfd loads EFLAGS from the stack",
+            Some((BinaryOp::Add, 4)),
+        ),
         _ => return unsupported("flag control form is not modeled for 16-bit x86"),
     };
     let mut effects = Vec::with_capacity(2);
@@ -977,6 +997,7 @@ fn lift_flag_control(operands: Operands<'_>) -> Option<Vec<Effect>> {
             bits: 8,
         }]),
         Mnemonic::Lahf => Some(vec![Effect::X86LoadAh {
+            ia32: false,
             ah: Some(RegisterSlice {
                 root: "ax".into(),
                 low_bit: 8,
@@ -1014,9 +1035,7 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Imul => lift_imul(operands),
         Div | Idiv => lift_divide(operands),
         Xchg => lift_xchg(operands),
-        Bt | Bts | Btr | Btc
-            if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION =>
-        {
+        Bt | Bts | Btr | Btc if operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
             lift_bit_test(operands)
         }
         Bsf | Bsr => lift_bit_scan(operands),
@@ -1045,9 +1064,8 @@ fn lift_extended(operands: Operands<'_>) -> Option<Vec<Effect>> {
         // `exchange_registers`, which publishes one 16-bit `ByteSwap` write
         // instead of two writes to the same root variable. Take only the
         // implicitly locked memory form here so the two paths never disagree.
-        Xchg
-            if operands.instruction.op0_kind() == OpKind::Memory
-                || operands.instruction.op1_kind() == OpKind::Memory =>
+        Xchg if operands.instruction.op0_kind() == OpKind::Memory
+            || operands.instruction.op1_kind() == OpKind::Memory =>
         {
             lift_xchg_memory(operands)
         }
@@ -1102,8 +1120,7 @@ fn lift_xchg_memory(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_double_shift(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
-    if bits != 16
-        && !(bits == 32 && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+    if bits != 16 && !(bits == 32 && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
     {
         return None;
     }
@@ -1159,8 +1176,7 @@ fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
     if !matches!(bits, 8 | 16)
-        && !(bits == 32
-            && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+        && !(bits == 32 && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
     {
         return None;
     }
@@ -1182,8 +1198,7 @@ fn lift_rotate_carry(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> 
     let destination = operands.location(0)?;
     let bits = location_bits(&destination);
     if !matches!(bits, 8 | 16)
-        && !(bits == 32
-            && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
+        && !(bits == 32 && operands.schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION)
     {
         return None;
     }
@@ -1274,7 +1289,11 @@ fn lift_les_lds(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let offset_address = effective_address(instruction, prefix, operands.schema_version)?;
     // The segment word follows the offset word(s) of the far pointer.
     let mut next = instruction.clone();
-    next.set_memory_displacement32(instruction.memory_displacement32().wrapping_add(segment_offset));
+    next.set_memory_displacement32(
+        instruction
+            .memory_displacement32()
+            .wrapping_add(segment_offset),
+    );
     let segment_address = effective_address(&next, prefix, operands.schema_version)?;
     Some(vec![
         write(
@@ -1301,9 +1320,10 @@ fn implicit_multiply_registers(
     let (low, high) = match bits {
         8 => (register_slice(Register::AL)?, register_slice(Register::AH)?),
         16 => (register_slice(Register::AX)?, register_slice(Register::DX)?),
-        32 if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => {
-            (wide_register_slice(Register::EAX)?, wide_register_slice(Register::EDX)?)
-        }
+        32 if schema_version >= X86_16_WIDE_FORMS_IR_SCHEMA_VERSION => (
+            wide_register_slice(Register::EAX)?,
+            wide_register_slice(Register::EDX)?,
+        ),
         _ => return None,
     };
     Some((low, high))
@@ -1313,13 +1333,13 @@ fn lift_wide_multiply(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let operand = operands.location(0)?;
     let bits = location_bits(&operand);
-    let (accumulator, product_high) =
-        implicit_multiply_registers(bits, operands.schema_version)?;
+    let (accumulator, product_high) = implicit_multiply_registers(bits, operands.schema_version)?;
     let multiplier = operands.value(0, bits)?;
     Some(vec![Effect::X86WideMultiply {
         multiplier,
         bits,
         signed: instruction.mnemonic() == Mnemonic::Imul,
+        ia32: false,
         accumulator: Some(accumulator),
         product_high: Some(product_high),
     }])
@@ -1329,13 +1349,13 @@ fn lift_divide(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let operand = operands.location(0)?;
     let bits = location_bits(&operand);
-    let (dividend_low, dividend_high) =
-        implicit_multiply_registers(bits, operands.schema_version)?;
+    let (dividend_low, dividend_high) = implicit_multiply_registers(bits, operands.schema_version)?;
     let divisor = operands.value(0, bits)?;
     Some(vec![Effect::X86Divide {
         divisor,
         bits,
         signed: instruction.mnemonic() == Mnemonic::Idiv,
+        ia32: false,
         dividend_low: Some(dividend_low),
         dividend_high: Some(dividend_high),
     }])
@@ -1539,8 +1559,7 @@ fn arithmetic_effects16(
 fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let bytes = -instruction.stack_pointer_increment();
-    let wide = bytes == 4
-        && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+    let wide = bytes == 4 && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
     if bytes != 2 && !wide {
         return None;
     }
@@ -1558,8 +1577,7 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let bytes = instruction.stack_pointer_increment();
-    let wide = bytes == 4
-        && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
+    let wide = bytes == 4 && operands.schema_version >= X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION;
     if bytes != 2 && !wide {
         return None;
     }
@@ -1919,8 +1937,7 @@ impl Operands<'_> {
                         Register::FS => Some("fs"),
                         Register::GS => Some("gs"),
                         _ => None,
-                    }
-                {
+                    } {
                     RegisterSlice {
                         root: segment.into(),
                         low_bit: 0,
@@ -2776,6 +2793,7 @@ mod tests {
                             element_bits,
                             repeat: lifted_repeat,
                             registers: Some(layout),
+                            ..
                         },
                         Effect::BoundedOpaque { segment_bases, .. },
                     ] if *lifted_op == op
@@ -2988,7 +3006,7 @@ mod tests {
         assert_eq!(lahf.status, LiftStatus::Exact);
         assert!(matches!(
             lahf.effects.as_slice(),
-            [Effect::X86LoadAh { ah: Some(slice) }]
+            [Effect::X86LoadAh { ah: Some(slice), .. }]
                 if slice.root == "ax" && slice.low_bit == 8 && slice.bits == 8
         ));
     }
@@ -3046,7 +3064,13 @@ mod tests {
         assert_eq!(call.status, LiftStatus::Partial);
         assert!(matches!(
             call.effects.as_slice(),
-            [Effect::Write { .. }, Effect::Call { target: ControlTarget::Indirect { .. } }, Effect::Opaque { .. }]
+            [
+                Effect::Write { .. },
+                Effect::Call {
+                    target: ControlTarget::Indirect { .. }
+                },
+                Effect::Opaque { .. }
+            ]
         ));
         assert_eq!(lift_hex("ff2f").status, LiftStatus::Opaque);
         assert_eq!(lift_hex("ff1f").status, LiftStatus::Opaque);
@@ -3059,10 +3083,7 @@ mod tests {
         assert_eq!(lifted.status, LiftStatus::Exact);
         assert_eq!(
             lifted.effects.as_slice(),
-            [Effect::X86Enter {
-                alloc: 8,
-                level: 2
-            }]
+            [Effect::X86Enter { alloc: 8, level: 2 }]
         );
         let legacy = lift_hex("c8080002");
         assert_eq!(legacy.status, LiftStatus::Partial);
@@ -3075,14 +3096,23 @@ mod tests {
     #[test]
     fn schema_62_interrupt_and_flags_control_have_bounded_boundaries() {
         const SCHEMA: u32 = X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION;
-        for (bytes, adjust) in [("fa", None), ("fb", None), ("9c", Some(BinaryOp::Subtract)), ("9d", Some(BinaryOp::Add))] {
+        for (bytes, adjust) in [
+            ("fa", None),
+            ("fb", None),
+            ("9c", Some(BinaryOp::Subtract)),
+            ("9d", Some(BinaryOp::Add)),
+        ] {
             let lifted = lift_hex_with_schema(bytes, SCHEMA);
             assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
             assert!(matches!(
                 lifted.effects.last(),
                 Some(Effect::BoundedOpaque { flags: true, .. })
             ));
-            assert_eq!(lifted.effects.len(), usize::from(adjust.is_some()) + 1, "{bytes}");
+            assert_eq!(
+                lifted.effects.len(),
+                usize::from(adjust.is_some()) + 1,
+                "{bytes}"
+            );
             if let Some(op) = adjust {
                 assert!(matches!(
                     lifted.effects.first(),
@@ -3142,7 +3172,10 @@ mod tests {
         ));
         // The previous schema keeps every one of them unmodeled.
         for bytes in ["6656", "665f", "6631c0"] {
-            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+            assert_eq!(
+                lift_hex_with_schema(bytes, SCHEMA - 1).status,
+                LiftStatus::Opaque
+            );
         }
     }
 
@@ -3153,13 +3186,17 @@ mod tests {
         // 0x10010 to 0x10010 + 3 + 0x20.
         let branch = lift_hex_with_schema("667420", SCHEMA);
         assert_eq!(branch.status, LiftStatus::Exact, "{:?}", branch.effects);
-        assert!(matches!(
-            branch.effects.as_slice(),
-            [Effect::Branch {
-                target: ControlTarget::Direct { address: 0x10033 },
-                condition: Some(condition),
-            }] if condition == "e"
-        ), "{:?}", branch.effects);
+        assert!(
+            matches!(
+                branch.effects.as_slice(),
+                [Effect::Branch {
+                    target: ControlTarget::Direct { address: 0x10033 },
+                    condition: Some(condition),
+                }] if condition == "e"
+            ),
+            "{:?}",
+            branch.effects
+        );
         // A 32-bit near target that leaves the instruction's 64 KiB window
         // faults on a 16-bit CPU and has no target.
         let outside = lift_hex_with_schema("667480", SCHEMA);
@@ -3174,7 +3211,10 @@ mod tests {
             }]
         ));
         for bytes in ["667420", "66e800000000"] {
-            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+            assert_eq!(
+                lift_hex_with_schema(bytes, SCHEMA - 1).status,
+                LiftStatus::Opaque
+            );
         }
     }
 
@@ -3200,13 +3240,19 @@ mod tests {
         assert_eq!(jump.status, LiftStatus::Exact);
         assert!(matches!(
             jump.effects.as_slice(),
-            [Effect::Write { .. }, Effect::Branch {
-                target: ControlTarget::Indirect { .. },
-                condition: None,
-            }]
+            [
+                Effect::Write { .. },
+                Effect::Branch {
+                    target: ControlTarget::Indirect { .. },
+                    condition: None,
+                }
+            ]
         ));
         for bytes in ["9a34120000", "ea34120000"] {
-            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+            assert_eq!(
+                lift_hex_with_schema(bytes, SCHEMA - 1).status,
+                LiftStatus::Opaque
+            );
         }
     }
 
@@ -3259,7 +3305,10 @@ mod tests {
         assert_eq!(wait.status, LiftStatus::Exact);
         assert_eq!(wait.effects.as_slice(), [Effect::Nop]);
         for bytes in ["6f", "6d", "f366a5", "9b"] {
-            assert_eq!(lift_hex_with_schema(bytes, SCHEMA - 1).status, LiftStatus::Opaque);
+            assert_eq!(
+                lift_hex_with_schema(bytes, SCHEMA - 1).status,
+                LiftStatus::Opaque
+            );
         }
     }
 }

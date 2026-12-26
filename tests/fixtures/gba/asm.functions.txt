@@ -1,0 +1,12 @@
+02000000 arm overlay_sum
+02000034 arm overlay_mask
+08000000 arm _start
+080000c0 arm boot
+080000ec thumb thumb_main
+0800010c thumb keys
+0800011c thumb command
+08000162 thumb each
+08000180 thumb run_overlay
+08000194 thumb scale
+080001a4 arm on_arm
+080001c0 thumb on_thumb

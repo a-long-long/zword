@@ -9,6 +9,10 @@ use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("zword-m68k-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
@@ -28,7 +32,7 @@ fn fixture(name: &str) -> String {
 fn run(args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     (
         output.status.success(),

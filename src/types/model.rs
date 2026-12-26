@@ -178,6 +178,17 @@ pub enum Ty {
     },
 }
 
+/// The first parameter of a member function that is not static: the
+/// address of its object. The stored entry of a function a PDB describes
+/// says under this key whether it has one.
+pub const THIS: &str = "this";
+
+/// The result of a function whose PDB record has no type (`T_NOTYPE`).
+/// Microsoft's compiler writes one for an exception filter and a termination
+/// handler, and lists there the parameters of the function around it: such a
+/// record names a function and states no prototype.
+pub const NO_FUNCTION_TYPE: &str = "type 0x0 is not a procedure type";
+
 /// A function prototype.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Signature {
@@ -234,6 +245,23 @@ pub struct TypeDef {
     /// `#pragma pack(n)` or `__attribute__((packed))` (1) in force, when the
     /// producer knows it.
     pub pack: Option<u32>,
+    /// How a debug file says the class is passed and returned, where its
+    /// size alone does not decide it.
+    pub passed: Option<Passed>,
+}
+
+/// How a function gets and returns a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passed {
+    /// By its address: a C++ class with a copy or a destructor of its own.
+    Reference,
+    /// As a C struct of its size and members.
+    Value,
+    /// It is one vector, which is in a register if the compiler uses
+    /// registers of that size.
+    Vector,
+    /// A C++ class of which the debug file does not say it.
+    Unknown,
 }
 
 impl TypeDef {
@@ -249,6 +277,7 @@ impl TypeDef {
             target: None,
             declaration_only: false,
             pack: None,
+            passed: None,
         }
     }
 }
@@ -259,6 +288,9 @@ pub enum Location {
     /// In a register for the whole function. `name` is the conventional
     /// register name (`rdi`, `x0`, `ecx`).
     Register { name: String },
+    /// In a register when the function is entered; later it may lie
+    /// elsewhere.
+    Entry { name: String },
     /// At a fixed offset from a register (`rbp`, `rsp`, `x29`, `sp`) or
     /// from the canonical frame address (`cfa`).
     Frame { base: String, offset: i64 },
@@ -269,6 +301,25 @@ pub enum Location {
     Complex { what: String },
     /// No location (optimised out, or a declaration).
     None,
+}
+
+/// The [`Location::Complex`] of a parameter that the caller does not pass:
+/// the compiler works its value out, from a constant or from what it passes
+/// in its place.
+pub const NOT_PASSED: &str = "not passed";
+
+impl Location {
+    /// Take in what another record of the same variable says: the one that
+    /// gives a place counts. False if both give one and it is not the same.
+    #[must_use]
+    pub fn agree(&mut self, other: Location) -> bool {
+        let unplaced = |at: &Location| matches!(at, Location::Complex { .. } | Location::None);
+        if unplaced(self) {
+            *self = other;
+            return true;
+        }
+        unplaced(&other) || *self == other
+    }
 }
 
 /// A parameter or local variable of a function.
@@ -293,10 +344,25 @@ pub struct Function {
     /// Parameters with their locations, in order (the same names and types
     /// as `signature.params`).
     pub params: Vec<Variable>,
+    /// The input lists them in another order than the declaration, or not
+    /// all: the compiler knew the value of one, and may pass it no more. So
+    /// the order does not say which register has which.
+    pub reordered: bool,
+    /// The unit describes no types, so a signature without a result and
+    /// parameters does not say that the function has none.
+    pub name_only: bool,
     /// Locals of the function body and nested scopes, flattened.
     pub locals: Vec<Variable>,
     /// The function is external (visible outside its unit).
     pub external: bool,
+    /// The debug file says that rustc compiled the unit.
+    pub rust: bool,
+    /// The DWARF unit says that it is C, which passes every structure by
+    /// value. A unit that states no language does not.
+    pub c: bool,
+    /// The DWARF unit says that it is Go, which has a calling convention of
+    /// its own.
+    pub go: bool,
 }
 
 /// A function a debug file names only by a public symbol: a PDB `S_PUB32`
@@ -371,6 +437,8 @@ pub struct DebugInfo {
     /// counts all.
     pub problems: Vec<String>,
     pub problem_count: usize,
+    /// How many of the problems are notes (see [`DebugInfo::note`]).
+    pub notes: usize,
     /// A bound was reached: the result is cut.
     pub truncated: bool,
 }
@@ -381,6 +449,18 @@ impl DebugInfo {
         if self.problems.len() < MAX_PROBLEMS {
             self.problems.push(text.into());
         }
+    }
+
+    /// A problem of what the file states, not of reading it: nothing was
+    /// left unread.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.notes += 1;
+        self.problem(text);
+    }
+
+    /// Whether the whole file was read: what is not here, it does not state.
+    pub fn is_whole(&self) -> bool {
+        !self.truncated && self.units_failed == 0 && self.problem_count == self.notes
     }
 
     /// Anything not read completely.

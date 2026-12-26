@@ -1,0 +1,5 @@
+02000000 arm _start
+020000e0 arm boot
+020000f4 thumb thumb_main
+0200010c thumb show
+0200011c thumb keys

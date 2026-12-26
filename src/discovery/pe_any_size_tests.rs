@@ -272,6 +272,8 @@ fn current_reads_a_small_directory_with_a_reversed_row() {
         let declared = Some(entry(0)..entry(0) + 3);
         for (profile, extent) in [
             (AnalysisProfile::Current, declared.clone()),
+            // A v185 plan of 0.2.4 chooses its limits by the same extents.
+            (AnalysisProfile::PreOutputs025, declared.clone()),
             (
                 AnalysisProfile::PrePeTolerantDirectory,
                 edit.is_none().then(|| declared.clone()).flatten(),

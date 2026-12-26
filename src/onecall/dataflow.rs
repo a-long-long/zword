@@ -389,7 +389,7 @@ fn analyse(session: &Session<'_>, function: &Function) -> Result<Prepared> {
             output
         }
     };
-    let convention = calls::function_convention(&output.ir, output.side.as_ref());
+    let convention = calls::function_convention(&output.ir, output.side.as_ref(), output.profile);
     let fallback = output.fallback.map(|fallback| format!("{fallback:?}"));
     let function = match output.ssa {
         SsaDocument::Pruned(ssa) => ssa.function,

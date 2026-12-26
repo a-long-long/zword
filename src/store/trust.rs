@@ -74,6 +74,8 @@ use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::io_stats::{Op, timed};
+
 const KEY_BYTES: usize = 32;
 pub(super) const KEY_FILE: &str = "installation.key";
 const STORES: &str = "stores";
@@ -254,7 +256,30 @@ pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -
         local_cached_directory_is_private(root, parent)?;
         local_cached_file_is_private(root, path, opened)
     };
-    admitted().map_err(|_| UnsafeLocalCache.into())
+    timed(Op::TrustCheck, admitted).map_err(|_| UnsafeLocalCache.into())
+}
+
+/// [`admit_local_cached_file`] again for a handle it admitted, which has
+/// stayed open since: what can have changed is who may write to the file.
+#[cfg(windows)]
+pub(crate) fn admit_held_local_cached_file(opened: &File) -> Result<()> {
+    timed(Op::HandleCheck, || {
+        crate::windows_path_trust::windows_profile::verify_private_file(opened)
+    })
+    .map_err(|_| UnsafeLocalCache.into())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn admit_held_local_cached_file(opened: &File) -> Result<()> {
+    let _ = opened;
+    Ok(())
+}
+
+/// Whether the files of the store at `root` are and stay subject to the
+/// checks of [`admit_local_cached_file`]. Those of a store that is not
+/// `Local` are not checked, and it may become one.
+pub(crate) fn checks_are_settled(root: &Path) -> bool {
+    !cfg!(windows) || origin(root) == Origin::Local
 }
 
 /// [`admit_local_cached_directory`] for a caller about to list `directory`
@@ -437,11 +462,21 @@ fn default_state_directory() -> Option<PathBuf> {
     // Unit tests never touch the user's own key or registry.
     #[cfg(test)]
     {
+        // Beside the test program, so that they go with the target folder.
         #[cfg(windows)]
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        let base = std::env::current_exe().ok()?.parent()?.to_owned();
         #[cfg(not(windows))]
         let base = std::env::temp_dir();
-        Some(base.join(format!("zword-test-trust-{}", std::process::id())))
+        // Process IDs come back. The records of an earlier test process
+        // name store folders at the same paths, since those are named after
+        // the ID too, and a new folder there is refused as another one.
+        static STARTED: OnceLock<u128> = OnceLock::new();
+        let started = STARTED.get_or_init(|| {
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        });
+        Some(base.join(format!("zword-test-trust-{}-{started}", std::process::id())))
     }
     #[cfg(not(test))]
     {
@@ -720,7 +755,7 @@ fn load_installation_at(directory: PathBuf) -> Result<Installation, String> {
                 file.sync_all()
             })
             // Never replaces a key another process published first.
-            .and_then(|()| fs::hard_link(&temporary, &path));
+            .and_then(|()| crate::store::publish_new(&temporary, &path));
         let _ = fs::remove_file(&temporary);
         match written {
             Ok(()) => {}
@@ -1210,6 +1245,10 @@ pub fn adopt_store(root: &Path) -> Result<()> {
 /// comes from the registry outside the store, or from a declaration this
 /// process made for a scratch directory it created.
 pub fn origin(root: &Path) -> Origin {
+    timed(Op::StoreOrigin, || current_origin(root))
+}
+
+fn current_origin(root: &Path) -> Origin {
     #[cfg(target_os = "macos")]
     if admitted_macos_store_root(root, false).is_err() {
         return Origin::Unknown;
@@ -1750,6 +1789,28 @@ pub(crate) mod tests {
         PolicyGuard(())
     }
 
+    /// The directories of the test on this thread. They go when the thread
+    /// ends: the test has let go of its files then, also when it failed.
+    struct OfThisTest(std::cell::RefCell<Vec<PathBuf>>);
+
+    impl Drop for OfThisTest {
+        fn drop(&mut self) {
+            for path in self.0.get_mut() {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// Remove the directory `path` when the test on this thread has ended.
+    pub(crate) fn remove_after_test(path: &Path) {
+        thread_local! {
+            static OF_THIS_TEST: OfThisTest = const { OfThisTest(std::cell::RefCell::new(Vec::new())) };
+        }
+        OF_THIS_TEST.with(|test| test.0.borrow_mut().push(path.to_owned()));
+    }
+
+    /// A path for a store of the calling test. What the test leaves there is
+    /// removed after it.
     pub(crate) fn scratch(name: &str) -> PathBuf {
         #[cfg(windows)]
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
@@ -1761,11 +1822,35 @@ pub(crate) mod tests {
             NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&path);
+        remove_after_test(&path);
         path
     }
 
+    #[test]
+    fn a_scratch_store_goes_with_the_thread_of_its_test() {
+        let leave = |fails: bool| {
+            let test = std::thread::spawn(move || {
+                let root = scratch("left-by-a-test");
+                fs::create_dir_all(root.join("staging")).unwrap();
+                fs::write(root.join("record"), b"left").unwrap();
+                if fails {
+                    std::panic::resume_unwind(Box::new(root));
+                }
+                root
+            });
+            match test.join() {
+                Ok(root) => root,
+                Err(root) => *root.downcast::<PathBuf>().unwrap(),
+            }
+        };
+        for fails in [false, true] {
+            let root = leave(fails);
+            assert!(!root.exists(), "{}", root.display());
+        }
+    }
+
     #[cfg(windows)]
-    fn grant_world_read(path: &Path) {
+    pub(crate) fn grant_world_read(path: &Path) {
         let grant = std::process::Command::new("icacls")
             .arg(path)
             .arg("/grant")

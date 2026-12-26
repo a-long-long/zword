@@ -62,6 +62,7 @@ fn release_then_return() -> FunctionIr {
 
 fn run(profile: &'static profile::SemanticProfile, callees: &dyn CalleeSource) -> pipeline::Output {
     let side = GraphSideInfo {
+        second_registers: Default::default(),
         format: "macho".to_owned(),
         architecture: "aarch64".to_owned(),
         ..GraphSideInfo::default()
@@ -210,6 +211,7 @@ fn printf_count_with(
         .collect(),
     );
     let side = GraphSideInfo {
+        second_registers: Default::default(),
         format: "elf".to_owned(),
         architecture: "x86_64".to_owned(),
         ..GraphSideInfo::default()

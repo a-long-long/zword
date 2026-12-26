@@ -110,6 +110,23 @@ pub(crate) fn has_continuations(graph: &FunctionGraph) -> bool {
         && cleanup(graph).is_some_and(|cleanup| !addresses(cleanup).is_empty())
 }
 
+/// The comment line for each catch funclet that throws the exception again. No
+/// continuation of this function follows it, so nothing else in the text says
+/// that the function has a handler. The 0.2.5 outputs say it.
+pub(super) fn rethrow_notes(graph: &FunctionGraph) -> Vec<String> {
+    crate::analysis::rethrowing_catches(graph)
+        .into_iter()
+        .map(|(first, count)| match count {
+            0 | 1 => format!(
+                "// exception handler: an exception raised in this function can enter the catch funclet 0x{first:x}, a function of its own, which throws it again and never comes back here"
+            ),
+            _ => format!(
+                "// exception handlers: an exception raised in this function can enter one of {count} catch funclets, the first at 0x{first:x}, functions of their own, which throw it again and never come back here"
+            ),
+        })
+        .collect()
+}
+
 /// The graph's warnings as they apply once the continuations are rendered:
 /// without the warning that their entry state is unmodeled, and with each
 /// warning of their detached traversal under its own text, so that an
@@ -175,13 +192,13 @@ impl Kind {
     }
 }
 
-/// The registers defined at a Mach-O arm64 landing pad's entry: X0 (the
+/// The registers defined at an AArch64 landing pad's entry: X0 (the
 /// exception object) and X1 (the selector), which the personality sets,
 /// and the stack pointer, the frame pointer, X19 to X28 and the low halves
 /// of V8 to V15 (D8 to D15), which the unwinder restores to their values at
 /// the protected call. The vector names here are SSA roots; the check in
 /// [`undefined_live_ins`] limits them to the restored bits.
-const LANDING_PAD_LIVE_INS: [&str; 22] = [
+pub(super) const LANDING_PAD_LIVE_INS: [&str; 22] = [
     "x0", "x1", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "sp",
     "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
 ];
@@ -738,7 +755,10 @@ pub(super) fn undefined_live_ins(
             // Ask once per routine, and only for a live one of those.
             Some(Variable::Register { root }) if root.starts_with('v') => {
                 let bits = demand
-                    .get_or_init(|| super::condense_demand::demanded_bits(function, true))
+                    .get_or_init(|| {
+                        use super::condense_demand::{Order, demanded_bits};
+                        demanded_bits(function, true, Order::Rounds)
+                    })
                     .as_ref()?;
                 if bits[id] >> 64 != 0 {
                     names.insert(format!("the upper half of {root}"));

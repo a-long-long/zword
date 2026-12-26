@@ -280,6 +280,15 @@ static zw_u128 zw_repeat(int lane, int bits, zw_u128 a) {
 /* x86 flags are an EFLAGS image (CF 0, PF 2, AF 4, ZF 6, SF 7, OF 11);
  * AArch64 flags an NZCV image (N 31, Z 30, C 29, V 28) tagged by bit 63. */
 #define ZW_A64_TAG (1ULL << 63)
+/* What an x86 multiply or divide leaves undefined (Intel SDM: MUL, IMUL, DIV,
+ * IDIV, "Flags Affected"): SF, ZF, AF and PF, and after a divide CF and OF
+ * too. The processor's own values are not in the text, so a read stops. */
+#define ZW_X86_NO_SZAP (1ULL << 62)
+#define ZW_X86_NO_CO (1ULL << 61)
+static void zw_x86_defined(flags_t f, flags_t read) {
+    if (((f & ZW_X86_NO_SZAP) && (read & 0xd4)) || ((f & ZW_X86_NO_CO) && (read & 0x801)))
+        zr_stop("read of a flag a multiply or divide leaves undefined");
+}
 enum { ZW_RULE_AARCH64_ADD, ZW_RULE_AARCH64_SUBTRACT, ZW_RULE_AARCH64_ADD_CARRY, ZW_RULE_AARCH64_SUBTRACT_CARRY,
        ZW_RULE_AARCH64_LOGIC, ZW_RULE_ARM32_ADD, ZW_RULE_ARM32_SUBTRACT, ZW_RULE_ARM32_LOGIC_KEEP_CV,
        ZW_RULE_ARM32_LOGIC_CLEAR_C, ZW_RULE_ARM32_LOGIC_SET_C, ZW_RULE_X86_ADD, ZW_RULE_X86_SUBTRACT,
@@ -310,6 +319,7 @@ static flags_t zw_flags(int rule, int op, int bits, zr_u64 n, const zw_u128 *arg
     zw_u128 m = zw_mask(bits), a = args[1] & m, b = n > 1 ? args[2] & m : 0;
     flags_t prev = n > 2 ? (flags_t)args[3] : 0;
     int cin = (int)(prev & 1);
+    if (rule == ZW_RULE_X86_ADD_CARRY || rule == ZW_RULE_X86_SUBTRACT_BORROW) zw_x86_defined(prev, 1);
     zw_u128 r;
     flags_t f;
     switch (rule) {
@@ -321,7 +331,7 @@ static flags_t zw_flags(int rule, int op, int bits, zr_u64 n, const zw_u128 *arg
         int cf = bits < 128 ? (int)(((a + b + c) >> bits) & 1) : (r < a || (c && r == a));
         f = zw_x86_szp(bits, r) | (flags_t)(((a ^ b ^ r) >> 4) & 1) << 4;
         f |= (flags_t)((((a ^ r) & (b ^ r)) >> (bits - 1)) & 1) << 11;
-        f |= rule == ZW_RULE_X86_INCREMENT ? (prev & 1) : (flags_t)cf;
+        f |= rule == ZW_RULE_X86_INCREMENT ? (prev & (1 | ZW_X86_NO_CO)) : (flags_t)cf;
         return f;
     }
     case ZW_RULE_X86_SUBTRACT:
@@ -332,7 +342,7 @@ static flags_t zw_flags(int rule, int op, int bits, zr_u64 n, const zw_u128 *arg
         int cf = a < b + c || (c && b == m);
         f = zw_x86_szp(bits, r) | (flags_t)(((a ^ b ^ r) >> 4) & 1) << 4;
         f |= (flags_t)((((a ^ b) & (a ^ r)) >> (bits - 1)) & 1) << 11;
-        f |= rule == ZW_RULE_X86_DECREMENT ? (prev & 1) : (flags_t)cf;
+        f |= rule == ZW_RULE_X86_DECREMENT ? (prev & (1 | ZW_X86_NO_CO)) : (flags_t)cf;
         return f;
     }
     case ZW_RULE_X86_LOGIC:
@@ -364,13 +374,13 @@ static flags_t zw_flags(int rule, int op, int bits, zr_u64 n, const zw_u128 *arg
         if (bits > 64) zr_stop("signed multiply flags above 64 bits");
         int128_t p = (int128_t)(int64_t)(uint64_t)zw_sign(bits, a) * (int128_t)(int64_t)(uint64_t)zw_sign(bits, b);
         int fits = (int128_t)zw_sign(bits, (zw_u128)p) == p;
-        return fits ? 0 : (1 | (1 << 11));
+        return ZW_X86_NO_SZAP | (fits ? 0 : (1 | (1 << 11)));
     }
     case ZW_RULE_X86_ROTATE: {
         int count = (int)(b & (bits == 64 ? 63 : 31));
         if (count == 0) return prev;
         r = zw_bin(op, bits, a, (zw_u128)count);
-        f = prev & ~(flags_t)(1 | (1 << 11));
+        f = prev & ~(1 | (1 << 11) | ZW_X86_NO_CO);
         int cf = op == ZW_OP_ROTATE_LEFT ? (int)(r & 1) : (int)((r >> (bits - 1)) & 1);
         f |= (flags_t)cf;
         if ((count % bits) == 1 || count == 1) {
@@ -423,18 +433,25 @@ static bool zw_flag(int which, flags_t f) {
         default: zr_stop("AArch64 flag without an x86 meaning");
         }
     }
+    int bit;
     switch (which) {
-    case ZW_FLAG_CARRY: return f & 1;
-    case ZW_FLAG_PARITY: return (f >> 2) & 1;
-    case ZW_FLAG_ADJUST: return (f >> 4) & 1;
-    case ZW_FLAG_ZERO: return (f >> 6) & 1;
-    case ZW_FLAG_SIGN: case ZW_FLAG_NEGATIVE: return (f >> 7) & 1;
-    default: return (f >> 11) & 1;
+    case ZW_FLAG_CARRY: bit = 0; break;
+    case ZW_FLAG_PARITY: bit = 2; break;
+    case ZW_FLAG_ADJUST: bit = 4; break;
+    case ZW_FLAG_ZERO: bit = 6; break;
+    case ZW_FLAG_SIGN: case ZW_FLAG_NEGATIVE: bit = 7; break;
+    default: bit = 11; break;
     }
+    zw_x86_defined(f, (flags_t)1 << bit);
+    return (f >> bit) & 1;
 }
 enum { ZW_CC_O, ZW_CC_NO, ZW_CC_B, ZW_CC_AE, ZW_CC_E, ZW_CC_NE, ZW_CC_BE, ZW_CC_A, ZW_CC_S, ZW_CC_NS, ZW_CC_P,
        ZW_CC_NP, ZW_CC_L, ZW_CC_GE, ZW_CC_LE, ZW_CC_G };
 static bool zw_x86_cond(int cc, flags_t f) {
+    /* The flags each pair of conditions reads: OF; CF; ZF; CF, ZF; SF; PF;
+     * SF, OF; ZF, SF, OF. */
+    static const flags_t read[8] = {0x800, 0x1, 0x40, 0x41, 0x80, 0x4, 0x880, 0x8c0};
+    zw_x86_defined(f, read[cc >> 1]);
     int cf = f & 1, pf = (f >> 2) & 1, zf = (f >> 6) & 1, sf = (f >> 7) & 1, of = (f >> 11) & 1;
     int r;
     switch (cc >> 1) {
@@ -866,42 +883,70 @@ ZW_SCALAR_SSE(zw_divsd, divide, double, 64)
  * operand that is RAX or RDX left no register of its own (`mul rdx` printed
  * `rax=..., rdx=...`) and a memory operand left only its address registers;
  * there the one general register besides RAX and RDX is taken, as before,
- * and every other form stops. */
-static uint64_t zw_explicit_operand(zw_state s, int divide) {
-    zw_u128 implicit = ZW_HAS(rax) | (divide ? ZW_HAS(rdx) : 0);
+ * and every other form stops. An 8-bit divide takes its dividend from AX
+ * alone, and a 16-bit multiply keeps the upper bits of RDX. */
+static uint64_t zw_explicit_operand(zw_state s, int bits, int divide) {
+    int rdx = divide ? bits != 8 : bits == 16;
+    zw_u128 implicit = ZW_HAS(rax) | (rdx ? ZW_HAS(rdx) : 0);
     if ((s.set & implicit) != implicit) zr_stop("effect input is not in the text");
     if (s.set & ZW_HAS(src)) return s.src;
     return zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx));
 }
 
-/* X86WideMultiply and X86Divide at 32 and 64 bits on the operand `src`
- * gives, or a register operand of the text before it (above), x86 string
- * stores and moves (direction flag clear), CPUID and RDTSC on an x86-64
- * host, AArch64 RBIT and the x86 bit counts above. AArch64 MRS, MSR and
+/* The low and high results of a one-operand multiply or divide, each `bits`
+ * wide: AL and AH, AX and DX (the other bits of RAX and RDX are kept), EAX
+ * and EDX (the upper halves become 0), or RAX and RDX. */
+static zw_state zw_x86_halves(zw_state o, int bits, zw_u128 low, zw_u128 high) {
+    uint64_t mask = (uint64_t)zw_mask(bits), l = (uint64_t)low & mask, h = (uint64_t)high & mask;
+    if (bits == 8) {
+        o.rax = (o.rax & ~0xffffULL) | h << 8 | l;
+    } else if (bits == 16) {
+        o.rax = (o.rax & ~mask) | l;
+        o.rdx = (o.rdx & ~mask) | h;
+    } else {
+        o.rax = l;
+        o.rdx = h;
+    }
+    return o;
+}
+
+/* X86WideMultiply and X86Divide on the operand `src` gives, or a register
+ * operand of the text before it (above), x86 string stores and moves
+ * (direction flag clear), CPUID and RDTSC on an x86-64 host, AArch64 RBIT and
+ * the x86 bit counts above. AArch64 MRS, MSR and
  * barriers also use this interface. The final zr_stop(name) reports them
  * because replay has no model of system registers or memory ordering. */
 static zw_state zw_effect(const char *name, zw_state s) {
     zw_state o = s;
     int bits = zw_bits_of(name);
     if (zw_starts(name, "x86_bit_count_")) return zw_x86_bit_count(name, bits, s);
+    /* MFENCE, LFENCE and SFENCE: one thread has nothing to order. */
+    if (zw_starts(name, "mfence") || zw_starts(name, "lfence") || zw_starts(name, "sfence")) return o;
     if (zw_starts(name, "aarch64_reverse_bits_")) return zw_a64_reverse_bits(bits, s);
-    if (zw_starts(name, "x86_wide_multiply_") && (bits == 32 || bits == 64)) {
-        uint64_t m = zw_explicit_operand(s, 0);
+    int whole = bits == 8 || bits == 16 || bits == 32 || bits == 64;
+    if (zw_starts(name, "x86_wide_multiply_") && whole) {
+        uint64_t m = zw_explicit_operand(s, bits, 0);
+        zw_u128 low, high;
+        int fits;
         if (zw_has(name, "signed")) {
             int128_t p = (int128_t)(int64_t)(uint64_t)zw_sign(bits, s.rax) * (int128_t)(int64_t)(uint64_t)zw_sign(bits, m);
-            o.rax = (uint64_t)((zw_u128)p & zw_mask(bits));
-            o.rdx = (uint64_t)(((zw_u128)p >> bits) & zw_mask(bits));
+            low = (zw_u128)p, high = (zw_u128)p >> bits;
+            fits = (int128_t)zw_sign(bits, low) == p;
         } else {
             zw_u128 p = (zw_u128)(s.rax & (uint64_t)zw_mask(bits)) * (m & (uint64_t)zw_mask(bits));
-            o.rax = (uint64_t)(p & zw_mask(bits));
-            o.rdx = (uint64_t)((p >> bits) & zw_mask(bits));
+            low = p, high = p >> bits;
+            fits = high == 0;
         }
-        return o;
+        /* CF and OF: the product does not fit in the operand's width. */
+        o.flags = ZW_X86_NO_SZAP | (fits ? 0 : (1 | (1 << 11)));
+        return zw_x86_halves(o, bits, low, high);
     }
-    if (zw_starts(name, "x86_divide_") && (bits == 32 || bits == 64)) {
-        uint64_t d = zw_explicit_operand(s, 1) & (uint64_t)zw_mask(bits);
+    if (zw_starts(name, "x86_divide_") && whole) {
+        uint64_t d = zw_explicit_operand(s, bits, 1) & (uint64_t)zw_mask(bits);
         if (d == 0) zr_stop("divide by zero");
-        zw_u128 n = ((zw_u128)(s.rdx & (uint64_t)zw_mask(bits)) << bits) | (s.rax & (uint64_t)zw_mask(bits));
+        zw_u128 upper = (bits == 8 ? s.rax >> 8 : s.rdx) & (uint64_t)zw_mask(bits);
+        zw_u128 n = (upper << bits) | (s.rax & (uint64_t)zw_mask(bits));
+        o.flags = ZW_X86_NO_SZAP | ZW_X86_NO_CO;
         if (zw_has(name, "signed")) {
             /* Truncating signed division of the 2*bits dividend. */
             int128_t sn = (int128_t)zw_sign(2 * bits, n);
@@ -912,15 +957,11 @@ static zw_state zw_effect(const char *name, zw_state s) {
             int128_t q = ((sn < 0) != (sd < 0)) ? -(int128_t)uq : (int128_t)uq;
             int128_t r = sn < 0 ? -(int128_t)ur : (int128_t)ur;
             if ((int128_t)zw_sign(bits, (zw_u128)q) != q) zr_stop("divide overflow");
-            o.rax = (uint64_t)((zw_u128)q & zw_mask(bits));
-            o.rdx = (uint64_t)((zw_u128)r & zw_mask(bits));
-        } else {
-            zw_u128 r, q = zw_udivmod(n, d, &r);
-            if (q > zw_mask(bits)) zr_stop("divide overflow");
-            o.rax = (uint64_t)q;
-            o.rdx = (uint64_t)r;
+            return zw_x86_halves(o, bits, (zw_u128)q, (zw_u128)r);
         }
-        return o;
+        zw_u128 r, q = zw_udivmod(n, d, &r);
+        if (q > zw_mask(bits)) zr_stop("divide overflow");
+        return zw_x86_halves(o, bits, q, r);
     }
 #if defined(__x86_64__)
     if (zw_starts(name, "x86_float_")) return zw_x86_float(name, s);

@@ -514,7 +514,7 @@ pub(crate) fn open_cache_image_in_place(
     max_input_bytes: u64,
 ) -> Result<OpenedInPlaceImage> {
     let image = files.select_image(selector)?;
-    let (companions, full_family_fallback) = dyld_view::v2_pinned_companions(files, image.index)?;
+    let pinned = dyld_view::v2_pinned_companions(files, image.index, max_input_bytes, None)?;
     let infos = files.files();
     let role_of = |source_index: u32| {
         infos
@@ -524,7 +524,7 @@ pub(crate) fn open_cache_image_in_place(
             .context("dyld cache source index was not opened")
     };
     let mut work = vec![(0_u32, files.main_path().to_owned())];
-    work.extend(companions.iter().cloned());
+    work.extend(pinned.files.iter().cloned());
     if let Some(symbols) = files.symbols_path() {
         work.push((u32::MAX, symbols.to_owned()));
     }
@@ -606,7 +606,7 @@ pub(crate) fn open_cache_image_in_place(
     }
     let family = files.selection_footprint()?;
     let omitted_files = family.files.saturating_sub(sources.len());
-    dyld_view::v2_selection_warnings(&mut warnings, files, full_family_fallback, omitted_files);
+    dyld_view::v2_selection_warnings(&mut warnings, files, &pinned, omitted_files);
     let cache_bytes = sources.iter().map(|source| source.size).sum();
     Ok(OpenedInPlaceImage {
         binary_id: snapshot.binary_id,

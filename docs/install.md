@@ -12,7 +12,7 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-Keep your store when upgrading from 0.2.3. You must [prepare sweeps again](release-0.2.4.md#upgrading-a-store) to use them with 0.2.4.
+Keep your store when upgrading from 0.2.4. You must [prepare sweeps again](release-0.2.5.md#upgrading-a-store) to use them with 0.2.5.
 
 The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
@@ -23,7 +23,7 @@ The executables run locally and share an on-disk store (`.zword` in the current 
 
 ## Prebuilt binaries
 
-The release workflow builds the six engine archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Evidence status](../benchmarks/evidence-status.md)
+The release workflow builds the five engine archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Evidence status](../benchmarks/evidence-status.md)
 
 | Target | Archive |
 | --- | --- |
@@ -32,7 +32,8 @@ The release workflow builds the six engine archives below. Use the checksum, pro
 | Windows x86-64 | `zword-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
 | Windows ARM64 | `zword-vX.Y.Z-aarch64-pc-windows-msvc.zip` |
 | macOS Apple silicon | `zword-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `zword-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+
+There is no archive for Intel Macs from 0.2.5 on: [build from source](#macos).
 
 For the tagged Linux packages, run `getconf GNU_LIBC_VERSION` to check the local
 glibc version and `uname -m` to check the architecture. The producer and
@@ -78,7 +79,7 @@ the workflow branch and select `build_only`.
   `source_commit`. Enter a package label matching its version as `tag`, for
   example `v0.2.1-private.3b5857d`. This mode needs no Git tag.
 
-Both modes use all six native runners. Each `zword-<target>` run artifact
+Both modes use all five native runners. Each `zword-<target>` run artifact
 includes the archive, its `.sha256` file, and the `verification-<target>.json`
 receipt for that digest. Select `qualify` to test the downloads again on
 separate native runners and assemble the `release-candidate` artifact. The
@@ -90,12 +91,12 @@ Release workflow run with GitHub-reported artifact digests. Qualification pins
 each target's artifact ID and verifies the downloaded ZIP's SHA-256 before
 extracting the package. The staged `baseline-provenance.json` binds the
 approved run and observed attempt to the artifact IDs, ZIP digests and
-upgrade receipts for all six targets.
+upgrade receipts for all five targets.
 
-The workflow must already be registered on the remote default branch. A new
-`v*` tag triggers a build, qualification, and staging run. To attach qualified
-assets to a draft, dispatch the workflow manually with an existing version
-tag, `build_only` cleared, and a successful `baseline_run_id`. Use the same tag
+The workflow must already be registered on the remote default branch. Pushing
+a tag starts no run. To build, qualify and stage a release and attach it to a
+draft, dispatch the workflow manually with an existing version tag,
+`build_only` cleared, and a successful `baseline_run_id`. Use the same tag
 for the workflow ref and the `tag` input. The workflow requires the exact tag
 ref and the commit that triggered the run. The signed public provenance
 identifies both.
@@ -130,9 +131,9 @@ and extraction commands work for both public and private builds.
 
 ## Desktop preview
 
-`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.4 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.5 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
 
-**Windows.** Download the separate desktop preview from the 0.2.4 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the separate desktop preview from the 0.2.5 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
 
@@ -187,7 +188,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.4 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.5 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
@@ -211,7 +212,7 @@ With Rust 1.98.1 the x86-64 executables are static position-independent executab
 
 ### macOS
 
-Install the Xcode command line tools: `xcode-select --install`. Both Apple silicon and Intel hosts are supported; to build the other architecture, `rustup target add x86_64-apple-darwin` (or `aarch64-apple-darwin`) and pass `--target`.
+Install the Xcode command line tools: `xcode-select --install`. Both Apple silicon and Intel hosts are supported. On an Intel Mac this is the way to install Zword: there is no prebuilt archive, and CI checks only that the code compiles for it. To build the other architecture, `rustup target add x86_64-apple-darwin` (or `aarch64-apple-darwin`) and pass `--target`.
 
 ### Windows
 

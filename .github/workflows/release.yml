@@ -1,15 +1,14 @@
 name: Release
 run-name: Release ${{ inputs.tag || github.ref_name }}
 
-# Builds release archives for a version tag (v0.2.0, v0.2.0-beta.1, ...) and
-# stages them with SHA256SUMS. An explicit workflow dispatch with a
-# baseline run attaches qualified assets to a draft for review.
+# Builds the release archives of a version tag (v0.2.0, v0.2.0-beta.1, ...)
+# once, qualifies them against a baseline run and attaches them with
+# SHA256SUMS to a draft for review. Pushing a tag starts nothing: dispatch the
+# workflow at the tag, so that one run has the baseline and makes the draft.
 # Build-only manual runs keep archives and verification receipts in Actions.
 # Nothing is published to crates.io.
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -27,7 +26,7 @@ on:
         type: boolean
         default: false
       baseline_run_id:
-        description: Successful Release workflow run with the previous native packages for upgrade checks
+        description: Successful Release workflow run with the previous native packages for upgrade checks (required for a release)
         type: string
 
 permissions:
@@ -57,8 +56,13 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           BUILD_ONLY: ${{ inputs.build_only }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
           LC_ALL: C
         run: |
+          if [[ "$BUILD_ONLY" != true && -z "$BASELINE_RUN_ID" ]]; then
+            echo "A release needs baseline_run_id, the previous version's Release run." >&2
+            exit 1
+          fi
           if [[ -n "$SOURCE_COMMIT" && ( "$BUILD_ONLY" != true || ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ) ]]; then
             echo "source_commit requires build_only and a full lowercase 40-character commit SHA" >&2
             exit 1
@@ -111,7 +115,7 @@ jobs:
             [
               "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
               "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
-              "aarch64-apple-darwin", "x86_64-apple-darwin"
+              "aarch64-apple-darwin"
             ] as $targets |
             $targets | map(. as $target |
               [$artifacts[] | select(.name == "zword-\($target)" and .expired == false)] as $matches |
@@ -193,9 +197,6 @@ jobs:
             archive: zip
           - target: aarch64-apple-darwin
             os: macos-15
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     env:
@@ -537,9 +538,6 @@ jobs:
             archive: zip
           - target: aarch64-apple-darwin
             os: macos-15
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     permissions:

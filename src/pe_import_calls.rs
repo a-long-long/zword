@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{Block, InstructionRecord, InstructionSet};
 use crate::ir::decode_hex;
 use crate::pe_metadata::PeImportTarget;
+use crate::x86_32_abi;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeImportUse {
@@ -22,11 +23,40 @@ pub struct PeImportTransfer {
     pub target: PeImportTarget,
 }
 
+/// Whether the analysis ends a path of 32-bit PE code at the call of an
+/// import that does not return (`AnalysisProfile::Current` from 0.2.5 on, and
+/// the graphs of callees that its stack evidence is read from,
+/// `crate::x86_32_abi`). Set on the analysing thread.
+pub(crate) mod pe32_ends {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(crate) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
 pub(crate) fn find_slot(isa: InstructionSet, block: &Block, index: usize) -> Option<PeImportUse> {
     match isa {
         InstructionSet::X86 => x86_slot(block, index),
-        InstructionSet::X86_32
-        | InstructionSet::X86_16
+        InstructionSet::X86_32 => x86_32_slot(block, index),
+        InstructionSet::X86_16
         | InstructionSet::Arm32(_)
         | InstructionSet::MipsI
         | InstructionSet::R5900
@@ -73,6 +103,44 @@ fn x86_slot(block: &Block, index: usize) -> Option<PeImportUse> {
         load_address,
         setup_address: None,
     })
+}
+
+/// The slot of `call dword ptr [slot]`, or of `call reg` right behind
+/// `mov reg, dword ptr [slot]`. A register loaded further up is followed over
+/// the graph by `crate::x86_32_abi`, which names the import; whether a call
+/// returns is not asked of one.
+fn x86_32_slot(block: &Block, index: usize) -> Option<PeImportUse> {
+    let transfer = block.instructions.get(index)?;
+    let instruction = x86_32_abi::decode(transfer)?;
+    let (slot_address, load_address) = match instruction.op0_kind() {
+        OpKind::Memory => (x86_32_abi::absolute_slot(&instruction)?, transfer.address),
+        OpKind::Register if matches!(instruction.code(), Code::Call_rm32 | Code::Jmp_rm32) => {
+            let load = previous(block, index)?;
+            let mov = x86_32_abi::decode(load)?;
+            if !matches!(mov.code(), Code::Mov_r32_rm32 | Code::Mov_EAX_moffs32)
+                || mov.op0_register() != instruction.op0_register()
+                || mov.op1_kind() != OpKind::Memory
+            {
+                return None;
+            }
+            (x86_32_abi::absolute_operand(&mov)?, load.address)
+        }
+        _ => return None,
+    };
+    Some(PeImportUse {
+        slot_address,
+        load_address,
+        setup_address: None,
+    })
+}
+
+/// The slot that the import thunk `jmp dword ptr [slot]` at the start of
+/// `bytes` jumps through.
+pub(crate) fn x86_32_thunk_slot(address: u64, bytes: &[u8]) -> Option<u64> {
+    let instruction = crate::analysis::decode_x86(32, bytes, address);
+    (instruction.code() == Code::Jmp_rm32)
+        .then(|| x86_32_abi::absolute_slot(&instruction))
+        .flatten()
 }
 
 fn x86_record(record: &InstructionRecord, opcode: u8) -> Option<(Instruction, Vec<u8>)> {
@@ -206,6 +274,41 @@ mod tests {
             assert_eq!((found.slot_address, found.load_address), (0x2000, 0x1000));
             block.instructions[1].address += 1;
             assert_eq!(find_slot(InstructionSet::X86, &block, 1), None);
+        }
+    }
+
+    #[test]
+    fn x86_32_absolute_and_register_loaded_import_slots() {
+        let found = |instructions: &[&[u8]], index| {
+            let found = find_slot(
+                InstructionSet::X86_32,
+                &block(0x401000, instructions),
+                index,
+            )?;
+            assert_eq!(found.setup_address, None);
+            Some((found.slot_address, found.load_address))
+        };
+        const CALL: &[u8] = &[0xff, 0x15, 0x60, 0x20, 0x40, 0];
+        assert_eq!(found(&[CALL], 0), Some((0x402060, 0x401000)));
+        // mov eax, [0x402060] in both forms, and mov esi, [0x402060]
+        for (load, call) in [
+            (&[0xa1, 0x60, 0x20, 0x40, 0][..], &[0xff, 0xd0]),
+            (&[0x8b, 0x05, 0x60, 0x20, 0x40, 0], &[0xff, 0xd0]),
+            (&[0x8b, 0x35, 0x60, 0x20, 0x40, 0], &[0xff, 0xd6]),
+        ] {
+            assert_eq!(found(&[load, call], 1), Some((0x402060, 0x401000)));
+            // Another register, and one loaded further up.
+            assert_eq!(found(&[load, &[0xff, 0xd3]], 1), None);
+            assert_eq!(found(&[load, &[0x90], call], 2), None);
+        }
+        for other in [
+            &[0x64, 0xff, 0x15, 0x60, 0x20, 0x40, 0][..], // call fs:[0x402060]
+            &[0xff, 0x14, 0x85, 0x60, 0x20, 0x40, 0],     // call [eax*4+0x402060]
+            &[0xff, 0x50, 0x10],                          // call [eax+0x10]
+            &[0xff, 0x35, 0x60, 0x20, 0x40, 0],           // push [0x402060]
+            &[0xff, 0x1d, 0x60, 0x20, 0x40, 0],           // far call
+        ] {
+            assert_eq!(found(&[other], 0), None, "{other:02x?}");
         }
     }
 

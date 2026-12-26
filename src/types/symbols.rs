@@ -36,9 +36,9 @@ use std::{
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::{debug, pdb, store as type_store, tools};
+use super::{debug, embedded, model::DebugIdentity, pdb, store as type_store, tools};
 use crate::{
-    annotations::{self, AnnotationSet, Source, tools::Writer},
+    annotations::{self, AnnotationSet, Edit, Source, tools::Writer},
     onecall::Session,
     store::{self, ImportRootAnchor},
 };
@@ -586,11 +586,26 @@ fn add_located(value: &mut Value, located: &Located) {
     }
 }
 
+/// Does an identity as an import stores it name the PDB of the record?
+fn names_pdb(identity: &Value, record: &CodeView) -> bool {
+    identity["pdb_guid"] == guid_text(&record.guid).as_str() && identity["pdb_age"] == record.age
+}
+
+/// What an import of the matching PDB leaves in the set when its entries are
+/// removed: a later decompile does not load a PDB of this identity again.
+pub(super) fn marker(identity: Value) -> Edit {
+    Edit::set(
+        type_store::CONFIG,
+        embedded::MARKER_KEY,
+        json!({"format": "pdb", "identity": identity}),
+    )
+}
+
 /// The matching PDB already imported for this image, if any; or the
 /// identity of another PDB imported (a forced import).
 fn imported(set: &AnnotationSet, record: &CodeView) -> Option<(bool, Value)> {
-    let guid = guid_text(&record.guid);
     let mut other = None;
+    let mut earlier = None;
     for (sha256, entry) in set.kind(type_store::DEBUG_FILE) {
         let value = &entry.value;
         if value["format"] != "pdb" {
@@ -604,12 +619,17 @@ fn imported(set: &AnnotationSet, record: &CodeView) -> Option<(bool, Value)> {
             "age": identity["pdb_age"],
             "match": value["match"]["result"],
         });
-        if identity["pdb_guid"] == guid.as_str() && identity["pdb_age"] == record.age {
+        if !names_pdb(identity, record) {
+            other.get_or_insert(row);
+        } else if value["reader"] == debug::READER {
             return Some((true, row));
+        } else {
+            earlier.get_or_insert(row);
         }
-        other.get_or_insert(row);
     }
-    other.map(|row| (false, row))
+    earlier
+        .map(|row| (true, row))
+        .or_else(|| other.map(|row| (false, row)))
 }
 
 /// The PE image of a session and its CodeView record, or the reason there
@@ -654,12 +674,24 @@ fn try_auto_load(
         Some(Ok(record)) => record,
     };
     let set = annotations::load(session.root, session.binary_id)?;
+    let mut earlier = None;
     match imported(&set, &record) {
         Some((true, row)) => {
             let mut value = block(&record, "loaded");
             value["already_loaded"] = json!(true);
+            let sha256 = row["sha256"].as_str().unwrap_or_default().to_owned();
             value["debug_file"] = row;
-            return Ok(Some(value));
+            let stored = set.get(type_store::DEBUG_FILE, &sha256);
+            if stored.is_some_and(|entry| entry.value["reader"] == debug::READER) {
+                return Ok(Some(value));
+            }
+            value["message"] = json!(
+                "An earlier version imported this PDB, and it has not been read again. Prototypes whose parameters that import may have mixed up are withheld; load_debug_info with the PDB replaces them."
+            );
+            let Some((attempt, first)) = debug::attempt(&set, &sha256) else {
+                return Ok(Some(value));
+            };
+            earlier = Some((value, attempt, first));
         }
         Some((false, row)) => {
             let mut value = block(&record, "skipped");
@@ -671,22 +703,101 @@ fn try_auto_load(
         }
         None => {}
     }
+    let removed = || {
+        let mut value = block(&record, "removed");
+        embedded::removed(&mut value, "the PDB");
+        Ok(Some(value))
+    };
+    let marked = set.get(type_store::CONFIG, embedded::MARKER_KEY);
+    if earlier.is_none() && marked.is_some_and(|it| names_pdb(&it.value["identity"], &record)) {
+        return removed();
+    }
+    let revision = set.revision();
     drop(set);
     // The PDB is pinned into this store: one of its own files is never
     // the PDB.
     let mut located = locate_outside(&record, search, Some(store_root));
-    let Some(found) = located.found.take() else {
+    let Some(mut found) = located.found.take() else {
+        if let Some((value, ..)) = earlier {
+            return Ok(Some(value));
+        }
         let mut value = block(&record, located.state.as_str());
         add_located(&mut value, &located);
         return Ok(Some(value));
     };
-    let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_PDB_FILE_BYTES)
-        .with_context(|| format!("pinning {}", found.path.display()))?;
-    let writer = Writer {
+    let Some((mut value, attempt, first)) = earlier else {
+        // Versions before 0.2.5 left no marker, but the log has the removal.
+        // It is asked once: the import or the marker follows. Where the
+        // store takes no write, the next decompile asks again.
+        let (root, id) = (session.root, session.binary_id);
+        // The PDB is hashed only if the log has a debug file at all.
+        let mut hash = None;
+        let this_file = |key: &str| -> Result<bool> {
+            if hash.is_none() {
+                hash = Some(debug::digest_file(&mut found.file, &found.path)?.0);
+            }
+            Ok(hash.as_deref() == Some(key))
+        };
+        match annotations::was_removed(root, id, revision, type_store::DEBUG_FILE, this_file) {
+            Ok(false) => {}
+            Ok(true) => {
+                let identity = debug::identity_json(&DebugIdentity {
+                    pdb_guid: Some(record.guid),
+                    pdb_age: Some(record.age),
+                    ..Default::default()
+                });
+                let marker = [marker(identity)];
+                let _ = annotations::apply(root, id, &marker, &tools::options(&auto_writer()));
+                return removed();
+            }
+            Err(error) => {
+                let mut value = block(&record, "failed");
+                value["reason"] = json!(format!("{error:#}"));
+                value["message"] = json!(
+                    "Whether this PDB was removed before is not known, so it is not loaded by itself. types-load (load_debug_info) loads it."
+                );
+                return Ok(Some(value));
+            }
+        }
+        found.file.rewind()?;
+        return load_found(session, store_root, &record, &located, found, None).map(Some);
+    };
+    // The attempt is recorded first: it is made once, and not at all where
+    // the store takes no write.
+    let again = annotations::apply(
+        session.root,
+        session.binary_id,
+        &[attempt],
+        &tools::options(&auto_writer()),
+    )
+    .and_then(|_| load_found(session, store_root, &record, &located, found, Some(first)));
+    match again {
+        Ok(again) if again["state"] == "loaded" => return Ok(Some(again)),
+        Ok(again) => value["reason"] = again["reason"].clone(),
+        Err(error) => value["reason"] = json!(format!("{error:#}")),
+    }
+    Ok(Some(value))
+}
+
+fn auto_writer() -> Writer {
+    Writer {
         by: Source::Agent,
         author: Some(AUTHOR.to_owned()),
         expected_revision: None,
-    };
+    }
+}
+
+/// Load the PDB a search found, `again` if an import of that revision has it.
+fn load_found(
+    session: &Session<'_>,
+    store_root: &Path,
+    record: &CodeView,
+    located: &Located,
+    found: Found,
+    again: Option<u64>,
+) -> Result<Value> {
+    let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_PDB_FILE_BYTES)
+        .with_context(|| format!("pinning {}", found.path.display()))?;
     let answer = debug::load_debug_info_with_display(
         session,
         &debug::Load {
@@ -694,8 +805,9 @@ fn try_auto_load(
             force: false,
             replace: false,
             dry_run: false,
+            again,
         },
-        &writer,
+        &auto_writer(),
         Some(&found.path),
     )?;
     drop(pinned);
@@ -706,9 +818,9 @@ fn try_auto_load(
         "unsupported" => "unsupported",
         _ => "failed",
     };
-    let mut value = block(&record, state);
+    let mut value = block(record, state);
     value["path"] = json!(found.path.display().to_string());
-    add_located(&mut value, &located);
+    add_located(&mut value, located);
     value["import"] = json!({
         "status": status,
         "revision": answer["revision"],
@@ -719,13 +831,14 @@ fn try_auto_load(
         "problem_count": answer["debug_file"]["problem_count"],
         "provenance": type_store::DEBUG_INFO,
     });
+    debug::again_notes(&answer, &mut value);
     if state != "loaded" {
         value["reason"] = answer["message"]
             .as_str()
             .or(answer["reason"].as_str())
             .map_or(Value::Null, |text| json!(text));
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 /// The `pdb` block of an inspection: what a search finds, without loading
@@ -1148,5 +1261,266 @@ mod tests {
         assert_eq!(inspected["state"], "loaded", "{inspected}");
         let fresh = inspect(&snapshot.path, true, &search, None).unwrap();
         assert_eq!(fresh["state"], "matched", "{fresh}");
+    }
+
+    /// A store with `t64.exe`. `test` gets its session and the automatic
+    /// load, where the PDB lies or lies not beside it.
+    fn with_program(name: &str, test: impl FnOnce(&Session<'_>, &dyn Fn(bool) -> Value)) {
+        let scratch = Scratch::new(name);
+        let store_root = scratch.0.join("store");
+        let input = scratch.0.join("in");
+        let anchor = anchored(&input);
+        for file in ["t64.exe", "t64.pdb"] {
+            fs::copy(fixture(file), input.join(file)).unwrap();
+        }
+        let snapshot = store::snapshot_input(&input.join("t64.exe"), &store_root, 1 << 24).unwrap();
+        let id = snapshot.binary_id.as_str();
+        let open = || {
+            let image = lookup::open_image_in_store(&store_root, id)?;
+            Ok((snapshot.path.clone(), image))
+        };
+        let session = Session::new(&store_root, id, &open);
+        let load = |there: bool| {
+            let input_dir = there.then(|| (anchor.path().to_owned(), &anchor));
+            let search = Search {
+                input_dir,
+                ..Default::default()
+            };
+            auto_load(&session, &search, &store_root).unwrap()
+        };
+        test(&session, &load);
+    }
+
+    /// A store in which an earlier version imported `t64.pdb`: its record
+    /// does not say which reader it was. `test` gets the automatic load,
+    /// the store and the binary's id.
+    fn with_older_import(name: &str, test: impl FnOnce(&dyn Fn(bool) -> Value, &Path, &str)) {
+        with_program(name, |session, load| {
+            let (store_root, id) = (session.root, session.binary_id);
+            assert_eq!(load(true)["import"]["status"], "applied");
+            let set = annotations::load(store_root, id).unwrap();
+            let (sha256, entry) = set.kind(type_store::DEBUG_FILE).next().unwrap();
+            let mut value = entry.value.clone();
+            value.as_object_mut().unwrap().remove("reader").unwrap();
+            let older = Edit::set(type_store::DEBUG_FILE, sha256, value);
+            write(store_root, id, older);
+            let marker = Edit::remove(type_store::CONFIG, embedded::MARKER_KEY);
+            write(store_root, id, marker);
+            test(load, store_root, id);
+        });
+    }
+
+    /// Remove what a debug file brought, as `types-remove --debug-file`.
+    fn remove_import(session: &Session<'_>) {
+        let set = annotations::load(session.root, session.binary_id).unwrap();
+        let debug_file = set.kind(type_store::DEBUG_FILE).next().unwrap().0;
+        let request = tools::Remove {
+            debug_file: Some(debug_file.to_owned()),
+            ..Default::default()
+        };
+        let answer = tools::remove(session, &request, &auto_writer()).unwrap();
+        assert_eq!(answer["status"], "applied", "{answer}");
+    }
+
+    fn load_file(session: &Session<'_>, name: &str, force: bool) -> Value {
+        let request = debug::Load {
+            path: Some(fixture(name)),
+            force,
+            ..Default::default()
+        };
+        debug::load_debug_info(session, &request, &auto_writer()).unwrap()
+    }
+
+    fn signatures(session: &Session<'_>) -> usize {
+        let set = annotations::load(session.root, session.binary_id).unwrap();
+        set.kind(type_store::SIGNATURE).count()
+    }
+
+    #[test]
+    fn a_removed_pdb_is_not_loaded_again() {
+        with_program("symbols-removed", |session, load| {
+            assert_eq!(load(true)["import"]["status"], "applied");
+            remove_import(session);
+            let before = revision(session.root, session.binary_id);
+            for there in [true, false] {
+                let block = load(there);
+                assert_eq!(block["state"], "removed", "{block}");
+                assert!(block["reason"].is_string(), "{block}");
+            }
+            assert_eq!(signatures(session), 0);
+            assert_eq!(revision(session.root, session.binary_id), before);
+            // An explicit load is the user's word, until it is removed too.
+            assert_eq!(load_file(session, "t64.pdb", false)["status"], "applied");
+            let block = load(true);
+            assert_eq!(block["state"], "loaded", "{block}");
+            assert_eq!(block["already_loaded"], true, "{block}");
+            assert!(signatures(session) > 0);
+            remove_import(session);
+            assert_eq!(load(true)["state"], "removed");
+        });
+    }
+
+    #[test]
+    fn removing_another_pdb_does_not_keep_the_matching_one_away() {
+        with_program("symbols-removed-other", |session, load| {
+            let forced = load_file(session, "c64.pdb", true);
+            assert_eq!(forced["debug_file"]["forced"], true, "{forced}");
+            assert_eq!(load(true)["state"], "skipped");
+            remove_import(session);
+            let block = load(true);
+            assert_eq!(block["state"], "loaded", "{block}");
+            assert_eq!(block["import"]["status"], "applied", "{block}");
+        });
+    }
+
+    #[test]
+    fn a_first_load_hashes_the_pdb_for_its_import_only() {
+        with_program("symbols-hashed-once", |session, load| {
+            let (store_root, id) = (session.root, session.binary_id);
+            let named = Edit::set(annotations::FUNCTION_NAME, "0x140001000", "ours");
+            write(store_root, id, named);
+            let before = debug::DIGESTS.get();
+            assert_eq!(load(true)["import"]["status"], "applied");
+            assert_eq!(debug::DIGESTS.get(), before + 1);
+        });
+    }
+
+    #[test]
+    fn a_removal_an_earlier_version_made_is_found_in_the_log_once() {
+        with_program("symbols-removed-older", |session, load| {
+            let (store_root, id) = (session.root, session.binary_id);
+            assert_eq!(load(true)["import"]["status"], "applied");
+            remove_import(session);
+            let marker = Edit::remove(type_store::CONFIG, embedded::MARKER_KEY);
+            write(store_root, id, marker);
+            // Without the PDB there is nothing to load or to look up.
+            assert_eq!(load(false)["state"], "not_found");
+            let before = revision(store_root, id);
+            assert_eq!(load(true)["state"], "removed");
+            assert_eq!(signatures(session), 0);
+            let after = revision(store_root, id);
+            assert_eq!(after, before + 1);
+            assert_eq!(load(true)["state"], "removed");
+            assert_eq!(load(false)["state"], "removed");
+            assert_eq!(revision(store_root, id), after);
+        });
+    }
+
+    /// What a user writes; the import does not count its own removals.
+    fn write(store_root: &Path, id: &str, edit: Edit) {
+        let writer = Writer {
+            author: None,
+            ..auto_writer()
+        };
+        annotations::apply(store_root, id, &[edit], &tools::options(&writer)).unwrap();
+    }
+
+    fn revision(store_root: &Path, id: &str) -> u64 {
+        annotations::load(store_root, id).unwrap().revision()
+    }
+
+    #[test]
+    fn an_older_import_is_read_again_once() {
+        with_older_import("symbols-read-again", |load, store_root, id| {
+            // Not found: the import stays, with the advice.
+            let before = revision(store_root, id);
+            let kept = load(false);
+            assert_eq!(kept["already_loaded"], true, "{kept}");
+            assert!(kept["message"].is_string(), "{kept}");
+            assert_eq!(revision(store_root, id), before);
+            let read = load(true);
+            assert_eq!(read["import"]["status"], "applied", "{read}");
+            let after = revision(store_root, id);
+            let marked = load(true);
+            assert_eq!(marked["already_loaded"], true, "{marked}");
+            assert!(marked["message"].is_null(), "{marked}");
+            assert_eq!(revision(store_root, id), after);
+        });
+    }
+
+    #[test]
+    fn reading_an_import_again_keeps_what_was_declared_and_named() {
+        with_older_import("symbols-read-again-declared", |load, store_root, id| {
+            let set = annotations::load(store_root, id).unwrap();
+            let mut keys = set
+                .kind(type_store::SIGNATURE)
+                .map(|(key, _)| key.to_owned());
+            let (declared, named) = (keys.next().unwrap(), keys.next().unwrap());
+            let mine = json!({"source": type_store::DECLARED, "name": "mine", "params": []});
+            write(
+                store_root,
+                id,
+                Edit::set(type_store::SIGNATURE, declared.as_str(), mine),
+            );
+            write(
+                store_root,
+                id,
+                Edit::set(annotations::FUNCTION_NAME, named.as_str(), "ours"),
+            );
+            let value = |kind: &str, key: &str| {
+                let set = annotations::load(store_root, id).unwrap();
+                set.get(kind, key).unwrap().value.clone()
+            };
+            let before = value(type_store::SIGNATURE, &declared);
+            assert_eq!(load(true)["import"]["status"], "applied");
+            assert_eq!(value(type_store::SIGNATURE, &declared), before);
+            assert_eq!(value(annotations::FUNCTION_NAME, &named), "ours");
+        });
+    }
+
+    #[test]
+    fn what_was_removed_stays_away_when_an_import_is_read_again() {
+        with_older_import("symbols-read-again-removed", |load, store_root, id| {
+            let set = annotations::load(store_root, id).unwrap();
+            let gone: Vec<(&str, String)> = [type_store::SIGNATURE, type_store::STRUCT]
+                .into_iter()
+                .map(|kind| (kind, set.kind(kind).next().unwrap().0.to_owned()))
+                .collect();
+            for (kind, key) in &gone {
+                write(store_root, id, Edit::remove(kind, key.as_str()));
+            }
+            // One that was removed and is declared again is no gap.
+            let declared = set.kind(type_store::SIGNATURE).nth(1).unwrap().0;
+            let mine = json!({"source": type_store::DECLARED, "name": "mine", "params": []});
+            write(
+                store_root,
+                id,
+                Edit::remove(type_store::SIGNATURE, declared),
+            );
+            write(
+                store_root,
+                id,
+                Edit::set(type_store::SIGNATURE, declared, mine),
+            );
+            let read = load(true);
+            assert_eq!(read["import"]["status"], "applied", "{read}");
+            assert_eq!(read["import"]["skipped_removed"], 2, "{read}");
+            assert!(read["message"].is_string(), "{read}");
+            let set = annotations::load(store_root, id).unwrap();
+            for (kind, key) in &gone {
+                assert!(set.get(kind, key).is_none(), "{kind} {key}");
+            }
+            let entry = set.get(type_store::SIGNATURE, declared).unwrap();
+            assert_eq!(entry.value["name"], "mine");
+            assert!(set.kind(type_store::SIGNATURE).count() > 1);
+        });
+    }
+
+    #[test]
+    fn an_older_import_stays_where_the_store_takes_no_write() {
+        with_older_import("symbols-read-again-refused", |load, store_root, id| {
+            // A file where new revisions are staged.
+            let set = ["objects", &id[..2], id, "annotations", "v1", "tmp"];
+            let staging = store_root.join(set.iter().collect::<PathBuf>());
+            fs::remove_dir_all(&staging).unwrap();
+            fs::write(&staging, b"").unwrap();
+            let before = revision(store_root, id);
+            let kept = load(true);
+            assert_eq!(kept["state"], "loaded", "{kept}");
+            assert_eq!(kept["already_loaded"], true, "{kept}");
+            assert!(kept["message"].is_string(), "{kept}");
+            assert!(kept["reason"].is_string(), "{kept}");
+            assert_eq!(revision(store_root, id), before);
+        });
     }
 }

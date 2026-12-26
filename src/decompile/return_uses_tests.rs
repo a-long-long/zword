@@ -85,6 +85,56 @@ fn any_read_of_a_result_register_is_a_use() {
     assert_eq!(answer(&[0x0f, 0x44, 0xc1, 0xc3], &[]), None);
 }
 
+/// An instruction can name a register and not depend on it. Up to 0.2.4 that
+/// was a read, which profiles before semantic bit 60 still see.
+#[test]
+fn a_register_that_is_only_named_is_overwritten() {
+    let earlier = |unread: &UnreadResult| {
+        visible_unread_result(Some(Arc::new(unread.clone())), UnreadView::default())
+    };
+    let later = UnreadView {
+        entries: true,
+        ..UnreadView::default()
+    };
+    for after in [
+        &[0x83, 0xc8, 0xff, 0xc3][..],               // or eax, -1
+        &[0x48, 0x83, 0xc8, 0xff, 0xc3],             // or rax, -1
+        &[0x0d, 0xff, 0xff, 0xff, 0xff, 0xc3],       // or eax, 0xffffffff
+        &[0x83, 0xe0, 0x00, 0xc3],                   // and eax, 0
+        &[0x19, 0xc0, 0xc3],                         // sbb eax, eax
+        &[0x83, 0xca, 0xff, 0x31, 0xc0, 0xc3],       // or edx, -1; xor eax, eax
+        &[0x89, 0xf9, 0x48, 0x83, 0xc8, 0xff, 0xc3], // mov ecx, edi first
+    ] {
+        let unread = answer(after, &[]).expect("unread");
+        assert!(unread.reached_calls.named_only, "{after:x?}");
+        assert_eq!(earlier(&unread), None, "{after:x?}");
+        let shown = visible_unread_result(Some(Arc::new(unread.clone())), later).unwrap();
+        assert_eq!(*shown, unread, "{after:x?}");
+    }
+    for after in [
+        &[0x83, 0xc8, 0x01, 0xc3][..],         // or eax, 1
+        &[0x83, 0xe0, 0x01, 0xc3],             // and eax, 1
+        &[0x0c, 0xff, 0xc3],                   // or al, 0xff
+        &[0x66, 0x83, 0xc8, 0xff, 0xc3],       // or ax, -1
+        &[0x09, 0xc8, 0xc3],                   // or eax, ecx
+        &[0x19, 0xc8, 0xc3],                   // sbb eax, ecx
+        &[0x83, 0xc9, 0xff, 0x89, 0xc3, 0xc3], // or ecx, -1; mov ebx, eax
+        &[0x81, 0x08, 0xff, 0xff, 0xff, 0xff], // or dword [rax], -1
+    ] {
+        assert_eq!(answer(after, &[]), None, "{after:x?}");
+    }
+    // An overwritten register is not named: nothing changes for it.
+    let plain = answer(&[0x31, 0xc0, 0x83, 0xc8, 0xff, 0xc3], &[]).unwrap();
+    assert!(!plain.reached_calls.named_only);
+    assert_eq!(*earlier(&plain).unwrap(), plain);
+    // The next callee does it: `call f; call g; ret` with g = `or eax, -1`.
+    let mut caller = call(0x1005, 0x1180).to_vec();
+    caller.push(0xc3);
+    let unread = answer(&caller, &[(0x180, &[0x83, 0xc8, 0xff, 0xc3])]).unwrap();
+    assert!(unread.reached_calls.named_only);
+    assert_eq!(earlier(&unread), None);
+}
+
 #[test]
 fn every_path_after_the_call_is_followed() {
     // call f; test ecx, ecx; je +3; mov rbx, rax; xor eax, eax; ret
@@ -396,6 +446,10 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         jumps: jumps.to_vec(),
         float_handed_on: false,
         reached_calls: Default::default(),
+        entered_above: false,
+        entered_from: None,
+        past_switch: false,
+        jumps_in_own_row: false,
         vector: None,
         handed_on: Vec::new(),
     })
@@ -1082,6 +1136,8 @@ fn a_float_register_that_reaches_a_call_is_recorded() {
     let both = UnreadView {
         float_calls: true,
         second_calls: true,
+        entries: false,
+        body: false,
     };
     let newest = visible_unread_result(unread, both).unwrap();
     assert_eq!(
@@ -1301,10 +1357,19 @@ fn a_float_result_passed_straight_into_a_call_is_kept() {
         // A caller that makes both registers its own before the next call
         // leaves the result unread under either profile.
         let own = then_a_call(&[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9]);
-        for requested in [profile::before_float_result_calls(), profile::current()] {
+        for requested in [
+            profile::before_float_result_calls(),
+            profile::before_outputs_025(),
+        ] {
             let unread = decompile_callee(format, SQUARE, &own, h, requested);
             let text = unread.decompilation.text();
             assert!(text.contains("void sub_1100() {\n}"), "{text}");
+        }
+        // The body says it: the multiplication is for the return alone. (A
+        // PE function without a call does not take the 0.2.5 outputs.)
+        if format == "elf" {
+            let made = decompile_callee(format, SQUARE, &own, h, profile::current());
+            assert_eq!(made.decompilation.text(), scalar.decompilation.text());
         }
     }
 }
@@ -1339,12 +1404,15 @@ fn an_import_that_a_float_result_reaches_is_judged_by_its_prototype() {
     }
     // `size_t strlen(const char *)` takes no floating-point argument: the
     // call is no reader, and the result stays unread as before.
-    let text = run(Some("strlen"), profile::current());
+    let text = run(Some("strlen"), profile::before_outputs_025());
     assert_eq!(
         text,
         run(Some("strlen"), profile::before_float_result_calls())
     );
     assert!(text.contains("void sub_1100() {\n}"), "{text}");
+    // The body says it: the multiplication is for the return alone.
+    let made = run(Some("strlen"), profile::current());
+    assert!(made.contains("double sub_1100(double xmm0)"), "{made}");
 }
 
 #[test]
@@ -1423,11 +1491,23 @@ fn a_block_copied_through_xmm0_is_no_float_result() {
         h,
         profile::before_float_result_calls(),
     );
-    let after = decompile_callee("elf", copy, &then_a_call(&[]), h, profile::current());
+    let after = decompile_callee(
+        "elf",
+        copy,
+        &then_a_call(&[]),
+        h,
+        profile::before_outputs_025(),
+    );
     let text = after.decompilation.text();
     assert!(text.contains("void sub_1100("), "{text}");
     assert_eq!(text, before.decompilation.text());
     assert_eq!(after.decompilation.status, before.decompilation.status);
+    // The body says that it returns its first argument, as `memcpy` does.
+    let made = decompile_callee("elf", copy, &then_a_call(&[]), h, profile::current());
+    let text = made.decompilation.text();
+    assert!(text.contains("uint64_t sub_1100("), "{text}");
+    assert!(text.contains("\n    return rdi;\n"), "{text}");
+    assert_eq!(made.decompilation.status, before.decompilation.status);
     // movsd xmm0, [rdi]; addsd xmm0, [rsi]; movsd [rdi], xmm0; mov rax,
     // rdi; ret: a `double` the function stores and may return as well.
     // The result stays.
@@ -2003,6 +2083,8 @@ fn the_answer_without_float_calls_is_the_rest_of_the_answer() {
             let view = UnreadView {
                 float_calls: false,
                 second_calls: true,
+                entries: true,
+                body: true,
             };
             let full = index.unread_result(entry);
             let plain = index.unread_result_without_float_calls(entry);
@@ -2072,7 +2154,250 @@ fn al_at_a_reached_call_is_recorded() {
             .decompilation
             .text()
     };
-    let text = run(profile::current());
+    let text = run(profile::before_outputs_025());
     assert_eq!(text, run(profile::before_float_result_calls()));
     assert!(text.contains("void sub_1100() {\n}"), "{text}");
+}
+
+/// Whether the body of `units`, blocks of x86-64 code with the indexes of
+/// their successors, makes a value for a return.
+fn makes_a_result(units: &[(&[&[u8]], &[usize])]) -> bool {
+    let graph = crate::decompile::system_float_values_tests::graph("elf", "x86_64", 0x1100, units);
+    let selected = profile::for_graph(profile::current(), &graph);
+    let ir = crate::ir::lift_function_for_schema(&graph, selected.ir_schema);
+    written::makes_a_result(&ir)
+}
+
+/// A compiler writes no register for nothing: a write of RAX or XMM0 that
+/// only a return reads says that the function has a result.
+#[test]
+fn a_value_only_a_return_reads_is_a_result() {
+    let straight = |instructions: &[&[u8]]| makes_a_result(&[(instructions, &[])]);
+    // add edi, esi; seto al; mov [rdx], edi; ret: the source is
+    // `return __builtin_add_overflow(a, b, p);`.
+    assert!(straight(&[
+        &[0x01, 0xf7],
+        &[0x0f, 0x90, 0xc0],
+        &[0x89, 0x3a],
+        RET
+    ]));
+    // mov eax, 7; add rsp, 8; ret, mov eax, [rdi]; ret and mov rax, rbx;
+    // pop rbx; ret.
+    assert!(straight(&[
+        &[0xb8, 7, 0, 0, 0],
+        &[0x48, 0x83, 0xc4, 8],
+        RET
+    ]));
+    assert!(straight(&[&[0x8b, 0x07], RET]));
+    assert!(straight(&[&[0x48, 0x89, 0xd8], &[0x5b], RET]));
+    // xor eax, eax; ret, and with the high half: xor edx, edx.
+    assert!(straight(&[XOR_EAX, RET]));
+    assert!(straight(&[XOR_EAX, XOR_EDX, RET]));
+    // mulsd xmm0, xmm0; ret.
+    assert!(straight(SQUARE));
+
+    // mov eax, [rdi]; mov [rsi], eax; ret: the source of a store.
+    assert!(!straight(&[&[0x8b, 0x07], &[0x89, 0x06], RET]));
+    // mov eax, [rdi]; sub eax, [rsi]; setz [rsi]; ret: the difference is
+    // left over from a comparison.
+    assert!(!straight(&[
+        &[0x8b, 0x07],
+        &[0x2b, 0x06],
+        &[0x0f, 0x94, 0x06],
+        RET
+    ]));
+    // push rax; call h; pop rax; ret: Clang's way to align the stack.
+    assert!(!straight(&[&[0x50], &[0xe8, 0x7a, 0, 0, 0], &[0x58], RET]));
+    // mov eax, 1; call h; ret: AL may be the count of a variadic call.
+    assert!(!straight(&[
+        &[0xb8, 1, 0, 0, 0],
+        &[0xe8, 0x76, 0, 0, 0],
+        RET
+    ]));
+    // mov eax, edi; cdq; idiv esi; mov [rcx], edx; ret: the quotient comes
+    // with the remainder the function stores.
+    assert!(!straight(&[
+        &[0x89, 0xf8],
+        &[0x99],
+        &[0xf7, 0xfe],
+        &[0x89, 0x11],
+        RET
+    ]));
+    // lock xadd [rdi], eax; ret: the instruction stores as well.
+    assert!(!straight(&[&[0xf0, 0x0f, 0xc1, 0x07], RET]));
+    // in al, dx; ret: a port is read for its effect.
+    assert!(!straight(&[&[0xec], RET]));
+    // movups xmm0, [rsi]; movups [rdi], xmm0; ret, and the load alone: a
+    // block of memory.
+    assert!(!straight(&[&[0x0f, 0x10, 0x06], &[0x0f, 0x11, 0x07], RET]));
+    assert!(!straight(&[&[0x0f, 0x10, 0x06], RET]));
+    // The kernel's functions clear the general-purpose registers they used:
+    // xor eax, eax; xor edx, edx; xor ecx, ecx; ret, in any order. Without
+    // RAX in the run the value stands before it.
+    const XOR_ECX: &[u8] = &[0x31, 0xc9];
+    assert!(!straight(&[XOR_EAX, XOR_EDX, XOR_ECX, RET]));
+    assert!(!straight(&[XOR_ECX, XOR_EDX, XOR_EAX, RET]));
+    assert!(straight(&[&[0xb0, 1], XOR_EDX, XOR_ECX, RET]));
+    assert!(!straight(&cleared_function()));
+
+    // mov eax, 1; test edi, edi; jz +5; call h; ret: the call may read AL.
+    let default = |first: &'static [u8], other: &'static [u8]| {
+        let jump: [u8; 2] = [0x74, other.len() as u8];
+        makes_a_result(&[
+            (&[first, &[0x85, 0xff], &jump], &[2, 1]),
+            (&[other], &[2]),
+            (&[RET], &[]),
+        ])
+    };
+    // A pointer or an error number is no count, and XMM0 is an argument.
+    let h: &[u8] = &[0xe8, 0x70, 0, 0, 0];
+    assert!(!default(&[0xb8, 1, 0, 0, 0], h));
+    assert!(!default(XOR_EAX, h));
+    assert!(default(&[0xb8, 0xff, 0xff, 0xff, 0xff], h));
+    assert!(default(&[0x48, 0x8b, 0x06], h));
+    assert!(!default(&[0x48, 0x89, 0xf0], h));
+    assert!(!default(SQUARE[0], h));
+    // call rax reads the value.
+    assert!(!default(&[0x48, 0x8b, 0x06], &[0xff, 0xd0]));
+    // The same with mov eax, [rsi]; mov [rdx], eax instead of the call: a
+    // default value.
+    assert!(default(&[0xb8, 1, 0, 0, 0], &[0x8b, 0x06, 0x89, 0x02]));
+    // mov rax, rsi; test edi, edi; jz +3; mov rax, [rdx]; mov [rdx], rax;
+    // ret: a copy the register allocator left behind on one path. A copy
+    // that every path returns counts.
+    assert!(!default(
+        &[0x48, 0x89, 0xf0],
+        &[0x48, 0x8b, 0x02, 0x48, 0x89, 0x02]
+    ));
+    assert!(default(&[0x48, 0x89, 0xf0], &[0x89, 0x3a]));
+}
+
+/// The search from the returns finds what trying every instruction finds, in
+/// 4,000 functions of up to six blocks put together at random.
+#[test]
+fn the_search_from_the_returns_misses_no_result() {
+    const POOL: &[&[u8]] = &[
+        &[0x89, 0xf8],             // mov eax, edi
+        &[0x8b, 0x07],             // mov eax, [rdi]
+        &[0xb8, 0xff, 0, 0, 0],    // mov eax, 255
+        XOR_EAX,                   // xor eax, eax
+        &[0x31, 0xc9],             // xor ecx, ecx
+        &[0x83, 0xc0, 1],          // add eax, 1
+        &[0x0f, 0x94, 0xc0],       // setz al
+        &[0x0f, 0x44, 0xc6],       // cmovz eax, esi
+        &[0x99],                   // cdq
+        &[0xf7, 0xfe],             // idiv esi
+        &[0x89, 0x06],             // mov [rsi], eax
+        &[0x8b, 0x0c, 0x87],       // mov ecx, [rdi+rax*4]
+        &[0x39, 0xf7],             // cmp edi, esi
+        &[0x5b],                   // pop rbx
+        &[0x89, 0xd9],             // mov ecx, ebx
+        PXOR_XMM0,                 // pxor xmm0, xmm0
+        &[0xf3, 0x0f, 0x10, 0x07], // movss xmm0, [rdi]
+        &[0xf3, 0x0f, 0x58, 0xc1], // addss xmm0, xmm1
+        &[0x0f, 0x11, 0x06],       // movups [rsi], xmm0
+        &[0xf3, 0xaa],             // rep stosb
+        &[0xe8, 0, 1, 0, 0],       // call
+        &[0xff, 0xd1],             // call rcx
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % limit as u64) as usize
+    };
+    let mut found = [0; 2];
+    for _ in 0..4_000 {
+        let count = 1 + below(6);
+        let mut blocks: Vec<(Vec<Vec<u8>>, Vec<usize>)> = Vec::new();
+        for index in 0..count {
+            let mut code: Vec<Vec<u8>> = (0..below(5))
+                .map(|_| POOL[below(POOL.len())].to_vec())
+                .collect();
+            let next = index + 1;
+            let successors = match below(5) {
+                // jz: the target and what follows.
+                0 | 1 if next < count => {
+                    code.push(vec![0x0f, 0x84, 0, 0, 0, 0]);
+                    vec![below(count), next]
+                }
+                2 if next < count => vec![next],
+                3 => {
+                    code.push(vec![0xe9, 0, 0, 0, 0]);
+                    vec![below(count)]
+                }
+                _ => {
+                    code.push(RET.to_vec());
+                    Vec::new()
+                }
+            };
+            blocks.push((code, successors));
+        }
+        // A block of the graph holds an instruction.
+        for (code, _) in &mut blocks {
+            if code.is_empty() {
+                code.push(vec![0x90]);
+            }
+        }
+        let size = |code: &[Vec<u8>]| code.iter().map(Vec::len).sum::<usize>();
+        let starts: Vec<usize> = (0..count)
+            .map(|at| blocks[..at].iter().map(|(code, _)| size(code)).sum())
+            .collect();
+        for at in 0..count {
+            let end = starts[at] + size(&blocks[at].0);
+            let (code, successors) = &mut blocks[at];
+            let last = code.last_mut().unwrap();
+            if last[..] == [0x0f, 0x84, 0, 0, 0, 0] || last[..] == [0xe9, 0, 0, 0, 0] {
+                let distance = starts[successors[0]] as i32 - end as i32;
+                let field = last.len() - 4;
+                last[field..].copy_from_slice(&distance.to_le_bytes());
+            }
+        }
+        let code: Vec<Vec<&[u8]>> = blocks
+            .iter()
+            .map(|(code, _)| code.iter().map(Vec::as_slice).collect())
+            .collect();
+        let units: Vec<(&[&[u8]], &[usize])> = code
+            .iter()
+            .zip(&blocks)
+            .map(|(code, (_, successors))| (code.as_slice(), successors.as_slice()))
+            .collect();
+        let graph =
+            crate::decompile::system_float_values_tests::graph("elf", "x86_64", 0x1100, &units);
+        let selected = profile::for_graph(profile::current(), &graph);
+        let ir = crate::ir::lift_function_for_schema(&graph, selected.ir_schema);
+        let tried = written::makes_a_result_tried(&ir);
+        assert_eq!(written::makes_a_result(&ir), tried, "{units:02x?}");
+        found[usize::from(tried)] += 1;
+    }
+    // Both answers are common.
+    assert!(found.iter().all(|&count| count > 500), "{found:?}");
+}
+
+#[test]
+fn a_result_every_caller_drops_is_shown_where_the_body_makes_it() {
+    // call f; xor eax, eax; pxor xmm0, xmm0; pxor xmm1, xmm1; ret.
+    let dropped = [XOR_EAX, PXOR_XMM0, PXOR_XMM1, RET].concat();
+    let add: &[&[u8]] = &[&[0x01, 0xf7], &[0x0f, 0x90, 0xc0], &[0x89, 0x3a], RET];
+    let before = decompile_callee("elf", add, &dropped, &[], profile::before_outputs_025());
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    assert!(!old.contains("    return"), "{old}");
+    let after = decompile_callee("elf", add, &dropped, &[], profile::current());
+    let text = after.decompilation.text();
+    assert!(!text.contains("void sub_1100("), "{text}");
+    assert!(text.contains("return "), "{text}");
+    assert!(!text.contains("overwrites the result registers"), "{text}");
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+
+    // mov eax, [rdi]; mov [rsi], eax; ret: nothing in the body speaks for
+    // a result, so the callers decide as before.
+    let copy: &[&[u8]] = &[&[0x8b, 0x07], &[0x89, 0x06], RET];
+    let before = decompile_callee("elf", copy, &dropped, &[], profile::before_outputs_025());
+    let after = decompile_callee("elf", copy, &dropped, &[], profile::current());
+    let text = after.decompilation.text();
+    assert!(text.contains("void sub_1100("), "{text}");
+    assert!(text.contains("overwrites the result registers"), "{text}");
+    assert_eq!(text, before.decompilation.text());
 }

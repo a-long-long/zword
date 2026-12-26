@@ -53,6 +53,10 @@ pub struct InstructionWindow {
     pub architecture: String,
     pub requested_count: usize,
     pub decode_start: &'static str,
+    /// What the rows' `file_offset` counts in, when it is not the binary
+    /// itself: the rows are then bytes zword derived from the binary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset_base: Option<&'static str>,
     pub instructions: Vec<Instruction>,
     /// Only returned when the next instruction decoded in the same bounded
     /// mapping. It does not certify coverage beyond that instruction.
@@ -229,6 +233,7 @@ pub fn decode_window(
         architecture: image.info.architecture.clone(),
         requested_count: count,
         decode_start: "caller_supplied_address",
+        file_offset_base: image.file_offset_base(),
         instructions: Vec::new(),
         next_address: None,
         reason: None,
@@ -322,8 +327,7 @@ pub fn decode_window(
         Err(error) => return Ok(window.stop(Failed, ReadFailed, format!("{error:#}"))),
     };
     window.instructions.reserve(count);
-    let mut decoder = InstructionDecoder::new(isa, &mapped.bytes, address)
-        .with_x1_decoder(crate::aarch64::X1Decoder::for_image(image));
+    let mut decoder = InstructionDecoder::for_listing(image, isa, &mapped.bytes, address);
     let mut formatter = None;
     // The register and page of an `adrp` in the row just pushed.
     let mut pair: Option<(u32, u64)> = None;
@@ -1174,5 +1178,155 @@ mod tests {
         // The decoder's own PC-relative operand agrees for every row but
         // adrp, whose operand is relative to the page.
         assert_eq!(rows[5]["instruction"], "bl $-0x14");
+    }
+
+    /// A 32-bit ARM ELF whose `.text` holds `code` at `ENTRY`, all in the
+    /// mode a mapping symbol names.
+    fn arm32_elf(mapping: &str, code: &[u8]) -> Image {
+        let names = b"\0.text\0.symtab\0.strtab\0";
+        let strings = [b"\0", mapping.as_bytes(), b"\0"].concat();
+        let word = |bytes: &mut Vec<u8>, words: &[u32]| {
+            bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        };
+        let mut symbols = vec![0; 16];
+        word(&mut symbols, &[1, ENTRY as u32, 0, 1 << 16]);
+        let mut bytes = vec![0; OFFSET];
+        bytes.extend(code);
+        let place = |bytes: &mut Vec<u8>, data: &[u8]| {
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes.extend(data);
+            (bytes.len() - data.len()) as u32
+        };
+        let symtab = place(&mut bytes, &symbols);
+        let strtab = place(&mut bytes, &strings);
+        let shstrtab = place(&mut bytes, names);
+        let (offset, size) = (OFFSET as u32, code.len() as u32);
+        let mut headers = Vec::new();
+        word(&mut headers, &[0; 10]);
+        for row in [
+            [1, 1, 6, ENTRY as u32, offset, size, 0, 0, 4, 0],
+            [7, 2, 0, 0, symtab, 32, 3, 2, 4, 16],
+            [15, 3, 0, 0, strtab, strings.len() as u32, 0, 0, 1, 0],
+            [1, 3, 0, 0, shstrtab, names.len() as u32, 0, 0, 1, 0],
+        ] {
+            word(&mut headers, &row);
+        }
+        let sections = place(&mut bytes, &headers);
+        let mut header = b"\x7fELF\x01\x01\x01".to_vec();
+        header.resize(16, 0);
+        let entry = ENTRY as u32 | u32::from(mapping == "$t");
+        word(
+            &mut header,
+            &[2 | 40 << 16, 1, entry, 52, sections, 0x0500_0000],
+        );
+        word(&mut header, &[52 | 32 << 16, 1 | 40 << 16, 5 | 4 << 16]);
+        word(
+            &mut header,
+            &[1, offset, ENTRY as u32, ENTRY as u32, size, size, 5, 0x1000],
+        );
+        bytes[..header.len()].copy_from_slice(&header);
+        Image::open_snapshot_bytes(Path::new("arm.elf"), Arc::from(bytes)).unwrap()
+    }
+
+    /// The window reads an ARM32 instruction exactly where the analysis of
+    /// the image does, and prints the same text. Before, it left out the A32
+    /// media, coprocessor and system instructions and the `nop` hint.
+    #[test]
+    fn the_window_reads_the_arm32_instructions_the_analysis_reads() {
+        let mut a32 = vec![
+            0xe6ef_0071_u32,
+            0xe6ff_0071,
+            0xe6af_0071,
+            0xe6e2_0071,
+            0xe6ef_0471,
+            0xe1a0_0061,
+            0xe1a0_0021,
+            0xe12f_ff1e,
+            0xe320_f000,
+            0xef00_0000,
+            // The frame push, the frame returns and one under a condition.
+            0xe92d_d800,
+            0xe89d_a800,
+            0xe91b_a800,
+            0x189d_a800,
+            0x191b_a800,
+        ];
+        // Bits 27 to 20 and 7 to 4 name an A32 instruction, with a few
+        // register fields; the condition 15 is a table of its own.
+        for form in 0..0x1000_u32 {
+            let bits = (form >> 4) << 20 | (form & 15) << 4;
+            for fields in [
+                0xe001_2003,
+                0xe00f_1f02,
+                0xe000_f00e,
+                0x100d_0000,
+                0xf00f_f00f,
+            ] {
+                a32.push(bits | fields);
+            }
+        }
+        let mut t32 = Vec::new();
+        for first in 0xe800..=0xffff_u32 {
+            for second in [0x0203_u32, 0xf081, 0x1f13, 0x8a50] {
+                t32.push(first << 16 | second);
+            }
+        }
+        let t16 = (0..0xe800_u32).step_by(3).filter(|half| {
+            // IT makes the instructions behind it conditional.
+            half >> 8 != 0xbf || half & 15 == 0
+        });
+        let mut read = [0; 3];
+        for (at, (mapping, words, slot)) in [
+            ("$a", a32, 8_usize),
+            ("$t", t32, 8),
+            ("$t", t16.collect(), 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut code = Vec::new();
+            for &word in &words {
+                match (mapping, slot) {
+                    ("$a", _) => code.extend([word, 0xe12f_ff1e].map(u32::to_le_bytes).concat()),
+                    (_, 8) => code.extend(
+                        [(word >> 16) as u16, word as u16, 0x4770, 0xbf00]
+                            .map(u16::to_le_bytes)
+                            .concat(),
+                    ),
+                    _ => code.extend([word as u16, 0x4770].map(u16::to_le_bytes).concat()),
+                }
+            }
+            let image = arm32_elf(mapping, &code);
+            for (index, word) in words.iter().enumerate() {
+                let address = ENTRY + (index * slot) as u64;
+                let window = instructions_at(&image, address, 1).unwrap();
+                let limits = crate::analysis::Limits {
+                    max_instructions: 1,
+                    max_blocks: 4,
+                };
+                let graph = crate::analysis::analyze_function(&image, address, limits).unwrap();
+                let record = &graph.blocks[0].instructions[0];
+                let accepted = !matches!(record.flow.as_str(), "invalid" | "opaque");
+                assert_eq!(
+                    window.instructions.len(),
+                    usize::from(accepted),
+                    "{mapping} {word:08x} {} {:?}",
+                    record.flow.as_str(),
+                    window.reason
+                );
+                if let Some(row) = window.instructions.first() {
+                    assert_eq!(
+                        row.instruction,
+                        record.text.as_str(),
+                        "{mapping} {word:08x}"
+                    );
+                    read[at] += 1;
+                }
+            }
+        }
+        assert!(
+            read[0] > 9_000 && read[1] > 9_000 && read[2] > 15_000,
+            "{read:?}"
+        );
     }
 }

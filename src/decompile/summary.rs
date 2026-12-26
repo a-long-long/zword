@@ -9,7 +9,9 @@
 //! only registers the body mentions are listed.
 //! All of it is inference from one body: a parameter the function never
 //! reads is not seen, and a register saved to the stack and restored is
-//! not proven preserved until stack slots are tracked.
+//! not proven preserved until stack slots are tracked. A register the
+//! function only hands on to a call that may not take it is no parameter;
+//! it is listed apart ([`handed_on`]) for the header.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +21,12 @@ use crate::ssa::Variable;
 use super::calls::{
     CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
 };
-use super::confidence::Confidence;
+use super::confidence::{Confidence, UncertainParameter, UncertainReason};
 use super::emit::{printed_operands, terminator_operands};
-use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
+use super::float_arguments::{self, FloatArguments, Order};
+use super::hir::{
+    ArgLoc, CallSite, Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId,
+};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
 /// Most stack parameters one summary lists.
@@ -45,6 +50,13 @@ pub struct Param {
     /// `Medium` for a known argument location the body uses. `Low` for
     /// gaps and for incoming stack words with no established convention.
     pub confidence: Confidence,
+}
+
+/// An argument register nothing proves the function to take.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UncertainParam {
+    pub param: Param,
+    pub reason: UncertainReason,
 }
 
 /// Whether returns leave a value of the function's own making in the
@@ -75,6 +87,15 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convention: Option<CallConvention>,
     pub params: Vec<Param>,
+    /// Registers the header declares beside `params`, marked, because the
+    /// text names them ([`handed_on`]). No caller is told of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertain: Vec<UncertainParam>,
+    /// The registers the function reads although its convention passes
+    /// nothing in them (`entry_registers`). The header declares them behind
+    /// the parameters, and they count as none of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<Param>,
     pub returns: Returns,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_register: Option<String>,
@@ -96,32 +117,124 @@ pub struct FunctionSummary {
 
 impl FunctionSummary {
     /// Whether the listed parameters include both a general-purpose
-    /// register and a floating-point register of the System V AMD64 or
-    /// AAPCS64 conventions. The body shows each class in its own order but
-    /// not how the two orders interleave, so a flat parameter list states
-    /// an order between them the body does not establish.
+    /// register and a floating-point register of a convention that numbers
+    /// each class by itself, such as System V AMD64 and AAPCS64. The body
+    /// shows each class in its own order but not how the two orders
+    /// interleave, so a flat parameter list states an order between them the
+    /// body does not establish (`float_arguments::Order`).
     pub(crate) fn mixed_parameter_classes(&self) -> bool {
-        let Some(float) = self
-            .convention
-            .and_then(super::xmm_results::FloatConvention::of)
-            .filter(|float| *float != super::xmm_results::FloatConvention::MicrosoftX64)
-        else {
-            return false;
-        };
-        let mut integer = false;
-        let mut floating = false;
-        for param in &self.params {
-            if matches!(param.place, ParamPlace::Stack { .. }) {
-                continue;
-            }
-            if float.argument_registers().contains(&param.name.as_str()) {
-                floating = true;
-            } else {
-                integer = true;
-            }
-        }
-        integer && floating
+        self.convention.is_some_and(|convention| {
+            FloatArguments::of(convention).is_some_and(|floats| {
+                floats.order_is_open(&self.params, argument_registers(convention))
+            })
+        })
     }
+
+    /// The parameters of the header in its order: each of `params` with its
+    /// index, and those that are uncertain, without one, behind the
+    /// general-purpose registers. A floating-point one stands among those of
+    /// its class in the order of the registers, and behind the others where
+    /// `params` has none.
+    pub(crate) fn header_params(&self) -> Vec<(Option<usize>, &Param)> {
+        let mut params: Vec<_> = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| (Some(index), param))
+            .collect();
+        let mut at = usize::from(self.has_result_address()) + self.listed_registers();
+        let floats = self.convention.map_or(&[][..], class_registers);
+        let position = |param: &Param| floats.iter().position(|root| *root == param.name);
+        let uncertain = self.uncertain.iter().map(|uncertain| &uncertain.param);
+        let (float, core): (Vec<_>, Vec<_>) =
+            uncertain.partition(|&param| position(param).is_some());
+        params.splice(at..at, core.iter().map(|&param| (None, param)));
+        at += core.len();
+        for param in float {
+            let own = position(param);
+            let behind = params.iter().position(|(_, other)| position(other) > own);
+            let last = || {
+                params
+                    .iter()
+                    .rposition(|(_, other)| position(other).is_some())
+            };
+            let place = behind.or_else(|| last().map(|last| last + 1)).unwrap_or(at);
+            params.insert(place, (None, param));
+        }
+        params
+    }
+
+    /// Whether `params` starts with the address of the result AArch64 code
+    /// gets in X8, which passes no argument (`result_addresses`).
+    fn has_result_address(&self) -> bool {
+        self.convention == Some(CallConvention::Aapcs64)
+            && self
+                .params
+                .first()
+                .is_some_and(|param| param.name == super::result_addresses::REGISTER)
+    }
+
+    /// How many of `params`, from the first argument, are at the positions of the
+    /// convention's general-purpose argument registers. Under Microsoft x64
+    /// a floating-point register takes one of them.
+    fn listed_registers(&self) -> usize {
+        let Some(convention) = self.convention else {
+            return 0;
+        };
+        let registers = argument_registers(convention);
+        self.params
+            .iter()
+            .skip(usize::from(self.has_result_address()))
+            .take_while(|param| {
+                matches!(param.place, ParamPlace::Register(_))
+                    && (convention == CallConvention::MicrosoftX64
+                        || registers.contains(&param.name.as_str()))
+            })
+            .count()
+    }
+
+    /// Whether the header declares the register `var`.
+    pub(crate) fn declares(&self, var: VarId) -> bool {
+        let place = ParamPlace::Register(var);
+        self.params.iter().any(|param| param.place == place)
+            || self
+                .uncertain
+                .iter()
+                .any(|uncertain| uncertain.param.place == place)
+    }
+
+    /// What the answer says of the uncertain parameters.
+    pub(crate) fn uncertain_parameters(&self) -> Vec<UncertainParameter> {
+        self.uncertain
+            .iter()
+            .map(|uncertain| UncertainParameter {
+                register: uncertain.param.name.clone(),
+                reason: uncertain.reason,
+            })
+            .collect()
+    }
+
+    /// Put the parameters in the order of `declared`, the registers a
+    /// declaration of the function names. Nothing moves, and the answer is
+    /// `false`, where these are not the registers listed or
+    /// more may be.
+    pub(super) fn order_parameters(&mut self, declared: &[&str]) -> bool {
+        let position = |param: &Param| declared.iter().position(|root| *root == param.name);
+        if !self.uncertain.is_empty()
+            || self.params.len() != declared.len()
+            || !self.params.iter().all(|param| position(param).is_some())
+        {
+            return false;
+        }
+        self.params.sort_by_key(position);
+        true
+    }
+}
+
+/// The floating-point argument registers of a convention that numbers them apart
+/// from the general-purpose ones, where the text shows them as arguments.
+fn class_registers(convention: CallConvention) -> &'static [&'static str] {
+    super::arm_vectors::registers(convention).unwrap_or(&[])
 }
 
 fn register(function: &Function, root: &str) -> Option<VarId> {
@@ -149,7 +262,15 @@ fn read_register_root(value: &crate::ir::Value) -> Option<&str> {
 /// Such a read does not make the register an argument; the old value of an
 /// argument register a function never takes an argument from is its
 /// caller's scratch.
-fn lane_preserving_use(function: &Function, reading: ValueId, op: &Op, root: &str) -> bool {
+/// `merged` says that every AArch64 operation that only merges into `root` is
+/// one, as the text has it (`emit_text::merged_register`).
+fn lane_preserving_use(
+    function: &Function,
+    reading: ValueId,
+    op: &Op,
+    root: &str,
+    merged: bool,
+) -> bool {
     let Op::Intrinsic { name, args } = op else {
         return false;
     };
@@ -168,6 +289,9 @@ fn lane_preserving_use(function: &Function, reading: ValueId, op: &Op, root: &st
     };
     if !matches!(&var.variable, Variable::Register { root: name } if name == root) {
         return false;
+    }
+    if merged && super::emit_text::merged_register(effect) == Some(root) {
+        return true;
     }
     match effect.as_ref() {
         crate::ir::Effect::X86Float {
@@ -214,8 +338,13 @@ fn lane_preserving_use(function: &Function, reading: ValueId, op: &Op, root: &st
 
 /// Whether every use of `live` is a lane-preserving conversion of `root`
 /// and none is a terminator's value. [`live`] is the value of the
-/// register's entry.
-pub(crate) fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
+/// register's entry, `merged` as in [`lane_preserving_use`].
+pub(crate) fn only_lane_preserved(
+    function: &Function,
+    live: ValueId,
+    root: &str,
+    merged: bool,
+) -> bool {
     let mut seen = false;
     let mut lane = true;
     for block in &function.blocks {
@@ -232,7 +361,7 @@ pub(crate) fn only_lane_preserved(function: &Function, live: ValueId, root: &str
         value.op.for_each_operand(|operand| {
             if operand == live {
                 seen = true;
-                if !lane_preserving_use(function, live, &value.op, root) {
+                if !lane_preserving_use(function, live, &value.op, root, merged) {
                     lane = false;
                 }
             }
@@ -254,7 +383,19 @@ pub(crate) fn only_lane_preserved(function: &Function, live: ValueId, root: &str
 /// `call_boundaries` (the call-boundaries layer): a call's `Low` argument
 /// that is the function's own untouched entry value of the same register
 /// (a position the callee does not read, shown before a stack argument) is
-/// no read of that register by the function.
+/// no read of that register by the function. Nor is one a call may only hand
+/// on (`calls::RecoveredCall::marked`), in any layer: the text says that the
+/// callee may not take it, and nothing else reads it. An argument that is
+/// settled does, also where it is the same value, and so does a floating-point
+/// one that the function put back for the call: `vmov d8, d0; bl g; vmov d0,
+/// d8; b h` keeps its own parameter for `h`, whether or not `h` reads it. In a
+/// 32-bit x86 call a word that may be a leftover is no read either
+/// (`calls::i386::only_a_leftover`).
+///
+/// A push that only makes room on the stack (`made_room`) reads its
+/// register where the text shows what a pop loaded from the slot, or cannot
+/// say whether a call takes the slot as an argument. Elsewhere the text
+/// leaves the push out.
 pub(super) fn real_uses(
     function: &Function,
     calls: &CallTable,
@@ -269,14 +410,47 @@ pub(super) fn real_uses(
             work.push(id);
         }
     };
+    // Take the arguments `call` may only hand on out of its operands, in the
+    // call-boundaries layer and in a call that marks them. Under the 0.2.5
+    // outputs the value stays where another argument passes it: in
+    // `f(fn, b)`, the call `fn(b)` has B in the first argument register, and
+    // the second one still holds it.
+    let drop_passed =
+        |site: &CallSite, call: &super::calls::RecoveredCall, operands: &mut Vec<ValueId>| {
+            let passed = |arg: &&super::calls::RecoveredArg| {
+                only_passed(function, call_boundaries, (site, call), arg)
+            };
+            for arg in call.args.iter().filter(passed) {
+                if !calls.counts_each_argument {
+                    operands.retain(|&operand| operand != arg.value);
+                } else if let Some(at) = operands.iter().position(|&operand| operand == arg.value) {
+                    operands.remove(at);
+                }
+            }
+        };
     let mut operands = Vec::new();
+    if function.device_memory {
+        function.mark_device_roots(&mut used, &mut work);
+    }
+    let slots_unplaced = calls.calls.iter().any(|call| call.unplaced_sysv_slots != 0);
+    let mut unread: Vec<&super::made_room::MadeRoom> = if slots_unplaced {
+        Vec::new()
+    } else {
+        function.made_room.iter().collect()
+    };
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
-            if function.is_root(id) {
+            if function.is_root(id) && !unread.iter().any(|room| room.store == id) {
                 mark(id, &mut used, &mut work);
             }
         }
         terminator_operands(function, calls, index as u32, &mut operands);
+        if let Terminator::TailCall { site, .. } = &block.term
+            && let Some(call) = calls.of_block(index as u32)
+            && call.marked
+        {
+            drop_passed(site, call, &mut operands);
+        }
         for &operand in &operands {
             mark(operand, &mut used, &mut work);
         }
@@ -288,7 +462,20 @@ pub(super) fn real_uses(
             mark(*target, &mut used, &mut work);
         }
     }
-    while let Some(id) = work.pop() {
+    loop {
+        let Some(id) = work.pop() else {
+            unread.retain(|room| {
+                let read = room.read_by(|id| used[id as usize]);
+                if read {
+                    mark(room.store, &mut used, &mut work);
+                }
+                !read
+            });
+            if work.is_empty() {
+                break;
+            }
+            continue;
+        };
         match &function.value(id).op {
             Op::Phi { inputs, .. } => {
                 for &(_, input) in inputs.iter() {
@@ -300,18 +487,16 @@ pub(super) fn real_uses(
             }
             _ => {
                 printed_operands(function, calls, id, &mut operands);
-                if call_boundaries && let Some(call) = calls.of_value(id) {
-                    let passed = |arg: &super::calls::RecoveredArg| {
-                        arg.confidence == Confidence::Low
-                            && matches!((arg.place, &function.value(arg.value).op),
-                                (super::calls::ArgPlace::Register(var), Op::LiveIn(entry))
-                                    if var == *entry)
-                    };
+                // `only_a_leftover` below decides for a 32-bit x86 call.
+                if let Op::Call(site) = &function.value(id).op
+                    && let Some(call) = calls.of_value(id)
+                    && !matches!(call.convention, Some(CallConvention::I386(_)))
+                {
+                    drop_passed(site, call, &mut operands);
+                }
+                if let Some(call) = calls.of_value(id) {
                     operands.retain(|&operand| {
-                        call.args
-                            .iter()
-                            .filter(|arg| arg.value == operand)
-                            .all(|arg| !passed(arg))
+                        !super::calls::i386::only_a_leftover(function, id, call, operand)
                     });
                 }
                 for &operand in &operands {
@@ -321,6 +506,114 @@ pub(super) fn real_uses(
         }
     }
     used
+}
+
+/// Whether `call`, built at `site`, may only hand on `arg`: it is marked as one
+/// the callee may not take, and is the function's own entry value of its
+/// register. Under the 0.2.5 outputs a floating-point one that the function put
+/// there itself is more than that.
+fn only_passed(
+    function: &Function,
+    call_boundaries: bool,
+    (site, call): (&CallSite, &super::calls::RecoveredCall),
+    arg: &super::calls::RecoveredArg,
+) -> bool {
+    let super::calls::ArgPlace::Register(var) = arg.place else {
+        return false;
+    };
+    // The field stands for the 0.2.5 outputs.
+    let put_back = || {
+        let mut own = site.args.iter();
+        function.joined_lanes
+            && arg.float.is_some()
+            && own.any(|own| own.loc == ArgLoc::Register(var) && own.written)
+    };
+    (call_boundaries || call.marked)
+        && arg.confidence == Confidence::Low
+        && matches!(function.value(arg.value).op, Op::LiveIn(entry) if var == entry)
+        && !put_back()
+}
+
+/// The argument registers the text hands on to calls that may not take them
+/// and that are none of `summary`'s parameters ([`real_uses`]). The text
+/// names them, so the header declares them, marked as in the calls. Nothing
+/// says that the function takes them: `FunctionSummary::params`, which
+/// callers read, stays without them.
+///
+/// The registers before the last one keep its position, in each class. No more
+/// are listed than the convention has, and none that is a parameter already:
+/// those of a function that also takes stack arguments include every register,
+/// and may stand behind the floating-point ones.
+pub(crate) fn handed_on(
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    call_boundaries: bool,
+) -> Vec<UncertainParam> {
+    let Some(convention) = summary.convention else {
+        return Vec::new();
+    };
+    // The registers of each class, the first of them that `summary` may leave
+    // out, and bit N for the Nth.
+    let mut classes = [
+        (
+            argument_registers(convention),
+            summary.listed_registers(),
+            0u32,
+        ),
+        (class_registers(convention), 0, 0),
+    ];
+    let mut look = |site: &CallSite, call: &super::calls::RecoveredCall| {
+        for arg in call.displayed_arguments() {
+            if only_passed(function, call_boundaries, (site, call), arg)
+                && let super::calls::ArgPlace::Register(var) = arg.place
+            {
+                let name = function.var_name_ref(var);
+                for (registers, _, handed) in &mut classes {
+                    if let Some(at) = registers.iter().position(|root| *root == name) {
+                        *handed |= 1 << at;
+                    }
+                }
+            }
+        }
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::Call(site) = &value.op
+            && let Some(call) = calls.of_value(id as ValueId)
+        {
+            look(site, call);
+        }
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        if let Terminator::TailCall { site, .. } = &block.term
+            && let Some(call) = calls.of_block(index as u32)
+        {
+            look(site, call);
+        }
+    }
+    let listed = |name: &str| summary.params.iter().any(|param| param.name == name);
+    let mut found = Vec::new();
+    for (registers, first, handed) in classes {
+        let up_to = (u32::BITS - handed.leading_zeros()) as usize;
+        for (at, &name) in registers.iter().enumerate().take(up_to).skip(first) {
+            if listed(name) {
+                continue;
+            }
+            found.push(UncertainParam {
+                param: Param {
+                    place: ParamPlace::Register(register(function, name).unwrap_or(VarId::MAX)),
+                    name: name.to_owned(),
+                    confidence: Confidence::Low,
+                },
+                reason: if handed & (1 << at) != 0 {
+                    UncertainReason::HandedOn
+                } else {
+                    UncertainReason::Position
+                },
+            });
+        }
+    }
+    found
 }
 
 /// Semantic bit 114: the stack arguments of a 32-bit x86 (PE) or AAPCS32
@@ -490,30 +783,39 @@ fn stored_slots(accesses: &[(i64, i64, bool)], word: i64) -> u32 {
 
 /// Summarise a simplified function under the convention of its image.
 ///
-/// With `float_parameters` (semantic rows 74 and 83) the parameters the
-/// body reads from floating-point argument registers are listed too. Row
-/// 74's convention passes the argument of a position in one of two
-/// registers, but the System V AMD64 and AAPCS64 conventions of row 83
-/// number their floating-point registers by value class, not by argument
+/// With `floats` (semantic rows 74 and 83, and the 0.2.5 outputs) the
+/// parameters the body reads from floating-point argument registers are
+/// listed too. Row 74's convention passes the argument of a position in one
+/// of two registers, but the System V AMD64 and AAPCS64 conventions of row
+/// 83 number their floating-point registers by value class, not by argument
 /// position: for them the integer and floating-point registers the body
 /// reads are listed as two ordered classes, and no C parameter order is
 /// claimed between them. A floating-point position listed before a later
 /// one the body reads is its floating-point register with `Low`
 /// confidence, never the integer register of the same position.
-pub fn summarize(
+pub(super) fn summarize(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
-    float_parameters: bool,
+    floats: Option<FloatArguments>,
     printed_stack_reads: bool,
     call_boundaries: bool,
 ) -> FunctionSummary {
     let used = real_uses(function, calls, call_boundaries);
+    // The entry values of the function, which are few. One look at its
+    // values finds them all.
+    let entries: Vec<(VarId, usize)> = function
+        .values
+        .iter()
+        .enumerate()
+        .filter_map(|(id, value)| match value.op {
+            Op::LiveIn(var) => Some((var, id)),
+            _ => None,
+        })
+        .collect();
     let live_in = |var: VarId| {
-        function
-            .values
-            .iter()
-            .position(|value| matches!(value.op, Op::LiveIn(same) if same == var))
+        let entry = entries.iter().find(|(same, _)| *same == var);
+        entry.map(|&(_, value)| value)
     };
     let mut params = Vec::new();
     if let Some(convention) = convention {
@@ -543,32 +845,47 @@ pub fn summarize(
                 confidence,
             });
         };
-        let float = float_parameters
-            .then(|| super::xmm_results::FloatConvention::of(convention))
-            .flatten();
-        let float_var = |root: &str, skip_lane_only: bool| {
-            let var = register(function, root)?;
-            let live = live_in(var)?;
+        let skip_kept_lanes = floats.is_some_and(|floats| floats.skip_kept_lanes);
+        let skip_merged = floats.is_some_and(|floats| floats.skip_merged);
+        let float_var = |root: &str| {
+            let &(var, live) = entries
+                .iter()
+                .find(|(var, _)| function.var_is(*var, root))?;
             if !used[live]
-                || (skip_lane_only && only_lane_preserved(function, live as ValueId, root))
+                || (skip_kept_lanes
+                    && only_lane_preserved(function, live as ValueId, root, skip_merged))
             {
                 return None;
             }
             Some(var)
+        };
+        let push_float = |params: &mut Vec<Param>, root: &str, read: Option<VarId>| {
+            params.push(match read {
+                Some(var) => Param {
+                    place: ParamPlace::Register(var),
+                    name: function.var_name(var),
+                    confidence: Confidence::Medium,
+                },
+                None => Param {
+                    place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+                    name: root.to_owned(),
+                    confidence: Confidence::Low,
+                },
+            });
         };
         // Register positions already listed, by class: the Microsoft x64
         // branch lists one position at a time (its floating-point
         // parameters replace the integer ones), the class branch lists the
         // integer class first.
         let integer_listed;
-        if float == Some(super::xmm_results::FloatConvention::MicrosoftX64) {
-            // Microsoft x64 passes the argument at position N in the Nth
-            // integer register or in the Nth XMM register: one register per
-            // position, so the floating-point value replaces the integer
-            // one at its own position.
-            let float = float.expect("the Microsoft x64 branch");
+        if let Some(float) = floats.filter(|floats| floats.order == Order::Position) {
+            // Microsoft x64 and the 64-bit MIPS conventions pass the
+            // argument at position N in the Nth integer register or in the
+            // Nth floating-point register: one register per position, so the
+            // floating-point value replaces the integer one at its own
+            // position.
             let floats: Vec<Option<VarId>> = float
-                .argument_registers()
+                .registers
                 .iter()
                 .enumerate()
                 .map(|(index, root)| {
@@ -577,7 +894,7 @@ pub fn summarize(
                         .copied()
                         .flatten()
                         .is_some_and(|(_, used)| used);
-                    (!integer).then(|| float_var(root, false)).flatten()
+                    (!integer).then(|| float_var(root)).flatten()
                 })
                 .collect();
             let float_count = floats
@@ -597,52 +914,60 @@ pub fn summarize(
                 push_integer(&mut params, index);
             }
             integer_listed = count;
+        } else if let Some(float) = floats.filter(|floats| {
+            floats.order == Order::Leading
+                && floats
+                    .registers
+                    .iter()
+                    .any(|root| float_var(root).is_some())
+        }) {
+            // MIPS O32: floating-point parameters in registers come first,
+            // and use up the integer registers of their positions. One of
+            // those the body reads all the same is listed too, and the order
+            // is then open (`FloatArguments::order_is_open`).
+            let floats: Vec<Option<VarId>> =
+                float.registers.iter().map(|root| float_var(root)).collect();
+            let (listed, words) =
+                float_arguments::o32_places(std::array::from_fn(|index| floats[index].is_some()));
+            for (index, root) in float.registers.iter().enumerate() {
+                if listed[index] {
+                    push_float(&mut params, root, floats[index]);
+                }
+            }
+            let first = read
+                .iter()
+                .position(|entry| entry.is_some_and(|(_, used)| used))
+                .map_or(words, |first| first.min(words));
+            for index in first..integer_count {
+                push_integer(&mut params, index);
+            }
+            integer_listed = integer_count.max(words);
         } else {
             for index in 0..integer_count {
                 push_integer(&mut params, index);
             }
             integer_listed = integer_count;
-            if let Some(float) = float {
-                // System V AMD64 and AAPCS64 number their floating-point
-                // argument registers by value class: the integer and
-                // floating-point registers the body reads are two ordered
-                // classes, and the merge of the orders (the C parameter
-                // order) is not recoverable. Every read floating-point
+            if let Some(float) = floats {
+                // System V AMD64, AAPCS64, RISC-V and PowerPC number their
+                // floating-point argument registers by value class: the
+                // integer and floating-point registers the body reads are
+                // two ordered classes, and the merge of the orders (the C
+                // parameter order) is not recoverable, but for one case of
+                // the 64-bit PowerPC conventions. Every read floating-point
                 // position is listed, up to the last one; a gap before it is
                 // its floating-point register, never the integer register of
                 // the same position, which the body gives no reason to
                 // prefer. A register whose entry value only a scalar
                 // conversion's lane-preserving destination read uses is no
                 // floating-point input (`only_lane_preserved`).
-                let floats: Vec<Option<VarId>> = float
-                    .argument_registers()
-                    .iter()
-                    .map(|root| float_var(root, true))
-                    .collect();
+                let floats: Vec<Option<VarId>> =
+                    float.registers.iter().map(|root| float_var(root)).collect();
                 let float_count = floats
                     .iter()
                     .rposition(Option::is_some)
                     .map_or(0, |last| last + 1);
-                for (index, root) in float
-                    .argument_registers()
-                    .iter()
-                    .enumerate()
-                    .take(float_count)
-                {
-                    match floats[index] {
-                        Some(var) => params.push(Param {
-                            place: ParamPlace::Register(var),
-                            name: function.var_name(var),
-                            confidence: Confidence::Medium,
-                        }),
-                        None => params.push(Param {
-                            place: ParamPlace::Register(
-                                register(function, root).unwrap_or(VarId::MAX),
-                            ),
-                            name: (*root).to_owned(),
-                            confidence: Confidence::Low,
-                        }),
-                    }
+                for (index, root) in float.registers.iter().enumerate().take(float_count) {
+                    push_float(&mut params, root, floats[index]);
                 }
             }
         }
@@ -739,6 +1064,7 @@ pub fn summarize(
                     // its low half is.
                     if returned_value(function, var, value)
                         || super::emit::pair_returned(function, values).is_some()
+                        || super::emit::joined_with_leftover(function, values, false)
                     {
                         with_value += 1;
                     }
@@ -789,6 +1115,8 @@ pub fn summarize(
         name: None,
         convention,
         params,
+        uncertain: Vec::new(),
+        inputs: Vec::new(),
         returns,
         return_register,
         preserved: preserved

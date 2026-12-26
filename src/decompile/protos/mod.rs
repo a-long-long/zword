@@ -1273,7 +1273,17 @@ impl Prototype {
     /// by-value aggregate, `long double` or unsupported type makes the size
     /// unknown, or the prototype is variadic or unprototyped.
     pub fn stdcall_argument_bytes(self) -> Option<u32> {
-        if self.is_variadic() || self.is_unprototyped() {
+        if self.is_variadic() {
+            return None;
+        }
+        self.declared_argument_bytes()
+    }
+
+    /// The bytes the declared parameters take on an i386 stack, each rounded
+    /// up to 4: of a variadic prototype the ones in front of the `...`.
+    /// `None` as for [`Self::stdcall_argument_bytes`].
+    pub(crate) fn declared_argument_bytes(self) -> Option<u32> {
+        if self.is_unprototyped() {
             return None;
         }
         self.params().try_fold(0u32, |total, param| {

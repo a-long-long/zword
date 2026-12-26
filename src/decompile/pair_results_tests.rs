@@ -324,7 +324,8 @@ fn exported_forwarder_keeps_rdx_when_g_replaces_rax() {
     assert_eq!(
         callers.index.second_result(ENTRY),
         Some(SecondResult::Forwarded {
-            callers: vec![ENTRY + 0x20]
+            callers: vec![ENTRY + 0x20],
+            unsettled: false,
         })
     );
     let run = decompile(&graph, &callers);
@@ -397,7 +398,7 @@ fn a_private_forwarder_does_not_make_an_ignored_pair_a_result() {
         callers.exported = false;
         let old = run_with(&graph, profile::before_call_boundaries(), &callers);
         assert!(old.signature().starts_with("void "), "{}", old.text());
-        let run = decompile(&graph, &callers);
+        let run = run_with(&graph, profile::before_outputs_025(), &callers);
         assert_eq!(
             run.status(),
             DecompilationStatus::Complete,
@@ -405,6 +406,36 @@ fn a_private_forwarder_does_not_make_an_ignored_pair_a_result() {
             run.text()
         );
         assert_eq!(run.text(), old.text());
+        // The body makes the first half for the return alone, so the text
+        // shows it.
+        let made = decompile(&graph, &callers);
+        if replace_low_half {
+            // Every caller overwrites RAX, and none of them can hand RDX to
+            // code nobody knows: the second half is no result.
+            assert_eq!(made.status(), DecompilationStatus::Complete);
+            assert_eq!(made.pair_issues(), []);
+            assert!(
+                made.text().contains("return rdi + rdi * 2;\n"),
+                "{}",
+                made.text()
+            );
+            assert!(!made.text().contains("rsi"), "{}", made.text());
+            continue;
+        }
+        // Then the second is no longer hidden by a `void`: the last caller
+        // hands both on, and nobody knows who calls that one.
+        assert_eq!(made.text(), decompile(&graph, &NoCallees).text());
+        assert!(
+            made.text()
+                .contains("return rdi + rdi * 2; /* rdx = rsi ^ rdi"),
+            "{}",
+            made.text()
+        );
+        assert_eq!(made.status(), DecompilationStatus::Partial);
+        assert_eq!(
+            made.pair_issues(),
+            [(IssueKind::SecondResultInRdx, ENTRY + 10)]
+        );
     }
 }
 
@@ -817,8 +848,29 @@ fn an_x86_64_caller_that_reads_rdx_is_evidence() {
     let mut part = code.clone();
     part[6..10].copy_from_slice(&[0x0f, 0x9f, 0xc2, 0x90]);
     part[10..13].copy_from_slice(&[0x09, 0xd0, 0x90]);
+    // Profiles before bit 60 get no answer; from it on the answer says that
+    // the callers were not all settled.
     let index = CallerIndex::scan(vec![(0x1460, part)], &[], None, 0x1000);
-    assert_eq!(index.second_result(0x1470), None);
+    let answer = index.second_result(0x1470);
+    assert_eq!(
+        answer,
+        Some(SecondResult::Forwarded {
+            callers: Vec::new(),
+            unsettled: true,
+        })
+    );
+    let seen = |entries: bool| {
+        visible_second_result(
+            answer.clone().map(std::sync::Arc::new),
+            SecondResultView {
+                call_boundaries: true,
+                entries,
+                ..SecondResultView::default()
+            },
+        )
+    };
+    assert_eq!(seen(false), None);
+    assert_eq!(seen(true).as_deref(), answer.as_ref());
 }
 
 /// The image's names for a callee that is `strlen`.
@@ -960,10 +1012,9 @@ fn a_value_left_by_a_flag_test_changes_nothing() {
 
 /// A function that also leaves an unread value in a register that is only
 /// ever an argument hands on an argument list (the machine outliner's
-/// fragments), and one whose first register holds no value of its own has
-/// no result the second could be half of: neither is reported.
+/// fragments): that is not reported.
 #[test]
-fn an_argument_list_or_a_lone_second_register_changes_nothing() {
+fn an_argument_list_changes_nothing() {
     // mov x0, x3; mov x1, x2; mov w2, #16; ret.
     unchanged(&aapcs(&[
         0xaa03_03e0,
@@ -978,14 +1029,94 @@ fn an_argument_list_or_a_lone_second_register_changes_nothing() {
         0x5280_0202,
         0xd65f_03c0,
     ]));
-    // lsl x1, x1, #1; ret: X0 passes through.
-    unchanged(&aapcs(&[0xd37f_f821, 0xd65f_03c0]));
-    // adrp x1, 0; add x1, x1, #0x32a; ret (OUTLINED_FUNCTION_2): X0 is
-    // never named, so even a caller that reads X1 proves no pair.
-    unchanged_with(
-        &aapcs(&[0x9000_0001, 0x910c_a821, 0xd65f_03c0]),
-        &read_by_a_caller(),
+}
+
+/// `long long f(int low, int *high)`, with `*high` for the upper half, leaves its
+/// first argument where the lower half goes, and the text shows both values. Code
+/// that names the first register nowhere can also be a piece that a compiler moved
+/// out of its callers, so not even a caller that reads the second register proves a
+/// pair.
+#[test]
+fn an_argument_may_be_the_first_half() {
+    let arm = |words: &[u32]| {
+        let mut graph = aapcs(words);
+        graph.architecture = "arm".to_owned();
+        graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
+        graph
+    };
+    let powerpc = |words: &[u32]| {
+        let bytes: Vec<Vec<u8>> = words
+            .iter()
+            .map(|word| word.to_be_bytes().to_vec())
+            .collect();
+        graph("elf", "ppc", &bytes)
+    };
+    let shapes = [
+        // ldr x1, [x1]; ret
+        (aapcs(&[0xf940_0021, 0xd65f_03c0]), "x0", "x1", true),
+        // str x2, [x0]; ldr x1, [x1]; ret
+        (
+            aapcs(&[0xf900_0002, 0xf940_0021, 0xd65f_03c0]),
+            "x0",
+            "x1",
+            false,
+        ),
+        // ldr r1, [r1]; bx lr
+        (arm(&[0xe591_1000, 0xe12f_ff1e]), "arm_r0", "arm_r1", true),
+        // li r4, 0; blr
+        (
+            powerpc(&[0x3880_0000, 0x4e80_0020]),
+            "ppc32_r3",
+            "ppc32_r4",
+            true,
+        ),
+    ];
+    for (graph, first, second, unnamed) in shapes {
+        assert_eq!(
+            decompile_before(&graph, &NoCallees).status(),
+            DecompilationStatus::Complete
+        );
+        for run in [
+            decompile(&graph, &NoCallees),
+            decompile(&graph, &read_by_a_caller()),
+        ]
+        .into_iter()
+        .take(1 + usize::from(unnamed))
+        {
+            let text = run.text();
+            assert_eq!(run.status(), DecompilationStatus::Partial, "{text}");
+            assert!(text.contains(&format!("return {first};")), "{text}");
+            assert!(text.contains(&format!("/* {second} = ")), "{text}");
+            assert!(run.signature().contains(first), "{text}");
+            assert!(!text.contains("zw_pair"), "{text}");
+        }
+    }
+    // adrp x1, 0; add x1, x1, #0x32a; ret (OUTLINED_FUNCTION_2).
+    let piece = aapcs(&[0x9000_0001, 0x910c_a821, 0xd65f_03c0]);
+    let run = decompile(&piece, &read_by_a_caller());
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{}", run.text());
+}
+
+/// `__int128 f(long a) { return a; }` leaves the argument in X0 and writes its
+/// sign to X1: that is the upper half of a result, though X0 is as received.
+#[test]
+fn the_sign_of_an_argument_beside_it_may_be_a_second_half() {
+    // asr x1, x0, #63; ret.
+    let graph = aapcs(&[0x937f_fc01, 0xd65f_03c0]);
+    assert_eq!(
+        decompile_before(&graph, &NoCallees).status(),
+        DecompilationStatus::Complete
     );
+    let run = decompile(&graph, &NoCallees);
+    let text = run.text();
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{text}");
+    assert_eq!(
+        run.pair_issues(),
+        [(IssueKind::SecondResultInX1, ENTRY + 4)],
+        "{text}"
+    );
+    assert!(text.contains("return x0;"), "{text}");
+    assert!(text.contains("/* x1 = "), "{text}");
 }
 
 /// A `pop` into RDX only restores the stack pointer (`push rax ... pop
@@ -1198,6 +1329,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         extensions,
         call_reads: false,
         rdx_calls: false,
+        entries: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
@@ -1770,14 +1902,216 @@ fn a_pair_whose_first_half_no_caller_reads_keeps_both_halves() {
     assert_eq!(after.status(), DecompilationStatus::Complete, "{text}");
     assert!(text.contains(WITH_BOTH_HALVES), "{text}");
     assert!(!text.contains("the return value is not shown"), "{text}");
-    // A callee that takes one argument reads neither half: `void`, as
-    // before.
+    // A callee that takes one argument reads neither half: `void` before.
+    // The body makes the first half for the return alone.
     let (before, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), Some("strlen"));
-    assert_eq!(after.text(), before.text());
-    assert!(after.text().contains("void sub_10488() {\n}"));
+    assert!(before.text().contains("void sub_10488() {\n}"));
+    let text = after.text();
+    assert!(text.contains(WITHOUT_THE_SECOND_HALF), "{text}");
     // One nothing declares may read RDX: nothing is dropped.
     let (_, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), None);
     let text = after.text();
     assert!(text.contains(REPORTED_SECOND_HALF), "{text}");
     assert_eq!(after.status(), DecompilationStatus::Partial, "{text}");
+}
+
+/// What the code `after` a call of 0x10100 does first with X0.
+fn result_use(after: &[u32]) -> Option<(ResultUse, bool)> {
+    let mut words = vec![0x9400_0040]; // 10000: bl 0x10100
+    words.extend(after);
+    words.push(0xd65f_03c0); // ret
+    let bytes = words.iter().flat_map(|word: &u32| word.to_le_bytes());
+    let index = A64Callers::scan(vec![(0x1_0000, bytes.collect())]);
+    let read = index.result_read(0x1_0100)?;
+    assert_eq!(read.call, 0x1_0000);
+    Some((read.by, read.low_half))
+}
+
+#[test]
+fn the_first_use_of_a_result_is_read_from_the_code_after_the_call() {
+    use ResultUse::{Kept, KeptWithOthers, Read};
+    for (name, after, expected) in [
+        ("cbz w0", &[0x3400_0040][..], Some((Read, true))),
+        ("cbz x0", &[0xb400_0040], Some((Read, false))),
+        ("cmp w0, #1", &[0x7100_041f], Some((Read, true))),
+        ("mov x19, x0", &[0xaa00_03f3], Some((Read, false))),
+        ("mov w19, w0", &[0x2a00_03f3], Some((Read, true))),
+        ("ldr w8, [x0, #8]", &[0xb940_0808], Some((Read, false))),
+        ("str w0, [x19]", &[0xb900_0260], Some((Read, true))),
+        ("add x1, x2, w0, uxtw", &[0x8b20_4041], Some((Read, true))),
+        // mov x1, #5; cbz x0
+        (
+            "behind another",
+            &[0xd280_00a1, 0xb400_0040],
+            Some((Read, false)),
+        ),
+        ("str x0, [sp, #8]", &[0xf900_07e0], Some((Kept, false))),
+        ("str w0, [sp, #12]", &[0xb900_0fe0], Some((Kept, true))),
+        ("stur w0, [x29, #-4]", &[0xb81f_c3a0], Some((Kept, true))),
+        // str x0, [sp, #8]; ldr x8, [sp, #16]
+        (
+            "kept alone",
+            &[0xf900_07e0, 0xf940_0be8],
+            Some((Kept, false)),
+        ),
+        (
+            "stp x0, x1, [sp, #8]",
+            &[0xa900_87e0],
+            Some((KeptWithOthers, false)),
+        ),
+        // str x0, [sp, #8]; str x1, [sp, #16]
+        (
+            "a run of stores",
+            &[0xf900_07e0, 0xf900_0be1],
+            Some((KeptWithOthers, false)),
+        ),
+        // str x3, [sp, #24]; str x0, [sp, #8]
+        (
+            "the end of a run",
+            &[0xf900_0fe3, 0xf900_07e0],
+            Some((KeptWithOthers, false)),
+        ),
+        // mov x0, #5; cbz x0
+        ("written first", &[0xd280_00a0, 0xb400_0040], None),
+        // ldp x22, x0, [sp, #16]; cbz x0
+        ("loaded first", &[0xa941_03f6, 0xb400_0040], None),
+        // bl 0x10014; cbz x0
+        ("behind a call", &[0x9400_0004, 0xb400_0040], None),
+        // b.eq; cbz x0
+        ("behind a branch", &[0x5400_0040, 0xb400_0040], None),
+        ("nothing", &[], None),
+    ] {
+        assert_eq!(result_use(after), expected, "{name}");
+    }
+}
+
+/// A library linked at address 0 has its headers and its constants in front
+/// of its code. A word of them that reads as a call to an address below 0
+/// says nothing, and takes nothing from the calls behind it.
+#[test]
+fn a_word_that_calls_below_address_zero_changes_no_answer() {
+    let index = |first: u32| {
+        let words = [
+            first,
+            0x9400_0003, // 4: bl 0x10
+            0x3400_0040, // 8: cbz w0, 0x10
+            0xd65f_03c0, // c: ret
+            0xd65f_03c0, // 10: ret
+        ];
+        let bytes = words.iter().flat_map(|word| word.to_le_bytes());
+        A64Callers::scan(vec![(0, bytes.collect())]).result_read(0x10)
+    };
+    let found = Some(ResultRead {
+        call: 4,
+        by: ResultUse::Read,
+        low_half: true,
+        kept: false,
+    });
+    assert_eq!(index(0xd503_201f), found); // nop
+    assert_eq!(index(0x97ff_ffff), found); // bl -4
+}
+
+/// The strongest use answers for a callee, whatever its other callers do
+/// and however many they are; 32 bits only where no caller uses more.
+#[test]
+fn a_result_is_used_where_one_caller_uses_it() {
+    let index = |after: &[u32]| {
+        let mut bytes = Vec::new();
+        for (at, word) in after.iter().enumerate() {
+            let call = 0x9400_0000 | (0x1000 - 2 * at as u32); // bl 0x14000
+            bytes.extend(call.to_le_bytes());
+            bytes.extend(word.to_le_bytes());
+        }
+        A64Callers::scan(vec![(0x1_0000, bytes)]).result_read(0x1_4000)
+    };
+    let (write, read, read32) = (0xd280_00a0, 0xb400_0040, 0x3400_0040);
+    let (keep, keep32) = (0xf900_07e0, 0xb900_0fe0);
+    let found = |call, by, low_half| {
+        Some(ResultRead {
+            call,
+            by,
+            low_half,
+            kept: false,
+        })
+    };
+    assert_eq!(index(&[write, write]), None);
+    assert_eq!(
+        index(&[write, read]),
+        found(0x1_0008, ResultUse::Read, false)
+    );
+    assert_eq!(
+        index(&[read32, read32]),
+        found(0x1_0000, ResultUse::Read, true)
+    );
+    assert_eq!(
+        index(&[read32, read]),
+        found(0x1_0000, ResultUse::Read, false)
+    );
+    assert_eq!(
+        index(&[keep, read32]),
+        found(0x1_0008, ResultUse::Read, false)
+    );
+    assert_eq!(
+        index(&[keep32, write]),
+        found(0x1_0000, ResultUse::Kept, true)
+    );
+    let mut many = vec![write; 4 * super::super::return_uses::MAX_CALL_SITES];
+    many.push(read32);
+    let last = 0x1_0000 + 8 * (many.len() as u64 - 1);
+    assert_eq!(index(&many), found(last, ResultUse::Read, true));
+    let mut known = 0;
+    for code in 0..=u8::MAX {
+        if let Some(read) = ResultRead::from_code(0x40, code) {
+            assert_eq!(read.code(), code);
+            known += 1;
+        }
+    }
+    // Three uses, of the low half or all, over a function that sets the
+    // register or not.
+    assert_eq!(known, 12);
+}
+
+/// What a function leaves in X0, by its code and that of the functions it
+/// calls. Only code that is known to its end keeps the register.
+#[test]
+fn a_body_says_whether_x0_is_still_what_it_was() {
+    const RET: u32 = 0xd65f_03c0;
+    let after = |code: &[u32]| {
+        let word = |at: u64| code.get(at as usize / 4).copied();
+        (x0_behind(&word, 0), sets_x0(&word, 0))
+    };
+    use AfterCall::{GivenUp, Kept, Unsettled};
+    let rows: &[(&str, &[u32], AfterCall)] = &[
+        ("fneg d0, d0", &[0x1e61_4000, RET], Kept),
+        ("ldr d0, [x0]", &[0xfd40_0000, RET], Kept),
+        ("scvtf d0, w0", &[0x1e62_0000, RET], Kept),
+        ("ldr d0, [x0], #8", &[0xfc40_8400, RET], Unsettled),
+        ("ldr d0, [x0, #8]!", &[0xfc40_8c00, RET], Unsettled),
+        ("adrp x0", &[0x9000_0000, 0xfd40_0000, RET], GivenUp),
+        ("add x0, x0, #1", &[0x9100_0400, RET], GivenUp),
+        ("bl to a ret", &[0x9400_0002, RET, RET], Kept),
+        (
+            "bl to adrp x0",
+            &[0x9400_0002, RET, 0x9000_0000, RET],
+            GivenUp,
+        ),
+        ("bl outside", &[0x9400_0004, RET], Unsettled),
+        ("blr x1", &[0xd63f_0020, RET], GivenUp),
+        (
+            "an import stub",
+            &[0x9000_0010, 0xf940_0211, 0x9100_0210, 0xd61f_0220],
+            GivenUp,
+        ),
+        ("br x1", &[0xd61f_0020], Unsettled),
+        ("svc #0", &[0xd400_0001, RET], Unsettled),
+        ("cbz x1 to a brk", &[0xb400_0041, RET, 0xd420_0020], Kept),
+        ("no instruction", &[0xffff_ffff, RET], Unsettled),
+    ];
+    for &(name, code, expected) in rows {
+        assert_eq!(after(code), (expected, expected == GivenUp), "{name}");
+    }
+    // A number out of a floating-point register.
+    for (name, first) in [("fmov x0, d0", 0x9e66_0000), ("fcvtzs w0, d0", 0x1e78_0000)] {
+        assert_eq!(after(&[first, RET]), (GivenUp, false), "{name}");
+    }
 }

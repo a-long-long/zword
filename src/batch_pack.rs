@@ -71,7 +71,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -104,27 +104,10 @@ const MAX_SEGMENTS: usize = 1 << 18;
 const MAX_PAYLOAD_BYTES: u64 = crate::semantic_pack::MAX_PACK_BYTES;
 /// Set in a stored length when the bytes are kept as they are.
 const RAW_FLAG: u32 = 1 << 31;
-/// Level 6, zlib's default. Deflating only what a sweep keeps leaves this
-/// within its former compression time at a level 5 that deflated far more.
-const DEFLATE_LEVEL: u32 = 6;
-
-/// The level each column is deflated at when the writer uses
-/// [`DEFLATE_LEVEL`]. Manifests keep it: below it their hex digests stop
-/// matching and the column grows faster than the work falls. Origins,
-/// values, source spans, instruction bytes and general payload deflate
-/// about as well with the short searches of levels 2 and 4; text and the
-/// structure streams lose about 2% of their compression at level 5. On the
-/// eight-binary corpus this took about 0.9% of all instructions off a
-/// sweep and added about 0.6% to the store. Readers do not depend on the
-/// level.
-fn column_level(column: u8) -> u32 {
-    match column {
-        COLUMN_ORIGINS => 2,
-        COLUMN_GENERAL | COLUMN_VALUES | COLUMN_SOURCE | COLUMN_BYTES => 4,
-        COLUMN_TEXT | COLUMN_STRUCTURE | COLUMN_EXTRA | COLUMN_GRAPH_STRUCTURE => 5,
-        _ => DEFLATE_LEVEL,
-    }
-}
+/// Level 2 for every column. It saves 2.0 to 3.8% of all instructions of a
+/// sweep against the levels 2 to 6 by column before, and makes the store 6.8
+/// to 9.2% larger. Readers do not depend on the level.
+const DEFLATE_LEVEL: u32 = 2;
 const DIRECTORY: &str = "packs";
 const EXTENSION: &str = ".zwb";
 const STAGE_PREFIX: &str = ".stage-";
@@ -328,26 +311,12 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 /// Append `input` to `out`, deflated when that is smaller.
 fn store_bytes(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) -> Result<Section> {
-    store_bytes_at(compressor, None, input, out)
-}
-
-/// [`store_bytes`], first switching the compressor to `level` if given.
-fn store_bytes_at(
-    compressor: &mut Compress,
-    level: Option<u32>,
-    input: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<Section> {
     ensure!(
         input.len() < RAW_FLAG as usize,
         "batch container section is too large"
     );
     let start = out.len();
     compressor.reset();
-    if let Some(level) = level {
-        // A reset stream holds no input, so the switch flushes nothing.
-        compressor.set_level(Compression::new(level))?;
-    }
     let mut consumed = 0;
     let mut finished = false;
     while out.len() - start < input.len() {
@@ -632,6 +601,39 @@ impl Staged {
     pub(crate) fn kind(&self) -> Kind {
         self.kind
     }
+
+    #[cfg(test)]
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// A derived pack with the ID of `self` and the content of `other`, or
+    /// with the header `header` and no content.
+    #[cfg(test)]
+    pub(crate) fn damaged(&self, other: Result<&Self, &[u8]>) -> Self {
+        assert_eq!(self.flags, FLAG_DERIVED);
+        let mut manifest = self.manifest[..DERIVED_ID_BYTES].to_vec();
+        let (columns, parts) = match other {
+            Ok(other) => {
+                assert_eq!(other.flags, FLAG_DERIVED);
+                manifest.extend_from_slice(&other.manifest[DERIVED_ID_BYTES..]);
+                (other.columns.clone(), other.parts.clone())
+            }
+            Err(header) => {
+                manifest.extend_from_slice(header);
+                Default::default()
+            }
+        };
+        Self {
+            address: self.address,
+            kind: self.kind,
+            flags: self.flags,
+            artifact_id: self.artifact_id,
+            manifest,
+            columns,
+            parts,
+        }
+    }
 }
 
 fn hex(digest: &[u8]) -> String {
@@ -748,11 +750,7 @@ impl std::error::Error for BatchPacksDiscarded {
 
 enum SegmentEncoding {
     Raw,
-    /// One compressor at one level for every column.
     Deflate(Compress),
-    /// One compressor, switched to each column's [`column_level`]; the
-    /// level it is at now.
-    ByColumn(Compress, u32),
 }
 
 struct RetainedPackBytes {
@@ -1018,10 +1016,6 @@ impl BatchWriter {
         );
         let encoding = self.encoding.get_or_insert_with(|| {
             match crate::capsule::draft_pack_deflate_level(&self.root, DEFLATE_LEVEL) {
-                Some(DEFLATE_LEVEL) => SegmentEncoding::ByColumn(
-                    Compress::new(Compression::new(DEFLATE_LEVEL), false),
-                    DEFLATE_LEVEL,
-                ),
                 Some(level) => {
                     SegmentEncoding::Deflate(Compress::new(Compression::new(level), false))
                 }
@@ -1033,14 +1027,6 @@ impl BatchWriter {
             SegmentEncoding::Deflate(compressor) => {
                 self.scratch.clear();
                 let section = store_bytes(compressor, raw, &mut self.scratch)?;
-                (section, self.scratch.as_slice())
-            }
-            SegmentEncoding::ByColumn(compressor, current) => {
-                let level = column_level(column);
-                let switch = (level != *current).then_some(level);
-                self.scratch.clear();
-                let section = store_bytes_at(compressor, switch, raw, &mut self.scratch)?;
-                *current = level;
                 (section, self.scratch.as_slice())
             }
         };
@@ -1324,7 +1310,9 @@ impl BatchWriter {
             let temporary = self.temporary.as_ref().expect("staging file exists");
             #[cfg(target_os = "macos")]
             let mut linked_from_stage = false;
-            match io_stats::timed(Op::Link, || fs::hard_link(temporary, &destination)) {
+            match io_stats::timed(Op::Link, || {
+                crate::store::publish_new(temporary, &destination)
+            }) {
                 Ok(()) => {
                     #[cfg(target_os = "macos")]
                     {
@@ -1416,10 +1404,14 @@ impl BatchWriter {
             }
             self.state = WriterState::Durable;
             forget_listing(&self.directory);
+            release_container(&destination);
             // What the published name holds is what this writer put in it.
             remember_held(
                 &destination,
-                self.entries.iter().map(|entry| entry.address).collect(),
+                self.entries.iter().map(|entry| {
+                    let [a, b, c, d, ..] = entry.artifact_id;
+                    (entry.address, entry.kind, [a, b, c, d])
+                }),
             );
             fault_at(PublicationStep::DirectorySynced);
         }
@@ -1631,6 +1623,260 @@ pub(crate) struct ContainerIndex {
     index_bytes: u64,
 }
 
+/// While one exists, a container of the binary that a lookup opened stays
+/// open, and its admission
+/// ([`crate::store::trust::admit_local_cached_file`], which on Windows
+/// checks the access lists of the file and of every folder above it) is made
+/// once for that handle instead of once per lookup.
+///
+/// The admission answers two questions about a file found by its name: is
+/// it the regular file at that name, and can another account change it. The
+/// first is settled for a handle once and for all, since a handle never
+/// moves to another file: one put in its place later is not read. The
+/// second can change, so the access list of the open file itself is read
+/// again before every read. The folders above it are not looked at again:
+/// they decide what a name leads to, and the name is not used again. Every
+/// container opened by name, also a new one in the same folder, is
+/// admitted in full. A container with CRC-32 section checks is admitted for
+/// every lookup.
+///
+/// A sweep and an export hold one. An idle process keeps no container open.
+pub(crate) struct HeldContainers {
+    /// Shared by the holders of one binary: the last one dropped closes the
+    /// files.
+    _holding: Arc<Holding>,
+}
+
+/// The containers of one folder that are held.
+struct Holding {
+    directory: PathBuf,
+    /// By the digest in the container's name.
+    files: Mutex<std::collections::HashMap<[u8; 32], Arc<OpenContainer>>>,
+    /// How many files are kept open at most.
+    room: usize,
+    /// Held while a container is looked into for the first time, so that
+    /// workers that meet it together open it once.
+    looking: Mutex<()>,
+}
+
+/// An open container and what was found out about it. That belongs to this
+/// handle: a container opened again is looked at again.
+struct OpenContainer {
+    file: File,
+    /// [`USES`] at the last read.
+    used: AtomicU64,
+    /// Whether the container is in a store of this installation, once asked.
+    own: OnceLock<bool>,
+    /// Whether every stored section was read from this handle and matched
+    /// its digest.
+    intact: Mutex<bool>,
+}
+
+/// Counts the reads of containers, to tell which was read longest ago.
+static USES: AtomicU64 = AtomicU64::new(1);
+
+impl OpenContainer {
+    fn new(file: File) -> Arc<Self> {
+        let container = Self {
+            file,
+            used: AtomicU64::new(0),
+            own: OnceLock::new(),
+            intact: Mutex::new(false),
+        };
+        container.note_use();
+        Arc::new(container)
+    }
+
+    fn note_use(&self) {
+        let now = USES.fetch_add(1, Ordering::Relaxed);
+        self.used.store(now, Ordering::Relaxed);
+    }
+
+    fn read_at(&self, bytes: &mut [u8], position: u64) -> io::Result<usize> {
+        self.note_use();
+        #[cfg(windows)]
+        return std::os::windows::fs::FileExt::seek_read(&self.file, bytes, position);
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_at(&self.file, bytes, position);
+    }
+
+    /// Whether this container, opened at `path`, is in a store that this
+    /// installation made. Asked once for a handle.
+    fn is_own(&self, path: &Path) -> bool {
+        *self.own.get_or_init(|| is_own_container(path))
+    }
+
+    /// Check every stored section against `index`, once.
+    fn verify_intact(self: &Arc<Self>, index: &ContainerIndex) -> Result<()> {
+        let mut intact = self
+            .intact
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*intact {
+            index
+                .verify_sections_in(&mut HandleSource::new(Arc::clone(self)))
+                .inspect_err(|_| release_container(&index.path))?;
+            *intact = true;
+        }
+        Ok(())
+    }
+}
+
+/// Files one [`Holding`] keeps open. Windows has no small limit of its own;
+/// elsewhere a process often may open 1,024. When there are more containers,
+/// the one read longest ago is closed: a sweep, an export and an index build
+/// go through the addresses in order, and so through the containers.
+const MAX_HELD_FILES: usize = if cfg!(windows) { 2048 } else { 128 };
+
+static HOLDINGS: Mutex<Vec<std::sync::Weak<Holding>>> = Mutex::new(Vec::new());
+
+impl HeldContainers {
+    /// For the containers of one binary. Holders of the same binary share
+    /// what they hold.
+    pub(crate) fn new(root: &Path, binary_id: &str) -> Result<Self> {
+        Self::with_room(root, binary_id, MAX_HELD_FILES)
+    }
+
+    /// [`HeldContainers::new`] with at most `room` files open, unless the
+    /// containers are held already.
+    pub(crate) fn with_room(root: &Path, binary_id: &str, room: usize) -> Result<Self> {
+        let directory = directory(root, binary_id)?;
+        let mut holdings = HOLDINGS.lock().unwrap_or_else(|error| error.into_inner());
+        holdings.retain(|holding| holding.strong_count() > 0);
+        if let Some(shared) = holdings
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|holding| holding.directory == directory)
+        {
+            return Ok(Self { _holding: shared });
+        }
+        let holding = Arc::new(Holding {
+            directory,
+            files: Mutex::default(),
+            room,
+            looking: Mutex::default(),
+        });
+        holdings.push(Arc::downgrade(&holding));
+        Ok(Self { _holding: holding })
+    }
+}
+
+impl Holding {
+    /// The holding of the folder `directory`, when something holds it.
+    fn of(directory: &Path) -> Option<Arc<Self>> {
+        let holdings = HOLDINGS.lock().ok()?;
+        holdings
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|holding| holding.directory == directory)
+    }
+
+    fn file(&self, digest: &[u8; 32]) -> Option<Arc<OpenContainer>> {
+        let files = self.files.lock().ok()?;
+        let file = Arc::clone(files.get(digest)?);
+        // Under the lock, so that it is not the next to be closed.
+        file.note_use();
+        Some(file)
+    }
+
+    /// Keep a file open, in place of the one read longest ago when there is
+    /// no more room. A reader that still has that one reads on.
+    fn keep(&self, digest: [u8; 32], file: &Arc<OpenContainer>) {
+        let Ok(mut files) = self.files.lock() else {
+            return;
+        };
+        let mut closed = None;
+        if !files.contains_key(&digest) && files.len() >= self.room {
+            let oldest = files
+                .iter()
+                .min_by_key(|(_, held)| held.used.load(Ordering::Relaxed))
+                .map(|(&digest, _)| digest);
+            closed = oldest.and_then(|digest| files.remove(&digest));
+        }
+        files.entry(digest).or_insert_with(|| Arc::clone(file));
+        drop(files);
+        drop(closed);
+    }
+
+    /// Held while the index of a container is read that was not looked into
+    /// yet: the workers behind the first find it already read.
+    fn first_look(&self, name: &ContainerName) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let new = || {
+            held_addresses()
+                .lock()
+                .is_ok_and(|held| !held.full && !held.numbers.contains_key(&name.digest))
+        };
+        if !new() {
+            return None;
+        }
+        let looking = self
+            .looking
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        new().then_some(looking)
+    }
+}
+
+/// Hold the container at `path` no longer: it was found damaged, or was
+/// written again. The next lookup opens the file at its name, as it does
+/// when nothing is held.
+fn release_container(path: &Path) {
+    if let Some(holding) = path.parent().and_then(Holding::of)
+        && let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(ContainerName::parse)
+        && let Ok(mut files) = holding.files.lock()
+    {
+        files.remove(&name.digest);
+    }
+}
+
+/// The file of the container `name` at `path`, checked to be one this
+/// installation may read: the handle a [`HeldContainers`] keeps, with the
+/// check of its access list, or else opened by name and admitted.
+fn admitted(path: &Path, name: &ContainerName) -> Result<Arc<OpenContainer>> {
+    let holding = path.parent().and_then(Holding::of);
+    if let Some(file) = holding
+        .as_ref()
+        .and_then(|holding| holding.file(&name.digest))
+    {
+        if local_root_for_container(path).is_some() {
+            crate::store::trust::admit_held_local_cached_file(&file.file)?;
+        }
+        return Ok(file);
+    }
+    io_stats::count(io_stats::Event::ContainerOpen);
+    let file =
+        File::open(path).with_context(|| format!("opening batch container {}", path.display()))?;
+    admit_cached_container(path, &file)?;
+    let file = OpenContainer::new(file);
+    // The check of a held file is the one a store this installation made
+    // needs. Another store may become one, so its files are not held.
+    if let Some(holding) = holding
+        && local_root_for_container(path).is_none_or(crate::store::trust::checks_are_settled)
+        && has_sha256_sections(&file)?
+    {
+        holding.keep(name.digest, &file);
+    }
+    Ok(file)
+}
+
+/// Whether an open container has the footer magic of SHA-256 section
+/// digests. Its index, whose digest in the name covers the magic, is
+/// verified before anything is read with it.
+fn has_sha256_sections(file: &Arc<OpenContainer>) -> Result<bool> {
+    let mut source = HandleSource::new(Arc::clone(file));
+    let length = source.seek(SeekFrom::End(0))?;
+    let Some(footer) = length.checked_sub(FOOTER_BYTES as u64) else {
+        return Ok(false);
+    };
+    source.seek(SeekFrom::Start(footer))?;
+    let mut magic = [0; 8];
+    source.read_exact(&mut magic)?;
+    Ok(magic == MAGIC)
+}
+
 impl ContainerIndex {
     /// Open a container and verify its index against the digest in its name
     /// and against the size of the file.
@@ -1646,11 +1892,9 @@ impl ContainerIndex {
             metadata.is_file() && !crate::store::is_redirect(&metadata),
             "batch container is not a regular file"
         );
-        let mut file = File::open(path)
-            .with_context(|| format!("opening batch container {}", path.display()))?;
-        admit_cached_container(path, &file)?;
-        let length = file.metadata()?.len();
-        Self::load_reader(path, name, &mut file, length)
+        let mut file = HandleSource::new(admitted(path, &name)?);
+        let length = file.file.file.metadata()?.len();
+        Self::load_reader(path, name, &mut file, length).inspect_err(|_| release_container(path))
     }
 
     fn load_reader(
@@ -1853,9 +2097,28 @@ impl ContainerIndex {
         })
     }
 
+    /// Whether an entry is what is `sought`, going by the prefix of its ID.
+    fn has(&self, sought: Sought) -> bool {
+        let wanted = (sought.address, sought.kind);
+        let place = |&entry: &usize| (self.entries[entry].address, self.entries[entry].kind);
+        let start = self.order.partition_point(|entry| place(entry) < wanted);
+        self.order[start..]
+            .iter()
+            .take_while(|entry| place(entry) == wanted)
+            .any(|&entry| {
+                sought
+                    .prefix
+                    .is_none_or(|prefix| self.entries[entry].prefix == prefix)
+            })
+    }
+
     /// Read every stored section and check it against the index.
     fn verify_sections(&self) -> Result<()> {
-        let mut file = self.open_input()?;
+        self.verify_sections_in(&mut self.open_input()?)
+    }
+
+    fn verify_sections_in(&self, file: &mut (impl Read + Seek)) -> Result<()> {
+        io_stats::count(io_stats::Event::ContainerCheck);
         let mut stored = Vec::new();
         file.seek(SeekFrom::Start(0))?;
         for segment in &self.segments {
@@ -1870,13 +2133,18 @@ impl ContainerIndex {
     fn open_input(&self) -> Result<ContainerInput> {
         match &self.memory {
             Some(bytes) => Ok(ContainerInput::Memory(MemorySource::new(Arc::clone(bytes)))),
-            None => {
-                let file = File::open(&self.path)
-                    .with_context(|| format!("opening batch container {}", self.path.display()))?;
-                admit_cached_container(&self.path, &file)?;
-                Ok(ContainerInput::File(file))
-            }
+            None => Ok(ContainerInput::File(HandleSource::new(self.admitted()?))),
         }
+    }
+
+    fn name(&self) -> Option<ContainerName> {
+        ContainerName::parse(self.path.file_name()?.to_str()?)
+    }
+
+    /// The container's file ([`admitted`]).
+    fn admitted(&self) -> Result<Arc<OpenContainer>> {
+        let name = self.name().context("invalid batch container name")?;
+        admitted(&self.path, &name)
     }
 
     /// Use the canonical container codec for bytes pinned in a capsule.
@@ -2023,6 +2291,10 @@ fn list(directory: &Path, fresh: bool) -> Result<Arc<Listing>> {
 /// later candidate's lookup of its cached graph and text would open, verify
 /// and keep the index of every one of them.
 ///
+/// Beside each address stand short marks of the packs there ([`Marks`]). A
+/// store that several releases swept has containers with other packs of the
+/// same address; a lookup by ID passes over those as well.
+///
 /// The addresses of all the containers are kept in one sorted list, each
 /// with the number of the container that holds it, so the containers that
 /// hold an address are found by one search instead of one per container
@@ -2032,41 +2304,136 @@ struct HeldAddresses {
     /// The number of each remembered container, by its digest: the order
     /// they were remembered in.
     numbers: std::collections::HashMap<[u8; 32], u32>,
-    /// Every address a remembered container holds, ascending; an address
-    /// several containers hold is there once for each.
-    addresses: Vec<u64>,
+    /// Every address a remembered container holds, as
+    /// [`short_address`] has it, ascending; an address several containers
+    /// hold is there once for each.
+    addresses: Vec<u32>,
     /// The number of the container that holds `addresses[i]`; ascending
     /// among equal addresses.
     holders: Vec<u32>,
+    /// What that container holds there.
+    marks: Vec<Marks>,
+    /// Whether a container was left out because of the bound.
+    full: bool,
 }
 
-/// Addresses [`HeldAddresses`] keeps in all; past it, containers are
-/// opened as before.
+/// Marks of the graph and of the text a container holds at one address: 16
+/// bits of the ID of each, or that there is none. A pack without its mark is
+/// not in the container. One with its mark may be another pack, so the index
+/// decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Marks([u16; 2]);
+
+impl Marks {
+    /// Packs with different marks: any may be there.
+    const SEVERAL: u16 = u16::MAX;
+
+    fn place(kind: Kind) -> usize {
+        match kind {
+            Kind::Graph => 0,
+            Kind::Semantic => 1,
+        }
+    }
+
+    fn mark(prefix: [u8; PREFIX_BYTES]) -> u16 {
+        u16::from_be_bytes([prefix[0], prefix[1]]).clamp(1, Self::SEVERAL - 1)
+    }
+
+    /// The marks of one pack.
+    fn of(kind: Kind, prefix: [u8; PREFIX_BYTES]) -> Self {
+        let mut marks = Self::default();
+        marks.0[Self::place(kind)] = Self::mark(prefix);
+        marks
+    }
+
+    /// The marks of the packs of both.
+    fn joined(self, other: Self) -> Self {
+        Self(std::array::from_fn(|kind| {
+            match (self.0[kind], other.0[kind]) {
+                (0, mark) | (mark, 0) => mark,
+                (one, same) if one == same => one,
+                _ => Self::SEVERAL,
+            }
+        }))
+    }
+
+    fn may_hold(self, sought: Sought) -> bool {
+        let held = self.0[Self::place(sought.kind)];
+        held != 0
+            && sought
+                .prefix
+                .is_none_or(|prefix| held == Self::SEVERAL || held == Self::mark(prefix))
+    }
+}
+
+/// What a lookup is for: the pack with this ID prefix, or any pack, of one
+/// kind at one address.
+#[derive(Clone, Copy)]
+struct Sought {
+    address: u64,
+    kind: Kind,
+    prefix: Option<[u8; PREFIX_BYTES]>,
+}
+
+/// An address in half its size. The addresses of one image differ in their
+/// low half, so two of them have the same short form only when the image
+/// spans more than 4 GiB. A container is then opened although it does not
+/// hold the address; none that holds it is passed over.
+fn short_address(address: u64) -> u32 {
+    (address ^ (address >> 32)) as u32
+}
+
+/// Addresses [`HeldAddresses`] keeps in all, 3 MiB of them; past it,
+/// containers are opened as before. Four sweeps of 34,000 functions hold
+/// 171,000.
 const MAX_HELD_ADDRESSES: usize = 1 << 18;
 
 impl HeldAddresses {
-    /// The numbers of the containers that hold `address`, ascending.
-    fn holders_of(&self, address: u64) -> &[u32] {
+    /// The numbers of the containers that may hold what is `sought`,
+    /// ascending.
+    fn holders_of(&self, sought: Sought) -> impl Iterator<Item = u32> + '_ {
+        let address = short_address(sought.address);
         let start = self.addresses.partition_point(|&held| held < address);
-        let held = &self.addresses[start..];
-        let count = held.iter().take_while(|&&held| held == address).count();
-        &self.holders[start..start + count]
+        self.addresses[start..]
+            .iter()
+            .take_while(move |&&held| held == address)
+            .zip(&self.holders[start..])
+            .zip(&self.marks[start..])
+            .filter(move |&(_, marks)| marks.may_hold(sought))
+            .map(|((_, &number), _)| number)
     }
 
-    /// Whether the remembered container `number` holds `address`.
-    fn holds(&self, number: u32, address: u64) -> bool {
-        self.holders_of(address).contains(&number)
+    /// Whether the remembered container `number` may hold what is `sought`.
+    fn holds(&self, number: u32, sought: Sought) -> bool {
+        self.holders_of(sought).any(|holder| holder == number)
     }
 
-    /// Remember that the container with `digest` holds `addresses`
-    /// (sorted, each once). Does nothing for a container remembered
-    /// before, or when the addresses would exceed `max` in all.
-    fn remember(&mut self, digest: [u8; 32], addresses: &[u64], max: usize) {
+    /// Remember that the container with `digest` holds `packs`, in any
+    /// order. Does nothing for a container remembered before, or when the
+    /// addresses would exceed `max` in all.
+    fn remember(
+        &mut self,
+        digest: [u8; 32],
+        packs: impl Iterator<Item = (u64, Kind, [u8; PREFIX_BYTES])>,
+        max: usize,
+    ) {
         if self.numbers.contains_key(&digest) {
             return;
         }
+        let mut addresses: Vec<(u32, Marks)> = packs
+            .map(|(address, kind, prefix)| (short_address(address), Marks::of(kind, prefix)))
+            .collect();
+        addresses.sort_unstable_by_key(|&(address, _)| address);
+        addresses.dedup_by(|next, first| {
+            let same = next.0 == first.0;
+            if same {
+                first.1 = first.1.joined(next.1);
+            }
+            same
+        });
         let kept = self.addresses.len();
         if kept + addresses.len() > max {
+            self.full = true;
             return;
         }
         let number = self.numbers.len() as u32;
@@ -2078,21 +2445,25 @@ impl HeldAddresses {
             let more = wanted - kept + wanted / 8;
             self.addresses.reserve_exact(more);
             self.holders.reserve_exact(more);
+            self.marks.reserve_exact(more);
         }
         self.addresses.resize(wanted, 0);
         self.holders.resize(wanted, 0);
+        self.marks.resize(wanted, Marks::default());
         // Merge from the top. An equal address already kept stays below
         // the new one: its container has the smaller number.
         let (mut read, mut write) = (kept, wanted);
-        for &address in addresses.iter().rev() {
+        for &(address, marks) in addresses.iter().rev() {
             let stay = self.addresses[..read].partition_point(|&held| held <= address);
             let moved = read - stay;
             self.addresses.copy_within(stay..read, write - moved);
             self.holders.copy_within(stay..read, write - moved);
+            self.marks.copy_within(stay..read, write - moved);
             write -= moved + 1;
             read = stay;
             self.addresses[write] = address;
             self.holders[write] = number;
+            self.marks[write] = marks;
         }
         debug_assert_eq!(read, write);
     }
@@ -2135,39 +2506,40 @@ impl Places {
 }
 
 /// The containers of `containers` (a listing, by first address) whose range
-/// covers `address` and that may hold an entry there: all but those whose
-/// index this process has loaded or written and found without it.
+/// covers the address and that may hold what is `sought`: all but those
+/// whose index this process has loaded or written and found without it.
 fn covering_by_walk<'a>(
     containers: &'a [ContainerName],
-    address: u64,
+    sought: Sought,
     held: Option<&HeldAddresses>,
 ) -> Vec<&'a ContainerName> {
+    let address = sought.address;
     containers
         .iter()
         .take_while(|name| name.first <= address)
         .filter(|name| name.last >= address)
         .filter(|name| {
             held.and_then(|held| Some((held, *held.numbers.get(&name.digest)?)))
-                .is_none_or(|(held, number)| held.holds(number, address))
+                .is_none_or(|(held, number)| held.holds(number, sought))
         })
         .collect()
 }
 
 /// [`covering_by_walk`]'s containers, in its order, without passing over
-/// every container of the listing: the remembered containers that hold
-/// `address` are looked up in `held`, and only the containers of
+/// every container of the listing: the remembered containers that may hold
+/// what is `sought` are looked up in `held`, and only the containers of
 /// `places.others` are walked.
 fn covering_by_address<'a>(
     containers: &'a [ContainerName],
     places: &Places,
-    address: u64,
+    sought: Sought,
     held: &HeldAddresses,
 ) -> Vec<&'a ContainerName> {
+    let address = sought.address;
     let covers = |name: &ContainerName| name.first <= address && name.last >= address;
     let mut found: Vec<u32> = held
-        .holders_of(address)
-        .iter()
-        .filter_map(|&number| places.of_number.get(number as usize).copied())
+        .holders_of(sought)
+        .filter_map(|number| places.of_number.get(number as usize).copied())
         .filter(|&place| place != NO_PLACE && covers(&containers[place as usize]))
         .collect();
     for &place in &places.others {
@@ -2180,7 +2552,7 @@ fn covering_by_address<'a>(
             && held
                 .numbers
                 .get(&name.digest)
-                .is_none_or(|&number| held.holds(number, address))
+                .is_none_or(|&number| held.holds(number, sought))
         {
             found.push(place);
         }
@@ -2192,56 +2564,67 @@ fn covering_by_address<'a>(
         .collect()
 }
 
-/// The containers of `listing` whose range covers `address` and that may
-/// hold an entry there: all but those whose index this process has loaded
+/// The containers of `listing` whose range covers the address and that may
+/// hold what is `sought`: all but those whose index this process has loaded
 /// or written and found without it.
-fn covering(listing: &Listing, address: u64) -> Vec<&ContainerName> {
+fn covering(listing: &Listing, sought: Sought) -> Vec<&ContainerName> {
     let containers = listing.containers.as_slice();
     match held_addresses().lock() {
         Ok(held) => {
             let places = listing.places.get_or_init(|| Places::of(containers, &held));
-            covering_by_address(containers, places, address, &held)
+            covering_by_address(containers, places, sought, &held)
         }
-        Err(_) => covering_by_walk(containers, address, None),
+        Err(_) => covering_by_walk(containers, sought, None),
     }
 }
 
-fn remember_addresses(index: &ContainerIndex) {
+/// [`remember_held`] for a loaded index.
+fn remember_addresses(index: &ContainerIndex) -> bool {
     remember_held(
         &index.path,
-        index.entries.iter().map(|entry| entry.address).collect(),
-    );
+        index
+            .entries
+            .iter()
+            .map(|entry| (entry.address, entry.kind, entry.prefix)),
+    )
 }
 
-/// Remember the addresses the container at `path` holds: those of its
-/// loaded index, or of the entries this process wrote into it.
-fn remember_held(path: &Path, mut addresses: Vec<u64>) {
+/// Remember the packs the container at `path` holds: those of its loaded
+/// index, or the ones this process wrote into it. Returns whether they are
+/// remembered.
+fn remember_held(
+    path: &Path,
+    packs: impl Iterator<Item = (u64, Kind, [u8; PREFIX_BYTES])>,
+) -> bool {
     let Some(name) = path
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(ContainerName::parse)
     else {
-        return;
+        return false;
     };
     let Ok(mut held) = held_addresses().lock() else {
-        return;
+        return false;
     };
-    if held.numbers.contains_key(&name.digest) {
-        return;
-    }
-    addresses.sort_unstable();
-    addresses.dedup();
-    held.remember(name.digest, &addresses, MAX_HELD_ADDRESSES);
+    held.remember(name.digest, packs, MAX_HELD_ADDRESSES);
+    held.numbers.contains_key(&name.digest)
 }
 
+/// The verified index of the container at `path`, kept for later lookups.
 fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
+    index_for(path, None)
+}
+
+/// [`index`] for one lookup. An index without what is `sought` is not kept
+/// once [`HeldAddresses`] has its packs: that answers the next lookups. A
+/// sweep over the containers of an older release finds nothing in most.
+fn index_for(path: PathBuf, sought: Option<Sought>) -> Result<Arc<ContainerIndex>> {
     let hit = INDEXES.lock().ok().and_then(|mut indexes| {
         let position = indexes.iter().position(|index| index.path == path)?;
         indexes.remove(position)
     });
     if let Some(hit) = hit {
-        let file = File::open(&hit.path)?;
-        admit_cached_container(&hit.path, &file)?;
+        hit.admitted()?;
         if let Ok(mut indexes) = INDEXES.lock() {
             cache_index(
                 &mut indexes,
@@ -2253,7 +2636,10 @@ fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
         return Ok(hit);
     }
     let loaded = Arc::new(ContainerIndex::load(&path)?);
-    remember_addresses(&loaded);
+    let remembered = remember_addresses(&loaded);
+    if remembered && sought.is_some_and(|sought| !loaded.has(sought)) {
+        return Ok(loaded);
+    }
     if let Ok(mut indexes) = INDEXES.lock() {
         cache_index(
             &mut indexes,
@@ -2271,6 +2657,12 @@ fn local_root_for_container(path: &Path) -> Option<&Path> {
     let binary_id = object.file_name()?.to_str()?;
     let root = object.parent()?.parent()?.parent()?;
     (directory(root, binary_id).ok()?.as_path() == packs).then_some(root)
+}
+
+/// Whether the container is in a store only this installation writes.
+fn is_own_container(path: &Path) -> bool {
+    use crate::store::trust::{Origin, origin};
+    local_root_for_container(path).is_some_and(|root| origin(root) == Origin::Local)
 }
 
 fn admit_cached_container(path: &Path, opened: &File) -> Result<()> {
@@ -2314,8 +2706,42 @@ static SEGMENTS: Mutex<VecDeque<CachedSegment>> = Mutex::new(VecDeque::new());
 
 type ColumnWindows = [Option<(usize, Arc<Vec<u8>>)>; COLUMNS];
 
+/// Reads an open file at a position of its own, so that several readers
+/// share one handle.
+struct HandleSource {
+    file: Arc<OpenContainer>,
+    position: u64,
+}
+
+impl HandleSource {
+    fn new(file: Arc<OpenContainer>) -> Self {
+        Self { file, position: 0 }
+    }
+}
+
+impl Read for HandleSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read_at(bytes, self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for HandleSource {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let position = match target {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::End(delta) => self.file.file.metadata()?.len().checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+        };
+        self.position = position
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid container seek"))?;
+        Ok(self.position)
+    }
+}
+
 enum ContainerInput {
-    File(File),
+    File(HandleSource),
     Memory(MemorySource),
 }
 
@@ -2406,6 +2832,7 @@ impl SegmentReader {
                 .min(raw_len)
         };
         self.loaded = None;
+        io_stats::count(io_stats::Event::SegmentLoad);
         self.stored.resize(section.stored_len(), 0);
         self.file.seek(SeekFrom::Start(info.file_offset))?;
         self.file
@@ -2437,11 +2864,12 @@ impl SegmentReader {
             };
             raw.resize(target, 0);
             let inflater = self.inflater.as_mut().expect("reader owns an inflater");
-            if target == raw_len {
-                load_bytes(inflater, section, &self.stored, &mut raw)?;
+            let loaded = if target == raw_len {
+                load_bytes(inflater, section, &self.stored, &mut raw)
             } else {
-                load_prefix(inflater, section, &self.stored, &mut raw)?;
-            }
+                load_prefix(inflater, section, &self.stored, &mut raw)
+            };
+            loaded.inspect_err(|_| release_container(&self.index.path))?;
             self.raw = Arc::new(raw);
             if self.paged
                 && let Ok(mut cache) = SEGMENTS.lock()
@@ -2522,6 +2950,14 @@ impl Located {
         &self.index.entries[self.entry]
     }
 
+    /// The open container the manifest was read from.
+    fn container_file(&self) -> Option<Arc<OpenContainer>> {
+        match &self.reader.lock().ok()?.as_ref()?.file {
+            ContainerInput::File(source) => Some(Arc::clone(&source.file)),
+            ContainerInput::Memory(_) => None,
+        }
+    }
+
     /// True when the pack is derived again from its pinned inputs.
     pub(crate) fn is_derived(&self) -> bool {
         self.entry().flags & FLAG_DERIVED != 0
@@ -2529,6 +2965,12 @@ impl Located {
 
     pub(crate) fn container(&self) -> &Path {
         &self.index.path
+    }
+
+    /// Check that this installation may read the container.
+    #[cfg(windows)]
+    pub(crate) fn admit(&self) -> Result<()> {
+        self.index.admitted().map(drop)
     }
 
     pub(crate) fn address(&self) -> u64 {
@@ -2604,6 +3046,39 @@ impl Located {
         } else {
             format!("{:x}", Sha256::digest(manifest))
         })
+    }
+
+    /// Whether the entry reads as `staged` will: the same manifest, or ID
+    /// and header, and the same payload.
+    pub(crate) fn stores(&self, staged: &Staged) -> Result<bool> {
+        let entry = self.entry();
+        let length: u64 = staged.parts.iter().map(|&(_, length)| length).sum();
+        if entry.flags != staged.flags
+            || entry.payload_raw != length
+            || self.stored_manifest(MAX_MANIFEST_READ, false)? != staged.manifest
+        {
+            return Ok(false);
+        }
+        let mut payload = PayloadReader {
+            reader: self.take_reader(false)?,
+            entry: self.entry,
+            position: 0,
+        };
+        let mut positions = [0; COLUMNS];
+        let mut stored = [0; 4096];
+        for &(column, length) in &staged.parts {
+            let column = usize::from(column);
+            let start = positions[column];
+            positions[column] += length as usize;
+            for wanted in staged.columns[column][start..positions[column]].chunks(stored.len()) {
+                let stored = &mut stored[..wanted.len()];
+                payload.read_exact(stored)?;
+                if stored != wanted {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Read the manifest and open the payload. The manifest is verified
@@ -2774,19 +3249,29 @@ pub(crate) fn find(
         Some(id) => Some(parse_digest(id).context("invalid artifact identifier")?),
         None => None,
     };
+    let sought = Sought {
+        address,
+        kind,
+        prefix: wanted.and_then(|id| id[..PREFIX_BYTES].try_into().ok()),
+    };
     let mut listing = list(directory, false)?;
     if wanted.is_none() && listing.loaded.elapsed() > LISTING_TTL {
         listing = list(directory, true)?;
     }
+    let holding = Holding::of(directory);
     let mut listed_again = false;
     loop {
         let mut found = Vec::new();
         let mut damaged = None;
-        // A container this process has read whose entries hold other
-        // addresses holds nothing for this one.
-        for name in covering(&listing, address) {
+        // A container this process has read and found without such a pack is
+        // not among these.
+        for name in covering(&listing, sought) {
             let path = directory.join(&name.file_name);
-            let index = match index(path) {
+            let read = {
+                let _first = holding.as_ref().and_then(|held| held.first_look(name));
+                index_for(path, Some(sought))
+            };
+            let index = match read {
                 Ok(index) => index,
                 Err(error) => {
                     damaged.get_or_insert(error);
@@ -2845,6 +3330,107 @@ pub(crate) fn find(
             None => Ok(found),
         };
     }
+}
+
+/// What the batch containers of a binary have under one artifact ID.
+pub(crate) enum Held {
+    /// No pack that can be read.
+    Nothing,
+    /// The pack, in a store only this installation writes. Its stored bytes
+    /// match their digests.
+    Own,
+    /// Packs of a store others may have written. The digests of a container
+    /// say that it is as its writer left it, not that a pack is what its ID
+    /// names: the caller compares it with its own ([`Located::stores`]).
+    Others(Vec<Located>),
+}
+
+/// Look for the pack `artifact_id` in the batch containers of the binary. A
+/// miss is answered by the indexes, which the names of the containers bind,
+/// and reads no file but a container not looked into before. A damaged or
+/// refused container is a miss, so the caller writes the pack again, and so
+/// is a derived entry whose header and payload size `readable` refuses.
+pub(crate) fn held(
+    directory: &Path,
+    address: u64,
+    kind: Kind,
+    artifact_id: &str,
+    readable: fn(&[u8], u64) -> bool,
+) -> Result<Held> {
+    let id = parse_digest(artifact_id).context("invalid artifact identifier")?;
+    let prefix: [u8; PREFIX_BYTES] = id[..PREFIX_BYTES].try_into()?;
+    let holding = Holding::of(directory);
+    let mut listing = list(directory, false)?;
+    if listing.loaded.elapsed() > LISTING_TTL {
+        listing = list(directory, true)?;
+    }
+    let sought = Sought {
+        address,
+        kind,
+        prefix: Some(prefix),
+    };
+    let mut others = Vec::new();
+    for name in covering(&listing, sought) {
+        let mut look = || -> Result<bool> {
+            let index = {
+                let _first = holding.as_ref().and_then(|held| held.first_look(name));
+                index_for(directory.join(&name.file_name), Some(sought))?
+            };
+            let Ok(position) =
+                index
+                    .order
+                    .binary_search_by_key(&(address, kind, prefix), |&entry| {
+                        let entry = &index.entries[entry];
+                        (entry.address, entry.kind, entry.prefix)
+                    })
+            else {
+                return Ok(false);
+            };
+            let located = Located::new(&index, index.order[position]);
+            if located.artifact_id()? != artifact_id {
+                return Ok(false);
+            }
+            if located.is_derived() {
+                let header =
+                    &located.stored_manifest(MAX_MANIFEST_READ, false)?[DERIVED_ID_BYTES..];
+                if !readable(header, located.payload_bytes()) {
+                    return Ok(false);
+                }
+            }
+            let file = located
+                .container_file()
+                .context("the manifest was not read from a container file")?;
+            if !file.is_own(&index.path) {
+                others.push(located);
+                return Ok(false);
+            }
+            file.verify_intact(&index)?;
+            Ok(true)
+        };
+        if look().unwrap_or(false) {
+            return Ok(Held::Own);
+        }
+    }
+    Ok(if others.is_empty() {
+        Held::Nothing
+    } else {
+        Held::Others(others)
+    })
+}
+
+/// Whether [`held`] finds a pack in a container whose stored bytes match
+/// their digests.
+#[cfg(test)]
+pub(crate) fn holds(directory: &Path, address: u64, kind: Kind, artifact_id: &str) -> Result<bool> {
+    Ok(
+        match held(directory, address, kind, artifact_id, |_, _| true)? {
+            Held::Nothing => false,
+            Held::Own => true,
+            Held::Others(found) => found
+                .iter()
+                .any(|located| located.index.verify_sections().is_ok()),
+        },
+    )
 }
 
 /// Sync the container directory of a binary before a new result pins a pack
@@ -3565,26 +4151,22 @@ mod tests {
     }
 
     #[test]
-    fn a_compressor_switched_between_column_levels_writes_each_segment_whole() {
-        // Every column level, in an order that switches the level and the
-        // match function (fast, medium) before each segment.
-        let mut levels: Vec<u32> = (0..COLUMNS as u8).map(column_level).collect();
-        levels.extend([2, 6, 2, 4, 5, 4]);
+    fn a_compressor_used_again_writes_each_segment_whole() {
         let mut compressor = Compress::new(Compression::new(DEFLATE_LEVEL), false);
         let mut inflater = Decompress::new(false);
-        for (index, level) in levels.into_iter().enumerate() {
+        for index in 0..18 {
             let raw = if index % 3 == 2 {
                 noise(index as u64, 9000)
             } else {
                 text(30_000 + index)
             };
             let mut stored = b"previous".to_vec();
-            let section = store_bytes_at(&mut compressor, Some(level), &raw, &mut stored).unwrap();
+            let section = store_bytes(&mut compressor, &raw, &mut stored).unwrap();
             assert_eq!(&stored[..8], b"previous", "the bytes before are kept");
             assert_eq!(section.stored_len(), stored.len() - 8);
             let mut back = vec![0; raw.len()];
             load_bytes(&mut inflater, section, &stored[8..], &mut back).unwrap();
-            assert_eq!(back, raw, "segment {index} at level {level}");
+            assert_eq!(back, raw, "segment {index}");
         }
     }
 
@@ -4427,6 +5009,11 @@ mod tests {
     /// Replace the stored bytes of the first payload segment by other bytes
     /// with the same CRC-32, leaving the index and the name as they are.
     fn swap_a_section(path: &Path) {
+        swap_a_section_of(path);
+        clear_caches();
+    }
+
+    fn swap_a_section_of(path: &Path) {
         let index = ContainerIndex::load(path).unwrap();
         let segment = index
             .segments
@@ -4439,7 +5026,6 @@ mod tests {
         let twin = crc_twin(&bytes[start..end]);
         bytes[start..end].copy_from_slice(&twin);
         fs::write(path, bytes).unwrap();
-        clear_caches();
     }
 
     fn publish_raw(root: &Path, samples: &[Sample]) -> PathBuf {
@@ -4524,6 +5110,595 @@ mod tests {
             if let Ok(bytes) = read {
                 assert_eq!(bytes, &sample.3, "a read returned bytes it did not verify");
             }
+        }
+    }
+
+    /// While a container is held, a lookup reads the handle that was
+    /// admitted. A file put in its place between two reads is never read,
+    /// bytes changed in the file are refused, and once nothing holds the
+    /// container the file at its name is looked at again.
+    #[test]
+    fn a_held_container_never_serves_a_file_swapped_after_its_admission() {
+        let scratch = Scratch::new("held-swap");
+        let samples = samples();
+        let path = publish_raw(&scratch.0, &samples);
+        let genuine = fs::read(&path).unwrap();
+        clear_caches();
+        let held = HeldContainers::new(&scratch.0, BINARY).unwrap();
+        let opens = || io_stats::counted::event(io_stats::Event::ContainerOpen);
+        read_all(&scratch.0, &samples).unwrap();
+        let before = opens();
+        read_all(&scratch.0, &samples).unwrap();
+        assert_eq!(opens(), before, "a held container was opened again");
+
+        // Another file under the name, with a section only its digest tells
+        // from the genuine one.
+        let aside = path.with_extension("aside");
+        fs::rename(&path, &aside).unwrap();
+        fs::write(&path, &genuine).unwrap();
+        swap_a_section_of(&path);
+        let altered = fs::read(&path).unwrap();
+        assert_ne!(altered, genuine);
+        read_all(&scratch.0, &samples).unwrap();
+        assert_eq!(opens(), before);
+
+        // The same change made in the open file is refused, and the damaged
+        // file is held no longer: the one at the name is, and is refused.
+        let refused = || {
+            let served = payloads(&scratch.0, &samples);
+            assert!(served.iter().any(Result::is_err));
+            for (read, sample) in served.iter().zip(&samples) {
+                if let Ok(bytes) = read {
+                    assert_eq!(bytes, &sample.3);
+                }
+            }
+        };
+        fs::write(&aside, &altered).unwrap();
+        refused();
+        assert!(opens() > before);
+        refused();
+
+        // The genuine file under its name is read again, while held and
+        // after.
+        fs::write(&path, &genuine).unwrap();
+        read_all(&scratch.0, &samples).unwrap();
+        drop(held);
+        swap_a_section_of(&path);
+        refused();
+    }
+
+    /// Addresses above 4 GiB are found in the container that holds them. Two
+    /// that share their short form cost a look into the wrong container, and
+    /// the right one is still among those found.
+    #[test]
+    fn high_addresses_are_never_missed_in_a_held_container() {
+        let addresses = [
+            0x1_4000_1000,
+            // Another upper half alone.
+            0x2_4000_1000,
+            // The short form of the first.
+            0x2_4000_1003,
+            0xffff_ffff_8000_0000,
+            0x7ff6_1234_5000,
+            0x4000_1000,
+        ];
+        assert_eq!(short_address(addresses[0]), short_address(addresses[2]));
+        assert_ne!(short_address(addresses[0]), short_address(addresses[1]));
+        let mut held = HeldAddresses::default();
+        let mut containers = Vec::new();
+        for (number, &address) in addresses.iter().enumerate() {
+            let digest = [number as u8; 32];
+            held.remember(digest, graphs(&[address]), MAX_HELD_ADDRESSES);
+            containers.push(ContainerName {
+                first: 0,
+                last: u64::MAX,
+                digest,
+                file_name: number.to_string(),
+            });
+        }
+        let places = Places::of(&containers, &held);
+        for (number, &address) in addresses.iter().enumerate() {
+            let found: Vec<_> =
+                covering_by_address(&containers, &places, any_graph(address), &held)
+                    .iter()
+                    .map(|name| name.digest[0] as usize)
+                    .collect();
+            let expected = if number == 0 || number == 2 {
+                vec![0, 2]
+            } else {
+                vec![number]
+            };
+            assert_eq!(found, expected, "0x{address:x}");
+        }
+
+        // The packs themselves: each is read back as its own.
+        let scratch = Scratch::new("held-high-addresses");
+        let _held = HeldContainers::new(&scratch.0, BINARY).unwrap();
+        let samples: Vec<Sample> = addresses
+            .iter()
+            .enumerate()
+            .map(|(number, &address)| {
+                let manifest = format!("{{\"graph\":{number}}}").into_bytes();
+                (address, Kind::Graph, manifest, text(100 + number))
+            })
+            .collect();
+        for sample in &samples {
+            publish(&scratch.0, std::slice::from_ref(sample));
+        }
+        clear_caches();
+        // Looked into for the first time, then answered from what is held.
+        let folder = directory(&scratch.0, BINARY).unwrap();
+        for _ in 0..2 {
+            read_all(&scratch.0, &samples).unwrap();
+            for &address in &addresses {
+                let found = find(&folder, address, Kind::Graph, None).unwrap();
+                assert_eq!(found.len(), 1, "0x{address:x}");
+            }
+        }
+    }
+
+    /// The marks of a container say no for a pack only when it is not there:
+    /// of a graph, of a text, of several packs at one address, and of two
+    /// addresses with one short form. They say no often enough to be of use.
+    #[test]
+    fn the_marks_of_a_container_never_deny_a_pack_it_holds() {
+        let prefix = |value: u32| -> [u8; PREFIX_BYTES] {
+            Sha256::digest(value.to_le_bytes())[..PREFIX_BYTES]
+                .try_into()
+                .expect("a prefix")
+        };
+        let packs = |from: u32| {
+            (from..from + 256).map(move |value| {
+                let kind = if value % 2 == 0 {
+                    Kind::Graph
+                } else {
+                    Kind::Semantic
+                };
+                let address = 0x1_4000_1000 + u64::from(value % 256 / 2) * 16;
+                (address, kind, prefix(value))
+            })
+        };
+        let sought = |address, kind, prefix| Sought {
+            address,
+            kind,
+            prefix,
+        };
+        let mut held = HeldAddresses::default();
+        // Two releases' packs of the same addresses, each in a container.
+        held.remember([1; 32], packs(0), usize::MAX);
+        held.remember([2; 32], packs(256), usize::MAX);
+        let mut wrong = 0;
+        for (number, from) in [(0, 0), (1, 256)] {
+            for (address, kind, prefix) in packs(from) {
+                assert!(held.holds(number, sought(address, kind, Some(prefix))));
+                assert!(held.holds(number, sought(address, kind, None)));
+                wrong += u32::from(held.holds(1 - number, sought(address, kind, Some(prefix))));
+            }
+        }
+        assert!(wrong < 8, "{wrong} of 512");
+
+        // Extreme marks, several graphs of one address, and an address whose
+        // short form is another's.
+        let (low, high) = (0x1_4000_1000, 0x2_4000_1003);
+        let several = [
+            (low, Kind::Graph, [0; 4]),
+            (low, Kind::Graph, [0xff; 4]),
+            (high, Kind::Semantic, [7; 4]),
+        ];
+        let mut held = HeldAddresses::default();
+        held.remember([3; 32], several.into_iter(), usize::MAX);
+        assert_eq!(held.addresses.len(), 1);
+        for (address, kind, prefix) in several {
+            assert!(held.holds(0, sought(address, kind, Some(prefix))));
+            assert!(held.holds(0, sought(address, kind, None)));
+        }
+        assert!(!held.holds(0, sought(high, Kind::Semantic, Some([8; 4]))));
+        let mut held = HeldAddresses::default();
+        held.remember([4; 32], graphs(&[low]), usize::MAX);
+        assert!(!held.holds(0, sought(low, Kind::Semantic, None)));
+    }
+
+    /// Run the test `name` in a process of its own, since the others here
+    /// share the remembered addresses and the cached indexes. Returns whether
+    /// this is that process.
+    fn in_own_process(name: &str) -> bool {
+        const CHILD: &str = "ZWORD_TEST_OWN_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("batch_pack::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// A container looked into for a pack it does not hold leaves no index
+    /// in the cache, and the next lookup is answered by its remembered packs
+    /// without opening it. When no more are remembered, its index is kept
+    /// and it is opened for each lookup, as before.
+    #[test]
+    fn a_look_that_finds_nothing_leaves_no_index() {
+        use crate::io_stats::{Event, counted};
+        if !in_own_process("a_look_that_finds_nothing_leaves_no_index") {
+            return;
+        }
+        let scratch = Scratch::new("look-no-index");
+        let samples = samples();
+        let path = publish(&scratch.0, &samples);
+        let folder = directory(&scratch.0, BINARY).unwrap();
+        let (address, kind, manifest, _) = &samples[0];
+        let stored = sha256_hex(manifest);
+        let absent = sha256_hex(b"the manifest of another release");
+        let look = |id: &str| find(&folder, *address, *kind, Some(id)).unwrap().len();
+        let kept = || {
+            INDEXES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|index| index.path == path)
+        };
+        for full in [false, true] {
+            // The process forgets what it wrote, and has no room for more or
+            // enough of it.
+            let count = if full { MAX_HELD_ADDRESSES } else { 0 };
+            *held_addresses().lock().unwrap() = HeldAddresses {
+                numbers: [([0xaa; 32], 0)].into(),
+                addresses: vec![0; count],
+                holders: vec![0; count],
+                marks: vec![Marks::default(); count],
+                full,
+            };
+            clear_caches();
+            let start = counted::event(Event::ContainerOpen);
+            let opened = || counted::event(Event::ContainerOpen) - start;
+            assert_eq!(look(&absent), 0);
+            assert_eq!(kept(), full);
+            let first = opened();
+            assert!(first > 0);
+            assert_eq!(look(&absent), 0);
+            assert!(!holds(&folder, *address, *kind, &absent).unwrap());
+            assert_eq!(opened() > first, full, "table full: {full}");
+            assert_eq!(kept(), full);
+            assert_eq!(look(&stored), 1);
+            assert!(kept(), "the index of a pack that was found is not kept");
+        }
+    }
+
+    /// One container for each of the numbers, with two packs at each of
+    /// three addresses.
+    fn publish_numbered(root: &Path, count: u64) -> Vec<(PathBuf, Vec<Sample>)> {
+        let samples = |number: u64| -> Vec<Sample> {
+            (0..6)
+                .map(|pack| {
+                    let kind = [Kind::Graph, Kind::Semantic][pack as usize % 2];
+                    let address = 0x1000 * (number + 1) + 0x10 * (pack / 2);
+                    let manifest = format!("{{\"container\":{number},\"pack\":{pack}}}");
+                    let payload = noise(100 * number + pack, 3000);
+                    (address, kind, manifest.into_bytes(), payload)
+                })
+                .collect()
+        };
+        (0..count)
+            .map(|number| (publish_raw(root, &samples(number)), samples(number)))
+            .collect()
+    }
+
+    /// [`held`] for every one of the packs.
+    fn all_held(folder: &Path, samples: &[Sample]) -> bool {
+        samples.iter().all(|(address, kind, manifest, _)| {
+            let id = sha256_hex(manifest);
+            let found = held(folder, *address, *kind, &id, |_, _| true).unwrap();
+            matches!(found, Held::Own)
+        })
+    }
+
+    /// A store has more containers than may stay open. In address order, as
+    /// a sweep, an export and an index build go, each is opened once, asked
+    /// about once and checked once, however many packs are looked up in it.
+    #[test]
+    fn more_containers_than_stay_open_are_each_opened_and_checked_once() {
+        use io_stats::{Event, counted};
+        const CONTAINERS: u64 = 9;
+        let scratch = Scratch::new("held-room");
+        let containers = publish_numbered(&scratch.0, CONTAINERS);
+        let folder = directory(&scratch.0, BINARY).unwrap();
+        clear_caches();
+        let _held = HeldContainers::with_room(&scratch.0, BINARY, 3).unwrap();
+        let counts = || {
+            [
+                counted::event(Event::ContainerOpen),
+                counted::event(Event::ContainerCheck),
+                counted::op(Op::StoreOrigin),
+            ]
+        };
+        let before = counts();
+        for (_, samples) in &containers {
+            assert!(all_held(&folder, samples));
+            read_all(&scratch.0, samples).unwrap();
+            assert!(all_held(&folder, samples));
+        }
+        let after = counts();
+        let [opened, checked, asked] = std::array::from_fn(|index| after[index] - before[index]);
+        assert_eq!([opened, checked], [CONTAINERS; 2]);
+        // Windows asks as well when it opens a container by its name.
+        let questions = if cfg!(windows) { 3 } else { 1 };
+        assert_eq!(asked, questions * CONTAINERS);
+        assert_eq!(Holding::of(&folder).unwrap().files.lock().unwrap().len(), 3);
+    }
+
+    /// The container read longest ago is the one that is closed, and what
+    /// was found out about it is not used for the file opened next: one that
+    /// was changed in between is refused.
+    #[test]
+    fn a_container_read_longest_ago_is_closed_and_checked_again() {
+        let scratch = Scratch::new("held-oldest");
+        let containers = publish_numbered(&scratch.0, 3);
+        let folder = directory(&scratch.0, BINARY).unwrap();
+        clear_caches();
+        let _held = HeldContainers::with_room(&scratch.0, BINARY, 2).unwrap();
+        let opens = || io_stats::counted::event(io_stats::Event::ContainerOpen);
+        let [(_, first), (second_path, second), (_, third)] = &containers[..] else {
+            panic!("three containers")
+        };
+        for samples in [first, second, first, third] {
+            assert!(all_held(&folder, samples));
+        }
+        let before = opens();
+        assert!(all_held(&folder, first) && all_held(&folder, third));
+        assert_eq!(opens(), before, "the container read last was closed");
+
+        swap_a_section_of(second_path);
+        assert!(
+            !all_held(&folder, second),
+            "a changed file passes as checked"
+        );
+        assert!(opens() > before);
+        assert!(all_held(&folder, first) && all_held(&folder, third));
+    }
+
+    /// Several workers read more containers than stay open, each in an order
+    /// of its own: a file closed for another is read to the end by those who
+    /// have it, and every answer is right.
+    #[test]
+    fn workers_share_fewer_open_containers_than_they_read() {
+        let scratch = Scratch::new("held-workers");
+        let containers = publish_numbered(&scratch.0, 7);
+        let folder = directory(&scratch.0, BINARY).unwrap();
+        clear_caches();
+        let _held = HeldContainers::with_room(&scratch.0, BINARY, 2).unwrap();
+        let holding = Holding::of(&folder).unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let (containers, holding) = (&containers, &holding);
+                let (folder, root) = (&folder, &scratch.0);
+                scope.spawn(move || {
+                    for step in 0..40 {
+                        let (_, samples) = &containers[(worker + step * (worker + 1)) % 7];
+                        // A reader opened before the others close its file.
+                        let (address, kind, manifest, payload) = &samples[step % 6];
+                        let id = sha256_hex(manifest);
+                        let found = find(folder, *address, *kind, Some(&id)).unwrap();
+                        let (_, mut reader) = found[0].open(1 << 20, false).unwrap();
+                        assert!(all_held(folder, &containers[(worker + step) % 7].1));
+                        let mut whole = Vec::new();
+                        reader.read_to_end(&mut whole).unwrap();
+                        assert_eq!(&whole, payload);
+                        read_all(root, samples).unwrap();
+                        assert!(holding.files.lock().unwrap().len() <= 2);
+                    }
+                });
+            }
+        });
+    }
+
+    /// The remembered addresses are of all binaries a process reads. When no
+    /// more fit, a container is opened to look into it, and every answer is
+    /// the one it was before.
+    #[test]
+    fn lookups_past_the_bound_answer_the_same() {
+        if !in_own_process("lookups_past_the_bound_answer_the_same") {
+            return;
+        }
+        // Three releases' packs of the same addresses, a container each.
+        let release = |number: usize| -> Vec<Sample> {
+            samples()
+                .into_iter()
+                .map(|(address, kind, _, payload)| {
+                    let manifest = format!("{{\"{kind:?}\":{number}}}").into_bytes();
+                    (address, kind, manifest, payload)
+                })
+                .collect()
+        };
+        let answers = |root: &Path| {
+            let folder = directory(root, BINARY).unwrap();
+            let mut answers = Vec::new();
+            for number in 0..4 {
+                for (address, kind, manifest, _) in release(number) {
+                    let id = sha256_hex(&manifest);
+                    for address in [address, address + 1] {
+                        let pinned = find(&folder, address, kind, Some(&id)).unwrap();
+                        let mut any: Vec<String> = find(&folder, address, kind, None)
+                            .unwrap()
+                            .iter()
+                            .map(|located| located.artifact_id().unwrap())
+                            .collect();
+                        any.sort();
+                        let held = holds(&folder, address, kind, &id).unwrap();
+                        answers.push((pinned.len(), any, held));
+                    }
+                }
+            }
+            answers
+        };
+        let store = |label: &str| {
+            let scratch = Scratch::new(label);
+            for number in 0..3 {
+                publish(&scratch.0, &release(number));
+            }
+            clear_caches();
+            scratch
+        };
+        let room = store("held-room");
+        let expected = answers(&room.0);
+        assert_eq!(expected.iter().filter(|(_, _, held)| *held).count(), 18);
+        assert!(!held_addresses().lock().unwrap().full);
+
+        let room = || MAX_HELD_ADDRESSES - held_addresses().lock().unwrap().addresses.len();
+        let mut digest = [0xaa; 32];
+        for block in 0_u32.. {
+            digest[..4].copy_from_slice(&block.to_le_bytes());
+            let count = room().clamp(1, 4096) as u64;
+            let addresses: Vec<u64> = (0..count).collect();
+            let mut held = held_addresses().lock().unwrap();
+            held.remember(digest, graphs(&addresses), MAX_HELD_ADDRESSES);
+            if held.full {
+                break;
+            }
+        }
+        assert_eq!(room(), 0);
+        let known = || held_addresses().lock().unwrap().numbers.len();
+        let before = known();
+        // Without anything held, as one lookup has it, and with it, as a
+        // sweep has it, the first time and again.
+        let past = store("held-past");
+        assert_eq!(answers(&past.0), expected);
+        let _held = HeldContainers::new(&past.0, BINARY).unwrap();
+        for _ in 0..2 {
+            assert_eq!(answers(&past.0), expected);
+            for number in 0..3 {
+                read_all(&past.0, &release(number)).unwrap();
+            }
+        }
+        assert_eq!(known(), before, "a container was remembered past the bound");
+    }
+
+    /// A folder above a held container is replaced by one with an altered
+    /// container of the same name: the admitted file is read, or, once it is
+    /// not held, the altered one is opened and refused.
+    #[test]
+    fn a_folder_swapped_above_a_held_container_is_not_read() {
+        let scratch = Scratch::new("held-folder-swap");
+        let samples = samples();
+        let path = publish_raw(&scratch.0, &samples);
+        let genuine = fs::read(&path).unwrap();
+        clear_caches();
+        let held = HeldContainers::new(&scratch.0, BINARY).unwrap();
+        read_all(&scratch.0, &samples).unwrap();
+        let (objects, aside) = (scratch.0.join("objects"), scratch.0.join("aside"));
+        let plant = || {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &genuine).unwrap();
+            swap_a_section_of(&path);
+        };
+        let opens = || io_stats::counted::event(io_stats::Event::ContainerOpen);
+        // Windows does not move a folder that holds an open file.
+        let moved = fs::rename(&objects, &aside).is_ok();
+        assert!(moved || cfg!(windows));
+        if moved {
+            plant();
+        }
+        let before = opens();
+        read_all(&scratch.0, &samples).unwrap();
+        assert_eq!(opens(), before);
+
+        drop(held);
+        if !moved {
+            fs::rename(&objects, &aside).unwrap();
+            plant();
+        }
+        let _held = HeldContainers::new(&scratch.0, BINARY).unwrap();
+        let served = payloads(&scratch.0, &samples);
+        assert!(opens() > before);
+        assert!(served.iter().any(Result::is_err));
+        for (read, sample) in served.iter().zip(&samples) {
+            if let Ok(bytes) = read {
+                assert_eq!(bytes, &sample.3);
+            }
+        }
+    }
+
+    /// The folder of the containers is opened to others after one of them
+    /// was admitted: no other container in it is, and none at all once the
+    /// first is no longer held.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_opened_to_others_admits_no_further_container() {
+        use crate::store::trust;
+        let scratch = Scratch::new("held-folder-acl");
+        let root = scratch.0.join("store");
+        trust::prepare_store_root(&root).unwrap();
+        let samples = samples();
+        let (first, second) = samples.split_at(2);
+        let path = publish(&root, first);
+        publish(&root, second);
+        clear_caches();
+        let held = HeldContainers::new(&root, BINARY).unwrap();
+        read_all(&root, first).unwrap();
+        trust::tests::grant_world_read(path.parent().unwrap());
+        let unsafe_cache = |read: &Result<Vec<u8>>| {
+            read.as_ref()
+                .is_err_and(|error| error.is::<trust::UnsafeLocalCache>())
+        };
+        // The first is the admitted file, unless the grant reached it too.
+        for (read, sample) in payloads(&root, first).iter().zip(first) {
+            assert!(unsafe_cache(read) || read.as_ref().unwrap() == &sample.3);
+        }
+        assert!(payloads(&root, second).iter().all(unsafe_cache));
+        drop(held);
+        assert!(payloads(&root, &samples).iter().all(unsafe_cache));
+        clear_caches();
+        let _held = HeldContainers::new(&root, BINARY).unwrap();
+        assert!(payloads(&root, &samples).iter().all(unsafe_cache));
+    }
+
+    /// The earlier format is opened and admitted for every read, held or
+    /// not: its section checks would not tell a changed section.
+    #[test]
+    fn a_container_with_crc_sections_is_not_held() {
+        let current_root = Scratch::new("held-sha256");
+        let legacy_root = Scratch::new("held-crc32");
+        let samples = samples();
+        let current = publish_raw(&current_root.0, &samples);
+        as_crc_format(&current, &directory(&legacy_root.0, BINARY).unwrap());
+        clear_caches();
+        let _held = HeldContainers::new(&legacy_root.0, BINARY).unwrap();
+        let opens = || io_stats::counted::event(io_stats::Event::ContainerOpen);
+        read_all(&legacy_root.0, &samples).unwrap();
+        let before = opens();
+        read_all(&legacy_root.0, &samples).unwrap();
+        assert!(opens() >= before + samples.len() as u64);
+    }
+
+    /// A container others may write to is refused at the next read, also
+    /// when its handle was admitted before the access was given.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_container_opened_to_others_is_refused() {
+        use crate::store::trust;
+        let scratch = Scratch::new("held-acl");
+        let root = scratch.0.join("store");
+        trust::prepare_store_root(&root).unwrap();
+        let samples = samples();
+        let path = publish(&root, &samples);
+        clear_caches();
+        let _held = HeldContainers::new(&root, BINARY).unwrap();
+        read_all(&root, &samples).unwrap();
+        trust::tests::grant_world_read(&path);
+        for read in payloads(&root, &samples) {
+            let error = read.unwrap_err();
+            assert!(error.is::<trust::UnsafeLocalCache>(), "{error:#}");
         }
     }
 
@@ -4804,6 +5979,21 @@ mod tests {
         );
     }
 
+    /// One graph at each address.
+    fn graphs(addresses: &[u64]) -> impl Iterator<Item = (u64, Kind, [u8; PREFIX_BYTES])> + '_ {
+        addresses
+            .iter()
+            .map(|&address| (address, Kind::Graph, [0; PREFIX_BYTES]))
+    }
+
+    fn any_graph(address: u64) -> Sought {
+        Sought {
+            address,
+            kind: Kind::Graph,
+            prefix: None,
+        }
+    }
+
     fn xorshift(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -4832,12 +6022,12 @@ mod tests {
                 digest[..8].copy_from_slice(&index.to_le_bytes());
                 let kept: usize = model.iter().map(Vec::len).sum();
                 let fits = kept + addresses.len() <= max;
-                held.remember(digest, &addresses, max);
+                held.remember(digest, graphs(&addresses), max);
                 if fits {
                     model.push(addresses.clone());
                     // Remembering it again, with other addresses, changes
                     // nothing.
-                    held.remember(digest, &[1, 2, 3], max);
+                    held.remember(digest, graphs(&[1, 2, 3]), max);
                 }
                 assert_eq!(held.numbers.len(), model.len());
                 assert_eq!(
@@ -4847,6 +6037,7 @@ mod tests {
             }
             assert!(held.addresses.is_sorted());
             assert_eq!(held.addresses.len(), held.holders.len());
+            assert_eq!(held.addresses.len(), held.marks.len());
             assert_eq!(
                 held.addresses.len(),
                 model.iter().map(Vec::len).sum::<usize>()
@@ -4855,9 +6046,13 @@ mod tests {
                 let expected: Vec<u32> = (0..model.len() as u32)
                     .filter(|&number| model[number as usize].contains(&address))
                     .collect();
-                assert_eq!(held.holders_of(address), expected, "0x{address:x}");
+                let found: Vec<u32> = held.holders_of(any_graph(address)).collect();
+                assert_eq!(found, expected, "0x{address:x}");
                 for number in 0..model.len() as u32 {
-                    assert_eq!(held.holds(number, address), expected.contains(&number));
+                    assert_eq!(
+                        held.holds(number, any_graph(address)),
+                        expected.contains(&number)
+                    );
                 }
             }
         }
@@ -4912,12 +6107,13 @@ mod tests {
                 .sort_by(|a, b| (a.first, a.last, a.digest).cmp(&(b.first, b.last, b.digest)));
             let same = |held: &HeldAddresses, places: &Places| {
                 for address in 0x0ff8..0x1034 {
+                    let sought = any_graph(address);
                     let names = |found: Vec<&ContainerName>| -> Vec<String> {
                         found.iter().map(|name| name.file_name.clone()).collect()
                     };
                     assert_eq!(
-                        names(covering_by_address(&containers, places, address, held)),
-                        names(covering_by_walk(&containers, address, Some(held))),
+                        names(covering_by_address(&containers, places, sought, held)),
+                        names(covering_by_walk(&containers, sought, Some(held))),
                         "round {round}, 0x{address:x}"
                     );
                 }
@@ -4925,7 +6121,7 @@ mod tests {
             let mut later = Vec::new();
             for (digest, addresses) in &contents {
                 if xorshift(&mut state) % 2 == 0 {
-                    held.remember(*digest, addresses, max);
+                    held.remember(*digest, graphs(addresses), max);
                 } else {
                     later.push((*digest, addresses));
                 }
@@ -4935,7 +6131,7 @@ mod tests {
             // Containers remembered after the listing was first asked.
             for (digest, addresses) in later {
                 if xorshift(&mut state) % 3 != 0 {
-                    held.remember(digest, addresses, max);
+                    held.remember(digest, graphs(addresses), max);
                     same(&held, &places);
                 }
             }

@@ -373,20 +373,8 @@ fn typed_header(
     {
         return None;
     }
-    let mut original_params = Vec::new();
-    for (token, name) in params.iter().zip(names.get(..params.len())?) {
-        if token.kind != TokenKind::Param || token_text(header, token)? != *name {
-            return None;
-        }
-        original_params.push(format!("uint64_t {name}"));
-    }
-    if header.text
-        != format!(
-            "{original_type} {}({}) {{",
-            candidate.symbol,
-            original_params.join(", ")
-        )
-    {
+    let original_params = generic_parameters(header, params, names)?;
+    if header.text != format!("{original_type} {}({original_params}) {{", candidate.symbol) {
         return None;
     }
     let typed = types
@@ -399,6 +387,26 @@ fn typed_header(
         candidate.symbol,
         typed.join(", ")
     ))
+}
+
+/// The parameter list of a header without types: `params` are the first of
+/// `names`. A register the code only hands on carries the mark `/*?*/`; the
+/// declaration settles it.
+fn generic_parameters(line: &SourceLine, params: &[Token], names: &[&str]) -> Option<String> {
+    let mut list = Vec::with_capacity(params.len());
+    for (token, name) in params.iter().zip(names.get(..params.len())?) {
+        if token.kind != TokenKind::Param || token_text(line, token)? != *name {
+            return None;
+        }
+        let before = line.text.get(..token.start as usize)?;
+        let mark = if before.ends_with("/*?*/ uint64_t ") {
+            "/*?*/ "
+        } else {
+            ""
+        };
+        list.push(format!("{mark}uint64_t {name}"));
+    }
+    Some(list.join(", "))
 }
 
 fn discarded_return(line: &SourceLine) -> Option<String> {
@@ -755,6 +763,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_header_is_read_with_its_marks() {
+        let names = ["x0", "x1", "x2", "x3"];
+        let read = |text: &str| {
+            let mut line = return_line(text, 0);
+            let token = line.tokens.remove(0);
+            for name in names {
+                let Some(at) = text.find(&format!(" {name}")) else {
+                    break;
+                };
+                line.tokens.push(Token {
+                    start: at as u32 + 1,
+                    len: 2,
+                    kind: TokenKind::Param,
+                    ..token.clone()
+                });
+            }
+            generic_parameters(&line, &line.tokens, &names)
+        };
+        for list in [
+            "uint64_t x0, uint64_t x1",
+            "uint64_t x0, uint64_t x1, /*?*/ uint64_t x2, /*?*/ uint64_t x3",
+            "/*?*/ uint64_t x0",
+        ] {
+            assert_eq!(read(&format!("void f({list}) {{")).as_deref(), Some(list));
+        }
+        // A type of its own is not a header without types.
+        assert_ne!(
+            read("void f(uint32_t x0) {").as_deref(),
+            Some("uint32_t x0")
+        );
+    }
+
     fn ioctl_line(text: &str, extra_tokens: &[(&str, TokenKind)]) -> SourceLine {
         let call = SourceSpan {
             address: 0x1100,
@@ -866,14 +907,17 @@ mod tests {
             Ok((snapshot, image))
         };
         let entry = 0x400100;
-        let result = crate::onecall::decompile(
-            &crate::onecall::Session::new(root, &binary, &open),
-            &crate::onecall::Subject::Address(entry),
-            crate::onecall::DecompileOptions::default(),
-        )?;
+        let session = crate::onecall::Session::new(root, &binary, &open);
+        let result = crate::onecall::answered(&session, |session| {
+            crate::onecall::decompile(
+                session,
+                &crate::onecall::Subject::Address(entry),
+                crate::onecall::DecompileOptions::default(),
+            )
+        });
         let pin = result["decompilation"]["artifact_id"]
             .as_str()
-            .context("fixture decompilation did not publish a pin")?;
+            .with_context(|| format!("no pin in {result}"))?;
         let mut candidate = NativeCandidate {
             abi: "x86_64".to_owned(),
             symbol: "main".to_owned(),

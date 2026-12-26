@@ -1,0 +1,81 @@
+# The functions of the check, one in each line: result | name | parameters | body.
+# Written for this check. `struct rec`, `enum mode` and `u64` are in types.h.
+# Members, read, written and compared
+u64 | m_double | struct rec *p | u64 v; __builtin_memcpy(&v, &p->d, 8); return v;
+void | m_double_set | struct rec *p, u64 v | __builtin_memcpy(&p->d, &v, 8);
+void | m_double_copy | struct rec *p, struct rec *q | p->d = q->d;
+double | m_double_get | struct rec *p | return p->d;
+double | m_double_sum | struct rec *p | return p->d + p->more[1];
+unsigned | m_float | struct rec *p | unsigned v; __builtin_memcpy(&v, &p->f, 4); return v;
+float | m_int_as_float | struct rec *p | float v; __builtin_memcpy(&v, &p->n, 4); return v;
+u64 | m_wide | struct rec *p | return (unsigned)p->n;
+u64 | m_short | struct rec *p | return (unsigned short)p->s;
+u64 | m_char | struct rec *p | return (unsigned char)p->c;
+long long | m_signed | struct rec *p | return p->n;
+u64 | m_unsigned | struct rec *p | return p->u;
+u64 | m_shift | struct rec *p | return (unsigned)p->n >> 4;
+int | m_sar | struct rec *p | return p->n >> 4;
+u64 | m_shift_l | struct rec *p | return (u64)p->l >> 4;
+int | m_below | struct rec *p, unsigned k | return (unsigned)p->n < k;
+int | m_less | struct rec *p, int k | return p->n < k;
+int | m_below_const | struct rec *p | return (unsigned)p->n < 0x20;
+int | m_between | struct rec *p | return (unsigned)(p->n - 3) <= 10;
+int | m_byte_below | struct rec *p | return (unsigned char)p->c < 0x20;
+int | m_byte_is | struct rec *p | return (unsigned char)p->c == 0xc3;
+int | m_short_is | struct rec *p | return (unsigned short)p->s == 0xffff;
+int | m_bit | struct rec *p | return (p->c & 0x40) != 0;
+unsigned | m_div | struct rec *p, unsigned k | return k ? (unsigned)p->n / k : 0;
+u64 | m_rem | struct rec *p | return (u64)p->l % 10;
+u64 | m_enum | struct rec *p | return (unsigned)p->e >> 1;
+u64 | m_step | struct rec *p | return (u64)p->list + 4;
+u64 | m_step_struct | struct rec *p | return (u64)p->next + 0x38;
+u64 | m_mask | struct rec *p | return (u64)p->next & 7;
+void | m_bool_set | struct rec *p | p->b = p->n == 3;
+void | m_add | struct rec *p, int k | p->n += k; p->s += k; p->c ^= k;
+u64 | m_sum | struct rec *p, u64 k | return k + (unsigned)p->n;
+u64 | m_row | struct rec *p, u64 k | return (unsigned)p->row[k & 3];
+u64 | m_kept | struct rec *p | return (unsigned char)p->k * 3u;
+# Parameters
+u64 | p_wide | int n | return (unsigned)n;
+unsigned | p_shift | int n | return (unsigned)n >> 4;
+int | p_sar | int n | return n >> 4;
+unsigned | p_div | int n, int m | return m ? (unsigned)n / (unsigned)m : 0;
+unsigned | p_rem | int n, int m | return m ? (unsigned)n % (unsigned)m : 0;
+int | p_below | int n, int m | return (unsigned)n < (unsigned)m;
+int | p_less | int n, int m | return n < m;
+u64 | p_shift_l | long long n | return (u64)n >> 4;
+int | p_below_l | long long n | return (u64)n < 16;
+long long | p_signed | int n | return n;
+u64 | p_short | short n | return (unsigned short)n;
+int | p_char | char n | return (unsigned char)n > 0x7f;
+int | p_range | int c | return (unsigned)(c - '0') < 10;
+u64 | p_mix | int n, long long m | return (unsigned)n + (u64)m;
+# Elements of arrays
+u64 | e_int | const int *a | return (unsigned)a[0] + (u64)(unsigned)a[1];
+u64 | e_short | const short *a, u64 i | return (unsigned short)a[i & 3];
+u64 | e_double | const double *a | u64 v; __builtin_memcpy(&v, &a[1], 8); return v;
+int | e_count | const signed char *a | int n = 0; for (int i = 0; i < 8; i++) n += (unsigned char)a[i] >= 0x80; return n;
+# Steps of pointers
+u64 | t_back | struct rec *p | return (u64)(p->list - 4);
+u64 | t_next | struct rec *p | return (u64)(p->next - 1);
+u64 | t_first | struct rec *p | return (u64)(p->next + 1);
+u64 | t_member | struct rec *p | return (u64)&p->next->l;
+u64 | t_inner | struct rec *p | return (u64)&p->next->more[1];
+u64 | t_bytes | struct rec *p | return (u64)p->next + 3;
+u64 | t_index | struct rec *p, u64 k | return (u64)&p->list[k];
+u64 | t_index_int | struct rec *p, int k | return (u64)&p->list[k];
+u64 | t_index_back | struct rec *p, u64 k | return (u64)(p->list - k);
+u64 | t_rows | struct rec *p, u64 k | return (u64)&p->next[k].l;
+void | t_advance | struct rec *p | p->list += 2;
+void | t_retreat | struct rec *p | p->next--;
+void | t_advance_bytes | struct rec *p | *(u64 *)&p->list += 3;
+void | t_advance_by | struct rec *p, u64 k | p->list += k;
+int | t_below | struct rec *p, u64 k | return (u64)(p->list - 2) < k;
+int | t_equal | struct rec *p, u64 k | return (u64)&p->next->n == k;
+u64 | t_masked | struct rec *p | return (u64)(p->list + 4) & 0xff0;
+int | t_loop | const int *a, int n | int s = 0; for (const int *e = a + 8; a < e; a += 2) s += *a ^ n; return s;
+u64 | t_pick | const int *a, u64 k | return (unsigned)*(const int *)((const char *)a + ((k & 3) << 2));
+# A global variable
+unsigned | g_shift | void | return (unsigned)gn >> 4;
+u64 | g_wide | void | return (unsigned)gn;
+int | g_less | int k | return gn < k;

@@ -154,7 +154,9 @@ impl<'a> Classes<'a> {
         match &self.objc.classes[index].superclass {
             ClassTarget::Local { name, .. } => name.as_deref().map(Some).ok_or(()),
             ClassTarget::Null => Ok(None),
-            ClassTarget::Imported { .. } | ClassTarget::Unresolved { .. } => Err(()),
+            ClassTarget::OtherImage { .. }
+            | ClassTarget::Imported { .. }
+            | ClassTarget::Unresolved { .. } => Err(()),
         }
     }
 

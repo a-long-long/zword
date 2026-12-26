@@ -905,12 +905,16 @@ impl<'e, 'a> Run<'e, 'a> {
         let mut imports = memory::Imports::default();
         if image.info.format == "elf" {
             match image.elf_relative_relocations(MAX_RELOCATIONS) {
-                Ok((rows, truncated)) => {
-                    fixups.extend(rows.into_iter().map(|(slot, value)| (slot, value, 8)));
-                    if truncated {
-                        memory_notes.push(format!(
+                Ok(found) => {
+                    fixups.extend(found.rows.into_iter().map(|(slot, value)| (slot, value, 8)));
+                    match found.incomplete {
+                        None => {}
+                        Some(crate::elf_relr::LIMIT) => memory_notes.push(format!(
                             "only the first {MAX_RELOCATIONS} relative relocations are applied"
-                        ));
+                        )),
+                        Some(reason) => memory_notes.push(format!(
+                            "not all relative relocations are applied: {reason}"
+                        )),
                     }
                 }
                 Err(error) => {

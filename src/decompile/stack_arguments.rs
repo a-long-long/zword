@@ -25,12 +25,12 @@
 //!   is unread: the return-types, pair-results and float-results layers
 //!   leave such a function's result in place.
 
-use crate::ir::CallConvention;
+use crate::ir::{BinaryOp, CallConvention};
 
 use super::calls::{
     entry_stack_offset, incoming_stack_base, stack_argument_slot_bytes, stack_pointer,
 };
-use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId, VarId};
+use super::hir::{ArgLoc, Function, Op, Target, Terminator, Value, ValueId, VarId};
 use crate::ssa::Variable;
 
 /// Incoming stack slots one answer describes, bit `i` for slot `i`.
@@ -67,10 +67,30 @@ pub(crate) fn takes_stack_arguments(convention: CallConvention) -> bool {
     )
 }
 
+/// The conventions whose incoming slots are read in a body. A 32-bit ARM call
+/// asks about them where its own list ends in front of one
+/// (`calls::arm::stack_arguments`).
+pub(crate) fn reads_stack_slots(convention: CallConvention) -> bool {
+    takes_stack_arguments(convention) || is_aapcs32(convention)
+}
+
+const fn is_aapcs32(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+    )
+}
+
 /// The offset of `value` from the stack pointer's entry value, following
 /// additions and subtractions of constants (an unsimplified body computes
 /// `rsp - 8 + 0x30` in two steps).
 pub(crate) fn deep_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    let (base, offset) = base_and_offset(function, value)?;
+    matches!(function.value(base).op, Op::LiveIn(var) if var == sp).then_some(offset)
+}
+
+/// The value that `value` lies a constant above or below, and how far above.
+pub(crate) fn base_and_offset(function: &Function, value: ValueId) -> Option<(ValueId, i64)> {
     let mut offset = 0i64;
     let mut at = value;
     for _ in 0..MAX_OFFSET_STEPS {
@@ -84,7 +104,6 @@ pub(crate) fn deep_stack_offset(function: &Function, value: ValueId, sp: VarId) 
             _ => None,
         };
         match &current.op {
-            Op::LiveIn(var) if *var == sp => return Some(offset),
             Op::Bin(crate::ir::BinaryOp::Add, a, b) => {
                 if let Some(constant) = constant(*b) {
                     offset = offset.checked_add(constant)?;
@@ -98,7 +117,7 @@ pub(crate) fn deep_stack_offset(function: &Function, value: ValueId, sp: VarId) 
                 offset = offset.checked_sub(constant(*b)?)?;
                 at = *a;
             }
-            _ => return None,
+            _ => return Some((at, offset)),
         }
     }
     None
@@ -117,7 +136,7 @@ pub(crate) fn body_slots(
     tail_jumps: &[u64],
     widths: &mut StackWidths,
 ) -> (u32, Vec<(u64, u32)>, u32) {
-    if !takes_stack_arguments(convention) {
+    if !reads_stack_slots(convention) {
         return (0, Vec::new(), 0);
     }
     let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
@@ -135,7 +154,7 @@ pub(crate) fn body_slots(
         // tail jump hands every slot on as it came.
         return (
             0,
-            forwarded_at_jumps(function, None, tail_jumps, u32::MAX),
+            forwarded_at_jumps(function, None, tail_jumps, u32::MAX).0,
             0,
         );
     };
@@ -180,6 +199,10 @@ pub(crate) fn body_slots(
                         let bytes = (end - base - index * word).min(word) as u8;
                         let width = &mut widths.bytes[index as usize];
                         *width = (*width).max(bytes);
+                        // 8 bytes are two words of the arguments.
+                        if is_aapcs32(convention) {
+                            read |= 1 << index;
+                        }
                     }
                 } else {
                     // A second load through an unresolved address may
@@ -234,22 +257,211 @@ pub(crate) fn body_slots(
             *width = 0;
         }
     }
-    let forwarded = forwarded_at_jumps(function, Some(sp), tail_jumps, !stored);
+    let (forwarded, _) = forwarded_at_jumps(function, Some(sp), tail_jumps, !stored);
     (read, forwarded, interior & !stored)
+}
+
+/// The first stack slot from which on `function`, all of whose code is known,
+/// reads none, at most `MAX_STACK_ARGUMENTS`, and the functions it jumps on to
+/// with the stack as it came. A slot that it writes as well counts as read.
+/// `None` where that is not known, which is so for a variadic function:
+/// `va_start` stores the address of a slot, and `va_arg` reads through it.
+pub(crate) fn end_of_reads(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+) -> Option<(u8, Vec<u64>)> {
+    let base = incoming_stack_base(convention)?;
+    let word = stack_argument_slot_bytes(convention);
+    // Without a return address in front of it, the first slot has the address
+    // of the empty frame, which a body uses for other reasons.
+    if base < word {
+        return None;
+    }
+    let root = stack_pointer(convention)?;
+    let sp = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
+        .map(|index| index as VarId);
+    let exits = function.blocks.iter().filter(|block| match &block.term {
+        Terminator::TailCall { .. } => true,
+        Terminator::IndirectJump { targets, .. } | Terminator::Unrecovered { targets, .. } => {
+            targets.is_empty()
+        }
+        _ => false,
+    });
+    let (jumps, listed) = forwarded_at_jumps(function, sp, tail_jumps, u32::MAX);
+    if listed != exits.count() {
+        return None;
+    }
+    let end = match sp {
+        Some(sp) => last_read(function, sp, base, word)?,
+        None => 0,
+    };
+    Some((end, jumps.into_iter().map(|(to, _)| to).collect()))
+}
+
+/// The first slot of `word` bytes, from `base` above the stack pointer at the
+/// entry, from which on no load of the body lies. `None` where a load may lie
+/// there and it is not known in which slot, or where the body uses the address
+/// of a word above its return address for anything but a load or store of its
+/// own: it may keep the address or pass it on.
+fn last_read(function: &Function, sp: VarId, base: i64, word: i64) -> Option<u8> {
+    let places = places(function, sp)?;
+    let above = |id: ValueId| {
+        matches!(places[id as usize],
+            Some(Place::At(offset) | Place::Near(offset)) if offset >= word)
+    };
+    let limit = base + word * super::calls::MAX_STACK_ARGUMENTS as i64;
+    let mut end = 0;
+    let mut given = false;
+    for value in &function.values {
+        match &value.op {
+            Op::Load { addr, .. } => match places[*addr as usize] {
+                Some(Place::At(offset)) => {
+                    let behind = offset.saturating_add(i64::from(value.bits.div_ceil(8)));
+                    end = end.max((behind.clamp(base, limit) - base + word - 1) / word);
+                }
+                Some(Place::Near(offset)) if offset >= word => return None,
+                Some(Place::Open) => return None,
+                _ => {}
+            },
+            Op::Store { v, .. } => given |= above(*v),
+            // The value has a place of its own.
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, ..) | Op::Phi { .. } => {}
+            op => op.for_each_operand(|operand| given |= above(operand)),
+        }
+    }
+    for block in &function.blocks {
+        if !matches!(block.term, Terminator::Return { .. }) {
+            block
+                .term
+                .for_each_operand(|operand| given |= above(operand));
+        }
+    }
+    (!given).then_some(end as u8)
+}
+
+/// Where a value points.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Not to the stack, as far as the code shows.
+    Elsewhere,
+    /// So far above the stack pointer at the entry.
+    At(i64),
+    /// Into an object there, or to one of several places, this the highest.
+    Near(i64),
+    /// To the stack, and it is not known where.
+    Open,
+}
+
+/// Rounds after which a join in a loop keeps its place: a pointer that runs
+/// over an array of the frame does not leave it.
+const PLACE_ROUNDS: usize = 4;
+
+/// The [`Place`] of each value of `function`, where they can be told; `None`
+/// for a value that nothing reaches.
+fn places(function: &Function, sp: VarId) -> Option<Vec<Option<Place>>> {
+    use Place::{At, Elsewhere, Near, Open};
+    let constant = |id: ValueId| match function.value(id) {
+        Value {
+            op: Op::Const(constant),
+            bits: 32,
+            ..
+        } => Some(i64::from(constant.get() as u32 as i32)),
+        Value {
+            op: Op::Const(constant),
+            ..
+        } => Some(constant.get() as u64 as i64),
+        _ => None,
+    };
+    let away = |place: Place, by: Option<i64>| match (place, by) {
+        (At(offset), Some(by)) => At(offset.saturating_add(by)),
+        (Near(offset), Some(by)) => Near(offset.saturating_add(by)),
+        (At(offset) | Near(offset), None) => Near(offset),
+        (Elsewhere | Open, _) => place,
+    };
+    let join = |a: Place, b: Place| match (a, b) {
+        _ if a == b => a,
+        (Open, _) | (_, Open) => Open,
+        (At(a) | Near(a), At(b) | Near(b)) => Near(a.max(b)),
+        (Elsewhere, At(offset) | Near(offset)) | (At(offset) | Near(offset), Elsewhere) => {
+            Near(offset)
+        }
+        (Elsewhere, Elsewhere) => Elsewhere,
+    };
+    let mut places: Vec<Option<Place>> = vec![None; function.values.len()];
+    for round in 0..2 * PLACE_ROUNDS {
+        let mut settled = true;
+        for (id, value) in function.values.iter().enumerate() {
+            let at = |id: ValueId| places[id as usize];
+            let place = match &value.op {
+                Op::LiveIn(var) if *var == sp => Some(At(0)),
+                Op::Unknown { var, .. } if *var == sp => Some(Open),
+                Op::Phi { .. } if round >= PLACE_ROUNDS && places[id].is_some() => continue,
+                Op::Phi { inputs, .. } => inputs
+                    .iter()
+                    .filter_map(|&(_, input)| at(input))
+                    .reduce(join),
+                Op::Select { t, f, .. } => at(*t).into_iter().chain(at(*f)).reduce(join),
+                Op::Bin(BinaryOp::Add, a, b) => match (at(*a), at(*b)) {
+                    (Some(Elsewhere), Some(place)) => Some(away(place, constant(*a))),
+                    (Some(place), Some(Elsewhere)) => Some(away(place, constant(*b))),
+                    (Some(_), Some(_)) => Some(Open),
+                    _ => None,
+                },
+                Op::Bin(BinaryOp::Subtract, a, b) => match (at(*a), at(*b)) {
+                    (Some(place), Some(Elsewhere)) => {
+                        Some(away(place, constant(*b).map(i64::wrapping_neg)))
+                    }
+                    // How far one address lies from another.
+                    (Some(_), Some(_)) => Some(Elsewhere),
+                    _ => None,
+                },
+                // An aligned address lies at most so high.
+                Op::Bin(BinaryOp::And, a, b)
+                    if constant(*b).is_some_and(|mask| (-4096..0).contains(&mask)) =>
+                {
+                    at(*a).map(|place| away(place, None))
+                }
+                Op::Bin(..)
+                | Op::Not(_)
+                | Op::Neg(_)
+                | Op::Ext { .. }
+                | Op::Extract { .. }
+                | Op::Insert { .. } => {
+                    let mut from_stack = false;
+                    value.op.for_each_operand(|operand| {
+                        from_stack |= !matches!(at(operand), None | Some(Elsewhere));
+                    });
+                    Some(if from_stack { Open } else { Elsewhere })
+                }
+                _ => Some(Elsewhere),
+            };
+            settled &= places[id] == place;
+            places[id] = place;
+        }
+        if settled {
+            return Some(places);
+        }
+    }
+    None
 }
 
 /// The slots `handed` each direct tail jump of the body hands on, by its
 /// destination: those a jump made with the stack pointer at its entry
-/// value leaves in place.
+/// value leaves in place. And the number of these jumps.
 fn forwarded_at_jumps(
     function: &Function,
     sp: Option<VarId>,
     tail_jumps: &[u64],
     handed: u32,
-) -> Vec<(u64, u32)> {
+) -> (Vec<(u64, u32)>, usize) {
     let mut forwarded: Vec<(u64, u32)> = Vec::new();
+    let mut jumps = 0;
     if handed == 0 {
-        return forwarded;
+        return (forwarded, jumps);
     }
     for (index, block) in function.blocks.iter().enumerate() {
         // The destination and the stack pointer's value at the jump, when
@@ -331,6 +543,7 @@ fn forwarded_at_jumps(
         if !at_entry {
             continue;
         }
+        jumps += 1;
         let destination = &destination;
         match forwarded
             .iter_mut()
@@ -341,7 +554,33 @@ fn forwarded_at_jumps(
         }
     }
     forwarded.sort_unstable();
-    forwarded
+    (forwarded, jumps)
+}
+
+/// Where the reads of the function at `entry` end ([`end_of_reads`]), if the
+/// functions it jumps on to with the stack as it came, and those they jump to,
+/// are all known to read nothing of it. `body` gives the answer for one body.
+pub(crate) fn resolve_end(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<(u8, Vec<u64>)>,
+) -> Option<u8> {
+    let (end, mut work) = body(entry)?;
+    let mut seen = vec![entry];
+    while let Some(address) = work.pop() {
+        if seen.contains(&address) {
+            continue;
+        }
+        if seen.len() == super::callee_reads::MAX_BODIES {
+            return None;
+        }
+        seen.push(address);
+        let (reads, next) = body(address)?;
+        if reads != 0 {
+            return None;
+        }
+        work.extend(next);
+    }
+    Some(end)
 }
 
 /// The incoming stack slots the function at `entry` reads, following what

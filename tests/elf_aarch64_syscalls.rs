@@ -17,6 +17,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -77,7 +81,7 @@ fn decompile(scratch: &fixtures::Scratch, path: &Path, address: &str) -> Value {
         .arg(scratch.0.join("store"))
         .env("HOME", scratch.0.join("home"))
         .env("ZWORD_STATE_DIR", scratch.0.join("st"))
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),

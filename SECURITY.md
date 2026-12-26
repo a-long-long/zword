@@ -156,7 +156,7 @@ Internal code reviews of the parsers, the MCP surface, execution features, the s
   | --- | --- | --- |
   | Windows (MSVC, x64 and arm64) | ASLR, high-entropy ASLR, DEP (linker defaults) | Control Flow Guard (not enabled yet) |
   | Linux (gnu, x64 and arm64) | PIE, full RELRO (`-z relro -z now`), non-executable stack, no text relocations, no writable and executable segment (rustc defaults) | |
-  | macOS (arm64 and x86-64) | PIE, non-executable stack | Code signature, hardened runtime (releases are not signed yet) |
+  | macOS (arm64) | PIE, non-executable stack | Code signature, hardened runtime (releases are not signed yet) |
 
   All targets must use the system allocator and contain no `ZWORD_BENCH_*` switch name (the `bench-switches` Cargo feature is off).
 - **Verifying a download.** Each release has a `SHA256SUMS` manifest and GitHub build provenance; `docs/install.md` shows the `gh attestation verify` command.

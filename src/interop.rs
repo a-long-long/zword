@@ -176,6 +176,11 @@ pub fn image_facts(
                 .unwrap_or(0)
                 & !0xfff
         }
+        Details::Gba => loaded
+            .iter()
+            .filter_map(|region| region.address)
+            .min()
+            .unwrap_or(0),
         Details::Mach(_) => layout
             .segments
             .iter()

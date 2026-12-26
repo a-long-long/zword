@@ -106,9 +106,11 @@ impl Printer<'_> {
 
     /// The operand of a division or multiplication as an expression of
     /// `bits` bits, through `source_operand` without its `src=` label.
+    #[allow(clippy::too_many_arguments)]
     fn typed_source(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         source: &IrValue,
         bits: u16,
         signed: bool,
@@ -116,7 +118,7 @@ impl Printer<'_> {
         args: &[ValueId],
     ) -> bool {
         let _ = write!(line.text, "({}int{bits}_t)(", if signed { "" } else { "u" });
-        let printed = self.source_operand_as(line, source, bits, reads, args, false, "");
+        let printed = self.source_operand_as(line, id, source, bits, reads, args, false, "");
         line.text.push(')');
         printed
     }
@@ -330,6 +332,7 @@ impl Printer<'_> {
     pub(super) fn exact_x86_effect(
         &mut self,
         line: &mut Line,
+        id: ValueId,
         effect: &Effect,
         reads: &[crate::decompile::hir::VarId],
         args: &[ValueId],
@@ -347,11 +350,14 @@ impl Printer<'_> {
                 signed,
                 ref dividend_low,
                 ref dividend_high,
+                ia32,
+                ..
             } => {
                 let Some(pair) = crate::ir::x86_divide_registers(
                     bits,
                     dividend_low.as_ref(),
                     dividend_high.as_ref(),
+                    ia32,
                 ) else {
                     return false;
                 };
@@ -374,7 +380,7 @@ impl Printer<'_> {
                 let _ = write!(line.text, "(uint{bits}_t)(");
                 self.typed_low(line, low, bits, signed);
                 line.text.push_str(operator);
-                let printed = self.typed_source(line, divisor, bits, signed, reads, args);
+                let printed = self.typed_source(line, id, divisor, bits, signed, reads, args);
                 line.text.push(')');
                 printed
             }
@@ -384,11 +390,14 @@ impl Printer<'_> {
                 signed,
                 ref accumulator,
                 ref product_high,
+                ia32,
+                ..
             } => {
                 let Some(pair) = crate::ir::x86_wide_multiply_registers(
                     bits,
                     accumulator.as_ref(),
                     product_high.as_ref(),
+                    ia32,
                 ) else {
                     return false;
                 };
@@ -401,7 +410,8 @@ impl Printer<'_> {
                         let _ = write!(line.text, "(uint{bits}_t)(");
                         self.typed_low(line, low, bits, false);
                         line.text.push_str(" * ");
-                        let printed = self.typed_source(line, multiplier, bits, false, reads, args);
+                        let printed =
+                            self.typed_source(line, id, multiplier, bits, false, reads, args);
                         line.text.push(')');
                         printed
                     }
@@ -418,7 +428,7 @@ impl Printer<'_> {
                         self.operand(line, low, UNARY);
                         let _ = write!(line.text, " * ({wide})");
                         let printed =
-                            self.typed_source(line, multiplier, bits, signed, reads, args);
+                            self.typed_source(line, id, multiplier, bits, signed, reads, args);
                         let _ = write!(line.text, ") >> {bits})");
                         printed
                     }

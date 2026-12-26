@@ -18,6 +18,8 @@
 //! B+0x10000 branch islands (r-x)            split: subcache .01
 //! B+0x11000 __DATA of both images (rw-, slide info)  split: .01
 //! B+0x20000 shared __LINKEDIT (r--)         split: subcache .02
+//! B+0x30000 nothing of image 1 (r--)        unused_subcache: .03
+//! B+0x40000 shared Objective-C names (r--)  shared_names: .04
 //! ```
 #![allow(dead_code)]
 
@@ -38,6 +40,18 @@ pub const DATA_SIZE: u64 = 0x4000;
 pub const LINKEDIT: u64 = B + 0x20000;
 pub const LINKEDIT_SIZE: u64 = 0x8000;
 pub const UNUSED_REGION: u64 = B + 0x30000;
+/// A method list of a category that image 0 adds to `FooClass`.
+pub const OTHER_METHOD_LIST: u64 = UNUSED_REGION + 0x800;
+pub const NAMES_REGION: u64 = B + 0x40000;
+pub const NAMES_SIZE: u64 = 0x2000;
+/// The strings of caches with `shared_names`: selectors first.
+pub const SHARED_NAMES: u64 = NAMES_REGION + 0x1000;
+pub const SHARED_CLASS_NAME: u64 = SHARED_NAMES + 0x40;
+pub const SHARED_SUPER_NAME: u64 = SHARED_NAMES + 0x60;
+pub const SHARED_PROTOCOL_NAME: u64 = SHARED_NAMES + 0x80;
+pub const SHARED_METHOD_TYPES: u64 = SHARED_NAMES + 0xa0;
+/// The list of the method lists of `FooClass`: its own and that of image 0.
+pub const LIST_OF_LISTS: u64 = SHARED_NAMES + 0x100;
 
 // Image 0 functions.
 pub const READ: u64 = T0 + 0x800;
@@ -73,10 +87,16 @@ pub const CLASS: u64 = D1 + 0x40;
 pub const METACLASS: u64 = D1 + 0x68;
 pub const CLASS_RO: u64 = D1 + 0x90;
 pub const META_RO: u64 = D1 + 0xE0;
+/// A protocol and its list slot, in caches with `shared_names`.
+pub const PROTOCOL: u64 = D1 + 0x130;
+pub const PROTOLIST: u64 = D1 + 0x1A0;
 pub const D1_SIZE: u64 = 0x200;
 // Image 0 __DATA, on the second 4 KiB page.
 pub const D0: u64 = DATA + 0x1000;
 pub const D0_SIZE: u64 = 0x100;
+/// The superclass of `FooClass` in caches with `shared_names`.
+pub const SUPERCLASS: u64 = D0 + 0x20;
+pub const SUPER_RO: u64 = D0 + 0x50;
 
 pub const SEL_DO_THING: u64 = SELECTORS;
 pub const SEL_INIT: u64 = SELECTORS + 8;
@@ -107,6 +127,9 @@ pub struct Spec {
     pub split: bool,
     /// An unrelated, valid third subcache for targeted-selection tests.
     pub unused_subcache: bool,
+    /// The strings of Objective-C classes and a list of method lists in a
+    /// fourth subcache, as in current caches.
+    pub shared_names: bool,
     /// Cache-local symbols in a `.symbols` file instead of the main file.
     pub symbols_file: bool,
     /// Header layout before `mappingWithSlide` (mappingOffset 0x138).
@@ -122,6 +145,7 @@ impl Spec {
             slide,
             split: false,
             unused_subcache: false,
+            shared_names: false,
             symbols_file: false,
             legacy_header: slide == Slide::V1Legacy,
             padding: 0,
@@ -135,6 +159,18 @@ impl Spec {
         self.split = true;
         self.unused_subcache = true;
         self
+    }
+    pub fn shared_names(mut self) -> Self {
+        self.shared_names = true;
+        self.unused_subcache()
+    }
+    /// The addresses of the selector strings `doThing` and `init`.
+    pub fn selectors(&self) -> (u64, u64) {
+        if self.shared_names {
+            (SHARED_NAMES, SHARED_NAMES + 8)
+        } else {
+            (SEL_DO_THING, SEL_INIT)
+        }
     }
     pub fn symbols_file(mut self) -> Self {
         self.symbols_file = true;
@@ -175,21 +211,36 @@ pub fn pointers(spec: &Spec) -> Vec<(u64, Pointer)> {
     } else {
         Pointer::Plain(READ)
     };
+    // Bit 0 of a method list pointer marks a list of lists.
+    let (class_name, methods) = if spec.shared_names {
+        (SHARED_CLASS_NAME, LIST_OF_LISTS | 1)
+    } else {
+        (CLASS_NAME, METHOD_LIST)
+    };
     let mut list = vec![
         (GOT, got0),
         (GOT + 8, Pointer::Plain(WRITE)),
         (CLASSLIST, Pointer::Plain(CLASS)),
-        (SELREFS, Pointer::Plain(SEL_DO_THING)),
+        (SELREFS, Pointer::Plain(spec.selectors().0)),
         (CONST, Pointer::Plain(BAR)),
         (CLASS, Pointer::Plain(METACLASS)),
         (CLASS + 32, Pointer::Plain(CLASS_RO)),
         (METACLASS + 32, Pointer::Plain(META_RO)),
-        (CLASS_RO + 24, Pointer::Plain(CLASS_NAME)),
-        (CLASS_RO + 32, Pointer::Plain(METHOD_LIST)),
-        (META_RO + 24, Pointer::Plain(CLASS_NAME)),
+        (CLASS_RO + 24, Pointer::Plain(class_name)),
+        (CLASS_RO + 32, Pointer::Plain(methods)),
+        (META_RO + 24, Pointer::Plain(class_name)),
         (META_RO + 32, Pointer::Plain(META_METHOD_LIST)),
         (D0, Pointer::Plain(WRITE)),
     ];
+    if spec.shared_names {
+        list.extend([
+            (CLASS + 8, Pointer::Plain(SUPERCLASS)),
+            (SUPERCLASS + 32, Pointer::Plain(SUPER_RO)),
+            (SUPER_RO + 24, Pointer::Plain(SHARED_SUPER_NAME)),
+            (PROTOLIST, Pointer::Plain(PROTOCOL)),
+            (PROTOCOL + 8, Pointer::Plain(SHARED_PROTOCOL_NAME)),
+        ]);
+    }
     if auth {
         // A data-key signed pointer with a discriminator only.
         list.push((D0 + 8, Pointer::Auth(HELPER, 2, false)));
@@ -257,8 +308,12 @@ impl Placement {
             ("", address - B)
         } else if address < LINKEDIT {
             (".01", address - ISLAND_REGION)
-        } else {
+        } else if address < UNUSED_REGION {
             (".02", address - LINKEDIT)
+        } else if address < NAMES_REGION {
+            (".03", address - UNUSED_REGION)
+        } else {
+            (".04", address - NAMES_REGION)
         }
     }
 }
@@ -267,6 +322,8 @@ struct Files {
     main: Vec<u8>,
     sub1: Vec<u8>,
     sub2: Vec<u8>,
+    sub3: Vec<u8>,
+    sub4: Vec<u8>,
     placement: Placement,
 }
 
@@ -275,7 +332,9 @@ impl Files {
         match suffix {
             "" => &mut self.main,
             ".01" => &mut self.sub1,
-            _ => &mut self.sub2,
+            ".02" => &mut self.sub2,
+            ".03" => &mut self.sub3,
+            _ => &mut self.sub4,
         }
     }
     fn vm(&mut self, address: u64, data: &[u8]) {
@@ -807,14 +866,15 @@ fn slide_info(spec: &Spec, files: &mut Files) -> Vec<u8> {
 
 // ---- ObjC ----
 
-fn objc(files: &mut Files) {
+fn objc(spec: &Spec, files: &mut Files) {
+    let (do_thing, init) = spec.selectors();
     // objc_optimization header (dyld ObjCOptimizationHeader): version 1,
     // flags, then cache VM offsets.
     files.vm32(OBJC_OPT, 1);
     files.vm32(OBJC_OPT + 4, 0);
     files.vm64(OBJC_OPT + 8, HEADER_INFO - B);
     files.vm64(OBJC_OPT + 24, SELECTOR_TABLE - B);
-    files.vm64(OBJC_OPT + 48, SELECTORS - B);
+    files.vm64(OBJC_OPT + 48, do_thing - B);
     // header_info_ro: count, entsize, then {mhdr_offset, info_offset}
     // relative to each field.
     files.vm32(HEADER_INFO, 2);
@@ -835,19 +895,22 @@ fn objc(files: &mut Files) {
     files.vm32(t + 16, 0);
     files.vm32(t + 20, 8);
     let offsets = t + 32 + 1024 + 8 + 4;
-    let entries = [(SEL_DO_THING - t) as i32, 16, (SEL_INIT - t) as i32, 16];
+    let entries = [(do_thing - t) as i32, 16, (init - t) as i32, 16];
     for (index, offset) in entries.iter().enumerate() {
         files.vm(offsets + 4 * index as u64, &offset.to_le_bytes());
     }
-    files.vm(SEL_DO_THING, b"doThing\0");
-    files.vm(SEL_INIT, b"init\0");
+    files.vm(do_thing, b"doThing\0");
+    files.vm(init, b"init\0");
     // Image 1 class: class_ro_t name/methods are slid pointers (see
     // `pointers`); the method list is relative with direct selectors.
-    files.vm(CLASS_NAME, b"FooClass\0");
+    if !spec.shared_names {
+        files.vm(CLASS_NAME, b"FooClass\0");
+    }
     files.vm32(METHOD_LIST, 0x8000_0000 | 0x4000_0000 | 12);
     files.vm32(METHOD_LIST + 4, 1);
     let entry = METHOD_LIST + 8;
-    files.vm(entry, &((SEL_DO_THING - SELECTORS) as i32).to_le_bytes());
+    // The first string at the base of direct selectors.
+    files.vm(entry, &0_i32.to_le_bytes());
     files.vm(entry + 4, &0_i32.to_le_bytes());
     files.vm(
         entry + 8,
@@ -858,7 +921,7 @@ fn objc(files: &mut Files) {
     files.vm32(META_METHOD_LIST, 0x8000_0000 | 12);
     files.vm32(META_METHOD_LIST + 4, 1);
     let entry = META_METHOD_LIST + 8;
-    files.vm(entry, &(SEL_INIT.wrapping_sub(entry) as i32).to_le_bytes());
+    files.vm(entry, &(init.wrapping_sub(entry) as i32).to_le_bytes());
     files.vm(entry + 4, &0_i32.to_le_bytes());
     files.vm(
         entry + 8,
@@ -866,6 +929,38 @@ fn objc(files: &mut Files) {
     );
     // class_ro_t flags: meta for the metaclass.
     files.vm32(META_RO, 1);
+    if spec.shared_names {
+        shared_names(files);
+    }
+}
+
+/// The strings and lists outside of image 1 that its class uses.
+fn shared_names(files: &mut Files) {
+    files.vm(SHARED_CLASS_NAME, b"FooClass\0");
+    files.vm(SHARED_SUPER_NAME, b"BaseClass\0");
+    files.vm(SHARED_PROTOCOL_NAME, b"Drawable\0");
+    files.vm(SHARED_METHOD_TYPES, b"v16@0:8\0");
+    let types = METHOD_LIST + 12;
+    let distance = SHARED_METHOD_TYPES.wrapping_sub(types) as i32;
+    files.vm(types, &distance.to_le_bytes());
+    // relative_list_list_t: entry size, count, then for each list the index
+    // of its image in 16 bits and its distance from the entry in 48.
+    files.vm32(LIST_OF_LISTS, 8);
+    files.vm32(LIST_OF_LISTS + 4, 2);
+    for (index, (image, list)) in [(0, OTHER_METHOD_LIST), (1, METHOD_LIST)]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = LIST_OF_LISTS + 8 + 8 * index as u64;
+        files.vm64(entry, (list.wrapping_sub(entry) << 16) | image);
+    }
+    // The other image's method is also called `doThing`.
+    files.vm32(OTHER_METHOD_LIST, 0x8000_0000 | 0x4000_0000 | 12);
+    files.vm32(OTHER_METHOD_LIST + 4, 1);
+    let imp = OTHER_METHOD_LIST + 16;
+    files.vm(imp, &(WRITE.wrapping_sub(imp) as i32).to_le_bytes());
+    // protocol_t: size.
+    files.vm32(PROTOCOL + 64, 96);
 }
 
 pub const IMAGE0: &str = "/usr/lib/system/libsystem_kernel.dylib";
@@ -897,6 +992,7 @@ pub const MAIN_UUID: u8 = 1;
 pub const SUB1_UUID: u8 = 2;
 pub const SUB2_UUID: u8 = 3;
 pub const SUB3_UUID: u8 = 5;
+pub const SUB4_UUID: u8 = 6;
 pub const SYMBOLS_UUID: u8 = 9;
 
 struct MappingRow {
@@ -958,6 +1054,8 @@ pub fn build(spec: &Spec) -> Built {
         main: Vec::new(),
         sub1: Vec::new(),
         sub2: Vec::new(),
+        sub3: Vec::new(),
+        sub4: Vec::new(),
         placement: Placement { split: spec.split },
     };
     // Code.
@@ -966,7 +1064,7 @@ pub fn build(spec: &Spec) -> Built {
     }
     files.vm(CSTRING, format!("{HELLO}\0").as_bytes());
     if !spec.legacy_header {
-        objc(&mut files);
+        objc(spec, &mut files);
     } else {
         files.vm(CLASS_NAME, b"FooClass\0");
     }
@@ -1171,6 +1269,20 @@ pub fn build(spec: &Spec) -> Built {
             reserved2: 0,
         },
     ];
+    let mut data_sections = data_sections;
+    if spec.shared_names {
+        for (name, address, size) in [("__objc_protolist", PROTOLIST, 8), ("__data", PROTOCOL, 96)]
+        {
+            data_sections.push(Section {
+                segment: "__DATA",
+                name,
+                address,
+                size,
+                flags: 0,
+                reserved2: 0,
+            });
+        }
+    }
     let image1 = [
         Segment {
             name: "__TEXT",
@@ -1355,13 +1467,20 @@ pub fn build(spec: &Spec) -> Built {
     if spec.split {
         let array = 0x600_u64;
         put32(&mut main, 392, array as u32);
-        put32(&mut main, 396, if spec.unused_subcache { 3 } else { 2 });
+        put32(
+            &mut main,
+            396,
+            2 + u32::from(spec.unused_subcache) + u32::from(spec.shared_names),
+        );
         let mut subcache_rows = vec![
             (SUB1_UUID, ISLAND_REGION - B, ".01"),
             (SUB2_UUID, LINKEDIT - B, ".02"),
         ];
         if spec.unused_subcache {
             subcache_rows.push((SUB3_UUID, UNUSED_REGION - B, ".03"));
+        }
+        if spec.shared_names {
+            subcache_rows.push((SUB4_UUID, NAMES_REGION - B, ".04"));
         }
         for (index, (tag, offset, suffix)) in subcache_rows.into_iter().enumerate() {
             let entry = array + 56 * index as u64;
@@ -1406,7 +1525,7 @@ pub fn build(spec: &Spec) -> Built {
         out.push((".01".to_owned(), sub1));
         out.push((".02".to_owned(), sub2));
         if spec.unused_subcache {
-            let mut sub3 = Vec::new();
+            let mut sub3 = std::mem::take(&mut files.sub3);
             header(
                 &mut sub3,
                 spec.arch,
@@ -1423,6 +1542,19 @@ pub fn build(spec: &Spec) -> Built {
             );
             sub3.resize(0x1000, 0);
             out.push((".03".to_owned(), sub3));
+        }
+        if spec.shared_names {
+            let mut sub4 = std::mem::take(&mut files.sub4);
+            let rows = [MappingRow {
+                address: NAMES_REGION,
+                size: NAMES_SIZE,
+                file_offset: 0,
+                protection: R,
+                slide: None,
+            }];
+            header(&mut sub4, spec.arch, mapping_offset, SUB4_UUID, &rows, true);
+            sub4.resize(NAMES_SIZE as usize, 0);
+            out.push((".04".to_owned(), sub4));
         }
     }
     if let Some(file) = symbols_file {

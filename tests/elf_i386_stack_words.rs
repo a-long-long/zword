@@ -14,6 +14,10 @@ use zword::decompile::{
     tokens::TokenKind,
 };
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -54,7 +58,7 @@ impl Cli {
             .current_dir(&self.scratch.0)
             .args(args)
             .args(["--store", "store"])
-            .output()
+            .answer()
             .expect("running zword")
     }
 
@@ -400,7 +404,18 @@ fn uncertain_or_conflicting_uses_leave_the_parameter_list_empty() {
         let view = cli.decompile(&elf(code));
         assert_eq!(view["status"], "complete", "{reason}: {view}");
         let text = view["pseudocode"].as_str().unwrap();
-        assert!(text.starts_with("uint64_t probe() {"), "{reason}: {text}");
+        assert!(
+            text.lines().any(|line| line == "uint64_t probe() {"),
+            "{reason}: {text}"
+        );
+        // `add eax, ecx` reads ECX as the function received it. A line says so,
+        // and the header does not declare the register.
+        let told = "ecx is read as the function received it, and is not declared as a parameter";
+        assert_eq!(
+            text.contains(told),
+            *reason == "entry ecx",
+            "{reason}: {text}"
+        );
         assert!(!text.contains("stack_"), "{reason}: {text}");
         assert_eq!(
             view["decompilation"]["confidence"]["min"], "high",

@@ -1,0 +1,97 @@
+There are 43 section headers, starting at offset 0x2060:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [ 1] .note.gnu.property NOTE            0000000000000000 000040 000020 00   A  0   0  8
+  [ 2] .text             PROGBITS        0000000000000000 000060 000000 00  AX  0   0  1
+  [ 3] .text.wheel_turns PROGBITS        0000000000000000 000060 000010 00  AX  0   0 16
+  [ 4] .rela.text.wheel_turns RELA            0000000000000000 0012b8 000018 18   I 40   3  8
+  [ 5] .text.wheel_count PROGBITS        0000000000000000 000070 000021 00  AX  0   0 16
+  [ 6] .text.axle_weigh  PROGBITS        0000000000000000 0000a0 00001a 00  AX  0   0 16
+  [ 7] .rela.text.axle_weigh RELA            0000000000000000 0012d0 000030 18   I 40   6  8
+  [ 8] .text.axle_label  PROGBITS        0000000000000000 0000c0 000016 00  AX  0   0 16
+  [ 9] .rela.text.axle_label RELA            0000000000000000 001300 000018 18   I 40   8  8
+  [10] .text.unlikely.axle_check PROGBITS        0000000000000000 0000d6 000008 00  AX  0   0  1
+  [11] .rela.text.unlikely.axle_check RELA            0000000000000000 001318 000018 18   I 40  10  8
+  [12] .text.axle_check  PROGBITS        0000000000000000 0000e0 000013 00  AX  0   0 16
+  [13] .rela.text.axle_check RELA            0000000000000000 001330 000018 18   I 40  12  8
+  [14] .tdata            PROGBITS        0000000000000000 0000f4 000004 00 WAT  0   0  4
+  [15] .data             PROGBITS        0000000000000000 000100 000040 00  WA  0   0 16
+  [16] .data.rel.local   PROGBITS        0000000000000000 000140 000008 00  WA  0   0  8
+  [17] .rela.data.rel.local RELA            0000000000000000 001348 000018 18   I 40  16  8
+  [18] .bss              NOBITS          0000000000000000 000148 000000 00  WA  0   0  1
+  [19] .comment          PROGBITS        0000000000000000 000148 00005c 01  MS  0   0  1
+  [20] .note.GNU-stack   PROGBITS        0000000000000000 0001a4 000000 00      0   0  1
+  [21] .debug_aranges    PROGBITS        0000000000000000 0001a4 0000a0 00      0   0  1
+  [22] .rela.debug_aranges RELA            0000000000000000 001360 0000c0 18   I 40  21  8
+  [23] .debug_info       PROGBITS        0000000000000000 000244 00031b 00      0   0  1
+  [24] .rela.debug_info  RELA            0000000000000000 001420 000660 18   I 40  23  8
+  [25] .debug_abbrev     PROGBITS        0000000000000000 00055f 00023b 00      0   0  1
+  [26] .debug_line       PROGBITS        0000000000000000 00079a 00017b 00      0   0  1
+  [27] .rela.debug_line  RELA            0000000000000000 001a80 0000d8 18   I 40  26  8
+  [28] .debug_frame      PROGBITS        0000000000000000 000918 0000c8 00      0   0  8
+  [29] .rela.debug_frame RELA            0000000000000000 001b58 000120 18   I 40  28  8
+  [30] .debug_str        PROGBITS        0000000000000000 0009e0 0002ba 01  MS  0   0  1
+  [31] .debug_loc        PROGBITS        0000000000000000 000c9a 000052 00      0   0  1
+  [32] .rela.debug_loc   RELA            0000000000000000 001c78 000090 18   I 40  31  8
+  [33] .debug_ranges     PROGBITS        0000000000000000 000cec 000080 00      0   0  1
+  [34] .rela.debug_ranges RELA            0000000000000000 001d08 000120 18   I 40  33  8
+  [35] .debug_line_str   PROGBITS        0000000000000000 000d6c 00001c 01  MS  0   0  1
+  [36] .debug_loclists   PROGBITS        0000000000000000 000d88 000060 00      0   0  1
+  [37] .rela.debug_loclists RELA            0000000000000000 001e28 000048 18   I 40  36  8
+  [38] .debug_rnglists   PROGBITS        0000000000000000 000de8 000021 00      0   0  1
+  [39] .rela.debug_rnglists RELA            0000000000000000 001e70 000030 18   I 40  38  8
+  [40] .symtab           SYMTAB          0000000000000000 000e10 0003f0 18     41  30  8
+  [41] .strtab           STRTAB          0000000000000000 001200 0000b7 00      0   0  1
+  [42] .shstrtab         STRTAB          0000000000000000 001ea0 0001bc 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), l (large), p (processor specific)
+
+Symbol table '.symtab' contains 42 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND 
+     1: 0000000000000000     0 SECTION LOCAL  DEFAULT    1 .note.gnu.property
+     2: 0000000000000000     0 SECTION LOCAL  DEFAULT    2 .text
+     3: 0000000000000000     0 SECTION LOCAL  DEFAULT    3 .text.wheel_turns
+     4: 0000000000000000     0 SECTION LOCAL  DEFAULT    5 .text.wheel_count
+     5: 0000000000000000     0 SECTION LOCAL  DEFAULT    6 .text.axle_weigh
+     6: 0000000000000000     0 SECTION LOCAL  DEFAULT    8 .text.axle_label
+     7: 0000000000000000     0 SECTION LOCAL  DEFAULT   10 .text.unlikely.axle_check
+     8: 0000000000000000     0 SECTION LOCAL  DEFAULT   12 .text.axle_check
+     9: 0000000000000000     0 SECTION LOCAL  DEFAULT   14 .tdata
+    10: 0000000000000000     0 SECTION LOCAL  DEFAULT   15 .data
+    11: 0000000000000000     0 SECTION LOCAL  DEFAULT   16 .data.rel.local
+    12: 0000000000000000     0 SECTION LOCAL  DEFAULT   18 .bss
+    13: 0000000000000000     0 SECTION LOCAL  DEFAULT   19 .comment
+    14: 0000000000000000     0 SECTION LOCAL  DEFAULT   20 .note.GNU-stack
+    15: 0000000000000000     0 SECTION LOCAL  DEFAULT   21 .debug_aranges
+    16: 0000000000000000     0 SECTION LOCAL  DEFAULT   23 .debug_info
+    17: 0000000000000000     0 SECTION LOCAL  DEFAULT   25 .debug_abbrev
+    18: 0000000000000000     0 SECTION LOCAL  DEFAULT   26 .debug_line
+    19: 0000000000000000     0 SECTION LOCAL  DEFAULT   28 .debug_frame
+    20: 0000000000000000     0 SECTION LOCAL  DEFAULT   30 .debug_str
+    21: 0000000000000000     0 SECTION LOCAL  DEFAULT   31 .debug_loc
+    22: 0000000000000000     0 SECTION LOCAL  DEFAULT   33 .debug_ranges
+    23: 0000000000000000     0 SECTION LOCAL  DEFAULT   35 .debug_line_str
+    24: 0000000000000000     0 SECTION LOCAL  DEFAULT   36 .debug_loclists
+    25: 0000000000000000     0 SECTION LOCAL  DEFAULT   38 .debug_rnglists
+    26: 0000000000000000     0 FILE    LOCAL  DEFAULT  ABS gears.c
+    27: 0000000000000010    24 OBJECT  LOCAL  DEFAULT   15 spare
+    28: 0000000000000000     0 FILE    LOCAL  DEFAULT  ABS axle.c
+    29: 0000000000000000     8 FUNC    LOCAL  DEFAULT   10 axle_check.cold
+    30: 0000000000000008     8 OBJECT  GLOBAL DEFAULT  COM axle_total
+    31: 0000000000000030    16 OBJECT  GLOBAL DEFAULT   15 axle_mark
+    32: 0000000000000000    26 FUNC    GLOBAL DEFAULT    6 axle_weigh
+    33: 0000000000000000    19 FUNC    GLOBAL DEFAULT   12 axle_check
+    34: 0000000000000000     4 TLS     GLOBAL DEFAULT   14 axle_spin
+    35: 0000000000000000    22 FUNC    GLOBAL DEFAULT    8 axle_label
+    36: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND axle_break
+    37: 0000000000000000     4 OBJECT  GLOBAL DEFAULT   15 wheel_limit
+    38: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND _GLOBAL_OFFSET_TABLE_
+    39: 0000000000000000    33 FUNC    GLOBAL DEFAULT    5 wheel_count
+    40: 0000000000000000    16 FUNC    GLOBAL DEFAULT    3 wheel_turns
+    41: 0000000000000000     8 OBJECT  GLOBAL DEFAULT   16 wheel_first

@@ -144,7 +144,14 @@ fn check(code: &[u8], source: &Plt, expect: bool) {
     assert_eq!(status.profile.id ^ slots.profile.id, 1 << 105);
     assert_eq!(
         new.profile.id ^ status.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
     assert_eq!(status.decompilation.text(), new.decompilation.text());
     assert_eq!(slots.decompilation.text(), new.decompilation.text());
@@ -339,7 +346,12 @@ fn other_abis_and_partial_graphs_are_unchanged() {
         let run = |version| pipeline::run_with(&graph, &Context::for_profile(version), &DEFAULT);
         let old = run(profile::before_string_slots());
         let now = run(profile::current());
-        assert_eq!(old.decompilation.text(), now.decompilation.text());
+        // With bit 60 a blank stands behind the comment.
+        let old_text = old.decompilation.text().replace(
+            "/* unknown arguments */rax=",
+            "/* unknown arguments */ rax=",
+        );
+        assert_eq!(old_text, now.decompilation.text());
         assert_eq!(
             old.decompilation.library_types,
             now.decompilation.library_types

@@ -618,9 +618,10 @@ impl OneCallTarget {
                     result["pdb"] = zword::types::symbols::shown(pdb.clone(), brief);
                 }
                 if let Some(block) = &debug_info {
-                    result["debug_info"] = zword::types::embedded::shown(block.clone(), brief);
+                    zword::types::embedded::show_in(&mut result, block.clone(), brief);
                 }
             }
+            onecall::note_load_address(session, &mut result);
             result
         };
         let mut result = present(&session, task(&session)?);
@@ -654,10 +655,12 @@ impl OneCallTarget {
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, Some(task), |_, result| {
             text = result["pseudocode"].as_str().map(str::to_owned);
-            if text.is_some()
-                && let Some(warning) = result["entry_warning"].as_str()
-            {
-                eprintln!("warning: {warning}");
+            for key in ["entry_warning", "load_address_warning"] {
+                if text.is_some()
+                    && let Some(warning) = result[key].as_str()
+                {
+                    eprintln!("warning: {warning}");
+                }
             }
             // The text alone cannot say that a repeat has more.
             if text.is_some()
@@ -693,8 +696,10 @@ fn print_c(
     use anyhow::{Context, bail, ensure};
     use std::io::Write;
 
-    if let Some(warning) = result["entry_warning"].as_str() {
-        writeln!(std::io::stderr().lock(), "warning: {warning}")?;
+    for key in ["entry_warning", "load_address_warning"] {
+        if let Some(warning) = result[key].as_str() {
+            writeln!(std::io::stderr().lock(), "warning: {warning}")?;
+        }
     }
     if let Some(message) = result["refinement"]["message"].as_str() {
         writeln!(std::io::stderr().lock(), "warning: {message}")?;
@@ -858,7 +863,8 @@ struct DefineFunctionArgs {
 #[derive(Args)]
 struct FunctionArgument {
     /// A name, or an address written with 0x. An address may be anywhere
-    /// inside the function.
+    /// inside the function. A name may start with a dash (`-[Class method]`).
+    #[arg(allow_hyphen_values = true)]
     function: String,
 }
 
@@ -1832,7 +1838,7 @@ enum Command {
         #[arg(long)]
         sweep_id: Option<String>,
         /// Exact function name.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
         /// Substring of the function name.
         #[arg(long)]
@@ -1933,7 +1939,9 @@ enum Command {
         target: OneCallTarget,
         #[command(flatten)]
         detail: DetailArgument,
-        /// Raw or demangled name. Exact unless --contains is given.
+        /// Raw or demangled name. Exact unless --contains is given. It may
+        /// start with a dash (`-[Class method]`).
+        #[arg(allow_hyphen_values = true)]
         name: String,
         /// Match names that contain the text.
         #[arg(long)]
@@ -1969,7 +1977,7 @@ enum Command {
         #[arg(long, default_value = "summary")]
         kind: String,
         /// Class, protocol, -[Class selector], selector, Swift type or symbol.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
         /// Case-insensitive substring filter for list kinds.
         #[arg(long)]
@@ -2001,7 +2009,9 @@ enum Command {
         #[command(flatten)]
         detail: DetailArgument,
         /// A name, or an address written with 0x. An address may be anywhere
-        /// inside the function. Omit with --entry or --export.
+        /// inside the function. A name may start with a dash (`-[Class
+        /// method]`). Omit with --entry or --export.
+        #[arg(allow_hyphen_values = true)]
         function: Option<String>,
         /// First pseudocode line to return.
         #[arg(long, default_value_t = 0)]
@@ -2076,7 +2086,8 @@ enum Command {
         target: OneCallTarget,
         #[command(flatten)]
         detail: DetailArgument,
-        /// Text the string must contain.
+        /// Text the string must contain. It may start with a dash.
+        #[arg(allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         ignore_case: bool,
@@ -2737,6 +2748,27 @@ fn startup_error(args: &[OsString], error: anyhow::Error) -> ! {
         serde_json::json!({ "status": "error", "message": format!("{error:#}") })
     );
     std::process::exit(1);
+}
+
+/// The reply of `decompile-id`: the saved decompilation, and a note when
+/// its graph may lack the import names of a large PE image.
+fn print_decompiled_by_id(
+    store: &std::path::Path,
+    saved: &decomp_store::SavedDecompilation,
+) -> Result<()> {
+    let mut reply = serde_json::to_value(saved)?;
+    if let Some(note) = store::import_names_note(
+        store,
+        &saved.binary_id,
+        saved.address,
+        &saved.graph_artifact_id,
+    ) {
+        reply["note"] = note.into();
+        println!("{reply}");
+    } else {
+        println!("{}", serde_json::to_string(saved)?);
+    }
+    Ok(())
 }
 
 fn main() {
@@ -4139,7 +4171,7 @@ fn run(command: Command) -> Result<()> {
                     graph_id,
                 )?
             {
-                println!("{}", serde_json::to_string(&saved)?);
+                print_decompiled_by_id(&store_path, &saved)?;
                 return Ok(());
             }
             let (graph, graph_id) = store::load_function_graph(
@@ -4164,7 +4196,7 @@ fn run(command: Command) -> Result<()> {
                                 &graph_id,
                             )?
                         {
-                            println!("{}", serde_json::to_string(&saved)?);
+                            print_decompiled_by_id(&store_path, &saved)?;
                             return Ok(());
                         }
                         return Err(error);
@@ -4172,7 +4204,7 @@ fn run(command: Command) -> Result<()> {
                 };
             let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
             let saved = decomp_store::save_output(&store_path, &binary_id, &graph_id, &output)?;
-            println!("{}", serde_json::to_string(&saved)?);
+            print_decompiled_by_id(&store_path, &saved)?;
         }
         Command::ReadDecompilation {
             binary_id,
@@ -4383,7 +4415,10 @@ fn run(command: Command) -> Result<()> {
                 Some(match from_fresh {
                     Some(rows) => rows,
                     None => {
-                        sweep::export_pseudocode(&store, &binary_id, &prepared.sweep_id, &output)?
+                        if prepared.pending > 0 {
+                            report_export_from_store(&runner, &prepared);
+                        }
+                        export_from_store(&store, &binary_id, &prepared.sweep_id, &output)?
                     }
                 })
             } else {
@@ -5542,7 +5577,7 @@ fn replay_finalized_export(
         elapsed_ms: 0,
     });
     let exporting = std::time::Instant::now();
-    let exported = sweep::export_pseudocode(root, &prepared.binary_id, &prepared.sweep_id, output)?;
+    let exported = export_from_store(root, &prepared.binary_id, &prepared.sweep_id, output)?;
     print_sweep_export(
         prepared,
         &report,
@@ -5636,6 +5671,54 @@ fn whole_sweep_options(
         )),
         ..sweep::SweepRunOptions::default()
     })
+}
+
+/// Say why the rows are read from the store after the sweep, where the reader
+/// of the progress may expect the command to be done.
+fn report_export_from_store(runner: &sweep::SweepRunner, prepared: &sweep::SweepProgress) {
+    let reason = if prepared.pending < prepared.candidate_count {
+        "an earlier run stored part of the results"
+    } else {
+        runner
+            .export_lost()
+            .unwrap_or("the rows written during the sweep did not pass the final check")
+    };
+    report_event(&serde_json::json!({
+        "event": "export_from_store",
+        "reason": reason,
+        "candidate_count": prepared.candidate_count,
+    }));
+}
+
+/// [`sweep::export_pseudocode`] with a progress line about once a second.
+fn export_from_store(root: &Path, binary_id: &str, sweep_id: &str, output: &Path) -> Result<usize> {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let mut last = started;
+    sweep::export_pseudocode_with_progress(root, binary_id, sweep_id, output, &mut |progress| {
+        if last.elapsed() < INTERVAL {
+            return;
+        }
+        last = std::time::Instant::now();
+        report_event(&serde_json::json!({
+            "event": "export_progress",
+            "written": progress.written,
+            "candidate_count": progress.candidate_count,
+            "elapsed_ms": started.elapsed().as_millis(),
+        }));
+    })
+}
+
+/// One JSON line on standard error.
+fn report_event(event: &serde_json::Value) {
+    use std::io::Write;
+
+    let mut line = event.to_string();
+    line.push('\n');
+    std::io::stderr()
+        .lock()
+        .write_all(line.as_bytes())
+        .expect("failed printing to stderr");
 }
 
 fn report_sweep_update(update: &sweep::SweepRunUpdate) {
@@ -6040,6 +6123,59 @@ mod one_arena_tests {
             assert_eq!(sweeps_on_one_worker(&args(line)), expected, "{line}");
         }
         assert!(!sweeps_on_one_worker(&args("")));
+    }
+}
+
+#[cfg(test)]
+mod dash_name_cli_tests {
+    use super::*;
+
+    /// `-[Class method]` is how Objective-C methods are called, and searched
+    /// text starts with a dash as well (`--verbose`). Known options stay
+    /// options, before the name and behind it.
+    #[test]
+    fn a_name_or_a_text_may_start_with_a_dash() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let parse = |line: &[&str]| {
+                    Cli::try_parse_from(["zword"].iter().chain(line))
+                        .unwrap_or_else(|error| panic!("{line:?}: {error}"))
+                        .command
+                };
+                const METHOD: &str = "-[FooClass doThing:with:]";
+                let store = |target: &OneCallTarget| target.store == Path::new("s");
+                let Command::FindFunction {
+                    target,
+                    name,
+                    contains,
+                    ..
+                } = parse(&["find-function", "f", METHOD, "--store", "s", "--contains"])
+                else {
+                    panic!("find-function")
+                };
+                assert!(name == METHOD && contains && store(&target));
+                let Command::Decompile {
+                    target, function, ..
+                } = parse(&["decompile", "--store", "s", "f", METHOD])
+                else {
+                    panic!("decompile")
+                };
+                assert!(function.as_deref() == Some(METHOD) && store(&target));
+                let Command::FindString { target, text, .. } =
+                    parse(&["find-string", "f", "--verbose", "--store", "s"])
+                else {
+                    panic!("find-string")
+                };
+                assert!(text == "--verbose" && store(&target));
+                for command in ["callers", "callees"] {
+                    parse(&[command, "f", METHOD, "--store", "s"]);
+                }
+                parse(&["metadata", "f", "--kind", "method", "--name", METHOD]);
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
     }
 }
 

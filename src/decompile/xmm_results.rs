@@ -90,7 +90,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, RecoveredCall, Source};
-use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Op, RetLoc, Terminator, ValueId};
+use super::hir::{
+    Declared, Function, Issue, IssueKind, MAX_ISSUES, Op, RetLoc, Terminator, ValueId,
+};
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
 use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
 
@@ -254,7 +256,7 @@ fn float_bit(variable: &Variable, convention: FloatConvention) -> Option<u16> {
 /// and the V registers of AArch64. A write to one this convention does not
 /// track shows no tracked value and ends none; it is not a general-register
 /// write that carries the tracked value into the text.
-fn vector_register(root: &str) -> bool {
+pub(super) fn vector_register(root: &str) -> bool {
     const PREFIXES: [&str; 9] = ["xmm", "ymm", "zmm", "v", "q", "d", "s", "h", "b"];
     // The general registers, most of what is written, start with none of
     // the prefixes' first letters.
@@ -272,18 +274,18 @@ fn vector_register(root: &str) -> bool {
 
 /// MXCSR and FPSR are not shown state: an operation that only updates its
 /// status flags shows nothing.
-fn control_state(variable: &Variable) -> bool {
+pub(super) fn control_state(variable: &Variable) -> bool {
     matches!(variable, Variable::Register { root } if control_root(root))
 }
 
 /// [`control_state`] of a register by its root.
-fn control_root(root: &str) -> bool {
+pub(super) fn control_root(root: &str) -> bool {
     matches!(root.as_bytes().first(), Some(b'm' | b'f'))
         && (root == "mxcsr" || root == "mxcsr_status" || root == "fpsr" || root == "fpcr")
 }
 
 /// The register root a read or written variable names, if it is a register.
-fn read_root<'a>(variable: &'a Read<'_>) -> Option<&'a str> {
+pub(super) fn read_root<'a>(variable: &'a Read<'_>) -> Option<&'a str> {
     match variable {
         Read::Root(root) => Some(root),
         Read::Variable(Variable::Register { root }) => Some(root),
@@ -329,6 +331,30 @@ fn effect_touches_float(effect: &Effect, convention: FloatConvention, schema_ver
                 .any(|variable| float_bit(variable, convention).is_some())
         }),
     }
+}
+
+/// Whether an instruction of the function writes the register `root`, or, with
+/// `reads`, reads it.
+fn names_root(ir: &FunctionIr, root: &str, reads: bool) -> bool {
+    let is = |variable: &Read<'_>| read_root(variable) == Some(root);
+    let names = |effect: &Effect| {
+        let (mut read, mut written) = (false, false);
+        let mut on_read = |variable: Read<'_>| read |= is(&variable);
+        let mut on_write = |variable: Read<'_>| written |= is(&variable);
+        let schema = ir.schema_version;
+        let answered = simple_effect_variables(effect, schema, &mut on_read, &mut on_write)
+            .unwrap_or_else(|| {
+                let variables = effect_variables(effect, schema);
+                let answered = variables.is_some();
+                let (from, to) = variables.unwrap_or_default();
+                from.into_iter().map(Read::Variable).for_each(on_read);
+                to.into_iter().map(Read::Variable).for_each(on_write);
+                answered
+            });
+        answered && (written || reads && read)
+    };
+    let mut instructions = ir.blocks.iter().flat_map(|block| &block.instructions);
+    instructions.any(|instruction| instruction.effects.iter().any(names))
 }
 
 /// Whether any of the instruction's effects from `from` on touches a
@@ -522,9 +548,69 @@ pub struct Sites {
     /// integer return register (the pair-results layer, `pair_results`):
     /// every return of a function that leaves a value it wrote there.
     pub second_returns: BTreeSet<u64>,
-    /// 68000-family return instructions with the register and condition
-    /// code roots the builder observes there (`m68k_results`).
+    /// The first integer return register, observed beside the second one though no
+    /// instruction names it (`pair_results::Plan::received`).
+    pub received: Option<&'static str>,
+    /// The returns whose result the function's code leaves in the
+    /// floating-point return register (`float_returns`): the builder
+    /// observes that register there and no integer one.
+    pub float_alone: super::float_returns::Returns,
+    /// Return instructions with the registers and condition codes the builder
+    /// observes there beside the results: those of the 68000 family
+    /// (`m68k_results`), and those an AArch64 function makes for its caller
+    /// (`left_registers`).
     pub left_returns: BTreeMap<u64, Vec<&'static str>>,
+    /// The registers the builder observes at every return because they can
+    /// hold a floating-point result and no return shows one
+    /// (`left_floats::registers`).
+    pub left_floats: &'static [&'static str],
+    /// The registers the declaration of an x86-64 callee reads at a call
+    /// or a jump out of the function, by its address
+    /// (`calls::x64::declared_sites`, with the bits of
+    /// `calls::x64::register_bit`). The builder lists them there whatever
+    /// they hold.
+    pub declared: BTreeMap<u64, u16>,
+    /// The vector argument registers the builder lists at an AArch64 (Go's
+    /// included, V0 to V7) or hard-float ARM32 call or jump out of the
+    /// function
+    /// (`calls::arm::sites`): bit N for V N or D N, and bit N + 8 where the
+    /// callee reads it, whose value counts as read, also when it is unknown.
+    pub needed: BTreeMap<u64, u16>,
+    /// The System V calls of a variadic function whose count of vector
+    /// registers in AL is not known.
+    pub uncounted: BTreeSet<u64>,
+    /// Whether the register a call goes through (`calls::called_through`) is
+    /// told apart from its arguments: it holds the pointer.
+    pub pointers: bool,
+    /// The same register for each jump, by its address
+    /// (`calls::jumps_through`).
+    pub through: BTreeMap<u64, crate::ir::RegisterName>,
+    /// An argument register that holds what an earlier call left in another
+    /// register reads that call's result (`call_results`): the 0.2.5
+    /// outputs. No place of its own.
+    pub moved_results: bool,
+    /// The registers of `declared` and `needed` at a jump out of the
+    /// function (`calls::jump_inputs`): the 0.2.5 outputs.
+    pub jump_inputs: Vec<&'static str>,
+    /// The function's own convention, where the build is to say which functions
+    /// called are worth asking for `entry_inputs` and `left_behind`
+    /// (`ssa_build::Asks`).
+    pub asks_beside: Option<CallConvention>,
+    /// The registers the function reached by a call or a jump, by its
+    /// address, reads although the convention passes nothing in them
+    /// (`entry_registers::sites`). The builder lists them there whatever they
+    /// hold.
+    pub entry_inputs: BTreeMap<u64, Vec<&'static str>>,
+    /// The registers the function called at an address leaves its caller with
+    /// a value of its own in, on every way out (`left_registers`): two of them
+    /// may meet in a join.
+    pub left_behind: BTreeMap<u64, Vec<&'static str>>,
+    /// A function jumped to reads such a register or leaves one changed. Not
+    /// for the builder: it says that the function itself can (`entry_registers::own`).
+    pub entry_jumps: bool,
+    /// The calls that leave a `double` in R0 and R1, by address
+    /// (`arm32_float_results::word_calls`): R1 is a result of theirs, too.
+    pub words: BTreeSet<u64>,
 }
 
 impl Sites {
@@ -533,7 +619,32 @@ impl Sites {
         spare: BTreeMap::new(),
         returns: BTreeSet::new(),
         second_returns: BTreeSet::new(),
+        received: None,
+        float_alone: super::float_returns::Returns {
+            alone: BTreeSet::new(),
+            open: BTreeSet::new(),
+            used: BTreeSet::new(),
+            second: BTreeSet::new(),
+            calls: BTreeMap::new(),
+            register: None,
+            nothing: false,
+            leftover: None,
+            integer_beside: false,
+        },
         left_returns: BTreeMap::new(),
+        left_floats: &[],
+        declared: BTreeMap::new(),
+        needed: BTreeMap::new(),
+        uncounted: BTreeSet::new(),
+        pointers: false,
+        through: BTreeMap::new(),
+        moved_results: false,
+        jump_inputs: Vec::new(),
+        asks_beside: None,
+        entry_inputs: BTreeMap::new(),
+        left_behind: BTreeMap::new(),
+        entry_jumps: false,
+        words: BTreeSet::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -541,7 +652,82 @@ impl Sites {
             && self.spare.is_empty()
             && self.returns.is_empty()
             && self.second_returns.is_empty()
+            && self.float_alone.alone.is_empty()
             && self.left_returns.is_empty()
+            && self.left_floats.is_empty()
+            && self.declared.is_empty()
+            && self.needed.is_empty()
+            && self.uncounted.is_empty()
+            && !self.pointers
+            && self.through.is_empty()
+            && self.asks_beside.is_none()
+            && self.entry_inputs.is_empty()
+            && self.left_behind.is_empty()
+            && self.words.is_empty()
+    }
+
+    /// The registers of [`Self::needed`] at `address`.
+    pub fn needed(&self, address: u64) -> u8 {
+        self.needed.get(&address).map_or(0, |mask| *mask as u8)
+    }
+
+    /// Those of [`Self::needed`] the callee reads.
+    pub fn read_by_callee(&self, address: u64) -> u8 {
+        self.needed
+            .get(&address)
+            .map_or(0, |mask| (*mask >> 8) as u8)
+    }
+
+    /// The registers a declaration reads at `address`, as in
+    /// [`Self::declared`].
+    pub fn declared(&self, address: u64) -> u16 {
+        self.declared.get(&address).copied().unwrap_or(0)
+    }
+
+    /// The XMM registers listed for the call or jump at `address`: those
+    /// [`Self::shown`] gives and those a declaration reads.
+    pub fn listed(&self, address: u64) -> u8 {
+        self.shown(address) | self.declared(address).to_le_bytes()[0] | self.needed(address)
+    }
+
+    /// How the register `root` is listed at `address` for a declaration.
+    pub fn declared_as(&self, address: u64, root: &str) -> Declared {
+        let read = self.read_by_callee(address);
+        if read != 0 {
+            let read = |names: &[&str]| {
+                names
+                    .iter()
+                    .position(|name| *name == root)
+                    .is_some_and(|index| read & (1 << index) != 0)
+            };
+            return match [
+                CallConvention::Aapcs64,
+                CallConvention::Aapcs32Vfp,
+                CallConvention::SysvAmd64,
+            ]
+            .into_iter()
+            .filter_map(super::arm_vectors::registers)
+            .any(read)
+            {
+                true => Declared::Also,
+                false => Declared::No,
+            };
+        }
+        let declared = self.declared(address);
+        if declared == 0 {
+            return Declared::No;
+        }
+        match super::calls::x64::register_bit(root) {
+            Some(bit) if declared & (1 << bit) != 0 => {
+                // An integer argument register is listed at every call.
+                if bit >= super::calls::x64::INTEGER_BIT || self.shown(address) & (1 << bit) != 0 {
+                    Declared::Also
+                } else {
+                    Declared::Only
+                }
+            }
+            _ => Declared::No,
+        }
     }
 
     /// The XMM registers listed for the call or jump at `address`, of
@@ -610,6 +796,7 @@ pub(crate) fn rendered(
         for arg in call.displayed_arguments() {
             if let ArgPlace::Register(var) = arg.place
                 && arg.float.is_some()
+                && !arg.unknown
                 && let Some(register) = argument_register(convention, &function.var_name(var))
             {
                 *sites.arguments.entry(insn.address).or_default() |= 1 << register;
@@ -620,7 +807,9 @@ pub(crate) fn rendered(
         let Terminator::Return { values, .. } = &block.term else {
             continue;
         };
-        if block.insn_count == 0 || super::emit::float_returned(function, values).is_none() {
+        let shown = super::emit::float_returned(function, values).is_some()
+            || super::emit::put_back_returned(function, values);
+        if block.insn_count == 0 || !shown {
             continue;
         }
         // The return statement stands for the block's last instruction.
@@ -647,6 +836,15 @@ fn returned_call_result(function: &Function, value: ValueId) -> bool {
 /// from the same `ir`; `hidden_none` is [`hidden`] over that `ir` with
 /// [`Sites::NONE`]. Returns the entries of `hidden_none` whose issues stay,
 /// or `None` when which issues the function carries is not known.
+///
+/// A return that shows what a call left in the integer register drops the
+/// issue of the floating-point one, which the same call or an earlier one
+/// left. With `written_results` (semantic profile bit 60) it keeps the issue
+/// of a value the function wrote on every path and read nowhere: the integer
+/// is then the leftover, and the value has a form the text cannot show. It also
+/// keeps every issue `hidden_none` does not have: another analysis found it
+/// (`return_uses::float_results`), and what the text shows says nothing of it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discharge(
     ir: &FunctionIr,
     function: &mut Function,
@@ -654,6 +852,7 @@ pub(crate) fn discharge(
     convention: FloatConvention,
     observed: Observed,
     hidden_none: &[Hidden],
+    written_results: bool,
 ) -> Option<Vec<Hidden>> {
     // Issues that did not fit were only counted: which ones is not known.
     if function.omitted_issues > 0 {
@@ -719,7 +918,9 @@ pub(crate) fn discharge(
         .iter()
         .filter(|entry| match entry.kind {
             IssueKind::FloatReturnNotRendered => {
-                !shown.returns.contains(&entry.site) && !integer_returns.contains(&entry.site)
+                let written = written_results && entry.origins == WRITTEN && !entry.read;
+                !shown.returns.contains(&entry.site)
+                    && (written || !integer_returns.contains(&entry.site))
             }
             _ => {
                 withheld.contains(&(entry.site, entry.register))
@@ -736,11 +937,17 @@ pub(crate) fn discharge(
             address: Some(entry.definition),
         })
         .collect();
+    let judged = |issue: &Issue| {
+        hidden_none
+            .iter()
+            .any(|entry| entry.kind == issue.kind && issue.address == Some(entry.definition))
+    };
     function.issues.retain(|issue| {
         !matches!(
             issue.kind,
             IssueKind::FloatReturnNotRendered | IssueKind::FloatCallArgumentNotRendered
         ) || remaining.contains(issue)
+            || written_results && !judged(issue)
     });
     Some(kept)
 }
@@ -857,6 +1064,7 @@ pub(crate) fn excuse(
         })
     };
     let mut unread = None;
+    let mut entered = None;
     let mut excused = |entry: &Hidden| {
         if entry.kind == IssueKind::FloatCallArgumentNotRendered
             && call_at(entry.site).is_some_and(|call| integer_prototype(function, call, callees))
@@ -886,21 +1094,33 @@ pub(crate) fn excuse(
                     view.without_float_calls(),
                 )
                 .is_some_and(|unread| {
-                    !unread.float_handed_on
+                    let unread_by_calls = !unread.float_handed_on
                         && !(call_boundaries
                             && super::return_uses::called_outside(
                                 callees,
                                 function.entry,
                                 &unread.handed_on,
+                                view,
                             ))
                         && (!view.float_calls
-                            || super::return_uses::unread_result_for(callees, function.entry, view)
-                                .is_some_and(|reaching| {
-                                    !super::return_uses::float_reaches_a_reader(
-                                        callees,
-                                        &reaching.reached_calls.visible(view),
-                                    )
-                                }))
+                            || super::return_uses::unread_result_for(
+                                callees,
+                                function.entry,
+                                view,
+                            )
+                            .is_some_and(|reaching| {
+                                !super::return_uses::float_reaches_a_reader(
+                                    callees,
+                                    &reaching.reached_calls.visible(view),
+                                )
+                            }));
+                    // From semantic profile bit 60 a jump to the entry must
+                    // be the function's own here too: whoever called the
+                    // code that jumps was not looked at. The text says so.
+                    if unread_by_calls && view.entries {
+                        entered = super::return_uses::foreign_jump(ir, function, &unread, view);
+                    }
+                    unread_by_calls && entered.is_none()
                 })
             }),
             _ if entry.origins & ENTRY == 0 => true,
@@ -923,6 +1143,7 @@ pub(crate) fn excuse(
             )
         })
         .collect();
+    function.float_result_jump = entered;
     // An issue stands for every place its value reaches: it goes only when
     // each of them is ruled out.
     function.issues.retain(|issue| {
@@ -1213,7 +1434,7 @@ fn frame_operand(bytes: &[u8]) -> Option<(&'static str, u8, i64, usize)> {
 /// An instruction's bytes, read from the graph's hexadecimal text without
 /// an allocation for an instruction of up to [`InstructionBytes::INLINE`]
 /// bytes (an x86 instruction has 15 at most).
-struct InstructionBytes {
+pub(super) struct InstructionBytes {
     inline: [u8; Self::INLINE],
     length: usize,
     /// The bytes of a longer text, which no rule here matches.
@@ -1223,7 +1444,7 @@ struct InstructionBytes {
 impl InstructionBytes {
     const INLINE: usize = 16;
 
-    fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         if self.long.is_empty() {
             &self.inline[..self.length]
         } else {
@@ -1244,7 +1465,7 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 }
 
 /// An instruction's bytes, from the graph's hexadecimal text.
-fn instruction_bytes(instruction: &InstructionIr) -> Option<InstructionBytes> {
+pub(super) fn instruction_bytes(instruction: &InstructionIr) -> Option<InstructionBytes> {
     let text = instruction.bytes.as_bytes();
     if text.len() % 2 != 0 {
         return None;
@@ -1289,6 +1510,25 @@ fn frame_address(instruction: &InstructionIr) -> Option<(&'static str, i64)> {
     (length == operand.len()).then_some((base, displacement))
 }
 
+/// Whether `instruction` may name an address by the stack or frame pointer. One
+/// that does not decode may.
+fn names_the_frame(instruction: &InstructionIr) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+    let Some(bytes) = instruction_bytes(instruction) else {
+        return true;
+    };
+    let decoded = Decoder::with_ip(64, bytes.as_slice(), 0, DecoderOptions::NONE).decode();
+    decoded.is_invalid()
+        || decoded.is_stack_instruction()
+        || decoded
+            .op_kinds()
+            .any(|kind| matches!(kind, OpKind::Memory))
+            && matches!(
+                decoded.memory_base().full_register(),
+                Register::RSP | Register::RBP
+            )
+}
+
 /// Calls `found` with the base register root, index presence and
 /// displacement of every memory operand and address in `value`, found by
 /// its serialized form (the operand's `base`, `index` and `displacement`).
@@ -1319,7 +1559,7 @@ fn each_address(value: &serde_json::Value, found: &mut dyn FnMut(Option<&str>, b
 /// `xorpd` of a register with itself, or `vpxor`, `vxorps` or `vxorpd`
 /// (VEX.128) of one register with itself into any. The result is zero
 /// whatever the register held, so the instruction reads nothing of it.
-fn zero_idiom(instruction: &InstructionIr) -> Option<u8> {
+pub(super) fn zero_idiom(instruction: &InstructionIr) -> Option<u8> {
     // Every form below is three or four bytes long: most instructions are
     // ruled out by the length of their text.
     if !matches!(instruction.bytes.len(), 6 | 8) {
@@ -1438,7 +1678,14 @@ pub(crate) fn variadic_spill(ir: &FunctionIr) -> Option<VariadicSpill> {
         first_displacement,
         first_displacement + 16 * stores.len() as i64,
     );
-    let mut takes_area = false;
+    let mut others = ir.blocks.iter().filter(|block| block.start != fall);
+    let takes_area = others.any(|block| {
+        let mut instructions = block.instructions.iter();
+        instructions.any(|instruction| frame_address(instruction) == Some((base, area)))
+    });
+    if !takes_area {
+        return None;
+    }
     // Whether an effect may write the base register: an effect of unknown
     // analysis may.
     let writes_base = |effect: &Effect| {
@@ -1471,7 +1718,6 @@ pub(crate) fn variadic_spill(ir: &FunctionIr) -> Option<VariadicSpill> {
         let mut moved = false;
         let count = block.instructions.len();
         for (position, instruction) in block.instructions.iter().enumerate() {
-            takes_area |= frame_address(instruction) == Some((base, area));
             let moves = block.start != ir.entry && instruction.effects.iter().any(writes_base);
             if moved {
                 if !moves && position + 1 != count {
@@ -1479,13 +1725,15 @@ pub(crate) fn variadic_spill(ir: &FunctionIr) -> Option<VariadicSpill> {
                 }
                 continue;
             }
-            let effects = serde_json::to_value(&instruction.effects).ok()?;
-            let mut clash = false;
-            each_address(&effects, &mut |root, index, displacement| {
-                clash |= root == Some(base) && !index && (low..high).contains(&displacement);
-            });
-            if clash {
-                return None;
+            if names_the_frame(instruction) {
+                let effects = serde_json::to_value(&instruction.effects).ok()?;
+                let mut clash = false;
+                each_address(&effects, &mut |root, index, displacement| {
+                    clash |= root == Some(base) && !index && (low..high).contains(&displacement);
+                });
+                if clash {
+                    return None;
+                }
             }
             if moves {
                 if !leaves {
@@ -1495,7 +1743,7 @@ pub(crate) fn variadic_spill(ir: &FunctionIr) -> Option<VariadicSpill> {
             }
         }
     }
-    takes_area.then_some(VariadicSpill {
+    Some(VariadicSpill {
         stores,
         saved: ((1u16 << (last + 1)) - 1) & !((1u16 << first) - 1),
     })
@@ -1632,6 +1880,34 @@ pub(crate) fn hidden(
     convention: FloatConvention,
     observed: Observed,
 ) -> Vec<Hidden> {
+    hidden_beside(ir, rendered, convention, observed, &mut Vec::new())
+}
+
+/// The returns that a value a call left in the floating-point return register
+/// reaches, with or without an integer beside it.
+pub(crate) fn returns_of_calls(ir: &FunctionIr, convention: FloatConvention) -> Vec<u64> {
+    let mut returns = Vec::new();
+    let observed = Observed::EntryAndResults;
+    let alone = hidden_beside(ir, &Sites::NONE, convention, observed, &mut returns);
+    let returned = |entry: &&Hidden| {
+        entry.kind == IssueKind::FloatReturnNotRendered && entry.origins & ENTRY == 0
+    };
+    returns.extend(alone.iter().filter(returned).map(|entry| entry.site));
+    returns
+}
+
+/// [`hidden`], and into `beside` the returns that show an integer while a
+/// call left the value in the floating-point return register on some path.
+/// They are not reported: callees leave such values behind for no reason.
+/// The function's callers can tell that this one is the result
+/// (`return_uses::float_results`).
+pub(crate) fn hidden_beside(
+    ir: &FunctionIr,
+    rendered: &Sites,
+    convention: FloatConvention,
+    observed: Observed,
+    beside: &mut Vec<u64>,
+) -> Vec<Hidden> {
     let arguments = convention.arguments();
     let index: BTreeMap<u64, usize> = ir
         .blocks
@@ -1719,39 +1995,7 @@ pub(crate) fn hidden(
         convention,
         FloatConvention::GoInternalAmd64 | FloatConvention::GoInternalArm64
     );
-    let mentions = |root: &str| {
-        ir.blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .any(|instruction| {
-                instruction.effects.iter().any(|effect| {
-                    effect_variables(effect, ir.schema_version).is_some_and(|(reads, writes)| {
-                        reads.iter().chain(&writes).any(|variable| {
-                            matches!(variable, Variable::Register { root: name } if name == root)
-                        })
-                    })
-                })
-            })
-    };
-    // A register the function's code writes, not one it only reads: Go's
-    // first integer argument register is also its first integer result
-    // register, so a read of it is no evidence that the text shows an
-    // integer result.
-    let writes_root = |root: &str| {
-        ir.blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .any(|instruction| {
-                instruction.effects.iter().any(|effect| {
-                    effect_variables(effect, ir.schema_version).is_some_and(|(_, writes)| {
-                        writes.iter().any(|variable| {
-                            matches!(variable, Variable::Register { root: name } if name == root)
-                        })
-                    })
-                })
-            })
-    };
-    let return_mentioned = go && mentions(convention.return_register());
+    let return_mentioned = go && names_root(ir, convention.return_register(), true);
     let bare = all_steps.iter().all(|step| {
         matches!(
             step,
@@ -1882,8 +2126,9 @@ pub(crate) fn hidden(
     // callee's integer result and the floating-point register is not
     // claimed as the return. Go's register ABI names a result register only
     // where the function tracks it; a Go wrapper whose result is a float
-    // never mentions the integer one, so it shows no integer return.
-    let integer_mentioned = (!go && has_call) || writes_root(integer_root);
+    // never mentions the integer one, so it shows no integer return. A read
+    // is no evidence: the first integer argument is in the same register.
+    let integer_mentioned = (!go && has_call) || names_root(ir, integer_root, false);
     // 0: entry or unknown; 1: written by an instruction; 2: a call's result;
     // UNREACHED: no path has reached the block yet. Every block but the
     // entry starts unreached, so that a join takes what its paths bring
@@ -2049,17 +2294,23 @@ pub(crate) fn hidden(
                         let integer_shown = matches!(integer, 1 | 2);
                         // A value an instruction wrote on every path is
                         // reported even beside an integer return value.
-                        if let Some((definition, read, _, origins)) = hidden[0]
-                            && (origins == WRITTEN || !integer_shown)
-                        {
-                            issues.push(Hidden {
-                                kind: IssueKind::FloatReturnNotRendered,
-                                definition,
-                                site: last.address,
-                                register: 0,
-                                read,
-                                origins,
-                            });
+                        match hidden[0] {
+                            Some((definition, read, _, origins))
+                                if origins == WRITTEN || !integer_shown =>
+                            {
+                                issues.push(Hidden {
+                                    kind: IssueKind::FloatReturnNotRendered,
+                                    definition,
+                                    site: last.address,
+                                    register: 0,
+                                    read,
+                                    origins,
+                                });
+                            }
+                            Some((.., origins)) if origins & ENTRY == 0 => {
+                                beside.push(last.address);
+                            }
+                            _ => {}
                         }
                     }
                     Exit::Leave => issues.extend(held_arguments(&hidden, last.address)),

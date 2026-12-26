@@ -1,9 +1,11 @@
 //! Opt-in C presentation of one finished native decompilation. The text
 //! has already gone through the usual names, types and classes layers.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use zword::decompile::SourceLine;
+use zword::decompile::{SourceLine, tokens::TokenKind};
 use zword::onecall::MAX_DECOMPILE_BYTES;
 
 mod addresses;
@@ -63,17 +65,42 @@ pub(super) fn render(result: &Value, architecture: &str, lines: &[SourceLine]) -
     let text = result["pseudocode"].as_str().unwrap();
     let mut addresses =
         addresses::Addresses::collect(text, architecture, lines).unwrap_or_default();
-    let names = scan::references(text, &mut addresses)?;
+    // The displayed lines keep their tokens when a name in them changes, and
+    // no intrinsic is renamed. Without them only the spelling is left; a C++
+    // name of a Mach-O file starts with two underscores as well.
+    let intrinsics: HashSet<&str> = lines
+        .iter()
+        .flat_map(|line| line.tokens.iter().map(move |token| (line, token)))
+        .filter(|(_, token)| token.kind == TokenKind::Intrinsic)
+        .filter_map(|(line, token)| {
+            let start = token.start as usize;
+            line.text.get(start..start + usize::from(token.len))
+        })
+        .collect();
+    let scan::Found { names, inputs } = scan::references(text, &mut addresses, |name| {
+        if lines.is_empty() {
+            name.starts_with("__") && !name.starts_with("__Z")
+        } else {
+            intrinsics.contains(name)
+        }
+    })?;
     // This lookup accepts only concrete, supported architecture keys.
     let declarations = state::declarations(architecture, |name| names.contains(name))?;
     let status = result["status"].as_str().unwrap();
     let analysis = result["analysis_status"].as_str().unwrap();
+    let note = if inputs.is_empty() {
+        ""
+    } else {
+        " * A register in a comment behind the arguments of a call is read by the
+ * function called as well. C cannot pass it, so the call here lacks it.
+"
+    };
     let mut out = format!(
         "/* Zword C export of inferred pseudocode for inspection.
  * architecture: {architecture}   status: {status}   analysis_status: {analysis}
  * Provide definitions for external state, calls, types and intrinsics.
  * Standalone compilation, execution and equivalence are not guaranteed.
- */
+{note} */
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -85,6 +112,27 @@ pub(super) fn render(result: &Value, architecture: &str, lines: &[SourceLine]) -
         out.push('\n');
     }
     addresses.write(&mut out, &names)?;
-    out.push_str(text);
+    let mut written = 0;
+    // No call gets lost: none is folded into such a value (`condense`).
+    for input in inputs {
+        out.push_str(&text[written..input.range.start]);
+        if !out.ends_with(['(', ' ']) {
+            out.push(' ');
+        }
+        let value = comment(&text[input.value]);
+        out.push_str(&format!("/* {} = {value} */", &text[input.name]));
+        written = input.range.end;
+    }
+    out.push_str(&text[written..]);
     Ok(out)
+}
+
+/// A value as it can stand in a comment: the printer's own comments get
+/// brackets, and nothing else ends or opens one.
+fn comment(value: &str) -> String {
+    value
+        .replace("/* ", "[")
+        .replace(" */", "]")
+        .replace("*/", "* /")
+        .replace("/*", "/ *")
 }

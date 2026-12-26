@@ -11,6 +11,8 @@
 //! [ObjC optimizer]: https://github.com/apple-oss-distributions/dyld/blob/main/cache-builder/OptimizerObjC.cpp
 //! [objc-runtime-new.h]: https://github.com/apple-oss-distributions/objc4/blob/main/runtime/objc-runtime-new.h
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +20,9 @@ use serde::Serialize;
 
 use crate::{
     dyld_macho::ImageLayout,
-    dyld_reader::{DyldFiles, H_OBJC_OPTS_OFFSET, H_OBJC_OPTS_SIZE, le_u32, le_u64},
+    dyld_reader::{DyldFiles, H_OBJC_OPTS_OFFSET, H_OBJC_OPTS_SIZE, MAX_CSTRING, le_u32, le_u64},
+    dyld_slide::PointerRead,
+    objc::MAX_LISTS_PER_LIST,
 };
 
 const MAX_SELECTOR_CAPACITY: u32 = 1 << 22;
@@ -32,8 +36,6 @@ const CLASS_DATA_MASK: u64 = 0x0000_7fff_ffff_fff8;
 /// Pointer bits that address memory: strings and code are not 8-aligned,
 /// so only the high (TBI/PAC) bits are dropped.
 const ADDRESS_MASK: u64 = 0x0000_7fff_ffff_ffff;
-/// Lists in one method list-of-lists (`relative_list_list_t`).
-const MAX_LISTS_PER_LIST: u32 = 4096;
 
 /// Method lists and method entries [`method_names`] examines for one image
 /// when the caller keeps at most `max` names.
@@ -363,21 +365,17 @@ pub fn selector_references(
     Ok((out, usize::try_from(total).unwrap_or(usize::MAX)))
 }
 
-fn pointer(files: &DyldFiles, address: u64) -> Result<u64> {
-    files.resolved_pointer(address)
-}
-
-fn class_name(files: &DyldFiles, class: u64, is_64: bool) -> Result<Option<String>> {
-    let ro = class_ro(files, class, is_64)?;
-    let name = pointer(files, ro + if is_64 { 24 } else { 16 })?;
-    files.read_cstring(name & ADDRESS_MASK)
+fn class_name(reads: &CacheReads, class: u64, is_64: bool) -> Result<Option<String>> {
+    let ro = class_ro(reads, class, is_64)?;
+    let name = reads.pointer(ro + if is_64 { 24 } else { 16 })?;
+    reads.read_cstring(name & ADDRESS_MASK)
 }
 
 /// The method lists a `baseMethods` pointer names. Bit 0 marks a shared
 /// cache list of lists (`relative_list_list_t`: u32 entsize, u32 count,
 /// then 64-bit entries whose low 16 bits are an image index and whose
 /// signed high 48 bits are the list's offset from the entry).
-fn method_lists(files: &DyldFiles, pointer: u64) -> Result<Vec<u64>> {
+fn method_lists(reads: &CacheReads, pointer: u64) -> Result<Vec<u64>> {
     let address = pointer & ADDRESS_MASK & !1;
     if address == 0 {
         return Ok(Vec::new());
@@ -385,14 +383,14 @@ fn method_lists(files: &DyldFiles, pointer: u64) -> Result<Vec<u64>> {
     if pointer & 1 == 0 {
         return Ok(vec![address]);
     }
-    let header = files.read_vm_vec(address, 8)?;
+    let header = reads.read_vm_vec(address, 8)?;
     let entsize = le_u32(&header, 0).unwrap_or(0);
     let count = le_u32(&header, 4).unwrap_or(0);
     ensure!(
         entsize == 8 && count <= MAX_LISTS_PER_LIST,
         "method list of lists has entry size {entsize} and count {count}"
     );
-    let bytes = files.read_vm_vec(address + 8, count as usize * 8)?;
+    let bytes = reads.read_vm_vec(address + 8, count as usize * 8)?;
     Ok(bytes
         .chunks_exact(8)
         .enumerate()
@@ -403,17 +401,177 @@ fn method_lists(files: &DyldFiles, pointer: u64) -> Result<Vec<u64>> {
         .collect())
 }
 
-fn class_ro(files: &DyldFiles, class: u64, is_64: bool) -> Result<u64> {
-    let bits = pointer(files, class + if is_64 { 32 } else { 16 })?;
+fn class_ro(reads: &CacheReads, class: u64, is_64: bool) -> Result<u64> {
+    let bits = reads.pointer(class + if is_64 { 32 } else { 16 })?;
     let ro = bits & if is_64 { CLASS_DATA_MASK } else { 0xffff_fffc };
     ensure!(ro != 0, "class 0x{class:x} has no data pointer");
     Ok(ro)
 }
 
+/// The unit in which [`CacheReads::into_blocks`] tells what was read.
+const BLOCK_BYTES: u64 = 64 * 1024;
+
+/// Reads of a cache, which can note what they take from outside of one image.
+pub(crate) struct CacheReads<'a> {
+    files: &'a DyldFiles,
+    outside: Option<Outside<'a>>,
+}
+
+struct Outside<'a> {
+    layout: &'a ImageLayout,
+    /// Mappings by index, and blocks counted from the start of the mapping.
+    blocks: RefCell<BTreeSet<(usize, u64)>>,
+}
+
+impl<'a> CacheReads<'a> {
+    pub(crate) fn new(files: &'a DyldFiles) -> Self {
+        Self {
+            files,
+            outside: None,
+        }
+    }
+
+    /// Notes the optimization header first: it tells from where a list with
+    /// direct selectors counts.
+    pub(crate) fn noting(files: &'a DyldFiles, layout: &'a ImageLayout) -> Self {
+        let reads = Self {
+            files,
+            outside: Some(Outside {
+                layout,
+                blocks: RefCell::default(),
+            }),
+        };
+        if let Ok(Some(optimization)) = files.objc_optimization() {
+            reads.note(optimization.address, 64);
+            // An old cache has it in a section, found by libobjc's header.
+            if optimization.source == "objc_opt_ro"
+                && let Ok(Some(index)) = files.image_for_address(optimization.address)
+                && let Ok(libobjc) = files.layout(index)
+            {
+                reads.note(libobjc.address, 32 * 1024);
+            }
+        }
+        reads
+    }
+
+    fn note(&self, address: u64, length: u64) {
+        let Some(outside) = &self.outside else {
+            return;
+        };
+        if length == 0 || outside.layout.contains(address) {
+            return;
+        }
+        let Some((index, mapping)) = self.files.mapping(address) else {
+            return;
+        };
+        let start = address - mapping.address;
+        let end = start.saturating_add(length).min(mapping.size);
+        let blocks = start / BLOCK_BYTES..end.div_ceil(BLOCK_BYTES);
+        let mut noted = outside.blocks.borrow_mut();
+        noted.extend(blocks.map(|block| (index, block)));
+    }
+
+    /// The blocks read outside of the image: addresses and lengths, sorted.
+    pub(crate) fn into_blocks(self) -> Result<Vec<(u64, u64)>> {
+        let files = self.files;
+        let blocks = self.outside.map(|outside| outside.blocks.into_inner());
+        blocks
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(index, block)| {
+                let mapping = files.mappings.get(index).context("cache mapping index")?;
+                let start = block * BLOCK_BYTES;
+                Ok((
+                    mapping.address + start,
+                    BLOCK_BYTES.min(mapping.size - start),
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn read_vm_vec(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        let bytes = self.files.read_vm_vec(address, length)?;
+        self.note(address, length as u64);
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_cstring(&self, address: u64) -> Result<Option<String>> {
+        let text = self.files.read_cstring(address)?;
+        if text.is_some() {
+            // The reader takes this much at once.
+            self.note(address, MAX_CSTRING as u64);
+        }
+        Ok(text)
+    }
+
+    pub(crate) fn pointer_at(&self, address: u64) -> Result<PointerRead> {
+        let read = self.files.pointer_at(address)?;
+        self.note(address, 8);
+        Ok(read)
+    }
+
+    fn pointer(&self, address: u64) -> Result<u64> {
+        let read = self.pointer_at(address)?;
+        Ok(read.target.unwrap_or(read.raw))
+    }
+}
+
+/// What of an image's Objective-C data could not be read.
+#[derive(Default)]
+struct Unread {
+    count: usize,
+    first: Option<String>,
+}
+
+impl Unread {
+    fn add(&mut self, error: anyhow::Error) {
+        self.count += 1;
+        self.first.get_or_insert_with(|| format!("{error:#}"));
+    }
+}
+
+/// Read the method lists a `baseMethods` pointer names. A list of lists also
+/// carries those of categories in other images. They name nothing here, so one
+/// that no available file holds is passed over, and none is noted.
+#[allow(clippy::too_many_arguments)]
+fn all_methods(
+    reads: &CacheReads,
+    lists: u64,
+    layout: &ImageLayout,
+    relative_base: Option<u64>,
+    selrefs: &[std::ops::Range<u64>],
+    out: &mut Vec<(u64, String)>,
+    max: usize,
+    steps: &mut u64,
+    unread: &mut Unread,
+) -> Result<bool> {
+    let mut complete = true;
+    for list in method_lists(reads, lists)? {
+        if !layout.contains(list)
+            && (reads.outside.is_some() || reads.files.mapping(list).is_none())
+        {
+            continue;
+        }
+        complete &= method_list(
+            reads,
+            list,
+            layout.is_64,
+            relative_base,
+            selrefs,
+            out,
+            max,
+            steps,
+            unread,
+        )?;
+    }
+    Ok(complete)
+}
+
 /// Read one method list: `(imp, selector)` pairs. `selrefs` are the
 /// image's `__objc_selrefs` ranges.
+#[allow(clippy::too_many_arguments)]
 fn method_list(
-    files: &DyldFiles,
+    reads: &CacheReads,
     list: u64,
     is_64: bool,
     relative_base: Option<u64>,
@@ -421,6 +579,7 @@ fn method_list(
     out: &mut Vec<(u64, String)>,
     max: usize,
     steps: &mut u64,
+    unread: &mut Unread,
 ) -> Result<bool> {
     if list == 0 {
         return Ok(true);
@@ -431,7 +590,7 @@ fn method_list(
         return Ok(false);
     }
     *steps -= 1;
-    let header = files.read_vm_vec(list, 8)?;
+    let header = reads.read_vm_vec(list, 8)?;
     let flags = le_u32(&header, 0).unwrap_or(0);
     let count = le_u32(&header, 4).unwrap_or(0);
     ensure!(
@@ -460,7 +619,7 @@ fn method_list(
         *steps -= 1;
         let entry = list + 8 + index * entsize;
         let (selector, imp) = if small {
-            let bytes = files.read_vm_vec(entry, 12)?;
+            let bytes = reads.read_vm_vec(entry, 12)?;
             let name = i64::from(le_u32(&bytes, 0).unwrap_or(0) as i32);
             let imp = i64::from(le_u32(&bytes, 8).unwrap_or(0) as i32);
             let selector = if flags & DIRECT_SELECTORS != 0 {
@@ -474,20 +633,22 @@ fn method_list(
                 // offset reaches the selector string itself.
                 let target = entry.wrapping_add_signed(name);
                 if selrefs.iter().any(|range| range.contains(&target)) {
-                    pointer(files, target)?
+                    reads.pointer(target)?
                 } else {
                     target
                 }
             };
             (selector, (entry + 8).wrapping_add_signed(imp))
         } else {
-            (pointer(files, entry)?, pointer(files, entry + 2 * word)?)
+            (reads.pointer(entry)?, reads.pointer(entry + 2 * word)?)
         };
         if imp == 0 {
             continue;
         }
-        if let Some(name) = files.read_cstring(selector & ADDRESS_MASK)? {
-            out.push((imp & ADDRESS_MASK, name));
+        match reads.read_cstring(selector & ADDRESS_MASK) {
+            Ok(Some(name)) => out.push((imp & ADDRESS_MASK, name)),
+            Ok(None) => {}
+            Err(error) => unread.add(error.context("selector")),
         }
     }
     Ok(true)
@@ -510,6 +671,24 @@ pub fn method_names_with_budget(
     max: usize,
     budget: u64,
 ) -> Result<(Vec<(u64, String)>, Option<String>)> {
+    method_names_from(&CacheReads::new(files), layout, max, budget)
+}
+
+/// [`method_names`] through `reads`.
+pub(crate) fn method_names_with(
+    reads: &CacheReads,
+    layout: &ImageLayout,
+    max: usize,
+) -> Result<(Vec<(u64, String)>, Option<String>)> {
+    method_names_from(reads, layout, max, method_step_budget(max))
+}
+
+fn method_names_from(
+    reads: &CacheReads,
+    layout: &ImageLayout,
+    max: usize,
+    budget: u64,
+) -> Result<(Vec<(u64, String)>, Option<String>)> {
     let word = if layout.is_64 { 8 } else { 4 };
     let classes: Vec<_> = layout
         .sections
@@ -524,7 +703,8 @@ pub fn method_names_with_budget(
     if classes.is_empty() && categories.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let relative_base = files
+    let relative_base = reads
+        .files
         .objc_optimization()
         .ok()
         .flatten()
@@ -537,8 +717,7 @@ pub fn method_names_with_budget(
         .collect();
     let mut names = Vec::new();
     let mut complete = true;
-    let mut failures = 0usize;
-    let mut first_failure: Option<String> = None;
+    let mut unread = Unread::default();
     let mut methods = Vec::new();
     let mut steps = budget;
     for section in classes {
@@ -550,28 +729,32 @@ pub fn method_names_with_budget(
                 break;
             }
             let result = (|| -> Result<()> {
-                let class = pointer(files, section.address + index * word)?;
-                let name =
-                    class_name(files, class, layout.is_64)?.unwrap_or_else(|| "?".to_owned());
-                for (meta, prefix) in [(false, '-'), (true, '+')] {
-                    let target = if meta { pointer(files, class)? } else { class };
-                    let ro = class_ro(files, target, layout.is_64)?;
-                    let list = pointer(files, ro + if layout.is_64 { 32 } else { 20 })?;
-                    methods.clear();
-                    for list in method_lists(files, list)? {
-                        complete &= method_list(
-                            files,
-                            list,
-                            layout.is_64,
-                            relative_base,
-                            &selrefs,
-                            &mut methods,
-                            max.saturating_sub(names.len()),
-                            &mut steps,
-                        )?;
+                let class = reads.pointer(section.address + index * word)?;
+                let name = match class_name(reads, class, layout.is_64) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        unread.add(error.context("class name"));
+                        None
                     }
-                    // A list of lists also carries categories of other
-                    // images: name only implementations in this image.
+                };
+                let name = name.unwrap_or_else(|| "?".to_owned());
+                for (meta, prefix) in [(false, '-'), (true, '+')] {
+                    let target = if meta { reads.pointer(class)? } else { class };
+                    let ro = class_ro(reads, target, layout.is_64)?;
+                    let list = reads.pointer(ro + if layout.is_64 { 32 } else { 20 })?;
+                    methods.clear();
+                    complete &= all_methods(
+                        reads,
+                        list,
+                        layout,
+                        relative_base,
+                        &selrefs,
+                        &mut methods,
+                        max.saturating_sub(names.len()),
+                        &mut steps,
+                        &mut unread,
+                    )?;
+                    // Name only implementations in this image.
                     for (imp, selector) in methods.drain(..) {
                         if layout.contains(imp) {
                             names.push((imp, format!("{prefix}[{name} {selector}]")));
@@ -581,9 +764,7 @@ pub fn method_names_with_budget(
                 Ok(())
             })();
             if let Err(error) = result {
-                complete = false;
-                failures += 1;
-                first_failure.get_or_insert_with(|| format!("{error:#}"));
+                unread.add(error);
             }
         }
     }
@@ -596,34 +777,38 @@ pub fn method_names_with_budget(
                 break;
             }
             let result = (|| -> Result<()> {
-                let category = pointer(files, section.address + index * word)?;
-                let category_name = files
-                    .read_cstring(pointer(files, category)? & ADDRESS_MASK)?
-                    .unwrap_or_default();
-                let class = pointer(files, category + word)?;
+                let category = reads.pointer(section.address + index * word)?;
+                let category_name =
+                    match reads.read_cstring(reads.pointer(category)? & ADDRESS_MASK) {
+                        Ok(name) => name.unwrap_or_default(),
+                        Err(error) => {
+                            unread.add(error.context("category name"));
+                            "?".to_owned()
+                        }
+                    };
+                let class = reads.pointer(category + word)?;
                 let class = if class == 0 {
                     "?".to_owned()
                 } else {
-                    class_name(files, class & ADDRESS_MASK, layout.is_64)
+                    class_name(reads, class & ADDRESS_MASK, layout.is_64)
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| "?".to_owned())
                 };
                 for (field, prefix) in [(2, '-'), (3, '+')] {
-                    let list = pointer(files, category + field * word)?;
+                    let list = reads.pointer(category + field * word)?;
                     methods.clear();
-                    for list in method_lists(files, list)? {
-                        complete &= method_list(
-                            files,
-                            list,
-                            layout.is_64,
-                            relative_base,
-                            &selrefs,
-                            &mut methods,
-                            max.saturating_sub(names.len()),
-                            &mut steps,
-                        )?;
-                    }
+                    complete &= all_methods(
+                        reads,
+                        list,
+                        layout,
+                        relative_base,
+                        &selrefs,
+                        &mut methods,
+                        max.saturating_sub(names.len()),
+                        &mut steps,
+                        &mut unread,
+                    )?;
                     for (imp, selector) in methods.drain(..) {
                         names.push((
                             imp,
@@ -634,14 +819,15 @@ pub fn method_names_with_budget(
                 Ok(())
             })();
             if let Err(error) = result {
-                complete = false;
-                failures += 1;
-                first_failure.get_or_insert_with(|| format!("{error:#}"));
+                unread.add(error);
             }
         }
     }
-    let reason = (!complete).then(|| match first_failure {
-        Some(first) => format!("{failures} classes or categories failed; first: {first}"),
+    let reason = (!complete || unread.count != 0).then(|| match unread.first {
+        Some(first) => format!(
+            "{} classes, categories, names or selectors were not read; first: {first}",
+            unread.count
+        ),
         None => format!(
             "a method list or class list limit was reached ({} of {} method list steps used)",
             budget - steps,
@@ -658,6 +844,7 @@ pub fn class_names(
     limit: usize,
 ) -> Result<Vec<(u64, Option<String>)>> {
     let word = if layout.is_64 { 8 } else { 4 };
+    let reads = CacheReads::new(files);
     let mut out = Vec::new();
     for section in layout
         .sections
@@ -668,8 +855,11 @@ pub fn class_names(
             if out.len() >= limit {
                 return Ok(out);
             }
-            let class = pointer(files, section.address + index * word)?;
-            out.push((class, class_name(files, class, layout.is_64).ok().flatten()));
+            let class = reads.pointer(section.address + index * word)?;
+            out.push((
+                class,
+                class_name(&reads, class, layout.is_64).ok().flatten(),
+            ));
         }
     }
     Ok(out)

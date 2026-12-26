@@ -18,6 +18,10 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -79,7 +83,7 @@ fn zword(store: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .expect("running zword")
 }
 

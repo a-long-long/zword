@@ -1,0 +1,389 @@
+==== 0x3000000 complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is a value that the code itself reads, or what the function called last left, in arm_r0: nothing shows that it is for the caller
+uint32_t sub_3000000() {
+    extern uint16_t GBA_BIOS_IRQ_FLAGS /* 0x3007ff8 */;
+    extern uint32_t g_30000a8;
+    uint32_t v1 = *(uint32_t*)&REG_IE /* 0x4000200 */;
+    uint32_t v2 = v1 & (v1 >> 0x10);
+    *(uint16_t*)&REG_IF /* 0x4000202 */ = v2;
+    uint16_t v3 = GBA_BIOS_IRQ_FLAGS;
+    uint32_t v4 = v3 | v2;
+    GBA_BIOS_IRQ_FLAGS = v4;
+    uint32_t v5 = g_30000a8;
+    if (v5 == 0) return v4;
+    return (((uint32_t (*)())v5)(v4, v2, v1) /* arguments inferred */); /* tail call */
+}
+==== 0x3000040 complete
+// assumes: whether it returns a result is not decided: a path leaves arm_r0 as received, and nothing shows whether the value another path leaves there is for the caller
+void sub_3000040(uint32_t arm_r0, uint16_t arm_r1, uint32_t arm_r2) {
+    if (arm_r2 == 0) return;
+    uint32_t v1 = arm_r0 - 2;
+    do {
+        v1 = v1 + 2;
+        *(uint16_t*)v1 = arm_r1;
+    } while (v1 != arm_r0 - 2 + (arm_r2 << 1));
+}
+==== 0x3000060 complete
+// assumes: saves of arm_r14 not shown
+uint32_t sub_3000060(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2) {
+    return (uint32_t)((int32_t)(arm_r2 * (arm_r0 & 0x1f) + (0x10 - arm_r2) * (arm_r1 & 0x1f)) >> 4) | ((uint32_t)((int32_t)(arm_r2 * ((uint32_t)((int32_t)arm_r0 >> 5) & 0x3ff) + (0x10 - arm_r2) * ((uint32_t)((int32_t)arm_r1 >> 5) & 0x3ff)) >> 4) << 5);
+}
+==== 0x8000000 partial
+// assumes: aapcs32 at 4 calls with inferred arguments
+void sub_8000000() {
+    __opaque("ARM32 scalar effect is unsupported", memory);
+    __opaque("ARM32 scalar effect is unsupported", memory);
+    sub_8000154(0x8000734, 0x3000000, 0x30000a4) /* arguments inferred */;
+    sub_8000168(sub_8000154(0x80007d8, 0x30000a4, 0x30000a8) /* arguments inferred */, 0x30000a8, 0x3000128) /* arguments inferred */;
+    *(uint32_t*)&GBA_IRQ_HANDLER /* 0x3007ffc */ = 0x3000000;
+    sub_80003c8(/* unknown arguments */);
+    while (true) {
+    }
+}
+==== 0x80000c0 partial
+// assumes: aapcs32 at 4 calls with inferred arguments
+void sub_80000c0() {
+    __opaque("ARM32 scalar effect is unsupported", memory);
+    __opaque("ARM32 scalar effect is unsupported", memory);
+    sub_8000154(0x8000734, 0x3000000, 0x30000a4) /* arguments inferred */;
+    sub_8000168(sub_8000154(0x80007d8, 0x30000a4, 0x30000a8) /* arguments inferred */, 0x30000a8, 0x3000128) /* arguments inferred */;
+    *(uint32_t*)&GBA_IRQ_HANDLER /* 0x3007ffc */ = 0x3000000;
+    sub_80003c8(/* unknown arguments */);
+    while (true) {
+    }
+}
+==== 0x8000154 complete
+// assumes: whether it returns a result is not decided: a path leaves arm_r0 as received, and nothing shows whether the value another path leaves there is for the caller
+void sub_8000154(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2) {
+    uint32_t v1 = arm_r1;
+    uint32_t v2 = arm_r0;
+    while (v1 < arm_r2) {
+        uint32_t v3 = *(uint32_t*)v2;
+        v2 = v2 + 4;
+        *(uint32_t*)v1 = v3;
+        v1 = v1 + 4;
+    }
+}
+==== 0x8000168 complete
+void sub_8000168(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2) {
+    uint32_t v1 = arm_r1;
+    while (v1 < arm_r2) {
+        *(uint32_t*)v1 = 0;
+        v1 = v1 + 4;
+    }
+}
+==== 0x800017c complete
+void sub_800017c() {
+    extern uint32_t g_3000124;
+    g_3000124 = g_3000124 + 1;
+}
+==== 0x800018c complete
+uint32_t sub_800018c() {
+    extern uint32_t g_30000a4;
+    uint32_t v1 = g_30000a4 * 0x41c64e6d + 0x3039;
+    g_30000a4 = v1;
+    return v1 >> 0x10;
+}
+==== 0x80001ac complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r14 not shown
+void sub_80001ac() {
+    sub_800055c(0x80006d8, 0x5000000, 8) /* arguments inferred */;
+    *(uint32_t*)&REG_DMA3SAD /* 0x40000d4 */ = 0x80006d8;
+    *(uint32_t*)&REG_DMA3DAD /* 0x40000d8 */ = 0x5000200;
+    *(uint32_t*)&REG_DMA3CNT_L /* 0x40000dc */ = 0x80000008;
+}
+==== 0x80001ec complete
+uint32_t sub_80001ec() {
+    return (((*(uint16_t*)&REG_KEYINPUT /* 0x4000130 */) ^ 0xffffffff) << 0x16) >> 0x16;
+}
+==== 0x80001fc complete
+void sub_80001fc(uint32_t arm_r0) {
+    *(uint32_t*)(arm_r0 + 8) = 0;
+    *(uint32_t*)(arm_r0 + 0xc) = 0;
+}
+==== 0x8000204 complete
+void sub_8000204(uint32_t arm_r0) {
+    *(uint32_t*)arm_r0 = *(uint32_t*)arm_r0 + *(uint32_t*)(arm_r0 + 8);
+    *(uint32_t*)(arm_r0 + 4) = *(uint32_t*)(arm_r0 + 4) + *(uint32_t*)(arm_r0 + 0xc);
+}
+==== 0x8000218 complete
+// assumes: aapcs32 at 3 calls with inferred arguments; saves of arm_r4, arm_r5, arm_r6, arm_r14 not shown
+void sub_8000218(uint32_t arm_r0) {
+    uint32_t v1 = (sub_800018c(/* unknown arguments */) & 3) - 1;
+    *(uint32_t*)(arm_r0 + 8) = v1;
+    *(uint32_t*)(arm_r0 + 0xc) = (sub_800018c(v1) /* arguments inferred */ & 3) - 1;
+    sub_8000204(arm_r0) /* arguments inferred */;
+}
+==== 0x8000240 complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r14 not shown
+void sub_8000240(uint32_t arm_r0) {
+    sub_8000204(/* unknown arguments */);
+    if (*(uint32_t*)arm_r0 > 0xef) *(uint32_t*)(arm_r0 + 8) = 0 - *(uint32_t*)(arm_r0 + 8);
+    if (*(uint32_t*)(arm_r0 + 4) > 0x9f) *(uint32_t*)(arm_r0 + 0xc) = 0 - *(uint32_t*)(arm_r0 + 0xc);
+}
+==== 0x8000268 complete
+// assumes: aapcs32 at 4 calls with inferred arguments; saves of arm_r4, arm_r14 not shown
+uint32_t sub_8000268(uint32_t arm_r0, uint32_t arm_r1) {
+    if (arm_r0 > 7) return 0;
+    uint32_t v1 = *(uint32_t*)((arm_r0 << 2) + 0x8000714);
+    switch (arm_r0) {
+    case 6:
+        return sub_80006b0(arm_r1, 2, 3, v1) /* arguments inferred */;
+    case 7:
+        return sub_80006a8(arm_r1, 3, 0x8000714, v1) /* arguments inferred */;
+    case 0:
+        return arm_r1 + 1;
+    case 1:
+        return (arm_r1 << 1) + arm_r1;
+    case 2:
+        return arm_r1 - 7;
+    case 3:
+        return sub_8000554(arm_r1, 0xa, 0x8000714, v1) /* arguments inferred */;
+    case 4:
+        return sub_8000558(/*?*/ arm_r1, /*?*/ arm_r1, /*?*/ 0x8000714, /*?*/ v1) /* arguments inferred */;
+    case 5:
+        return arm_r1 ^ 0x55;
+    }
+}
+==== 0x80002bc complete
+uint32_t sub_80002bc(uint32_t arm_r0) {
+    extern uint32_t g_3000124;
+    return (arm_r0 << 1) + g_3000124;
+}
+==== 0x80002cc complete
+// assumes: the result is a value that the code itself reads and left in arm_r0: nothing shows that it is for the caller
+uint32_t sub_80002cc(uint32_t arm_r0, uint8_t arm_r1) {
+    *(uint8_t*)(arm_r0 + 0xe000000) = arm_r1;
+    return arm_r0 + 0xe000000;
+}
+==== 0x80002d8 complete
+uint32_t sub_80002d8(uint32_t arm_r0) {
+    return (uint32_t)(*(uint8_t*)(arm_r0 + 0xe000000));
+}
+==== 0x80002e4 complete
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r14 not shown
+void sub_80002e4(uint32_t arm_r0) {
+    uint16_t v1 = sub_3000060((uint32_t)*(uint16_t*)(arm_r0 + 0x10), (uint32_t)*(uint16_t*)(((uint32_t)*(uint16_t*)(arm_r0 + 0x12) << 1) + 0x80006d8), 8) /* arguments inferred */;
+    uint32_t v2 = *(uint32_t*)(arm_r0 + 4);
+    *(uint16_t*)((((((v2 << 4) - v2) << 4) + *(uint32_t*)arm_r0) << 1) + 0x6000000) = v1;
+}
+==== 0x8000320 complete
+// assumes: aapcs32 at 2 calls with inferred arguments; saves of arm_r4, arm_r5, arm_r6, arm_r7, arm_r14 not shown
+void sub_8000320(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2, uint32_t arm_r3) {
+    uint32_t local_18;
+    extern uint32_t g_30000a8;
+    local_18 = arm_r3;
+    g_30000a8 = 0x800017d;
+    *(uint16_t*)&REG_DISPCNT /* 0x4000000 */ = 0x403;
+    *(uint16_t*)&REG_DISPSTAT /* 0x4000004 */ = 8;
+    *(uint16_t*)&REG_IE /* 0x4000200 */ = 1;
+    *(uint16_t*)&REG_IME /* 0x4000208 */ = 1;
+    *(uint16_t*)&REG_TM0CNT_L /* 0x4000100 */ = 0xc000;
+    *(uint16_t*)&REG_TM0CNT_H /* 0x4000102 */ = 0x83;
+    *(uint16_t*)&REG_SOUNDCNT_L /* 0x4000080 */ = 0x1177;
+    *(uint16_t*)(uint32_t)&REG_WAITCNT /* 0x4000204 */ = 0x4317;
+    uint32_t v1 = 0x30000ac;
+    uint32_t v2 = 0;
+    uint32_t v3 = 0x80006d8;
+    uint32_t v4 = arm_r0;
+    while (true) {
+        v4 = sub_80006c4(sub_800018c(v4) /* arguments inferred */, 0xf0) /* arguments inferred */;
+        uint32_t v5 = __result_arm_r1();
+        *(uint16_t*)(v1 + 0x12) = v2 & 3;
+        uint16_t v6 = *(uint16_t*)v3;
+        *(uint32_t*)v1 = v5;
+        *(uint16_t*)(v1 + 0x10) = v6;
+        v3 = v3 + 2;
+        v1 = v1 + 0x14;
+        if (v2 == 5) break;
+        v2 = v2 + 1;
+    }
+}
+==== 0x80003c8 complete
+// assumes: aapcs32 at 12 calls with inferred arguments; saves of arm_r4, arm_r5, arm_r6, arm_r7, arm_r14, arm_r8, arm_r9, arm_r10, arm_r11 not shown
+uint32_t sub_80003c8() {
+    uint32_t local_30, local_2c, local_3c, local_38, local_34;
+    extern uint32_t g_3000124;
+    uint32_t v4, v5;
+    uint32_t v1 = sub_80006a0(0x80006e8, 4) /* arguments inferred */;
+    uint32_t v2 = sub_80001ac(sub_8000320(v1) /* arguments inferred */) /* arguments inferred */;
+    local_30 = 0x80002bd;
+    local_2c = 0x80006d8;
+    local_3c = 0x2000000;
+    local_38 = 0x3000040;
+    local_34 = 0x30000ac;
+    do {
+        uint32_t v3 = sub_80001ec(v2) /* arguments inferred */;
+        sub_8000550(v3) /* arguments inferred */;
+        ((uint32_t (*)())local_38)(local_3c, (uint32_t)*(uint16_t*)(local_2c + ((g_3000124 & 7) << 1)), 0xf0) /* arguments inferred */;
+        v4 = local_34;
+        v5 = v3 & 7;
+        while (true) {
+            ((uint32_t (*)())*(uint32_t*)(((uint32_t)*(uint16_t*)(v4 + 0x12) << 2) + 0x8000704))(v4) /* arguments inferred */;
+            sub_80002e4(v4) /* arguments inferred */;
+            v1 = v1 + sub_8000268(v5, *(uint32_t*)v4) /* arguments inferred */;
+            v5 = v5 + 1;
+            if (v4 == 0x3000110) break;
+            v4 = v4 + 0x14;
+        }
+        v1 = v1 + sub_80006cc(local_30, v1) /* arguments inferred */;
+        if ((v3 & 8) != 0) sub_80002cc(0, (v1 << 0x18) >> 0x18, v3, 8) /* arguments inferred */;
+        v2 = sub_80002d8(0) /* arguments inferred */;
+    } while (v2 != 0x5a);
+    return v1;
+}
+==== 0x80004bc complete
+uint32_t sub_80004bc(uint32_t arm_r0, uint32_t arm_r1) {
+    return __rotate_right32(arm_r0, (0x20 - arm_r1) & 0xff);
+}
+==== 0x80004c8 partial
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r4, arm_r14 not shown
+uint32_t sub_80004c8(uint32_t arm_r0, uint32_t arm_r1) {
+    if (arm_r1 == 0) return arm_r1;
+    uint32_t v1 = 0;
+    uint32_t v2 = arm_r0;
+    uint32_t v3 = arm_r1 - 1;
+    do {
+        uint32_t v4 = sub_80004bc(v1, 5, v2, v3) /* arguments inferred */;
+        v3 = unknown_arm_r3_80004e4 - 1;
+        v2 = unknown_arm_r2_80004e4 + 4;
+        v1 = v4 ^ *(uint32_t*)unknown_arm_r2_80004e4;
+    } while (unknown_arm_r3_80004e4 != 0);
+    return v1;
+}
+==== 0x800050c complete
+uint32_t sub_800050c(int32_t arm_r0, int32_t arm_r1, uint32_t arm_r2) {
+    uint64_t v1 = (uint64_t)arm_r0 * (uint64_t)arm_r1;
+    return arm_r2 + (arm_r2 << 2) + (((uint32_t)v1 >> 8) | ((v1 >> 0x20) << 0x18));
+}
+==== 0x8000524 complete
+// assumes: aapcs32 at 2 calls with inferred arguments; saves of arm_r4, arm_r5, arm_r6, arm_r14 not shown
+uint32_t sub_8000524(uint32_t arm_r0, uint32_t arm_r1) {
+    uint32_t v1 = ((uint32_t (*)())arm_r0)(arm_r1) /* arguments inferred */;
+    return ((uint32_t (*)())arm_r0)(v1) /* arguments inferred */ + v1;
+}
+==== 0x8000550 complete
+uint32_t sub_8000550() {
+    return __gba_swi_vblank_intr_wait_0x5__arm_r0();
+}
+==== 0x8000554 complete
+uint32_t sub_8000554(uint32_t arm_r0, uint32_t arm_r1) {
+    return __gba_swi_div_0x6__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1);
+}
+==== 0x8000558 complete
+uint32_t sub_8000558(uint32_t arm_r0) {
+    return __gba_swi_sqrt_0x8__arm_r0(arm_r0=arm_r0);
+}
+==== 0x800055c complete
+uint32_t sub_800055c(uint32_t arm_r0, uint32_t arm_r1, uint32_t arm_r2) {
+    return __gba_swi_cpu_set_0xb__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1, arm_r2=arm_r2);
+}
+==== 0x8000560 complete
+uint32_t sub_8000560(uint32_t arm_r0, uint32_t arm_r1) {
+    return __gba_swi_lz77_uncomp_vram_0x12__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1);
+}
+==== 0x8000564 complete
+// assumes: saves of arm_r4, arm_r14 not shown
+uint32_t sub_8000564(uint32_t arm_r0, uint32_t arm_r1) {
+    return __gba_swi_div_0x6__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1) + arm_r1;
+}
+==== 0x800057c partial
+uint32_t sub_800057c(uint32_t arm_r0, uint32_t arm_r1) {
+    bool v13, v15, v33;
+    if (arm_r1 == 1) return arm_r0;
+    if (arm_r1 < 1) __unknown_continuation(); /* opaque memory: ARM32 control or predication effect is unsupported */
+    if (arm_r0 <= arm_r1) return arm_r0 == arm_r1;
+    if ((arm_r1 & (arm_r1 - 1)) == 0) {
+        uint32_t v1 = arm_r1 >= 0x10000 ? arm_r1 >> 0x10 : arm_r1;
+        uint32_t v2 = (uint32_t)(arm_r1 < 0x10000 ? 0 : 0x10);
+        bool v3 = v1 >= 0x100;
+        uint32_t v4 = v3 ? v1 >> 8 : v1;
+        uint32_t v5 = v3 ? v2 + 8 : v2;
+        bool v6 = v4 >= 0x10;
+        uint32_t v7 = v6 ? v4 >> 4 : v4;
+        uint32_t v8 = v6 ? v5 + 4 : v5;
+        uint32_t v9 = v7 > 4 ? v8 + 3 : v8;
+        return __shift_right32(arm_r0, (v7 <= 4 ? v9 + (v7 >> 1) : v9) & 0xff);
+    }
+    uint32_t v10 = (arm_r1 & 0xe0000000) == 0 ? arm_r1 << 3 : arm_r1;
+    uint32_t v11 = (uint32_t)((arm_r1 & 0xe0000000) != 0 ? 1 : 8);
+    do {
+        bool v12 = v10 < 0x10000000;
+        v13 = v12 ? v10 < arm_r0 : v12;
+        v10 = v13 ? v10 << 4 : v10;
+        v11 = v13 ? v11 << 4 : v11;
+    } while (v13);
+    do {
+        bool v14 = v10 < 0x80000000;
+        v15 = v14 ? v10 < arm_r0 : v14;
+        v10 = v15 ? v10 << 1 : v10;
+        v11 = v15 ? v11 << 1 : v11;
+    } while (v15);
+    uint32_t v16 = 0;
+    uint32_t v17 = arm_r0;
+    do {
+        bool v18 = v17 >= v10;
+        uint32_t v19 = v18 ? v17 - v10 : v17;
+        uint32_t v20 = v18 ? v16 | v11 : v16;
+        uint32_t v21 = v10 >> 1;
+        bool v22 = v19 >= v21;
+        uint32_t v23 = v22 ? v19 - v21 : v19;
+        uint32_t v24 = v22 ? v20 | (v11 >> 1) : v20;
+        uint32_t v25 = v10 >> 2;
+        bool v26 = v23 >= v25;
+        uint32_t v27 = v26 ? v23 - v25 : v23;
+        uint32_t v28 = v26 ? v24 | (v11 >> 2) : v24;
+        uint32_t v29 = v10 >> 3;
+        bool v30 = v27 >= v29;
+        v17 = v30 ? v27 - v29 : v27;
+        v16 = v30 ? v28 | (v11 >> 3) : v28;
+        bool v31 = v17 != 0;
+        uint32_t v32 = v11 >> 4;
+        v11 = v31 ? v32 : v11;
+        v33 = v31 ? v32 != 0 : v31;
+        v10 = v33 ? v10 >> 4 : v10;
+    } while (v33);
+    return v16;
+}
+==== 0x8000678 partial
+// assumes: aapcs32 at 1 call with inferred arguments; saves of arm_r14 not shown
+uint32_t sub_8000678(uint32_t arm_r0, uint32_t arm_r1) {
+    if (arm_r1 == 0) __unknown_continuation(); /* opaque memory: ARM32 control or predication effect is unsupported */
+    *(uint32_t*)(arm_r13 - 0xc) = arm_r0;
+    *(uint32_t*)(arm_r13 - 8) = arm_r1;
+    uint32_t v1 = sub_800057c(/* unknown arguments */);
+    return v1; /* arm_r1 = *(uint32_t*)(arm_r13 - 0xc) - *(uint32_t*)(arm_r13 - 8) * v1: may be the second half of the result */
+}
+==== 0x8000698 complete
+void sub_8000698() {
+}
+==== 0x80006a0 complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006a0() {
+    return sub_80004c8(/* unknown arguments */); /* tail call */
+}
+==== 0x80006a8 complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006a8() {
+    return sub_8000564(/* unknown arguments */); /* tail call */
+}
+==== 0x80006b0 complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006b0() {
+    return sub_800050c(/* unknown arguments */); /* tail call */
+}
+==== 0x80006b8 complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006b8() {
+    return sub_8000698(/* unknown arguments */); /* tail call */
+}
+==== 0x80006c4 partial
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006c4() {
+    return sub_8000678(/* unknown arguments */); /* tail call */
+}
+==== 0x80006cc complete
+// assumes: aapcs32 at 1 call with inferred arguments; the result is what the function called last left in the result register: nothing shows that it is for the caller
+uint32_t sub_80006cc() {
+    return sub_8000524(/* unknown arguments */); /* tail call */
+}

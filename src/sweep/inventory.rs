@@ -435,7 +435,7 @@ impl StagedInventory {
             index,
         } = self;
         drop(file);
-        match fs::hard_link(&temporary.0, directory.join(&index.file)) {
+        match crate::store::publish_new(&temporary.0, &directory.join(&index.file)) {
             Ok(()) => Ok(()),
             // The name is the digest of every chunk digest, so an existing
             // file is this inventory. Readers verify the chunks they use.

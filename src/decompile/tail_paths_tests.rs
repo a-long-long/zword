@@ -278,7 +278,13 @@ fn a_jump_two_branches_reach_is_a_tail_call() {
     let text = new.decompilation.text();
     assert_eq!(tail_calls(&new), [0x562230, 0x562370]);
     assert!(!text.contains("__jump_unrecovered"), "{text}");
-    assert!(text.contains("sub_562370(0"), "{text}");
+    // RDX was only tested here, and RSI never written; `xor edi, edi` sets
+    // EDI for the call, and the flags it also sets are no reader of it.
+    assert_eq!(
+        text.matches("sub_562370(0, /*?*/ rsi, /*?*/ v1)").count(),
+        2,
+        "{text}"
+    );
     assert_eq!(new.decompilation.status, DecompilationStatus::Complete);
 }
 
@@ -601,7 +607,7 @@ fn a_preserved_register_without_an_observed_value_is_not_kept() {
 }
 
 /// U-Boot's `gpio_find_and_xlate` (A32): a path that ends in `bx r3`, which
-/// the IR does not model, and one that restores LR and jumps to the
+/// the IR did not model before 0.2.5, and one that restores LR and jumps to the
 /// function before it. `first` stands in front of both.
 fn xlate(first: &[Code<'_>]) -> FunctionGraph {
     let mut entry = vec![
@@ -652,16 +658,27 @@ fn xlate(first: &[Code<'_>]) -> FunctionGraph {
 fn an_unmodeled_instruction_on_another_path_does_not_refuse_the_jump() {
     // ldr lr, [r0]
     let load = ("00e090e5", "next", &[][..]);
-    let output = run(&xlate(&[load]), profile::current());
-    let text = output.decompilation.text();
-    assert_eq!(tail_calls(&output), [0x8000], "{text}");
-    assert!(text.contains("__jump_indirect("), "{text}");
-    assert!(!text.contains("__jump_unrecovered"), "{text}");
-    // swp r1, r1, [r0] in front: it runs before the reload, and what it
-    // does to the saved return address is not known.
+    // swp r1, r1, [r0]
     let unmodeled = ("911000e1", "next", &[][..]);
-    let output = run(&xlate(&[unmodeled, load]), profile::current());
-    let text = output.decompilation.text();
-    assert_eq!(text.matches("__opaque(").count(), 2, "{text}");
-    assert!(tail_calls(&output).is_empty(), "{text}");
+    // The `bx r3` is modeled since the 0.2.5 outputs (bit 60) and opaque
+    // before them.
+    for (dispatcher, branch_opaque) in [(profile::before_outputs_025(), 1), (profile::current(), 0)]
+    {
+        let output = run(&xlate(&[load]), dispatcher);
+        let text = output.decompilation.text();
+        assert_eq!(text.matches("__opaque(").count(), branch_opaque, "{text}");
+        assert_eq!(tail_calls(&output), [0x8000], "{text}");
+        assert!(text.contains("__jump_indirect("), "{text}");
+        assert!(!text.contains("__jump_unrecovered"), "{text}");
+        // The swap in front: it runs before the reload, and what it does
+        // to the saved return address is not known.
+        let output = run(&xlate(&[unmodeled, load]), dispatcher);
+        let text = output.decompilation.text();
+        assert_eq!(
+            text.matches("__opaque(").count(),
+            1 + branch_opaque,
+            "{text}"
+        );
+        assert!(tail_calls(&output).is_empty(), "{text}");
+    }
 }

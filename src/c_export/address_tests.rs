@@ -15,9 +15,10 @@ fn line(text: &str, marks: &[(&str, u64)]) -> SourceLine {
         let start = at + text[at..].find(span).unwrap();
         at = start + span.len();
         let (kind, basis) = match span {
-            "sink" | "UINT64_C" => (TokenKind::Function, Basis::Derived),
+            "sink" | "__sink" | "UINT64_C" => (TokenKind::Function, Basis::Derived),
             "(" => (TokenKind::Punct, Basis::Assumed),
             "v1" => (TokenKind::Local, Basis::Derived),
+            "__op" => (TokenKind::Intrinsic, Basis::Derived),
             _ => (TokenKind::Global, Basis::Assumed),
         };
         tokens.push(Token {
@@ -281,4 +282,27 @@ fn exceeding_either_address_budget_leaves_the_previous_header() {
             }
         }
     }
+}
+
+/// The tokens tell an intrinsic from a function with two underscores. An
+/// address in the comment neither needs the macro nor rules it out.
+#[test]
+fn an_address_in_the_comment_of_a_call_leaves_the_macro_alone() {
+    let line = line(
+        "void f() { __sink(&g_3000, x8=(uint64_t)&g_3000); __op(x2=1); }",
+        &[
+            ("__sink", 0x1000),
+            ("(", 0),
+            ("&g_3000", 0x3000),
+            ("(uint64_t)&g_3000", 0x3000),
+            ("__op", 0),
+        ],
+    );
+    let text = format!("{}\n", line.text);
+    let out = render(&answer(&text), "aarch64", std::slice::from_ref(&line)).unwrap();
+    assert!(out.contains("#define g_3000 "), "{out}");
+    assert!(
+        out.ends_with("{ __sink(&g_3000 /* x8 = (uint64_t)&g_3000 */); __op(x2=1); }\n"),
+        "{out}"
+    );
 }

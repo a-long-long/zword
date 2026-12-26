@@ -472,12 +472,35 @@ mod signature {
     /// as the decompiler prints it for a 64-bit target: its return type,
     /// the byte offset after the opening parenthesis, the name of each
     /// parameter location, and what the decompiler's own type of each
-    /// location says.
-    struct Header<'a> {
+    /// location says. Behind the first `settled` ones the line marks the
+    /// locations the code may not take; `marked` has them as they stand. An
+    /// AArch64 function that gets the address of its result in X8 lists it in
+    /// front of its parameters (`decompile::result_addresses`); it is none of
+    /// the symbol's, and the offset is the one behind it.
+    pub(super) struct Header<'a> {
         return_type: &'a str,
-        open: usize,
-        names: Vec<&'a str>,
+        pub(super) open: usize,
+        pub(super) names: Vec<&'a str>,
         stored: Vec<Stored>,
+        settled: usize,
+        marked: Vec<&'a str>,
+    }
+
+    /// The mark of a parameter the code may not take.
+    const UNCERTAIN: &str = "/*?*/ ";
+
+    impl Header<'_> {
+        /// Keep the locations that are settled and as many of the marked
+        /// ones as `symbol` has parameters for. The others stay marked.
+        fn settle(&mut self, symbol: &ItaniumSymbol) {
+            let settled = (self.settled..=self.names.len())
+                .find(|&count| parameter_types(symbol, count).is_ok())
+                .unwrap_or(self.settled);
+            self.marked.drain(..settled - self.settled);
+            self.names.truncate(settled);
+            self.stored.truncate(settled);
+            self.settled = settled;
+        }
     }
 
     /// A parameter type the decompiler prints from the code alone, which
@@ -513,7 +536,21 @@ mod signature {
         (width_only || inferred_struct).then_some(Stored::Pointer)
     }
 
-    fn header<'a>(line: &'a SourceLine, entry: u64) -> Option<Header<'a>> {
+    /// The names of the settled locations and the marked parameters of the
+    /// header `line` once `symbol` has told how many there are.
+    #[cfg(test)]
+    pub(super) fn settled<'a>(
+        line: &'a SourceLine,
+        entry: u64,
+        symbol: &ItaniumSymbol,
+    ) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+        let mut header = header(line, entry)?;
+        header.settle(symbol);
+        assert_eq!(header.stored.len(), header.names.len());
+        Some((header.names, header.marked))
+    }
+
+    pub(super) fn header<'a>(line: &'a SourceLine, entry: u64) -> Option<Header<'a>> {
         let [first, function, params @ ..] = line.tokens.as_slice() else {
             return None;
         };
@@ -529,12 +566,14 @@ mod signature {
         let name = token_text(line, function)?;
         let mut names = Vec::with_capacity(params.len());
         let mut stored = Vec::with_capacity(params.len());
+        let mut marked = Vec::new();
         let prefix = format!("{return_type} {name}(");
         let open = prefix.len();
         if line.text.get(..open)? != prefix {
             return None;
         }
         let mut at = open;
+        let mut open = open;
         for (index, token) in params.iter().enumerate() {
             if token.kind != TokenKind::Param {
                 return None;
@@ -544,6 +583,12 @@ mod signature {
             if index > 0 {
                 before = before.strip_prefix(", ")?;
             }
+            let own = before.strip_prefix(UNCERTAIN);
+            if own.is_none() && !marked.is_empty() {
+                return None;
+            }
+            let from = start - before.len();
+            before = own.unwrap_or(before);
             // `uint64_t a` and `uint32_t *a`.
             let spelled = match before.strip_suffix(' ') {
                 Some(spelled) if !spelled.ends_with('*') => spelled,
@@ -551,16 +596,27 @@ mod signature {
                 None if before.ends_with('*') => before,
                 None => return None,
             };
-            stored.push(stored_type(spelled)?);
+            let kind = stored_type(spelled)?;
             let name = token_text(line, token)?;
-            names.push(name);
             at = start.checked_add(name.len())?;
+            if index == 0 && name == crate::decompile::result_addresses::REGISTER {
+                let more = if params.len() > 1 { ", ".len() } else { 0 };
+                open = at.checked_add(more)?;
+                continue;
+            }
+            if own.is_some() {
+                marked.push(line.text.get(from..at)?);
+            }
+            stored.push(kind);
+            names.push(name);
         }
-        (line.text.get(at..)? == ") {").then_some(Header {
+        (line.text.get(at..)? == ") {").then(|| Header {
             return_type,
             open,
+            settled: names.len() - marked.len(),
             names,
             stored,
+            marked,
         })
     }
 
@@ -954,7 +1010,7 @@ mod signature {
         changed: &mut BTreeSet<usize>,
     ) -> Option<Value> {
         let symbol = own_symbol(&answer["function"])?;
-        let (position, line, header) = lines
+        let (position, line, mut header) = lines
             .iter()
             .enumerate()
             .take(8)
@@ -976,6 +1032,7 @@ mod signature {
             // A renamed function without a saved signature: as before.
             return None;
         }
+        header.settle(&symbol);
         let placed = place(session, answer, entry, artifact, lines, &symbol, &header);
         let (typed, narrow) = match placed {
             Ok(placed) => placed,
@@ -1007,6 +1064,12 @@ mod signature {
                 text.push_str(&parameter.spelled);
                 text.push(' ');
                 text.push_str(name);
+            }
+            for (index, parameter) in header.marked.iter().enumerate() {
+                if index > 0 || !typed.is_empty() {
+                    text.push_str(", ");
+                }
+                text.push_str(parameter);
             }
             text.push_str(") {");
             if text.len() > MAX_HEADER_BYTES {
@@ -1288,7 +1351,8 @@ fn calls_record(
     let applied = virtual_calls::applied_parameter_types(session, entry);
     let applied_text = serde_json::to_string(&applied).ok()?;
     let refs_state = persist::refs_state(session.root, session.binary_id);
-    let key_for = |index_state: &str| {
+    let input = crate::elf_relr::StoredInput::of(session.root, session.binary_id);
+    let key_for = |index_state: &str, relocations: &str| {
         CallsKey {
             binary_id: session.binary_id,
             index_id: index_state,
@@ -1297,21 +1361,34 @@ fn calls_record(
             decompilation: &decompilation,
             graph: &graph,
             applied: &applied_text,
+            relocations,
         }
         .digest()
     };
-    let mut key = key_for(&index_state);
+    let mut key = key_for(&index_state, input.marker());
+    let lookups: Vec<(String, bool)> = input
+        .lookups()
+        .iter()
+        .map(|&(relocations, versioned)| (key_for(&index_state, relocations), versioned))
+        .collect();
     if let Some((_, record)) = records()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
-        .find(|(known, _)| *known == key)
+        .find(|(known, _)| lookups.iter().any(|(key, _)| known == key))
     {
         return Some(record.clone());
     }
-    let record = match persist::load_calls(session.root, session.binary_id, &key) {
-        Ok(Some(record)) => Arc::new(record),
-        _ => {
+    let stored = lookups.into_iter().find_map(|(found, versioned)| {
+        let record = persist::load_calls(session.root, session.binary_id, &found, versioned);
+        Some((found, record.ok()??))
+    });
+    let record = match stored {
+        Some((found, record)) => {
+            key = found;
+            Arc::new(record)
+        }
+        None => {
             let (record, index) = compute_record(session, entry, &decompilation)?;
             let record = Arc::new(record);
             // Resolving the calls built and stored the function index when
@@ -1333,7 +1410,7 @@ fn calls_record(
                     )
                     .unwrap_or(false)
                 {
-                    key = key_for(&stored);
+                    key = key_for(&stored, input.marker());
                 }
             }
             // A store that cannot be written still gets its answer.
@@ -1836,8 +1913,15 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
 #[cfg(test)]
 mod tests {
     use super::replace_callee;
-    use super::signature::{Passed, Returned, classify, parameter_types, returned, returned_with};
+    use super::signature::{
+        Passed, Returned, classify, header, parameter_types, returned, returned_with, settled,
+    };
     use crate::classes::demangle::itanium_symbol;
+    use crate::decompile::{
+        SourceLine,
+        origin::{Basis, EMPTY_ORIGIN},
+        tokens::{EntityRef, Token, TokenKind},
+    };
 
     fn placed(mangled: &str, shown: usize) -> Result<Vec<String>, &'static str> {
         let symbol = itanium_symbol(mangled).unwrap();
@@ -1895,6 +1979,83 @@ mod tests {
         assert_eq!(placed("_ZN2ns1fEi", 1), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZN2ns1fEi", 2), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZTV6Animal", 0), Err("special_symbol"));
+    }
+
+    /// The line `text` with a token for its type, its name `f` and each of
+    /// the registers `names`.
+    fn header_line(text: &str, names: &[&str]) -> SourceLine {
+        let mut line = SourceLine {
+            text: text.to_owned(),
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        };
+        let mut add = |start: usize, len: usize, kind| {
+            line.tokens.push(Token {
+                start: start as u32,
+                len: len as u16,
+                kind,
+                origin: EMPTY_ORIGIN,
+                basis: Basis::Observed,
+                origin_truncated: false,
+                entity: (kind == TokenKind::Function)
+                    .then_some(EntityRef::Address { address: 0x1000 }),
+                assumption: None,
+            });
+        };
+        let function = text.find(" f(").unwrap();
+        add(0, function, TokenKind::Type);
+        add(function + 1, 1, TokenKind::Function);
+        for name in names {
+            let at = text.find(name).unwrap();
+            add(at, name.len(), TokenKind::Param);
+        }
+        line
+    }
+
+    #[test]
+    fn a_symbol_settles_the_parameters_the_code_only_hands_on() {
+        let read = |list: &str, names: &[&str], mangled: &str| {
+            let line = header_line(&format!("uint64_t f({list}) {{"), names);
+            let symbol = itanium_symbol(mangled).unwrap();
+            settled(&line, 0x1000, &symbol).map(|(names, marked)| {
+                let own = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                (own(names), own(marked))
+            })
+        };
+        let list = "uint32_t *rdi, /*?*/ uint64_t rsi, /*?*/ uint64_t rdx";
+        let names = ["rdi", "rsi", "rdx"];
+        let expect = |settled: &[&str], marked: &[&str]| {
+            let own = |list: &[&str]| list.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+            Some((own(settled), own(marked)))
+        };
+        // f(int, char const*): RSI is one, RDX stays a guess.
+        assert_eq!(
+            read(list, &names, "_Z1fiPKc"),
+            expect(&["rdi", "rsi"], &["/*?*/ uint64_t rdx"])
+        );
+        // f(int*): the register the code reads is the only one.
+        assert_eq!(
+            read(list, &names, "_Z1fPi"),
+            expect(&["rdi"], &["/*?*/ uint64_t rsi", "/*?*/ uint64_t rdx"])
+        );
+        // f(int*, int, int) takes all of them.
+        assert_eq!(read(list, &names, "_Z1fPiii"), expect(&names, &[]));
+        // f(double) tells nothing about the integer registers.
+        assert_eq!(
+            read(list, &names, "_Z1fd"),
+            expect(&["rdi"], &["/*?*/ uint64_t rsi", "/*?*/ uint64_t rdx"])
+        );
+        // No settled parameter stands behind a marked one.
+        assert_eq!(
+            read(
+                "/*?*/ uint64_t rdi, uint64_t rsi",
+                &["rdi", "rsi"],
+                "_Z1fPi"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2043,6 +2204,54 @@ mod tests {
             *counts.entry(outcome).or_default() += 1;
         }
         println!("{counts:#?}");
+    }
+
+    /// The address of the result is no parameter of the symbol: the ones
+    /// behind it keep their places, and it stays in the line.
+    #[test]
+    fn a_result_address_in_x8_is_no_parameter_of_the_symbol() {
+        let read = |text: &str, spans: &[(usize, usize, TokenKind)]| {
+            let mut tokens: Vec<_> = spans
+                .iter()
+                .map(|&(start, len, kind)| Token {
+                    start: start as u32,
+                    len: len as u16,
+                    kind,
+                    origin: EMPTY_ORIGIN,
+                    basis: Basis::Derived,
+                    origin_truncated: false,
+                    entity: None,
+                    assumption: None,
+                })
+                .collect();
+            tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+            let line = SourceLine {
+                text: text.to_owned(),
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens,
+            };
+            let found = header(&line, 0x1000).expect("a declaration");
+            let names: Vec<String> = found.names.iter().map(|name| name.to_string()).collect();
+            (text[found.open..].to_owned(), names)
+        };
+        let spans = [
+            (0, 4, TokenKind::Type),
+            (5, 1, TokenKind::Function),
+            (17, 2, TokenKind::Param),
+            (30, 2, TokenKind::Param),
+        ];
+        let (rest, names) = read("void f(uint64_t *x8, uint64_t x0) {", &spans);
+        assert_eq!(
+            (rest.as_str(), names),
+            ("uint64_t x0) {", vec!["x0".into()])
+        );
+        // `Big f(int, int)` whose code reads the first alone: two
+        // parameters are not laid over X8 and X0.
+        assert_eq!(placed("_Z1fii", 1), Err("parameter_count_differs"));
+        let (rest, names) = read("void f(uint64_t *x8) {", &spans[..3]);
+        assert_eq!((rest.as_str(), names), (") {", vec![]));
     }
 
     #[test]

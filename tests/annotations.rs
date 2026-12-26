@@ -14,6 +14,10 @@ use std::{
 
 use serde_json::{Value, json};
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 #[path = "common/onecall_fixtures.rs"]
@@ -24,7 +28,7 @@ fn zword(store: &Path, args: &[&str]) -> Value {
         .args(args)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -314,12 +318,22 @@ impl Server {
         }
     }
 
-    /// The JSON answer of a tool call.
+    /// The JSON answer of a tool call, which is repeated as it is while the
+    /// reply says that its budget ended, or one of the decompilations
+    /// attached to it does: each has a budget of its own to run out of.
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
-        assert_eq!(result["isError"], false, "{tool}: {result}");
-        let text = result["content"][0]["text"].as_str().unwrap();
-        serde_json::from_str(text).unwrap()
+        let asking = ask_again::Asking::new();
+        loop {
+            let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+            assert_eq!(result["isError"], false, "{tool}: {result}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            let reply: Value = serde_json::from_str(text).unwrap();
+            let attached = reply["decompiled"].as_array().into_iter().flatten();
+            let mut answers = std::iter::once(&reply).chain(attached);
+            if !answers.any(|answer| asking.again(answer).is_some()) {
+                return reply;
+            }
+        }
     }
 }
 
@@ -677,4 +691,459 @@ fn listed_functions_name_their_name_source() {
     assert_eq!(plain["functions"], before["functions"]);
     let default = server.call("list_functions", json!({"binary_id": id}));
     assert!(default["functions"][0].get("name_source").is_none());
+}
+
+/// Machine code at 0x1000 that reads the 32-bit value at byte 24 of its
+/// first argument twice: for a call of 0x2000 after `calls` other calls, and
+/// as its result. Its pseudocode reads `rdi[6]`, `rdi` a `uint32_t *`.
+fn reader_of_a_parcel(calls: usize) -> Vec<u8> {
+    let mut code = vec![0x53, 0x48, 0x89, 0xfb]; // push rbx; mov rbx, rdi
+    let call = |code: &mut Vec<u8>, target: usize| {
+        let after = 0x1000 + code.len() + 5;
+        code.push(0xe8);
+        code.extend(((target as i64 - after as i64) as i32).to_le_bytes());
+    };
+    for _ in 0..calls {
+        call(&mut code, 0x2010);
+    }
+    code.extend([0x8b, 0x7b, 0x18]); // mov edi, [rbx + 0x18]
+    call(&mut code, 0x2000);
+    code.extend([0x8b, 0x43, 0x18, 0x5b, 0xc3]); // mov eax, [rbx + 0x18]; pop rbx; ret
+    assert!(code.len() <= 0x1000);
+    code.resize(0x1000, 0xcc);
+    code.extend([0x8d, 0x47, 0x01, 0xc3]); // lea eax, [rdi + 1]; ret
+    code.resize(0x1010, 0xcc);
+    code.push(0xc3);
+    code
+}
+
+/// A function read in pages has the text of the whole answer, whichever
+/// page is asked first: in a server, which keeps what it decided, through
+/// the CLI, which decides again for every page, and in the lines the
+/// `callers` tool shows around a call. A type declared in between is seen by
+/// the next page, and each of them has the cast that keeps a value.
+#[test]
+fn every_page_and_excerpt_shows_the_lines_of_the_whole_answer() {
+    let scratch = fixtures::Scratch::new("annotations-pages");
+    let store = scratch.0.join("store");
+    let inputs = scratch.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    let image = fixtures::write(&inputs, &fixtures::elf64_code(&reader_of_a_parcel(60)));
+    let plain = zword(&store, &["decompile", image.to_str().unwrap(), "0x1000"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    assert_eq!(plain["complete_text"], true, "{plain}");
+    let text = plain["pseudocode"].as_str().unwrap();
+    assert_eq!(text.matches("rdi[6]").count(), 2, "{text}");
+    let count = text.lines().count() as u64;
+
+    let mut server = Server::start(&store, &inputs);
+    let define = |server: &mut Server, c: &str| {
+        let defined = server.call(
+            "define_types",
+            json!({"binary_id": id, "c": c, "replace": true}),
+        );
+        assert_eq!(defined["status"], "applied", "{defined}");
+    };
+    let declared = [
+        (
+            "struct Parcel { unsigned char pad[24]; unsigned score; };",
+            "unsigned int total(struct Parcel *item)",
+            "item->score",
+        ),
+        // The same layout under another name, and a number with a sign,
+        // which the code hands on without: the text changes at once.
+        (
+            "struct Parcel { unsigned char pad[24]; int weight; };",
+            "unsigned int total(struct Parcel *box)",
+            "(uint32_t)box->weight",
+        ),
+    ];
+    for (layout, prototype, member) in declared {
+        define(&mut server, layout);
+        let applied = server.call(
+            "apply_type",
+            json!({"binary_id": id, "address": "0x1000", "signature": prototype}),
+        );
+        assert_eq!(applied["status"], "applied", "{applied}");
+        // The last line first: that page alone has no header.
+        let mut pages = Vec::new();
+        for offset in (0..count).rev() {
+            let page = server.call(
+                "decompile",
+                json!({"binary_id": id, "address": "0x1000", "offset": offset, "max_bytes": 1}),
+            );
+            let line = page["pseudocode"].as_str().unwrap();
+            assert_eq!(line.lines().count(), 1, "{page}");
+            pages.push(line.to_owned());
+        }
+        pages.reverse();
+        let whole = server.call(
+            "decompile",
+            json!({"binary_id": id, "address": "0x1000", "max_bytes": 65536, "max_reply_bytes": 262144}),
+        );
+        assert_eq!(whole["complete_text"], true, "{whole}");
+        let text = whole["pseudocode"].as_str().unwrap();
+        assert_eq!(pages.concat(), text);
+        assert_eq!(text.matches(member).count(), 2, "{text}");
+        assert!(text.contains(&format!("{prototype} {{")), "{text}");
+
+        for offset in [count - 2, 0] {
+            let page = zword(
+                &store,
+                &[
+                    "decompile",
+                    &id,
+                    "0x1000",
+                    "--offset",
+                    &offset.to_string(),
+                    "--max-bytes",
+                    "1",
+                ],
+            );
+            assert_eq!(page["pseudocode"], pages[offset as usize], "{page}");
+        }
+
+        // The excerpt at the call is left out once the budget of a call is spent, and the reply does
+        // not say so. The texts are compared here, not the time they take.
+        let callers = server.call(
+            "callers",
+            json!({"binary_id": id, "address": "0x2000", "decompile_rows": 1, "decompile_bytes": 512, "budget_ms": 60000}),
+        );
+        let excerpt = &callers["decompiled"][0]["at_uses"]["pseudocode"];
+        let excerpt = excerpt
+            .as_str()
+            .unwrap_or_else(|| panic!("no at_uses in {callers}"));
+        assert!(excerpt.contains(&format!("({member})")), "{excerpt}");
+        for line in excerpt.lines() {
+            assert!(
+                text.lines().any(|whole| whole == line),
+                "{line:?} in {text}"
+            );
+        }
+    }
+}
+
+/// An AArch64 image with three functions: `main` at 0x400100, whose text
+/// prints the registers `v1` and `v2` it receives, `helper` at 0x400130,
+/// whose text prints no register `v<n>`, and one with a loop at 0x400150.
+fn aarch64_fixture(directory: &Path) -> std::path::PathBuf {
+    // main: double f(double x, double a, double b): if (x < a) return 0; if
+    // (x > b) return 1; return (x - a) / (b - a);
+    let main: [u32; 11] = [
+        0x1e60_4003, // fmov d3, d0
+        0x2f00_e400, // movi d0, #0
+        0x1e61_2070, // fcmpe d3, d1
+        0x5400_00e4, // b.mi 0x400128
+        0x1e62_2070, // fcmpe d3, d2
+        0x1e6e_1000, // fmov d0, #1.0
+        0x5400_008c, // b.gt 0x400128
+        0x1e61_3863, // fsub d3, d3, d1
+        0x1e61_3842, // fsub d2, d2, d1
+        0x1e62_1860, // fdiv d0, d3, d2
+        0xd65f_03c0, // ret
+    ];
+    // helper: uint64_t g(uint64_t *p) { uint64_t n = *p; *p = n + 1; return n * (n + 1); }
+    let helper: [u32; 5] = [
+        0xf940_0001, // ldr x1, [x0]
+        0x9100_0422, // add x2, x1, #1
+        0xf900_0002, // str x2, [x0]
+        0x9b02_7c20, // mul x0, x1, x2
+        0xd65f_03c0, // ret
+    ];
+    // sum: uint64_t s(uint64_t *p, uint64_t n) { for (i = 0; i < n; i++) t += p[i]; return t; }
+    let sum: [u32; 10] = [
+        0xd280_0002, // mov x2, #0
+        0xd280_0003, // mov x3, #0
+        0xb400_00c1, // cbz x1, 0x400170
+        0xf863_7804, // ldr x4, [x0, x3, lsl #3]
+        0x8b04_0042, // add x2, x2, x4
+        0x9100_0463, // add x3, x3, #1
+        0xeb01_007f, // cmp x3, x1
+        0x54ff_ff81, // b.ne 0x40015c
+        0xaa02_03e0, // mov x0, x2
+        0xd65f_03c0, // ret
+    ];
+    let mut bytes = fixtures::elf64();
+    bytes[18] = 183; // EM_AARCH64
+    let functions = [(0x100, &main[..]), (0x130, &helper[..]), (0x150, &sum[..])];
+    for (at, words) in functions {
+        for (index, word) in words.iter().enumerate() {
+            bytes[at + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    // Both symbol tables, and the size of .text.
+    for (entry, value, size) in [
+        (0x300 + 24, 0x40_0130_u64, 20_u64),
+        (0x300 + 48, 0x40_0100, 44),
+        (0x300 + 72, 0x40_0150, 40),
+        (0x3c0 + 48, 0x40_0130, 20),
+    ] {
+        bytes[entry + 8..][..8].copy_from_slice(&value.to_le_bytes());
+        bytes[entry + 16..][..8].copy_from_slice(&size.to_le_bytes());
+    }
+    bytes[0x500 + 64 + 32..][..8].copy_from_slice(&0x80_u64.to_le_bytes());
+    std::fs::create_dir_all(directory).unwrap();
+    let path = directory.join("aarch64.elf");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// An x86-64 image with a function at 0x400140 that counts through a loop:
+/// uint64_t s(uint64_t *p, uint64_t n) { for (i = 0; i < n; i++) t += p[i]; return t; }
+fn loop_fixture(directory: &Path) -> std::path::PathBuf {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0x31, 0xd2, // xor edx, edx
+        0x48, 0x85, 0xf6, // test rsi, rsi
+        0x74, 0x0c, // jz 0x400155
+        0x48, 0x03, 0x04, 0xd7, // add rax, [rdi + rdx * 8]
+        0x48, 0xff, 0xc2, // inc rdx
+        0x48, 0x39, 0xf2, // cmp rdx, rsi
+        0x75, 0xf4, // jnz 0x400149
+        0xc3, // ret
+    ];
+    let mut bytes = fixtures::elf64();
+    bytes[0x140..][..code.len()].copy_from_slice(&code);
+    bytes[0x300 + 72 + 8..][..8].copy_from_slice(&0x40_0140_u64.to_le_bytes());
+    bytes[0x300 + 72 + 16..][..8].copy_from_slice(&22_u64.to_le_bytes());
+    bytes[0x500 + 64 + 32..][..8].copy_from_slice(&0x80_u64.to_le_bytes());
+    std::fs::create_dir_all(directory).unwrap();
+    let path = directory.join("loop.elf");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// `text` with every whole word of `pairs` replaced, all at once.
+fn with_words(text: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().chain(['\0']) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        let other = pairs.iter().find(|(from, _)| *from == word);
+        out.push_str(other.map_or(word.as_str(), |(_, to)| to));
+        word.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
+/// A name is compared with the text as the whole batch leaves it.
+#[test]
+fn two_variables_of_a_text_swap_their_names_in_one_batch() {
+    let scratch = fixtures::Scratch::new("annotations-swap");
+    let store = scratch.0.join("store");
+    let path = aarch64_fixture(&scratch.0.join("inputs"));
+    let plain = zword(&store, &["decompile", path.to_str().unwrap(), "0x400150"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    let plain = plain["pseudocode"].as_str().unwrap().to_owned();
+    let shown = || {
+        let answer = zword(&store, &["decompile", &id, "0x400150"]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let batch = |edits: &[(&str, Option<&str>)]| {
+        let edits: Vec<Value> = edits
+            .iter()
+            .map(|(variable, name)| {
+                let op = if name.is_some() { "set" } else { "remove" };
+                json!({"op": op, "kind": "variable_name", "address": "0x400150", "variable": variable, "value": name})
+            })
+            .collect();
+        let edits = Value::from(edits).to_string();
+        zword(&store, &["annotate", &id, "--edits", &edits])
+    };
+    let refused = |edits: &[(&str, Option<&str>)], index: u64, message: &str| {
+        let before = shown();
+        let answer = batch(edits);
+        assert_eq!(answer["status"], "rejected", "{answer}");
+        assert_eq!(answer["errors"][0]["index"], index, "{answer}");
+        let given = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(given.contains(message), "{answer}");
+        assert_eq!(shown(), before);
+    };
+    let applied = |edits: &[(&str, Option<&str>)], pairs: &[(&str, &str)]| {
+        let answer = batch(edits);
+        assert_eq!(answer["status"], "applied", "{answer}");
+        assert_eq!(shown(), with_words(&plain, pairs), "{plain}");
+    };
+
+    // The text calls the parameters by their registers.
+    assert!(plain.contains("x0") && plain.contains("x1)"), "{plain}");
+    refused(
+        &[("x0", Some("x1"))],
+        0,
+        "x1 is already the name of another",
+    );
+    // They swap their names.
+    applied(
+        &[("x0", Some("x1")), ("x1", Some("x0"))],
+        &[("x0", "x1"), ("x1", "x0")],
+    );
+    // One of them alone cannot get its old name back: the other one has it.
+    refused(&[("x0", None)], 0, "x0 is the name of x1 now");
+    applied(&[("x0", None), ("x1", None)], &[]);
+    // One takes the name of another that gets a new one in the batch, in
+    // either order, or that has one already.
+    applied(
+        &[("x0", Some("x1")), ("x1", Some("count"))],
+        &[("x0", "x1"), ("x1", "count")],
+    );
+    refused(&[("x1", None)], 0, "x1 is the name of x0 now");
+    applied(&[("x0", None)], &[("x1", "count")]);
+    applied(&[("x0", Some("x1"))], &[("x0", "x1"), ("x1", "count")]);
+    applied(&[("x1", None), ("x0", Some("items"))], &[("x0", "items")]);
+}
+
+/// A loop counter can be named, and gives its name to a variable that is
+/// named like it.
+#[test]
+fn a_loop_counter_is_named_and_gives_its_name_away() {
+    let scratch = fixtures::Scratch::new("annotations-counter");
+    let store = scratch.0.join("store");
+    let path = loop_fixture(&scratch.0.join("inputs"));
+    let plain = zword(&store, &["decompile", path.to_str().unwrap(), "0x400140"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    let plain = plain["pseudocode"].as_str().unwrap().to_owned();
+    let annotate = |variable: &str, name: &str| {
+        let edits = json!([{"kind": "variable_name", "address": "0x400140", "variable": variable, "value": name}]);
+        let answer = zword(&store, &["annotate", &id, "--edits", &edits.to_string()]);
+        assert_eq!(answer["status"], "applied", "{answer}");
+        let answer = zword(&store, &["decompile", &id, "0x400140"]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    assert!(plain.contains("i + 1") || plain.contains("i++"), "{plain}");
+    let named = annotate("i", "row");
+    assert_eq!(named, with_words(&plain, &[("i", "row")]));
+    // Its name is free then, as is the name of a counter without one: the
+    // counter is the variable `v<n>` again.
+    let named = annotate("rsi", "i");
+    assert_eq!(named, with_words(&plain, &[("i", "row"), ("rsi", "i")]));
+    let named = annotate("i", "j");
+    assert_eq!(named, with_words(&plain, &[("i", "j"), ("rsi", "i")]));
+    let other = scratch.0.join("other");
+    zword(&other, &["import", path.to_str().unwrap()]);
+    let edits =
+        json!([{"kind": "variable_name", "address": "0x400140", "variable": "rsi", "value": "i"}]);
+    let answer = zword(&other, &["annotate", &id, "--edits", &edits.to_string()]);
+    assert_eq!(answer["status"], "applied", "{answer}");
+    let answer = zword(&other, &["decompile", &id, "0x400140"]);
+    let named = answer["pseudocode"].as_str().unwrap();
+    let number = (1..10).find(|n| {
+        let counter = format!("v{n}");
+        !plain.contains(&counter)
+            && named == with_words(&plain, &[("i", counter.as_str()), ("rsi", "i")])
+    });
+    assert!(number.is_some(), "{plain}\n{named}");
+}
+
+#[test]
+fn a_name_of_a_local_means_one_variable() {
+    let scratch = fixtures::Scratch::new("annotations-locals");
+    let store = scratch.0.join("store");
+    let path = aarch64_fixture(&scratch.0.join("inputs"));
+    let path = path.to_str().unwrap();
+    let text = |answer: &Value| answer["pseudocode"].as_str().unwrap().to_owned();
+    let plain = zword(&store, &["decompile", path, "0x400100"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    // The registers of the arguments keep their names, and no variable has
+    // one of them: `x - a` is `v3 - v1`.
+    assert!(
+        text(&plain).contains("(uint128_t v0, uint128_t v1, uint128_t v2)"),
+        "{plain}"
+    );
+    assert!(text(&plain).contains("(src1=v3, src2=v1, "), "{plain}");
+    assert!(!text(&plain).contains(" v1 = "), "{plain}");
+
+    // The name of another variable of the function is refused, a new one is
+    // not.
+    let annotate = |variable: &str, name: &str| {
+        let edits = json!([{"kind": "variable_name", "address": "0x400100", "variable": variable, "value": name}]);
+        zword(&store, &["annotate", &id, "--edits", &edits.to_string()])
+    };
+    let refused = annotate("v3", "v5");
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(annotate("v3", "shifted")["status"], "applied");
+    let named = text(&zword(&store, &["decompile", &id, "0x400100"]));
+    assert!(named.contains("(src1=shifted, src2=v1, "), "{named}");
+
+    // So is, as before, a name saved for another variable or given to two
+    // in one batch. Giving a variable its own name again changes nothing.
+    let refused = annotate("v5", "shifted");
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    let message = refused["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("already given to v3"), "{refused}");
+    assert_eq!(annotate("v3", "shifted")["status"], "unchanged");
+    let batch = |edits: &[(&str, Option<&str>)]| {
+        let edits: Vec<Value> = edits
+            .iter()
+            .map(|(variable, name)| match name {
+                Some(name) => json!({"kind": "variable_name", "address": "0x400100", "variable": variable, "value": name}),
+                None => json!({"op": "remove", "kind": "variable_name", "address": "0x400100", "variable": variable}),
+            })
+            .collect();
+        zword(
+            &store,
+            &["annotate", &id, "--edits", &Value::from(edits).to_string()],
+        )
+    };
+    let refused = batch(&[("v4", Some("width")), ("v5", Some("width"))]);
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(refused["errors"].as_array().unwrap().len(), 2, "{refused}");
+    assert_eq!(text(&zword(&store, &["decompile", &id, "0x400100"])), named);
+    // A name that moves within the batch is free: two variables swap
+    // theirs, and one takes the name that another one loses.
+    assert_eq!(annotate("v5", "width")["status"], "applied");
+    let swapped = batch(&[("v3", Some("width")), ("v5", Some("shifted"))]);
+    assert_eq!(swapped["status"], "applied", "{swapped}");
+    let after = text(&zword(&store, &["decompile", &id, "0x400100"]));
+    assert!(after.contains("(src1=width, src2=v1, "), "{after}");
+    let moved = batch(&[("v5", Some("width")), ("v3", None)]);
+    assert_eq!(moved["status"], "applied", "{moved}");
+    let after = text(&zword(&store, &["decompile", &id, "0x400100"]));
+    assert!(after.contains("(src1=v3, src2=v1, "), "{after}");
+    assert!(after.contains("width"), "{after}");
+
+    // Names a document gives without the text they belong to: in `helper`
+    // `v1` is the variable it always was, in `main` it is not.
+    let other = scratch.0.join("other");
+    zword(&other, &["import", path]);
+    let document = scratch.0.join("names.json");
+    let entry = |function: &str, variable: &str, name: &str| {
+        json!({
+            "kind": "variable_name",
+            "key": format!("{function}/{variable}"),
+            "value": {"name": name, "pin": null},
+        })
+    };
+    let names = json!({
+        "format": "zword-annotations",
+        "version": 1,
+        "binary_id": id,
+        "entries": [
+            entry("0x400100", "v3", "width"),
+            entry("0x400130", "v1", "old"),
+        ],
+    });
+    std::fs::write(&document, names.to_string()).unwrap();
+    let imported = zword(
+        &other,
+        &["annotations-import", &id, document.to_str().unwrap()],
+    );
+    assert_eq!(imported["status"], "applied", "{imported}");
+    let helper = zword(&other, &["decompile", &id, "0x400130"]);
+    assert!(
+        text(&helper).contains("return old * (old + 1);"),
+        "{helper}"
+    );
+    assert!(helper["annotations"].get("unpinned_variables").is_none());
+    let main = zword(&other, &["decompile", &id, "0x400100"]);
+    assert_eq!(text(&main), text(&plain));
+    assert_eq!(
+        main["annotations"]["unpinned_variables"]["identifiers"],
+        json!(["v3"]),
+        "{main}"
+    );
 }

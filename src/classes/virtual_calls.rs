@@ -232,7 +232,7 @@ fn ssa_of(
     if context.is_cancelled() {
         bail!("the analysis was cancelled before it finished");
     }
-    let convention = calls::function_convention(&output.ir, output.side.as_ref());
+    let convention = calls::function_convention(&output.ir, output.side.as_ref(), output.profile);
     match output.ssa {
         SsaDocument::Pruned(ssa) => Ok(Ok((
             ssa.function,
@@ -1038,7 +1038,8 @@ mod tests {
         let context = pipeline::Context::current();
         let output = pipeline::run_owned_with(graph, &context, &calls::NoCallees);
         assert!(output.profile.has_frame_index_aliases());
-        let convention = calls::function_convention(&output.ir, output.side.as_ref());
+        let convention =
+            calls::function_convention(&output.ir, output.side.as_ref(), output.profile);
         let SsaDocument::Pruned(ssa) = output.ssa else {
             panic!("no SSA value graph");
         };

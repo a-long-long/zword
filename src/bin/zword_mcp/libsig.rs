@@ -9,10 +9,6 @@ use zword::libsig::{ApplyOptions, DEFAULT_LIMIT, Listing, cli::parse_address};
 
 use super::BinaryRef;
 
-/// A memo key that keeps apply answers out of the result cache: each call
-/// publishes a new revision.
-pub(super) const UNCACHED: &str = "libsig-apply";
-
 fn full(detail: Option<&str>) -> Result<bool> {
     match detail.unwrap_or("brief") {
         "brief" => Ok(false),

@@ -374,7 +374,7 @@ pub(super) fn infer(
             .read_static_dispatch_table(table_address, length)
             .ok()?
     } else {
-        image.read_static_jump_table(table_address, length).ok()?
+        super::guarded_table_bytes(image, table_address, length)?
     };
     let mut reached = vec![false; count as usize];
     for row in rows {

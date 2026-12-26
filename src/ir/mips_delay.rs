@@ -92,6 +92,12 @@ fn latch(root: &str, register: u8) -> Effect {
     }
 }
 
+/// Whether `effect` keeps the return address for the return behind the delay
+/// slot, as `jr $ra` does.
+pub(crate) fn keeps_return_address(effect: &Effect) -> bool {
+    *effect == latch(TARGET, 31)
+}
+
 fn latched(root: &str) -> Value {
     Value::Read {
         location: Box::new(scratch(root)),

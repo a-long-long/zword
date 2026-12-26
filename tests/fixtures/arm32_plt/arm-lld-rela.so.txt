@@ -1,0 +1,82 @@
+
+arm-lld-rela.so:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+000012fc <ends>:
+    12fc:	e3500000 	cmp	r0, #0
+    1300:	e92d4010 	push	{r4, lr}
+    1304:	ba000005 	blt	1320 <ends+0x24>
+    1308:	e3500003 	cmp	r0, #3
+    130c:	0a000001 	beq	1318 <ends+0x1c>
+    1310:	e2800001 	add	r0, r0, #1
+    1314:	e8bd8010 	pop	{r4, pc}
+    1318:	e3a00004 	mov	r0, #4
+    131c:	eb00001b 	bl	1390 <conditional+0x40>
+    1320:	eb00001e 	bl	13a0 <conditional+0x50>
+
+00001324 <length>:
+    1324:	e1a00001 	mov	r0, r1
+    1328:	e92d4010 	push	{r4, lr}
+    132c:	eb00001f 	bl	13b0 <conditional+0x60>
+    1330:	e2800001 	add	r0, r0, #1
+    1334:	e8bd8010 	pop	{r4, pc}
+
+00001338 <unknown>:
+    1338:	e3a01007 	mov	r1, #7
+    133c:	e92d4010 	push	{r4, lr}
+    1340:	eb00001e 	bl	13c0 <conditional+0x70>
+    1344:	e2800001 	add	r0, r0, #1
+    1348:	e8bd8010 	pop	{r4, pc}
+
+0000134c <last>:
+    134c:	ea00001f 	b	13d0 <conditional+0x80>
+
+00001350 <conditional>:
+    1350:	e92d4010 	push	{r4, lr}
+    1354:	e1a04001 	mov	r4, r1
+    1358:	e3500000 	cmp	r0, #0
+    135c:	1b00000f 	blne	13a0 <conditional+0x50>
+    1360:	e2840001 	add	r0, r4, #1
+    1364:	e8bd8010 	pop	{r4, pc}
+
+Disassembly of section .plt:
+
+00001370 <.plt>:
+    1370:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+    1374:	e28fe600 	add	lr, pc, #0, 12
+    1378:	e28eea02 	add	lr, lr, #8192	@ 0x2000
+    137c:	e5bef0c4 	ldr	pc, [lr, #196]!	@ 0xc4
+    1380:	d4d4d4d4 	.word	0xd4d4d4d4
+    1384:	d4d4d4d4 	.word	0xd4d4d4d4
+    1388:	d4d4d4d4 	.word	0xd4d4d4d4
+    138c:	d4d4d4d4 	.word	0xd4d4d4d4
+    1390:	e28fc600 	add	ip, pc, #0, 12
+    1394:	e28cca02 	add	ip, ip, #8192	@ 0x2000
+    1398:	e5bcf0ac 	ldr	pc, [ip, #172]!	@ 0xac
+    139c:	d4d4d4d4 	.word	0xd4d4d4d4
+    13a0:	e28fc600 	add	ip, pc, #0, 12
+    13a4:	e28cca02 	add	ip, ip, #8192	@ 0x2000
+    13a8:	e5bcf0a0 	ldr	pc, [ip, #160]!	@ 0xa0
+    13ac:	d4d4d4d4 	.word	0xd4d4d4d4
+    13b0:	e28fc600 	add	ip, pc, #0, 12
+    13b4:	e28cca02 	add	ip, ip, #8192	@ 0x2000
+    13b8:	e5bcf094 	ldr	pc, [ip, #148]!	@ 0x94
+    13bc:	d4d4d4d4 	.word	0xd4d4d4d4
+    13c0:	e28fc600 	add	ip, pc, #0, 12
+    13c4:	e28cca02 	add	ip, ip, #8192	@ 0x2000
+    13c8:	e5bcf088 	ldr	pc, [ip, #136]!	@ 0x88
+    13cc:	d4d4d4d4 	.word	0xd4d4d4d4
+    13d0:	e28fc600 	add	ip, pc, #0, 12
+    13d4:	e28cca02 	add	ip, ip, #8192	@ 0x2000
+    13d8:	e5bcf07c 	ldr	pc, [ip, #124]!	@ 0x7c
+    13dc:	d4d4d4d4 	.word	0xd4d4d4d4
+
+Relocation section '.rela.plt' at offset 0x2c0 contains 5 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name + Addend
+00003444  00000116 R_ARM_JUMP_SLOT        00000000   exit + 0
+00003448  00000216 R_ARM_JUMP_SLOT        00000000   abort + 0
+0000344c  00000316 R_ARM_JUMP_SLOT        00000000   strlen + 0
+00003450  00000416 R_ARM_JUMP_SLOT        00000000   private_import + 0
+00003454  00000516 R_ARM_JUMP_SLOT        00000000   puts + 0

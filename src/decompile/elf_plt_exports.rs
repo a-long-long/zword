@@ -16,7 +16,10 @@
 //!
 //! Only graphs made under `AnalysisProfile::Current` for ELF x86-64 and
 //! AArch64 carry that evidence (sweep profiles v132 and v133, one-function
-//! commands), so every earlier sweep keeps its text byte for byte.
+//! commands), so every earlier sweep keeps its text byte for byte. Those of
+//! ELF i386, RISC-V and PowerPC images carry it since 0.2.5, and it is read
+//! under `PassSet::OUTPUTS_025_LATER` there. Their stubs have the names of
+//! their slots from `pe32_thunks` already, but for RV64.
 
 use super::calls::{Callee, CalleeSource, ObjcArcRegister, Pe32ImportThunk, Prototype, Start};
 use super::profile::SemanticProfile;
@@ -36,6 +39,9 @@ pub(crate) struct ElfPltExports<'a> {
     /// Wrapper, stub and their matching declarations. Only the wrapper's
     /// declaration counts arguments in calls::forwarded_arguments.
     forwarding: Option<(u64, u64, Prototype, protos::RowId)>,
+    /// Whether the profile asks what a closed callee reads beside such a
+    /// stub ([`CalleeSource::closed_argument_reads`]).
+    closed_reads: bool,
 }
 
 impl<'a> ElfPltExports<'a> {
@@ -59,6 +65,7 @@ impl<'a> ElfPltExports<'a> {
             stubs,
             definitions,
             forwarding: None,
+            closed_reads: false,
         })
     }
 
@@ -67,7 +74,14 @@ impl<'a> ElfPltExports<'a> {
         inner: &'a dyn CalleeSource,
         profile: &SemanticProfile,
     ) -> Option<Self> {
+        if (graph.architecture == "arm"
+            || crate::analysis::has_later_elf_calls(&graph.format, &graph.architecture))
+            && !profile.has_outputs_025_later()
+        {
+            return None;
+        }
         let mut names = Self::for_graph(graph, inner)?;
+        names.closed_reads = profile.has_outputs_025_later();
         if forwards_arguments(profile)
             && let Some(export) = tail_export(graph)
             && names.export(export.stub) == Some(export.name)
@@ -98,11 +112,7 @@ impl<'a> ElfPltExports<'a> {
             return None;
         };
         self.export(address).filter(|symbol| *symbol == shown)?;
-        let index = self
-            .stubs
-            .binary_search_by_key(&address, |stub| stub.0)
-            .ok()?;
-        Some(self.definitions[index])
+        self.export_definition(address)
     }
 }
 
@@ -288,6 +298,18 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.arm32_vfp_arguments()
     }
 
+    fn names_globals(&self) -> bool {
+        self.inner.names_globals()
+    }
+
+    fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+        self.inner.imported_place(address)
+    }
+
+    fn assumes_vfp_arguments(&self) -> bool {
+        self.inner.assumes_vfp_arguments()
+    }
+
     fn name(&self, address: u64) -> Option<String> {
         self.inner
             .name(address)
@@ -343,6 +365,14 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.prototype(callee)
     }
 
+    fn fixed_prototype(
+        &self,
+        callee: &Callee<'_>,
+        floats: Option<CallConvention>,
+    ) -> Option<Prototype> {
+        self.inner.fixed_prototype(callee, floats)
+    }
+
     fn forwarding_prototype(&self, entry: u64, target: Option<u64>) -> Option<Prototype> {
         self.inner.forwarding_prototype(entry, target).or_else(|| {
             let (wrapper, stub, own, _) = self.forwarding?;
@@ -358,8 +388,21 @@ impl CalleeSource for ElfPltExports<'_> {
         .then_some((protos::RowId(own.row), row))
     }
 
+    fn export_definition(&self, stub: u64) -> Option<u64> {
+        let found = self.stubs.binary_search_by_key(&stub, |stub| stub.0);
+        found.ok().map(|index| self.definitions[index])
+    }
+
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
         self.inner.returns_void(callee)
+    }
+
+    fn declared_void(&self, callee: &Callee<'_>) -> bool {
+        self.inner.declared_void(callee)
+    }
+
+    fn no_result(&self, address: u64) -> Option<super::void_callees::NoResult> {
+        self.inner.no_result(address)
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -406,6 +449,13 @@ impl CalleeSource for ElfPltExports<'_> {
             .unwind_entry_with(entry, x64_evidence, branch_owner)
     }
 
+    fn unwind_entry_later(
+        &self,
+        entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry_later(entry)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.inner.unwind_owner(address)
     }
@@ -440,12 +490,40 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.stack_argument_widths(address, convention)
     }
 
+    fn stack_arguments_end(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.inner.stack_arguments_end(address, convention)
+    }
+
     fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
         self.inner.float_argument_reads(address, convention)
     }
 
+    fn vector_argument_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        self.inner.vector_argument_reads(address, convention)
+    }
+
+    fn passes_floats(&self, address: u64, convention: CallConvention) -> bool {
+        self.inner.passes_floats(address, convention)
+    }
+
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
         self.inner.saved_vector_registers(entry)
+    }
+
+    fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
+        self.inner.result_address(address, own)
+    }
+
+    fn side_registers(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::entry_registers::SideRegisters> {
+        self.inner.side_registers(address, convention)
     }
 
     fn landing_pad_graph(
@@ -465,6 +543,35 @@ impl CalleeSource for ElfPltExports<'_> {
 
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.inner.argument_reads(address, convention)
+    }
+
+    fn reads_argument_from(&self, address: u64, convention: CallConvention, place: usize) -> bool {
+        self.inner.reads_argument_from(address, convention, place)
+    }
+
+    fn guarded_reads(&self, address: u64, convention: CallConvention) -> Option<(u32, bool)> {
+        self.inner.guarded_reads(address, convention)
+    }
+
+    fn used_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::calls::UsedReads> {
+        self.inner.used_reads(address, convention)
+    }
+
+    fn argument_reads_at_most(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.inner.argument_reads_at_most(address, convention)
+    }
+
+    /// Before semantic profile bit 60 a function with such a stub was told
+    /// of no callee what its closed body reads, and its text stays.
+    fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        if !self.closed_reads {
+            return None;
+        }
+        self.inner.closed_argument_reads(address, convention)
     }
 
     fn call_pointers(&self, address: u64) -> u16 {
@@ -542,6 +649,41 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.unread_result_viewed(address, view)
     }
 
+    fn result_read(&self, address: u64) -> Option<super::pair_results::ResultRead> {
+        self.inner.result_read(address)
+    }
+
+    /// The answer about callers that hand the result on. Before semantic
+    /// profile bit 60 a function with such a stub was given none, and its
+    /// text stays.
+    fn unread_result_handed_on_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        if !view.entries {
+            return None;
+        }
+        self.inner.unread_result_handed_on_viewed(address, view)
+    }
+
+    fn float_result(
+        &self,
+        address: u64,
+        shown: super::return_uses::float_results::Shown,
+    ) -> Option<super::return_uses::float_results::FloatResult> {
+        self.inner.float_result(address, shown)
+    }
+
+    fn second_register(
+        &self,
+        address: u64,
+        mode: crate::arm32::ArmMode,
+        convention: CallConvention,
+    ) -> Option<super::second_registers::SecondRegister> {
+        self.inner.second_register(address, mode, convention)
+    }
+
     fn second_result(
         &self,
         address: u64,
@@ -606,6 +748,93 @@ mod tests {
             call_targets: Vec::new(),
             warnings: warnings.iter().map(|text| (*text).to_owned()).collect(),
         }
+    }
+
+    /// What the callers hand on is asked of the source below, by a profile
+    /// that reads it: one before semantic bit 60 was told nothing.
+    #[test]
+    fn a_function_with_such_a_stub_is_told_who_hands_its_result_on() {
+        use crate::decompile::profile;
+        use crate::decompile::return_uses::{UnreadResult, UnreadView};
+        use std::sync::Arc;
+
+        struct Callers;
+        impl CalleeSource for Callers {
+            fn unread_result_handed_on_viewed(
+                &self,
+                address: u64,
+                _view: UnreadView,
+            ) -> Option<Arc<UnreadResult>> {
+                (address == 0x10c0).then(|| {
+                    Arc::new(UnreadResult {
+                        calls: vec![0x1200],
+                        jumps: Vec::new(),
+                        float_handed_on: false,
+                        vector: None,
+                        handed_on: vec![0x11f0],
+                        reached_calls: Default::default(),
+                        entered_above: false,
+                        entered_from: None,
+                        past_switch: false,
+                        jumps_in_own_row: false,
+                    })
+                })
+            }
+        }
+        let stubs = ElfPltExports {
+            inner: &Callers,
+            stubs: Vec::new(),
+            definitions: Vec::new(),
+            forwarding: None,
+            closed_reads: false,
+        };
+        let now = profile::current().unread_view();
+        let answer = stubs.unread_result_handed_on_viewed(0x10c0, now);
+        assert_eq!(answer.unwrap().handed_on, [0x11f0]);
+        let before = profile::before_outputs_025().unread_view();
+        assert!(!before.entries);
+        assert!(
+            stubs
+                .unread_result_handed_on_viewed(0x10c0, before)
+                .is_none()
+        );
+    }
+
+    /// `call 0x1040; call 0x1060; ret`, where 0x1060 is such a stub and the
+    /// body of 0x1040 is closed and reads no argument register.
+    #[test]
+    fn a_call_beside_such_a_stub_takes_what_the_closed_callee_reads() {
+        use crate::decompile::{pipeline, profile};
+
+        struct Closed;
+        impl CalleeSource for Closed {
+            fn closed_argument_reads(&self, address: u64, _: CallConvention) -> Option<u32> {
+                (address == 0x1040).then_some(0)
+            }
+        }
+        let mut bytes = vec![0xe8, 0x3b, 0, 0, 0, 0xe8, 0x56, 0, 0, 0, 0xc3];
+        bytes.resize(0x70, 0xcc);
+        let mut graph = crate::analysis::test_x64_graph(&bytes, 0x1000, 0x1000);
+        let text = |graph: &FunctionGraph, profile| {
+            let context = pipeline::Context::for_profile(profile);
+            let output = pipeline::run_with(graph, &context, &Closed);
+            output.decompilation.text()
+        };
+        let known = "sub_1040();";
+        let plain = text(&graph, profile::current());
+        assert!(plain.contains(known), "{plain}");
+        graph.warnings.push(
+            "plt export: stub 0x1060 jumps through slot 0x4008, bound to the symbol \
+             obj_release, which this image defines at 0x1090; the call is a call to the \
+             symbol: another object's definition may answer it at run time"
+                .to_owned(),
+        );
+        let now = text(&graph, profile::current());
+        assert!(now.contains("obj_release("), "{now}");
+        assert!(now.contains(known), "{now}");
+        let before = text(&graph, profile::before_outputs_025());
+        assert!(before.contains("obj_release("), "{before}");
+        assert!(!before.contains(known), "{before}");
     }
 
     // Reuse the ELF fixture's PLT and relocations. Turn obj_new into
@@ -706,8 +935,12 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bit 98 selects every ELF x86-64 graph; these names are C's.
-            assert_eq!(now.profile.id ^ prior.profile.id, (1 << 105) | (1 << 98));
+            // Bits 60 and 98 select every ELF x86-64 graph; these names are
+            // C's.
+            assert_eq!(
+                now.profile.id ^ prior.profile.id,
+                (1 << 105) | (1 << 98) | (1 << 60)
+            );
             assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();
             if case == "import" {
@@ -805,8 +1038,12 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bit 98 selects every ELF x86-64 graph; these names are C's.
-            assert_eq!(now.profile.id ^ prior.profile.id, (1 << 105) | (1 << 98));
+            // Bits 60 and 98 select every ELF x86-64 graph; these names are
+            // C's.
+            assert_eq!(
+                now.profile.id ^ prior.profile.id,
+                (1 << 105) | (1 << 98) | (1 << 60)
+            );
             assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();
             assert!(

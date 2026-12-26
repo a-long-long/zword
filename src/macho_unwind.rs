@@ -100,6 +100,8 @@ struct UnwindRow {
 struct CompactIndex<'a> {
     bytes: &'a [u8],
     order: RowOrder,
+    /// Every function starts at a multiple of this.
+    align: u32,
     first_level: Vec<FirstLevel>,
     common: Range<usize>,
     personalities: Range<usize>,
@@ -157,6 +159,7 @@ fn second_level(
     common: &[u8],
     personality_count: usize,
     order: RowOrder,
+    align: u32,
 ) -> Result<Vec<UnwindRow>, &'static str> {
     let kind = word(bytes, 0)?;
     let (header, entry_stride) = match kind {
@@ -208,7 +211,7 @@ fn second_level(
         if order == RowOrder::Strict {
             if function_offset < first
                 || function_offset >= next
-                || !function_offset.is_multiple_of(4)
+                || !function_offset.is_multiple_of(align)
                 || rows.last().map_or(function_offset != first, |last| {
                     function_offset <= last.function_offset
                 })
@@ -218,7 +221,7 @@ fn second_level(
             }
         } else if function_offset < first || function_offset >= next {
             return Err("compact-unwind row is outside its first-level index range");
-        } else if !function_offset.is_multiple_of(4) {
+        } else if !function_offset.is_multiple_of(align) {
             return Err("unaligned compact-unwind function offset");
         } else if rows.last().map_or(function_offset != first, |last| {
             function_offset < last.function_offset
@@ -315,6 +318,7 @@ fn read_index(bytes: &[u8], order: RowOrder) -> Result<CompactIndex<'_>, &'stati
     Ok(CompactIndex {
         bytes,
         order,
+        align: 4,
         first_level,
         common,
         personalities,
@@ -356,6 +360,7 @@ impl CompactIndex<'_> {
                 &bytes[self.common.clone()],
                 self.personalities.len() / 4,
                 self.order,
+                self.align,
             )?;
             visit(here, next, &rows)?;
         }
@@ -399,6 +404,86 @@ impl CompactIndex<'_> {
     }
 }
 
+/// One row of an x86-64 compact-unwind index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) start: u64,
+    /// The start of the next row, possibly a sentinel's.
+    pub(crate) end: u64,
+    /// The address of the row's exception-table descriptor in the index, and
+    /// the table it names.
+    pub(crate) table: Option<(u64, u64)>,
+    /// The row says that the function has a table, and the index lists none.
+    pub(crate) unlisted: bool,
+    /// The index leaves the function to its frame description: it says so
+    /// (`in_frames`), or says nothing.
+    pub(crate) framed: bool,
+    /// `UNWIND_X86_64_MODE_DWARF`: the function has a frame description.
+    pub(crate) in_frames: bool,
+}
+
+/// The rows of the compact-unwind index of an x86-64 image, in the order of
+/// their starts and read as libunwind reads them ([`RowOrder::Libunwind`]).
+///
+/// A descriptor belongs to the row with its function offset whatever the
+/// row's flag says: LLD writes one for a function it leaves to its frame
+/// description, without the flag. One that no row starts at has a row of its
+/// own here.
+pub(crate) fn rows(image_base: u64, compact: Section<'_>) -> Result<Vec<Row>, &'static str> {
+    const MODE_MASK: u32 = 0x0f00_0000;
+    const MODE_DWARF: u32 = 0x0400_0000;
+    check_section(image_base, compact)?;
+    let mut index = read_index(compact.bytes, RowOrder::Libunwind)?;
+    index.align = 1;
+    let mut rows = Vec::new();
+    index.visit_pages(|here, next, page| {
+        let listed = compact
+            .bytes
+            .get(here.lsda_index..next.lsda_index)
+            .ok_or("compact-unwind LSDA index is out of bounds")?;
+        let mut tables = BTreeMap::new();
+        for (index, raw) in listed.chunks_exact(8).enumerate() {
+            let at = compact.address + (here.lsda_index + index * 8) as u64;
+            tables.insert(
+                word(raw, 0)?,
+                (at, image_address(image_base, word(raw, 4)?)?),
+            );
+        }
+        for (index, row) in page.iter().enumerate() {
+            let end = page
+                .get(index + 1)
+                .map_or(next.function_offset, |following| following.function_offset);
+            let end = image_address(image_base, end)?;
+            let own = tables.remove(&row.function_offset);
+            rows.push(Row {
+                start: image_address(image_base, row.function_offset)?,
+                end,
+                table: own,
+                unlisted: own.is_none() && row.encoding & HAS_LSDA != 0,
+                framed: matches!(row.encoding & MODE_MASK, 0 | MODE_DWARF),
+                in_frames: row.encoding & MODE_MASK == MODE_DWARF,
+            });
+        }
+        for (offset, table) in tables {
+            let after = page.partition_point(|row| row.function_offset <= offset);
+            let end = page
+                .get(after)
+                .map_or(next.function_offset, |following| following.function_offset);
+            rows.push(Row {
+                start: image_address(image_base, offset)?,
+                end: image_address(image_base, end)?,
+                table: Some(table),
+                unlisted: false,
+                framed: false,
+                in_frames: false,
+            });
+        }
+        Ok(())
+    })?;
+    rows.sort_by_key(|row| row.start);
+    Ok(rows)
+}
+
 /// Nonzero compact-unwind function-entry rows from the verified original
 /// index. The caller checks the executable mapping of each address.
 pub(crate) fn function_starts(
@@ -438,6 +523,58 @@ pub(crate) fn function_row_starts(
         Ok(())
     })?;
     Ok(starts)
+}
+
+/// The code of an AArch64 image that its compact-unwind index gives no
+/// exception table: `[start, end)` in address order, neighbours joined. A call
+/// there has no landing pad in its own function.
+///
+/// Only a row that describes the frame itself says so. One of mode 0 has no
+/// unwind information, and one of `UNWIND_ARM64_MODE_DWARF` leaves its
+/// function to a frame description, which this does not read. Neither does a
+/// row with a personality routine, whatever that routine does without a table.
+/// A descriptor counts for the row it points into, also without the row's flag.
+pub(crate) fn without_handlers(
+    image_base: u64,
+    compact: Section<'_>,
+) -> Result<Vec<(u64, u64)>, &'static str> {
+    const MODE_MASK: u32 = 0x0f00_0000;
+    const MODE_FRAMELESS: u32 = 0x0200_0000;
+    const MODE_FRAME: u32 = 0x0400_0000;
+    check_section(image_base, compact)?;
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    read_index(compact.bytes, RowOrder::Libunwind)?.visit_pages(|here, next, rows| {
+        let mut listed = compact
+            .bytes
+            .get(here.lsda_index..next.lsda_index)
+            .ok_or("compact-unwind LSDA index is out of bounds")?
+            .chunks_exact(8)
+            .map(|raw| word(raw, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        listed.sort_unstable();
+        for (index, row) in rows.iter().enumerate() {
+            let end = rows
+                .get(index + 1)
+                .map_or(next.function_offset, |following| following.function_offset);
+            let table = listed
+                .get(listed.partition_point(|&offset| offset < row.function_offset))
+                .is_some_and(|&offset| offset < end);
+            if table
+                || row.encoding & (HAS_LSDA | PERSONALITY_MASK) != 0
+                || !matches!(row.encoding & MODE_MASK, MODE_FRAMELESS | MODE_FRAME)
+            {
+                continue;
+            }
+            let start = image_address(image_base, row.function_offset)?;
+            let end = image_address(image_base, end)?;
+            match found.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                _ => found.push((start, end)),
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Parse compact-unwind version 1 for little-endian ARM64. The caller supplies
@@ -658,6 +795,74 @@ mod tests {
     use super::*;
 
     const BASE: u64 = 0x1000_0000;
+
+    /// The rows of an x86-64 index: a table listed for a row without the flag
+    /// (LLD, for a function it leaves to its frame description), a flag
+    /// without a table, and a table between two rows.
+    #[test]
+    fn x86_64_rows_take_each_listed_table() {
+        // One regular page with four rows and three descriptors.
+        let mut bytes = vec![0; 100 + 8 + 4 * 8];
+        for (index, value) in [
+            1, 28, 0, 28, 0, 28, 2, // header
+            0x401, 100, 52, // the page, then the sentinel
+            0x500, 0, 76, //
+            0x401, 0x1000, 0x431, 0x1010, 0x444, 0x1020, // descriptors
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut bytes, index * 4, value);
+        }
+        put32(&mut bytes, 100, 2);
+        put16(&mut bytes, 104, 8);
+        put16(&mut bytes, 106, 4);
+        for (index, value) in [
+            0x401,
+            0x0400_0060, // in its frame description
+            0x430,
+            0x4101_0001, // the flag, and no table
+            0x440,
+            0x0101_0001, // without a table
+            0x450,
+            0, // the index says nothing
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut bytes, 108 + index * 4, value);
+        }
+        let section = |bytes| Section {
+            address: BASE + 0x2000,
+            file_offset: 0x2000,
+            bytes,
+        };
+        let shown: Vec<_> = rows(BASE, section(&bytes))
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let table = row.table.map(|(at, table)| (at - BASE, table - BASE));
+                let flags = (row.unlisted, row.framed, row.in_frames);
+                (row.start - BASE, row.end - BASE, table, flags)
+            })
+            .collect();
+        let at = |offset: u64| 0x2000 + offset;
+        assert_eq!(
+            shown,
+            [
+                (0x401, 0x430, Some((at(52), 0x1000)), (false, true, true)),
+                (0x430, 0x440, None, (true, false, false)),
+                (0x431, 0x440, Some((at(60), 0x1010)), (false, false, false)),
+                (0x440, 0x450, None, (false, false, false)),
+                (0x444, 0x450, Some((at(68), 0x1020)), (false, false, false)),
+                (0x450, 0x500, None, (false, true, false)),
+            ]
+        );
+        for cut in 0..bytes.len() {
+            assert!(rows(BASE, section(&bytes[..cut])).is_err(), "{cut}");
+        }
+    }
+
     const LSDA: [u8; 16] = [0xff, 0xff, 1, 12, 0, 4, 12, 0, 4, 4, 0, 0, 8, 8, 16, 0];
 
     fn put32(out: &mut [u8], at: usize, value: u32) {
@@ -745,6 +950,53 @@ mod tests {
             address: BASE + 0x200,
             file_offset: 0x8200,
             bytes,
+        }
+    }
+
+    /// Neighbouring rows without an exception table are one range. A table, a
+    /// personality routine, a frame description, no unwind information and an
+    /// unknown mode each take a row out, and so does a descriptor that points
+    /// into a row without the flag.
+    #[test]
+    fn code_without_an_exception_table_is_known_from_rows_that_describe_a_frame() {
+        let rows = [
+            (0x100, 0x0400_0001),
+            (0x120, 0x0200_0000),
+            (0x140, 0x5400_0000), // a table
+            (0x160, 0x0400_0000),
+            (0x180, 0x1400_0000), // a personality routine alone
+            (0x1a0, 0x0200_0000),
+            (0x1c0, 0x0300_0040), // UNWIND_ARM64_MODE_DWARF
+            (0x1e0, 0x0400_0000), // a descriptor alone
+            (0x200, 0),
+            (0x220, 0x0200_0000),
+            (0x240, 0x0500_0000), // no mode of AArch64
+            (0x260, 0x0400_0000),
+        ];
+        let lsdas = [(0x140, 0x300), (0x1f0, 0x300)];
+        for compressed in [false, true] {
+            let bytes = index_with(compressed, &rows, &lsdas);
+            let found: Vec<_> = without_handlers(BASE, section(&bytes))
+                .unwrap()
+                .into_iter()
+                .map(|(start, end)| (start - BASE, end - BASE))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    (0x100, 0x140),
+                    (0x160, 0x180),
+                    (0x1a0, 0x1c0),
+                    (0x220, 0x240),
+                    (0x260, 0x300),
+                ]
+            );
+            for cut in 0..bytes.len() {
+                assert!(
+                    without_handlers(BASE, section(&bytes[..cut])).is_err(),
+                    "{cut}"
+                );
+            }
         }
     }
 

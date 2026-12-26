@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.

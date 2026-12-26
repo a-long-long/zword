@@ -217,8 +217,17 @@ const RET: &[u8] = &[0xc3];
 const DROP_SLOT: &[u8] = &[0x48, 0x83, 0xc4, 8]; // add rsp, 8
 
 fn lifted(format: &str, blocks: &[(&[&[u8]], &[usize])], callees: &dyn CalleeSource) -> String {
+    lifted_under(format, blocks, callees, profile::current())
+}
+
+fn lifted_under(
+    format: &str,
+    blocks: &[(&[&[u8]], &[usize])],
+    callees: &dyn CalleeSource,
+    requested: &'static profile::SemanticProfile,
+) -> String {
     let graph = super::system_float_values_tests::graph(format, "x86_64", 0x1000, blocks);
-    let selected = profile::for_graph_with_callees(profile::current(), &graph, callees);
+    let selected = profile::for_graph_with_callees(requested, &graph, callees);
     let ir = crate::ir::lift_function_for_schema(&graph, selected.ir_schema);
     let side = pipeline::GraphSideInfo::for_semantics(&graph, selected, callees);
     let options = BuildOptions {
@@ -336,14 +345,16 @@ fn alignment_pushes_exclude_escaped_slots_nonentry_pushes_and_preserved_register
         !now.contains("stack-alignment") && now.contains("= rax;"),
         "{now}"
     );
-    // jmp next; next: push rax; call; add rsp, 8; ret
-    let now = lifted(
+    // jmp next; next: push rax; call; add rsp, 8; ret. The 0.2.5 outputs
+    // know the push there too (`made_room_tests`).
+    let now = lifted_under(
         "elf",
         &[
             (&[&[0xeb, 0]], &[1]),
             (&[&[0x50], CALL, DROP_SLOT, RET], &[]),
         ],
         &NoCallees,
+        profile::before_outputs_025(),
     );
     assert!(
         !now.contains("stack-alignment") && now.contains("= rax;"),

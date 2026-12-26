@@ -557,7 +557,7 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
         text,
         [
             "/*double*/ uint64_t sub_140001000(uint64_t rcx) {",
-            "    return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed__xmm0(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)rcx);",
+            "    return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed__xmm0(mxcsr=mxcsr, xmm0=0, src=(uint32_t)rcx);",
             "}",
         ]
     );
@@ -818,4 +818,156 @@ fn xref_build_names_the_bound_it_stopped_at_and_completes_when_raised() {
             );
         }
     }
+}
+
+/// A big-endian ELF32 executable whose only segment holds `words` at `base`.
+fn elf32_be(machine: u16, flags: u32, base: u32, words: &[u32]) -> Vec<u8> {
+    let size = (words.len() * 4) as u32;
+    let mut elf = b"\x7fELF\x01\x02\x01".to_vec();
+    elf.resize(16, 0);
+    for half in [2, machine] {
+        elf.extend(half.to_be_bytes());
+    }
+    for word in [1, base, 52, 0, flags] {
+        elf.extend(word.to_be_bytes());
+    }
+    for half in [52_u16, 32, 1, 40, 0, 0] {
+        elf.extend(half.to_be_bytes());
+    }
+    for word in [1, 0x1000, base, base, size, size, 5, 0x1000] {
+        elf.extend(word.to_be_bytes());
+    }
+    elf.resize(0x1000, 0);
+    elf.extend(words.iter().flat_map(|word| word.to_be_bytes()));
+    elf
+}
+
+/// Every reference to `target` in a fresh whole index, as (source, kind).
+/// The index must have no direct transfer it could not place.
+fn delay_slot_references(name: &str, bytes: &[u8], targets: &[u32]) -> Vec<Vec<(u64, String)>> {
+    let scratch = fixtures::Scratch::new(name);
+    let store = &scratch.0;
+    let id = import(store, bytes);
+    let plan = ok(store, &["sweep-prepare", &id]);
+    let sweep = plan["sweep_id"].as_str().unwrap();
+    ok(store, &["sweep-run", &id, sweep, "--all"]);
+    let index = ok(store, &["xref-build", &id, sweep]);
+    assert_eq!(index["coverage"]["unresolved_direct_sites"], 0, "{index}");
+    let key = index["index_id"].as_str().unwrap();
+    targets
+        .iter()
+        .map(|target| {
+            let page = ok(store, &["xref-to", &id, key, &format!("{target:#x}")]);
+            page["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    let kind = row["kind"].as_str().unwrap().to_owned();
+                    (row["source"].as_u64().unwrap(), kind)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn mips_transfers_reach_their_targets_through_the_delay_slot() {
+    let base = 0x40_0000;
+    let words = [
+        0x1480_0007, // 00: bnez $a0, 0x20
+        0x2402_0001, // 04: addiu $v0, $zero, 1
+        0x50a0_0007, // 08: beql $a1, $zero, 0x28 (the slot is its own block)
+        0x2402_0002, // 0c: addiu $v0, $zero, 2
+        0x0490_0007, // 10: bltzal $a0, 0x30 (a conditional call)
+        0,           // 14: nop
+        0x0810_0008, // 18: j 0x20
+        0,           // 1c: nop
+        0x03e0_0008, // 20: jr $ra
+        0,
+        0x03e0_0008, // 28: jr $ra
+        0,
+        0x03e0_0008, // 30: jr $ra
+        0,
+    ];
+    let elf = elf32_be(8, 0x5000_1000, base, &words);
+    let found = delay_slot_references(
+        "mips-delay-refs",
+        &elf,
+        &[base + 0x20, base + 0x28, base + 0x30, base + 4],
+    );
+    let at = |offset: u32, kind: &str| (u64::from(base + offset), kind.to_owned());
+    assert_eq!(
+        found[0],
+        [at(0, "conditional_branch"), at(0x18, "jump")],
+        "{found:?}"
+    );
+    assert_eq!(found[1], [at(8, "conditional_branch")], "{found:?}");
+    assert_eq!(found[2], [at(0x10, "call")], "{found:?}");
+    // The step from a branch to its own slot is no reference.
+    assert!(found[3].is_empty(), "{found:?}");
+}
+
+#[test]
+fn sparc_transfers_reach_their_targets_through_the_delay_slot() {
+    let base = 0x1_0000;
+    let words = [
+        0x80a2_2000, // 00: cmp %o0, 0
+        0x1280_0008, // 04: bne 0x24
+        0x9210_2001, // 08: mov 1, %o1
+        0x3280_0008, // 0c: bne,a 0x2c (the slot is its own block)
+        0x9210_2002, // 10: mov 2, %o1
+        0x1080_0004, // 14: ba 0x24
+        0x0100_0000, // 18: nop
+        0x0100_0000,
+        0x0100_0000,
+        0x81c3_e008, // 24: retl
+        0x0100_0000,
+        0x81c3_e008, // 2c: retl
+        0x0100_0000,
+    ];
+    let elf = elf32_be(2, 0, base, &words);
+    let found = delay_slot_references("sparc-delay-refs", &elf, &[base + 0x24, base + 0x2c]);
+    let at = |offset: u32, kind: &str| (u64::from(base + offset), kind.to_owned());
+    assert_eq!(
+        found[0],
+        [at(4, "conditional_branch"), at(0x14, "jump")],
+        "{found:?}"
+    );
+    assert_eq!(found[1], [at(0xc, "conditional_branch")], "{found:?}");
+}
+
+/// The same transfers in MIPS I code, which has its own decoder. Here the
+/// fixture is a PlayStation executable, which is little-endian.
+#[test]
+fn playstation_transfers_reach_their_targets_through_the_delay_slot() {
+    let base = 0x8001_0000_u32;
+    let words = [
+        0x1080_0005_u32, // 00: beqz $a0, 0x18
+        0x2402_0001,     // 04: addiu $v0, $zero, 1
+        0x0c00_4008,     // 08: jal 0x20
+        0,               // 0c: nop
+        0x0800_4006,     // 10: j 0x18
+        0,               // 14: nop
+        0x03e0_0008,     // 18: jr $ra
+        0,
+        0x03e0_0008, // 20: jr $ra
+        0,
+    ];
+    let mut exe = vec![0; 0x1000];
+    exe[..8].copy_from_slice(b"PS-X EXE");
+    for (offset, value) in [(0x10, base), (0x18, base), (0x1c, 0x800)] {
+        exe[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (index, word) in words.iter().enumerate() {
+        exe[0x800 + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    let found = delay_slot_references("psx-delay-refs", &exe, &[base + 0x18, base + 0x20]);
+    let at = |offset: u32, kind: &str| (u64::from(base + offset), kind.to_owned());
+    assert_eq!(
+        found[0],
+        [at(0, "conditional_branch"), at(0x10, "jump")],
+        "{found:?}"
+    );
+    assert_eq!(found[1], [at(8, "call")], "{found:?}");
 }

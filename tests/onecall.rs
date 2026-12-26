@@ -184,6 +184,50 @@ fn default_budget_ended(signal: &Value, reply: &Value) {
     );
 }
 
+/// The result of `call`, a call with the default budget whose reply `reply`
+/// reads from it. A reply that says the budget ended, before the answer or
+/// before a decompile's second pass, fails the test
+/// ([`default_budget_ended`]). With `ZWORD_TEST_TOLERATE_LOAD=1` the call is
+/// made again, as in [`past_the_budget`].
+fn held<T>(mut call: impl FnMut() -> T, reply: impl Fn(&T) -> Value) -> T {
+    let mut repeats = 0;
+    loop {
+        let result = call();
+        let reply = reply(&result);
+        let signal = if reply["status"] == "preparing" {
+            &reply["preparing"]
+        } else if let Some(refinement) = reply.get("refinement") {
+            refinement
+        } else {
+            return result;
+        };
+        default_budget_ended(signal, &reply);
+        repeats += 1;
+        assert!(
+            repeats <= MAX_BUDGET_REPEATS,
+            "still preparing after {MAX_BUDGET_REPEATS} repeats: {reply}"
+        );
+    }
+}
+
+/// `zword`, held to the default budget.
+fn held_zword(store: &Path, args: &[&str]) -> (bool, Value) {
+    held(|| zword(store, args), |(_, value)| value.clone())
+}
+
+/// `zword` without a detail that `args` do not name, held to the default
+/// budget.
+fn held_as_is(store: &Path, args: &[&str]) -> (bool, Value) {
+    held(|| zword_as(store, args, false), |(_, value)| value.clone())
+}
+
+/// `ok`, held to the default budget.
+fn held_ok(store: &Path, args: &[&str]) -> Value {
+    let (success, value) = held_zword(store, args);
+    assert!(success, "{args:?} failed: {value}");
+    value
+}
+
 #[test]
 fn explicit_import_reuses_a_verified_snapshot_without_another_staging_copy() {
     let cold = Cold::new("cli-repeat-import", &fixtures::elf64_code(&[0xc3]));
@@ -457,7 +501,8 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_elf() {
         .find(|row| row["text"] == "Wide Zword")
         .unwrap();
     assert_eq!(wide["encoding"], "utf16le");
-    assert_eq!(wide["references_state"], "none");
+    // The code segment has bytes no function covers, the file header first.
+    assert_eq!(wide["references_state"], "partial");
     assert_eq!(
         cold.cold("find-string", &["Hello, zword", "--exact"])["total"],
         0
@@ -539,9 +584,9 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
         args.extend_from_slice(&case[1..]);
         let full_store = cold.store(&format!("brief-full-{index}"));
         let brief_store = cold.store(&format!("brief-brief-{index}"));
-        let full = ok(&full_store, &[&args[..], &["--detail", "full"]].concat());
-        let (_, brief) = zword(&brief_store, &[&args[..], &["--detail", "brief"]].concat());
-        let (_, default) = zword_as(&brief_store, &args, false);
+        let full = held_ok(&full_store, &[&args[..], &["--detail", "full"]].concat());
+        let (_, brief) = held_zword(&brief_store, &[&args[..], &["--detail", "brief"]].concat());
+        let (_, default) = held_as_is(&brief_store, &args);
         assert_eq!(brief, default, "{case:?}: brief is the default");
         assert_eq!(brief["status"], full["status"], "{case:?}: {brief}");
         assert_eq!(brief["detail"], "brief", "{case:?}: {brief}");
@@ -566,7 +611,7 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
         // The other replies need only return it when called by path.
         let mut by_id = vec![case[0], cold.binary_id.as_str()];
         by_id.extend_from_slice(&case[1..]);
-        let (_, again) = zword_as(&brief_store, &by_id, false);
+        let (_, again) = held_as_is(&brief_store, &by_id);
         assert_eq!(again["status"], brief["status"], "{case:?}: {again}");
         if matches!(again["status"].as_str(), Some("complete" | "partial")) {
             if case[0] == "decompile" {
@@ -588,7 +633,7 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
     // A declared start decompiles on a cold store without the function
     // index; the full answer on the same store builds it, same text.
     let store = cold.store("brief-lazy");
-    let brief = ok(
+    let brief = held_ok(
         &store,
         &["decompile", &cold.path, "0x400100", "--detail", "brief"],
     );
@@ -605,7 +650,7 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
         !index_file(&store).exists(),
         "a brief decompile built the index"
     );
-    let full = ok(
+    let full = held_ok(
         &store,
         &["decompile", &cold.path, "0x400100", "--detail", "full"],
     );
@@ -630,7 +675,9 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
         .unwrap();
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        full["pseudocode"].as_str().unwrap()
+        full["pseudocode"].as_str().unwrap(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -907,19 +954,21 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_macho() {
 fn a_later_call_reuses_the_import_and_accepts_the_binary_id() {
     let cold = Cold::new("onecall-reuse", &onecall_fixtures::elf(fixtures::elf64()));
     let store = cold.store("store");
-    let first = ok(&store, &["find-function", &cold.path, "main"]);
-    assert_eq!(first["input"]["imported"], true);
-    let second = ok(&store, &["xrefs", &cold.path, "helper"]);
+    let find = ["find-function", cold.path.as_str(), "main"];
+    let first = ok(&store, &find);
+    assert_eq!(first["input"]["imported"], true, "{first}");
+    past_the_budget(&store, &find, first);
+    let second = held_ok(&store, &["xrefs", &cold.path, "helper"]);
     assert_eq!(second["input"]["imported"], false);
     #[cfg(not(windows))]
     assert_eq!(second["input"]["path_check"], "sampled");
     #[cfg(windows)]
     assert_eq!(second["input"]["path_check"], "full_digest");
     assert_eq!(second["binary_id"], cold.binary_id.as_str());
-    assert_eq!(second["total"], 1);
+    assert_eq!(second["total"], 1, "{second}");
     // The ID alone answers too, and carries no input record.
-    let by_id = ok(&store, &["callers", &cold.binary_id, "helper"]);
-    assert_eq!(by_id["total"], 1);
+    let by_id = held_ok(&store, &["callers", &cold.binary_id, "helper"]);
+    assert_eq!(by_id["total"], 1, "{by_id}");
     assert!(by_id.get("input").is_none());
     // The older navigation commands accept the path as well.
     let listed = ok(&store, &["strings", &cold.path, "--query", "Hello, zword!"]);
@@ -931,12 +980,12 @@ fn a_later_call_reuses_the_import_and_accepts_the_binary_id() {
     let mut changed = onecall_fixtures::elf(fixtures::elf64());
     changed[0x200] = b'J';
     std::fs::write(&cold.path, &changed).unwrap();
-    let third = ok(&store, &["find-string", &cold.path, "Jello, zword!"]);
+    let third = held_ok(&store, &["find-string", &cold.path, "Jello, zword!"]);
     assert_eq!(
         third["binary_id"],
         format!("{:x}", Sha256::digest(&changed))
     );
-    assert_eq!(third["total"], 1);
+    assert_eq!(third["total"], 1, "{third}");
     assert_eq!(third["strings"][0]["functions"][0]["name"], "main");
 }
 
@@ -1134,7 +1183,7 @@ fn hostile_paths_queries_and_inputs_fail_explicitly_and_stay_bounded() {
     let cold = Cold::new("onecall-hostile", &onecall_fixtures::elf(fixtures::elf64()));
     let store = cold.store("store");
     let failed = |args: &[&str]| {
-        let (success, value) = zword(&store, args);
+        let (success, value) = held_zword(&store, args);
         assert!(!success, "{args:?} must fail: {value}");
         assert_eq!(value["status"], "error", "{value}");
         value["message"].as_str().unwrap().to_owned()
@@ -1197,11 +1246,11 @@ fn hostile_paths_queries_and_inputs_fail_explicitly_and_stay_bounded() {
     );
 
     // Names that do not resolve are explicit states, not errors or empty lists.
-    let unknown = ok(&store, &["decompile", &cold.path, "no_such_function"]);
-    assert_eq!(unknown["status"], "not_found");
+    let unknown = held_ok(&store, &["decompile", &cold.path, "no_such_function"]);
+    assert_eq!(unknown["status"], "not_found", "{unknown}");
     assert!(unknown["message"].is_string());
     // `_ZN3foo3barE` is a weak data object at 0x600200, not code.
-    let data = ok(&store, &["decompile", &cold.path, "_ZN3foo3barE"]);
+    let data = held_ok(&store, &["decompile", &cold.path, "_ZN3foo3barE"]);
     assert_eq!(data["status"], "not_found", "{data}");
     assert_eq!(
         data["target"],
@@ -1221,7 +1270,7 @@ fn hostile_paths_queries_and_inputs_fail_explicitly_and_stay_bounded() {
         "decompile",
     ] {
         // Nothing was produced, so the command exits non-zero (issue #11).
-        let (success, result) = zword(&store, &[command, junk.to_str().unwrap(), "0x1000"]);
+        let (success, result) = held_zword(&store, &[command, junk.to_str().unwrap(), "0x1000"]);
         assert!(!success, "{command} must exit non-zero: {result}");
         assert_eq!(result["status"], "unsupported", "{command}: {result}");
     }
@@ -1310,15 +1359,15 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         vec!["callees", &id, "main"],
         vec!["find-string", &id, "Hello, zword!"],
     ] {
-        let result = ok(&store, &args);
+        let result = held_ok(&store, &args);
         assert!(result["status"].is_string(), "{result}");
     }
-    let whole = ok(&store, &["decompile", &id, "main"]);
+    let whole = held_ok(&store, &["decompile", &id, "main"]);
     // The one-call decompilation is the artifact the older command made:
     // the same graph and decompilation IDs, reused and not rebuilt.
     assert_eq!(
-        whole["decompilation"]["artifact_id"],
-        targeted["decompilation"]["artifact_id"]
+        whole["decompilation"]["artifact_id"], targeted["decompilation"]["artifact_id"],
+        "{whole}"
     );
     assert_eq!(
         whole["graph"]["artifact_id"],
@@ -1356,8 +1405,8 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         );
     }
     // The catalog lists the new indexes under the IDs the tools reported.
-    let ready = ok(&store, &["prepare", &id]);
-    assert_eq!(ready["status"], "ready");
+    let ready = held_ok(&store, &["prepare", &id]);
+    assert_eq!(ready["status"], "ready", "{ready}");
     let catalog = ok(&store, &["catalog", "--binary-id", &id]);
     let listed = catalog["binaries"][0]["indexes"].as_array().unwrap();
     let index_of = |kind: &str| {
@@ -1485,6 +1534,17 @@ impl Server {
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
         self.request("tools/call", json!({"name": tool, "arguments": arguments}))
     }
+
+    /// `call`, held to the default budget.
+    fn held(&mut self, tool: &str, arguments: Value) -> Value {
+        held(|| self.call(tool, arguments.clone()), reply_in)
+    }
+}
+
+/// The reply in the result of a tool call, or null when its text is none.
+fn reply_in(result: &Value) -> Value {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
 impl Drop for Server {
@@ -1525,29 +1585,32 @@ fn decompile_recognizes_an_exact_thumb_symbol_value_on_cli_and_mcp() {
             "{answer}"
         );
     };
-    let brief = ok(
+    let brief = held_ok(
         &store,
         &["decompile", &cold.path, "0x8048109", "--detail", "brief"],
     );
     check(&brief);
-    let first = ok(&store, &tagged);
+    let first = held_ok(&store, &tagged);
     check(&first);
     assert_brief_of(&brief, &first, "");
-    let page = ok(
+    let page = held_ok(
         &store,
         &["decompile", &cold.path, "0x8048109", "--max-bytes", "1"],
     );
-    assert_eq!(page["next_call"]["arguments"]["address"], "0x8048108");
+    assert_eq!(
+        page["next_call"]["arguments"]["address"], "0x8048108",
+        "{page}"
+    );
     assert!(page["next_call"]["arguments"].get("assume_entry").is_none());
-    let canonical = ok(&store, &["decompile", &cold.path, "0x8048108"]);
-    assert_eq!(canonical["address_match"], "entry");
+    let canonical = held_ok(&store, &["decompile", &cold.path, "0x8048108"]);
+    assert_eq!(canonical["address_match"], "entry", "{canonical}");
     assert_eq!(canonical["function"]["evidence"], json!(["symbol"]));
     assert_eq!(
         canonical["decompilation"]["artifact_id"],
         first["decompilation"]["artifact_id"]
     );
-    let interior = ok(&store, &["decompile", &cold.path, "0x804810b"]);
-    assert_eq!(interior["address_match"], "body");
+    let interior = held_ok(&store, &["decompile", &cold.path, "0x804810b"]);
+    assert_eq!(interior["address_match"], "body", "{interior}");
     assert_eq!(interior["address"], "0x8048108");
 
     let inputs = cold.store("inputs");
@@ -1557,8 +1620,8 @@ fn decompile_recognizes_an_exact_thumb_symbol_value_on_cli_and_mcp() {
     let imported = text_payload(&server.call("import_artifact", json!({"path": "thumb.elf"})));
     assert_eq!(imported["binary_id"], cold.binary_id);
     let args = json!({"binary_id": cold.binary_id, "address": "0x8048109"});
-    check(&text_payload(&server.call("decompile", args.clone())));
-    let full = text_payload(&server.call(
+    check(&text_payload(&server.held("decompile", args.clone())));
+    let full = text_payload(&server.held(
         "decompile",
         json!({
             "binary_id": cold.binary_id, "address": "0x8048109", "detail": "full",
@@ -1566,7 +1629,7 @@ fn decompile_recognizes_an_exact_thumb_symbol_value_on_cli_and_mcp() {
     ));
     check(&full);
     assert_eq!(full["function"]["address"], "0x8048108");
-    check(&text_payload(&server.call("decompile", args)));
+    check(&text_payload(&server.held("decompile", args)));
 }
 
 #[test]
@@ -1925,7 +1988,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         assert!(names.contains(&tool), "{tool} is not listed in {names:?}");
     }
 
-    let result = server.call("callers", json!({"path": "fixture.elf", "name": "helper"}));
+    let result = server.held("callers", json!({"path": "fixture.elf", "name": "helper"}));
     assert_eq!(result["isError"], false, "{result}");
     assert!(
         result.get("structuredContent").is_none(),
@@ -1934,7 +1997,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     let content = result["content"].as_array().unwrap();
     assert_eq!(content.len(), 1);
     let payload: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(payload["total"], 1);
+    assert_eq!(payload["total"], 1, "{payload}");
     assert_eq!(payload["callers"][0]["name"], "main");
     assert_eq!(payload["callers"][0]["call_sites"], json!(["0x400107"]));
 
@@ -1942,7 +2005,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     assert!(payload["binary_id"].is_string() && payload.get("input").is_none());
 
     let decompiled =
-        text_payload(&server.call("decompile", json!({"path": "fixture.elf", "name": "main"})));
+        text_payload(&server.held("decompile", json!({"path": "fixture.elf", "name": "main"})));
     assert_eq!(
         decompiled["function"],
         json!({"name": "main", "named_by": ["symbol"]}),
@@ -1950,7 +2013,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     );
     assert_eq!(decompiled["complete_text"], true);
     assert!(decompiled.get("next_call").is_none(), "{decompiled}");
-    let cut = text_payload(&server.call(
+    let cut = text_payload(&server.held(
         "decompile",
         json!({"path": "fixture.elf", "name": "main", "max_bytes": 1}),
     ));
@@ -1975,10 +2038,10 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         assert_eq!(arguments["offset"], next, "{page}");
         assert_eq!(arguments["max_bytes"], 1, "{page}");
         assert_eq!(next as usize, continued.lines().count(), "{page}");
-        page = text_payload(&server.call("decompile", arguments.clone()));
+        page = text_payload(&server.held("decompile", arguments.clone()));
     }
     assert_eq!(continued, decompiled["pseudocode"]);
-    let found = text_payload(&server.call(
+    let found = text_payload(&server.held(
         "find_function",
         json!({"path": "fixture.elf", "name": "main"}),
     ));
@@ -2000,7 +2063,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
             .contains("does not accept the argument"),
         "{refused}"
     );
-    let full = text_payload(&server.call(
+    let full = text_payload(&server.held(
         "callers",
         json!({"path": "fixture.elf", "name": "helper", "detail": "full"}),
     ));
@@ -2016,13 +2079,13 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
     );
     assert_eq!(refused["isError"], true, "{refused}");
 
-    let again = server.call(
+    let again = server.held(
         "callers",
         json!({"binary_id": payload["binary_id"], "name": "helper"}),
     );
     let repeated: Value =
         serde_json::from_str(again["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(repeated["callers"], payload["callers"]);
+    assert_eq!(repeated["callers"], payload["callers"], "{repeated}");
 
     let bad = server.call("callers", json!({"name": "helper"}));
     assert_eq!(bad["isError"], true);
@@ -2040,7 +2103,7 @@ fn the_mcp_server_sends_each_result_once_and_lists_the_one_call_tools() {
         &import_root,
         &["--structured-content"],
     );
-    let result = both.call("callers", json!({"path": "fixture.elf", "name": "helper"}));
+    let result = both.held("callers", json!({"path": "fixture.elf", "name": "helper"}));
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(result["structuredContent"], text);
     assert_eq!(text["callers"][0]["name"], "main");
@@ -2504,7 +2567,8 @@ fn stdio_and_http_clients_read_correctly_while_a_background_sweep_runs() {
             let mut largest = 0;
             for round in 0..ROUNDS {
                 for (kind, tool, arguments) in calls(round) {
-                    let (answer, size) = payload(&session.call(tool, arguments));
+                    let (answer, size) =
+                        payload(&held(|| session.call(tool, arguments.clone()), reply_in));
                     check(kind, &answer, round);
                     largest = largest.max(size);
                 }
@@ -2519,7 +2583,7 @@ fn stdio_and_http_clients_read_correctly_while_a_background_sweep_runs() {
             let mut largest = 0;
             for round in 0..ROUNDS {
                 for (kind, tool, arguments) in calls(round + client) {
-                    let result = server.call(tool, arguments);
+                    let result = server.held(tool, arguments);
                     let (answer, size) = payload(&result);
                     check(kind, &answer, round + client);
                     largest = largest.max(size);

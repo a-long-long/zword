@@ -16,8 +16,27 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// A temporary directory removed on drop.
+/// A temporary directory removed on drop. Windows keeps it where the program
+/// still has a file of it open, as the caches of an open store do to the end
+/// of the process. The first one of a process therefore removes those that
+/// earlier test runs left over a day ago.
 pub struct Scratch(pub PathBuf);
+
+/// Whether `name` is the name of a test directory made before `time`, in
+/// nanoseconds since 1970: one of [`Scratch::new`], which ends in the process,
+/// the time and a count, or one of the MCP tests, which ends in the process
+/// and the time.
+pub fn made_before(name: &str, time: u128) -> bool {
+    let mut parts = name.rsplit('-');
+    if name.starts_with("zword-nav-") {
+        parts.next();
+    } else if !name.starts_with("zword-mcp-") {
+        return false;
+    }
+    let number = |part: Option<&str>| part?.parse::<u128>().ok();
+    let made = parts.next().filter(|part| part.len() == 19);
+    number(made).is_some_and(|made| made < time) && number(parts.next()).is_some()
+}
 
 impl Scratch {
     pub fn new(name: &str) -> Self {
@@ -26,13 +45,26 @@ impl Scratch {
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
         #[cfg(not(windows))]
         let base = std::env::temp_dir();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        static OLD: std::sync::Once = std::sync::Once::new();
+        OLD.call_once(|| {
+            const DAY: u128 = 24 * 60 * 60 * 1_000_000_000;
+            for entry in fs::read_dir(&base).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|name| made_before(name, now - DAY))
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        });
         let path = base.join(format!(
-            "zword-nav-{name}-{}-{}-{}",
+            "zword-nav-{name}-{}-{now}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         #[cfg(unix)]

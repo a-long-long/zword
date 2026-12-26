@@ -416,6 +416,8 @@ pub(crate) struct Data {
     /// Executable ranges, ascending and merged.
     code: Vec<(u64, u64)>,
     pub complete: bool,
+    /// Why relative relocations of the image were not read.
+    unread: Option<&'static str>,
 }
 
 impl Data {
@@ -455,6 +457,7 @@ impl Data {
             merged: Vec::new(),
             code: merged,
             complete: true,
+            unread: None,
         };
         let mut read = 0usize;
         for (index, segment) in image.info.segments.iter().enumerate() {
@@ -522,11 +525,13 @@ impl Data {
         match image.info.format.as_str() {
             "elf" => {
                 match image.elf_relative_relocations(MAX_RELOCATIONS) {
-                    Ok((rows, more)) => {
-                        if more {
-                            data.complete = false;
+                    Ok(found) => {
+                        match found.incomplete {
+                            None => {}
+                            Some(crate::elf_relr::LIMIT) => data.complete = false,
+                            Some(reason) => data.unread = Some(reason),
                         }
-                        data.relative = rows.into_iter().collect();
+                        data.relative = found.rows.into_iter().collect();
                     }
                     Err(_) => data.complete = false,
                 }
@@ -784,7 +789,8 @@ impl Data {
 
 /// Slots of a little-endian ELF64 image that a dynamic relocation binds to
 /// a named symbol's address (`R_X86_64_64`, `R_X86_64_GLOB_DAT`,
-/// `R_AARCH64_ABS64`, `R_AARCH64_GLOB_DAT`), from `DT_RELA` and `DT_JMPREL`.
+/// `R_AARCH64_ABS64`, `R_AARCH64_GLOB_DAT`), from `DT_RELA`, `DT_JMPREL` and
+/// Android's older packed table, whose damage the relative relocations report.
 /// The flag is false when a bound cut the read. `None` for an image whose
 /// dynamic table cannot be read; an image without one has no binds.
 #[allow(clippy::type_complexity)]
@@ -826,6 +832,38 @@ fn elf_symbol_relocations(
         return Some((bound, defined, true));
     };
     let mut names: HashMap<u64, Option<(String, u64)>> = HashMap::new();
+    let mut bind = |slot: u64, info: u64, addend: u64| {
+        let symbol = info >> 32;
+        if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
+            return;
+        }
+        let name = names.entry(symbol).or_insert_with(|| {
+            let row = symbols.checked_add(symbol.checked_mul(SYMBOL)?)?;
+            let read = image.read_mapped_bytes(row, SYMBOL as usize).ok()?;
+            let offset = u64::from(u32::from_le_bytes(read.bytes.get(..4)?.try_into().ok()?));
+            let section = u16::from_le_bytes(read.bytes.get(6..8)?.try_into().ok()?);
+            let value = if section == 0 {
+                0
+            } else {
+                word(&read.bytes, 8)?
+            };
+            if offset >= strings_size {
+                return None;
+            }
+            let length = ((strings_size - offset) as usize).min(MAX_NAME);
+            let read = image
+                .read_mapped_bytes(strings.checked_add(offset)?, length)
+                .ok()?;
+            let end = read.bytes.iter().position(|&byte| byte == 0)?;
+            Some((String::from_utf8(read.bytes[..end].to_vec()).ok()?, value))
+        });
+        if let Some((name, value)) = name {
+            bound.insert(slot, name.clone());
+            if *value != 0 {
+                defined.insert(slot, value.wrapping_add(addend));
+            }
+        }
+    };
     let mut complete = true;
     let mut remaining = MAX_RELOCATIONS as u64;
     let tables = [
@@ -858,42 +896,15 @@ fn elf_symbol_relocations(
                 let (Some(slot), Some(info)) = (word(entry, 0), word(entry, 8)) else {
                     continue;
                 };
-                let symbol = info >> 32;
-                if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
-                    continue;
-                }
-                let name = names.entry(symbol).or_insert_with(|| {
-                    let row = symbols.checked_add(symbol.checked_mul(SYMBOL)?)?;
-                    let read = image.read_mapped_bytes(row, SYMBOL as usize).ok()?;
-                    let offset =
-                        u64::from(u32::from_le_bytes(read.bytes.get(..4)?.try_into().ok()?));
-                    let section = u16::from_le_bytes(read.bytes.get(6..8)?.try_into().ok()?);
-                    let value = if section == 0 {
-                        0
-                    } else {
-                        word(&read.bytes, 8)?
-                    };
-                    if offset >= strings_size {
-                        return None;
-                    }
-                    let length = ((strings_size - offset) as usize).min(MAX_NAME);
-                    let read = image
-                        .read_mapped_bytes(strings.checked_add(offset)?, length)
-                        .ok()?;
-                    let end = read.bytes.iter().position(|&byte| byte == 0)?;
-                    Some((String::from_utf8(read.bytes[..end].to_vec()).ok()?, value))
-                });
-                if let Some((name, value)) = name {
-                    bound.insert(slot, name.clone());
-                    if *value != 0 {
-                        let addend = word(entry, 16).unwrap_or(0);
-                        defined.insert(slot, value.wrapping_add(addend));
-                    }
-                }
+                bind(slot, info, word(entry, 16).unwrap_or(0));
             }
             row += batch;
         }
     }
+    let incomplete = image.older_packed_symbols(&dynamic, 1, remaining, &mut |row| {
+        bind(row.offset, row.info, row.addend);
+    });
+    complete &= incomplete.is_none();
     Some((bound, defined, complete))
 }
 
@@ -975,6 +986,11 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     if !data.complete {
         model.reason(format!(
             "data read up to {MAX_DATA_BYTES} bytes or the relocation tables were cut"
+        ));
+    }
+    if let Some(reason) = data.unread {
+        model.reason(format!(
+            "ELF relative relocations are incomplete, so classes can be missing: {reason}"
         ));
     }
     // Import names of data slots (ELF R_*_64 against a symbol, PE IAT).

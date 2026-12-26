@@ -115,10 +115,12 @@ fn an_authenticated_register_jump_beside_a_direct_tail_jump_is_a_tail_call() {
 fn every_register_jump_form_in_tail_position_is_a_tail_call() {
     // The form, its bytes and the target the tail call prints: for an
     // authenticated branch the authentication with its key (`ia`, `ib`),
-    // the pointer and, where the form has one, the modifier register.
+    // the pointer and, where the form has one, the modifier register. X2,
+    // which holds the target, is no argument; X1 in front of it holds what
+    // the function received and is marked.
     let through = |pointer: &str| {
         format!(
-            "return (((uint64_t (*)()){pointer})(x0->field_288, x1, v1) \
+            "return (((uint64_t (*)()){pointer})(x0->field_288, /*?*/ x1) \
              /* arguments inferred */); /* tail call */"
         )
     };
@@ -127,22 +129,26 @@ fn every_register_jump_form_in_tail_position_is_a_tail_call() {
         (
             "braaz x2",
             "5f081fd6",
-            Some("uint64_t v2 = __aarch64_pointer_auth_ia_authenticate__x2(x2=v1);"),
+            Some("uint64_t v1 = __aarch64_pointer_auth_ia_authenticate__x2(x2=x0->field_38);"),
         ),
         (
             "brabz x2",
             "5f0c1fd6",
-            Some("uint64_t v2 = __aarch64_pointer_auth_ib_authenticate__x2(x2=v1);"),
+            Some("uint64_t v1 = __aarch64_pointer_auth_ib_authenticate__x2(x2=x0->field_38);"),
         ),
         (
             "braa x2, x3",
             "43081fd7",
-            Some("uint64_t v2 = __aarch64_pointer_auth_ia_authenticate__x2(x2=v1, x3=x3);"),
+            Some(
+                "uint64_t v1 = __aarch64_pointer_auth_ia_authenticate__x2(x2=x0->field_38, x3=x3);",
+            ),
         ),
         (
             "brab x2, x3",
             "430c1fd7",
-            Some("uint64_t v2 = __aarch64_pointer_auth_ib_authenticate__x2(x2=v1, x3=x3);"),
+            Some(
+                "uint64_t v1 = __aarch64_pointer_auth_ib_authenticate__x2(x2=x0->field_38, x3=x3);",
+            ),
         ),
     ] {
         let graph = callback_or_free(LOAD_CONTEXT, jump);
@@ -157,7 +163,7 @@ fn every_register_jump_form_in_tail_position_is_a_tail_call() {
             // goes through its result.
             Some(target) => {
                 assert!(text.contains(target), "{name}: {text}");
-                assert!(text.contains(&through("v2")), "{name}: {text}");
+                assert!(text.contains(&through("v1")), "{name}: {text}");
             }
             // `br x2` calls through the loaded pointer itself.
             None => assert!(text.contains(&through("v1")), "{name}: {text}"),

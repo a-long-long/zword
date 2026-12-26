@@ -17,6 +17,10 @@ use zword::libsig::format::{
     Arch, Mask, SetHeader, SigSet, Signature, apply_masks, masked_hash, write,
 };
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -73,7 +77,7 @@ fn zword(store: &Path, args: &[&str]) -> Value {
         .args(args)
         .arg("--store")
         .arg(store)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -313,11 +317,19 @@ impl Server {
         }
     }
 
+    /// The JSON answer of a tool call, which is repeated as it is while the
+    /// reply says that its budget ended.
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
-        assert_eq!(result["isError"], false, "{tool}: {result}");
-        let text = result["content"][0]["text"].as_str().unwrap();
-        serde_json::from_str(text).unwrap()
+        let asking = ask_again::Asking::new();
+        loop {
+            let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+            assert_eq!(result["isError"], false, "{tool}: {result}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            let reply = serde_json::from_str(text).unwrap();
+            if asking.again(&reply).is_none() {
+                return reply;
+            }
+        }
     }
 }
 

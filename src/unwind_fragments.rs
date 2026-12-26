@@ -19,6 +19,57 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Byte order and pointer width of the target whose tables are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub big: bool,
+    pub wide: bool,
+}
+
+impl Layout {
+    /// Of x86-64, AArch64 and RISC-V 64 images.
+    pub(crate) const LE64: Self = Self {
+        big: false,
+        wide: true,
+    };
+
+    fn u16(self, raw: &[u8]) -> Option<u16> {
+        let raw = raw.get(..2)?.try_into().ok()?;
+        Some(if self.big {
+            u16::from_be_bytes(raw)
+        } else {
+            u16::from_le_bytes(raw)
+        })
+    }
+
+    pub(crate) fn u32(self, raw: &[u8]) -> Option<u32> {
+        let raw = raw.get(..4)?.try_into().ok()?;
+        Some(if self.big {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        })
+    }
+
+    fn u64(self, raw: &[u8]) -> Option<u64> {
+        let raw = raw.get(..8)?.try_into().ok()?;
+        Some(if self.big {
+            u64::from_be_bytes(raw)
+        } else {
+            u64::from_le_bytes(raw)
+        })
+    }
+
+    /// An address of the target: 32 bits wrap where its pointers have 32.
+    pub(crate) fn address(self, value: u64) -> u64 {
+        if self.wide {
+            value
+        } else {
+            value & 0xffff_ffff
+        }
+    }
+}
+
 /// Bytes read for one CIE or the head of one FDE.
 const ENTRY_BYTES: usize = 256;
 /// DWARF register number of RSP on x86-64.
@@ -58,7 +109,7 @@ pub(crate) fn facts(
         let Some(bytes) = read(fde, ENTRY_BYTES) else {
             continue;
         };
-        let Some(cie_address) = cie_of(&bytes, fde) else {
+        let Some(cie_address) = cie_of(&bytes, fde, Layout::LE64) else {
             continue;
         };
         let cie = cies
@@ -68,7 +119,7 @@ pub(crate) fn facts(
         let Some(cie) = cie else {
             continue;
         };
-        let Some(entry) = parse_fde(&bytes, fde, &cie) else {
+        let Some(entry) = parse_fde(&bytes, fde, &cie, Layout::LE64) else {
             continue;
         };
         if entry.begin != start {
@@ -150,14 +201,149 @@ pub(crate) fn describe_with(
     fde: u64,
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> Option<FdeDescription> {
+    describe_as(cies, start, fde, true, Layout::LE64, read)
+}
+
+/// [`describe`] for an image of any CPU: the range and the language-specific
+/// data area. A part of another function is not made out, since only the
+/// entry frame of x86-64 is known here.
+pub(crate) fn describe_table(
+    start: u64,
+    fde: u64,
+    layout: Layout,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<FdeDescription> {
+    describe_as(&mut CieCache::default(), start, fde, false, layout, read)
+}
+
+/// The largest section [`frame_rows`] reads.
+pub(crate) const MAX_FRAME_BYTES: u64 = 64 << 20;
+
+/// The address a `prel31` field at `at` names (ELF for the ARM Architecture):
+/// 31 bits, signed, from the field itself.
+pub(crate) fn prel31(word: u32, at: u64) -> u64 {
+    let offset = i64::from((word << 1) as i32 >> 1);
+    at.wrapping_add_signed(offset) & 0xffff_ffff
+}
+
+/// Where the records of a frame section end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameEnd {
+    /// At the end of the bytes: they are the whole section. The terminator of
+    /// one object's records can stand before those of the next.
+    Bytes,
+    /// At the first terminator: where the section ends is not known.
+    Terminator,
+}
+
+/// The address a `.eh_frame_hdr` at `address` gives for the frame section, by
+/// its first bytes, whatever its table holds.
+pub(crate) fn frame_pointer(header: &[u8], address: u64, layout: Layout) -> Option<u64> {
+    let &[1, encoding, _, _, ref field @ ..] = header else {
+        return None;
+    };
+    encoded_pointer(field, encoding, address.checked_add(4)?, layout)
+}
+
+/// The rows (function start, FDE address) of the `.eh_frame` records at
+/// `address`, sorted by start: what an index would list, for an image without
+/// one. A record that does not read names no function and is counted. A start
+/// can be listed twice, or be the address a linker gives what it dropped: the
+/// caller knows which addresses are code. `Err` when the records do not
+/// follow one another to the end.
+pub(crate) fn frame_rows(
+    bytes: &[u8],
+    address: u64,
+    layout: Layout,
+    end: FrameEnd,
+    limit: usize,
+) -> Result<(Vec<(u64, u64)>, usize), &'static str> {
+    let mut cies: BTreeMap<u64, Option<Cie>> = BTreeMap::new();
+    let (mut rows, mut unread, mut at) = (Vec::new(), 0, 0_usize);
+    while let Some(raw) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        let Some(length) = layout.u32(raw) else {
+            return Err("the frame section ends inside a record");
+        };
+        if length == 0 {
+            if end == FrameEnd::Terminator {
+                break;
+            }
+            at += 4;
+            continue;
+        }
+        // The 64-bit form, which no linker is known to write: its records are
+        // passed over and counted.
+        let extended = length == u32::MAX;
+        let (head, length) = if extended {
+            let long = raw.get(4..).and_then(|raw| layout.u64(raw));
+            (12, long.ok_or("the frame section ends inside a record")?)
+        } else {
+            (4, u64::from(length))
+        };
+        let next = usize::try_from(length)
+            .ok()
+            .and_then(|length| at.checked_add(head)?.checked_add(length))
+            .filter(|&next| next <= bytes.len())
+            .ok_or("a frame record runs past its section")?;
+        let record = &bytes[at..next];
+        let start = address
+            .checked_add(at as u64)
+            .ok_or("the frame section's address overflows")?;
+        at = next;
+        if !extended && layout.u32(record.get(4..).unwrap_or_default()) == Some(0) {
+            continue; // a CIE
+        }
+        // Records that do not read count too: each can name a CIE of its own.
+        if rows.len() + unread >= limit {
+            return Err("the frame section has more records than the reader reads");
+        }
+        let named = if extended {
+            None
+        } else {
+            cie_of(record, start, layout)
+        };
+        let begin = named.and_then(|cie_address| {
+            let cie = cies
+                .entry(cie_address)
+                .or_insert_with(|| {
+                    let from = usize::try_from(cie_address.checked_sub(address)?).ok()?;
+                    let bytes = bytes.get(from..)?;
+                    parse_cie_of(&bytes[..bytes.len().min(ENTRY_BYTES)], false, layout)
+                })
+                .clone()?;
+            let entry = parse_fde(record, start, &cie, layout)?;
+            Some((entry.begin, entry.range))
+        });
+        match begin {
+            // The linker clears the record of a function it dropped.
+            Some((_, 0)) => {}
+            Some((begin, _)) => rows.push((begin, start)),
+            None => unread += 1,
+        }
+    }
+    rows.sort_unstable();
+    Ok((rows, unread))
+}
+
+fn describe_as(
+    cies: &mut CieCache,
+    start: u64,
+    fde: u64,
+    x86_64_frame: bool,
+    layout: Layout,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<FdeDescription> {
     let bytes = read(fde, ENTRY_BYTES)?;
-    let cie_address = cie_of(&bytes, fde)?;
+    let cie_address = cie_of(&bytes, fde, layout)?;
     let cie = cies
         .0
         .entry(cie_address)
-        .or_insert_with(|| read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie(&bytes)))
+        .or_insert_with(|| {
+            read(cie_address, ENTRY_BYTES)
+                .and_then(|bytes| parse_cie_of(&bytes, x86_64_frame, layout))
+        })
         .clone()?;
-    let entry = parse_fde(&bytes, fde, &cie)?;
+    let entry = parse_fde(&bytes, fde, &cie, layout)?;
     if entry.begin != start || entry.range == 0 {
         return None;
     }
@@ -165,7 +351,7 @@ pub(crate) fn describe_with(
         begin: start,
         end: start.saturating_add(entry.range),
         fde,
-        mid_frame: if cie.known_entry {
+        mid_frame: if x86_64_frame && cie.known_entry {
             bytes.get(entry.instructions).and_then(initial_frame_rule)
         } else {
             None
@@ -180,20 +366,23 @@ pub(crate) fn describe_with(
 /// address) under `encoding`: absolute or PC-relative, of a fixed size.
 /// None for an indirect, text-, data- or function-relative pointer, an
 /// aligned one, and a LEB128 one, which a pointer field here never is.
-fn encoded_pointer(raw: &[u8], encoding: u8, field: u64) -> Option<u64> {
+fn encoded_pointer(raw: &[u8], encoding: u8, field: u64, layout: Layout) -> Option<u64> {
     let value: i64 = match encoding & 0x0f {
-        0x00 | 0x04 | 0x0c => i64::from_le_bytes(raw.get(..8)?.try_into().ok()?),
-        0x02 => i64::from(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)),
-        0x0a => i64::from(i16::from_le_bytes(raw.get(..2)?.try_into().ok()?)),
-        0x03 => i64::from(u32::from_le_bytes(raw.get(..4)?.try_into().ok()?)),
-        0x0b => i64::from(i32::from_le_bytes(raw.get(..4)?.try_into().ok()?)),
+        0x00 if !layout.wide => i64::from(layout.u32(raw)?),
+        0x00 | 0x04 | 0x0c => layout.u64(raw)? as i64,
+        0x02 => i64::from(layout.u16(raw)?),
+        0x0a => i64::from(layout.u16(raw)? as i16),
+        0x03 => i64::from(layout.u32(raw)?),
+        0x0b => i64::from(layout.u32(raw)? as i32),
         _ => return None,
     };
-    match encoding & 0xf0 {
-        0x00 => Some(value as u64),
-        0x10 => field.checked_add_signed(value),
-        _ => None,
-    }
+    let address = match encoding & 0xf0 {
+        0x00 => value as u64,
+        0x10 if !layout.wide => field.wrapping_add_signed(value),
+        0x10 => field.checked_add_signed(value)?,
+        _ => return None,
+    };
+    Some(layout.address(address))
 }
 
 /// The DWARF name of an x86-64 register number of a frame rule.
@@ -234,11 +423,11 @@ impl Cursor<'_> {
         Some(byte)
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    fn u32(&mut self, layout: Layout) -> Option<u32> {
         let end = self.at.checked_add(4)?;
         let raw = self.bytes.get(self.at..end)?;
         self.at = end;
-        Some(u32::from_le_bytes(raw.try_into().ok()?))
+        layout.u32(raw)
     }
 
     /// An unsigned LEB128 integer; none when it is truncated or does not
@@ -270,13 +459,13 @@ impl Cursor<'_> {
 }
 
 /// The address of the CIE an FDE at `address` refers to.
-fn cie_of(bytes: &[u8], address: u64) -> Option<u64> {
+fn cie_of(bytes: &[u8], address: u64, layout: Layout) -> Option<u64> {
     let mut cursor = Cursor { bytes, at: 0 };
-    let length = cursor.u32()?;
+    let length = cursor.u32(layout)?;
     if length == 0 || length == u32::MAX {
         return None;
     }
-    let pointer = cursor.u32()?;
+    let pointer = cursor.u32(layout)?;
     if pointer == 0 {
         return None; // a CIE, not an FDE
     }
@@ -284,19 +473,19 @@ fn cie_of(bytes: &[u8], address: u64) -> Option<u64> {
 }
 
 fn parse_cie(bytes: &[u8]) -> Option<Cie> {
-    parse_cie_of(bytes, true)
+    parse_cie_of(bytes, true, Layout::LE64)
 }
 
 /// A CIE. With `x86_64_frame`, only one whose alignment factors and return
 /// column are those of x86-64 code (what [`facts`] reads); without it, the
-/// CIE of any 64-bit little-endian target, for the fields an FDE's range
+/// CIE of any target, for the fields an FDE's range
 /// and language-specific data pointer need ([`cover`]): AArch64 has code
 /// alignment 4 and return column 30, and its augmentation may name the
 /// B key (`B`) or memory tagging (`G`), neither of which adds data.
-fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
+fn parse_cie_of(bytes: &[u8], x86_64_frame: bool, layout: Layout) -> Option<Cie> {
     let mut cursor = Cursor { bytes, at: 0 };
-    let length = cursor.u32()?;
-    if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
+    let length = cursor.u32(layout)?;
+    if length == 0 || length == u32::MAX || cursor.u32(layout)? != 0 {
         return None;
     }
     let end = 4 + length as usize;
@@ -332,7 +521,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
                 b'L' => lsda_encoding = Some(cursor.u8()?),
                 b'P' => {
                     let encoding = cursor.u8()?;
-                    cursor.skip(pointer_size(encoding)?)?;
+                    cursor.skip(pointer_size(encoding, layout)?)?;
                 }
                 b'S' => {}
                 b'B' | b'G' if !x86_64_frame => {}
@@ -363,9 +552,9 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
 }
 
 /// Bytes of an encoded pointer, by its DW_EH_PE format (low nibble).
-fn pointer_size(encoding: u8) -> Option<usize> {
+fn pointer_size(encoding: u8, layout: Layout) -> Option<usize> {
     match encoding & 0x0f {
-        0x00 => Some(8), // absptr on a 64-bit target
+        0x00 => Some(if layout.wide { 8 } else { 4 }), // absptr
         0x02 | 0x0a => Some(2),
         0x03 | 0x0b => Some(4),
         0x04 | 0x0c => Some(8),
@@ -374,31 +563,34 @@ fn pointer_size(encoding: u8) -> Option<usize> {
 }
 
 /// The FDE at `address`, read under its CIE.
-fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
+fn parse_fde(bytes: &[u8], address: u64, cie: &Cie, layout: Layout) -> Option<Fde> {
     let mut cursor = Cursor { bytes, at: 0 };
-    let length = cursor.u32()? as usize;
-    cursor.u32()?;
+    let length = cursor.u32(layout)? as usize;
+    cursor.u32(layout)?;
     let end = 4 + length;
     let encoding = cie.pointer_encoding;
     let field = address.checked_add(cursor.at as u64)?;
-    let size = pointer_size(encoding)?;
+    let size = pointer_size(encoding, layout)?;
     let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let value: i64 = match encoding & 0x0f {
-        0x03 => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
-        0x0b => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
-        0x00 | 0x04 | 0x0c => i64::from_le_bytes(raw.try_into().ok()?),
+        0x03 => i64::from(layout.u32(raw)?),
+        0x0b => i64::from(layout.u32(raw)? as i32),
+        0x00 if !layout.wide => i64::from(layout.u32(raw)?),
+        0x00 | 0x04 | 0x0c => layout.u64(raw)? as i64,
         _ => return None,
     };
     cursor.skip(size)?;
-    let begin = match encoding & 0x70 {
+    let begin = layout.address(match encoding & 0x70 {
         0x00 => value as u64,
+        0x10 if !layout.wide => field.wrapping_add_signed(value),
         0x10 => field.checked_add_signed(value)?,
         _ => return None,
-    };
+    });
     let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
-    let range = match encoding & 0x0f {
-        0x03 | 0x0b => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
-        _ => u64::from_le_bytes(raw.try_into().ok()?),
+    let range = if size == 4 {
+        u64::from(layout.u32(raw)?)
+    } else {
+        layout.u64(raw)?
     };
     cursor.skip(size)?;
     let mut lsda = false;
@@ -408,12 +600,12 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         if let Some(lsda_encoding) = cie.lsda_encoding
             && lsda_encoding != 0xff
         {
-            let width = pointer_size(lsda_encoding)?;
+            let width = pointer_size(lsda_encoding, layout)?;
             let raw = bytes.get(cursor.at..cursor.at.checked_add(width)?)?;
             lsda = raw.iter().any(|&byte| byte != 0);
             if lsda {
                 let field = address.checked_add(cursor.at as u64)?;
-                lsda_address = encoded_pointer(raw, lsda_encoding, field);
+                lsda_address = encoded_pointer(raw, lsda_encoding, field, layout);
             }
         }
         cursor.at = data_end;
@@ -554,20 +746,26 @@ pub(crate) struct Lsda {
 /// Refuse the bound when the call-site encoding is unknown or missing.
 pub(crate) fn unsigned_pad_base(bytes: &[u8], address: u64) -> Option<u64> {
     let encoding = *bytes.first()?;
-    let size = pointer_size(encoding)?;
+    let layout = Layout::LE64;
+    let size = pointer_size(encoding, layout)?;
     let mut cursor = Cursor {
         bytes,
         at: 1 + size,
     };
     let type_encoding = cursor.u8()?;
     if type_encoding != 0xff {
-        pointer_size(type_encoding)?;
+        pointer_size(type_encoding, layout)?;
         cursor.uleb()?;
     }
     if !matches!(cursor.u8()?, 0x01..=0x04) {
         return None;
     }
-    encoded_pointer(bytes.get(1..1 + size)?, encoding, address.checked_add(1)?)
+    encoded_pointer(
+        bytes.get(1..1 + size)?,
+        encoding,
+        address.checked_add(1)?,
+        layout,
+    )
 }
 
 /// Read the exception table at `address`, whose function is the FDE's range
@@ -591,6 +789,7 @@ pub(crate) fn parse_lsda(
     bytes: &[u8],
     address: u64,
     region: std::ops::Range<u64>,
+    layout: Layout,
     steps: &mut usize,
 ) -> Result<Lsda, &'static str> {
     let region_start = region.start;
@@ -600,15 +799,15 @@ pub(crate) fn parse_lsda(
     let landing_pad_base = if start_encoding == OMIT {
         region_start
     } else {
-        let size = pointer_size(start_encoding).ok_or("unsupported LPStart encoding")?;
+        let size = pointer_size(start_encoding, layout).ok_or("unsupported LPStart encoding")?;
         let field = address
             .checked_add(cursor.at as u64)
             .ok_or("the exception table's address overflows")?;
         let raw = bytes
             .get(cursor.at..cursor.at + size)
             .ok_or("the exception table is truncated")?;
-        let base =
-            encoded_pointer(raw, start_encoding, field).ok_or("unsupported LPStart encoding")?;
+        let base = encoded_pointer(raw, start_encoding, field, layout)
+            .ok_or("unsupported LPStart encoding")?;
         cursor.at += size;
         base
     };
@@ -616,7 +815,7 @@ pub(crate) fn parse_lsda(
     let type_base = if type_encoding == OMIT {
         None
     } else {
-        pointer_size(type_encoding).ok_or("unsupported type table encoding")?;
+        pointer_size(type_encoding, layout).ok_or("unsupported type table encoding")?;
         let offset = cursor
             .uleb()
             .ok_or("the exception table's type table offset does not read")?;
@@ -647,17 +846,17 @@ pub(crate) fn parse_lsda(
             0x02 => {
                 let raw = cursor.bytes.get(cursor.at..cursor.at + 2)?;
                 cursor.at += 2;
-                Some(u64::from(u16::from_le_bytes(raw.try_into().ok()?)))
+                layout.u16(raw).map(u64::from)
             }
-            0x03 => cursor.u32().map(u64::from),
+            0x03 => cursor.u32(layout).map(u64::from),
             0x0b => {
-                let raw = cursor.u32()?;
+                let raw = cursor.u32(layout)?;
                 u64::try_from(raw as i32).ok()
             }
             _ => {
                 let raw = cursor.bytes.get(cursor.at..cursor.at + 8)?;
                 cursor.at += 8;
-                Some(u64::from_le_bytes(raw.try_into().ok()?))
+                layout.u64(raw)
             }
         }
     };
@@ -710,6 +909,7 @@ pub(crate) fn parse_lsda(
                 action - 1,
                 type_base,
                 type_encoding,
+                layout,
                 steps,
             )?
         };
@@ -736,6 +936,7 @@ fn read_actions(
     offset: u64,
     type_base: Option<usize>,
     type_encoding: u8,
+    layout: Layout,
     steps: &mut usize,
 ) -> Result<LsdaActions, &'static str> {
     let mut found = LsdaActions::default();
@@ -763,7 +964,8 @@ fn read_actions(
                 // The type table entry `filter` (counted from one) below its
                 // base: zero for `catch (...)`.
                 let base = type_base.ok_or("a catch clause without a type table")?;
-                let size = pointer_size(type_encoding).ok_or("unsupported type table encoding")?;
+                let size =
+                    pointer_size(type_encoding, layout).ok_or("unsupported type table encoding")?;
                 let entry = usize::try_from(filter)
                     .ok()
                     .and_then(|filter| filter.checked_mul(size))
@@ -831,6 +1033,12 @@ impl UnwindCover {
             .is_none_or(|index| self.handler_ends[index] <= address)
     }
 
+    /// Whether a row starts at `address`.
+    pub(crate) fn starts_at(&self, address: u64) -> bool {
+        self.row_at(address)
+            .is_some_and(|index| self.rows[index].0 == address)
+    }
+
     /// The range `[start, end)` of the row that covers `address`, when the
     /// row was read and no other row overlaps it there.
     pub(crate) fn range(&self, address: u64) -> Option<(u64, u64)> {
@@ -888,24 +1096,26 @@ pub(crate) fn pe_cover(rows: &[(u64, u64, Option<u8>)]) -> PeHandlerCover {
 }
 
 /// The cover of `rows` (function start, FDE address) of an unwind index,
-/// for x86-64 and AArch64 alike. `read(address, limit)` returns up to
-/// `limit` mapped bytes at a virtual address.
+/// for every machine alike. `read(address, limit)` returns up to `limit`
+/// mapped bytes at a virtual address.
 pub(crate) fn cover(
     rows: &[(u64, u64)],
+    layout: Layout,
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> UnwindCover {
     let mut cies: BTreeMap<u64, Option<Cie>> = BTreeMap::new();
     let mut found = UnwindCover::default();
     for (index, &(start, fde)) in rows.iter().enumerate() {
         let entry = read(fde, ENTRY_BYTES).and_then(|bytes| {
-            let cie_address = cie_of(&bytes, fde)?;
+            let cie_address = cie_of(&bytes, fde, layout)?;
             let cie = cies
                 .entry(cie_address)
                 .or_insert_with(|| {
-                    read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie_of(&bytes, false))
+                    read(cie_address, ENTRY_BYTES)
+                        .and_then(|bytes| parse_cie_of(&bytes, false, layout))
                 })
                 .clone()?;
-            parse_fde(&bytes, fde, &cie)
+            parse_fde(&bytes, fde, &cie, layout)
         });
         let row = match entry {
             Some(entry) if entry.begin == start && entry.range > 0 => {
@@ -931,9 +1141,141 @@ pub(crate) fn cover(
     found
 }
 
+/// The cover of `rows` (function start, address of its row) of a 32-bit ARM
+/// exception index (`.ARM.exidx`, Exception Handling ABI for the ARM
+/// Architecture, "Index table entries"), sorted by start. A row covers the
+/// code up to the start of the next one. It names a handler only through an
+/// entry of the exception-handling table (`.ARM.extab`):
+///
+/// - `EXIDX_CANTUNWIND` (1) in its second word says that nothing is raised
+///   through the function, so nothing in it handles anything;
+/// - the unwinding instructions in the row itself (bit 31 set, the short form
+///   of personality routine 0) have no room for a descriptor;
+/// - an entry of the compact model (personality routines 0 to 2) lists its
+///   descriptors behind the unwinding instructions, and a word of zero ends
+///   the list: one that is empty names none;
+/// - an entry with a personality routine of its own (C++, Rust) may.
+///
+/// `word` reads four mapped bytes. A row that could not be read, or is none
+/// of these, may hold a handler.
+pub(crate) fn arm_cover(rows: &[(u64, u64)], word: impl Fn(u64) -> Option<u32>) -> UnwindCover {
+    let plain = |row: u64| {
+        let second = word(row.checked_add(4)?)?;
+        if second == 1 {
+            return Some(true);
+        }
+        if second >> 31 != 0 {
+            return Some(second >> 24 == 0x80);
+        }
+        let entry = prel31(second, row + 4);
+        let head = word(entry)?;
+        let more = match head >> 24 {
+            0x80 => 0,
+            0x81 | 0x82 => u64::from(head >> 16 & 0xff),
+            _ => return Some(false),
+        };
+        Some(word(entry.checked_add(4 * (1 + more))?)? == 0)
+    };
+    let mut found = UnwindCover::default();
+    let mut greatest = 0;
+    for (index, &(start, row)) in rows.iter().enumerate() {
+        let end = rows.get(index + 1).map_or(u64::MAX, |next| next.0);
+        let handler = plain(row) != Some(true);
+        if handler {
+            greatest = greatest.max(end);
+        }
+        found.rows.push((start, end, handler));
+        found.handler_ends.push(greatest);
+    }
+    found
+}
+
+#[cfg(test)]
+mod arm_cover_tests {
+    use super::{UnwindCover, arm_cover, prel31};
+    use std::collections::BTreeMap;
+
+    /// Rows at 0x9000 for functions at 0x1000, 0x1100, ..., each with its
+    /// second word, and the words of the table entries they name.
+    fn read(seconds: &[u32], entries: &[(u64, &[u32])]) -> UnwindCover {
+        let mut memory: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut rows = Vec::new();
+        for (index, &second) in seconds.iter().enumerate() {
+            let row = 0x9000 + 8 * index as u64;
+            rows.push((0x1000 + 0x100 * index as u64, row));
+            memory.insert(row + 4, second);
+        }
+        for (at, words) in entries {
+            for (index, &word) in words.iter().enumerate() {
+                memory.insert(at + 4 * index as u64, word);
+            }
+        }
+        arm_cover(&rows, |at| memory.get(&at).copied())
+    }
+
+    /// The second word of row `index` that names the entry at `at`.
+    fn entry(index: u32, at: u32) -> u32 {
+        at.wrapping_sub(0x9004 + 8 * index) & 0x7fff_ffff
+    }
+
+    #[test]
+    fn a_row_names_a_handler_only_through_a_table_entry() {
+        let seconds = [
+            // No unwinding, and the short form in the row.
+            1,
+            0x80b0_b0b0,
+            // The short form of a personality routine that has none.
+            0x81b0_b0b0,
+            // Entries of the compact model without a descriptor and with.
+            entry(3, 0x8000),
+            entry(4, 0x8010),
+            entry(5, 0x8020),
+            entry(6, 0x8030),
+            // A personality routine of the program's own.
+            entry(7, 0x8040),
+            // An entry that is not mapped, and one that ends too early.
+            entry(8, 0x7000),
+            entry(9, 0x8050),
+            1,
+        ];
+        let entries: [(u64, &[u32]); 6] = [
+            (0x8000, &[0x80b0_b0b0, 0]),
+            (0x8010, &[0x8102_b0b0, 0xb0b0_b0b0, 0xb0b0_b0b0, 0]),
+            (0x8020, &[0x80b0_b0b0, 0x0004_0000]),
+            (0x8030, &[0x8101_b0b0, 0, 0x0004_0000]),
+            (0x8040, &[0x7fff_f000, 0]),
+            (0x8050, &[0x8201_b0b0, 0xb0b0_b0b0]),
+        ];
+        let cover = read(&seconds, &entries);
+        let handlers = [2_u64, 5, 6, 7, 8, 9];
+        for index in 0..seconds.len() as u64 {
+            for address in [0x1000 + 0x100 * index, 0x10fe + 0x100 * index] {
+                assert_eq!(
+                    cover.handler_free(address),
+                    !handlers.contains(&index),
+                    "0x{address:x}"
+                );
+            }
+        }
+        // Nothing before the first row, and the last one has no end.
+        assert!(cover.handler_free(0xffe));
+        assert_eq!(cover.range(0x1000), Some((0x1000, 0x1100)));
+        assert_eq!(cover.range(0x1a00), Some((0x1a00, u64::MAX)));
+        assert!(cover.starts_at(0x1100) && !cover.starts_at(0x1102) && !cover.starts_at(0xffe));
+    }
+
+    #[test]
+    fn a_prel31_field_counts_from_itself() {
+        assert_eq!(prel31(0x7fff_f000, 0x9000), 0x8000);
+        assert_eq!(prel31(0x10, 0x9000), 0x9010);
+        // Past the end of the address space it wraps.
+        assert_eq!(prel31(0x7fff_0000, 0x9000), 0xffff_9000);
+    }
+}
+
 #[cfg(test)]
 mod leb_tests {
-    use super::Cursor;
+    use super::{Cursor, Layout};
 
     #[test]
     fn a_uleb_that_does_not_fit_64_bits_is_refused() {
@@ -1000,7 +1342,7 @@ mod leb_tests {
                 bytes: &[0; 8],
                 at: usize::MAX - 1
             }
-            .u32(),
+            .u32(Layout::LE64),
             None
         );
         assert_eq!(
@@ -1011,7 +1353,10 @@ mod leb_tests {
             .skip(usize::MAX),
             None
         );
-        assert_eq!(super::cie_of(&[8, 0, 0, 0, 1, 0, 0, 0], u64::MAX - 1), None);
+        assert_eq!(
+            super::cie_of(&[8, 0, 0, 0, 1, 0, 0, 0], u64::MAX - 1, Layout::LE64),
+            None
+        );
     }
 }
 
@@ -1025,7 +1370,7 @@ mod tests {
         region: std::ops::Range<u64>,
     ) -> Result<Lsda, &'static str> {
         let mut steps = usize::MAX;
-        super::parse_lsda(bytes, address, region, &mut steps)
+        super::parse_lsda(bytes, address, region, Layout::LE64, &mut steps)
     }
 
     #[test]
@@ -1038,11 +1383,11 @@ mod tests {
     fn the_lsda_budget_charges_rows_and_action_records_even_on_failure() {
         let table = [0xff, 0xff, 1, 4, 0, 1, 1, 1, 0, 1, 0, 0];
         let mut steps = 5;
-        let parsed = super::parse_lsda(&table, 0x9000, 0..1, &mut steps).unwrap();
+        let parsed = super::parse_lsda(&table, 0x9000, 0..1, Layout::LE64, &mut steps).unwrap();
         assert_eq!(parsed.rows.len(), 1);
         assert_eq!(steps, 2);
         assert_eq!(
-            super::parse_lsda(&table, 0x9000, 0..1, &mut steps),
+            super::parse_lsda(&table, 0x9000, 0..1, Layout::LE64, &mut steps),
             Err(LSDA_WORK_LIMIT)
         );
         assert_eq!(steps, 0);
@@ -1074,6 +1419,70 @@ mod tests {
         let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
         bytes.extend(body);
         bytes
+    }
+
+    /// The records of a section without an index: several terminators, a
+    /// record of a dropped function, the end without a terminator, and every
+    /// cut of it.
+    #[test]
+    fn the_records_of_a_frame_section_are_read_one_after_the_other() {
+        const AT: u64 = 0x1000;
+        let mut bytes = cie();
+        let end = |bytes: &Vec<u8>| AT + bytes.len() as u64;
+        let first = end(&bytes);
+        bytes.extend(fde(first, AT, 0x4400, 0x20, &[]));
+        bytes.extend([0; 8]);
+        let second = end(&bytes);
+        bytes.extend(fde(second, AT, 0x4000, 0x22, &[]));
+        let empty = end(&bytes);
+        bytes.extend(fde(empty, AT, 0x4800, 0, &[]));
+        let read = |bytes: &[u8], end, limit| frame_rows(bytes, AT, Layout::LE64, end, limit);
+        let both = vec![(0x4000, second), (0x4400, first)];
+        assert_eq!(read(&bytes, FrameEnd::Bytes, 9), Ok((both, 0)));
+        // Where the section ends is not known: the first terminator is it.
+        let one = Ok((vec![(0x4400, first)], 0));
+        assert_eq!(read(&bytes, FrameEnd::Terminator, 9), one);
+        assert!(read(&bytes, FrameEnd::Bytes, 1).is_err());
+        for cut in 0..bytes.len() {
+            // No cut makes up a row.
+            if let Ok((rows, _)) = read(&bytes[..cut], FrameEnd::Bytes, 9) {
+                assert!(rows.iter().all(|row| [0x4000, 0x4400].contains(&row.0)));
+            }
+        }
+        // A record that names no CIE is counted, and counts for the limit.
+        let mut unread = bytes.clone();
+        unread[(second - AT) as usize + 4] ^= 0x40;
+        assert_eq!(
+            read(&unread, FrameEnd::Bytes, 9),
+            Ok((vec![(0x4400, first)], 1))
+        );
+        assert!(read(&unread, FrameEnd::Bytes, 1).is_err());
+        // A record of the 64-bit form is counted, and the ones behind it read.
+        let mut long = u32::MAX.to_le_bytes().to_vec();
+        long.extend(8_u64.to_le_bytes());
+        long.extend([0; 8]);
+        long.extend(cie());
+        let behind = AT + long.len() as u64;
+        long.extend(fde(behind, AT + 20, 0x4000, 0x22, &[]));
+        assert_eq!(
+            read(&long, FrameEnd::Bytes, 9),
+            Ok((vec![(0x4000, behind)], 1))
+        );
+        // A length past the end, in both forms.
+        long[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read(&long, FrameEnd::Bytes, 9).is_err());
+        unread[..4].copy_from_slice(&0x7fff_ffff_u32.to_le_bytes());
+        assert!(read(&unread, FrameEnd::Bytes, 9).is_err());
+    }
+
+    /// `prel31` fields are signed and from their own address.
+    #[test]
+    fn a_prel31_field_counts_from_its_own_address() {
+        assert_eq!(prel31(0x10, 0x8000), 0x8010);
+        assert_eq!(prel31(0x7fff_fff0, 0x8000), 0x7ff0);
+        // The top bit belongs to the caller.
+        assert_eq!(prel31(0xffff_fff0, 0x8000), 0x7ff0);
+        assert_eq!(prel31(0x7fff_0000, 0x8000), 0xffff_8000);
     }
 
     #[test]
@@ -1217,7 +1626,7 @@ mod tests {
     fn the_cover_tells_addresses_a_handler_may_cover_from_the_rest() {
         // AArch64: code alignment 4, return column 30. `facts` reads no
         // such CIE; the cover does.
-        for (code_align, return_column) in [(1, 16), (4, 30)] {
+        for (code_align, return_column, word) in [(1, 16, 8), (4, 30, 8), (1, 8, 4)] {
             let plain = fde(0x1100, 0x1000, 0x4000, 0x20, &[]);
             let handled = fde_with_lsda(0x1200, 0x1080, 0x5000, 0x40, 0x1234);
             let unhandled = fde_with_lsda(0x1300, 0x1080, 0x6000, 0x10, 0);
@@ -1246,6 +1655,10 @@ mod tests {
                     (0x7000, 0x1400),
                     (0x8000, 0x1100),
                 ],
+                Layout {
+                    big: false,
+                    wide: word == 8,
+                },
                 read,
             );
             // No row below 0x4000; a row without an LSDA; the gap after it.
@@ -1268,9 +1681,100 @@ mod tests {
             assert_eq!(found.range(0x3000), None);
         }
         // Without rows nothing is covered.
-        let empty = cover(&[], |_, _| None);
+        let empty = cover(&[], Layout::LE64, |_, _| None);
         assert!(empty.handler_free(0x1000));
         assert_eq!(empty.range(0x1000), None);
+    }
+
+    /// i386 C++ code that is not position independent names its personality
+    /// routine and its LSDA by absolute pointers of four bytes. Read as
+    /// eight, the row would be one that cannot be read, or the LSDA pointer
+    /// would take in the bytes behind it.
+    #[test]
+    fn absolute_pointers_of_a_32_bit_target_have_four_bytes() {
+        let entry = |id: u32, body: &[u8]| {
+            let mut bytes = (body.len() as u32 + 4).to_le_bytes().to_vec();
+            bytes.extend(id.to_le_bytes());
+            bytes.extend(body);
+            bytes
+        };
+        // "zPLR", factors 1 and -4, column 8, seven bytes of data: the
+        // personality (absolute), the encodings of the LSDA (absolute) and
+        // of the FDE's pointers.
+        let cie = |pointers: u8| {
+            let mut body = b"\x01zPLR\0\x01\x7c\x08\x07\x00".to_vec();
+            body.extend([0x10, 0x90, 0x04, 0x08, 0x00, pointers]);
+            entry(0, &body)
+        };
+        let fde = |at: u32, cie: u32, begin: u32, lsda: u32| {
+            let mut body = begin.to_le_bytes().to_vec();
+            body.extend(0x40_u32.to_le_bytes());
+            body.push(4);
+            body.extend(lsda.to_le_bytes());
+            // DW_CFA_advance_loc, as the first instruction.
+            body.push(0x41);
+            entry(at + 4 - cie, &body)
+        };
+        let relative = 0x0804_9080_u32.wrapping_sub(0x1300 + 8);
+        let read = |address: u64, _limit: usize| match address {
+            0x1000 => Some(cie(0x00)),
+            0x1080 => Some(cie(0x1b)),
+            0x1100 => Some(fde(0x1100, 0x1000, 0x0804_9000, 0x0805_0000)),
+            0x1200 => Some(fde(0x1200, 0x1000, 0x0804_9040, 0)),
+            0x1300 => Some(fde(0x1300, 0x1080, relative, 0)),
+            _ => None,
+        };
+        let rows = [
+            (0x0804_9000, 0x1100),
+            (0x0804_9040, 0x1200),
+            (0x0804_9080, 0x1300),
+        ];
+        let narrow = Layout {
+            big: false,
+            wide: false,
+        };
+        let found = cover(&rows, narrow, read);
+        for (start, _) in rows {
+            assert_eq!(found.range(start + 1), Some((start, start + 0x40)));
+            assert_eq!(found.handler_free(start), start != 0x0804_9000);
+        }
+    }
+
+    /// The rows of 64-bit big-endian PowerPC: `zR`, code alignment 4, return
+    /// column 65, pointers of four bytes relative to their own address.
+    #[test]
+    fn a_big_endian_target_is_read_alike() {
+        let word = |value: u32| value.to_be_bytes();
+        let entry =
+            |id: u32, body: &[u8]| [&word(body.len() as u32 + 4)[..], &word(id), body].concat();
+        let cie = entry(0, b"\x01zR\0\x04\x78\x41\x01\x1b\x0c\x01\x00");
+        let fde = |at: u32, begin: u32, size: u32| {
+            let distance = begin.wrapping_sub(at + 8);
+            entry(
+                at + 4 - 0x1000,
+                &[&word(distance)[..], &word(size), &[0; 4]].concat(),
+            )
+        };
+        let target = Layout {
+            big: true,
+            wide: true,
+        };
+        let read = |address: u64, _limit: usize| match address {
+            0x1000 => Some(cie.clone()),
+            0x1100 => Some(fde(0x1100, 0x4000, 0x120)),
+            0x1200 => Some(fde(0x1200, 0x0800, 0x40)),
+            _ => None,
+        };
+        let rows = [(0x800, 0x1200), (0x4000, 0x1100)];
+        let found = cover(&rows, target, read);
+        assert_eq!(found.range(0x411f), Some((0x4000, 0x4120)));
+        assert_eq!(found.range(0x800), Some((0x800, 0x840)));
+        assert!(found.handler_free(0x800) && found.handler_free(0x4000));
+        // Read in the other order the rows are not known, and may be covered.
+        let other = cover(&rows, Layout::LE64, read);
+        assert!(!other.handler_free(0x800) && !other.handler_free(0x4000));
+        assert_eq!(target.u16(&[0x12, 0x34]), Some(0x1234));
+        assert_eq!(target.u32(&[0; 3]), None);
     }
 
     /// `describe` decodes the FDE's LSDA pointer (PC-relative here) and
@@ -1430,7 +1934,7 @@ mod tests {
         other[12] = 4;
         other[14] = 30;
         assert!(parse_cie(&other).is_none());
-        assert!(parse_cie_of(&other, false).is_some());
+        assert!(parse_cie_of(&other, false, Layout::LE64).is_some());
         assert!(parse_cie(&cie()).is_some());
     }
 }

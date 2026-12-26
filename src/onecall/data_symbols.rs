@@ -49,6 +49,10 @@ pub(super) const DATA_REASON: &str = "kind data names an address that no table o
 pub(super) const DATA_IN_CODE_REASON: &str = "kind data names an address in executable memory \
     that no table or discovery marks as a function start (a label or embedded data). If you know \
     it starts code, pass it to decompile with assume_entry true.";
+const IMPORTED_DATA_REASON: &str = "kind data names an imported variable. It is not code; do not \
+    call it. Its contents are not known before the module is loaded.";
+/// `pointee.kind` of an imported variable that zword gave an address.
+pub(super) const IMPORTED: &str = "imported_variable";
 const NO_START_REASON: &str = "No indexed function starts at this address.";
 
 /// Which parts of a data answer are read from the file, and which are
@@ -198,7 +202,7 @@ impl<'r, 'a> Reader<'r, 'a> {
                 self.little = mach.endian.little;
                 self.width = if mach.is_64 { 8 } else { 4 };
             }
-            Details::Pe => {}
+            Details::Pe | Details::Gba => {}
         }
         if self.sections.is_empty() {
             self.sections = layout
@@ -265,11 +269,19 @@ impl<'r, 'a> Reader<'r, 'a> {
                 false,
                 Some(if self.in_code(address) {
                     DATA_IN_CODE_REASON
+                } else if self.imported(address).is_some() {
+                    IMPORTED_DATA_REASON
                 } else {
                     DATA_REASON
                 }),
             ),
         }
+    }
+
+    /// The imported variable that `address` is of, its address and the offset
+    /// from it (`Image::imported_variable`).
+    fn imported(&self, address: u64) -> Option<(&str, u64, i64)> {
+        self.image.as_ref()?.imported_variable(address)
     }
 
     /// Whether `address` is in executable memory that holds instructions.
@@ -449,13 +461,16 @@ impl<'r, 'a> Reader<'r, 'a> {
         }
         if image.info.format == "elf" {
             let (relative, complete) = self.relative.get_or_init(|| {
-                // Only RELA tables of little-endian ELF64 x86-64 and AArch64
-                // images are read.
+                // Only the RELA and RELR tables of little-endian ELF64
+                // x86-64 and AArch64 images are read.
                 let readable = self.little
                     && self.width == 8
                     && matches!(image.info.architecture.as_str(), "x86_64" | "aarch64");
                 match image.elf_relative_relocations(MAX_ELF_RELATIVE) {
-                    Ok((rows, more)) => (rows.into_iter().collect(), readable && !more),
+                    Ok(found) => (
+                        found.rows.into_iter().collect(),
+                        readable && found.incomplete.is_none(),
+                    ),
                     Err(_) => (HashMap::new(), false),
                 }
             });
@@ -470,6 +485,8 @@ impl<'r, 'a> Reader<'r, 'a> {
                 read.target = Some(addend);
                 read.via = "elf_relative_relocation";
                 read.written_pointer = true;
+                // This slot's relocation was read.
+                read.caveat = None;
                 return Ok(read);
             }
         }
@@ -511,10 +528,15 @@ impl<'r, 'a> Reader<'r, 'a> {
 
     fn hex_bytes(&self, address: u64, limit: usize) -> Option<Value> {
         let read = self.bytes(address, limit.min(MAX_SHOWN_BYTES))?;
-        Some(json!({
+        let mut row = json!({
             "hex": read.bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
             "file_offset": read.file_offset,
-        }))
+        });
+        let image = self.image.as_ref();
+        if let Some(base) = image.and_then(|image| image.file_offset_base()) {
+            row["file_offset_base"] = json!(base);
+        }
+        Some(row)
     }
 
     /// What the bytes at `address` hold. `size` is the symbol's size when
@@ -526,6 +548,14 @@ impl<'r, 'a> Reader<'r, 'a> {
         let place = self.place(address);
         if !place.mapped {
             return json!({"kind": "unknown", "reason": "No segment maps the address."});
+        }
+        if let Some((name, _, offset)) = self.imported(address) {
+            return json!({
+                "kind": IMPORTED,
+                "to": {"name": name, "offset": offset},
+                "basis": "An imported variable: its contents are not known before the module is \
+                          loaded. The address is one zword gave it.",
+            });
         }
         if !place.file_backed {
             return json!({
@@ -899,6 +929,9 @@ impl<'r, 'a> Reader<'r, 'a> {
         {
             return (Some(size), "declared_type");
         }
+        if self.imported(name.address).is_some() {
+            return (None, "not_known");
+        }
         let start = name.address;
         let next_data = start.checked_add(1).and_then(|after| {
             self.data_names()
@@ -927,17 +960,25 @@ impl<'r, 'a> Reader<'r, 'a> {
 
     /// The data symbol that holds `address`, for `function_at`.
     pub(super) fn data_symbol_at(&self, address: u64) -> Option<Value> {
-        let (&start, &ordinal) = self.data_names().range(..=address).next_back()?;
+        let imported = self.imported(address);
+        let (start, ordinal) = match imported {
+            Some((_, start, _)) => (start, *self.data_names().get(&start)?),
+            None => {
+                let (&start, &ordinal) = self.data_names().range(..=address).next_back()?;
+                (start, ordinal)
+            }
+        };
         let name = self.index.name(ordinal);
         let (size, basis) = self.extent(&name);
-        if start != address && size.is_none_or(|size| address - start >= size) {
+        if imported.is_none() && start != address && size.is_none_or(|size| address - start >= size)
+        {
             return None;
         }
         let mut row = name_json(self.index, &name);
         self.annotate_row(&mut row, NameKind::Data, start);
         row["size"] = json!(size);
         row["extent"] = json!(basis);
-        row["offset_in_symbol"] = json!(address - start);
+        row["offset_in_symbol"] = json!(address as i64 - start as i64);
         Some(row)
     }
 }
@@ -1028,7 +1069,10 @@ pub fn resolve_data(session: &Session<'_>, subject: &Subject) -> Result<Value> {
     let index = stage!(session.functions(0, 1));
     let reader = Reader::new(session, &index);
     let (address, name) = match subject {
-        Subject::Address(address) => (*address, reader.name_at(*address)),
+        Subject::Address(address) => {
+            let of = reader.imported(*address).map_or(*address, |place| place.1);
+            (*address, reader.name_at(of))
+        }
         Subject::Name(text) => {
             validate_query(text)?;
             match lookup(&reader, &index, text) {
@@ -1081,6 +1125,9 @@ pub fn resolve_data(session: &Session<'_>, subject: &Subject) -> Result<Value> {
                 if basis != "next_name" {
                     size = extent;
                 }
+            }
+            if name.address != address {
+                symbol["offset"] = json!(address as i64 - name.address as i64);
             }
             result["symbol"] = symbol;
         }
@@ -1186,6 +1233,31 @@ mod tests {
         bytes
     }
 
+    /// Nothing says what an imported variable of a Vita module holds, at its
+    /// address or at that of a field.
+    #[test]
+    fn an_imported_variable_of_a_vita_module_has_no_known_contents() {
+        let module = include_bytes!("../../tests/fixtures/vita/module.velf");
+        with_session("data-symbols-vita", module, |session| {
+            let subject = Subject::Name("SceLibKernel_0x0BADF00D".into());
+            let named = resolve_data(session, &subject).unwrap();
+            assert_eq!(named["pointee"]["kind"], "imported_variable", "{named}");
+            assert_eq!(named["symbol"]["size"], Value::Null, "{named}");
+            assert!(named.get("bytes").is_none(), "{named}");
+            let address = named["address"].as_str().unwrap();
+            let address = u64::from_str_radix(&address[2..], 16).unwrap();
+            for offset in [4_i64, 0] {
+                let subject = Subject::Address(address.wrapping_add_signed(offset));
+                let at = resolve_data(session, &subject).unwrap();
+                assert_eq!(at["symbol"]["name"], "SceLibKernel_0x0BADF00D", "{at}");
+                assert_eq!(at["pointee"]["to"]["offset"], offset, "{at}");
+                assert_eq!(at["symbol"]["offset"].as_i64().unwrap_or(0), offset, "{at}");
+                assert!(!at.to_string().contains("zeros"), "{at}");
+            }
+            Value::Null
+        });
+    }
+
     #[test]
     fn elf_data_symbols_are_matches_of_kind_data_with_their_contents() {
         with_session("data-symbols-elf", &elf_with_pointers(), |session| {
@@ -1245,6 +1317,33 @@ mod tests {
             );
             Value::Null
         });
+    }
+
+    /// A slot of a packed relative relocation table is a pointer the loader
+    /// writes, as one of `DT_RELA` is; a table that cannot be read whole
+    /// leaves the caveat.
+    #[test]
+    fn elf_resolve_data_reads_packed_relative_relocations() {
+        use crate::elf_relr::tests::{CODE, DATA, Elf};
+
+        let packed = Elf::packed(&[DATA]).word(DATA, CODE).bytes();
+        let plain = Elf::unpacked(&[(DATA, CODE)]).word(DATA, CODE).bytes();
+        let damaged = Elf::packed(&[DATA + 8, DATA + 8]).word(DATA, CODE).bytes();
+        let answer = |name: &str, bytes: &[u8]| {
+            with_session(name, bytes, |session| {
+                resolve_data(session, &Subject::Address(DATA)).unwrap()["pointee"].clone()
+            })
+        };
+        let packed = answer("data-symbols-relr", &packed);
+        assert_eq!(packed["via"], "elf_relative_relocation", "{packed}");
+        assert_eq!(packed["value"], format!("0x{CODE:x}"), "{packed}");
+        assert_eq!(packed, answer("data-symbols-rela", &plain));
+        let damaged = answer("data-symbols-relr-damaged", &damaged);
+        assert_ne!(damaged["via"], "elf_relative_relocation", "{damaged}");
+        assert!(
+            damaged.to_string().contains("were not all read"),
+            "{damaged}"
+        );
     }
 
     #[test]

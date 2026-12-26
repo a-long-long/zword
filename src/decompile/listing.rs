@@ -321,6 +321,9 @@ impl Listing<'_> {
                             .unwrap_or(text.len());
                         text[..end].to_ascii_lowercase()
                     }
+                    Some(IntrinsicDef::Fence { fence }) => {
+                        fence.intrinsic().trim_start_matches('_').to_owned()
+                    }
                     None => "invalid".to_owned(),
                 };
                 format!(
@@ -529,12 +532,101 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::SecondResultInRdx => {
             "a value is left in rdx at the return; it may be the second half of the result"
         }
+        IssueKind::SecondResultInEdx => {
+            "a value is left in edx at the return; it may be the second half of the result"
+        }
+        IssueKind::SecondResultInV1 => {
+            "a value is left in v1 at the return; it may be the second half of a 64-bit result"
+        }
+        IssueKind::SecondResultInR4 => {
+            "a value is left in r4 at the return; it may be the low half of a 64-bit result"
+        }
+        IssueKind::SecondResultInArmR1 => {
+            "a value is left in r1 at the return; it may be the high half of a 64-bit result"
+        }
+        IssueKind::ResultAddressNotShown => {
+            "x8 holds the address of a stack object that the call may write, and the text does not show it"
+        }
+        IssueKind::CalleeInputUnknown => {
+            "a register that the function called reads holds what an earlier call or instruction left there, which is not known"
+        }
         IssueKind::M68kValueLeftInRegister => {
             "a value the function wrote is left in a register other than d0 at the return; it may be a result"
         }
         IssueKind::M68kConditionCodesLeft => {
             "the condition codes of a compare or test reach the return unread; they may be a result"
         }
+        IssueKind::CallArgumentNotRendered => {
+            "an argument the call's format string takes is not rendered"
+        }
+        IssueKind::RegisterPairNotRendered => {
+            "a value in an argument register that may be an argument of the call is not rendered"
+        }
+        IssueKind::StackArgumentNotRendered => {
+            "an argument on the stack that the function called reads is not rendered"
+        }
+        IssueKind::NarrowStackArgument => {
+            "an argument on the stack of the call is stored in part and not shown"
+        }
+        IssueKind::FloatResultReadByCaller => {
+            "a caller reads a floating-point result in xmm0, which is not shown"
+        }
+        IssueKind::IntegerBesideFloatResult => {
+            "a value the function wrote is left in rax beside the floating-point result; it may be another part of it"
+        }
+        IssueKind::TailResultNotFollowed => {
+            "the tail calls the function ends in were not followed to a return, and may return a floating-point value"
+        }
+        IssueKind::SecondFloatResultNotProven => {
+            "xmm1 may hold the second half of the floating-point result"
+        }
+        IssueKind::SecondFloatResultInD1 => {
+            "s1 or d1 may hold the second half of the floating-point result"
+        }
+        IssueKind::CallersDisagree => {
+            "the result is that of a call through a pointer, and the callers do not agree whether it is an integer or a floating-point value, or how wide that is"
+        }
+        IssueKind::BothResultsRead => {
+            "an integer and a floating-point result are both read after the call, and a function returns only one of them"
+        }
+        IssueKind::SecondResultNotProven => {
+            "the second result register is read after the call, and the callee is not known to return a value in it"
+        }
+        IssueKind::ConventionNotKnown => {
+            "the calling convention of this code is not known: parameters and a result are not shown"
+        }
+        IssueKind::FloatLeft(register) => float_left_reason(register),
+        IssueKind::UsedResultNotProven => {
+            "the function reads the value it leaves in the result register itself; whether that is a result is not known"
+        }
+    }
+}
+
+/// The reason of a register that may hold a floating-point result, or part
+/// of one, and is not shown.
+fn float_left_reason(register: super::hir::FloatRegister) -> &'static str {
+    use super::hir::FloatRegister;
+    macro_rules! left {
+        ($register:literal) => {
+            concat!(
+                "a value is left in ",
+                $register,
+                " at the return, which does not show it; it may be a floating-point result or part of one"
+            )
+        };
+    }
+    match register {
+        FloatRegister::D0 => left!("d0"),
+        FloatRegister::S1 => left!("s1"),
+        FloatRegister::D1 => left!("d1"),
+        FloatRegister::D2 => left!("d2"),
+        FloatRegister::D3 => left!("d3"),
+        FloatRegister::V1 => left!("v1"),
+        FloatRegister::Fa0 => left!("fa0"),
+        FloatRegister::Fa1 => left!("fa1"),
+        FloatRegister::F0 => left!("f0"),
+        FloatRegister::F1 => left!("f1"),
+        FloatRegister::F2 => left!("f2"),
     }
 }
 

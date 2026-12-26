@@ -120,9 +120,12 @@ pub(super) fn lift(
             ))
         }
         Transfer::Call(rm) => {
+            // Nothing follows a call at the end of its function, as far as the
+            // graph knows (`analysis::function_end_calls`).
             if decoded.flow() != Some(FlowControl::IndirectCall)
                 || record.flow != "indirect_call"
-                || record.successors[..] != [next]
+                || !matches!(record.successors[..], [] | [_])
+                || record.successors.iter().any(|&after| after != next)
             {
                 return None;
             }
@@ -343,15 +346,18 @@ mod tests {
             (ArmMode::Arm, "33ff2fe1", 3, 4),
         ] {
             let call = record(hex, "indirect_call", vec![ADDRESS + size]);
-            assert_eq!(
-                lift_at(mode, &call, ARM32_INDIRECT_IR_SCHEMA_VERSION),
-                partial(
-                    Effect::Call {
-                        target: ControlTarget::Indirect { value: read(rm) }
-                    },
-                    CALL_REASON
-                )
-            );
+            // The last one of a function has nothing behind it.
+            for call in [&call, &record(hex, "indirect_call", Vec::new())] {
+                assert_eq!(
+                    lift_at(mode, call, ARM32_INDIRECT_IR_SCHEMA_VERSION),
+                    partial(
+                        Effect::Call {
+                            target: ControlTarget::Indirect { value: read(rm) }
+                        },
+                        CALL_REASON
+                    )
+                );
+            }
             // Schema 60 and earlier keep it opaque.
             let (status, _) = lift_at(mode, &call, ARM32_INDIRECT_IR_SCHEMA_VERSION - 1);
             assert_eq!(status, LiftStatus::Opaque);

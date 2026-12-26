@@ -180,7 +180,7 @@ fn texts(code: &[(&[u8], &str)], answer: u16) -> (String, String) {
     let new = run(profile::current());
     assert_eq!(
         old.profile.id ^ new.profile.id,
-        profile::ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+        profile::ARM32_CALLER_WIDTHS_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
     );
     assert!(new.profile.has_arm32_caller_widths());
     assert_eq!(old.decompilation.status, new.decompilation.status);

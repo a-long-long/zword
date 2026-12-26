@@ -480,8 +480,8 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     assert!(macho.renders_objc_messages());
     assert_eq!(profile::profile(macho.id), Some(macho));
     graph.format = "elf".to_owned();
-    let elf = profile::for_graph(current, &graph);
-    assert!(!elf.renders_objc_messages());
+    assert!(!profile::for_graph(current, &graph).renders_objc_messages());
+    let elf = profile::for_graph(profile::before_outputs_025(), &graph);
     let previous = profile::for_graph(profile::before_code_addresses(), &graph);
     // An AArch64 graph: the ARM operand layers apply over bits 77 to 79,
     // the tail jump bits over them, the slot types over those, and what the

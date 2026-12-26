@@ -1,0 +1,25 @@
+relocations by type: {2: 32, 10: 13, 28: 3, 29: 1, 42: 21, 43: 3, 44: 3, 47: 9, 48: 9} table bytes: 860
+F 81000000 T 4 add_one
+F 81000004 T 6 triple
+F 8100000c T 4 negate
+F 810001bc A 8 leaf_a
+F 810001c4 A 28 leaf_b
+F 810001e0 A 16 leaf_c
+F 810002d0 T 8 __arm_pick_from_thumb
+F 810002d8 T 8 __sceImportArm_from_thumb
+F 810002a0 A 4 __aeabi_unwind_cpp_pr0
+F 81000230 A 84 arm_pick
+F 810002c0 T 0 sceImportThumb
+F 810002b0 A 0 sceImportArm
+F 81000284 A 28 exported_arm
+F 810001ac T 14 module_stop
+F 810000b8 T 22 blend
+F 810001f0 A 64 arm_checksum
+F 81000044 T 116 classify
+F 81000114 T 14 read_far
+F 810000ec T 22 wide
+F 81000104 T 14 read_imported
+F 81000010 T 52 apply
+F 810000d0 T 26 scale
+F 810002a4 A 4 __aeabi_unwind_cpp_pr1
+F 81000124 T 136 module_start

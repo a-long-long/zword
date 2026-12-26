@@ -5,7 +5,7 @@ use crate::image::Image;
 const MAX_SELECTORS: u64 = 512;
 const ROW_BYTES: usize = 4;
 
-pub(super) struct Remap {
+pub(crate) struct Remap {
     pub remap_file_offset: u64,
     pub remap_bytes: Vec<u8>,
     pub target_file_offset: u64,
@@ -13,7 +13,7 @@ pub(super) struct Remap {
 }
 
 impl Remap {
-    pub(super) fn target_row(&self, case_index: usize) -> Option<(u8, [u8; ROW_BYTES])> {
+    pub(crate) fn target_row(&self, case_index: usize) -> Option<(u8, [u8; ROW_BYTES])> {
         let slot = *self.remap_bytes.get(case_index)?;
         let offset = usize::from(slot) * ROW_BYTES;
         let row = self.target_rows.get(offset..offset + ROW_BYTES)?;
@@ -43,9 +43,21 @@ fn read_mapped(
     table_address: u64,
     read_static: impl Fn(u64, usize) -> Option<(u64, Vec<u8>)>,
 ) -> Option<Remap> {
-    if !(1..=MAX_SELECTORS).contains(&selector_count)
-        || !table_address.is_multiple_of(ROW_BYTES as u64)
-    {
+    if !table_address.is_multiple_of(ROW_BYTES as u64) {
+        return None;
+    }
+    rows(map_address, selector_count, table_address, read_static)
+}
+
+/// Both maps as `read_static` gives their bytes, the byte map first. Neither
+/// overlaps the other, and every byte is an index into the second.
+pub(crate) fn rows(
+    map_address: u64,
+    selector_count: u64,
+    table_address: u64,
+    mut read_static: impl FnMut(u64, usize) -> Option<(u64, Vec<u8>)>,
+) -> Option<Remap> {
+    if !(1..=MAX_SELECTORS).contains(&selector_count) {
         return None;
     }
     let map_end = map_address.checked_add(selector_count)?;

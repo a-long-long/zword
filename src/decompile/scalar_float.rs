@@ -364,7 +364,7 @@ impl Printer<'_> {
                 value.basis,
             );
             line.text.push('(');
-            let shown = self.source_operand_as(line, source, plan.bits, reads, args, false, "");
+            let shown = self.source_operand_as(line, id, source, plan.bits, reads, args, false, "");
             debug_assert!(
                 shown,
                 "memory operand checked when admitting the arithmetic"

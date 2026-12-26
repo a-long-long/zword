@@ -19,8 +19,8 @@ use crate::emulate::eval::{self as e_eval, Exec, Writes};
 use crate::emulate::memory::{Loader, Memory, Region, RegionKind};
 use crate::ir::x86_eval::{self as r_eval, Flags as RefFlags};
 use crate::ir::{
-    Effect, FlagRule, FunctionIr, IrBlock, InstructionIr, LiftStatus, RegisterSlice, Value,
-    X86BitUpdate, X86Flag, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, x86_16_ir,
+    Effect, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, RegisterSlice, Value,
+    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION, X86BitUpdate, X86Flag, x86_16_ir,
 };
 use crate::ssa::Variable;
 
@@ -54,7 +54,12 @@ fn lift_with_flow(hex: &str, schema: u32, flow: crate::analysis::Flow) -> Instru
 
 fn lift_exact(hex: &str, schema: u32) -> InstructionIr {
     let ir = lift(hex, schema);
-    assert_eq!(ir.status, LiftStatus::Exact, "{hex} (schema {schema}): {:?}", ir.effects);
+    assert_eq!(
+        ir.status,
+        LiftStatus::Exact,
+        "{hex} (schema {schema}): {:?}",
+        ir.effects
+    );
     ir
 }
 
@@ -72,10 +77,7 @@ fn init_state() -> Vec<Effect> {
                     bits: 64,
                 },
             },
-            value: Value::Constant {
-                value: 0,
-                bits: 64,
-            },
+            value: Value::Constant { value: 0, bits: 64 },
             zero_extend_upper: false,
         })
         .collect();
@@ -261,7 +263,10 @@ fn emulator_state(
             freed: false,
         })
         .unwrap();
-    for (start, chunk) in (MEM_START..MEM_END).step_by(256).zip(memory.chunks_exact(256)) {
+    for (start, chunk) in (MEM_START..MEM_END)
+        .step_by(256)
+        .zip(memory.chunks_exact(256))
+    {
         e_memory.write(start, chunk).unwrap();
     }
     (e_machine, e_memory)
@@ -283,7 +288,10 @@ fn assert_agree(state: TriState) {
         let reference = ref_machine.register(root) & 0xffff;
         let decompiled = d_machine.register(root).unwrap() as u64 & 0xffff;
         let emulated = e_machine.register(root) as u64 & 0xffff;
-        assert_eq!(reference, decompiled, "{label}: reference vs decompiler {root}");
+        assert_eq!(
+            reference, decompiled,
+            "{label}: reference vs decompiler {root}"
+        );
         assert_eq!(reference, emulated, "{label}: reference vs emulator {root}");
     }
 
@@ -296,7 +304,10 @@ fn assert_agree(state: TriState) {
         e_memory
             .read(address, &mut buf, crate::emulate::memory::Access::Read)
             .unwrap();
-        assert_eq!(reference, decompiled, "{label}: memory {address:#x} decompiler");
+        assert_eq!(
+            reference, decompiled,
+            "{label}: memory {address:#x} decompiler"
+        );
         assert_eq!(
             reference,
             u64::from(buf[0]),
@@ -326,7 +337,10 @@ fn assert_agree(state: TriState) {
             e_flags.df,
         ),
     ] {
-        assert_eq!(reference, decompiled, "{label}: {name} reference vs decompiler");
+        assert_eq!(
+            reference, decompiled,
+            "{label}: {name} reference vs decompiler"
+        );
         assert_eq!(reference, emulated, "{label}: {name} reference vs emulator");
     }
 }
@@ -335,26 +349,26 @@ fn assert_agree(state: TriState) {
 fn differential_evaluators_agree_on_sixteen_bit_arithmetic_and_logic() {
     // mov, arithmetic, logic, inc/dec, neg/not, cmp/test, adc/sbb, cbw/cwd
     for hex in [
-        "b83412",       // mov ax, 0x1234
-        "b412",         // mov ah, 0x12
-        "01d8",         // add ax, bx
-        "11d8",         // adc ax, bx
-        "29d8",         // sub ax, bx
-        "19d8",         // sbb ax, bx
-        "39d8",         // cmp ax, bx
-        "09d8",         // or ax, bx
-        "21d8",         // and ax, bx
-        "31d8",         // xor ax, bx
-        "a9ff00",       // test ax, 0xff
-        "40",           // inc ax
-        "48",           // dec ax
-        "f7d8",         // neg ax
-        "f7d0",         // not ax
-        "98",           // cbw
-        "99",           // cwd
-        "8d4304",       // lea ax, [bx+4]
-        "0fbec3",       // movsx ax, bl
-        "0fb7c3",       // movzx ax, bx
+        "b83412", // mov ax, 0x1234
+        "b412",   // mov ah, 0x12
+        "01d8",   // add ax, bx
+        "11d8",   // adc ax, bx
+        "29d8",   // sub ax, bx
+        "19d8",   // sbb ax, bx
+        "39d8",   // cmp ax, bx
+        "09d8",   // or ax, bx
+        "21d8",   // and ax, bx
+        "31d8",   // xor ax, bx
+        "a9ff00", // test ax, 0xff
+        "40",     // inc ax
+        "48",     // dec ax
+        "f7d8",   // neg ax
+        "f7d0",   // not ax
+        "98",     // cbw
+        "99",     // cwd
+        "8d4304", // lea ax, [bx+4]
+        "0fbec3", // movsx ax, bl
+        "0fb7c3", // movzx ax, bx
     ] {
         compare(hex, 0);
     }
@@ -363,26 +377,26 @@ fn differential_evaluators_agree_on_sixteen_bit_arithmetic_and_logic() {
 #[test]
 fn differential_evaluators_agree_on_sixteen_bit_shifts_rotates_and_multiply_divide() {
     for hex in [
-        "d1e0",         // shl ax, 1
-        "d1e8",         // shr ax, 1
-        "d1f8",         // sar ax, 1
-        "c1e003",       // shl ax, 3
-        "d3e0",         // shl ax, cl
-        "d1c0",         // rol ax, 1
-        "d1c8",         // ror ax, 1
-        "c1c003",       // rol ax, 3
-        "d3c8",         // ror ax, cl
-        "d1d0",         // rcl ax, 1
-        "d1d8",         // rcr ax, 1
-        "c1d003",       // rcl ax, 3
-        "d3d8",         // rcr ax, cl
-        "f7e3",         // mul bx (AX/DX)
-        "f7eb",         // imul bx
-        "f7f3",         // div bx
-        "f7fb",         // idiv bx
-        "f6e3",         // mul bl (AL/AH)
-        "f6f3",         // div bl
-        "6bc004",       // imul ax, bx, 4
+        "d1e0",   // shl ax, 1
+        "d1e8",   // shr ax, 1
+        "d1f8",   // sar ax, 1
+        "c1e003", // shl ax, 3
+        "d3e0",   // shl ax, cl
+        "d1c0",   // rol ax, 1
+        "d1c8",   // ror ax, 1
+        "c1c003", // rol ax, 3
+        "d3c8",   // ror ax, cl
+        "d1d0",   // rcl ax, 1
+        "d1d8",   // rcr ax, 1
+        "c1d003", // rcl ax, 3
+        "d3d8",   // rcr ax, cl
+        "f7e3",   // mul bx (AX/DX)
+        "f7eb",   // imul bx
+        "f7f3",   // div bx
+        "f7fb",   // idiv bx
+        "f6e3",   // mul bl (AL/AH)
+        "f6f3",   // div bl
+        "6bc004", // imul ax, bx, 4
     ] {
         compare(hex, 0);
     }
@@ -391,18 +405,18 @@ fn differential_evaluators_agree_on_sixteen_bit_shifts_rotates_and_multiply_divi
 #[test]
 fn differential_evaluators_agree_on_sixteen_bit_memory_and_stack() {
     for hex in [
-        "8b07",         // mov ax, [bx]
-        "8907",         // mov [bx], ax
-        "a10410",       // mov ax, [0x1004]
-        "8a47ff",       // mov al, [bx-1]
-        "8a67ff",       // mov ah, [bx-1]
-        "ff07",         // inc word [bx]
-        "c7043412",     // mov word [si], 0x1234
-        "50",           // push ax
-        "5b",           // pop bx
-        "c9",           // leave
-        "c8080000",     // enter 8, 0
-        "c8ffff00",     // enter 0, 0 (frame setup with wrap)
+        "8b07",     // mov ax, [bx]
+        "8907",     // mov [bx], ax
+        "a10410",   // mov ax, [0x1004]
+        "8a47ff",   // mov al, [bx-1]
+        "8a67ff",   // mov ah, [bx-1]
+        "ff07",     // inc word [bx]
+        "c7043412", // mov word [si], 0x1234
+        "50",       // push ax
+        "5b",       // pop bx
+        "c9",       // leave
+        "c8080000", // enter 8, 0
+        "c8ffff00", // enter 0, 0 (frame setup with wrap)
     ] {
         compare(hex, 0);
     }
@@ -413,30 +427,30 @@ fn differential_evaluators_agree_on_sixteen_bit_strings_and_flag_control() {
     // String operands need schema 62 for an Exact lift; the segment bases are
     // zeroed above so DS:SI / ES:DI resolve to flat 16-bit addresses.
     for hex in [
-        "a4",           // movsb
-        "a5",           // movsw
-        "aa",           // stosb
-        "ab",           // stosw
-        "ac",           // lodsb
-        "ad",           // lodsw
-        "a6",           // cmpsb
-        "a7",           // cmpsw
-        "ae",           // scasb
-        "af",           // scasw
-        "f3a4",         // rep movsb
-        "f3a5",         // rep movsw
-        "f3aa",         // rep stosb
-        "f2a6",         // repne cmpsb
+        "a4",   // movsb
+        "a5",   // movsw
+        "aa",   // stosb
+        "ab",   // stosw
+        "ac",   // lodsb
+        "ad",   // lodsw
+        "a6",   // cmpsb
+        "a7",   // cmpsw
+        "ae",   // scasb
+        "af",   // scasw
+        "f3a4", // rep movsb
+        "f3a5", // rep movsw
+        "f3aa", // rep stosb
+        "f2a6", // repne cmpsb
     ] {
         compare(hex, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION);
     }
     for hex in [
-        "f8",           // clc
-        "f9",           // stc
-        "f5",           // cmc
-        "fc",           // cld
-        "fd",           // std
-        "9e",           // sahf
+        "f8", // clc
+        "f9", // stc
+        "f5", // cmc
+        "fc", // cld
+        "fd", // std
+        "9e", // sahf
     ] {
         compare(hex, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION);
     }
@@ -449,6 +463,7 @@ fn differential_evaluators_agree_on_explicit_sixteen_bit_enter_and_lahf() {
         vec![
             vec![Effect::X86Enter { alloc: 8, level: 3 }],
             vec![Effect::X86LoadAh {
+                ia32: false,
                 ah: Some(RegisterSlice {
                     root: "ax".into(),
                     low_bit: 8,
@@ -538,9 +553,9 @@ fn zero_filled_tail_completes_truncated_returns_from_schema_70() {
         );
         assert_eq!(lifted.status, LiftStatus::Exact, "{hex}");
         assert!(
-            lifted
-                .effects
-                .contains(&Effect::Return { stack_pop_bytes: pop }),
+            lifted.effects.contains(&Effect::Return {
+                stack_pop_bytes: pop
+            }),
             "{hex}: {:?}",
             lifted.effects
         );
@@ -620,6 +635,9 @@ fn wide_forms_boundaries_are_named_and_version_gated() {
     assert_eq!(repne.status, LiftStatus::Exact);
     assert!(matches!(
         repne.effects.as_slice(),
-        [Effect::X86String { repeat: crate::ir::X86Repeat::Count, .. }]
+        [Effect::X86String {
+            repeat: crate::ir::X86Repeat::Count,
+            ..
+        }]
     ));
 }

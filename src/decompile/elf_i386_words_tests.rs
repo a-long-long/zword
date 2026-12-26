@@ -42,7 +42,7 @@ fn earlier_printers_omit_inferred_words_even_when_reusing_the_new_summary() {
     let before = profile::before_elf_i386_stack_words();
     let old = pipeline::run_with(&graph, &Context::for_profile(before), &source);
     let now = pipeline::run_with(&graph, &Context::current(), &source);
-    assert_eq!(old.profile.id ^ now.profile.id, 1 << 104);
+    assert_eq!(old.profile.id ^ now.profile.id, (1 << 104) | (1 << 60));
     let baseline = &old.decompilation;
     let plain = baseline.text();
     assert!(plain.contains("return *(uint32_t*)(esp + 4);"), "{plain}");

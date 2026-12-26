@@ -337,7 +337,7 @@ fn other_arm32_code_keeps_its_graphs_and_profiles() {
             serde_json::to_value(&before).unwrap(),
             "{entry:#x}"
         );
-        let chosen = profile::for_graph(profile::current(), &now);
+        let chosen = profile::for_graph(profile::before_outputs_025(), &now);
         assert!(!chosen.has_arm32_apcs_frames(), "{entry:#x}");
         assert_eq!(
             chosen,
@@ -418,7 +418,11 @@ fn a_function_of_the_program_named_mcount_keeps_its_call_and_argument() {
 
 /// `blne mcount` as the first call of the entry block, and `blne
 /// __gnu_mcount_nc` after `push {lr}`: a call with a condition is no
-/// profiling call, and is not lifted as one that always runs.
+/// profiling call, and is not lifted as one that always runs. Before the
+/// 0.2.5 outputs (bit 60) it is not modeled, and says so. With them the
+/// first is an ordinary call, alone in a block that a branch on its
+/// condition guards; the second, whose callee pops the pushed word, is not
+/// modeled still.
 #[test]
 fn a_conditional_call_to_a_profiling_entry_is_no_profiling_call() {
     let image = open(IDIOM);
@@ -430,8 +434,8 @@ fn a_conditional_call_to_a_profiling_entry_is_no_profiling_call() {
             "{name}: {:?}",
             graph.warnings
         );
-        let profile = profile::for_graph(profile::current(), &graph);
-        let ir = lift_function_for_profile(&graph, profile);
+        let earlier = profile::before_outputs_025();
+        let ir = lift_function_for_profile(&graph, profile::for_graph(earlier, &graph));
         let call = ir
             .blocks
             .iter()
@@ -441,7 +445,53 @@ fn a_conditional_call_to_a_profiling_entry_is_no_profiling_call() {
         // The conditional call is what it is without the layer: not
         // modeled, and said so.
         assert_ne!(call.status, crate::ir::LiftStatus::Exact, "{name}");
-        let output = decompile(&graph, profile::current());
+        let profile = profile::for_graph(profile::current(), &graph);
+        let ir = lift_function_for_profile(&graph, profile);
+        let is_call = |instruction: &crate::ir::InstructionIr| {
+            instruction.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    crate::ir::Effect::Call { .. } | crate::ir::Effect::AbiCall { .. }
+                )
+            })
+        };
+        if name == "cond_nc" {
+            assert!(
+                !ir.blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .any(is_call)
+            );
+            let output = decompile(&graph, profile::current());
+            assert_eq!(output.decompilation.status, DecompilationStatus::Partial);
+            continue;
+        }
+        let calls: Vec<_> = ir
+            .blocks
+            .iter()
+            .filter(|block| block.instructions.iter().any(is_call))
+            .collect();
+        assert_eq!(calls.len(), 1, "{name}");
+        assert_eq!(calls[0].instructions.len(), 1, "{name}");
+        assert_ne!(calls[0].start, ir.entry, "{name}");
+        let guard = ir
+            .blocks
+            .iter()
+            .find(|block| block.successors.contains(&calls[0].start))
+            .unwrap_or_else(|| panic!("{name}: no guard"));
+        assert_eq!(guard.successors.len(), 2, "{name}");
+        assert!(
+            matches!(
+                guard.instructions.last().unwrap().effects[..],
+                // `beq` around `blne`.
+                [crate::ir::Effect::Arm32Branch {
+                    condition: crate::ir::Arm32Condition::Nzcv { code: 0 },
+                    ..
+                }]
+            ),
+            "{name}"
+        );
+        let output = decompile(&graph, earlier);
         assert_eq!(
             output.decompilation.status,
             DecompilationStatus::Partial,

@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use super::id_hash::{IdMap, InputMap};
+use super::id_hash::{IdMap, InputMap, InputState};
 
 /// Index into `hir::Function::insns`.
 pub type InsnIx = u32;
@@ -36,7 +36,7 @@ struct OriginSet {
     truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OriginTable {
     sets: Vec<OriginSet>,
     pool: Vec<InsnIx>,
@@ -50,9 +50,23 @@ pub struct OriginTable {
     /// members themselves are read from the pool, so no set is held twice.
     #[serde(skip)]
     interned: HashMap<u64, OriginId, BuildHasherDefault<SetHashKey>>,
+    /// What makes that hash.
+    #[serde(skip)]
+    hashes: InputState,
     /// Interned sets whose hash was already taken by a different set.
     #[serde(skip)]
     collided: Vec<OriginId>,
+}
+
+/// The sets alone: the tables that find them have a random seed.
+impl std::fmt::Debug for OriginTable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OriginTable")
+            .field("sets", &self.sets)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The hasher of a table whose keys are hashes already.
@@ -75,13 +89,6 @@ impl Hasher for SetHashKey {
     }
 }
 
-fn set_hash(members: &[InsnIx], truncated: bool) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    members.hash(&mut hasher);
-    truncated.hash(&mut hasher);
-    hasher.finish()
-}
-
 impl Default for OriginTable {
     fn default() -> Self {
         Self::new()
@@ -100,6 +107,7 @@ impl OriginTable {
             memo: InputMap::default(),
             singles: IdMap::default(),
             interned: HashMap::default(),
+            hashes: InputState::default(),
             collided: Vec::new(),
         }
     }
@@ -240,6 +248,10 @@ impl OriginTable {
         (table, renamed)
     }
 
+    fn set_hash(&self, members: &[InsnIx], truncated: bool) -> u64 {
+        self.hashes.hash_one((members, truncated))
+    }
+
     fn intern(&mut self, members: &[InsnIx], truncated: bool) -> OriginId {
         if members.is_empty() && !truncated {
             return EMPTY_ORIGIN;
@@ -250,7 +262,7 @@ impl OriginTable {
         {
             return self.single(*instruction);
         }
-        let hash = set_hash(members, truncated);
+        let hash = self.set_hash(members, truncated);
         let first = self.interned.get(&hash).copied();
         if let Some(first) = first {
             let known = std::iter::once(first)
@@ -449,7 +461,8 @@ mod tests {
         let mut table = OriginTable::new();
         let first = table.intern(&[1, 2], false);
         // Make `[3, 4]` hash where `[1, 2]` already is.
-        table.interned.insert(set_hash(&[3, 4], false), first);
+        let taken = table.set_hash(&[3, 4], false);
+        table.interned.insert(taken, first);
         let second = table.intern(&[3, 4], false);
         assert_ne!(second, first);
         assert_eq!(table.members(second), [3, 4]);
@@ -457,7 +470,8 @@ mod tests {
         // Both are found again, and a third set with that hash joins them.
         assert_eq!(table.intern(&[3, 4], false), second);
         assert_eq!(table.intern(&[1, 2], false), first);
-        table.interned.insert(set_hash(&[5, 6], true), first);
+        let taken = table.set_hash(&[5, 6], true);
+        table.interned.insert(taken, first);
         let third = table.intern(&[5, 6], true);
         assert_eq!(table.intern(&[5, 6], true), third);
         assert!(table.truncated(third));

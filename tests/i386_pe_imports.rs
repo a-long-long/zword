@@ -15,6 +15,10 @@
 
 use std::process::Command;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -231,7 +235,7 @@ fn zword(scratch: &fixtures::Scratch, args: &[&str]) -> serde_json::Value {
         .args(&args[1..])
         .arg("--store")
         .arg(scratch.0.join("store"))
-        .output()
+        .answer()
         .expect("running zword");
     assert!(
         output.status.success(),

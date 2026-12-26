@@ -18,6 +18,7 @@ use crate::ir::{CallConvention, Effect, FunctionIr, IrBlock, LiftStatus, Value};
 
 pub(crate) fn side(format: &str, architecture: &str) -> GraphSideInfo {
     GraphSideInfo {
+        second_registers: Default::default(),
         format: format.to_owned(),
         architecture: architecture.to_owned(),
         ..GraphSideInfo::default()

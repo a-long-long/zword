@@ -210,6 +210,63 @@ fn argument_labels_are_not_entry_state_but_their_values_can_be() {
     );
 }
 
+/// C would assign to `x8`, which nothing declares or which is a parameter of
+/// this function. The names that only such a value has need no declaration.
+#[test]
+fn a_register_a_call_gets_beside_its_arguments_becomes_a_comment() {
+    let text = "uint64_t f(uint64_t x0, uint64_t *x9) {\n\
+                uint64_t v1 = 0;\n\
+                reads(x0, x8=(uint64_t)&v1) /* arguments inferred */;\n\
+                reads(x8=x4);\n\
+                reads(/* unknown arguments */ x8=(uint64_t)(x9 + 3 /* 0x18 bytes */));\n\
+                reads(x0, x8=__op(x5, 2), x9=v1, &x1=v1);\n\
+                reads(x8=v1, &x1=v1);\n\
+                (*(code_ptr_t)x6)(x0, x9=v1);\n\
+                __ZN1aC1Ev(x7, x8=__op(x2=1));\n\
+                __op(x2=1, x8=x10);\n\
+                if (x0 == 1) v1 = (uint64_t)(x0 = 2);\n\
+                return v1;\n}\n";
+    let c = render(&answer(text), "aarch64").unwrap();
+    let (header, rest) = c.split_once("#include <stddef.h>\n\n").unwrap();
+    assert!(
+        header.contains("C cannot pass it, so the call here lacks it.\n */\n"),
+        "{header}"
+    );
+    let (declared, body) = rest.split_once("\n\n").unwrap();
+    for (name, needed) in [
+        ("x4", false),
+        ("x5", false),
+        ("x6", true),
+        ("x7", true),
+        ("x8", false),
+        ("x9", false),
+        ("x10", true),
+    ] {
+        let line = format!("extern uint64_t {name};");
+        assert_eq!(declared.lines().any(|at| at == line), needed, "{declared}");
+    }
+    assert_eq!(
+        body,
+        "uint64_t f(uint64_t x0, uint64_t *x9) {\n\
+         uint64_t v1 = 0;\n\
+         reads(x0 /* x8 = (uint64_t)&v1 */) /* arguments inferred */;\n\
+         reads(/* x8 = x4 */);\n\
+         reads(/* unknown arguments */ /* x8 = (uint64_t)(x9 + 3 [0x18 bytes]) */);\n\
+         reads(x0 /* x8 = __op(x5, 2) */ /* x9 = v1 */, &x1=v1);\n\
+         reads(/* x8 = v1 */ &x1=v1);\n\
+         (*(code_ptr_t)x6)(x0 /* x9 = v1 */);\n\
+         __ZN1aC1Ev(x7 /* x8 = __op(x2=1) */);\n\
+         __op(x2=1, x8=x10);\n\
+         if (x0 == 1) v1 = (uint64_t)(x0 = 2);\n\
+         return v1;\n}\n"
+    );
+    assert!(
+        !render(&answer("void f() { g(x0); }\n"), "aarch64")
+            .unwrap()
+            .contains("C cannot pass")
+    );
+}
+
 #[test]
 fn a_local_hides_entry_state_only_while_in_scope() {
     let text = "uint64_t f(uint64_t v4) {\n\

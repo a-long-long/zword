@@ -26,6 +26,10 @@ pub enum Form {
     Compare(Pred),
     /// `pred(result, 0)`.
     ResultZero(Pred),
+    /// `pred(a, 0)`: the first operand is the result itself.
+    LeftZero(Pred),
+    /// `b != 0`, or `b == 0` where the flag must be clear.
+    RightSet(bool),
     /// The unsigned carry out of a sum: `result <u a` when `set`, otherwise
     /// its negation `result >=u a`.
     SumCarry {
@@ -44,7 +48,12 @@ impl Form {
     pub fn is_relational(self) -> bool {
         matches!(
             self,
-            Self::Compare(_) | Self::ResultZero(_) | Self::SumCarry { .. } | Self::Constant(_)
+            Self::Compare(_)
+                | Self::ResultZero(_)
+                | Self::LeftZero(_)
+                | Self::RightSet(_)
+                | Self::SumCarry { .. }
+                | Self::Constant(_)
         )
     }
 }
@@ -221,7 +230,7 @@ pub fn x86_shift_recipe(op: BinaryOp, count: u32, bits: u16, cc: X86Cc) -> Optio
 /// The form of an A64 or Arm condition code, 0 through 13, on the NZCV
 /// tuple of `rule`.
 pub fn nzcv_recipe(rule: FlagRule, code: u8) -> Option<Form> {
-    use Form::{Compare, Constant, Previous, ResultZero, SumCarry};
+    use Form::{Compare, Constant, LeftZero, Previous, ResultZero, RightSet, SumCarry};
     if code >= 14 {
         return None;
     }
@@ -290,6 +299,17 @@ pub fn nzcv_recipe(rule: FlagRule, code: u8) -> Option<Form> {
             6 | 7 => Previous,
             _ => return None,
         },
+        // HI and LS read both operands and stay flag tests.
+        FlagRule::Arm32Shifter => match code {
+            0 => LeftZero(Pred::Eq),
+            1 => LeftZero(Pred::Ne),
+            4 => LeftZero(Pred::Slt),
+            5 => LeftZero(Pred::Sge),
+            2 => RightSet(true),
+            3 => RightSet(false),
+            6 | 7 => Previous,
+            _ => return None,
+        },
         // With C set, HI is "not zero" and LS is "zero".
         FlagRule::Arm32LogicSetC => match code {
             0 | 9 => ResultZero(Pred::Eq),
@@ -343,7 +363,7 @@ pub fn recipe(rule: FlagRule, cc: CondCode) -> Option<Form> {
 
 /// The form of one flag of the tuple of `rule`.
 pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
-    use Form::{Compare, Constant, Previous, ResultZero, SumCarry, Undefined};
+    use Form::{Compare, Constant, LeftZero, Previous, ResultZero, RightSet, SumCarry, Undefined};
     if rule.uses_nzcv() {
         return Some(match (rule, which) {
             (FlagRule::Aarch64Subtract | FlagRule::Arm32Subtract, Flag::Zero) => Compare(Pred::Eq),
@@ -377,8 +397,14 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
             (FlagRule::Arm32LogicKeepCv, Flag::Carry | Flag::Overflow) => Previous,
             (FlagRule::Arm32LogicClearC, Flag::Carry) => Constant(false),
             (FlagRule::Arm32LogicSetC, Flag::Carry) => Constant(true),
+            (FlagRule::Arm32Shifter, Flag::Negative) => LeftZero(Pred::Slt),
+            (FlagRule::Arm32Shifter, Flag::Zero) => LeftZero(Pred::Eq),
+            (FlagRule::Arm32Shifter, Flag::Carry) => RightSet(true),
             (
-                FlagRule::Arm32LogicClearC | FlagRule::Arm32LogicSetC | FlagRule::Arm32ShiftCarry,
+                FlagRule::Arm32LogicClearC
+                | FlagRule::Arm32LogicSetC
+                | FlagRule::Arm32ShiftCarry
+                | FlagRule::Arm32Shifter,
                 Flag::Overflow,
             ) => Previous,
             _ => return None,

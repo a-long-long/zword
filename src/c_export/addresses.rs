@@ -144,6 +144,7 @@ impl Addresses {
         before: &[&str],
         after: &str,
         call: bool,
+        comment: bool,
     ) {
         let Some(hex) = word.strip_prefix("g_") else {
             return;
@@ -161,6 +162,10 @@ impl Addresses {
         let valid = sites.pop_front().is_some_and(|site| {
             if site.end != end {
                 return false;
+            }
+            // It ends up in a comment, where no macro is expanded.
+            if comment {
+                return true;
             }
             let prefix = match (site.integer, before) {
                 (false, [prefix @ .., "&"]) => prefix,

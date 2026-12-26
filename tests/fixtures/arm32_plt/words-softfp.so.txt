@@ -1,0 +1,163 @@
+
+words-softfp.so:     file format elf32-littlearm
+
+
+Disassembly of section .plt:
+
+00000390 <.plt>:
+ 390:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 394:	e59fe004 	ldr	lr, [pc, #4]	@ 3a0 <.plt+0x10>
+ 398:	e08fe00e 	add	lr, pc, lr
+ 39c:	e5bef008 	ldr	pc, [lr, #8]!
+ 3a0:	00001c60 	.word	0x00001c60
+
+000003a4 <log@plt>:
+ 3a4:	e28fc600 	add	ip, pc, #0, 12
+ 3a8:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3ac:	e5bcfc60 	ldr	pc, [ip, #3168]!	@ 0xc60
+
+000003b0 <average@plt>:
+ 3b0:	e28fc600 	add	ip, pc, #0, 12
+ 3b4:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3b8:	e5bcfc58 	ldr	pc, [ip, #3160]!	@ 0xc58
+
+000003bc <number@plt>:
+ 3bc:	e28fc600 	add	ip, pc, #0, 12
+ 3c0:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3c4:	e5bcfc50 	ldr	pc, [ip, #3152]!	@ 0xc50
+
+000003c8 <sin@plt>:
+ 3c8:	e28fc600 	add	ip, pc, #0, 12
+ 3cc:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3d0:	e5bcfc48 	ldr	pc, [ip, #3144]!	@ 0xc48
+
+000003d4 <atan2@plt>:
+ 3d4:	e28fc600 	add	ip, pc, #0, 12
+ 3d8:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3dc:	e5bcfc40 	ldr	pc, [ip, #3136]!	@ 0xc40
+
+000003e0 <__aeabi_l2d@plt>:
+ 3e0:	e28fc600 	add	ip, pc, #0, 12
+ 3e4:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3e8:	e5bcfc38 	ldr	pc, [ip, #3128]!	@ 0xc38
+
+000003ec <exp@plt>:
+ 3ec:	e28fc600 	add	ip, pc, #0, 12
+ 3f0:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 3f4:	e5bcfc30 	ldr	pc, [ip, #3120]!	@ 0xc30
+
+000003f8 <sinf@plt>:
+ 3f8:	e28fc600 	add	ip, pc, #0, 12
+ 3fc:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 400:	e5bcfc28 	ldr	pc, [ip, #3112]!	@ 0xc28
+
+00000404 <take@plt>:
+ 404:	e28fc600 	add	ip, pc, #0, 12
+ 408:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 40c:	e5bcfc20 	ldr	pc, [ip, #3104]!	@ 0xc20
+
+Disassembly of section .text:
+
+00000410 <twice>:
+ 410:	e92d4010 	push	{r4, lr}
+ 414:	ebffffeb 	bl	3c8 <sin@plt>
+ 418:	ec410b17 	vmov	d7, r0, r1
+ 41c:	ee377b07 	vadd.f64	d7, d7, d7
+ 420:	ec510b17 	vmov	r0, r1, d7
+ 424:	e8bd8010 	pop	{r4, pc}
+
+00000428 <nested>:
+ 428:	e92d4010 	push	{r4, lr}
+ 42c:	ebffffdc 	bl	3a4 <log@plt>
+ 430:	ebffffed 	bl	3ec <exp@plt>
+ 434:	eeb77b00 	vmov.f64	d7, #112	@ 0x3f800000  1.0
+ 438:	ec410b16 	vmov	d6, r0, r1
+ 43c:	ee367b07 	vadd.f64	d7, d6, d7
+ 440:	ec510b17 	vmov	r0, r1, d7
+ 444:	e8bd8010 	pop	{r4, pc}
+
+00000448 <pushed>:
+ 448:	e92d4010 	push	{r4, lr}
+ 44c:	e1a01003 	mov	r1, r3
+ 450:	e1a04000 	mov	r4, r0
+ 454:	e1a00002 	mov	r0, r2
+ 458:	ebffffda 	bl	3c8 <sin@plt>
+ 45c:	e1a02000 	mov	r2, r0
+ 460:	e1a03001 	mov	r3, r1
+ 464:	e1a00004 	mov	r0, r4
+ 468:	e8bd4010 	pop	{r4, lr}
+ 46c:	eaffffe4 	b	404 <take@plt>
+
+00000470 <single>:
+ 470:	e92d4010 	push	{r4, lr}
+ 474:	ebffffdf 	bl	3f8 <sinf@plt>
+ 478:	eef77a00 	vmov.f32	s15, #112	@ 0x3f800000  1.0
+ 47c:	ee070a10 	vmov	s14, r0
+ 480:	ee777a27 	vadd.f32	s15, s14, s15
+ 484:	ee170a90 	vmov	r0, s15
+ 488:	e8bd8010 	pop	{r4, pc}
+
+0000048c <single_tail>:
+ 48c:	eaffffd9 	b	3f8 <sinf@plt>
+
+00000490 <single_kept>:
+ 490:	e92d4010 	push	{r4, lr}
+ 494:	ebffffd7 	bl	3f8 <sinf@plt>
+ 498:	e59f3008 	ldr	r3, [pc, #8]	@ 4a8 <single_kept+0x18>
+ 49c:	e08f3003 	add	r3, pc, r3
+ 4a0:	e5830000 	str	r0, [r3]
+ 4a4:	e8bd8010 	pop	{r4, pc}
+ 4a8:	00001b8c 	.word	0x00001b8c
+
+000004ac <from_long>:
+ 4ac:	e92d4010 	push	{r4, lr}
+ 4b0:	ebffffca 	bl	3e0 <__aeabi_l2d@plt>
+ 4b4:	e8bd8010 	pop	{r4, pc}
+
+000004b8 <variadic>:
+ 4b8:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 4bc:	eeb07b00 	vmov.f64	d7, #0	@ 0x40000000  2.0
+ 4c0:	e3a02000 	mov	r2, #0
+ 4c4:	e24dd00c 	sub	sp, sp, #12
+ 4c8:	e3a03000 	mov	r3, #0
+ 4cc:	e3433ff0 	movt	r3, #16368	@ 0x3ff0
+ 4d0:	e3a00002 	mov	r0, #2
+ 4d4:	ed8d7b00 	vstr	d7, [sp]
+ 4d8:	ebffffb4 	bl	3b0 <average@plt>
+ 4dc:	ec410b17 	vmov	d7, r0, r1
+ 4e0:	ee377b07 	vadd.f64	d7, d7, d7
+ 4e4:	ec510b17 	vmov	r0, r1, d7
+ 4e8:	e28dd00c 	add	sp, sp, #12
+ 4ec:	e49df004 	pop	{pc}		@ (ldr pc, [sp], #4)
+
+000004f0 <angle>:
+ 4f0:	e92d4070 	push	{r4, r5, r6, lr}
+ 4f4:	e3a01001 	mov	r1, #1
+ 4f8:	e1a06000 	mov	r6, r0
+ 4fc:	ebffffae 	bl	3bc <number@plt>
+ 500:	e1a04000 	mov	r4, r0
+ 504:	e1a05001 	mov	r5, r1
+ 508:	e1a00006 	mov	r0, r6
+ 50c:	e3a01002 	mov	r1, #2
+ 510:	ebffffa9 	bl	3bc <number@plt>
+ 514:	e1a02000 	mov	r2, r0
+ 518:	e1a03001 	mov	r3, r1
+ 51c:	e1a00004 	mov	r0, r4
+ 520:	e1a01005 	mov	r1, r5
+ 524:	ebffffaa 	bl	3d4 <atan2@plt>
+ 528:	ec410b17 	vmov	d7, r0, r1
+ 52c:	ee377b07 	vadd.f64	d7, d7, d7
+ 530:	ec510b17 	vmov	r0, r1, d7
+ 534:	e8bd8070 	pop	{r4, r5, r6, pc}
+
+Relocation section '.rel.plt' at offset 0x348 contains 9 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+0000200c  00000116 R_ARM_JUMP_SLOT        00000000   log
+00002010  00000216 R_ARM_JUMP_SLOT        00000000   average
+00002014  00000316 R_ARM_JUMP_SLOT        00000000   number
+00002018  00000416 R_ARM_JUMP_SLOT        00000000   sin
+0000201c  00000516 R_ARM_JUMP_SLOT        00000000   atan2
+00002020  00000616 R_ARM_JUMP_SLOT        00000000   __aeabi_l2d
+00002024  00000716 R_ARM_JUMP_SLOT        00000000   exp
+00002028  00000816 R_ARM_JUMP_SLOT        00000000   sinf
+0000202c  00000916 R_ARM_JUMP_SLOT        00000000   take

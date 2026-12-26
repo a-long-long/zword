@@ -21,7 +21,10 @@
 //!
 //! A binary without annotations gets its answer unchanged, byte for byte.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
@@ -33,20 +36,19 @@ use super::{
 use crate::{
     decompile::{
         SourceLine,
+        emit_text::variable_number,
         tokens::{EntityRef, TokenKind},
     },
     function_index::NameQuery,
     libsig::{self, stored::Applied},
     onecall::{self, Session, Subject},
+    types::call_arguments::{Moved, Part},
 };
 
 /// Bytes of a comment shown in a row or appended to a pseudocode line.
 pub const MAX_SHOWN_COMMENT_BYTES: usize = 256;
 const MAX_LISTED_SUBSTITUTIONS: usize = 64;
 const MAX_LISTED_STALE: usize = 16;
-/// Leading lines read for the struct-types layer's definitions when a page
-/// starts after them: 32 structures of 64 fields and their padding.
-const MAX_DEFINITION_LINES: usize = 32 * 130;
 /// Nesting of answer objects searched for addresses.
 const MAX_DEPTH: usize = 12;
 /// Keys of a full answer kept in the shaped answer.
@@ -153,8 +155,15 @@ struct Summary {
     seen: BTreeSet<(String, String)>,
     substitution_count: usize,
     comments_shown: usize,
-    stale: Vec<String>,
-    stale_count: usize,
+    stale: BTreeSet<String>,
+    /// The older decompilations those names are pinned to.
+    stale_texts: Vec<Value>,
+    /// Names pinned to an older decompilation with the text shown, and that
+    /// decompilation.
+    kept: Vec<Value>,
+    /// Names and types without a pin that are not applied
+    /// ([`Pins::left_out`]).
+    renumbered: BTreeSet<String>,
     tokens_missing: bool,
     cut_lines: bool,
     error: Option<String>,
@@ -162,6 +171,8 @@ struct Summary {
     library_seen: Vec<Value>,
     /// The `types` object of the answer (types track).
     types: Option<Value>,
+    /// The shown header declares every parameter in its order.
+    ordered: bool,
 }
 
 impl Summary {
@@ -268,6 +279,11 @@ fn finish_inner(
             return shaped;
         }
     };
+    let shape = |answer| {
+        let mut shaped = shape(answer);
+        set.note_left_out(&mut shaped);
+        shaped
+    };
     if !answer.is_object() || (set.is_empty() && library.is_none()) {
         let mut shaped = shape(answer);
         if let Some(error) = library_error
@@ -297,6 +313,11 @@ fn finish_inner(
         &mut summary,
     ) {
         summary.error = Some(format!("{error:#}"));
+    } else if summary.ordered
+        && onecall::partial_reasons::order_is_declared(root, binary_id, &mut answer)
+        && let Some(types) = &mut summary.types
+    {
+        types["signature"]["parameter_order"] = json!("declared");
     }
     let subject = answer.get("address").and_then(parse_hex);
     let carried: Vec<(&str, Value)> = CARRIED
@@ -370,11 +391,27 @@ fn finish_inner(
     if summary.comments_shown > 0 {
         out["comments_shown"] = json!(summary.comments_shown);
     }
-    if summary.stale_count > 0 {
+    if !summary.kept.is_empty() {
+        out["kept_variables"] = json!({
+            "texts": summary.kept,
+            "note": "These variable names were set against an earlier decompilation whose text is line for line the one shown, so they are applied.",
+        });
+    }
+    if !summary.stale.is_empty() {
+        let listed: Vec<_> = summary.stale.iter().take(MAX_LISTED_STALE).collect();
         out["stale_variables"] = json!({
-            "count": summary.stale_count,
-            "identifiers": summary.stale,
-            "note": "These variable names were set against other pseudocode of this function (another decompilation artifact) and are not applied. List them with the annotations tool and name the variables again against this text.",
+            "count": summary.stale.len(),
+            "identifiers": listed,
+            "texts": summary.stale_texts,
+            "note": "These variable names were set against other pseudocode of this function (another decompilation artifact) and are not applied. Read that text with read_decompilation and its artifact_id where texts says other_text, and name the variables again against this one. The annotations tool lists the names.",
+        });
+    }
+    if !summary.renumbered.is_empty() {
+        let listed: Vec<_> = summary.renumbered.iter().take(MAX_LISTED_STALE).collect();
+        out["unpinned_variables"] = json!({
+            "count": summary.renumbered.len(),
+            "identifiers": listed,
+            "note": "These names or types of variables were imported without the decompilation they belong to. The variables of this function have other numbers since 0.2.5, because a variable no longer has the name of a register, so which one each was given to is not known and none is applied. Name the variables again with annotate, and give their types again with apply_type.",
         });
     }
     if summary.tokens_missing {
@@ -466,6 +503,9 @@ pub fn name_sources(
         None
     };
     mark_name_sources(set.as_deref(), library.as_deref(), answer);
+    if let Some(set) = &set {
+        set.note_left_out(answer);
+    }
     error
 }
 
@@ -525,17 +565,20 @@ fn mark_name_sources(set: Option<&AnnotationSet>, library: Option<&Applied>, ans
 }
 
 /// Mark an answer partial for `reason`: a complete status becomes partial,
-/// and the reason is added to its list of partial reasons.
+/// and the reason is added to its list of partial reasons. An answer that is
+/// partial by itself has an object there, one key for each source: the list
+/// is its `types`.
 fn mark_partial(answer: &mut Value, reason: String) {
     if answer["status"].as_str() == Some("complete") {
         answer["status"] = json!("partial");
     }
-    match answer
-        .get_mut("partial_reasons")
-        .and_then(Value::as_array_mut)
-    {
+    let reasons = match answer.get_mut("partial_reasons") {
+        Some(Value::Object(sources)) => sources.entry("types").or_insert(Value::Null),
+        _ => &mut answer["partial_reasons"],
+    };
+    match reasons.as_array_mut() {
         Some(reasons) => reasons.push(json!(reason)),
-        None => answer["partial_reasons"] = json!([reason]),
+        None => *reasons = json!([reason]),
     }
 }
 
@@ -699,16 +742,36 @@ fn rewrite_decompilation(
         return Ok(());
     }
     let prefix = format!("0x{entry:x}/");
-    for (key, entry_value) in set.prefixed(VARIABLE_NAME, &prefix) {
-        if let Some(pin) = entry_value.value["pin"].as_str()
-            && pin != artifact
-        {
-            summary.stale_count += 1;
-            if summary.stale.len() < MAX_LISTED_STALE {
-                summary.stale.push(key[prefix.len()..].to_owned());
+    let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
+    let left_out = first_left_out(set, entry, &artifact, |visit| {
+        let mut at = 0;
+        while at < line_count {
+            let page = crate::decomp_store::read_decompilation_page(
+                root,
+                binary_id,
+                entry,
+                &artifact,
+                at,
+                crate::decomp_store::MAX_DECOMPILATION_PAGE_LINES,
+            )?;
+            if page.lines.is_empty() {
+                break;
             }
+            at += page.lines.len();
+            page.lines.iter().for_each(&mut *visit);
         }
-    }
+        Ok(())
+    })?;
+    let same = earlier_texts(root, binary_id, set, entry, &artifact, types, summary);
+    let pins = Pins {
+        artifact: &artifact,
+        same: &same,
+        left_out,
+    };
+    summary.renumbered = unpinned(set, &prefix)
+        .filter(|&(number, _)| pins.leaves_out(number))
+        .map(|(_, variable)| variable.to_owned())
+        .collect();
     let names = set.kind(FUNCTION_NAME).next().is_some()
         || set.kind(GLOBAL_NAME).next().is_some()
         || library.is_some();
@@ -720,14 +783,14 @@ fn rewrite_decompilation(
     }
     // No variable of this function is named: local tokens need no lookup.
     summary.no_variables = !variables;
-    summary.claimed = claimed_counter_names(set, entry, &artifact);
+    summary.claimed = claimed_counter_names(set, entry, pins);
     let offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let returned = answer["lines_returned"].as_u64().unwrap_or(0) as usize;
     if returned == 0 {
         return Ok(());
     }
     let pinned = if typed {
-        match crate::types::present::PinnedTypes::stored(root, binary_id, set, entry, &artifact) {
+        match crate::types::present::PinnedTypes::stored(root, binary_id, set, entry, pins) {
             Ok(view) => Some(view),
             Err(reason) => {
                 // A session may still have this page while its manifest is
@@ -762,86 +825,29 @@ fn rewrite_decompilation(
     if lines.iter().all(|line| line.tokens.is_empty()) {
         summary.tokens_missing = true;
     }
-    // The struct-types layer's definitions stand before the function: a
-    // page that starts after them reads them for the widths of their
-    // fields.
-    let definitions = if pinned.is_some() && offset > 0 {
-        let leading = onecall::answer_lines(
-            root,
-            binary_id,
-            session,
-            entry,
-            &artifact,
-            0,
-            offset.min(MAX_DEFINITION_LINES),
-        )?;
-        let texts: Vec<&str> = leading.iter().map(|line| line.text.as_str()).collect();
-        let count = crate::decompile::emit_text::type_definition_lines(&texts);
-        leading[..count].to_vec()
-    } else {
-        Vec::new()
-    };
-    // The stored lines are every line of the function when the answer says
-    // its text is complete and this is its first page. Only then may a
-    // variable's declaration be rewritten: a later page's uses of it are
-    // not here to be rewritten to the same type.
-    let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
-    let whole =
-        offset == 0 && returned == line_count && answer["complete_text"].as_bool() != Some(false);
     // One answer on this interface holds at most this many bytes: the
     // pseudocode budget and, when the caller gave one, the reply budget.
     let answer_bytes = answer_bytes(session, max_bytes);
-    let mut applied = pinned
-        .as_ref()
-        .and_then(|view| view.apply(lines, &definitions, whole));
+    // What the types change is decided from the whole stored text, so every
+    // page of a function shows the same declarations and the same uses.
+    let applied = match &pinned {
+        Some(view) => view.page(lines, offset, line_count, || {
+            onecall::answer_lines(root, binary_id, session, entry, &artifact, 0, line_count)
+        })?,
+        None => None,
+    };
+    summary.ordered = applied.as_ref().is_some_and(|applied| applied.ordered);
     let mut commented = BTreeSet::new();
-    // A declaration is rewritten only when every use of it is shown in the
-    // same answer. If names the annotation layer adds push the page over
-    // one answer's budget, print it again without the declaration edits.
-    let semantic = whole
-        && applied
-            .as_ref()
-            .is_some_and(crate::types::present::declaration_rewritten);
-    let snapshot = semantic.then(|| summary.clone());
-    let commented_before = semantic.then(|| commented.clone());
-    let mut rewritten = weave(
+    let rewritten = weave(
         set,
         library,
         entry,
-        &artifact,
+        pins,
         lines,
         applied.as_ref(),
         &mut commented,
         summary,
     );
-    let mut declaration_dropped = false;
-    if semantic && would_cut(&rewritten, answer_bytes) {
-        *summary = snapshot.expect("a semantic rewrite has a snapshot");
-        commented = commented_before.expect("a semantic rewrite has a snapshot");
-        applied = pinned
-            .as_ref()
-            .and_then(|view| view.apply(lines, &definitions, false));
-        declaration_dropped = true;
-        rewritten = weave(
-            set,
-            library,
-            entry,
-            &artifact,
-            lines,
-            applied.as_ref(),
-            &mut commented,
-            summary,
-        );
-    }
-    // The type is stored and was applied, but its declaration and uses do
-    // not fit one answer at this budget: say so instead of leaving an
-    // `applied` summary with no substitution saying why.
-    if declaration_dropped && let Some(applied) = applied.as_mut() {
-        applied.summary["partial"] = json!(true);
-        applied.summary["unshown"] = json!(
-            "the rewritten declaration and every use of it do not fit this answer's reply budget, so the type is left unshown; a decompile with a larger max_reply_bytes or max_bytes shows it"
-        );
-    }
     if evidence {
         if let Some(applied) = applied {
             summary.types = Some(applied.summary);
@@ -901,7 +907,7 @@ fn rewrite_decompilation(
         summary.types = Some(if cut {
             // The reply's substitutions must be the ones it shows: a
             // substitution on a line the budget cut is not listed.
-            crate::types::present::summary_kept(&applied, kept)
+            crate::types::present::summary_kept(&applied, lines, kept)
         } else {
             applied.summary
         });
@@ -984,27 +990,13 @@ fn answer_budget(max_bytes: Option<usize>, reply_bytes: Option<usize>) -> usize 
         .min(reply_bytes.unwrap_or(usize::MAX))
 }
 
-/// Whether [`replace_pseudocode_page`] would leave a line out at `budget`.
-fn would_cut(lines: &[String], budget: usize) -> bool {
-    let mut bytes = 0usize;
-    let mut kept = 0usize;
-    for line in lines {
-        if bytes + line.len() + 1 > budget && kept > 0 {
-            return true;
-        }
-        bytes += line.len() + 1;
-        kept += 1;
-    }
-    false
-}
-
 /// The page's lines with the set's names and the types layer's edits.
 #[allow(clippy::too_many_arguments)]
 fn weave(
     set: &AnnotationSet,
     library: Option<&Applied>,
     entry: u64,
-    artifact: &str,
+    pins: Pins<'_>,
     lines: &[SourceLine],
     applied: Option<&crate::types::present::Applied>,
     commented: &mut BTreeSet<u64>,
@@ -1018,8 +1010,9 @@ fn weave(
                 .and_then(|applied| applied.edits.get(index))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let moved = applied.map_or(&[][..], |applied| applied.moved(index));
             rewrite_line(
-                set, library, entry, artifact, line, edits, commented, summary,
+                set, library, entry, pins, line, edits, moved, commented, summary,
             )
         })
         .collect()
@@ -1030,20 +1023,59 @@ fn rewrite_line(
     set: &AnnotationSet,
     library: Option<&Applied>,
     entry: u64,
-    artifact: &str,
+    pins: Pins<'_>,
     line: &SourceLine,
     edits: &[crate::types::present::LineEdit],
+    moved: &[Moved],
     commented: &mut BTreeSet<u64>,
     summary: &mut Summary,
 ) -> String {
     let mut tokens: Vec<_> = line.tokens.iter().collect();
     tokens.sort_by_key(|token| token.start);
     let mut out = String::with_capacity(line.text.len());
-    let mut last = 0;
+    let whole = Part::line(line.text.len());
+    let mut write = |part: &Part| {
+        write_part(
+            set, library, entry, pins, line, &tokens, edits, part, &mut out, summary,
+        );
+    };
+    if moved.is_empty() {
+        write(&whole);
+    } else {
+        whole.split(moved).iter().for_each(write);
+    }
+    if let Some(source) = &line.source
+        && let Some(comment) = set.comment(ADDRESS_COMMENT, source.address)
+        && commented.insert(source.address)
+    {
+        let (comment, _) = shown_comment(comment);
+        out.push_str("  // ");
+        out.push_str(&comment);
+        summary.comments_shown += 1;
+    }
+    out
+}
+
+/// Write a piece of a line behind `out`.
+#[allow(clippy::too_many_arguments)]
+fn write_part(
+    set: &AnnotationSet,
+    library: Option<&Applied>,
+    entry: u64,
+    pins: Pins<'_>,
+    line: &SourceLine,
+    tokens: &[&crate::decompile::tokens::Token],
+    edits: &[crate::types::present::LineEdit],
+    part: &Part,
+    out: &mut String,
+    summary: &mut Summary,
+) {
+    let mut last = part.range.start;
     let mut edits = edits
         .iter()
         .filter(|edit| {
             edit.start <= edit.end
+                && part.has(edit.start, edit.end)
                 && line.text.is_char_boundary(edit.start)
                 && line.text.is_char_boundary(edit.end)
                 && edit.end <= line.text.len()
@@ -1051,6 +1083,9 @@ fn rewrite_line(
         .peekable();
     for token in tokens {
         let start = token.start as usize;
+        if !part.range.contains(&start) {
+            continue;
+        }
         let end = start + usize::from(token.len);
         // Type edits (sorted, not overlapping) take their whole range.
         while let Some(edit) = edits.peek() {
@@ -1102,8 +1137,7 @@ fn rewrite_line(
                 let generated = (token.kind == TokenKind::Local)
                     .then(|| counter_generated_name(original, entity))
                     .flatten();
-                let named =
-                    variable_annotation(set, entry, artifact, original, generated.as_deref());
+                let named = variable_annotation(set, entry, pins, original, generated.as_deref());
                 // A counter whose name the set gives something else, and
                 // that is not named itself, prints as its generated name.
                 if named.is_none()
@@ -1145,17 +1179,7 @@ fn rewrite_line(
             last = edit.end;
         }
     }
-    out.push_str(&line.text[last..]);
-    if let Some(source) = &line.source
-        && let Some(comment) = set.comment(ADDRESS_COMMENT, source.address)
-        && commented.insert(source.address)
-    {
-        let (comment, _) = shown_comment(comment);
-        out.push_str("  // ");
-        out.push_str(&comment);
-        summary.comments_shown += 1;
-    }
-    out
+    out.push_str(&line.text[last..part.range.end]);
 }
 
 /// The `kind` of a substitution that prints a loop counter as its
@@ -1176,6 +1200,128 @@ pub(crate) fn counter_generated_name(text: &str, entity: Option<EntityRef>) -> O
     }
 }
 
+/// The text a name or a type of a variable is looked up for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pins<'a> {
+    /// The decompilation the text is of.
+    pub(crate) artifact: &'a str,
+    /// Older decompilations of the function with the same lines
+    /// ([`earlier_texts`]).
+    pub(crate) same: &'a [String],
+    /// The first number its variables leave out ([`first_left_out`]).
+    pub(crate) left_out: Option<u32>,
+}
+
+impl Pins<'_> {
+    /// Whether an entry saved for `variable` is about the text: it is pinned
+    /// to it or to an older one with the same lines, or has no pin and the
+    /// variable is the one it always was.
+    pub(crate) fn apply_to(&self, variable: &str, entry: &super::Entry) -> bool {
+        match entry.value["pin"].as_str() {
+            Some(pin) => pin == self.artifact || self.same.iter().any(|same| same == pin),
+            None => !variable_number(variable.as_bytes()).is_some_and(|n| self.leaves_out(n)),
+        }
+    }
+
+    /// Whether `v<number>` may have been another variable before.
+    fn leaves_out(&self, number: u32) -> bool {
+        self.left_out.is_some_and(|first| number >= first)
+    }
+}
+
+impl<'a> From<&'a str> for Pins<'a> {
+    fn from(artifact: &'a str) -> Self {
+        Self {
+            artifact,
+            same: &[],
+            left_out: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for Pins<'a> {
+    fn from(artifact: &'a String) -> Self {
+        artifact.as_str().into()
+    }
+}
+
+/// Whether two decompilations of function `entry` have the same lines. Both
+/// are read once for all pages: the answer is kept with the set.
+pub(super) fn same_lines(
+    root: &Path,
+    binary_id: &str,
+    set: &AnnotationSet,
+    entry: u64,
+    one: &str,
+    other: &str,
+) -> Result<bool> {
+    let read = || crate::decomp_store::same_text(root, binary_id, entry, one, other);
+    let same = set.try_memo(&format!("names.same/{entry:x}/{one}/{other}"), read)?;
+    Ok(*same)
+}
+
+/// Older decompilations of one function that are compared with the text
+/// shown, the ones named last first.
+const MAX_EARLIER_TEXTS: usize = 4;
+
+/// The older decompilations of function `entry` whose text is line for line
+/// that of `artifact`, among those its variables are named (or, with `types`,
+/// typed) against. Each release makes a new artifact of a function, also
+/// where its text stays, and a name must not get lost by that. Where the text
+/// differs, or can no longer be read, nothing is guessed: the names wait, and
+/// `summary` says how many and where their text is.
+fn earlier_texts(
+    root: &Path,
+    binary_id: &str,
+    set: &AnnotationSet,
+    entry: u64,
+    artifact: &str,
+    types: bool,
+    summary: &mut Summary,
+) -> Vec<String> {
+    let prefix = format!("0x{entry:x}/");
+    let kinds = [VARIABLE_NAME, crate::types::store::VARIABLE];
+    let mut pinned: BTreeMap<&str, (u64, BTreeSet<&str>)> = BTreeMap::new();
+    for kind in &kinds[..1 + usize::from(types)] {
+        for (key, annotation) in set.prefixed(kind, &prefix) {
+            if let Some(pin) = annotation.value["pin"].as_str()
+                && pin != artifact
+            {
+                let (revision, names) = pinned.entry(pin).or_default();
+                *revision = annotation.revision.max(*revision);
+                names.insert(&key[prefix.len()..]);
+            }
+        }
+    }
+    let mut pinned: Vec<_> = pinned.into_iter().collect();
+    pinned.sort_by_key(|&(pin, (revision, _))| (std::cmp::Reverse(revision), pin));
+    let mut same = Vec::new();
+    for (index, (pin, (_, names))) in pinned.into_iter().enumerate() {
+        let state = if index < MAX_EARLIER_TEXTS {
+            match same_lines(root, binary_id, set, entry, pin, artifact) {
+                Ok(true) => {
+                    summary
+                        .kept
+                        .push(json!({"artifact_id": pin, "names": names.len()}));
+                    same.push(pin.to_owned());
+                    continue;
+                }
+                Ok(false) => "other_text",
+                Err(_) => "unavailable",
+            }
+        } else {
+            "not_compared"
+        };
+        if summary.stale_texts.len() < MAX_LISTED_STALE {
+            summary
+                .stale_texts
+                .push(json!({"artifact_id": pin, "names": names.len(), "state": state}));
+        }
+        summary.stale.extend(names.into_iter().map(str::to_owned));
+    }
+    same
+}
+
 /// The name a [`VARIABLE_NAME`] annotation gives the local of function
 /// `entry` printed as `original`: the one keyed by that text, else, for a
 /// loop counter, the one keyed by its `generated` name (saved before the
@@ -1183,20 +1329,83 @@ pub(crate) fn counter_generated_name(text: &str, entity: Option<EntityRef>) -> O
 pub(crate) fn variable_annotation<'s>(
     set: &'s AnnotationSet,
     entry: u64,
-    artifact: &str,
+    pins: Pins<'_>,
     original: &str,
     generated: Option<&str>,
 ) -> Option<&'s str> {
     let named = |identifier: &str| {
         set.get(VARIABLE_NAME, &variable_key(entry, identifier))
-            .filter(|annotation| {
-                annotation.value["pin"]
-                    .as_str()
-                    .is_none_or(|pin| pin == artifact)
-            })
+            .filter(|annotation| pins.apply_to(identifier, annotation))
             .and_then(|annotation| annotation.value["name"].as_str())
     };
     named(original).or_else(|| named(generated?))
+}
+
+/// The variables `v<n>` below `prefix` that have a name or a type without a
+/// pin, with their numbers.
+fn unpinned<'s>(
+    set: &'s AnnotationSet,
+    prefix: &'s str,
+) -> impl Iterator<Item = (u32, &'s str)> + 's {
+    [VARIABLE_NAME, crate::types::store::VARIABLE]
+        .into_iter()
+        .flat_map(move |kind| set.prefixed(kind, prefix))
+        .filter(|(_, annotation)| annotation.value["pin"].is_null())
+        .filter_map(move |(key, _)| {
+            let variable = &key[prefix.len()..];
+            Some((variable_number(variable.as_bytes())?, variable))
+        })
+}
+
+/// The first number the variables of decompilation `artifact` of function
+/// `entry` leave out.
+///
+/// Since bit 60 a variable does not get a number `n` when the text prints
+/// `v<n>` for a register, a function or a global. From the first number left
+/// out on, `v<n>` was another variable before, and an entry without a pin
+/// does not say which text it was given for. `text` hands every line of the
+/// function to its argument. It is read only when such an entry exists, and
+/// once for all pages: the answer is kept with the set.
+fn first_left_out(
+    set: &AnnotationSet,
+    entry: u64,
+    artifact: &str,
+    text: impl FnOnce(&mut dyn FnMut(&SourceLine)) -> Result<()>,
+) -> Result<Option<u32>> {
+    if unpinned(set, &format!("0x{entry:x}/")).next().is_none() {
+        return Ok(None);
+    }
+    let first = || {
+        let mut variables = BTreeSet::new();
+        let mut others = BTreeSet::new();
+        text(&mut |line| {
+            for token in &line.tokens {
+                if let (TokenKind::Local, Some(EntityRef::Variable { id })) =
+                    (token.kind, token.entity)
+                {
+                    variables.insert(id);
+                } else if token.kind != TokenKind::Local {
+                    let start = token.start as usize;
+                    let word = line
+                        .text
+                        .as_bytes()
+                        .get(start..start + usize::from(token.len));
+                    others.extend(word.and_then(variable_number));
+                }
+            }
+            // The register that labels an operand (`v1=v2`) is no token.
+            let outside = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            for (at, _) in line.text.match_indices('=') {
+                let word = line.text[..at].rsplit(outside).next().unwrap_or_default();
+                others.extend(variable_number(word.as_bytes()));
+            }
+        })?;
+        let last = variables.last().copied().unwrap_or(0);
+        let first = others.difference(&variables).min().copied();
+        anyhow::Ok(first.filter(|number| *number < last))
+    };
+    let key = format!("names.left_out/{entry:x}/{artifact}");
+    Ok(*set.try_memo(&key, first)?)
 }
 
 /// The loop-counter names (`i`, `j`, `k`) the set gives another meaning
@@ -1206,15 +1415,11 @@ pub(crate) fn variable_annotation<'s>(
 pub(crate) fn claimed_counter_names(
     set: &AnnotationSet,
     entry: u64,
-    artifact: &str,
+    pins: Pins<'_>,
 ) -> BTreeSet<String> {
     let prefix = format!("0x{entry:x}/");
     set.prefixed(VARIABLE_NAME, &prefix)
-        .filter(|(_, annotation)| {
-            annotation.value["pin"]
-                .as_str()
-                .is_none_or(|pin| pin == artifact)
-        })
+        .filter(|(key, annotation)| pins.apply_to(&key[prefix.len()..], annotation))
         .filter_map(|(_, annotation)| annotation.value["name"].as_str())
         .filter(|name| crate::decompile::emit_text::is_loop_counter_name(name))
         .chain(
@@ -1377,6 +1582,7 @@ pub fn find_function(
         note_annotation_matches(answer, indexed, false);
         return;
     };
+    set.note_left_out(answer);
     let mut found = set.search_names(&query.text, query.contains, query.ignore_case);
     // Counts must be exact: the scan is linear over stored signatures
     // anyway, and only the listed rows are capped.
@@ -1521,6 +1727,25 @@ mod tests {
             entity,
             assumption: None,
         }
+    }
+
+    #[test]
+    fn the_reasons_of_the_types_stand_beside_those_of_the_decompilation() {
+        let mut complete = json!({"status": "complete"});
+        mark_partial(&mut complete, "types: a".to_owned());
+        mark_partial(&mut complete, "types: b".to_owned());
+        assert_eq!(
+            complete,
+            json!({"status": "partial", "partial_reasons": ["types: a", "types: b"]})
+        );
+        let own = json!({"state": "incomplete", "reasons": [{"reason": "unwind_part"}]});
+        let mut partial = json!({"status": "partial", "partial_reasons": {"decompilation": own}});
+        mark_partial(&mut partial, "types: a".to_owned());
+        mark_partial(&mut partial, "types: b".to_owned());
+        assert_eq!(
+            partial["partial_reasons"],
+            json!({"decompilation": own, "types": ["types: a", "types: b"]})
+        );
     }
 
     fn entry(value: Value) -> Entry {
@@ -1681,8 +1906,9 @@ mod tests {
             &set,
             None,
             0x1000,
-            &"a".repeat(64),
+            (&"a".repeat(64)).into(),
             &line,
+            &[],
             &[],
             &mut commented,
             &mut summary,
@@ -1698,8 +1924,9 @@ mod tests {
             &set,
             None,
             0x1000,
-            &"a".repeat(64),
+            (&"a".repeat(64)).into(),
             &line,
+            &[],
             &[],
             &mut commented,
             &mut summary,
@@ -1711,13 +1938,46 @@ mod tests {
             &set,
             None,
             0x1000,
-            &"c".repeat(64),
+            (&"c".repeat(64)).into(),
             &line,
+            &[],
             &[],
             &mut BTreeSet::new(),
             &mut other,
         );
         assert!(out.starts_with("v1 = do_work(v2, g_table"), "{out}");
+        // Arguments that change their places keep their names and what is put
+        // in front of them.
+        let place = |start, end, from, to| Moved {
+            line: 0,
+            start,
+            end,
+            from,
+            to,
+        };
+        let edits = [crate::types::present::LineEdit {
+            start: 18,
+            end: 18,
+            text: "(int)".into(),
+            kind: "value",
+            was: String::new(),
+            declared: None,
+        }];
+        let out = rewrite_line(
+            &set,
+            None,
+            0x1000,
+            (&"a".repeat(64)).into(),
+            &line,
+            &edits,
+            &[place(14, 16, 18, 27), place(18, 27, 14, 16)],
+            &mut BTreeSet::new(),
+            &mut Summary::default(),
+        );
+        assert_eq!(
+            out,
+            "count = do_work((int)g_table, v2, \"v1 sub_2000\");  // checks the length"
+        );
     }
 
     /// One line of locals: `(text, variable number)` tokens joined by
@@ -1752,20 +2012,134 @@ mod tests {
     fn rewrite_locals(set: &AnnotationSet, locals: &[(&str, u32)]) -> (String, Summary) {
         let artifact = "a".repeat(64);
         let mut summary = Summary {
-            claimed: claimed_counter_names(set, 0x1000, &artifact),
+            claimed: claimed_counter_names(set, 0x1000, (&artifact).into()),
             ..Summary::default()
         };
         let out = rewrite_line(
             set,
             None,
             0x1000,
-            &artifact,
+            (&artifact).into(),
             &locals_line(locals),
+            &[],
             &[],
             &mut BTreeSet::new(),
             &mut summary,
         );
         (out, summary)
+    }
+
+    #[test]
+    fn a_name_without_a_pin_goes_to_no_other_variable() {
+        let line = |text: &str, tokens: &[(&str, TokenKind)]| {
+            let mut at = 0;
+            let tokens = tokens.iter().map(|&(word, kind)| {
+                at += text[at..].find(word).unwrap();
+                let entity = (kind == TokenKind::Local).then(|| EntityRef::Variable {
+                    id: word[1..].parse().unwrap(),
+                });
+                let token = token(at as u32, word.len() as u16, kind, entity);
+                at += word.len();
+                token
+            });
+            SourceLine {
+                tokens: tokens.collect(),
+                text: text.to_owned(),
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+            }
+        };
+        use TokenKind::{Local, Param};
+        let header = line(
+            "uint64_t f(uint128_t v0, uint128_t v2) {",
+            &[("v0", Param), ("v2", Param)],
+        );
+        let mut set = AnnotationSet::default();
+        for (variable, pin) in [("v0", None), ("v1", None), ("v2", None), ("v3", None)]
+            .into_iter()
+            .chain([("v4", Some("a".repeat(64))), ("x0", None)])
+        {
+            set.insert_for_tests(
+                VARIABLE_NAME,
+                &variable_key(0x1000, variable),
+                entry(json!({"name": format!("name_{variable}"), "pin": pin})),
+            );
+        }
+        set.insert_for_tests(
+            crate::types::store::VARIABLE,
+            &variable_key(0x1000, "v5"),
+            entry(json!({"type": {"int": 4}})),
+        );
+        let left_out = |set: &AnnotationSet, artifact: &str, lines: &[&SourceLine]| {
+            let visit = |visit: &mut dyn FnMut(&SourceLine)| {
+                lines.iter().for_each(|line| visit(line));
+                Ok(())
+            };
+            first_left_out(set, 0x1000, artifact, visit).unwrap()
+        };
+        let withheld = |artifact: &str, lines: &[&SourceLine]| {
+            let left_out = left_out(&set, artifact, lines);
+            let pins = Pins {
+                artifact,
+                same: &[],
+                left_out,
+            };
+            let named = |variable: &String| {
+                variable_annotation(&set, 0x1000, pins, variable, None).is_none()
+            };
+            let mut hidden: Vec<String> = (0..=4).map(|n| format!("v{n}")).collect();
+            hidden.push("x0".to_owned());
+            hidden.retain(named);
+            hidden
+        };
+        let pinned = "a".repeat(64);
+        // `v2` is a register, so the second variable is `v3`: `v1` is what
+        // it was, `v2` and `v3` are not. `v4` says which text it is for.
+        let body = line(
+            "    v3 = v1 + v2;",
+            &[("v3", Local), ("v1", Local), ("v2", Param)],
+        );
+        assert_eq!(withheld(&pinned, &[&header, &body]), ["v2", "v3"]);
+        assert_eq!(withheld("b", &[&header, &body]), ["v2", "v3", "v4"]);
+        // Every variable has the number it always had.
+        let body = line("    v1 = v2;", &[("v1", Local), ("v2", Param)]);
+        assert_eq!(withheld("c", &[&header, &body]), ["v4"]);
+        // A text of an earlier release uses the number twice.
+        let body = line(
+            "    v2 = v3 + v1;",
+            &[("v2", Local), ("v3", Local), ("v1", Local)],
+        );
+        assert_eq!(withheld("d", &[&header, &body]), ["v4"]);
+        // The register that labels an operand is no token.
+        let body = line("    v3 = f(v1=v2);", &[("v3", Local), ("v2", Local)]);
+        assert_eq!(withheld("e", &[&body]), ["v1", "v2", "v3", "v4"]);
+        // The type of `v5` has no pin either.
+        let variables: Vec<_> = unpinned(&set, "0x1000/").collect();
+        let all = [(1, "v1"), (2, "v2"), (3, "v3"), (5, "v5")];
+        assert_eq!(variables, all);
+
+        // The text is read once for all pages, and a failure is not kept.
+        let reads = std::cell::Cell::new(0);
+        for fails in [true, false, true] {
+            let first = first_left_out(&set, 0x1000, "f", |visit| {
+                reads.set(reads.get() + 1);
+                ensure!(!fails, "the text cannot be read");
+                visit(&body);
+                Ok(())
+            });
+            assert_eq!(first.ok(), (reads.get() == 2).then_some(Some(1)));
+        }
+        assert_eq!(reads.get(), 2);
+        // It is not read for names that have their pin.
+        let mut set = AnnotationSet::default();
+        set.insert_for_tests(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v4"),
+            entry(json!({"name": "name_v4", "pin": pinned})),
+        );
+        let first = first_left_out(&set, 0x1000, "f", |_| panic!("the text is read"));
+        assert_eq!(first.unwrap(), None);
     }
 
     /// Semantic bit 93 prints a counter that printed as `v3` as `i`: a
@@ -1869,8 +2243,9 @@ mod tests {
                 &set,
                 None,
                 0x1000,
-                &"a".repeat(64),
+                (&"a".repeat(64)).into(),
                 &line,
+                &[],
                 &[],
                 &mut BTreeSet::new(),
                 &mut summary,
@@ -1969,15 +2344,17 @@ mod tests {
             text: "v1\n// injected".to_owned(),
             kind: "parameter",
             was: "v1".to_owned(),
+            declared: None,
         }];
         let mut summary = Summary::default();
         let out = rewrite_line(
             &set,
             None,
             0x1000,
-            &"a".repeat(64),
+            (&"a".repeat(64)).into(),
             &line,
             &edits,
+            &[],
             &mut BTreeSet::new(),
             &mut summary,
         );

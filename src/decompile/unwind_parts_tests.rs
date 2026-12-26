@@ -961,6 +961,10 @@ impl CalleeSource for Answers<'_> {
             .map(Arc::new)
     }
 
+    fn unwind_entry_later(&self, entry: u64) -> Option<Arc<UnwindEntry>> {
+        self.index.later(self.image, entry).map(Arc::new)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<OwnerRow> {
         self.index.owner(self.image, address)
     }
@@ -1302,7 +1306,8 @@ fn a_long_double_left_in_st0_at_the_return_is_a_reason() {
         },
     )
     .unwrap();
-    assert_eq!(x87_result(&graph), Some((LOAD + 2, 1)));
+    assert_eq!(x87_result(&graph, true), Some((LOAD + 2, 1)));
+    assert_eq!(x87_result(&graph, false), Some((LOAD + 2, 1)));
     let old = pipeline::run_with(
         &graph,
         &Context::for_profile(profile::before_unwind_parts()),
@@ -1349,7 +1354,7 @@ fn a_long_double_left_in_st0_at_the_return_is_a_reason() {
             },
         )
         .unwrap();
-        assert_eq!(x87_result(&graph), None);
+        assert_eq!(x87_result(&graph, true), None);
     }
 }
 
@@ -1661,4 +1666,170 @@ fn the_observed_call_site_count_includes_ranges_omitted_per_pad() {
     landing_pads(&mut report, &entry, &table, &graph);
     let observed = report.pads.unwrap().observed;
     assert!(observed.contains("and 2 more"), "{observed}");
+}
+
+/// The tables of the other ELF architectures, of x86-64 images without an
+/// index and of Mach-O images belong to semantic bit 60: under the profile
+/// 0.2.4 served, the text and the status stay.
+#[test]
+fn tables_0_2_4_did_not_read_are_read_under_bit_60_only() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    use DecompilationStatus::{Complete, Partial};
+    for (name, entry, shown, then) in [
+        ("pads-aarch64.elf", 0x106d4, true, Complete),
+        ("pads-riscv64.elf", 0x16fc, false, Complete),
+        // The call that reads the program counter is not modeled.
+        ("pads-i386.elf", 0x14b0, false, Partial),
+        ("pads-x86_64-noindex.elf", 0x1630, true, Complete),
+        ("pads-compact.dylib", 0x550, true, Complete),
+        ("pads-framed.dylib", 0x550, true, Complete),
+    ] {
+        let image =
+            Image::open(&fixtures.join("tests/fixtures/elf_exceptions").join(name)).unwrap();
+        let answers = Answers {
+            image: &image,
+            index: UnwindIndex::build(&image).unwrap(),
+            pads: true,
+        };
+        let limits = crate::analysis::Limits {
+            max_instructions: 1000,
+            max_blocks: 100,
+        };
+        let graph = crate::analysis::analyze_function(&image, entry, limits).unwrap();
+        let run = |profile| {
+            pipeline::run_with(&graph, &Context::for_profile(profile), &answers).decompilation
+        };
+        let text = |decompilation: &Decompilation| {
+            let lines = decompilation.lines.iter().map(|line| line.text.as_str());
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        let before = run(profile::before_outputs_025());
+        let now = run(profile::current());
+        assert_eq!(before.status, then, "{name}");
+        assert!(!text(&before).contains("landing pad"), "{}", text(&before));
+        assert_eq!(text(&now).contains(SHOWN_NOTE), shown, "{}", text(&now));
+        assert_eq!(text(&now).contains(PADS_NOTE), !shown, "{}", text(&now));
+        assert_eq!(now.status == DecompilationStatus::Complete, shown, "{name}");
+    }
+}
+
+/// A table that does not read is said to be unread, whatever its bytes.
+#[test]
+fn a_damaged_aarch64_table_is_reported_and_never_a_silent_complete() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let original =
+        std::fs::read(fixtures.join("tests/fixtures/elf_exceptions/pads-aarch64.elf")).unwrap();
+    let scratch = crate::strings::fixtures::Scratch::new("damaged-aarch64-lsda");
+    let path = crate::strings::fixtures::write(&scratch.0, &original);
+    let image = Image::open(&path).unwrap();
+    let index = UnwindIndex::build(&image).unwrap();
+    let (entry, table) = image
+        .unwind_index_rows()
+        .unwrap()
+        .iter()
+        .find_map(|row| Some((row.0, index.entry(&image, row.0)?.exceptions?)))
+        .unwrap();
+    assert!(table.unread.is_none() && !table.pads.is_empty());
+    // An FDE that points to no CIE may still name a table.
+    let fde = index.entry(&image, entry).unwrap().record_file_offset;
+    let mut bytes = original.clone();
+    bytes[fde.unwrap() as usize + 4] ^= 0x40;
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let damaged = UnwindIndex::build(&image)
+        .unwrap()
+        .entry(&image, entry)
+        .unwrap();
+    assert_eq!(
+        damaged.exceptions.unwrap().unread.as_deref(),
+        Some(FDE_UNREAD)
+    );
+    let at = table.lsda_file_offset.unwrap() as usize;
+    // Each byte of the header and of the first rows, with three values.
+    for offset in 0..16 {
+        for value in [0x00, 0x7f, 0xff] {
+            let mut bytes = original.clone();
+            if bytes[at + offset] == value {
+                continue;
+            }
+            bytes[at + offset] = value;
+            let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+            let image = Image::open(&path).unwrap();
+            let index = UnwindIndex::build(&image).unwrap();
+            let exceptions = index
+                .entry(&image, entry)
+                .and_then(|entry| entry.exceptions);
+            if (offset, value) == (4, 0) {
+                // A call-site table of length zero is what compilers write for
+                // a `noexcept` function: it is read, and names no pad.
+                assert!(exceptions.is_none());
+                continue;
+            }
+            let exceptions =
+                exceptions.unwrap_or_else(|| panic!("byte {offset} = {value:#x}: nothing is said"));
+            assert!(
+                exceptions.unread.is_some()
+                    || exceptions.stopped_at.is_some()
+                    || !exceptions.pads.is_empty(),
+                "byte {offset} = {value:#x}"
+            );
+        }
+    }
+}
+
+/// What an ARM exception index says of a function whose handlers are not in
+/// a C++ exception table, by the words of its row and of its table entry.
+#[test]
+fn an_arm_exception_index_row_says_what_its_function_has() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let original =
+        std::fs::read(fixtures.join("tests/fixtures/elf_exceptions/pads-arm.elf")).unwrap();
+    let scratch = crate::strings::fixtures::Scratch::new("arm-exidx");
+    // `caught`: its row and its table entry, which are where they are mapped.
+    const ENTRY: u64 = 0x10444;
+    const ROW: usize = 0x388;
+    const TABLE: usize = 0x3e8;
+    let said = |changes: &[(usize, u32)]| {
+        let mut bytes = original.clone();
+        for &(at, word) in changes {
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+        let image = Image::open(&path).unwrap();
+        let index = UnwindIndex::build(&image).unwrap();
+        index.entry(&image, ENTRY)
+    };
+    let found = said(&[]).unwrap();
+    assert_eq!(found.record_kind, Some(RecordKind::ArmExidx));
+    assert_eq!(found.record, Some(ROW as u64));
+    assert_eq!(found.exceptions.unwrap().pads.len(), 2);
+    let word = |at: usize| u32::from_le_bytes(original[at..at + 4].try_into().unwrap());
+    assert_eq!(word(ROW + 4) as usize, TABLE - (ROW + 4));
+    // Unwinding stops here, or the row holds the unwind instructions.
+    assert_eq!(said(&[(ROW + 4, 1)]), None);
+    assert_eq!(said(&[(ROW + 4, 0x80b0_b0b0)]), None);
+    // A routine of the ABI without descriptors, with some, and reserved.
+    assert_eq!(said(&[(TABLE, 0x80b0_b0b0), (TABLE + 4, 0)]), None);
+    assert_eq!(said(&[(TABLE, 0x8101_b0b0), (TABLE + 8, 0)]), None);
+    for changes in [
+        &[(TABLE, 0x80b0_b0b0), (TABLE + 4, 0x0004_0001)][..],
+        &[(TABLE, 0x8300_0000)],
+        // An entry outside the file.
+        &[(ROW + 4, 0x3000_0000)],
+        // More unwind instructions than there are bytes.
+        &[(TABLE + 4, 0xff00_0000)],
+    ] {
+        let table = said(changes).unwrap().exceptions.unwrap();
+        assert!(
+            table.unread.is_some() || table.stopped_at.is_some(),
+            "{changes:x?}: {table:?}"
+        );
+    }
+    // Rows that are not in the order of their functions: the second starts at
+    // 0x10000.
+    let unread = said(&[(ROW + 8, 0xfc70)]).unwrap().exceptions.unwrap();
+    assert!(
+        unread.unread.unwrap().contains("not in the order"),
+        "the index is not read"
+    );
 }

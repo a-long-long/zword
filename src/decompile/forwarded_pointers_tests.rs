@@ -105,7 +105,9 @@ fn a_forwarded_parameter_takes_the_type_its_callees_agree_on() {
     assert!(asked > 0);
     assert_eq!(
         old.profile.id ^ new.profile.id,
-        profile::FORWARDED_POINTERS_PROFILE_OFFSET | profile::ITANIUM_NAMES_PROFILE_OFFSET
+        profile::FORWARDED_POINTERS_PROFILE_OFFSET
+            | profile::ITANIUM_NAMES_PROFILE_OFFSET
+            | profile::OUTPUTS_025_PROFILE_OFFSET
     );
     let (before, text) = (old.decompilation.text(), new.decompilation.text());
     assert!(before.contains("(uint64_t rdi)"), "{before}");

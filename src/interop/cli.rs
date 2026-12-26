@@ -151,6 +151,7 @@ pub fn render(session: &Session<'_>, format: Format, class: &str) -> Result<(Val
         reply["message"] =
             json!("The binary has no saved annotations: the file holds a header only.");
     }
+    set.note_left_out(&mut reply);
     Ok((reply, text))
 }
 

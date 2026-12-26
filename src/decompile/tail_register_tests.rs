@@ -72,8 +72,10 @@ fn stays_a_jump(name: &str, graph: &FunctionGraph) {
     }
 }
 
-/// The tail call of `mov x2, x0; mov w0, w1; br x2`.
-const A64_CALL: &str = "return (((uint64_t (*)())x0)((uint32_t)x1, x1, x0) \
+/// The tail call of `mov x2, x0; mov w0, w1; br x2`: `f(x)` in the source.
+/// X2 holds the target and is no argument; X1 in front of it was not
+/// touched, so it is marked.
+const A64_CALL: &str = "return (((uint64_t (*)())x0)((uint32_t)x1, /*?*/ x1) \
                         /* arguments inferred */); /* tail call */";
 /// The tail call of `mov rax, rdi; mov edi, esi; jmp rax`.
 const X64_CALL: &str =
@@ -145,9 +147,8 @@ fn lone_x64(body: &[&'static str]) -> FunctionGraph {
 fn a_jump_through_an_argument_register_beside_a_return_is_a_tail_call() {
     for format in ["elf", "macho"] {
         let text = now_a_tail_call(format, &dispatch_a64(format, &[MOV_X2_X0, MOV_W0_W1]));
-        // The second parameter is in the signature, and the call passes
-        // what the three argument registers the function names hold: W1
-        // in X0, X1 as it arrived, and the target itself, left in X2.
+        // The second parameter is in the signature: the call passes W1 on,
+        // in X0.
         assert!(text.contains("(uint64_t x0, uint64_t x1) {"), "{text}");
         assert!(text.contains("if (x0 == 0) return 0xffffffff;"), "{text}");
         assert!(text.contains(A64_CALL), "{format}: {text}");
@@ -160,6 +161,8 @@ fn a_lone_jump_through_an_argument_register_is_a_tail_call() {
     let text = now_a_tail_call("aarch64", &lone_a64(&[MOV_X2_X0, MOV_W0_W1]));
     assert!(text.contains(A64_CALL), "{text}");
     // `br x2` alone writes no register: a thunk through the caller's X2.
+    // The two registers before it may be arguments it hands on, and are
+    // marked; the note says that nothing changes on the way.
     let graph = lone_a64(&[]);
     let old = run(&graph, profile::before_mixed_tail_jumps());
     assert!(old.decompilation.text().contains("__jump_indirect(x2);"));
@@ -168,7 +171,29 @@ fn a_lone_jump_through_an_argument_register_is_a_tail_call() {
     let text = new.decompilation.text();
     assert!(
         text.contains(
-            "return (((uint64_t (*)())x2)(/* unknown arguments */)); /* tail call: thunk; \
+            "return (((uint64_t (*)())x2)(/*?*/ x0, /*?*/ x1) /* arguments inferred */); \
+             /* tail call: thunk; every register, floating-point included, passes through \
+             unchanged */"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("(uint64_t x0, uint64_t x1, uint64_t x2) {"),
+        "{text}"
+    );
+    assert_eq!(new.decompilation.status, DecompilationStatus::Complete);
+    // `br x0` alone: no register stands before the pointer, and nothing says
+    // whether one behind it is an argument.
+    let graph = graph_of(
+        "elf",
+        "aarch64",
+        &[(0x102f4, &[("00001fd6", "indirect_branch", &[])])],
+    );
+    let new = run(&graph, profile::current());
+    let text = new.decompilation.text();
+    assert!(
+        text.contains(
+            "return (((uint64_t (*)())x0)(/* unknown arguments */)); /* tail call: thunk; \
              every register, floating-point included, passes through unchanged */"
         ),
         "{text}"

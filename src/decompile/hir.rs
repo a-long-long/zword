@@ -160,6 +160,21 @@ pub enum IssueKind {
     SecondResultInX1,
     /// The same for RDX under System V AMD64 (`pair_results`).
     SecondResultInRdx,
+    /// The same for the second half of a 64-bit result: EDX on i386
+    /// (`results_i386` for PE code), V1 under MIPS O32, R4 under the 32-bit
+    /// PowerPC ABI.
+    SecondResultInEdx,
+    SecondResultInV1,
+    SecondResultInR4,
+    /// The same for R1 of 32-bit ARM code.
+    SecondResultInArmR1,
+    /// The AArch64 call at the address gets an address of the function's own
+    /// stack in X8 and may write the object there, and the pseudocode does not
+    /// show it (`result_addresses`).
+    ResultAddressNotShown,
+    /// The function that the AArch64 call at the address reaches reads X8, and
+    /// what is there is not known (`result_addresses`).
+    CalleeInputUnknown,
     /// The 68000-family return at the address leaves a value the function
     /// wrote in a register other than D0, and nothing says whether a
     /// caller reads it (`m68k_results`).
@@ -168,6 +183,87 @@ pub enum IssueKind {
     /// return at the address with nothing in the function reading them
     /// (`m68k_results`).
     M68kConditionCodesLeft,
+    /// The constant format string of the call at the address takes an
+    /// argument the pseudocode does not show (`calls::report_formats`).
+    CallArgumentNotRendered,
+    /// The function sets R2 or R3 for the ARM32 call at the address and leaves
+    /// R1 unknown, and nothing says whether that is an argument
+    /// (`calls::arm::behind_empty`).
+    RegisterPairNotRendered,
+    /// The function that the ARM32 call at the address reaches reads an
+    /// argument on the stack that the pseudocode does not show
+    /// (`calls::arm::stack_arguments`).
+    StackArgumentNotRendered,
+    /// The call at the address has an argument on the stack whose store is
+    /// narrower than its place in big-endian memory, and the pseudocode
+    /// does not show it (`target_order`).
+    NarrowStackArgument,
+    /// The function reads the second integer result register after the call
+    /// at the address, and nothing shows that the callee returns a value in
+    /// it (`second_registers`).
+    SecondResultNotProven,
+    /// The return at the address leaves a value of the function's own in a
+    /// register that returns a floating-point result, and does not show it
+    /// (`left_floats`).
+    FloatLeft(FloatRegister),
+    /// The value every return shows is one the function reads itself, and
+    /// nothing says that it is a result
+    /// (`condense_demand::settle_used_result`).
+    UsedResultNotProven,
+    /// The function returns a floating-point value, and XMM1 may hold the
+    /// second half of it (`return_uses::float_results`).
+    SecondFloatResultNotProven,
+    /// A caller reads a floating-point value in XMM0 after its call of the
+    /// function, which shows another result (`return_uses::float_results`).
+    FloatResultReadByCaller,
+    /// The callers read the floating-point value the function shows, and the
+    /// function leaves another in RAX, which may be a part of the result
+    /// (`return_uses::float_results`).
+    IntegerBesideFloatResult,
+    /// The function ends in tail calls that lead back to it: whether it returns
+    /// a floating-point value is not known (`return_uses::float_results`).
+    TailResultNotFollowed,
+    /// The same of ARM32's S1 or D1; AArch64 has [`Self::FloatLeft`] for V1.
+    SecondFloatResultInD1,
+    /// The function returns what a call through a pointer left, and its
+    /// callers do not agree which register, or how much of it, they read
+    /// (`return_uses::float_results`).
+    CallersDisagree,
+    /// The function reads both R0 and D0 behind the call at the address, and a
+    /// function returns its result in one of them (`arm32_float_results`).
+    BothResultsRead,
+    /// Nothing says in which registers the function gets its parameters and
+    /// returns its result (`no_convention`).
+    ConventionNotKnown,
+}
+
+impl IssueKind {
+    /// Whether it says that a return leaves a floating-point value the text
+    /// does not show.
+    pub(crate) const fn is_float_result(self) -> bool {
+        matches!(self, Self::FloatReturnNotRendered | Self::FloatLeft(_))
+    }
+}
+
+/// A register, or half of one, that returns a floating-point result, by the
+/// name its assembler gives it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatRegister {
+    D0,
+    /// The high half of D0.
+    S1,
+    D1,
+    D2,
+    D3,
+    V1,
+    Fa0,
+    Fa1,
+    F0,
+    F1,
+    F2,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -400,6 +496,26 @@ pub enum FloatPred {
     Uno,
 }
 
+impl FloatPred {
+    /// The relation that holds exactly where this one does not.
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Oeq => Self::Une,
+            Self::Une => Self::Oeq,
+            Self::Olt => Self::Uge,
+            Self::Uge => Self::Olt,
+            Self::Ole => Self::Ugt,
+            Self::Ugt => Self::Ole,
+            Self::Ogt => Self::Ule,
+            Self::Ule => Self::Ogt,
+            Self::Oge => Self::Ult,
+            Self::Ult => Self::Oge,
+            Self::Ord => Self::Uno,
+            Self::Uno => Self::Ord,
+        }
+    }
+}
+
 /// Pure IR value operators retained as intrinsics.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -467,6 +583,12 @@ pub enum IntrinsicDef {
     Value {
         op: ValueOp,
     },
+    /// An instruction that only orders the memory accesses around it. It
+    /// reads and writes no variable; it is a value so that it keeps its place
+    /// and is printed (`memory_order`).
+    Fence {
+        fence: super::memory_order::Fence,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -495,6 +617,35 @@ pub struct Arg {
     /// or a temporary of the computation that read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spare: bool,
+    /// The call goes through this register (`calls::called_through`): it
+    /// holds the callee's address and shows no argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pointer: bool,
+    /// The declaration of the callee may read the register
+    /// (`calls::x64::declared_sites`).
+    #[serde(default, skip_serializing_if = "Declared::is_no")]
+    pub declared: Declared,
+}
+
+/// How [`Arg`] came to be listed, as to the declaration of the callee.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Declared {
+    /// Not for a declaration.
+    #[default]
+    No,
+    /// A declaration may read it; it is listed without one as well.
+    Also,
+    /// Listed for a declaration alone, or for the code of the callee, which
+    /// reads the register beside its arguments: nothing else may take it for
+    /// an argument.
+    Only,
+}
+
+impl Declared {
+    pub fn is_no(&self) -> bool {
+        *self == Self::No
+    }
 }
 
 /// A call as recorded: the target and the state the callee may read. Argument
@@ -531,6 +682,42 @@ impl CallSite {
         self.args.iter_mut().for_each(|arg| apply(&mut arg.value));
         apply(&mut self.mem);
     }
+}
+
+/// The part of the integer return register that is the function's result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NarrowResult {
+    /// 8 or 16.
+    pub bits: u16,
+    /// What stands above it at some return was in the register before, and
+    /// only that says it is no part of the result: the text states it.
+    pub assumed: bool,
+    /// The function computes with what stands above the part and returns what
+    /// comes of it: no more bits than these are the result, but it may have
+    /// fewer. The text states that where a narrower part exists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub computed: bool,
+}
+
+/// A result that a call left and nothing tells the register of
+/// ([`Function::result_of_pointer`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointerResult {
+    pub from: ResultOf,
+    /// Every call of the function that the image shows was followed.
+    pub all: bool,
+}
+
+/// The call that left such a result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultOf {
+    /// One of the function's own through a pointer.
+    Pointer,
+    /// One through a pointer, of a function it calls last.
+    Passed,
+    /// One of a function whose code was not followed to every return.
+    Callee,
 }
 
 /// Why an exit observes a value.
@@ -841,6 +1028,33 @@ pub struct Value {
     pub rule: Option<RuleId>,
 }
 
+/// What the text shows at a return that a floating-point result of a call
+/// reaches, where nothing decides whether the function returns it
+/// (`Function::float_result_left`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LeftFloat {
+    /// Nothing: the function itself uses the value.
+    Used,
+    /// What R0 holds beside it, which the code reads as well.
+    Integer,
+    /// The value, which nothing uses. What R0 holds beside it the code reads
+    /// as well.
+    Shown,
+}
+
+/// What the integer result register holds at the returns of a function whose
+/// code does not show that the value is for the caller
+/// (`Function::integer_left`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LeftInteger {
+    /// What the function called last left there.
+    Call,
+    /// A value that the code reads as well.
+    Used,
+    /// The one on some paths, the other on the rest.
+    Either,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Terminator {
     Jump(BlockId),
@@ -867,6 +1081,12 @@ pub enum Terminator {
     TailCall {
         site: Box<CallSite>,
         values: Vec<(RetLoc, ValueId)>,
+        /// The words of the caller's stack a 32-bit x86 tail call hands on,
+        /// first argument first (`calls::i386::import_tail_calls`): the jump
+        /// leaves the return address on top, so the callee reads them where
+        /// the function itself would.
+        #[serde(default, skip_serializing_if = "<[ValueId]>::is_empty")]
+        words: Box<[ValueId]>,
     },
     /// An indirect branch. `targets` are destinations inferred from
     /// file-backed evidence; with none the continuation is outside the
@@ -901,11 +1121,16 @@ impl Terminator {
                     visit(*target);
                 }
             }
-            Self::TailCall { site, values } => {
+            Self::TailCall {
+                site,
+                values,
+                words,
+            } => {
                 if let Target::Indirect { value } = site.target {
                     visit(value);
                 }
                 site.args.iter().for_each(|arg| visit(arg.value));
+                words.iter().for_each(|&word| visit(word));
                 visit(site.mem);
                 values.iter().for_each(|&(_, value)| visit(value));
             }
@@ -972,8 +1197,13 @@ impl Terminator {
                     apply(target);
                 }
             }
-            Self::TailCall { site, values } => {
+            Self::TailCall {
+                site,
+                values,
+                words,
+            } => {
                 site.map_operands(&mut apply);
+                words.iter_mut().for_each(&mut apply);
                 values.iter_mut().for_each(|(_, value)| apply(value));
             }
             Self::IndirectJump { target, values, .. } => {
@@ -1054,12 +1284,20 @@ pub struct Function {
     /// without a successor, and the text says what is not known there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_ends: Vec<u64>,
+    /// The instructions whose memory access orders the others, by index and
+    /// in rising order (`memory_order`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_orders: Vec<(InsnIx, super::memory_order::MemoryOrder)>,
     /// The explicit-returns layer (`explicit_returns`, semantic profile bit
     /// 99): some return of the function shows the integer return register's
     /// value and another shows none, so the function is declared with a
     /// result and every return states what the register holds there.
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit_returns: bool,
+    /// The entry value of a vector register was taken out of the unused part of
+    /// a result (`condense_demand::drop_kept_entry_values`).
+    #[serde(skip)]
+    pub upper_part_dropped: bool,
     /// With `explicit_returns`: the integer return register is also one of
     /// the convention's argument registers (R0 under AAPCS32, X0 under
     /// AAPCS64), so its entry value is one a caller passed and a return
@@ -1068,6 +1306,128 @@ pub struct Function {
     /// set, and such a return stays `return;`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit_entry_returns: bool,
+    /// The shared-results layer (`shared_results`, semantic profile bit 60):
+    /// no return showed a value, yet the function writes one for its caller
+    /// that meets the incoming return register before the return. The
+    /// function is declared with a result; `explicit_returns` is set too.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_result: bool,
+    /// The shared-results layer: one path leaves the return register as the
+    /// function received it and every other leaves what a call left there,
+    /// or a value the function also uses (`undecided_value`), so whether
+    /// the function returns a result is not decided. The text says so and is
+    /// otherwise the one without the layer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undecided_result: bool,
+    /// With `undecided_result`: an instruction of the function wrote a value
+    /// that reaches the return, and nothing shows that it is for the caller.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undecided_value: bool,
+    /// The shared-results layer: the function's own code did not decide
+    /// whether it returns a result, and this use behind a direct call did.
+    /// With `undecided_result` it did not: every return leaves the register
+    /// as received, and the caller may know that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_read: Option<super::pair_results::ResultRead>,
+    /// The shared-results layer: the function's own code did not decide
+    /// whether it returns a result, and the prototype its symbol names did.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub result_declared: bool,
+    /// The shared-results layer, for ARM32: the returns show a value, and no
+    /// instruction writes one for them alone. The text says that it takes the
+    /// value for the result. With `result_declared` the prototype the symbol
+    /// names has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_left: Option<LeftInteger>,
+    /// A jump of another function that enters this one, where a return
+    /// leaves a value nothing here wrote or read in the floating-point
+    /// return register and every direct call overwrites it
+    /// (`xmm_results::excuse`, semantic profile bit 60): the callers of that
+    /// other function may read it. The text says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_result_jump: Option<u64>,
+    /// The call in ARM32 code whose floating-point result is still in the
+    /// result register at a return, with what the text shows there
+    /// (`arm32_float_results`, semantic profile bit 60): whether the function
+    /// returns it is not decided. The text says so, and it counts as an
+    /// undecided result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_result_left: Option<(u64, LeftFloat)>,
+    /// The result is the low byte or word of the integer return register
+    /// (`narrow_results`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow_result: Option<NarrowResult>,
+    /// The returns show two more kinds of floating-point results (semantic
+    /// profile bit 60): what another argument register held at entry, moved
+    /// to D0 under the hard-float AAPCS32 (`emit::returned_at`), and an
+    /// integer an AArch64 instruction converted (`calls::float_lane`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub late_float_results: bool,
+    /// The AArch64 instructions that put a constant shown at a return in a
+    /// vector register as one lane, with that lane (`fmov d0, #0.5`): the
+    /// constant itself has the width of the register
+    /// (`left_floats::name_constants`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_moves: Vec<(InsnIx, super::calls::FloatLane)>,
+    /// The function ends in tail calls, or returns what a call it made last
+    /// left, and that is a floating-point value of this width
+    /// (`return_uses::float_results`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_tail: Option<super::calls::FloatLane>,
+    /// The floating-point result is shown because of what this many calls
+    /// read, and the function can have callers the image does not show
+    /// (`return_uses::float_results`, semantic profile bit 60). The text says
+    /// so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_result_calls: Option<u32>,
+    /// The result shown is what a call through a pointer, or of a function
+    /// that was not followed to its end, left on every path, and nothing says
+    /// that it is not a floating-point value, which the text would not show
+    /// (`return_uses::float_results`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_of_pointer: Option<PointerResult>,
+
+    /// The first of the two registers of a pair result holds the high half:
+    /// big-endian code returns a 64-bit integer that way (`pair_results`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair_high_first: bool,
+    /// The instruction that cleared the floating-point return register, where
+    /// the register then only cleared memory and is taken for a leftover at
+    /// the returns (`float_returns`, semantic profile bit 60). The text says
+    /// so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_leftover: Option<u64>,
+    /// At a return that shows the floating-point return register the integer
+    /// one holds a value the function has read, which can be a second result
+    /// (`float_returns`, semantic profile bit 60). The text says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub integer_beside: bool,
+    /// The width the code writes the floating-point return register in, at
+    /// every return whose result is in that register alone
+    /// (`float_returns`, semantic profile bit 60): the width of a constant
+    /// result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_width: Option<super::calls::FloatLane>,
+    /// Every return of a hard-float ARM32 function has its result in D0, of
+    /// this width, also where that is what the function received there
+    /// (`arm32_float_results::settle_others`, semantic profile bit 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_in_d0: Option<super::calls::FloatLane>,
+    /// The blocks that end in a tail call whose callee returns one
+    /// floating-point value, with its width (`float_returns`, semantic
+    /// profile bit 60): that value is this function's result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_tails: Vec<(BlockId, super::calls::FloatLane)>,
+    /// The calls whose floating-point result a return hands on in the width
+    /// the callee returns it in (`float_returns`, semantic profile bit 60):
+    /// that return may show the call itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_handed: Vec<ValueId>,
+    /// What a floating-point register holds at joins that lead into each
+    /// other is asked of all of them at once (`float_lanes`, semantic profile
+    /// bit 60).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub joined_lanes: bool,
     /// The call instructions of callees declared without a result whose
     /// leftover in the integer return register was made an unknown
     /// (`readable_declarations::forget_void_results`,
@@ -1076,6 +1436,22 @@ pub struct Function {
     /// as `return;`. Kept while the text is printed, never stored.
     #[serde(skip)]
     pub void_leftovers: Vec<InsnIx>,
+    /// The platform maps devices into the address space, so a load or store
+    /// may be an event: it is not left out, moved or repeated unless its
+    /// address proves otherwise (`device_memory`). Set while a Game Boy
+    /// Advance function is decompiled, never stored.
+    #[serde(skip)]
+    pub device_memory: bool,
+    /// The calls of `void_leftovers` that `void_callees::forget` listed, and
+    /// the jumps to functions that return nothing. Kept as those.
+    #[serde(skip)]
+    pub(crate) leftovers: Option<Box<super::void_callees::Leftovers>>,
+    /// The pushes that only make room on the stack, and what the pops that
+    /// drop their slots left in registers (`made_room`, semantic profile
+    /// bit 60): no argument, no result and no parameter. Kept while the
+    /// text is printed, never stored.
+    #[serde(skip)]
+    pub made_room: Vec<super::made_room::MadeRoom>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1219,7 +1595,8 @@ impl Function {
             .count()
     }
 
-    /// Values a later pass must keep even when nothing reads them.
+    /// Values a later pass must keep even when nothing reads them, with
+    /// [`Self::mark_device_roots`].
     pub fn is_root(&self, id: ValueId) -> bool {
         match &self.value(id).op {
             Op::Store { .. }
@@ -1241,9 +1618,55 @@ impl Function {
                                 .is_some_and(|var| var.class == Class::Mem)
                         })
                 }
+                Some(IntrinsicDef::Fence { .. }) => true,
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// How the load or store `id` orders the memory accesses around it, by an
+    /// instruction it stands for. A rewritten value also stands for the
+    /// instructions its rule consumed and may then count as one that orders:
+    /// that only keeps more in place.
+    #[inline]
+    pub fn memory_order(&self, id: ValueId) -> Option<super::memory_order::MemoryOrder> {
+        if self.memory_orders.is_empty() {
+            return None;
+        }
+        let value = self.values.get(id as usize)?;
+        match value.op {
+            Op::Load { .. } | Op::Store { .. } => self.recorded_order(value.origin),
+            _ => None,
+        }
+    }
+
+    /// Few functions have such an instruction.
+    #[cold]
+    fn recorded_order(&self, origin: OriginId) -> Option<super::memory_order::MemoryOrder> {
+        self.origins.members(origin).iter().find_map(|insn| {
+            let at = self
+                .memory_orders
+                .binary_search_by_key(insn, |&(ordered, _)| ordered)
+                .ok()?;
+            Some(self.memory_orders[at].1)
+        })
+    }
+
+    /// The fence `id` is, if it is one.
+    #[inline]
+    pub fn fence(&self, id: ValueId) -> Option<super::memory_order::Fence> {
+        match self.values.get(id as usize)?.op {
+            Op::Intrinsic { name, .. } => self.fence_named(name),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn fence_named(&self, name: IntrinsicId) -> Option<super::memory_order::Fence> {
+        match self.intrinsics.get(name as usize) {
+            Some(IntrinsicDef::Fence { fence }) => Some(*fence),
+            _ => None,
         }
     }
 
