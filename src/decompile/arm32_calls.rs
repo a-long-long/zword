@@ -87,6 +87,87 @@ impl Arm32Calls {
         Some(calls)
     }
 
+    /// Unique starts used for call-argument evidence in either mode.
+    pub(super) const MAX_ARGUMENT_STARTS: usize = 1 << 16;
+
+    /// The destinations of the `BL` instructions of an AArch64 image, among
+    /// the A32 ones.
+    pub(super) fn of_aarch64(image: &Image) -> Option<Self> {
+        let mut calls = Self::default();
+        let mut total = 0u64;
+        for segment in image.info.segments.iter().filter(|s| s.executable) {
+            let backed = segment.file_size.min(segment.memory_size);
+            total = total.checked_add(backed)?;
+            if total > MAX_CODE_BYTES || segment.address % 4 != 0 {
+                return None;
+            }
+            let mut at = 0;
+            while at < backed {
+                if super::cancel::requested() {
+                    return None;
+                }
+                let want = (backed - at).min(PIECE as u64) as usize;
+                let address = segment.address.checked_add(at)?;
+                let bytes = image.read_code(address, want).ok()?;
+                if bytes.len() != want {
+                    return None;
+                }
+                calls.scan_aarch64::<MAX_TARGETS>(address, &bytes)?;
+                at += want as u64;
+            }
+        }
+        calls.arm.sort_unstable();
+        calls.arm.dedup();
+        // A membership check walks the segment list. Bound the product
+        // before the first such check, including out-of-image targets.
+        if calls.arm.len() > Self::MAX_ARGUMENT_STARTS
+            || calls.arm.len().saturating_mul(image.info.segments.len()) > 1 << 24
+        {
+            return None;
+        }
+        calls
+            .arm
+            .retain(|&target| image.is_executable_address(target));
+        calls.arm.shrink_to_fit();
+        Some(calls)
+    }
+
+    /// The function starts an AArch64 image lists, ascending, in place of the
+    /// destinations of its calls.
+    pub(super) fn of_aarch64_starts(starts: &[u64]) -> Self {
+        Self {
+            arm: starts.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    fn scan_aarch64<const LIMIT: usize>(&mut self, address: u64, bytes: &[u8]) -> Option<()> {
+        for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*word);
+            if word & 0xfc00_0000 == 0x9400_0000 {
+                if self.arm.len() >= LIMIT {
+                    return None;
+                }
+                let by = i64::from((word << 6) as i32 >> 6) * 4;
+                let pc = address.checked_add(4 * i as u64)?;
+                self.arm.push(pc.wrapping_add_signed(by));
+            }
+        }
+        Some(())
+    }
+
+    /// The same for `bytes` at `address` (tests).
+    #[cfg(test)]
+    pub(crate) fn of_aarch64_bytes(address: u64, bytes: &[u8]) -> Self {
+        let mut calls = Self::default();
+        calls
+            .scan_aarch64::<MAX_TARGETS>(address, bytes)
+            .expect("fixture fits the index");
+        calls.arm.sort_unstable();
+        calls.arm.dedup();
+        calls
+    }
+
     /// The calls of one executable segment's bytes, which start at
     /// `address`. Count before deduplication across both instruction sets.
     /// If one more destination would exceed the limit, discard the index.
@@ -147,6 +228,23 @@ impl Arm32Calls {
         Some(())
     }
 
+    /// Destinations in the index.
+    pub(super) fn len(&self) -> usize {
+        self.thumb.len() + self.arm.len()
+    }
+
+    /// The next address after `address` that a direct call enters.
+    pub(super) fn after(&self, address: u64) -> Option<u64> {
+        let next = |targets: &[u64]| {
+            let at = targets.partition_point(|&target| target <= address);
+            targets.get(at).copied()
+        };
+        [next(&self.thumb), next(&self.arm)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     /// Whether some direct call of the image enters `address` in `mode`.
     pub fn called(&self, address: u64, mode: ArmMode) -> bool {
         let targets = match mode {
@@ -177,7 +275,7 @@ impl Arm32Calls {
 
 /// The file-backed bytes of the executable segment at `address`, read in
 /// pieces; `None` when a read fails.
-fn read_segment(image: &Image, address: u64, backed: u64) -> Option<Vec<u8>> {
+pub(super) fn read_segment(image: &Image, address: u64, backed: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(usize::try_from(backed).ok()?);
     while (bytes.len() as u64) < backed {
         let want = (backed - bytes.len() as u64).min(PIECE as u64) as usize;
@@ -190,6 +288,16 @@ fn read_segment(image: &Image, address: u64, backed: u64) -> Option<Vec<u8>> {
         bytes.extend_from_slice(&chunk);
     }
     Some(bytes)
+}
+
+#[test]
+fn aarch64_counts_call_targets_before_growing_the_index() {
+    let mut calls = Arm32Calls::default();
+    let two = 0x9400000094000000u64.to_le_bytes();
+    assert_eq!(calls.scan_aarch64::<1>(0x1000, &two), None);
+    assert_eq!(calls.arm, [0x1000]);
+    assert_eq!(calls.scan_aarch64::<4>(u64::MAX - 3, &two), None);
+    assert_eq!(calls.arm, [0x1000, u64::MAX - 3]);
 }
 
 #[cfg(test)]

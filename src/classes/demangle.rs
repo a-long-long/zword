@@ -22,9 +22,16 @@
 //! (self-referencing substitutions, huge counts, deep nesting) cannot panic, hang
 //! or allocate without bound. Non-ASCII input is refused.
 //!
+//! The Itanium decoder reads expressions in template arguments and array
+//! bounds, `decltype`, vendor qualifiers, vector types, literal operators,
+//! generic lambdas and requires-clauses as libiberty does. It does not decode
+//! fold expressions, designated initializers, vendor extended expressions,
+//! module names, friend and explicit-object-parameter marks, or computed
+//! `noexcept` and dynamic exception specifications.
+//!
 //! `None` always means "not decoded": the input was malformed, used a construct
-//! this module does not decode (expressions, `decltype`, vendor qualifiers, MSVC
-//! function types, ...), or exceeded a bound. Callers then show the raw name.
+//! this module does not decode (those above, MSVC function types, ...), or
+//! exceeded a bound. Callers then show the raw name.
 //! A decoded result is never a guess: every byte of the input was consumed.
 //! [`itanium_symbol_checked`] and [`itanium_type_checked`] say which of the two
 //! it was ([`NotDemangled::Budget`] when a bound stopped the decoder), so a
@@ -60,6 +67,25 @@ const MAX_SYMBOL_STEPS: usize = 4 * MAX_PRINT_STEPS;
 thread_local! {
     /// Printer steps spent by the public call running on this thread.
     static SYMBOL_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Parser units spent by the parsers the public call running on this
+    /// thread has finished: one a node made, in every attempt of the
+    /// parser (a reading it gave up counts like one it kept), and one for
+    /// every [`NAME_BYTES_A_UNIT`] bytes of a source name read. A parser
+    /// counts its own units and adds them here when it ends
+    /// ([`Parser::account`]).
+    static SYMBOL_NODES: Cell<u64> = const { Cell::new(0) };
+    /// Parser units and printer steps the public call running on this
+    /// thread may spend together: what its caller's [`Work`] has left, or
+    /// no bound of this kind (the bounds every name has still hold).
+    static UNIT_LIMIT: Cell<u64> = const { Cell::new(u64::MAX) };
+    /// The printer steps the call may reach: [`MAX_SYMBOL_STEPS`], or
+    /// fewer when [`UNIT_LIMIT`] leaves fewer after the parser's units.
+    /// Set when the call starts and when a parser ends, so a step is
+    /// compared with one number.
+    static STEP_LIMIT: Cell<usize> = const { Cell::new(MAX_SYMBOL_STEPS) };
+    /// Whether [`UNIT_LIMIT`] stopped the public call running on this
+    /// thread.
+    static WORK_STOPPED: Cell<bool> = const { Cell::new(false) };
     /// Whether a bound (rather than malformed or undecoded input) stopped
     /// the public call running on this thread.
     static BOUND_HIT: Cell<bool> = const { Cell::new(false) };
@@ -68,7 +94,40 @@ thread_local! {
 /// Start the accounting of one public call.
 fn begin_call() {
     SYMBOL_STEPS.with(|steps| steps.set(0));
+    UNIT_LIMIT.with(|limit| limit.set(u64::MAX));
+    STEP_LIMIT.with(|limit| limit.set(MAX_SYMBOL_STEPS));
+    WORK_STOPPED.with(|stopped| stopped.set(false));
+    SYMBOL_NODES.with(|nodes| nodes.set(0));
     BOUND_HIT.with(|hit| hit.set(false));
+}
+
+/// Bytes of a source name read for one unit of work.
+const NAME_BYTES_A_UNIT: usize = 32;
+
+/// The parser units and printer steps the call has left of its caller's
+/// work, after the parsers that ended and the steps printed.
+fn units_left() -> u64 {
+    let spent = SYMBOL_NODES
+        .with(Cell::get)
+        .saturating_add(SYMBOL_STEPS.with(Cell::get) as u64);
+    UNIT_LIMIT.with(Cell::get).saturating_sub(spent)
+}
+
+/// Set the printer's step limit from what the caller's work leaves after
+/// the parser units counted so far: steps and units are spent together.
+fn limit_steps() {
+    let steps = UNIT_LIMIT
+        .with(Cell::get)
+        .saturating_sub(SYMBOL_NODES.with(Cell::get))
+        .min(MAX_SYMBOL_STEPS as u64);
+    STEP_LIMIT.with(|limit| limit.set(steps as usize));
+}
+
+/// Record that the caller's work stopped the call.
+#[cold]
+fn work_stopped() {
+    bound_hit();
+    WORK_STOPPED.with(|stopped| stopped.set(true));
 }
 
 /// Record that a bound stopped the decoder.
@@ -104,10 +163,131 @@ impl NotDemangled {
     }
 }
 
+/// Decoder work a caller allows a group of names in all, so that a table
+/// of many costly names costs no more than the caller chose. One unit is
+/// one byte of the name, one parser node made (in every attempt of the
+/// parser, and a share of the bytes of each source name it reads) or one
+/// printer step.
+///
+/// The bound is hard: the parser and the printer of a name stop at the
+/// unit that spends what is left, so a group never costs more than its
+/// work, whatever its names are. A name asked for with less left than its
+/// own bytes is not parsed ([`NotDemangled::Budget`]); one that needs more
+/// than what is left is stopped there and takes what was left. Either way
+/// [`Work::cut_short`] is set, so the caller can say that its names were
+/// not all decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    left: u64,
+    cuts: u32,
+}
+
+impl Work {
+    /// What a call that reads one name's bytes costs before any node.
+    const CALL: u64 = 16;
+
+    pub fn new(units: u64) -> Self {
+        Self {
+            left: units,
+            cuts: 0,
+        }
+    }
+
+    /// Allow `units` more.
+    pub fn grant(&mut self, units: u64) {
+        self.left = self.left.saturating_add(units);
+    }
+
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// The names refused or stopped because this ran out, and not by the
+    /// bounds every name has.
+    pub fn cuts(&self) -> u32 {
+        self.cuts
+    }
+
+    /// Whether there was such a name.
+    pub fn cut_short(&self) -> bool {
+        self.cuts != 0
+    }
+
+    /// Count a name the caller did not ask for because of earlier cuts.
+    pub fn cut(&mut self) {
+        self.cuts = self.cuts.saturating_add(1);
+    }
+}
+
+/// The name of an Itanium symbol as a listing shows it
+/// ([`itanium_shown_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownName {
+    /// The qualified name of a function or object, without its parameter
+    /// list ([`ItaniumSymbol::qualified`]); for a special name the whole
+    /// text (`vtable for Foo`, `non-virtual thunk to Foo::bar()`).
+    pub text: String,
+    /// Whether the symbol is a special name.
+    pub special: bool,
+    /// Whether the name is a member function's with a `const` object
+    /// parameter ([`ItaniumSymbol::is_const`]): `text` does not say so.
+    pub is_const: bool,
+    /// The compiler's clone suffixes after the mangled name, in order, as
+    /// the symbol spells them (`.isra.0`, `.cold`). They are parsed, not
+    /// searched for in the text.
+    pub clones: Vec<String>,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Nodes `find_pack` visited on this thread (tests only).
     static FIND_PACK_VISITS: Cell<u64> = const { Cell::new(0) };
+    /// Parser units and printer steps this thread did in all, whoever
+    /// asked and whatever was charged for them (tests only): the measure a
+    /// test of a bound reads beside the accounting.
+    static UNITS_DONE: Cell<u64> = const { Cell::new(0) };
+    /// Read ahead at every visit of a position, as before the note of
+    /// `Parser::not_template_template` (tests only: the two must agree).
+    static READ_AHEAD_EVERY_VISIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`UNITS_DONE`] of this thread.
+/// Template arguments whose printed text doubles with each level, in a
+/// name of a few bytes a level: `B<A>`, then `C<B<A>, B<A>>`, then
+/// `D<C<..>, C<..>>`, each written as two substitutions of the one before.
+/// `first` is the substitution index `A` gets: 1 after an unscoped
+/// function template's name, 2 after `Class::name`. `c++filt` reads the
+/// names this builds (checked for three levels).
+#[cfg(test)]
+pub(crate) fn doubling_arguments(first: usize, levels: usize) -> String {
+    let seq = |index: usize| {
+        let mut digits = Vec::new();
+        let mut rest = index - 1;
+        loop {
+            digits.push(
+                char::from_digit((rest % 36) as u32, 36)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            rest /= 36;
+            if rest == 0 {
+                break;
+            }
+        }
+        format!("S{}_", digits.iter().rev().collect::<String>())
+    };
+    let mut out = "1BI1AE".to_owned();
+    for level in 1..=levels {
+        let letter = char::from(b'C' + (level - 1) as u8);
+        let earlier = seq(first + 2 * level);
+        out.push_str(&format!("1{letter}I{earlier}{earlier}E"));
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn units_done() -> u64 {
+    UNITS_DONE.with(Cell::get)
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +341,10 @@ pub struct ItaniumSymbol {
     pub is_const: bool,
     pub structor: Option<Structor>,
     pub special: Option<Special>,
+    /// The compiler's clone suffixes after the mangled name, in order, as
+    /// the symbol spells them (`.isra.0`, `.cold`); `text` shows each as
+    /// ` [clone .cold]`.
+    pub clones: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +442,8 @@ impl SpecialKind {
 struct OpInfo {
     code: &'static str,
     name: &'static str,
+    /// Operands the operator takes in an expression.
+    args: u8,
 }
 
 enum Kind {
@@ -287,7 +473,7 @@ enum Kind {
         params: Vec<N>,
     },
     Array {
-        dim: Option<String>,
+        dim: Option<N>,
         elem: N,
     },
     PtrMem(N, N),
@@ -308,6 +494,34 @@ enum Kind {
     /// construction vtable: (base printed first, derived printed after "-in-").
     CtorVtable(N, N),
     Clone(N, String),
+    /// An expression with one operand. The operator is an `Operator` or a
+    /// `Cast`; `suffix` marks `x++` and `x--`.
+    Unary {
+        op: N,
+        operand: N,
+        suffix: bool,
+    },
+    /// (operator, left, right)
+    Binary(N, N, N),
+    /// (operator, first, second, third): `?:`.
+    Trinary(N, N, N, N),
+    Nullary(N),
+    /// `cv <type>` inside an expression.
+    Cast(N),
+    /// `fp`: 0 is `this`, k is parameter k.
+    FunctionParam(u32),
+    /// `il` and `tl`: (type, expressions).
+    InitList(Option<N>, N),
+    Decltype(N),
+    /// (dimension, element type)
+    Vector(N, N),
+    /// `U <name> <type>`: (type, qualifier).
+    VendorQual(N, N),
+    /// A new-expression: (placement, type, initializer).
+    New(N, N, Option<N>),
+    /// A requires-clause (`Q <expression>`) on template arguments or on a
+    /// function type: (constrained, expression).
+    Constraints(N, N),
 }
 
 impl Kind {
@@ -318,7 +532,40 @@ impl Kind {
             | Kind::TemplateParam(_)
             | Kind::Builtin(_)
             | Kind::Operator(_)
+            | Kind::FunctionParam(_)
             | Kind::Unnamed(_) => {}
+            Kind::Unary { op, operand, .. } => {
+                f(op);
+                f(operand);
+            }
+            Kind::Binary(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
+            }
+            Kind::Trinary(a, b, c, d) => {
+                f(a);
+                f(b);
+                f(c);
+                f(d);
+            }
+            Kind::InitList(ty, list) => {
+                if let Some(ty) = ty {
+                    f(ty);
+                }
+                f(list);
+            }
+            Kind::Vector(a, b) | Kind::VendorQual(a, b) | Kind::Constraints(a, b) => {
+                f(a);
+                f(b);
+            }
+            Kind::New(placement, ty, init) => {
+                f(placement);
+                f(ty);
+                if let Some(init) = init {
+                    f(init);
+                }
+            }
             Kind::Tagged(a, b)
             | Kind::QualName(a, b)
             | Kind::LocalName(a, b)
@@ -344,8 +591,16 @@ impl Kind {
             | Kind::Lambda(a, _)
             | Kind::PackExpansion(a)
             | Kind::Special(_, a)
+            | Kind::Nullary(a)
+            | Kind::Cast(a)
+            | Kind::Decltype(a)
             | Kind::Clone(a, _) => f(a),
-            Kind::Array { elem, .. } => f(elem),
+            Kind::Array { dim, elem } => {
+                if let Some(dim) = dim {
+                    f(dim);
+                }
+                f(elem);
+            }
             Kind::Literal { ty, .. } => f(ty),
             Kind::Function { ret, params } => {
                 if let Some(r) = ret {
@@ -505,290 +760,367 @@ static OPERATORS: &[OpInfo] = &[
     OpInfo {
         code: "aN",
         name: "&=",
+        args: 2,
     },
     OpInfo {
         code: "aS",
         name: "=",
+        args: 2,
     },
     OpInfo {
         code: "aa",
         name: "&&",
+        args: 2,
     },
     OpInfo {
         code: "ad",
         name: "&",
+        args: 1,
     },
     OpInfo {
         code: "an",
         name: "&",
+        args: 2,
     },
     OpInfo {
         code: "at",
         name: "alignof ",
+        args: 1,
     },
     OpInfo {
         code: "aw",
         name: "co_await ",
+        args: 1,
     },
     OpInfo {
         code: "az",
         name: "alignof ",
+        args: 1,
     },
     OpInfo {
         code: "cc",
         name: "const_cast",
+        args: 2,
     },
     OpInfo {
         code: "cl",
         name: "()",
+        args: 2,
     },
     OpInfo {
         code: "cm",
         name: ",",
+        args: 2,
     },
     OpInfo {
         code: "co",
         name: "~",
+        args: 1,
     },
     OpInfo {
         code: "dV",
         name: "/=",
+        args: 2,
     },
     OpInfo {
         code: "dX",
         name: "[...]=",
+        args: 3,
     },
     OpInfo {
         code: "da",
         name: "delete[] ",
+        args: 1,
     },
     OpInfo {
         code: "dc",
         name: "dynamic_cast",
+        args: 2,
     },
     OpInfo {
         code: "de",
         name: "*",
+        args: 1,
     },
     OpInfo {
         code: "di",
         name: "=",
+        args: 2,
     },
     OpInfo {
         code: "dl",
         name: "delete ",
+        args: 1,
     },
     OpInfo {
         code: "ds",
         name: ".*",
+        args: 2,
     },
     OpInfo {
         code: "dt",
         name: ".",
+        args: 2,
     },
     OpInfo {
         code: "dv",
         name: "/",
+        args: 2,
     },
     OpInfo {
         code: "dx",
         name: "]=",
+        args: 2,
     },
     OpInfo {
         code: "eO",
         name: "^=",
+        args: 2,
     },
     OpInfo {
         code: "eo",
         name: "^",
+        args: 2,
     },
     OpInfo {
         code: "eq",
         name: "==",
+        args: 2,
     },
     OpInfo {
         code: "fL",
         name: "...",
+        args: 3,
     },
     OpInfo {
         code: "fR",
         name: "...",
+        args: 3,
     },
     OpInfo {
         code: "fl",
         name: "...",
+        args: 2,
     },
     OpInfo {
         code: "fr",
         name: "...",
+        args: 2,
     },
     OpInfo {
         code: "ge",
         name: ">=",
+        args: 2,
     },
     OpInfo {
         code: "gs",
         name: "::",
+        args: 1,
     },
     OpInfo {
         code: "gt",
         name: ">",
+        args: 2,
     },
     OpInfo {
         code: "ix",
         name: "[]",
+        args: 2,
     },
     OpInfo {
         code: "lS",
         name: "<<=",
+        args: 2,
     },
     OpInfo {
         code: "le",
         name: "<=",
+        args: 2,
+    },
+    OpInfo {
+        code: "li",
+        name: "operator\"\" ",
+        args: 1,
     },
     OpInfo {
         code: "ls",
         name: "<<",
+        args: 2,
     },
     OpInfo {
         code: "lt",
         name: "<",
+        args: 2,
     },
     OpInfo {
         code: "mI",
         name: "-=",
+        args: 2,
     },
     OpInfo {
         code: "mL",
         name: "*=",
+        args: 2,
     },
     OpInfo {
         code: "mi",
         name: "-",
+        args: 2,
     },
     OpInfo {
         code: "ml",
         name: "*",
+        args: 2,
     },
     OpInfo {
         code: "mm",
         name: "--",
+        args: 1,
     },
     OpInfo {
         code: "na",
         name: "new[]",
+        args: 3,
     },
     OpInfo {
         code: "ne",
         name: "!=",
+        args: 2,
     },
     OpInfo {
         code: "ng",
         name: "-",
+        args: 1,
     },
     OpInfo {
         code: "nt",
         name: "!",
+        args: 1,
     },
     OpInfo {
         code: "nw",
         name: "new",
+        args: 3,
     },
     OpInfo {
         code: "nx",
         name: "noexcept",
+        args: 1,
     },
     OpInfo {
         code: "oR",
         name: "|=",
+        args: 2,
     },
     OpInfo {
         code: "oo",
         name: "||",
+        args: 2,
     },
     OpInfo {
         code: "or",
         name: "|",
+        args: 2,
     },
     OpInfo {
         code: "pL",
         name: "+=",
+        args: 2,
     },
     OpInfo {
         code: "pl",
         name: "+",
+        args: 2,
     },
     OpInfo {
         code: "pm",
         name: "->*",
+        args: 2,
     },
     OpInfo {
         code: "pp",
         name: "++",
+        args: 1,
     },
     OpInfo {
         code: "ps",
         name: "+",
+        args: 1,
     },
     OpInfo {
         code: "pt",
         name: "->",
+        args: 2,
     },
     OpInfo {
         code: "qu",
         name: "?",
+        args: 3,
     },
     OpInfo {
         code: "rM",
         name: "%=",
+        args: 2,
     },
     OpInfo {
         code: "rS",
         name: ">>=",
+        args: 2,
     },
     OpInfo {
         code: "rc",
         name: "reinterpret_cast",
+        args: 2,
     },
     OpInfo {
         code: "rm",
         name: "%",
+        args: 2,
     },
     OpInfo {
         code: "rs",
         name: ">>",
+        args: 2,
     },
     OpInfo {
         code: "sP",
         name: "sizeof...",
+        args: 1,
     },
     OpInfo {
         code: "sZ",
         name: "sizeof...",
+        args: 1,
     },
     OpInfo {
         code: "sc",
         name: "static_cast",
+        args: 2,
     },
     OpInfo {
         code: "ss",
         name: "<=>",
+        args: 2,
     },
     OpInfo {
         code: "st",
         name: "sizeof ",
+        args: 1,
     },
     OpInfo {
         code: "sz",
         name: "sizeof ",
+        args: 1,
     },
     OpInfo {
         code: "tr",
         name: "throw",
+        args: 0,
     },
     OpInfo {
         code: "tw",
         name: "throw ",
+        args: 1,
     },
 ];
 
@@ -833,6 +1165,13 @@ static STD_SUBS: &[(u8, &str, &str, Option<&str>)] = &[
 // ---------------------------------------------------------------------------
 
 struct Parser<'a> {
+    /// The nodes this parser may make: [`MAX_NODES`], or fewer when the
+    /// caller's work leaves fewer units ([`Parser::allowance`]).
+    node_limit: usize,
+    /// The units the caller's work left when this parser started.
+    allowance: u64,
+    /// Units spent on source names ([`NAME_BYTES_A_UNIT`]).
+    name_units: u64,
     s: &'a [u8],
     pos: usize,
     subs: Vec<N>,
@@ -840,18 +1179,37 @@ struct Parser<'a> {
     depth: usize,
     nodes: usize,
     is_conversion: bool,
+    is_expression: bool,
+    /// Where the type of a conversion operator was read ahead for the
+    /// arguments of a template template parameter and they were not
+    /// (`ty_inner`): a bit a byte of the input, made when first needed.
+    not_template_template: Vec<u64>,
+    /// libiberty's `unresolved_name_state`: 1 reads `sr` names by the
+    /// current grammar first, -1 records that it did, 0 reads them by the
+    /// old one (`sr <type> <name>`). A parse that fails at -1 is repeated
+    /// at 0.
+    unresolved_state: i8,
 }
 
 impl<'a> Parser<'a> {
     fn new(s: &'a [u8]) -> Self {
+        let allowance = units_left();
         Parser {
+            node_limit: MAX_NODES.min(usize::try_from(allowance).unwrap_or(usize::MAX)),
+            allowance,
+            name_units: 0,
             s,
             pos: 0,
-            subs: Vec::new(),
+            // Room for the substitutions of an ordinary name: a table that
+            // grows from nothing is moved four times on the way.
+            subs: Vec::with_capacity(16),
             last_name: None,
             depth: 0,
             nodes: 0,
             is_conversion: false,
+            is_expression: false,
+            not_template_template: Vec::new(),
+            unresolved_state: 1,
         }
     }
 
@@ -903,12 +1261,52 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    /// Add this parser's units to the call's, and leave the printer the
+    /// steps that remain. Called once, when the parser ends.
+    fn account(&self) {
+        let units = (self.nodes as u64).saturating_add(self.name_units);
+        SYMBOL_NODES.with(|nodes| nodes.set(nodes.get().saturating_add(units)));
+        limit_steps();
+    }
+
+    /// The node or name unit that passes a limit: the caller's work when
+    /// that is what ran out, and the bound every name has otherwise.
+    #[cold]
+    fn refuse_unit(&self) {
+        if (self.nodes as u64).saturating_add(self.name_units) > self.allowance {
+            work_stopped();
+        } else {
+            bound_hit();
+        }
+    }
+
+    /// Count `units` for the bytes of a source name. False when the
+    /// caller's work is spent.
+    fn spend_name_units(&mut self, units: u64) -> bool {
+        if units == 0 {
+            return true;
+        }
+        self.name_units = self.name_units.saturating_add(units);
+        let nodes = self.allowance.saturating_sub(self.name_units);
+        self.node_limit = MAX_NODES.min(usize::try_from(nodes).unwrap_or(usize::MAX));
+        if (self.nodes as u64).saturating_add(self.name_units) > self.allowance {
+            work_stopped();
+            return false;
+        }
+        #[cfg(test)]
+        UNITS_DONE.with(|done| done.set(done.get() + units));
+        true
+    }
+
     fn mk(&mut self, kind: Kind) -> Option<N> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES {
-            bound_hit();
+        if self.nodes > self.node_limit {
+            self.refuse_unit();
             return None;
         }
+        // A node that is refused is not made, and is not work done.
+        #[cfg(test)]
+        UNITS_DONE.with(|done| done.set(done.get() + 1));
         let mut d = 0u32;
         kind.for_each_child(&mut |c| d = d.max(c.depth));
         let depth = d + 1;
@@ -921,6 +1319,27 @@ impl<'a> Parser<'a> {
             depth,
             printing: Cell::new(0),
         }))
+    }
+
+    /// Whether the read-ahead of a conversion operator's type at `pos`
+    /// found no arguments of a template template parameter.
+    fn read_ahead_failed(&self, pos: usize) -> bool {
+        #[cfg(test)]
+        if READ_AHEAD_EVERY_VISIT.with(Cell::get) {
+            return false;
+        }
+        self.not_template_template
+            .get(pos / 64)
+            .is_some_and(|word| word & (1 << (pos % 64)) != 0)
+    }
+
+    fn note_read_ahead_failed(&mut self, pos: usize) {
+        if self.not_template_template.is_empty() {
+            self.not_template_template = vec![0; self.s.len() / 64 + 1];
+        }
+        if let Some(word) = self.not_template_template.get_mut(pos / 64) {
+            *word |= 1 << (pos % 64);
+        }
     }
 
     fn add_sub(&mut self, n: &N) -> Option<()> {
@@ -1002,10 +1421,20 @@ impl<'a> Parser<'a> {
         if !top_level && matches!(name.kind, Kind::LocalName(..)) {
             ft = self.drop_return(&ft)?;
         }
+        if self.check(b'Q') {
+            // A trailing requires-clause.
+            let e = self.expression()?;
+            ft = self.mk(Kind::Constraints(ft, e))?;
+        }
         self.mk(Kind::TypedName(name, ft))
     }
 
     fn drop_return(&mut self, ft: &N) -> Option<N> {
+        if let Kind::Constraints(inner, e) = &ft.kind {
+            let (inner, e) = (inner.clone(), e.clone());
+            let inner = self.drop_return(&inner)?;
+            return self.mk(Kind::Constraints(inner, e));
+        }
         if let Kind::Function {
             ret: Some(_),
             params,
@@ -1178,7 +1607,7 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
-        let mut ret = self.prefix()?;
+        let mut ret = self.prefix(true)?;
         for q in quals.iter().rev() {
             ret = self.mk(Kind::FnQual(*q, ret))?;
         }
@@ -1191,20 +1620,34 @@ impl<'a> Parser<'a> {
         Some(ret)
     }
 
-    fn prefix(&mut self) -> Option<N> {
+    /// `substable` is false for the scope of an unresolved name (`sr`),
+    /// whose parts are no substitution candidates.
+    fn prefix(&mut self, substable: bool) -> Option<N> {
         let mut ret: Option<N> = None;
+        // Whether the last thing read was a substitution or an `M`: a
+        // name follows either, so the prefix cannot end there.
+        let mut open = false;
         loop {
             let peek = self.peek();
             if peek == 0 {
                 return None;
             }
+            if peek == b'E' && open {
+                return None;
+            }
+            open = peek == b'S' || peek == b'M';
             let mut is_template = false;
             let dc = if peek == b'D' {
                 let p2 = self.peek_at(1);
                 if p2 == b'T' || p2 == b't' {
-                    return None; // decltype
+                    // A decltype only starts a prefix.
+                    if ret.is_some() {
+                        return None;
+                    }
+                    self.ty()?
+                } else {
+                    self.unqualified_name()?
                 }
-                self.unqualified_name()?
             } else if peek.is_ascii_digit()
                 || peek.is_ascii_lowercase()
                 || peek == b'C'
@@ -1213,12 +1656,20 @@ impl<'a> Parser<'a> {
             {
                 self.unqualified_name()?
             } else if peek == b'S' {
+                // A substitution or a template parameter only starts a
+                // prefix.
+                if ret.is_some() {
+                    return None;
+                }
                 self.substitution()?
             } else if peek == b'I' {
                 ret.as_ref()?;
                 is_template = true;
                 self.template_args()?
             } else if peek == b'T' {
+                if ret.is_some() {
+                    return None;
+                }
                 self.template_param()?
             } else if peek == b'E' {
                 return ret;
@@ -1238,7 +1689,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             };
-            if peek != b'S' && self.peek() != b'E' {
+            if substable && peek != b'S' && self.peek() != b'E' {
                 self.add_sub(&combined)?;
             }
             ret = Some(combined);
@@ -1246,15 +1697,37 @@ impl<'a> Parser<'a> {
     }
 
     fn unqualified_name(&mut self) -> Option<N> {
+        self.unqualified_name_in(None)
+    }
+
+    /// An unqualified name, qualified by `scope` when one is given (the
+    /// scope of an unresolved name).
+    fn unqualified_name_in(&mut self, scope: Option<N>) -> Option<N> {
         self.enter()?;
         let peek = self.peek();
         let mut ret = if peek.is_ascii_digit() {
             self.source_name()?
         } else if peek.is_ascii_lowercase() {
+            let was_expression = self.is_expression;
             if peek == b'o' && self.peek_at(1) == b'n' {
                 self.pos += 2;
+                // `on` names an operator function: `cv` is a conversion.
+                self.is_expression = false;
             }
-            self.operator_name()?
+            let op = self.operator_name();
+            self.is_expression = was_expression;
+            let op = op?;
+            if matches!(&op.kind, Kind::Operator(info) if info.code == "li") {
+                // A literal operator: `operator"" <suffix>`.
+                let operand = self.source_name()?;
+                self.mk(Kind::Unary {
+                    op,
+                    operand,
+                    suffix: false,
+                })?
+            } else {
+                op
+            }
         } else if peek == b'D' && self.peek_at(1) == b'C' {
             return None; // structured binding
         } else if peek == b'C' || peek == b'D' {
@@ -1275,6 +1748,9 @@ impl<'a> Parser<'a> {
         };
         if self.peek() == b'B' {
             ret = self.abi_tags(ret)?;
+        }
+        if let Some(scope) = scope {
+            ret = self.mk(Kind::QualName(scope, ret))?;
         }
         self.leave();
         Some(ret)
@@ -1302,6 +1778,10 @@ impl<'a> Parser<'a> {
         }
         let raw = &self.s[self.pos..self.pos + len];
         self.pos += len;
+        // The bytes are read and copied: a long name is not one unit.
+        if !self.spend_name_units((len / NAME_BYTES_A_UNIT) as u64) {
+            return None;
+        }
         let text = std::str::from_utf8(raw).ok()?;
         let anon = len >= 10
             && text.starts_with("_GLOBAL_")
@@ -1323,18 +1803,22 @@ impl<'a> Parser<'a> {
             return None; // vendor extended operator
         }
         if c1 == b'c' && c2 == b'v' {
+            // A conversion operator where a name is read, a cast inside
+            // an expression.
             let was = self.is_conversion;
-            self.is_conversion = true;
+            let conversion = !self.is_expression;
+            self.is_conversion = conversion;
             let t = self.ty();
             self.is_conversion = was;
             let t = t?;
-            return self.mk(Kind::Conversion(t));
+            return self.mk(if conversion {
+                Kind::Conversion(t)
+            } else {
+                Kind::Cast(t)
+            });
         }
         let code = [c1, c2];
         let op = OPERATORS.iter().find(|o| o.code.as_bytes() == code)?;
-        if op.code == "li" {
-            return None;
-        }
         self.mk(Kind::Operator(op))
     }
 
@@ -1371,7 +1855,7 @@ impl<'a> Parser<'a> {
 
     fn lambda(&mut self) -> Option<N> {
         self.pos += 2; // Ul
-        if self.peek() == b'T' {
+        if self.peek() == b'T' && matches!(self.peek_at(1), b'y' | b'n' | b't' | b'p' | b'k') {
             return None; // explicit template parameter list (not decoded)
         }
         let params = self.parmlist()?;
@@ -1488,26 +1972,45 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.pos += 1;
+        self.template_args_1()
+    }
+
+    /// The arguments after the `I` or `J`.
+    fn template_args_1(&mut self) -> Option<N> {
         self.enter()?;
         let hold = self.last_name.clone();
         let mut v = Vec::new();
+        let mut constraint = None;
         if !self.check(b'E') {
-            while self.peek() != b'E' {
+            while !matches!(self.peek(), b'E' | b'Q') || v.is_empty() {
                 if self.peek() == 0 {
                     return None;
                 }
                 v.push(self.template_arg()?);
             }
-            self.pos += 1;
+            if self.check(b'Q') {
+                constraint = Some(self.expression()?);
+            }
+            if !self.check(b'E') {
+                return None;
+            }
         }
         self.last_name = hold;
         self.leave();
-        self.mk(Kind::ArgList(v))
+        let args = self.mk(Kind::ArgList(v))?;
+        match constraint {
+            Some(e) => self.mk(Kind::Constraints(args, e)),
+            None => Some(args),
+        }
     }
 
     fn template_arg(&mut self) -> Option<N> {
         match self.peek() {
-            b'X' => None, // expressions are not decoded
+            b'X' => {
+                self.pos += 1;
+                let e = self.expression()?;
+                self.check(b'E').then_some(e)
+            }
             b'L' => self.expr_primary(),
             b'I' | b'J' => self.template_args(),
             _ => self.ty(),
@@ -1544,12 +2047,204 @@ impl<'a> Parser<'a> {
             let value = std::str::from_utf8(&self.s[start..self.pos])
                 .ok()?
                 .to_string();
+            if value.is_empty() {
+                return None;
+            }
             self.mk(Kind::Literal { ty, neg, value })?
         };
         if !self.check(b'E') {
             return None;
         }
         Some(ret)
+    }
+
+    fn expression(&mut self) -> Option<N> {
+        let was = self.is_expression;
+        self.is_expression = true;
+        let r = self.expression_1();
+        self.is_expression = was;
+        r
+    }
+
+    fn expression_1(&mut self) -> Option<N> {
+        self.enter()?;
+        let r = self.expression_inner()?;
+        self.leave();
+        Some(r)
+    }
+
+    /// Expressions up to a terminator, which is consumed.
+    fn exprlist(&mut self, terminator: u8) -> Option<N> {
+        let mut v = Vec::new();
+        while !self.check(terminator) {
+            if self.peek() == 0 {
+                return None;
+            }
+            v.push(self.expression()?);
+        }
+        self.mk(Kind::ArgList(v))
+    }
+
+    /// An unqualified name and the template arguments after it.
+    fn unqualified_with_args(&mut self, scope: Option<N>) -> Option<N> {
+        let name = self.unqualified_name_in(scope)?;
+        if self.peek() == b'I' {
+            let a = self.template_args()?;
+            return self.mk(Kind::Template(name, a));
+        }
+        Some(name)
+    }
+
+    /// `sr`: a name in a scope the template does not resolve.
+    fn unresolved_name(&mut self) -> Option<N> {
+        self.pos += 2;
+        let peek = self.peek();
+        let scope = if self.unresolved_state != 0
+            && (peek.is_ascii_digit()
+                || peek.is_ascii_lowercase()
+                || matches!(peek, b'C' | b'U' | b'L'))
+        {
+            // `sr <level>+ E <name>` is ambiguous with the older
+            // `sr <type> <name>`. The current form is read first and the
+            // whole symbol again by the older one if that fails.
+            self.unresolved_state = -1;
+            let depth = self.depth;
+            let scope = self.prefix(false);
+            self.depth = depth;
+            self.check(b'E');
+            scope
+        } else {
+            Some(self.ty()?)
+        };
+        self.unqualified_with_args(scope)
+    }
+
+    fn expression_inner(&mut self) -> Option<N> {
+        let peek = self.peek();
+        let next = self.peek_at(1);
+        if peek == b'L' {
+            return self.expr_primary();
+        }
+        if peek == b'T' {
+            return self.template_param();
+        }
+        if peek == b's' && next == b'r' {
+            return self.unresolved_name();
+        }
+        if peek == b's' && next == b'p' {
+            self.pos += 2;
+            let e = self.expression_1()?;
+            return self.mk(Kind::PackExpansion(e));
+        }
+        if peek == b'f' && next == b'p' {
+            // A function parameter in a late-specified return type.
+            self.pos += 2;
+            let index = if self.check(b'T') {
+                0
+            } else {
+                self.compact_number()?.checked_add(1)?
+            };
+            return self.mk(Kind::FunctionParam(index));
+        }
+        if peek.is_ascii_digit() || (peek == b'o' && next == b'n') {
+            // The name of a dependent call, `f(t)` or `operator+(t)`.
+            if peek == b'o' {
+                self.pos += 2;
+            }
+            return self.unqualified_with_args(None);
+        }
+        if (peek == b'i' || peek == b't') && next == b'l' {
+            // A braced initializer list, typed (`tl`) or not.
+            self.pos += 2;
+            let ty = if peek == b't' { Some(self.ty()?) } else { None };
+            if self.peek() == 0 || self.peek_at(1) == 0 {
+                return None;
+            }
+            let list = self.exprlist(b'E')?;
+            return self.mk(Kind::InitList(ty, list));
+        }
+        if peek == b'u' {
+            return None; // vendor extended expression
+        }
+        let op = self.operator_name()?;
+        let (code, args) = match &op.kind {
+            Kind::Operator(info) => (info.code, info.args),
+            Kind::Cast(_) => ("", 1),
+            _ => return None,
+        };
+        if code == "st" {
+            let operand = self.ty()?;
+            return self.mk(Kind::Unary {
+                op,
+                operand,
+                suffix: false,
+            });
+        }
+        if code == "nw" || code == "na" {
+            let placement = self.exprlist(b'_')?;
+            let ty = self.ty()?;
+            let init = if self.check(b'E') {
+                None
+            } else if self.peek() == b'p' && self.peek_at(1) == b'i' {
+                self.pos += 2;
+                Some(self.exprlist(b'E')?)
+            } else if self.peek() == b'i' && self.peek_at(1) == b'l' {
+                Some(self.expression_1()?)
+            } else {
+                return None;
+            };
+            return self.mk(Kind::New(placement, ty, init));
+        }
+        // Fold expressions and designated initializers are not decoded.
+        if code.starts_with('f') || matches!(code, "di" | "dx" | "dX" | "li") {
+            return None;
+        }
+        match args {
+            0 => self.mk(Kind::Nullary(op)),
+            1 => {
+                // `pp_` and `mm_` are the prefix forms.
+                let suffix = matches!(code, "pp" | "mm") && !self.check(b'_');
+                let operand = if code.is_empty() && self.check(b'_') {
+                    self.exprlist(b'E')?
+                } else if code == "sP" {
+                    self.template_args_1()?
+                } else {
+                    self.expression_1()?
+                };
+                self.mk(Kind::Unary {
+                    op,
+                    operand,
+                    suffix,
+                })
+            }
+            2 => {
+                let left = if matches!(code, "sc" | "dc" | "cc" | "rc") {
+                    self.ty()?
+                } else {
+                    self.expression_1()?
+                };
+                let right = if code == "cl" {
+                    self.exprlist(b'E')?
+                } else if code == "dt" || code == "pt" {
+                    let (peek, next) = (self.peek(), self.peek_at(1));
+                    if (peek == b'g' && next == b's') || (peek == b's' && next == b'r') {
+                        self.expression_1()?
+                    } else {
+                        self.unqualified_with_args(None)?
+                    }
+                } else {
+                    self.expression_1()?
+                };
+                self.mk(Kind::Binary(op, left, right))
+            }
+            3 if code == "qu" => {
+                let first = self.expression_1()?;
+                let second = self.expression_1()?;
+                let third = self.expression_1()?;
+                self.mk(Kind::Trinary(op, first, second, third))
+            }
+            _ => None,
+        }
     }
 
     fn ty(&mut self) -> Option<N> {
@@ -1578,7 +2273,12 @@ impl<'a> Parser<'a> {
                 }
                 r
             } else {
-                let mut r = self.ty()?;
+                let t = self.ty()?;
+                // As above, a ref-qualifier stays outside the cv-qualifiers.
+                let (refq, mut r) = match &t.kind {
+                    Kind::FnQual(q @ (FnQ::Ref | FnQ::RRef), inner) => (Some(*q), inner.clone()),
+                    _ => (None, t.clone()),
+                };
                 for q in quals.iter().rev() {
                     let cv = match q {
                         FnQ::Restrict => Cv::Restrict,
@@ -1587,6 +2287,9 @@ impl<'a> Parser<'a> {
                         _ => return None,
                     };
                     r = self.mk(Kind::Cv(cv, r))?;
+                }
+                if let Some(q) = refq {
+                    r = self.mk(Kind::FnQual(q, r))?;
                 }
                 r
             };
@@ -1615,11 +2318,59 @@ impl<'a> Parser<'a> {
                 let p = self.template_param()?;
                 if self.peek() == b'I' {
                     if self.is_conversion {
-                        return None; // needs libiberty's backtracking
+                        // The type of a conversion operator: the arguments
+                        // belong to a template template parameter only when
+                        // another argument list follows them. Otherwise they
+                        // are the operator's own and are read by the prefix.
+                        //
+                        // They are read ahead once a position. Arguments
+                        // given up here are read again by the caller, as an
+                        // argument pack when this type is itself a template
+                        // argument, and that reading meets every read-ahead
+                        // inside them again: without the note each level of
+                        // `T_I..E` doubled the work (2^16 readings of a
+                        // name of 100 bytes). The second reading starts
+                        // from the state the first did (the position, the
+                        // substitutions, the depth, which is set below to
+                        // the pack's), so its outcome is the first one's.
+                        let (pos, subs, last_name) =
+                            (self.pos, self.subs.len(), self.last_name.clone());
+                        let depth = self.depth;
+                        let args = if self.read_ahead_failed(pos) {
+                            None
+                        } else {
+                            // `ty` entered a level the caller's reading of
+                            // these arguments will have left.
+                            self.depth = depth.saturating_sub(1);
+                            let args = self.template_args();
+                            self.depth = depth;
+                            args
+                        };
+                        match args {
+                            Some(a) if self.peek() == b'I' => {
+                                self.depth = depth;
+                                self.add_sub(&p)?;
+                                self.mk(Kind::Template(p, a))?
+                            }
+                            _ => {
+                                // Stopped by the caller's work: the name
+                                // is not read on.
+                                if WORK_STOPPED.with(Cell::get) {
+                                    return None;
+                                }
+                                self.note_read_ahead_failed(pos);
+                                self.pos = pos;
+                                self.subs.truncate(subs);
+                                self.last_name = last_name;
+                                self.depth = depth;
+                                p
+                            }
+                        }
+                    } else {
+                        self.add_sub(&p)?;
+                        let a = self.template_args()?;
+                        self.mk(Kind::Template(p, a))?
                     }
-                    self.add_sub(&p)?;
-                    let a = self.template_args()?;
-                    self.mk(Kind::Template(p, a))?
                 } else {
                     p
                 }
@@ -1635,7 +2386,17 @@ impl<'a> Parser<'a> {
                     _ => Kind::Imaginary(t),
                 })?
             }
-            b'U' => return None, // vendor qualifier
+            b'U' => {
+                // A vendor qualifier, with template arguments or without.
+                self.pos += 1;
+                let mut name = self.source_name()?;
+                if self.peek() == b'I' {
+                    let a = self.template_args()?;
+                    name = self.mk(Kind::Template(name, a))?;
+                }
+                let t = self.ty()?;
+                self.mk(Kind::VendorQual(t, name))?
+            }
             b'D' => {
                 can_subst = false;
                 self.pos += 1;
@@ -1643,6 +2404,30 @@ impl<'a> Parser<'a> {
                     b'p' => {
                         let t = self.ty()?;
                         let r = self.mk(Kind::PackExpansion(t))?;
+                        self.add_sub(&r)?;
+                        return Some(r);
+                    }
+                    b'T' | b't' => {
+                        let e = self.expression()?;
+                        if !self.check(b'E') {
+                            return None;
+                        }
+                        let r = self.mk(Kind::Decltype(e))?;
+                        self.add_sub(&r)?;
+                        return Some(r);
+                    }
+                    b'v' => {
+                        let dim = if self.check(b'_') {
+                            self.expression()?
+                        } else {
+                            let n = self.number()?;
+                            self.mk(Kind::Name(n.to_string()))?
+                        };
+                        if !self.check(b'_') {
+                            return None;
+                        }
+                        let elem = self.ty()?;
+                        let r = self.mk(Kind::Vector(dim, elem))?;
                         self.add_sub(&r)?;
                         return Some(r);
                     }
@@ -1770,13 +2555,12 @@ impl<'a> Parser<'a> {
             while self.peek().is_ascii_digit() {
                 self.pos += 1;
             }
-            Some(
-                std::str::from_utf8(&self.s[start..self.pos])
-                    .ok()?
-                    .to_string(),
-            )
+            let digits = std::str::from_utf8(&self.s[start..self.pos])
+                .ok()?
+                .to_string();
+            Some(self.mk(Kind::Name(digits))?)
         } else {
-            return None; // expression dimension
+            Some(self.expression()?)
         };
         if !self.check(b'_') {
             return None;
@@ -1864,13 +2648,25 @@ struct Printer {
     err: bool,
     steps: usize,
     recursion: usize,
+    /// The nodes being printed, outermost first.
+    stack: Vec<*const Node>,
+    /// Function templates whose requires-clause is printed after the
+    /// function type and no longer inside their argument list.
+    hoisted: std::collections::HashSet<*const Node>,
+    /// The template scope a referenced template parameter was first printed
+    /// in, by the parameter's node (libiberty's saved scopes): a
+    /// substitution that reaches the reference again from another scope
+    /// still means the first one.
+    saved_scopes: std::collections::HashMap<*const Node, Tpl>,
 }
 
 impl Printer {
     fn new(template: Option<&N>) -> Self {
         Printer {
-            out: String::new(),
-            mods: Vec::new(),
+            // Most printed names fit without the text being moved as it
+            // grows.
+            out: String::with_capacity(128),
+            mods: Vec::with_capacity(8),
             modifiers: None,
             templates: template.map(|t| {
                 Rc::new(TplLink {
@@ -1885,13 +2681,18 @@ impl Printer {
             err: false,
             steps: 0,
             recursion: 0,
+            stack: Vec::with_capacity(32),
+            hoisted: std::collections::HashSet::new(),
+            saved_scopes: std::collections::HashMap::new(),
         }
     }
 
-    fn finish(self) -> Option<String> {
+    fn finish(mut self) -> Option<String> {
         if self.err || self.out.len() > MAX_OUTPUT_BYTES {
             None
         } else {
+            // A caller may keep the text: it holds no more than the text.
+            self.out.shrink_to_fit();
             Some(self.out)
         }
     }
@@ -1918,11 +2719,18 @@ impl Printer {
             steps.set(steps.get() + 1);
             steps.get()
         });
-        if self.steps > MAX_PRINT_STEPS || call > MAX_SYMBOL_STEPS {
-            bound_hit();
+        if self.steps > MAX_PRINT_STEPS || call > STEP_LIMIT.with(Cell::get) {
+            // The bounds every name has, or else the caller's work.
+            if self.steps > MAX_PRINT_STEPS || call > MAX_SYMBOL_STEPS {
+                bound_hit();
+            } else {
+                work_stopped();
+            }
             self.err = true;
             return false;
         }
+        #[cfg(test)]
+        UNITS_DONE.with(|done| done.set(done.get() + 1));
         true
     }
 
@@ -1963,7 +2771,9 @@ impl Printer {
         }
         dc.printing.set(dc.printing.get() + 1);
         self.recursion += 1;
+        self.stack.push(Rc::as_ptr(dc));
         self.comp_inner(dc);
+        self.stack.pop();
         self.recursion -= 1;
         dc.printing.set(dc.printing.get() - 1);
     }
@@ -1997,7 +2807,12 @@ impl Printer {
                     self.append(" ");
                 }
                 self.append("<");
-                self.comp(args);
+                match &args.kind {
+                    Kind::Constraints(list, _) if self.hoisted.contains(&Rc::as_ptr(dc)) => {
+                        self.comp(list)
+                    }
+                    _ => self.comp(args),
+                }
                 if self.last_char() == b'>' {
                     self.append(" ");
                 }
@@ -2024,15 +2839,17 @@ impl Printer {
             | Kind::Pointer(inner)
             | Kind::Complex(inner)
             | Kind::Imaginary(inner) => self.modifier(dc, inner),
-            Kind::Cv(_, inner) => {
-                // The same qualifier may have been pushed twice by an array.
+            Kind::Cv(cv, inner) => {
+                // The same qualifier may be pending already, pushed by an
+                // array or met again through a template argument: it is
+                // printed once.
                 let mut p = self.modifiers;
                 while let Some(k) = p {
                     if !self.mods[k].printed {
-                        if !matches!(self.mods[k].node.kind, Kind::Cv(..)) {
+                        let Kind::Cv(pending, _) = &self.mods[k].node.kind else {
                             break;
-                        }
-                        if Rc::ptr_eq(&self.mods[k].node, dc) {
+                        };
+                        if pending == cv {
                             self.comp(inner);
                             return;
                         }
@@ -2044,12 +2861,38 @@ impl Printer {
             Kind::Ref(sub0) | Kind::RRef(sub0) => {
                 // Reference collapsing: & + && = &.
                 let mut sub = sub0.clone();
+                let mut restore: Option<Tpl> = None;
                 if self.is_lambda_arg == 0
                     && let Kind::TemplateParam(i) = &sub.kind
                 {
+                    let key = Rc::as_ptr(&sub);
+                    match self.saved_scopes.get(&key).cloned() {
+                        // First met: remember the templates in scope.
+                        None => {
+                            self.saved_scopes.insert(key, self.templates.clone());
+                        }
+                        // Met again as a substitution. Unless this is
+                        // printed beneath itself, it means the scope it
+                        // was first met in.
+                        Some(scope) => {
+                            let this = Rc::as_ptr(dc);
+                            let top = self.stack.len().saturating_sub(1);
+                            let beneath = self
+                                .stack
+                                .iter()
+                                .enumerate()
+                                .any(|(at, &node)| node == key || (node == this && at != top));
+                            if !beneath {
+                                restore = Some(std::mem::replace(&mut self.templates, scope));
+                            }
+                        }
+                    }
                     match self.lookup_indexed(*i) {
                         Some(a) => sub = a,
                         None => {
+                            if let Some(templates) = restore {
+                                self.templates = templates;
+                            }
                             self.err = true;
                             return;
                         }
@@ -2057,16 +2900,18 @@ impl Printer {
                 }
                 let same = std::mem::discriminant(&sub.kind) == std::mem::discriminant(&dc.kind);
                 if matches!(sub.kind, Kind::Ref(_)) || same {
-                    let inner = match &sub.kind {
-                        Kind::Ref(x) | Kind::RRef(x) => x.clone(),
-                        _ => return,
-                    };
-                    self.modifier(&sub, &inner);
+                    if let Kind::Ref(x) | Kind::RRef(x) = &sub.kind {
+                        let inner = x.clone();
+                        self.modifier(&sub, &inner);
+                    }
                 } else if let Kind::RRef(x) = &sub.kind {
                     let x = x.clone();
                     self.modifier(dc, &x);
                 } else {
                     self.modifier(dc, sub0);
+                }
+                if let Some(templates) = restore {
+                    self.templates = templates;
                 }
             }
             Kind::Builtin(b) => self.append(b.name),
@@ -2172,6 +3017,195 @@ impl Printer {
                 self.append(sfx);
                 self.append("]");
             }
+            Kind::Nullary(op) => self.expr_op(op),
+            Kind::Unary {
+                op,
+                operand,
+                suffix,
+            } => self.unary(op, operand, *suffix),
+            Kind::Binary(op, left, right) => self.binary(op, left, right),
+            Kind::Trinary(op, first, second, third) => {
+                self.subexpr(first);
+                self.expr_op(op);
+                self.subexpr(second);
+                self.append(" : ");
+                self.subexpr(third);
+            }
+            Kind::Cast(t) => {
+                self.append("operator ");
+                self.comp(t);
+            }
+            Kind::FunctionParam(0) => self.append("this"),
+            Kind::FunctionParam(k) => {
+                self.append("{parm#");
+                self.append(&k.to_string());
+                self.append("}");
+            }
+            Kind::InitList(ty, list) => {
+                if let Some(ty) = ty {
+                    self.comp(ty);
+                }
+                self.append("{");
+                self.comp(list);
+                self.append("}");
+            }
+            Kind::Decltype(e) => {
+                self.append("decltype (");
+                self.comp(e);
+                self.append(")");
+            }
+            Kind::Vector(_, elem) => {
+                let idx = self.push_mod(dc);
+                self.comp(elem);
+                if !self.mods[idx].printed {
+                    self.print_mod(dc);
+                }
+                self.modifiers = self.mods[idx].next;
+                self.mods.truncate(idx);
+            }
+            Kind::VendorQual(t, _) => self.modifier(dc, t),
+            Kind::New(placement, ty, init) => {
+                self.append("new ");
+                if matches!(&placement.kind, Kind::ArgList(v) if !v.is_empty()) {
+                    self.subexpr(placement);
+                    self.append(" ");
+                }
+                self.comp(ty);
+                if let Some(init) = init {
+                    self.subexpr(init);
+                }
+            }
+            Kind::Constraints(inner, e) => {
+                self.comp(inner);
+                self.append(" requires ");
+                self.comp(e);
+            }
+        }
+    }
+
+    /// An operand: parenthesized unless it is a plain name.
+    fn subexpr(&mut self, dc: &N) {
+        let simple = matches!(
+            dc.kind,
+            Kind::Name(_) | Kind::QualName(..) | Kind::InitList(..) | Kind::FunctionParam(_)
+        );
+        if !simple {
+            self.append("(");
+        }
+        self.comp(dc);
+        if !simple {
+            self.append(")");
+        }
+    }
+
+    /// The operator of an expression: its spelling without `operator`.
+    fn expr_op(&mut self, op: &N) {
+        match &op.kind {
+            Kind::Operator(info) => self.append(info.name),
+            _ => self.comp(op),
+        }
+    }
+
+    fn unary(&mut self, op: &N, operand: &N, suffix: bool) {
+        let code = match &op.kind {
+            Kind::Operator(info) => info.code,
+            _ => "",
+        };
+        let mut operand = operand.clone();
+        // The address of a function is printed without its parameters.
+        if code == "ad"
+            && let Kind::TypedName(name, ft) = &operand.kind
+            && matches!(name.kind, Kind::QualName(..))
+            && matches!(ft.kind, Kind::Function { .. })
+        {
+            let name = name.clone();
+            operand = name;
+        }
+        if suffix {
+            self.subexpr(&operand);
+            self.expr_op(op);
+            return;
+        }
+        if code == "sZ" {
+            // `sizeof...` prints the length of the pack.
+            let length = self.find_pack(&operand).unwrap_or(0);
+            self.append(&length.to_string());
+            return;
+        }
+        if code == "sP" {
+            let mut length = 0;
+            if let Kind::ArgList(args) = &operand.kind {
+                for arg in args {
+                    length += match &arg.kind {
+                        Kind::PackExpansion(inner) => self.find_pack(inner).unwrap_or(0),
+                        _ => 1,
+                    };
+                }
+            }
+            self.append(&length.to_string());
+            return;
+        }
+        if let Kind::Cast(t) = &op.kind {
+            self.append("(");
+            self.comp(t);
+            self.append(")");
+        } else {
+            self.expr_op(op);
+        }
+        match code {
+            // No parentheses after `::`, always for `sizeof (type)`.
+            "gs" => self.comp(&operand),
+            "st" => {
+                self.append("(");
+                self.comp(&operand);
+                self.append(")");
+            }
+            _ => self.subexpr(&operand),
+        }
+    }
+
+    fn binary(&mut self, op: &N, left: &N, right: &N) {
+        let Kind::Operator(info) = &op.kind else {
+            self.err = true;
+            return;
+        };
+        let code = info.code;
+        if matches!(code, "sc" | "dc" | "cc" | "rc") {
+            self.append(info.name);
+            self.append("<");
+            self.comp(left);
+            self.append(">(");
+            self.comp(right);
+            self.append(")");
+            return;
+        }
+        // `>` is parenthesized: it would end a template argument list.
+        let greater = info.name == ">";
+        if greater {
+            self.append("(");
+        }
+        match &left.kind {
+            // A called function is printed without its parameter types.
+            Kind::TypedName(name, ft) if code == "cl" => {
+                if !matches!(ft.kind, Kind::Function { .. }) {
+                    self.err = true;
+                }
+                self.subexpr(name);
+            }
+            _ => self.subexpr(left),
+        }
+        if code == "ix" {
+            self.append("[");
+            self.comp(right);
+            self.append("]");
+        } else {
+            if code != "cl" {
+                self.append(info.name);
+            }
+            self.subexpr(right);
+        }
+        if greater {
+            self.append(")");
         }
     }
 
@@ -2201,10 +3235,14 @@ impl Printer {
             self.err = true;
             return None;
         };
-        if let Kind::Template(_, args) = &t.decl.kind
-            && let Kind::ArgList(v) = &args.kind
-        {
-            return v.get(i).cloned();
+        if let Kind::Template(_, args) = &t.decl.kind {
+            let args = match &args.kind {
+                Kind::Constraints(list, _) => list,
+                _ => args,
+            };
+            if let Kind::ArgList(v) = &args.kind {
+                return v.get(i).cloned();
+            }
         }
         None
     }
@@ -2249,6 +3287,7 @@ impl Printer {
             | Kind::StdSub(_)
             | Kind::Tagged(..)
             | Kind::Operator(_)
+            | Kind::FunctionParam(_)
             | Kind::Builtin(_)
             | Kind::Unnamed(_)
             | Kind::DefaultArg(..) => None,
@@ -2293,6 +3332,15 @@ impl Printer {
             Kind::RRef(_) => self.append("&&"),
             Kind::Complex(_) => self.append(" _Complex"),
             Kind::Imaginary(_) => self.append(" _Imaginary"),
+            Kind::Vector(dim, _) => {
+                self.append(" __vector(");
+                self.comp(dim);
+                self.append(")");
+            }
+            Kind::VendorQual(_, name) => {
+                self.append(" ");
+                self.comp(name);
+            }
             Kind::PtrMem(cls, _) => {
                 if self.last_char() != b'(' {
                     self.append(" ");
@@ -2371,7 +3419,11 @@ impl Printer {
             }
             match &self.mods[i].node.kind {
                 Kind::Pointer(_) | Kind::Ref(_) | Kind::RRef(_) => need_paren = true,
-                Kind::Cv(..) | Kind::Complex(_) | Kind::Imaginary(_) | Kind::PtrMem(..) => {
+                Kind::Cv(..)
+                | Kind::VendorQual(..)
+                | Kind::Complex(_)
+                | Kind::Imaginary(_)
+                | Kind::PtrMem(..) => {
                     need_space = true;
                     need_paren = true;
                 }
@@ -2479,7 +3531,7 @@ impl Printer {
         }
         self.append("[");
         if let Some(d) = dim {
-            self.append(d);
+            self.comp(d);
         }
         self.append("]");
     }
@@ -2531,14 +3583,27 @@ impl Printer {
         }
         let pushed = matches!(tn.kind, Kind::Template(..));
         let hold_tpl = self.templates.clone();
+        let mut requires = None;
         if pushed {
             self.templates = Some(Rc::new(TplLink {
                 decl: tn.clone(),
                 next: hold_tpl.clone(),
             }));
+            // The requires-clause of the template is printed after the
+            // function type, where its template arguments are in scope.
+            if let Kind::Template(_, args) = &tn.kind
+                && let Kind::Constraints(_, e) = &args.kind
+            {
+                self.hoisted.insert(Rc::as_ptr(&tn));
+                requires = Some(e.clone());
+            }
         }
         if !self.err {
             self.comp(ft);
+        }
+        if let Some(e) = requires {
+            self.append(" requires ");
+            self.comp(&e);
         }
         if pushed {
             self.templates = hold_tpl;
@@ -2691,12 +3756,26 @@ fn itanium_type_inner(mangled: &str) -> Option<String> {
     if mangled.is_empty() || !mangled.is_ascii() {
         return None;
     }
-    let mut p = Parser::new(mangled.as_bytes());
-    let t = p.ty()?;
-    if !p.at_end() {
-        return None;
-    }
+    let t = parse(mangled.as_bytes(), |p| p.ty())?;
     print_node(&t, None)
+}
+
+/// Parse the whole of `mangled` with `read`. An input whose unresolved
+/// names (`sr`) were read by the current grammar and that did not parse is
+/// read again by the older grammar, as libiberty does.
+fn parse<'a>(mangled: &'a [u8], read: impl Fn(&mut Parser<'a>) -> Option<N>) -> Option<N> {
+    let mut state = 1;
+    loop {
+        let mut p = Parser::new(mangled);
+        p.unresolved_state = state;
+        let read = read(&mut p);
+        p.account();
+        match read {
+            Some(n) if p.at_end() => return Some(n),
+            _ if p.unresolved_state == -1 => state = 0,
+            _ => return None,
+        }
+    }
 }
 
 /// A whole Itanium symbol (`_Z...`; on Mach-O the caller strips one leading `_`).
@@ -2712,7 +3791,106 @@ pub fn itanium_symbol_checked(mangled: &str) -> Result<ItaniumSymbol, NotDemangl
     itanium_symbol_inner(mangled).ok_or_else(NotDemangled::of_this_call)
 }
 
-fn itanium_symbol_inner(mangled: &str) -> Option<ItaniumSymbol> {
+/// The name a listing shows for a whole Itanium symbol, within `work`.
+///
+/// It is what [`itanium_symbol`] gives as `qualified` (as `text` for a
+/// special name) and `clones`. The whole text is printed once, which is
+/// what refuses a name whose parameters refer to a template argument it
+/// does not have, as `c++filt` refuses it; the scope and each parameter
+/// are not printed again on their own.
+pub fn itanium_shown_name(mangled: &str, work: &mut Work) -> Result<ShownName, NotDemangled> {
+    within(mangled, work, || shown_name_inner(mangled))
+}
+
+/// [`itanium_symbol_checked`] within `work`.
+pub fn itanium_symbol_within(
+    mangled: &str,
+    work: &mut Work,
+) -> Result<ItaniumSymbol, NotDemangled> {
+    within(mangled, work, || itanium_symbol_inner(mangled))
+}
+
+/// [`itanium_type_checked`] within `work`.
+pub fn itanium_type_within(mangled: &str, work: &mut Work) -> Result<String, NotDemangled> {
+    within(mangled, work, || itanium_type_inner(mangled))
+}
+
+/// One public call over `input` that spends `work`: the parser and the
+/// printer stop at the unit that spends what is left.
+///
+/// What the call takes is its entry (a fixed part and the input's bytes)
+/// and the parser units and printer steps it did, and never more than was
+/// left. An input whose entry is not covered is not read. A call the work
+/// stopped, or did not start, counts as a cut; one stopped by the bounds
+/// every name has, or refused as malformed, does not, and is charged what
+/// it did like any other.
+fn within<T>(
+    input: &str,
+    work: &mut Work,
+    decode: impl FnOnce() -> Option<T>,
+) -> Result<T, NotDemangled> {
+    begin_call();
+    let entry = Work::CALL + input.len().min(MAX_INPUT_BYTES) as u64;
+    if work.left <= entry {
+        // Looking at the name is not free: a table of names that are each
+        // refused here does not keep what is left for ever.
+        work.left = work.left.saturating_sub(Work::CALL);
+        work.cut();
+        return Err(NotDemangled::Budget);
+    }
+    let limit = work.left - entry;
+    UNIT_LIMIT.with(|units| units.set(limit));
+    limit_steps();
+    let decoded = decode();
+    let spent = SYMBOL_NODES
+        .with(Cell::get)
+        .saturating_add(SYMBOL_STEPS.with(Cell::get) as u64);
+    // The unit that passes the limit is the one that stops the call.
+    work.left -= entry + spent.min(limit);
+    UNIT_LIMIT.with(|units| units.set(u64::MAX));
+    STEP_LIMIT.with(|steps| steps.set(MAX_SYMBOL_STEPS));
+    let stopped = WORK_STOPPED.with(Cell::get);
+    match decoded {
+        Some(decoded) if !stopped => Ok(decoded),
+        _ => {
+            if stopped {
+                work.cut();
+                return Err(NotDemangled::Budget);
+            }
+            Err(NotDemangled::of_this_call())
+        }
+    }
+}
+
+fn shown_name_inner(mangled: &str) -> Option<ShownName> {
+    let enc = parse_symbol(mangled)?;
+    let mut clones = Vec::new();
+    let mut inner = &enc;
+    while let Kind::Clone(below, suffix) = &inner.kind {
+        clones.push(suffix.clone());
+        inner = below;
+    }
+    // The outermost suffix is the last one of the symbol.
+    clones.reverse();
+    let whole = print_node(inner, None)?;
+    let ((text, is_const), special) = match &inner.kind {
+        Kind::Special(..) | Kind::CtorVtable(..) => ((whole, false), true),
+        Kind::TypedName(name, _) => (
+            qualified_name(name, signature_template(name).as_ref())?,
+            false,
+        ),
+        _ => (qualified_name(inner, None)?, false),
+    };
+    Some(ShownName {
+        text,
+        special,
+        is_const,
+        clones,
+    })
+}
+
+/// The component tree of a whole symbol, clone suffixes included.
+fn parse_symbol(mangled: &str) -> Option<N> {
     if mangled.len() > MAX_INPUT_BYTES {
         bound_hit();
         return None;
@@ -2720,21 +3898,24 @@ fn itanium_symbol_inner(mangled: &str) -> Option<ItaniumSymbol> {
     if !mangled.is_ascii() {
         return None;
     }
-    let mut p = Parser::new(mangled.as_bytes());
-    if !p.check(b'_') || !p.check(b'Z') {
-        return None;
-    }
-    let mut enc = p.encoding(true)?;
-    while p.peek() == b'.' {
-        let c = p.peek_at(1);
-        if !(c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit()) {
-            break;
+    parse(mangled.as_bytes(), |p| {
+        if !p.check(b'_') || !p.check(b'Z') {
+            return None;
         }
-        enc = p.clone_suffix(enc)?;
-    }
-    if !p.at_end() {
-        return None;
-    }
+        let mut enc = p.encoding(true)?;
+        while p.peek() == b'.' {
+            let c = p.peek_at(1);
+            if !(c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit()) {
+                break;
+            }
+            enc = p.clone_suffix(enc)?;
+        }
+        Some(enc)
+    })
+}
+
+fn itanium_symbol_inner(mangled: &str) -> Option<ItaniumSymbol> {
+    let enc = parse_symbol(mangled)?;
     let text = print_node(&enc, None)?;
     let mut sym = describe(&enc)?;
     sym.text = text;
@@ -2750,6 +3931,7 @@ fn empty_symbol() -> ItaniumSymbol {
         is_const: false,
         structor: None,
         special: None,
+        clones: Vec::new(),
     }
 }
 
@@ -2798,6 +3980,28 @@ fn last_component(n: &N) -> N {
         Kind::Template(x, _) | Kind::Tagged(x, _) => last_component(x),
         _ => n.clone(),
     }
+}
+
+/// The qualified name [`describe_name`] gives and whether the name is a
+/// `const` member function's, without its other parts.
+fn qualified_name(name: &N, tpl: Option<&N>) -> Option<(String, bool)> {
+    let mut is_const = false;
+    let n = strip_fnquals(name, &mut is_const);
+    let qualified = if let Kind::LocalName(f, e) = &n.kind {
+        let (da, ent) = local_entity(e, &mut is_const);
+        let mut base = print_node(f, tpl)?;
+        if let Some(k) = da {
+            base.push_str(&format!("::{{default arg#{}}}", u64::from(k) + 1));
+        }
+        format!("{base}::{}", print_node(&ent, tpl)?)
+    } else {
+        print_node(&n, tpl)?
+    };
+    if qualified.len() > MAX_OUTPUT_BYTES {
+        bound_hit();
+        return None;
+    }
+    Some((qualified, is_const))
 }
 
 /// qualified name, scope, is_const, structor of an entity name.
@@ -2872,7 +4076,11 @@ fn describe_params(params: &[N], tpl: Option<&N>) -> Option<Vec<String>> {
 fn describe(enc: &N) -> Option<ItaniumSymbol> {
     let mut sym = empty_symbol();
     match &enc.kind {
-        Kind::Clone(inner, _) => return describe(inner),
+        Kind::Clone(inner, suffix) => {
+            let mut symbol = describe(inner)?;
+            symbol.clones.push(suffix.clone());
+            return Some(symbol);
+        }
         Kind::Special(kind, child) => match kind {
             SpecialKind::Thunk | SpecialKind::VirtualThunk | SpecialKind::CovariantThunk => {
                 let mut s = describe(child)?;
@@ -2916,6 +4124,10 @@ fn describe(enc: &N) -> Option<ItaniumSymbol> {
             sym.scope = scope;
             sym.is_const = is_const;
             sym.structor = structor;
+            let ft = match &ft.kind {
+                Kind::Constraints(inner, _) => inner,
+                _ => ft,
+            };
             if let Kind::Function { params, .. } = &ft.kind {
                 sym.params = describe_params(params, tpl.as_ref())?;
             }
@@ -3927,6 +5139,207 @@ mod tests {
         assert!(!printer.charge());
         assert!(printer.finish().is_none());
         assert_eq!(NotDemangled::of_this_call(), NotDemangled::Budget);
+    }
+
+    /// `_ZcvT_ IT_ IT_ .. E E .. v`: a conversion operator to a template
+    /// parameter whose arguments hold the same again, `levels` deep. Each
+    /// level is read ahead for a template template parameter and given up.
+    fn conversion_bomb(levels: usize) -> String {
+        format!("_ZcvT_{}{}v", "IT_".repeat(levels), "E".repeat(levels))
+    }
+
+    #[test]
+    fn a_conversion_operator_s_arguments_are_read_ahead_once_a_position() {
+        // Reading ahead at every visit doubled the work a level: 16 levels
+        // (a name of 71 bytes) took 2^16 readings, 2.8 ms in a release
+        // build, and 20,000 such names in a table did not finish in five
+        // minutes. With the note the work grows with the square of the
+        // depth, and the depth is bounded.
+        let mut costs = Vec::new();
+        for levels in [1, 2, 4, 8, 16, 32, 48, 60] {
+            let bomb = conversion_bomb(levels);
+            let before = units_done();
+            let outcome = itanium_symbol_checked(&bomb);
+            let cost = units_done() - before;
+            let levels = levels as u64;
+            assert!(
+                cost <= 8 * levels * levels + 64,
+                "{levels} levels: {cost} units"
+            );
+            // `c++filt` refuses these names too (the operator's type has
+            // no template argument to stand for); the deeper ones reach
+            // the parser's depth.
+            assert!(outcome.is_err(), "{levels} levels");
+            if levels <= 16 {
+                assert_eq!(outcome, Err(NotDemangled::Undecoded), "{levels} levels");
+            }
+            costs.push(cost);
+        }
+        // The reviewer's name, and what it cost before: more than 2^16.
+        let reviewed = conversion_bomb(16);
+        assert_eq!(
+            reviewed,
+            format!("_ZcvT_{}{}v", "IT_".repeat(16), "E".repeat(16))
+        );
+        let before = units_done();
+        let _ = itanium_shown_name(&reviewed, &mut Work::new(u64::MAX));
+        assert!(units_done() - before < 2_500, "{}", units_done() - before);
+        READ_AHEAD_EVERY_VISIT.with(|every| every.set(true));
+        let before = units_done();
+        let _ = itanium_symbol_checked(&conversion_bomb(12));
+        let every_visit = units_done() - before;
+        READ_AHEAD_EVERY_VISIT.with(|every| every.set(false));
+        assert!(every_visit > 4_096, "{every_visit}");
+    }
+
+    #[test]
+    fn the_read_ahead_note_changes_no_decoding() {
+        // Conversion operators `c++filt` decodes, as before.
+        for (mangled, text) in [
+            ("_ZN1AcvT_IiEEv", "A::operator int<int>()"),
+            ("_ZN1AcviEv", "A::operator int()"),
+            ("_ZcvT_IiEv", "operator int<int>()"),
+            ("_ZN1AcvT_IJiEEIiEEv", "A::operator int<int><int>()"),
+        ] {
+            assert_eq!(
+                itanium_symbol(mangled).map(|symbol| symbol.text).as_deref(),
+                Some(text),
+                "{mangled}"
+            );
+        }
+        // And every name made of the pieces the read-ahead meets decodes
+        // to the same text, or is refused alike, with and without the
+        // note. Names of up to ten pieces: without the note the worst of
+        // them is read 2^10 times, within the bounds every name has.
+        let pieces = [
+            "cv", "T_", "T0_", "I", "E", "J", "i", "1A", "N", "S_", "S0_", "v", "P", "K", "Dp",
+            "L", "X", "sr", "ix", "cl",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut decoded = 0;
+        for round in 0..30_000 {
+            let mut name = String::from(if round % 3 == 0 { "_ZN1Acv" } else { "_Zcv" });
+            let length = 1 + (state % 10) as usize;
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                name.push_str(pieces[(state % pieces.len() as u64) as usize]);
+            }
+            let noted = itanium_symbol_checked(&name);
+            READ_AHEAD_EVERY_VISIT.with(|every| every.set(true));
+            let every_visit = itanium_symbol_checked(&name);
+            READ_AHEAD_EVERY_VISIT.with(|every| every.set(false));
+            assert_eq!(noted, every_visit, "{name}");
+            decoded += usize::from(noted.is_ok());
+        }
+        assert!(decoded > 100, "{decoded}");
+    }
+
+    #[test]
+    fn a_group_s_work_is_a_hard_bound_on_the_parser_and_the_printer() {
+        // Names that are costly to parse, to print, or both, and names
+        // that are refused only after much work.
+        let many_arguments = format!("_Z1fI{}Evv", "i".repeat(3000));
+        let long_name = format!("_ZN{}E", "1000".to_owned() + &"a".repeat(1000));
+        let pointers = format!("_Z1f{}i", "P".repeat(60));
+        let malformed = format!("_Z1fI{}", "1A".repeat(1500));
+        let mut names = vec![
+            pack_bomb(40),
+            pack_bomb(8),
+            conversion_bomb(60),
+            many_arguments,
+            long_name,
+            pointers,
+            malformed,
+        ];
+        names.extend(
+            crate::symbols::ITANIUM_TABLE
+                .iter()
+                .map(|(name, _)| (*name).to_owned()),
+        );
+        let mut stopped = 0;
+        for limit in [0, 1, 15, 16, 17, 40, 64, 100, 333, 1_000, 10_000, 100_000] {
+            for name in &names {
+                let free = itanium_shown_name(name, &mut Work::new(u64::MAX));
+                let mut work = Work::new(limit);
+                let before = units_done();
+                let outcome = itanium_shown_name(name, &mut work);
+                let done = units_done() - before;
+                let taken = limit - work.left();
+                // The decoder did no more than the work allowed, and the
+                // work was charged all it did.
+                assert!(done <= limit, "{name}: {done} units of {limit}");
+                assert!(
+                    taken <= limit && taken >= done,
+                    "{name}: {taken} of {limit}"
+                );
+                match &outcome {
+                    // Within the work the answer is the one without it.
+                    Ok(_) => assert_eq!(outcome, free, "{name} within {limit}"),
+                    Err(_) if work.cut_short() => {
+                        assert_eq!(outcome, Err(NotDemangled::Budget), "{name}");
+                        assert_eq!(work.cuts(), 1);
+                        stopped += 1;
+                    }
+                    // Refused on its own account: the same answer.
+                    Err(_) => assert_eq!(outcome, free, "{name} within {limit}"),
+                }
+                // A name the work stopped takes all of it, or was not
+                // started for want of its own bytes.
+                if work.cut_short() {
+                    assert!(
+                        work.left() == 0 || limit <= Work::CALL + name.len() as u64,
+                        "{name}: {} left of {limit}",
+                        work.left()
+                    );
+                }
+            }
+        }
+        assert!(stopped > 1_000, "{stopped}");
+        // The same holds for the other calls a group's work bounds.
+        for name in &names {
+            for limit in [100, 2_000] {
+                let mut work = Work::new(limit);
+                let before = units_done();
+                let _ = itanium_symbol_within(name, &mut work);
+                let _ = itanium_type_within(&name[2..], &mut work);
+                assert!(units_done() - before <= limit, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_the_parser_dies_in_is_charged_and_counted() {
+        // Before, only the printer's steps were limited by a group's work:
+        // a name refused in the parser spent up to 32,768 nodes whatever
+        // was left, and never counted as a name the work had stopped.
+        let costly = format!("_Z1fI{}", "1A".repeat(1500));
+        let alone = {
+            let before = units_done();
+            assert_eq!(
+                itanium_symbol_checked(&costly),
+                Err(NotDemangled::Undecoded)
+            );
+            units_done() - before
+        };
+        assert!(alone > 1_000, "{alone}");
+        // Enough for the name's bytes and a part of its parse.
+        let mut work = Work::new(4_000);
+        let before = units_done();
+        for round in 0..1_000 {
+            assert_eq!(
+                itanium_shown_name(&costly, &mut work),
+                Err(NotDemangled::Budget)
+            );
+            if round == 0 {
+                // Stopped in the parser, which had begun.
+                assert!(units_done() - before > 500, "{}", units_done() - before);
+                assert_eq!(work.left(), 0);
+            }
+        }
+        assert!(units_done() - before <= 4_000);
+        assert_eq!(work.cuts(), 1_000);
     }
 
     fn seq(k: usize) -> String {

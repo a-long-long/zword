@@ -1,0 +1,209 @@
+
+floats-hard.so:     file format elf32-littlearm
+
+
+Disassembly of section .plt:
+
+00000504 <.plt>:
+ 504:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 508:	e59fe004 	ldr	lr, [pc, #4]	@ 514 <.plt+0x10>
+ 50c:	e08fe00e 	add	lr, pc, lr
+ 510:	e5bef008 	ldr	pc, [lr, #8]!
+ 514:	00001aec 	.word	0x00001aec
+
+00000518 <strtod@plt>:
+ 518:	e28fc600 	add	ip, pc, #0, 12
+ 51c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 520:	e5bcfaec 	ldr	pc, [ip, #2796]!	@ 0xaec
+
+00000524 <atof@plt>:
+ 524:	e28fc600 	add	ip, pc, #0, 12
+ 528:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 52c:	e5bcfae4 	ldr	pc, [ip, #2788]!	@ 0xae4
+
+00000530 <atoi@plt>:
+ 530:	e28fc600 	add	ip, pc, #0, 12
+ 534:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 538:	e5bcfadc 	ldr	pc, [ip, #2780]!	@ 0xadc
+
+0000053c <atoll@plt>:
+ 53c:	e28fc600 	add	ip, pc, #0, 12
+ 540:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 544:	e5bcfad4 	ldr	pc, [ip, #2772]!	@ 0xad4
+
+Disassembly of section .text:
+
+00000548 <atof_int>:
+ 548:	e92d4010 	push	{r4, lr}
+ 54c:	ebfffff4 	bl	524 <atof@plt>
+ 550:	eefd7bc0 	vcvt.s32.f64	s15, d0
+ 554:	ee170a90 	vmov	r0, s15
+ 558:	e8bd8010 	pop	{r4, pc}
+
+0000055c <atof_low>:
+ 55c:	e92d4010 	push	{r4, lr}
+ 560:	ebffffef 	bl	524 <atof@plt>
+ 564:	ee100a10 	vmov	r0, s0
+ 568:	e8bd8010 	pop	{r4, pc}
+
+0000056c <atof_high>:
+ 56c:	e92d4010 	push	{r4, lr}
+ 570:	ebffffeb 	bl	524 <atof@plt>
+ 574:	ee100a90 	vmov	r0, s1
+ 578:	e8bd8010 	pop	{r4, pc}
+
+0000057c <atof_plus>:
+ 57c:	e92d4010 	push	{r4, lr}
+ 580:	ebffffe7 	bl	524 <atof@plt>
+ 584:	eeb77b00 	vmov.f64	d7, #112	@ 0x3f800000  1.0
+ 588:	ee300b07 	vadd.f64	d0, d0, d7
+ 58c:	e8bd8010 	pop	{r4, pc}
+
+00000590 <atof_kept>:
+ 590:	e92d4010 	push	{r4, lr}
+ 594:	ebffffe2 	bl	524 <atof@plt>
+ 598:	e59f2010 	ldr	r2, [pc, #16]	@ 5b0 <atof_kept+0x20>
+ 59c:	e08f2002 	add	r2, pc, r2
+ 5a0:	e5923000 	ldr	r3, [r2]
+ 5a4:	e2833001 	add	r3, r3, #1
+ 5a8:	e5823000 	str	r3, [r2]
+ 5ac:	e8bd8010 	pop	{r4, pc}
+ 5b0:	00001a7c 	.word	0x00001a7c
+
+000005b4 <atof_tail>:
+ 5b4:	eaffffda 	b	524 <atof@plt>
+
+000005b8 <atof_unused>:
+ 5b8:	e92d4010 	push	{r4, lr}
+ 5bc:	ebffffd8 	bl	524 <atof@plt>
+ 5c0:	e3a00005 	mov	r0, #5
+ 5c4:	e8bd8010 	pop	{r4, pc}
+
+000005c8 <atof_store>:
+ 5c8:	e92d4010 	push	{r4, lr}
+ 5cc:	ebffffd4 	bl	524 <atof@plt>
+ 5d0:	e59f3008 	ldr	r3, [pc, #8]	@ 5e0 <atof_store+0x18>
+ 5d4:	e08f3003 	add	r3, pc, r3
+ 5d8:	ed830b02 	vstr	d0, [r3, #8]
+ 5dc:	e8bd8010 	pop	{r4, pc}
+ 5e0:	00001a44 	.word	0x00001a44
+
+000005e4 <atof_both>:
+ 5e4:	e92d4010 	push	{r4, lr}
+ 5e8:	ebffffcd 	bl	524 <atof@plt>
+ 5ec:	e59f3008 	ldr	r3, [pc, #8]	@ 5fc <atof_both+0x18>
+ 5f0:	e08f3003 	add	r3, pc, r3
+ 5f4:	ed830b02 	vstr	d0, [r3, #8]
+ 5f8:	e8bd8010 	pop	{r4, pc}
+ 5fc:	00001a28 	.word	0x00001a28
+
+00000600 <atof_again>:
+ 600:	e92d4070 	push	{r4, r5, r6, lr}
+ 604:	e1a04000 	mov	r4, r0
+ 608:	e59f5028 	ldr	r5, [pc, #40]	@ 638 <atof_again+0x38>
+ 60c:	ed2d8b02 	vpush	{d8}
+ 610:	ebffffc3 	bl	524 <atof@plt>
+ 614:	eeb08b40 	vmov.f64	d8, d0
+ 618:	e08f5005 	add	r5, pc, r5
+ 61c:	e1a00004 	mov	r0, r4
+ 620:	ed850b02 	vstr	d0, [r5, #8]
+ 624:	ebffffc1 	bl	530 <atoi@plt>
+ 628:	eeb00b48 	vmov.f64	d0, d8
+ 62c:	e5850000 	str	r0, [r5]
+ 630:	ecbd8b02 	vpop	{d8}
+ 634:	e8bd8070 	pop	{r4, r5, r6, pc}
+ 638:	00001a00 	.word	0x00001a00
+
+0000063c <strtod_int>:
+ 63c:	e92d4010 	push	{r4, lr}
+ 640:	ebffffb4 	bl	518 <strtod@plt>
+ 644:	eefd7bc0 	vcvt.s32.f64	s15, d0
+ 648:	ee170a90 	vmov	r0, s15
+ 64c:	e8bd8010 	pop	{r4, pc}
+
+00000650 <strtod_low>:
+ 650:	e92d4010 	push	{r4, lr}
+ 654:	ebffffaf 	bl	518 <strtod@plt>
+ 658:	ee100a10 	vmov	r0, s0
+ 65c:	e8bd8010 	pop	{r4, pc}
+
+00000660 <strtod_high>:
+ 660:	e92d4010 	push	{r4, lr}
+ 664:	ebffffab 	bl	518 <strtod@plt>
+ 668:	ee100a90 	vmov	r0, s1
+ 66c:	e8bd8010 	pop	{r4, pc}
+
+00000670 <strtod_plus>:
+ 670:	e92d4010 	push	{r4, lr}
+ 674:	ebffffa7 	bl	518 <strtod@plt>
+ 678:	eeb77b00 	vmov.f64	d7, #112	@ 0x3f800000  1.0
+ 67c:	ee300b07 	vadd.f64	d0, d0, d7
+ 680:	e8bd8010 	pop	{r4, pc}
+
+00000684 <strtod_kept>:
+ 684:	e92d4010 	push	{r4, lr}
+ 688:	ebffffa2 	bl	518 <strtod@plt>
+ 68c:	e59f2010 	ldr	r2, [pc, #16]	@ 6a4 <strtod_kept+0x20>
+ 690:	e08f2002 	add	r2, pc, r2
+ 694:	e5923000 	ldr	r3, [r2]
+ 698:	e2833001 	add	r3, r3, #1
+ 69c:	e5823000 	str	r3, [r2]
+ 6a0:	e8bd8010 	pop	{r4, pc}
+ 6a4:	00001988 	.word	0x00001988
+
+000006a8 <strtod_tail>:
+ 6a8:	eaffff9a 	b	518 <strtod@plt>
+
+000006ac <strtod_unused>:
+ 6ac:	e92d4010 	push	{r4, lr}
+ 6b0:	ebffff98 	bl	518 <strtod@plt>
+ 6b4:	e3a00005 	mov	r0, #5
+ 6b8:	e8bd8010 	pop	{r4, pc}
+
+000006bc <strtod_store>:
+ 6bc:	e92d4010 	push	{r4, lr}
+ 6c0:	ebffff94 	bl	518 <strtod@plt>
+ 6c4:	e59f3008 	ldr	r3, [pc, #8]	@ 6d4 <strtod_store+0x18>
+ 6c8:	e08f3003 	add	r3, pc, r3
+ 6cc:	ed830b02 	vstr	d0, [r3, #8]
+ 6d0:	e8bd8010 	pop	{r4, pc}
+ 6d4:	00001950 	.word	0x00001950
+
+000006d8 <strtod_both>:
+ 6d8:	e92d4010 	push	{r4, lr}
+ 6dc:	ebffff8d 	bl	518 <strtod@plt>
+ 6e0:	e59f3008 	ldr	r3, [pc, #8]	@ 6f0 <strtod_both+0x18>
+ 6e4:	e08f3003 	add	r3, pc, r3
+ 6e8:	ed830b02 	vstr	d0, [r3, #8]
+ 6ec:	e8bd8010 	pop	{r4, pc}
+ 6f0:	00001934 	.word	0x00001934
+
+000006f4 <strtod_again>:
+ 6f4:	e92d4070 	push	{r4, r5, r6, lr}
+ 6f8:	e1a04000 	mov	r4, r0
+ 6fc:	e59f5028 	ldr	r5, [pc, #40]	@ 72c <strtod_again+0x38>
+ 700:	ed2d8b02 	vpush	{d8}
+ 704:	ebffff83 	bl	518 <strtod@plt>
+ 708:	eeb08b40 	vmov.f64	d8, d0
+ 70c:	e08f5005 	add	r5, pc, r5
+ 710:	e1a00004 	mov	r0, r4
+ 714:	ed850b02 	vstr	d0, [r5, #8]
+ 718:	ebffff84 	bl	530 <atoi@plt>
+ 71c:	eeb00b48 	vmov.f64	d0, d8
+ 720:	e5850000 	str	r0, [r5]
+ 724:	ecbd8b02 	vpop	{d8}
+ 728:	e8bd8070 	pop	{r4, r5, r6, pc}
+ 72c:	0000190c 	.word	0x0000190c
+
+00000730 <atoll_high>:
+ 730:	e92d4010 	push	{r4, lr}
+ 734:	ebffff80 	bl	53c <atoll@plt>
+ 738:	e1a00001 	mov	r0, r1
+ 73c:	e8bd8010 	pop	{r4, pc}
+
+Relocation section '.rel.plt' at offset 0x4e4 contains 4 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+0000200c  00000116 R_ARM_JUMP_SLOT        00000000   strtod
+00002010  00000216 R_ARM_JUMP_SLOT        00000000   atof
+00002014  00000316 R_ARM_JUMP_SLOT        00000000   atoi
+00002018  00000416 R_ARM_JUMP_SLOT        00000000   atoll

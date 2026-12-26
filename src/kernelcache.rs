@@ -20,6 +20,8 @@ use crate::kernel_fixups::{self, ChainedStarts};
 use crate::thread_starts::{self, AuthInfo, ThreadStarts};
 use crate::xnu_plist::{self, PlistValue};
 
+mod system;
+
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
 pub const MH_EXECUTE: u32 = 2;
 pub const MH_KEXT_BUNDLE: u32 = 0xb;
@@ -41,6 +43,8 @@ const MAX_COMMAND_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_COMMANDS: u32 = 65_536;
 const MAX_SECTIONS: u32 = 4096;
 const MAX_IMAGES: usize = 16_384;
+/// Merged owner IDs can be copied for every symbol in the interval.
+const MAX_MERGED_BUNDLE_ID_BYTES: usize = 128;
 /// Load-command bytes read for all embedded images of one collection. Each
 /// image may declare up to `MAX_COMMAND_BYTES`, and thousands of fileset or
 /// prelink entries may name one header, so the per-image bound alone lets a
@@ -89,6 +93,9 @@ pub enum Evidence {
     LoadCommand,
     /// Read from the `_PrelinkInfoDictionary` plist.
     PrelinkInfo,
+    /// Identity from the plist's ModuleIndex. Code ownership is inferred
+    /// from consecutive __kmod_start pointers, not per-kext load commands.
+    MergedPrelink,
     /// Found by scanning for an embedded Mach-O header (inferred).
     HeaderScan,
     /// The top-level kernel of a prelinked cache, named by convention.
@@ -101,6 +108,7 @@ pub enum Evidence {
 pub struct Source {
     file: Mutex<File>,
     pub size: u64,
+    opened: Option<crate::snapshot_verify::Stamp>,
     cache: Mutex<PageCache>,
 }
 
@@ -115,10 +123,63 @@ impl Source {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let size = file.metadata()?.len();
         Ok(Self {
+            opened: crate::snapshot_verify::stamp(&file).ok(),
             file: Mutex::new(file),
             size,
             cache: Mutex::new(PageCache::default()),
         })
+    }
+
+    /// For hashing and verifying the admitted file without reopening its path.
+    /// All positional reads seek under this same lock.
+    pub(crate) fn locked_file(&self) -> std::sync::MutexGuard<'_, File> {
+        self.file.lock().expect("file lock poisoned")
+    }
+
+    /// Compare resident pages with the raw hash stream. A dirty mapped page
+    /// or a same-tick edit can change bytes without changing the file stamp.
+    pub(crate) fn hash_checking_pages(&self, file: &mut File) -> Result<String> {
+        // Keep just the bounded set of Arc references. The page lock is
+        // released before I/O, and page() drops it before taking the file lock.
+        let pages = self
+            .cache
+            .lock()
+            .expect("page cache poisoned")
+            .pages
+            .clone();
+        crate::store::hash_open_file_bounded_with(file, self.size, |mut offset, mut bytes| {
+            // A read can return short, including in the middle of a page.
+            while !bytes.is_empty() {
+                let within = (offset % PAGE) as usize;
+                let take = bytes.len().min(PAGE as usize - within);
+                if let Some((page, _)) = pages.get(&(offset / PAGE)) {
+                    ensure!(
+                        page.get(within..within + take) == Some(&bytes[..take]),
+                        "kernel collection differs from a cached page at 0x{offset:x}"
+                    );
+                }
+                bytes = &bytes[take..];
+                offset += take as u64;
+            }
+            Ok(())
+        })
+    }
+
+    /// Parsed metadata and cached pages belong to the file as it was opened.
+    pub(crate) fn check_unchanged(&self) -> Result<()> {
+        let file = self.locked_file();
+        if let Some(opened) = &self.opened {
+            ensure!(
+                &crate::snapshot_verify::stamp(&file)? == opened,
+                "kernel collection changed after opening; reopen before analysis"
+            );
+        } else {
+            ensure!(
+                file.metadata()?.len() == self.size,
+                "kernel collection changed size"
+            );
+        }
+        Ok(())
     }
 
     fn page(&self, index: u64) -> Result<Arc<Vec<u8>>> {
@@ -278,6 +339,18 @@ pub struct MachO {
 }
 
 impl MachO {
+    pub(crate) fn is_kernel_image(&self) -> bool {
+        matches!(self.cpu_type, CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
+            && (self.file_type == MH_FILESET
+                || (self.file_type == MH_EXECUTE
+                    && self.segments.iter().any(|segment| {
+                        matches!(
+                            segment.name.as_str(),
+                            "__PRELINK_TEXT" | "__PRELINK_INFO" | "__KLD"
+                        )
+                    })))
+    }
+
     /// The address of the Mach-O header: the segment mapping file offset 0
     /// of this image, else the lowest segment address.
     pub fn header_address(&self) -> Option<u64> {
@@ -322,8 +395,51 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
+fn prelink_segment(name: &str) -> bool {
+    name.starts_with("__PRELINK") || name.starts_with("__PLK")
+}
+
+/// Some standalone kernels reserve both prelink segments and their sections.
+/// Check declarations, not how many bytes happened to be readable. A misplaced
+/// section matters too, since MachO::section searches by its declared owner.
+fn permits_empty_prelink(segment: &Segment, command: &[u8]) -> bool {
+    if command.len() != 72 + segment.sections.len() * 80 {
+        return false;
+    }
+    if !prelink_segment(&segment.name) {
+        return !segment.sections.iter().any(|s| prelink_segment(&s.segment));
+    }
+    // Compare the full owner field and check section_64.nreloc before
+    // the command bytes are dropped. Section does not retain relocations.
+    segment.vmsize == 0
+        && segment.file_size == 0
+        && segment
+            .sections
+            .iter()
+            .zip(command[72..].chunks_exact(80))
+            .all(|(section, raw)| {
+                section.size == 0 && raw[16..32] == command[8..24] && le32(raw, 60) == 0
+            })
+}
+
 /// Parse a little-endian 64-bit Mach-O header and its load commands.
 pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
+    Ok(parse_macho_inner(source, file_offset, false, true)?.0)
+}
+
+/// An embedded image of a collection. Only a fileset's Intel members
+/// carry the nested fixup tables that need the strict command checks; a
+/// legacy prelinked kernel's kexts are read as leniently as before.
+fn parse_member(source: &Source, file_offset: u64, in_fileset: bool) -> Result<MachO> {
+    Ok(parse_macho_inner(source, file_offset, false, in_fileset)?.0)
+}
+
+fn parse_macho_inner(
+    source: &Source,
+    file_offset: u64,
+    check_reservations: bool,
+    in_fileset: bool,
+) -> Result<(MachO, bool)> {
     let mut header = [0; 32];
     source.read_at(file_offset, &mut header)?;
     ensure!(
@@ -349,6 +465,17 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
         flags: le32(&header, 24),
         ..MachO::default()
     };
+    // Intel also consumes nested fixup tables. On ARM64 only the outer
+    // fileset supplies the chain metadata used for pointer reads.
+    let fileset_cpu = match image.cpu_type {
+        CPU_TYPE_X86_64 if image.file_type == MH_FILESET || (file_offset != 0 && in_fileset) => {
+            Some("Intel")
+        }
+        CPU_TYPE_ARM64 if image.file_type == MH_FILESET && file_offset == 0 => Some("ARM64"),
+        _ => None,
+    };
+    let mut reserved_prelink =
+        check_reservations && file_offset == 0 && image.file_type == MH_EXECUTE;
     let mut at = 0usize;
     for _ in 0..command_count {
         ensure!(at + 8 <= commands.len(), "load commands are truncated");
@@ -382,7 +509,7 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                         }
                     })
                     .collect();
-                image.segments.push(Segment {
+                let segment = Segment {
                     name,
                     vmaddr: le64(body, 24),
                     vmsize: le64(body, 32),
@@ -392,9 +519,16 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                     initial_protection: le32(body, 60),
                     flags: le32(body, 68),
                     sections,
-                });
+                };
+                if reserved_prelink {
+                    reserved_prelink = permits_empty_prelink(&segment, body);
+                }
+                image.segments.push(segment);
             }
+            // Keep the permissive reader for existing consumers, but do not
+            // treat ignored or overwritten declarations as clean reservations.
             LC_SYMTAB if size >= 24 => {
+                reserved_prelink &= size == 24 && image.symtab.is_none();
                 image.symtab = Some((
                     le32(body, 8),
                     le32(body, 12),
@@ -403,15 +537,25 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                 ));
             }
             LC_UUID if size >= 24 => {
+                reserved_prelink &= size == 24 && image.uuid.is_none();
                 image.uuid = Some(body[8..24].iter().map(|b| format!("{b:02x}")).collect());
             }
             LC_FUNCTION_STARTS if size >= 16 => {
+                reserved_prelink &= size == 16 && image.function_starts.is_none();
                 image.function_starts = Some((le32(body, 8), le32(body, 12)));
             }
-            LC_DYLD_CHAINED_FIXUPS if size >= 16 => {
-                image.chained_fixups = Some((le32(body, 8), le32(body, 12)));
+            LC_DYLD_CHAINED_FIXUPS => {
+                let valid = size == 16 && image.chained_fixups.is_none();
+                reserved_prelink &= valid;
+                if let Some(cpu) = fileset_cpu {
+                    ensure!(valid, "invalid or duplicate {cpu} LC_DYLD_CHAINED_FIXUPS");
+                }
+                if size >= 16 {
+                    image.chained_fixups = Some((le32(body, 8), le32(body, 12)));
+                }
             }
             LC_SOURCE_VERSION if size >= 16 => {
+                reserved_prelink &= size == 16 && image.source_version.is_none();
                 let version = le64(body, 8);
                 image.source_version = Some(format!(
                     "{}.{}.{}.{}.{}",
@@ -422,7 +566,12 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                     version & 0x3ff
                 ));
             }
-            LC_BUILD_VERSION if size >= 24 => image.build_platform = Some(le32(body, 8)),
+            LC_BUILD_VERSION if size >= 24 => {
+                if reserved_prelink {
+                    reserved_prelink = le32(body, 20) as usize <= (size - 24) / 8;
+                }
+                image.build_platform = Some(le32(body, 8));
+            }
             LC_UNIXTHREAD if size >= 16 => {
                 let flavor = le32(body, 8);
                 // ARM_THREAD_STATE64 (6): pc after x0-x28, fp, lr, sp.
@@ -432,9 +581,22 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                     4 => Some(16 + 16 * 8),
                     _ => None,
                 };
+                if reserved_prelink {
+                    let words = le32(body, 12) as usize;
+                    reserved_prelink = image.entry.is_none()
+                        && words <= (size - 16) / 4
+                        && pc_at.is_none_or(|pc| pc + 8 <= 16 + words * 4);
+                }
                 if let Some(pc_at) = pc_at.filter(|pc_at| pc_at + 8 <= size) {
                     image.entry = Some(le64(body, pc_at));
                 }
+            }
+            LC_FILESET_ENTRY
+                if image.cpu_type == CPU_TYPE_X86_64
+                    && image.file_type == MH_FILESET
+                    && size < 32 =>
+            {
+                bail!("short Intel LC_FILESET_ENTRY")
             }
             LC_FILESET_ENTRY if size >= 32 => {
                 let name_offset = le32(body, 24) as usize;
@@ -448,11 +610,37 @@ pub fn parse_macho(source: &Source, file_offset: u64) -> Result<MachO> {
                     le64(body, 16),
                 ));
             }
+            LC_SYMTAB | LC_UUID | LC_FUNCTION_STARTS | LC_SOURCE_VERSION | LC_BUILD_VERSION
+            | LC_UNIXTHREAD | LC_FILESET_ENTRY => reserved_prelink = false,
             _ => {}
         }
         at += size;
     }
-    Ok(image)
+    if let Some(cpu) = fileset_cpu {
+        ensure!(
+            at == commands.len(),
+            "trailing {cpu} fileset load command bytes"
+        );
+    }
+    let header_end = 32 + u64::from(command_bytes);
+    let reserved_prelink = reserved_prelink
+        && at == commands.len()
+        && image.fileset_entries.is_empty()
+        && ["__PRELINK_TEXT", "__PRELINK_INFO"]
+            .iter()
+            .all(|name| image.segments.iter().filter(|s| s.name == *name).count() == 1)
+        // Empty reservations alone, or a mapping of just the load commands,
+        // are not evidence of a standalone executable.
+        && image.segments.iter().any(|s| {
+            !prelink_segment(&s.name)
+                && s.initial_protection & VM_PROT_EXECUTE != 0
+                && s.file_size.min(s.vmsize) > header_end.saturating_sub(s.file_offset)
+                && s.vmaddr.checked_add(s.vmsize).is_some()
+                && s.file_offset
+                    .checked_add(s.file_size)
+                    .is_some_and(|end| end <= source.size)
+        });
+    Ok((image, reserved_prelink))
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +653,8 @@ pub struct KextSegment {
     pub vmsize: u64,
     /// The collection file offset the address maps to, when mapped.
     pub mapped_file_offset: Option<u64>,
+    /// From the segment command, or the containing section's file
+    /// mapping at the module boundary for a merged prelinked image.
     pub declared_file_offset: u64,
     pub file_size: u64,
     pub executable: bool,
@@ -522,11 +712,23 @@ impl KextImage {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum FixupSummary {
     None,
+    /// A table is declared, but its slots could not be indexed.
+    Unreadable,
     Chained {
         pointer_formats: Vec<String>,
         slot_count: usize,
         auth_count: usize,
         external_count: usize,
+        /// Count of nested tables, excluding the outer collection table.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        member_tables: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inferred_local_level: Option<u8>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "system::serialize_base"
+        )]
+        target_base: Option<u64>,
         chains_cut: usize,
         unsupported_formats: Vec<u16>,
         warnings: Vec<String>,
@@ -546,7 +748,9 @@ pub enum FixupSummary {
 /// its table in 4 MiB.
 enum Fixups {
     None,
+    Unreadable,
     Chained {
+        complete: bool,
         base: u64,
         slots: Vec<u32>,
         /// Sorted `(first slot offset, pointer format)`: each run of slots
@@ -554,6 +758,7 @@ enum Fixups {
         formats: Vec<(u32, u16)>,
     },
     Threaded {
+        complete: bool,
         base: u64,
         stride: u64,
         slots: Vec<u32>,
@@ -573,9 +778,10 @@ pub enum PointerProvenance {
     ThreadedRebase,
     /// The image declares no fixups; the stored value is the unslid target.
     UnfixedRaw,
-    /// The image has fixup metadata but this slot is on no chain: the value
-    /// is plain data, not a pointer the loader adjusts.
+    /// Complete fixup metadata shows this is not a slot the loader adjusts.
     NotAFixup,
+    /// Only the stored bytes are known. The fixups were not fully decoded.
+    IncompleteFixups,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -585,7 +791,7 @@ pub struct PointerRead {
     pub target: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthInfo>,
-    /// Another collection level and offset (Aux KC to Boot KC pointers).
+    /// Level and offset when the target has no known local base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external: Option<(u8, u64)>,
     pub provenance: PointerProvenance,
@@ -599,22 +805,38 @@ pub struct Img4Origin {
     pub decoded: serde_json::Value,
 }
 
+/// Maps the merged kernel's plist indices to its two pointer tables.
+/// The starts array ends in a sentinel for the last module's upper bound.
+#[derive(Default)]
+struct MergedModules {
+    unique: HashMap<u64, bool>,
+    info: Vec<Option<u64>>,
+    starts: Vec<u64>,
+}
+
 pub struct Kernelcache {
     pub path: PathBuf,
     pub source: Source,
     pub layout: Layout,
+    /// A standalone kernel with empty prelink reservations uses a distinct
+    /// analysis key because earlier readers reported a partial header scan.
+    pub(crate) reserved_prelink: bool,
     pub top: MachO,
     pub images: Vec<KextImage>,
     pub status: Status,
     pub warnings: Vec<String>,
     pub fixup_summary: FixupSummary,
     fixups: Fixups,
-    /// Top-level segments sorted by address, for address-to-file mapping.
+    intel: Option<kernel_fixups::IntelCollection>,
+    /// Sorted (start, file-backed length, file offset, largest end of
+    /// earlier mappings). The last field detects overlapping input spans.
     mapping: Vec<(u64, u64, u64, u64)>,
     /// Merged executable address ranges of the collection and its images.
     exec_ranges: Vec<(u64, u64)>,
     /// Image segments sorted by start: `(start, end, image index)`.
     image_ranges: Vec<(u64, u64, usize)>,
+    /// Non-overlapping merged code ranges, sorted by start.
+    merged_ranges: Vec<(u64, u64, usize)>,
     /// Load-command bytes of embedded images read so far
     /// (`MAX_TOTAL_IMAGE_COMMAND_BYTES`).
     image_command_bytes: u64,
@@ -625,6 +847,11 @@ pub struct KernelcacheSummary {
     pub status: Status,
     pub layout: Layout,
     pub architecture: &'static str,
+    /// Raw outer fileset CPU fields, independent of the embedded images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_type: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_subtype: Option<u32>,
     pub file_type: u32,
     pub file_size: u64,
     pub base_address: Option<u64>,
@@ -639,12 +866,24 @@ pub struct KernelcacheSummary {
 
 impl Kernelcache {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, true)
+    }
+
+    /// A newly decoded pointer can change inferred function names. Keep
+    /// published indexes and their rebuilds on the original analysis key
+    /// and the original prelink and chained-fixup interpretation.
+    pub(crate) fn open_for_index(path: &Path) -> Result<Self> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, check_reservations: bool) -> Result<Self> {
         let source = Source::open(path)?;
         ensure!(
             source.size >= 32,
             "file is too small for a Mach-O kernelcache"
         );
-        let top = parse_macho(&source, 0).context("reading the kernelcache Mach-O header")?;
+        let (top, reserved_prelink) = parse_macho_inner(&source, 0, check_reservations, false)
+            .context("reading the kernelcache Mach-O header")?;
         ensure!(
             matches!(top.cpu_type, CPU_TYPE_ARM64 | CPU_TYPE_X86_64),
             "kernelcache CPU type 0x{:x} is unsupported",
@@ -666,16 +905,23 @@ impl Kernelcache {
                         .min(segment.file_size)
                         .min(source.size.saturating_sub(segment.file_offset)),
                     segment.file_offset,
-                    segment.file_size,
+                    0,
                 )
             })
             .filter(|&(_, length, ..)| length != 0)
             .collect();
         mapping.sort_unstable();
+        let mut high = 0;
+        for (start, length, _, prior_end) in &mut mapping {
+            *prior_end = high;
+            high = high.max(start.saturating_add(*length));
+        }
         let mut cache = Self {
             path: path.to_path_buf(),
             source,
             layout: Layout::Standalone,
+            reserved_prelink,
+            intel: system::intel_collection(&top),
             top,
             images: Vec::new(),
             status: Status::Complete,
@@ -685,18 +931,25 @@ impl Kernelcache {
             mapping,
             exec_ranges: Vec::new(),
             image_ranges: Vec::new(),
+            merged_ranges: Vec::new(),
             image_command_bytes: 0,
         };
         match cache.top.file_type {
             MH_FILESET => {
                 cache.layout = Layout::Fileset;
                 cache.load_fileset();
+                cache.prepare_intel_chains();
+                cache.load_fixups();
             }
-            MH_EXECUTE => cache.load_prelinked(),
+            MH_EXECUTE => {
+                // Merged module tables contain fixup slots. Their decoding
+                // only needs the top-level header and mapping.
+                cache.load_fixups();
+                cache.load_prelinked();
+            }
             other => bail!("Mach-O file type 0x{other:x} is not a kernel or kernel collection"),
         }
         cache.build_ranges();
-        cache.load_fixups();
         if cache
             .images
             .iter()
@@ -725,6 +978,8 @@ impl Kernelcache {
             status: self.status,
             layout: self.layout,
             architecture: self.architecture(),
+            cpu_type: (self.layout == Layout::Fileset).then_some(self.top.cpu_type),
+            cpu_subtype: (self.layout == Layout::Fileset).then_some(self.top.cpu_subtype),
             file_type: self.top.file_type,
             file_size: self.source.size,
             base_address: self.base_address(),
@@ -778,9 +1033,16 @@ impl Kernelcache {
         let end = self
             .image_ranges
             .partition_point(|&(start, ..)| start <= address);
-        let mut best: Option<(usize, u64)> = None;
-        // Segments of different images do not nest deeply: a short look
-        // back finds every candidate that can contain the address.
+        // Hundreds of adjacent merged modules can lie inside the kernel's
+        // __TEXT_EXEC. Keep them out of the bounded segment lookback so a
+        // gap or the tail after the sentinel still belongs to the kernel.
+        // Strictly increasing __kmod_start bounds allow just one candidate.
+        let merged_end = self
+            .merged_ranges
+            .partition_point(|&(start, ..)| start <= address);
+        let mut best = self.merged_ranges[..merged_end]
+            .last()
+            .and_then(|&(start, stop, image)| (address < stop).then_some((image, stop - start)));
         for &(start, stop, image) in self.image_ranges[..end].iter().rev().take(64) {
             if address < stop && best.is_none_or(|(_, size)| stop - start < size) {
                 best = Some((image, stop - start));
@@ -803,7 +1065,18 @@ impl Kernelcache {
             })
             .collect();
         let mut ranges = Vec::new();
+        let mut modules = Vec::new();
         for image in &self.images {
+            if image.evidence == Evidence::MergedPrelink {
+                // These intervals are already covered by the kernel's
+                // executable segment.
+                modules.extend(
+                    image
+                        .executable_ranges()
+                        .map(|(start, end)| (start, end, image.index)),
+                );
+                continue;
+            }
             exec.extend(image.executable_ranges());
             for segment in &image.segments {
                 if segment.vmsize != 0 && segment.name != "__LINKEDIT" {
@@ -826,6 +1099,8 @@ impl Kernelcache {
         ranges.sort_unstable();
         self.exec_ranges = merged;
         self.image_ranges = ranges;
+        modules.sort_unstable();
+        self.merged_ranges = modules;
     }
 
     /// Merged executable ranges, sorted.
@@ -841,6 +1116,32 @@ impl Kernelcache {
             .checked_sub(1)?;
         let (start, length, offset, _) = self.mapping[index];
         (address - start < length).then(|| offset + (address - start))
+    }
+
+    /// Return the segment base and file offset at address only when one
+    /// unambiguous mapping backs every byte, including the interior.
+    fn single_mapping(&self, address: u64, length: u64) -> Option<(u64, u64)> {
+        let end = address.checked_add(length)?;
+        let next = self
+            .mapping
+            .partition_point(|&(start, ..)| start <= address);
+        let (base, size, file, prior_end) = self.mapping[next.checked_sub(1)?];
+        if address < prior_end
+            || end - base > size
+            || self
+                .mapping
+                .get(next)
+                .is_some_and(|&(start, ..)| start < end)
+        {
+            return None;
+        }
+        Some((base, file.checked_add(address - base)?))
+    }
+
+    /// Read one packed kmod_info_64_v1_t without stitching disjoint mappings.
+    pub(crate) fn read_kmod_info(&self, address: u64, record: &mut [u8; 196]) -> bool {
+        self.single_mapping(address, record.len() as u64)
+            .is_some_and(|(_, offset)| self.source.read_at(offset, record).is_ok())
     }
 
     pub fn is_executable(&self, address: u64) -> bool {
@@ -925,7 +1226,9 @@ impl Kernelcache {
                 external: None,
                 provenance: PointerProvenance::UnfixedRaw,
             },
+            Fixups::Unreadable => unresolved_pointer(address, raw, false),
             Fixups::Chained {
+                complete,
                 base,
                 slots,
                 formats,
@@ -937,7 +1240,8 @@ impl Kernelcache {
                         .partition_point(|&(first, _)| first <= offset)
                         .checked_sub(1)
                         .map(|index| formats[index].1)?;
-                    let decoded = kernel_fixups::decode(format, raw, *base)?;
+                    let decoded =
+                        kernel_fixups::decode_in_collection(format, raw, *base, self.intel)?;
                     PointerRead {
                         address,
                         raw,
@@ -947,9 +1251,10 @@ impl Kernelcache {
                         provenance: PointerProvenance::ChainedFixup,
                     }
                 }
-                _ => not_a_fixup(address, raw),
+                _ => unresolved_pointer(address, raw, *complete),
             },
             Fixups::Threaded {
+                complete,
                 base,
                 stride,
                 slots,
@@ -965,7 +1270,7 @@ impl Kernelcache {
                         provenance: PointerProvenance::ThreadedRebase,
                     }
                 }
-                _ => not_a_fixup(address, raw),
+                _ => unresolved_pointer(address, raw, *complete),
             },
         };
         Some(read)
@@ -976,7 +1281,7 @@ impl Kernelcache {
     pub fn pointer_target(&self, address: u64) -> Option<u64> {
         let read = self.read_pointer(address)?;
         match read.provenance {
-            PointerProvenance::NotAFixup => None,
+            PointerProvenance::NotAFixup | PointerProvenance::IncompleteFixups => None,
             _ => read.target,
         }
     }
@@ -990,7 +1295,7 @@ impl Kernelcache {
     /// Number of decoded fixup slots, when chains were decoded.
     pub fn fixup_slot_count(&self) -> Option<usize> {
         match &self.fixups {
-            Fixups::None => None,
+            Fixups::None | Fixups::Unreadable => None,
             Fixups::Chained { slots, .. } | Fixups::Threaded { slots, .. } => Some(slots.len()),
         }
     }
@@ -998,7 +1303,7 @@ impl Kernelcache {
     /// True when `address` is a decoded fixup slot.
     pub fn is_fixup_slot(&self, address: u64) -> bool {
         match &self.fixups {
-            Fixups::None => false,
+            Fixups::None | Fixups::Unreadable => false,
             Fixups::Chained { base, slots, .. } | Fixups::Threaded { base, slots, .. } => {
                 slot_offset(*base, address)
                     .is_some_and(|offset| slots.binary_search(&offset).is_ok())
@@ -1016,6 +1321,7 @@ impl Kernelcache {
                     visit(base + u64::from(offset));
                 }
             }
+            Fixups::Unreadable => {}
             Fixups::None => {
                 let mut count = 0usize;
                 for segment in &self.top.segments {
@@ -1072,6 +1378,11 @@ impl Kernelcache {
     /// Parse the embedded image at `file_offset`, charging its declared
     /// load-command bytes to the collection's budget first.
     fn parse_image(&mut self, file_offset: u64) -> Result<MachO> {
+        self.charge_image_commands(file_offset)?;
+        parse_member(&self.source, file_offset, self.top.file_type == MH_FILESET)
+    }
+
+    fn charge_image_commands(&mut self, file_offset: u64) -> Result<()> {
         let declared = file_offset
             .checked_add(20)
             .context("image header offset overflow")
@@ -1096,7 +1407,7 @@ impl Kernelcache {
         }
         // Charged whether or not the commands parse: they are read either way.
         self.image_command_bytes = total;
-        parse_macho(&self.source, file_offset)
+        Ok(())
     }
 
     fn load_fileset(&mut self) {
@@ -1157,20 +1468,32 @@ impl Kernelcache {
 
     /// The `_PrelinkInfoDictionary` entries keyed by bundle identifier.
     fn prelink_dictionary(&mut self) -> Option<HashMap<String, PlistValue>> {
-        let section = self
-            .top
-            .section("__PRELINK_INFO", "__info")
-            .cloned()
-            .or_else(|| {
-                self.top.segment("__PRELINK_INFO").map(|segment| Section {
-                    segment: segment.name.clone(),
+        let section = match self.top.section("__PRELINK_INFO", "__info").cloned() {
+            Some(section) => section,
+            None => {
+                let segment = self.top.segment("__PRELINK_INFO")?;
+                let (address, size, offset) =
+                    (segment.vmaddr, segment.file_size, segment.file_offset);
+                let segment = segment.name.clone();
+                // A section records a 32-bit file offset. Never read the
+                // plist from a truncated one.
+                let Ok(file_offset) = u32::try_from(offset) else {
+                    self.warnings.push(format!(
+                        "prelink info segment file offset 0x{offset:x} does not fit a section"
+                    ));
+                    self.status = Status::Partial;
+                    return None;
+                };
+                Section {
+                    segment,
                     name: "__info".into(),
-                    address: segment.vmaddr,
-                    size: segment.file_size,
-                    file_offset: segment.file_offset as u32,
+                    address,
+                    size,
+                    file_offset,
                     flags: 0,
-                })
-            })?;
+                }
+            }
+        };
         let bytes = match self.read_section_bytes(&section, xnu_plist::MAX_PLIST_BYTES as u64) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1180,7 +1503,7 @@ impl Kernelcache {
                 return None;
             }
         };
-        let root = match xnu_plist::parse(&bytes) {
+        let root = match xnu_plist::parse_with_uuid_data(&bytes, self.intel.is_some()) {
             Ok(root) => root,
             Err(error) => {
                 self.warnings
@@ -1189,6 +1512,7 @@ impl Kernelcache {
                 return None;
             }
         };
+        self.observe_collection_keys(&root, &section);
         let list = root.get("_PrelinkInfoDictionary")?.as_array()?;
         let mut map = HashMap::new();
         for entry in list {
@@ -1207,14 +1531,266 @@ impl Kernelcache {
         self.source.read_vec(offset, size, limit)
     }
 
+    /// Some split caches pack kernel interfaces back to back. Only the
+    /// __LINKEDIT and LC_SYMTAB commands remain in the 128-byte record.
+    /// The header still counts a third command where the next kext starts.
+    /// Never interpret its bytes as a command, or the interface's original
+    /// symbol offsets as offsets into the collection.
+    fn prelinked_image(
+        &mut self,
+        offset: u64,
+        entry: &PlistValue,
+        next: Option<&PlistValue>,
+    ) -> Result<Option<MachO>> {
+        self.charge_image_commands(offset)?;
+        let mut bytes = [0; 128 + 32];
+        if entry.get("OSKernelResource") == Some(&PlistValue::Bool(true))
+            && entry.get("_PrelinkKmodInfo").and_then(PlistValue::as_u64) == Some(0)
+            && matches!(
+                entry.get("_PrelinkInterfaceUUID"),
+                Some(PlistValue::Data(24))
+            )
+            && let Some(next_offset) = next
+                .and_then(|item| item.get("_PrelinkExecutableSourceAddr"))
+                .and_then(PlistValue::as_u64)
+                .and_then(|address| self.file_offset(address))
+            && offset.checked_add(128) == Some(next_offset)
+            && self.source.read_at(offset, &mut bytes).is_ok()
+        {
+            let kext = |at| {
+                le32(&bytes, at) == MH_MAGIC_64
+                    && le32(&bytes, at + 4) == self.top.cpu_type
+                    && le32(&bytes, at + 12) == MH_KEXT_BUNDLE
+            };
+            let segment = &bytes[32..104];
+            let symtab = &bytes[104..128];
+            if kext(0)
+                && kext(128)
+                && le32(&bytes, 16) == 3
+                && le32(&bytes, 20) == 120
+                && le32(segment, 0) == LC_SEGMENT_64
+                && le32(segment, 4) == 72
+                && fixed_name(&segment[8..24]) == "__LINKEDIT"
+                && le32(segment, 56) == 1
+                && le32(segment, 60) == 1
+                && le32(segment, 64) == 0
+                && le32(symtab, 0) == LC_SYMTAB
+                && le32(symtab, 4) == 24
+            {
+                return Ok(None);
+            }
+        }
+        parse_member(&self.source, offset, self.top.file_type == MH_FILESET).map(Some)
+    }
+
+    /// A merged table must be in its named segment and entirely file-backed.
+    fn merged_section(&self, segment: &str, name: &str) -> Result<&Section> {
+        let parent = self
+            .top
+            .segment(segment)
+            .with_context(|| format!("missing {segment}"))?;
+        if segment == "__TEXT_EXEC" {
+            ensure!(
+                parent.initial_protection & VM_PROT_EXECUTE != 0,
+                "merged code segment is not executable"
+            );
+        }
+        let section = parent
+            .sections
+            .iter()
+            .find(|s| s.segment == segment && s.name == name)
+            .with_context(|| format!("missing {segment},{name}"))?;
+        let (base, offset) = self
+            .single_mapping(section.address, section.size)
+            .with_context(|| format!("{segment},{name} is not fully mapped"))?;
+        ensure!(
+            section.size > 0
+                && base == parent.vmaddr
+                && parent.file_offset.checked_add(section.address - base) == Some(offset)
+                && offset == u64::from(section.file_offset),
+            "{segment},{name} does not match its segment"
+        );
+        Ok(section)
+    }
+
+    fn merged_table(&self, name: &str, count: usize) -> Result<Vec<Option<u64>>> {
+        let section = self.merged_section("__PRELINK_INFO", name)?;
+        ensure!(
+            section.size == count as u64 * 8,
+            "{name} length does not match ModuleIndex entries"
+        );
+        // A failed fixup walk must not turn encoded offsets into raw addresses.
+        ensure!(
+            self.has_fixups()
+                || (self.top.chained_fixups.is_none()
+                    && self.top.section("__TEXT", "__thread_starts").is_none()),
+            "module pointers require unavailable fixups"
+        );
+        Ok((0..count)
+            .map(|i| {
+                // The entire section was checked above.
+                self.pointer_target(section.address + i as u64 * 8)
+            })
+            .collect())
+    }
+
+    fn merged_starts(&self, count: usize) -> Result<Vec<u64>> {
+        let text = self.merged_section("__TEXT_EXEC", "__text")?;
+        let starts = self
+            .merged_table("__kmod_start", count + 1)?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .context("unresolved __kmod_start pointer")?;
+        ensure!(
+            starts[0] >= text.address
+                && starts[count] <= text.address + text.size
+                && starts.windows(2).all(|pair| pair[0] < pair[1])
+                && (!self.is_arm64() || starts.iter().all(|start| start % 4 == 0)),
+            "invalid __kmod_start intervals in __TEXT_EXEC,__text"
+        );
+        Ok(starts)
+    }
+
+    fn has_merged_tables(&self) -> bool {
+        ["__kmod_info", "__kmod_start"].iter().any(|name| {
+            self.top
+                .section("__PRELINK_INFO", name)
+                .is_some_and(|s| s.size > 0)
+        })
+    }
+
+    /// Never use a shortened identifier as the owner of a code interval.
+    fn prelink_bundle_id(entry: &PlistValue) -> Option<&str> {
+        let id = entry.get("CFBundleIdentifier")?.as_str()?;
+        if entry.get("ModuleIndex").is_some()
+            && (id.is_empty()
+                || id.len() > MAX_MERGED_BUNDLE_ID_BYTES
+                || id.chars().any(|c| c.is_control() || c.is_whitespace()))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn merged_modules(&mut self, dictionary: &[PlistValue]) -> MergedModules {
+        let mut modules = MergedModules::default();
+        let mut unnamed = 0;
+        for entry in dictionary.iter().take(MAX_IMAGES) {
+            if let Some(index) = entry.get("ModuleIndex") {
+                if Self::prelink_bundle_id(entry).is_none() {
+                    unnamed += 1;
+                }
+                if let Some(index) = index.as_u64() {
+                    modules
+                        .unique
+                        .entry(index)
+                        .and_modify(|unique| *unique = false)
+                        .or_insert(true);
+                }
+            }
+        }
+        if unnamed != 0 {
+            self.warnings.push(format!(
+                "omitted {unnamed} merged modules with missing, invalid or oversized bundle \
+                 identifiers (limit {MAX_MERGED_BUNDLE_ID_BYTES} bytes)"
+            ));
+            self.status = Status::Partial;
+        }
+        let count = modules.unique.len();
+        if count == 0 {
+            if self.has_merged_tables() {
+                self.warnings
+                    .push("merged module tables without usable plist indices".into());
+                self.status = Status::Partial;
+            }
+            return modules;
+        }
+        match self.merged_table("__kmod_info", count) {
+            Ok(info) => modules.info = info,
+            Err(error) => {
+                self.warnings
+                    .push(format!("merged kmod_info unavailable: {error:#}"));
+                self.status = Status::Partial;
+            }
+        }
+        match self.merged_starts(count) {
+            Ok(starts) => modules.starts = starts,
+            Err(error) => {
+                self.warnings
+                    .push(format!("merged code ranges unavailable: {error:#}"));
+                self.status = Status::Partial;
+            }
+        }
+        modules
+    }
+
+    fn read_merged_module(
+        &self,
+        modules: &MergedModules,
+        index: &PlistValue,
+        image: &mut KextImage,
+    ) -> Result<()> {
+        let index = index.as_u64().context("invalid ModuleIndex")?;
+        ensure!(
+            modules.unique.get(&index) == Some(&true),
+            "duplicate ModuleIndex {index}"
+        );
+        ensure!(
+            index < modules.unique.len() as u64,
+            "ModuleIndex {index} out of range"
+        );
+        let slot = index as usize;
+        let address = modules
+            .info
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|&at| at != 0)
+            .context("unresolved __kmod_info slot")?;
+        // kmod_info_64_v1_t is packed to 4 bytes. Its name may be a build
+        // placeholder, so the plist remains the source of the bundle ID.
+        let mut record = [0; 196];
+        ensure!(
+            self.read_kmod_info(address, &mut record),
+            "kmod_info is not in a single file-backed mapping"
+        );
+        ensure!(le32(&record, 8) == 1, "unrecognized kmod_info version");
+        image.kmod_info = Some(address);
+
+        let bounds = modules
+            .starts
+            .get(slot..=slot + 1)
+            .context("no validated __kmod_start interval")?;
+        let (start, end) = (bounds[0], bounds[1]);
+        for at in [180, 188] {
+            if le64(&record, at) != 0 {
+                ensure!(
+                    self.pointer_target(address + at as u64)
+                        .is_some_and(|target| (start..end).contains(&target)
+                            && (!self.is_arm64() || target % 4 == 0)),
+                    "kmod_info entry point outside its module, unaligned or unresolved"
+                );
+            }
+        }
+        let offset = self.file_offset(start).context("unmapped module start")?;
+        image.segments.push(KextSegment {
+            name: "__TEXT_EXEC".into(),
+            vmaddr: start,
+            vmsize: end - start,
+            mapped_file_offset: Some(offset),
+            declared_file_offset: offset,
+            file_size: end - start,
+            executable: true,
+        });
+        Ok(())
+    }
+
     fn load_prelinked(&mut self) {
         let kernel_macho = self.top.clone();
         let kernel_segments: Vec<_> = self
             .kext_segments(&kernel_macho)
             .into_iter()
-            .filter(|segment| {
-                !segment.name.starts_with("__PRELINK") && !segment.name.starts_with("__PLK")
-            })
+            .filter(|segment| !prelink_segment(&segment.name))
             .collect();
         self.images.push(KextImage {
             index: 0,
@@ -1235,7 +1811,7 @@ impl Kernelcache {
         });
         let has_prelink = self.top.segment("__PRELINK_INFO").is_some()
             || self.top.segment("__PRELINK_TEXT").is_some();
-        if !has_prelink {
+        if !has_prelink || self.reserved_prelink {
             return;
         }
         self.layout = Layout::Prelinked;
@@ -1243,12 +1819,15 @@ impl Kernelcache {
             self.scan_prelink_headers();
             return;
         };
-        for entry in dictionary.into_iter().take(MAX_IMAGES) {
-            let Some(bundle_id) = entry
-                .get("CFBundleIdentifier")
-                .and_then(PlistValue::as_str)
-                .map(str::to_owned)
-            else {
+        if dictionary.len() > MAX_IMAGES {
+            self.warnings.push(format!(
+                "only the first {MAX_IMAGES} prelink records are read"
+            ));
+            self.status = Status::Partial;
+        }
+        let modules = self.merged_modules(&dictionary);
+        for (index, entry) in dictionary.iter().take(MAX_IMAGES).enumerate() {
+            let Some(bundle_id) = Self::prelink_bundle_id(entry).map(str::to_owned) else {
                 continue;
             };
             let load = entry
@@ -1259,10 +1838,7 @@ impl Kernelcache {
                 .get("_PrelinkExecutableSourceAddr")
                 .and_then(PlistValue::as_u64)
                 .filter(|&address| address != i64::MAX as u64);
-            let Some(header_address) = source_address.or(load) else {
-                // Codeless kexts carry only a plist.
-                continue;
-            };
+            let header = source_address.or(load);
             let mut image = KextImage {
                 index: self.images.len(),
                 bundle_id,
@@ -1273,7 +1849,7 @@ impl Kernelcache {
                     .and_then(PlistValue::as_str)
                     .map(str::to_owned),
                 load_address: load.or(source_address),
-                header_file_offset: self.file_offset(header_address),
+                header_file_offset: header.and_then(|address| self.file_offset(address)),
                 fileset_ordinal: None,
                 prelink_executable_size: entry
                     .get("_PrelinkExecutableSize")
@@ -1285,6 +1861,21 @@ impl Kernelcache {
                 warnings: Vec::new(),
                 macho: None,
             };
+            let Some(header_address) = header else {
+                let Some(module) = entry.get("ModuleIndex") else {
+                    // Codeless kexts carry only a plist.
+                    continue;
+                };
+                image.evidence = Evidence::MergedPrelink;
+                image.kmod_info = None;
+                if let Err(error) = self.read_merged_module(&modules, module, &mut image) {
+                    image.status = Status::Partial;
+                    image.warnings.push(format!("{error:#}"));
+                }
+                self.images.push(image);
+                continue;
+            };
+            let next = dictionary.get(index + 1);
             match image.header_file_offset {
                 None => {
                     image.status = Status::Failed;
@@ -1292,8 +1883,16 @@ impl Kernelcache {
                         "header address 0x{header_address:x} is not file-backed"
                     ));
                 }
-                Some(offset) => match self.parse_image(offset) {
-                    Ok(macho) => {
+                Some(offset) => match self.prelinked_image(offset, entry, next) {
+                    Ok(None) => {
+                        image.status = Status::Partial;
+                        image.warnings.push(
+                            "prelinked kernel interface: the next kext occupies the third load \
+                             command; metadata only, no executable segments recovered"
+                                .into(),
+                        );
+                    }
+                    Ok(Some(macho)) => {
                         image.segments = self.kext_segments(&macho);
                         image.uuid = macho.uuid.clone();
                         // A split (pre-iOS 12) cache stores the kext at its
@@ -1318,7 +1917,14 @@ impl Kernelcache {
     }
 
     fn prelink_list(&mut self) -> Option<Vec<PlistValue>> {
-        let section = self.top.section("__PRELINK_INFO", "__info").cloned()?;
+        let Some(section) = self.top.section("__PRELINK_INFO", "__info").cloned() else {
+            if self.has_merged_tables() {
+                self.status = Status::Partial;
+                self.warnings
+                    .push("merged module tables without __PRELINK_INFO,__info".into());
+            }
+            return None;
+        };
         let bytes = match self.read_section_bytes(&section, xnu_plist::MAX_PLIST_BYTES as u64) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1412,12 +2018,23 @@ impl Kernelcache {
     }
 
     fn load_fixups(&mut self) {
-        if let Some((offset, size)) = self.top.chained_fixups {
-            match self.load_chained(offset, size) {
+        let chained = if let Some(collection) = self.intel
+            && (self.top.chained_fixups.is_some() || collection.level != Some(0))
+        {
+            Some(self.load_intel_chains(collection))
+        } else {
+            self.top
+                .chained_fixups
+                .map(|(offset, size)| self.load_chained(offset, size))
+        };
+        if let Some(result) = chained {
+            match result {
                 Ok(()) => return,
                 Err(error) => {
                     self.warnings
                         .push(format!("chained fixups are unreadable: {error:#}"));
+                    self.fixup_summary = FixupSummary::Unreadable;
+                    self.fixups = Fixups::Unreadable;
                     self.status = Status::Partial;
                     return;
                 }
@@ -1429,6 +2046,8 @@ impl Kernelcache {
                 Err(error) => {
                     self.warnings
                         .push(format!("threaded rebases are unreadable: {error:#}"));
+                    self.fixup_summary = FixupSummary::Unreadable;
+                    self.fixups = Fixups::Unreadable;
                     self.status = Status::Partial;
                 }
             }
@@ -1437,18 +2056,119 @@ impl Kernelcache {
 
     fn load_chained(&mut self, offset: u32, size: u32) -> Result<()> {
         ensure!(size <= MAX_FIXUP_BLOB, "chained fixups blob is too large");
+        let arm_fileset = self.layout == Layout::Fileset && self.is_arm64();
+        if arm_fileset {
+            // The outer collection owns its linkedit payload. Individual
+            // fileset members need not have a corresponding mapping.
+            let mut links = self.top.segments.iter().filter(|s| s.name == "__LINKEDIT");
+            if let Some(link) = links.next() {
+                let offset = u64::from(offset);
+                let size = u64::from(size);
+                let mapped = offset
+                    .checked_sub(link.file_offset)
+                    .filter(|delta| {
+                        delta
+                            .checked_add(size)
+                            .is_some_and(|end| end <= link.file_size.min(link.vmsize))
+                    })
+                    .and_then(|delta| link.vmaddr.checked_add(delta))
+                    .and_then(|address| self.single_mapping(address, size));
+                ensure!(
+                    links.next().is_none() && mapped == Some((link.vmaddr, offset)),
+                    "fixup payload is not uniquely mapped in collection __LINKEDIT"
+                );
+            }
+        }
         let blob = self.source.read_vec(
             u64::from(offset),
             u64::from(size),
             u64::from(MAX_FIXUP_BLOB),
         )?;
-        let starts: ChainedStarts = kernel_fixups::parse(&blob)?;
         let base = self
             .base_address()
             .context("kernel collection has no base segment")?;
-        let walk = kernel_fixups::walk(&starts, base, MAX_FIXUP_SLOTS, |address| {
-            self.u64_va(address)
-        })?;
+        let (starts, walk) = if arm_fileset {
+            let starts = kernel_fixups::parse_arm_fileset(&blob, self.top.segments.len())?;
+            // The compact format index is keyed by displacement. Check it
+            // against the directory before registering any format ranges.
+            for record in &starts.segments {
+                let segment = &self.top.segments[record.segment_index];
+                ensure!(
+                    record.pointer_format != kernel_fixups::DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE,
+                    "unsupported ARM64 fileset pointer format {}",
+                    record.pointer_format
+                );
+                ensure!(
+                    base.checked_add(record.segment_offset) == Some(segment.vmaddr),
+                    "fixup segment {} disagrees with its mapping",
+                    record.segment_index
+                );
+            }
+            let walk = kernel_fixups::walk_collection(
+                &starts,
+                base,
+                None,
+                MAX_FIXUP_SLOTS,
+                |record, address| {
+                    // The named segment must back all eight bytes of every
+                    // slot, including terminal slots spanning two pages.
+                    let segment = &self.top.segments[record.segment_index];
+                    let delta = address.checked_sub(segment.vmaddr)?;
+                    let offset = segment.file_offset.checked_add(delta)?;
+                    if delta.checked_add(8)? > segment.vmsize.min(segment.file_size)
+                        || self.single_mapping(address, 8)? != (segment.vmaddr, offset)
+                    {
+                        return None;
+                    }
+                    self.source.u64_at(offset).ok()
+                },
+                |record, _| {
+                    kernel_fixups::fileset_tail_format(self.top.cpu_type)
+                        == Some(record.pointer_format)
+                },
+            )?;
+            (starts, walk)
+        } else {
+            let starts = kernel_fixups::parse(&blob)?;
+            let mut walk =
+                kernel_fixups::walk(&starts, base, MAX_FIXUP_SLOTS, |at| self.u64_va(at))?;
+            if self.reserved_prelink && self.is_arm64() && walk.chains_cut != 0 {
+                walk.check_reserved_tails(&starts, &blob, base, MAX_FIXUP_SLOTS, self);
+            }
+            (starts, walk)
+        };
+        self.store_chained(base, &starts, walk, None, true);
+        Ok(())
+    }
+
+    /// Verify the directory's declared segment before considering a slot
+    /// across two pages. The ordinary reader only checks read endpoints.
+    pub(crate) fn reserved_fixup_segment(
+        &self,
+        record: &kernel_fixups::SegmentStarts,
+        base: u64,
+    ) -> Option<&Segment> {
+        let segment = self.top.segments.get(record.segment_index)?;
+        let size = segment.file_size;
+        (base.checked_add(record.segment_offset) == Some(segment.vmaddr)
+            && segment.vmaddr.is_multiple_of(4096)
+            && segment.file_offset.is_multiple_of(4)
+            && segment.vmaddr.checked_add(segment.vmsize).is_some()
+            && size != 0
+            && size <= segment.vmsize
+            && record.page_count as u64 <= segment.vmsize.div_ceil(4096)
+            && self.single_mapping(segment.vmaddr, size)? == (segment.vmaddr, segment.file_offset))
+            .then_some(segment)
+    }
+
+    fn store_chained(
+        &mut self,
+        base: u64,
+        starts: &ChainedStarts,
+        walk: kernel_fixups::ChainedWalk,
+        member_tables: Option<usize>,
+        complete: bool,
+    ) {
         let mut formats: Vec<String> = starts
             .segments
             .iter()
@@ -1471,16 +2191,19 @@ impl Kernelcache {
             slot_count: walk.slot_count,
             auth_count: walk.auth_count,
             external_count: walk.external_count,
+            member_tables,
+            inferred_local_level: self.intel.and_then(|c| c.level),
+            target_base: self.intel.and_then(|c| c.level.map(|_| c.base)),
             chains_cut: walk.chains_cut,
             unsupported_formats: walk.unsupported_formats.clone(),
             warnings: walk.warnings.clone(),
         };
         self.fixups = Fixups::Chained {
+            complete: complete && walk.chains_cut == 0 && walk.unsupported_formats.is_empty(),
             base,
             slots: walk.locations,
             formats: walk.formats,
         };
-        Ok(())
     }
 
     fn load_threaded(&mut self, section: &Section) -> Result<()> {
@@ -1490,7 +2213,8 @@ impl Kernelcache {
             .base_address()
             .context("kernel has no __TEXT segment")?;
         let walk = thread_starts::walk(&starts, header_address, |address| self.u64_va(address));
-        if walk.chains_cut != 0 {
+        let complete = walk.is_complete();
+        if !complete {
             self.status = Status::Partial;
         }
         self.fixup_summary = FixupSummary::Threaded {
@@ -1502,6 +2226,7 @@ impl Kernelcache {
             warnings: walk.warnings.clone(),
         };
         self.fixups = Fixups::Threaded {
+            complete,
             base: header_address,
             stride: starts.stride,
             slots: walk.locations,
@@ -1619,14 +2344,18 @@ fn function_start_addresses(bytes: &[u8], mut address: u64) -> Result<Vec<u64>> 
     Ok(starts)
 }
 
-fn not_a_fixup(address: u64, raw: u64) -> PointerRead {
+fn unresolved_pointer(address: u64, raw: u64, complete: bool) -> PointerRead {
     PointerRead {
         address,
         raw,
         target: None,
         auth: None,
         external: None,
-        provenance: PointerProvenance::NotAFixup,
+        provenance: if complete {
+            PointerProvenance::NotAFixup
+        } else {
+            PointerProvenance::IncompleteFixups
+        },
     }
 }
 
@@ -1634,22 +2363,26 @@ fn not_a_fixup(address: u64, raw: u64) -> PointerRead {
 /// executable: an `MH_EXECUTE` image with a `__PRELINK_TEXT`,
 /// `__PRELINK_INFO` or `__KLD` segment. Ordinary executables are not.
 pub fn is_kernel_image(path: &Path) -> bool {
-    let Ok(source) = Source::open(path) else {
-        return false;
-    };
-    let Ok(true) = probe(path) else {
-        return false;
-    };
-    let Ok(macho) = parse_macho(&source, 0) else {
-        return false;
-    };
-    macho.file_type == MH_FILESET
-        || macho.segments.iter().any(|segment| {
-            matches!(
-                segment.name.as_str(),
-                "__PRELINK_TEXT" | "__PRELINK_INFO" | "__KLD"
-            )
-        })
+    checked_kernel_image(path).unwrap_or(false)
+}
+
+/// An unreadable backing is not evidence for publishing an ordinary
+/// function index. Keep the existing structural and size exclusions.
+pub(crate) fn checked_kernel_image(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut header = [0; 32];
+    if file.metadata()?.len() < header.len() as u64 {
+        return Ok(false);
+    }
+    file.read_exact(&mut header)?;
+    if !kernel_header(&header) {
+        return Ok(false);
+    }
+    match parse_macho(&Source::open(path)?, 0) {
+        Ok(macho) => Ok(macho.is_kernel_image()),
+        Err(error) if error.is::<std::io::Error>() => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 /// True when the first bytes look like a kernelcache this module reads.
@@ -1659,10 +2392,17 @@ pub fn probe(path: &Path) -> Result<bool> {
     if file.read_exact(&mut header).is_err() {
         return Ok(false);
     }
-    Ok(le32(&header, 0) == MH_MAGIC_64
-        && matches!(le32(&header, 4), CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
-        && matches!(le32(&header, 12), MH_FILESET | MH_EXECUTE))
+    Ok(kernel_header(&header))
 }
+
+fn kernel_header(header: &[u8; 32]) -> bool {
+    le32(header, 0) == MH_MAGIC_64
+        && matches!(le32(header, 4), CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
+        && matches!(le32(header, 12), MH_FILESET | MH_EXECUTE)
+}
+
+#[cfg(test)]
+mod empty_prelink_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1706,6 +2446,36 @@ mod tests {
         cache
     }
 
+    #[test]
+    fn intel_command_checks_apply_to_fileset_members_only() {
+        // An x86-64 kext at 0x40: one LC_UUID, then eight undeclared bytes.
+        let mut bytes = vec![0u8; 0x100];
+        for (at, value) in [
+            (0x40, MH_MAGIC_64),
+            (0x44, CPU_TYPE_X86_64),
+            (0x4c, MH_KEXT_BUNDLE),
+            (0x50, 1),
+            (0x54, 32),
+            (0x60, LC_UUID),
+            (0x64, 24),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "zword-kernelcache-intel-member-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let source = Source::open(&path).unwrap();
+        let strict = parse_member(&source, 0x40, true).map(|_| ());
+        let lenient = parse_member(&source, 0x40, false).map(|macho| macho.uuid);
+        drop(source);
+        let _ = std::fs::remove_file(&path);
+        let error = strict.unwrap_err();
+        assert!(format!("{error:#}").contains("trailing Intel fileset load command bytes"));
+        assert!(lenient.unwrap().is_some());
+    }
+
     /// The candidate slots of a cache without fixups, counted with no limit.
     fn candidate_slots(cache: &Kernelcache) -> usize {
         let mut count = 0;
@@ -1739,6 +2509,23 @@ mod tests {
     }
 
     #[test]
+    fn fileset_summary_keeps_the_outer_cpu_fields() {
+        let mut input = kernelcache_with_segment("__TEXT", 0x1000, 0x1000, 128, true);
+        input[8..12].copy_from_slice(&0xc000_000c_u32.to_le_bytes());
+        let kernel = open_bytes("summary-kernel", &input).unwrap();
+        let summary = serde_json::to_value(kernel.summary()).unwrap();
+        assert!(summary.get("cpu_type").is_none());
+        assert!(summary.get("cpu_subtype").is_none());
+
+        input[12..16].copy_from_slice(&MH_FILESET.to_le_bytes());
+        let fileset = open_bytes("summary-fileset", &input).unwrap();
+        let summary = serde_json::to_value(fileset.summary()).unwrap();
+        assert_eq!(summary["architecture"], "arm64");
+        assert_eq!(summary["cpu_type"], CPU_TYPE_ARM64);
+        assert_eq!(summary["cpu_subtype"], 0xc000_000c_u32);
+    }
+
+    #[test]
     fn scan_chunks_obey_the_same_mapping_bounds_as_explicit_reads() {
         let input = kernelcache_with_segment("__TEXT", 0x1000, 0x1000, 128, true);
         let mut cache = open_bytes("scan-chunk", &input).unwrap();
@@ -1763,6 +2550,52 @@ mod tests {
             cache.read_va(0x107c, &mut bytes).unwrap_err().to_string(),
             "read crosses a mapping gap"
         );
+    }
+
+    #[test]
+    fn kmod_info_requires_one_contiguous_unambiguous_mapping() {
+        let mut input = kernelcache_with_segment("__DATA", 0x2000, 256, 256, false);
+        input.resize(256, 0);
+        let mut cache = open_bytes("kmod-span", &input).unwrap();
+        let mut record = [0; 196];
+        assert!(cache.read_kmod_info(0x2000, &mut record));
+        assert!(!cache.read_kmod_info(u64::MAX - 16, &mut record));
+        // Endpoints agree on the file stride but a hole covers the name.
+        cache.mapping = vec![(0x2000, 8, 0, 0), (0x20b4, 76, 180, 0x2008)];
+        assert!(!cache.read_kmod_info(0x2000, &mut record));
+        // A second mapping starts inside the record or already covers it.
+        cache.mapping = vec![(0x2000, 256, 0, 0), (0x2010, 8, 64, 0x2100)];
+        assert!(!cache.read_kmod_info(0x2000, &mut record));
+        cache.mapping = vec![(0x1ff0, 32, 0, 0), (0x2000, 256, 0, 0x2010)];
+        assert!(!cache.read_kmod_info(0x2000, &mut record));
+    }
+
+    #[test]
+    fn merged_module_gaps_and_tail_keep_the_enclosing_kernel() {
+        let mut input = kernelcache_with_segment("__TEXT_EXEC", 0x1000, 0x1000, 0x1000, true);
+        input.resize(0x1000, 0);
+        let mut cache = open_bytes("merged-owner", &input).unwrap();
+        // Reverse plist order, more than 64 ranges, and one missing
+        // interval near the end where a module could not be validated.
+        for i in (0..80).rev().filter(|&i| i != 72) {
+            let mut image = cache.images[0].clone();
+            image.index = cache.images.len();
+            image.bundle_id = format!("module{i}");
+            image.kernel = false;
+            image.evidence = Evidence::MergedPrelink;
+            image.segments[0].vmaddr = 0x1000 + 16 * i;
+            image.segments[0].vmsize = 16;
+            cache.images.push(image);
+        }
+        cache.build_ranges();
+        assert_eq!(cache.image_for(0x147f).unwrap().bundle_id, "module71");
+        assert!(cache.image_for(0x1480).unwrap().kernel);
+        assert_eq!(cache.image_for(0x1490).unwrap().bundle_id, "module73");
+        assert_eq!(cache.image_for(0x14ff).unwrap().bundle_id, "module79");
+        assert!(cache.image_for(0x1500).unwrap().kernel);
+        assert!(cache.image_for(0x1fff).unwrap().kernel);
+        assert!(cache.image_for(0x2000).is_none());
+        assert_eq!(cache.executable_ranges(), &[(0x1000, 0x2000)]);
     }
 
     #[test]

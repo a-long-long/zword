@@ -26,6 +26,15 @@ fn import(root: &Path, bytes: &[u8]) -> String {
 
 /// Run `task` with a session on `binary_id`.
 fn with_session<T>(root: &Path, binary_id: &str, task: impl FnOnce(&Session<'_>) -> T) -> T {
+    with_session_budget(root, binary_id, 60_000, task)
+}
+
+fn with_session_budget<T>(
+    root: &Path,
+    binary_id: &str,
+    ms: u64,
+    task: impl FnOnce(&Session<'_>) -> T,
+) -> T {
     let open = || -> Result<(PathBuf, OpenedImage)> {
         let snapshot = store::open_snapshot(root, binary_id)?;
         let image =
@@ -33,7 +42,7 @@ fn with_session<T>(root: &Path, binary_id: &str, task: impl FnOnce(&Session<'_>)
         Ok((snapshot, image))
     };
     let mut session = Session::new(root, binary_id, &open);
-    session.budget = Budget::new(Some(60_000));
+    session.budget = Budget::new(Some(ms));
     task(&session)
 }
 
@@ -193,6 +202,234 @@ fn instruction_sequences_and_named_targets() {
         )
     });
     assert!(error.is_err());
+}
+
+#[test]
+fn searches_follow_published_graph_pins_across_sweep_pages() -> Result<()> {
+    use zword::{discovery::DiscoveryLimits, search::index::IndexUse, sweep};
+
+    let scratch = fixtures::Scratch::new("search-graph-pages");
+    // Entry calls one tiny function per slot in the first page. The last
+    // function is on the next page and has a distinct immediate.
+    let count = sweep::MAX_SWEEP_PAGE_ENTRIES;
+    let mut code = Vec::new();
+    for i in 0..count {
+        let target = 5 * count + 1 + 6 * i;
+        code.push(0xe8);
+        code.extend_from_slice(&((target - 5 * (i + 1)) as u32).to_le_bytes());
+    }
+    code.push(0xc3);
+    for i in 0..count {
+        code.push(0xb8);
+        code.extend_from_slice(&(i as u32).to_le_bytes());
+        code.push(0xc3);
+    }
+    let root = scratch.0.join("store");
+    let input = fixtures::write(&scratch.0, &fixtures::elf64_code(&code));
+    let id = store::snapshot_input(&input, &root, 1 << 24)?.binary_id;
+    let plan = sweep::prepare_sweep(&root, &id, DiscoveryLimits::default())?;
+    assert_eq!(plan.candidate_count, count + 1);
+    let run = |index, cursor, ms| -> Result<Value> {
+        let mut reply = with_session_budget(&root, &id, ms, |session| {
+            search::search_instructions(
+                session,
+                &InsnSearch {
+                    pattern: "mov eax, imm; ret".into(),
+                    source: search::CodeSource::Functions,
+                    paging: Paging {
+                        index,
+                        cursor,
+                        ..paging(count - 1)
+                    },
+                    ..InsnSearch::default()
+                },
+            )
+        })?;
+        reply["work"].as_object_mut().unwrap().remove("elapsed_ms");
+        Ok(reply)
+    };
+    let search = |index, cursor| run(index, cursor, 60_000);
+    let pending = search(IndexUse::Auto, None)?;
+    assert_eq!(pending["status"], "partial");
+    assert_eq!(pending["source"]["pending_seen"], count + 1);
+    let mut remaining = plan.pending;
+    while remaining > 0 {
+        let progress = sweep::run_sweep_slice(
+            &root,
+            &id,
+            &plan.sweep_id,
+            sweep::MAX_SWEEP_SLICE_CANDIDATES,
+        )?;
+        assert!(progress.pending < remaining);
+        remaining = progress.pending;
+    }
+    let cache = root
+        .join("objects")
+        .join(&id[..2])
+        .join(&id)
+        .join("search-graphs-v1")
+        .join(&plan.sweep_id);
+    let uncached = search(IndexUse::Off, None)?;
+    let expired = run(IndexUse::Auto, None, 0)?;
+    assert_eq!(expired["status"], "partial");
+    assert_eq!(expired["work"]["stopped"], "time_budget");
+    assert_eq!(expired["work"]["graphs_read"], 0);
+    assert_eq!(expired["returned"], 0);
+    assert!(!cache.exists());
+    let resume = Some(expired["next_cursor"].as_str().unwrap().to_owned());
+    let first = search(IndexUse::Auto, resume)?;
+    assert_eq!(first, uncached);
+    if store::trust::key_unavailable().is_none() {
+        assert!(store::trust::origin(&root).authenticated());
+        assert!(cache.join("0.zgs").is_file());
+        assert!(cache.join(format!("{count}.zgs")).is_file());
+    }
+    assert_eq!(first["status"], "complete");
+    assert_eq!(first["total"], count);
+    let cursor = Some(first["next_cursor"].as_str().unwrap().to_owned());
+    let expired = run(IndexUse::Auto, cursor.clone(), 0)?;
+    assert_eq!(expired["work"]["graphs_read"], 0);
+    assert_eq!(expired["skipped"], count - 1);
+    let resume = Some(expired["next_cursor"].as_str().unwrap().to_owned());
+    let last = search(IndexUse::Auto, resume)?;
+    assert_eq!(last, search(IndexUse::Off, cursor.clone())?);
+    zword::batch_pack::clear_caches();
+    assert_eq!(first, search(IndexUse::Auto, None)?);
+    assert_eq!(last, search(IndexUse::Auto, cursor)?);
+    let expected = format!("0x{:x}", 0x1000 + 5 * count + 1 + 6 * (count - 1));
+    assert_eq!(addresses(&last), [expected.clone()]);
+    let page = sweep::read_sweep_page(&root, &id, &plan.sweep_id, count, 1)?;
+    let pin = page.entries[0]
+        .result
+        .as_ref()
+        .unwrap()
+        .graph_artifact_id
+        .as_ref()
+        .unwrap();
+    let constant = with_session(&root, &id, |session| {
+        search::search_constants(
+            session,
+            &ConstSearch {
+                value: Some((count - 1).to_string()),
+                source: search::CodeSource::Functions,
+                place: Some("code".into()),
+                paging: paging(8),
+                ..ConstSearch::default()
+            },
+        )
+    })?;
+    assert_eq!(addresses(&constant), [expected]);
+    for answer in [last, constant] {
+        assert_eq!(
+            answer["hits"][0]["reached_in"]["graph_artifact_id"],
+            pin.as_str()
+        );
+        assert!(answer["next_cursor"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_graph_bytes_preserve_replies_and_cannot_hide_damage() -> Result<()> {
+    use std::fs;
+    use zword::{discovery::DiscoveryLimits, search::index::IndexUse, sweep};
+
+    let scratch = fixtures::Scratch::new("search-graph-cache");
+    let root = scratch.0.join("store");
+    let input = a64_elf(&[0xd290_6400, 0xf2bd_b700, 0xd65f_03c0]);
+    let path = fixtures::write(&scratch.0, &input);
+    let id = store::snapshot_input(&path, &root, 1 << 24)?.binary_id;
+    let plan = sweep::prepare_sweep(&root, &id, DiscoveryLimits::default())?;
+    let done = sweep::run_sweep_slice(&root, &id, &plan.sweep_id, 1)?;
+    assert_eq!(done.pending, 0);
+    let object = root.join("objects").join(&id[..2]).join(&id);
+    let cache = object
+        .join("search-graphs-v1")
+        .join(&plan.sweep_id)
+        .join("0.zgs");
+    let search = |index| -> Result<Value> {
+        let mut reply = with_session(&root, &id, |session| {
+            search::search_constants(
+                session,
+                &ConstSearch {
+                    value: Some("0xedb88320".into()),
+                    place: Some("code".into()),
+                    source: search::CodeSource::Functions,
+                    paging: Paging { index, ..paging(1) },
+                    ..ConstSearch::default()
+                },
+            )
+        })?;
+        reply["work"].as_object_mut().unwrap().remove("elapsed_ms");
+        Ok(reply)
+    };
+    let original = search(IndexUse::Off)?;
+    assert_eq!(original["hits"][0]["kind"], "materialized");
+    assert_eq!(original["total"], 1);
+    assert!(!cache.exists());
+    assert_eq!(search(IndexUse::Auto)?, original);
+    assert_eq!(search(IndexUse::Auto)?, original);
+    if store::trust::key_unavailable().is_none() {
+        // Only the instruction bytes at the start of the first record
+        // change. Even if the forged instruction decodes, reject the page.
+        let good = fs::read(&cache)?;
+        let mut damaged = good.clone();
+        let start = u32::from_le_bytes(good[..4].try_into().unwrap()) as usize;
+        assert!(start >= sweep::MAX_SWEEP_PAGE_ENTRIES * 4);
+        damaged[start + 36 + 1 + 8] ^= 1;
+        fs::write(&cache, damaged)?;
+        assert_eq!(search(IndexUse::Auto)?, original);
+        assert_eq!(fs::read(&cache)?, good);
+        fs::write(&cache, &good[..20])?;
+        assert_eq!(search(IndexUse::Build)?, original);
+        assert_eq!(fs::read(&cache)?, good);
+    } else {
+        assert!(!cache.exists());
+    }
+
+    // The standalone graph takes precedence, even if it is damaged.
+    let entry = object.join("functions").join("0000000000001000");
+    let pin = original["hits"][0]["reached_in"]["graph_artifact_id"]
+        .as_str()
+        .unwrap();
+    fs::create_dir_all(&entry)?;
+    let shadow = entry.join(format!("manifest-{pin}.pack"));
+    fs::write(&shadow, b"truncated pack")?;
+    let shadowed = search(IndexUse::Auto)?;
+    assert_eq!(shadowed, search(IndexUse::Off)?);
+    assert_eq!(shadowed["source"]["unreadable_seen"], 1);
+    assert_eq!(shadowed["status"], "partial");
+    fs::remove_file(shadow)?;
+    assert_eq!(search(IndexUse::Auto)?, original);
+
+    // Damage the container in place without flushing process-local
+    // readers. An authenticated cache page cannot stand in for the bytes.
+    let container = fs::read_dir(object.join("packs"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "zwb"))
+        .unwrap();
+    let intact = fs::read(&container)?;
+    fs::write(&container, vec![0; intact.len()])?;
+    let damaged = search(IndexUse::Auto)?;
+    assert_eq!(damaged["status"], "partial");
+    assert_eq!(damaged["source"]["unreadable_seen"], 1);
+    assert_eq!(damaged["total"], 0);
+    zword::batch_pack::clear_caches();
+    assert_eq!(damaged, search(IndexUse::Off)?);
+    fs::write(&container, intact)?;
+    assert_eq!(search(IndexUse::Auto)?, original);
+
+    // A once-valid cache entry is never evidence the graph is still there.
+    zword::batch_pack::clear_caches();
+    fs::rename(object.join("packs"), object.join("missing"))?;
+    zword::batch_pack::clear_caches();
+    let missing = search(IndexUse::Auto)?;
+    assert_eq!(missing, search(IndexUse::Off)?);
+    assert_eq!(missing["status"], "partial");
+    assert_eq!(missing["source"]["unreadable_seen"], 1);
+    assert_eq!(missing["total"], 0);
+    Ok(())
 }
 
 /// ELF64 AArch64 executable: one R+X segment at 0x1000.

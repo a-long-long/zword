@@ -475,9 +475,10 @@ impl Manifest {
     fn matches_profile(&self, profile: &SemanticProfile) -> bool {
         let schemas = (self.ssa_schema_version, self.schema_version);
         supports_schema(profile.ir_schema)
+            && profile.valid_ldg_profile()
             && self.analyzer_version == ANALYZER_VERSION
             && self.semantic_profile == profile.id
-            && self.ir_schema_version == profile.ir_schema
+            && self.ir_schema_version == profile.document_ir_schema()
             // A native profile's names and prototypes of callees come from
             // the name rules the digest names.
             && (profile.is_legacy()
@@ -558,7 +559,9 @@ impl StagedDecompilation {
             publication,
         } = self;
         let destination = pack_path(&publication.directory, &publication.artifact_id);
-        match io_stats::timed(Op::Link, || fs::hard_link(&temporary.0, &destination)) {
+        match io_stats::timed(Op::Link, || {
+            crate::store::publish_new(&temporary.0, &destination)
+        }) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let intact = || -> Result<()> {
@@ -577,7 +580,7 @@ impl StagedDecompilation {
                     // same ID and was written from the result: it replaces it.
                     Err(damage) => {
                         let replacement = temporary_path(&publication.directory)?;
-                        fs::hard_link(&temporary.0, &replacement)?;
+                        crate::store::publish_new(&temporary.0, &replacement)?;
                         let replacement = TempFile(replacement);
                         batch_pack::replace_busy(
                             || fs::rename(&replacement.0, &destination),
@@ -643,6 +646,7 @@ pub fn save_output(
     output: &Output,
 ) -> Result<SavedDecompilation> {
     if let (true, SsaDocument::Legacy(ssa)) = (output.profile.is_legacy(), &output.ssa) {
+        validate_ldg_output(output)?;
         ensure!(
             output.go_recovery.is_none(),
             "Go recovery document does not match the semantic profile"
@@ -716,6 +720,7 @@ fn stage_output_as(
     sweep: bool,
     callees: Option<&CalleeLog>,
 ) -> Result<StagedDecompilation> {
+    validate_ldg_output(output)?;
     if let (true, SsaDocument::Legacy(ssa)) = (output.profile.is_legacy(), &output.ssa) {
         ensure!(
             output.macho_cleanup.is_none(),
@@ -919,6 +924,7 @@ pub(crate) fn stage_output_in_batch(
     callees: Option<&CalleeLog>,
     check_published: bool,
 ) -> Result<(SavedDecompilation, Option<batch_pack::Staged>)> {
+    validate_ldg_output(output)?;
     with_output_parts(output, true, callees, |parts| match parts {
         OutputParts::Legacy(parts) => {
             stage_parts_batch(root, binary_id, graph_artifact_id, parts, check_published)
@@ -961,8 +967,77 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
         verify_blobs(&mut storage, &existing)?;
         return Ok((summary, None));
     }
-    let staged = encoder.finish(entry, batch_pack::Kind::Semantic, encoded.manifest_bytes)?;
+    let staged = encoder.finish_hashed(
+        entry,
+        batch_pack::Kind::Semantic,
+        encoded.manifest_bytes,
+        encoded.manifest_digest.into(),
+    )?;
     Ok((summary, Some(staged)))
+}
+
+/// Old sweeps could derive documents by reopening the image. The ELF i386
+/// incoming-word layer always records answers, including an empty log for
+/// a negative result. Never substitute current image metadata for that log.
+fn require_recorded_answers(profile: ProfileId, derived: bool, recorded: bool) -> Result<()> {
+    ensure!(
+        !derived
+            || recorded
+            || !profile::profile(profile).is_some_and(|p| p.has_elf_i386_stack_words()),
+        "derived ELF i386 stack documents require recorded callee answers"
+    );
+    // Unlike old sweeps, a new fileset tag overlay is never reconstructed
+    // with current names from a reopened image, even for an empty log.
+    ensure!(
+        !derived || recorded || !profile::fileset_ldg_overlay(profile),
+        "derived fileset allocation-tag documents require recorded callee answers"
+    );
+    Ok(())
+}
+
+// Older profiles cannot supply an IR document for this tag overlay.
+// The profile still holds the historical per-instruction lift policy.
+fn require_fileset_ldg_schema(id: ProfileId, ir_schema: u32) -> Result<()> {
+    ensure!(
+        !profile::fileset_ldg_overlay(id)
+            || ir_schema == crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+        "a fileset allocation-tag overlay requires an IR 60 document"
+    );
+    Ok(())
+}
+
+/// The public Output may have been edited. Validate before staging a
+/// standalone or batched pack, without reopening a graph which the same
+/// batch may still be staging.
+fn validate_ldg_output(output: &Output) -> Result<()> {
+    ensure!(output.profile.valid_ldg_profile(), "invalid LDG profile");
+    if !profile::fileset_ldg_overlay(output.profile.id) {
+        return Ok(());
+    }
+    let mut found = false;
+    for insn in output
+        .ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+    {
+        if insn
+            .effects
+            .iter()
+            .any(|e| matches!(e, crate::ir::Effect::Aarch64LoadTag { .. }))
+        {
+            ensure!(
+                crate::ir::aarch64_ldg_partial(insn),
+                "invalid allocation-tag effect"
+            );
+            found = true;
+        }
+    }
+    ensure!(
+        found,
+        "fileset allocation-tag overlay has no matching effect"
+    );
+    Ok(())
 }
 
 fn validate_semantic_inputs<S: Serialize + ?Sized>(
@@ -973,6 +1048,12 @@ fn validate_semantic_inputs<S: Serialize + ?Sized>(
         ir, ssa, decomp, ..
     } = parts;
     validate_digest(graph_artifact_id)?;
+    require_fileset_ldg_schema(parts.semantic_profile, ir.schema_version)?;
+    require_recorded_answers(
+        parts.semantic_profile,
+        parts.derive,
+        parts.callees.is_some(),
+    )?;
     ensure!(
         ir.entry == ssa.entry
             && ir.entry == decomp.entry
@@ -1269,6 +1350,11 @@ pub fn cached_decompilation_for_profile(
     profile: &SemanticProfile,
 ) -> Result<Option<SavedDecompilation>> {
     validate_digest(graph_artifact_id)?;
+    // Reject the caller's profile before a lookup could mistake a good
+    // cache hint for a damaged one.
+    if !profile.valid_ldg_profile() {
+        return Ok(None);
+    }
     let directory = function_dir(root, binary_id, address)?;
     let index_path = cache_path(&directory, graph_artifact_id, profile);
     let batch = || cached_batch_decompilation(root, binary_id, address, graph_artifact_id, profile);
@@ -1458,7 +1544,7 @@ fn open_batch_manifest(
 }
 
 fn cache_path(directory: &Path, graph_artifact_id: &str, profile: &SemanticProfile) -> PathBuf {
-    let (id, ir_version) = (profile.id, profile.ir_schema);
+    let (id, ir_version) = (profile.id, profile.document_ir_schema());
     let (ssa_version, schema_version) = (profile.ssa_schema, profile.decompilation_schema);
     // A native profile's output also depends on the callee name rules: the
     // name carries the first 16 hex digits of their digest.
@@ -1697,8 +1783,41 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Whether two stored decompilations of a function have the same text, line
+/// for line. An error when one of them cannot be read.
+pub(crate) fn same_text(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    one: &str,
+    other: &str,
+) -> Result<bool> {
+    let mut at = 0;
+    loop {
+        let [one, other] = [one, other].map(|artifact| {
+            let limit = MAX_DECOMPILATION_PAGE_LINES;
+            read_decompilation_page_with_tokens(
+                root, binary_id, address, artifact, at, limit, false,
+            )
+        });
+        let (one, other) = (one?, other?);
+        if one.artifact.line_count != other.artifact.line_count {
+            return Ok(false);
+        }
+        // A page ends at a number of bytes that tokens count in.
+        let lines = one.lines.iter().zip(&other.lines);
+        let read = lines.len();
+        if !lines.into_iter().all(|(one, other)| one.text == other.text) {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+        at += read;
+    }
+}
+
 /// The semantic profile a stored decompilation was made under.
-#[cfg(test)]
 pub(crate) fn stored_semantic_profile(
     root: &Path,
     binary_id: &str,
@@ -2101,9 +2220,15 @@ fn decode_manifest(
     let manifest: Manifest = decode_hashed_json(bytes, artifact_id)?;
     validate_manifest_identity(&manifest, binary_id, address)?;
     validate_digest(&manifest.graph_artifact_id)?;
+    require_fileset_ldg_schema(manifest.semantic_profile, manifest.ir_schema_version)?;
     // Derived documents carry no digest of their own; one digest of the
     // manifest covers them, and only then.
     let derived = manifest.derived_documents().count();
+    require_recorded_answers(
+        manifest.semantic_profile,
+        derived != 0,
+        manifest.callees.is_some(),
+    )?;
     ensure!(
         (derived > 0) == manifest.documents_sha256.is_some(),
         "derived documents and their digest must appear together"
@@ -2250,7 +2375,7 @@ pub fn read_semantic_document_page(
         // Storage layout v140 records no IR: it comes from the run that
         // derives the recorded documents, once they verify.
         let (whole, document_sha256) =
-            derive_document(root, &mut storage, &manifest, document, false)?;
+            derive_document(root, artifact_id, &mut storage, &manifest, document, false)?;
         let document_bytes = whole.len() as u64;
         ensure!(
             offset <= document_bytes,
@@ -2312,7 +2437,8 @@ pub fn read_semantic_document_page(
     );
     let end = offset.saturating_add(limit as u64).min(blob.bytes);
     let (buffer, document_sha256) = if blob.derived {
-        let (whole, digest) = derive_document(root, &mut storage, &manifest, document, false)?;
+        let (whole, digest) =
+            derive_document(root, artifact_id, &mut storage, &manifest, document, false)?;
         (whole[offset as usize..end as usize].to_vec(), digest)
     } else {
         (
@@ -2356,9 +2482,16 @@ pub(crate) fn read_provenance_for_evidence(
         return Ok(None);
     }
     let bytes = if manifest.ssa.derived {
-        derive_document(root, &mut storage, &manifest, SemanticDocument::Ssa, false)?
-            .0
-            .to_vec()
+        derive_document(
+            root,
+            artifact_id,
+            &mut storage,
+            &manifest,
+            SemanticDocument::Ssa,
+            false,
+        )?
+        .0
+        .to_vec()
     } else {
         let bytes = storage.read_blob(&manifest.ssa)?;
         ensure!(
@@ -2433,8 +2566,10 @@ fn stale_unless_frozen(semantic_profile: ProfileId, error: anyhow::Error) -> any
 }
 
 /// Derived documents kept for paged reads of the same artifact: the store
-/// root, the manifest's documents digest they were verified against, the
-/// document, its own SHA-256, and its bytes.
+/// root, verified manifest ID, document kind, document SHA-256 and bytes.
+/// Layout 140 omits IR from the documents digest. Different graphs can
+/// produce identical provenance and callee answers but different IR.
+/// The manifest ID also binds the graph and semantic profile.
 type DerivedDocument = (PathBuf, String, SemanticDocument, String, Arc<Vec<u8>>);
 static DERIVED_DOCUMENTS: Mutex<VecDeque<DerivedDocument>> = Mutex::new(VecDeque::new());
 const MAX_DERIVED_DOCUMENTS: usize = 6;
@@ -2458,6 +2593,7 @@ pub(crate) fn clear_derived_documents() {
 /// reported, never served.
 fn derive_document(
     root: &Path,
+    artifact_id: &str,
     storage: &mut BlobStorage,
     manifest: &Manifest,
     document: SemanticDocument,
@@ -2467,8 +2603,9 @@ fn derive_document(
         .documents_sha256
         .as_deref()
         .context("the artifact records no derived documents")?;
+    require_recorded_answers(manifest.semantic_profile, true, manifest.callees.is_some())?;
     let same = |entry: &DerivedDocument| {
-        entry.0 == root && entry.1 == digest && entry.2 as u8 == document as u8
+        entry.0 == root && entry.1 == artifact_id && entry.2 as u8 == document as u8
     };
     let cached = DERIVED_DOCUMENTS.lock().ok().and_then(|cache| {
         cache
@@ -2502,7 +2639,13 @@ fn derive_document(
         Some(blob) => {
             let bytes = storage.read_blob(blob)?;
             hasher.update(&bytes);
-            let log = match CalleeLog::decode(&bytes, manifest.address) {
+            let log = match CalleeLog::decode_for_profile(
+                &bytes,
+                manifest.address,
+                manifest.semantic_profile,
+                &graph.architecture,
+                &graph.format,
+            ) {
                 Ok(log) => log,
                 Err(error) if callee_log::other_version(&bytes) => {
                     return Err(stale_unless_frozen(
@@ -2512,6 +2655,13 @@ fn derive_document(
                 }
                 Err(error) => return Err(error.context("decoding the recorded callee answers")),
             };
+            ensure!(
+                !crate::decompile::calls::CalleeSource::elf_i386_stack_entry(
+                    &log,
+                    manifest.address
+                ) || (graph.entry == manifest.address && profile::elf_i386_stack_candidate(&graph)),
+                "ELF i386 stack answer requires an eligible pinned graph"
+            );
             crate::decompile::pipeline::run_owned_with(graph, &context, &log)
         }
         None => {
@@ -2519,6 +2669,15 @@ fn derive_document(
             crate::decompile::pipeline::run_owned_with(graph, &context, callees.as_ref())
         }
     };
+    if profile::fileset_ldg_overlay(manifest.semantic_profile) {
+        // Layout v140 does not hash the IR. Check that the pinned graph
+        // still selects the overlay before paging its derived documents.
+        ensure!(
+            output.profile.id == manifest.semantic_profile
+                && output.ir.schema_version == manifest.ir_schema_version,
+            "fileset allocation-tag replay did not reproduce its pinned profile"
+        );
+    }
     fn bytes_of<S: Serialize + ?Sized>(
         parts: &SemanticParts<'_, S>,
         document: SemanticDocument,
@@ -2595,7 +2754,7 @@ fn derive_document(
             {
                 cache.pop_front();
             }
-            cache.push_back((root.to_owned(), digest.to_owned(), kind, sha, bytes));
+            cache.push_back((root.to_owned(), artifact_id.to_owned(), kind, sha, bytes));
         }
     }
     found.context("the requested document is not derived")
@@ -2804,7 +2963,7 @@ pub fn export_decompilation_pack(
             .next()
             .context("recorded callee answers without a derived document")?;
         // Derived afresh: the stored answers this export returns are checked.
-        derive_document(root, &mut storage, &manifest, document, true)?;
+        derive_document(root, artifact_id, &mut storage, &manifest, document, true)?;
     }
     semantic_pack::append_manifest(&mut pack, payload_bytes, &encoded)?;
     Ok(pack)
@@ -3189,6 +3348,9 @@ fn sync_directory(_directory: &Path) -> Result<()> {
     Ok(())
 }
 
+mod literal_answers;
+mod literal_wire;
+
 /// The answers one pipeline run received from its callee source.
 ///
 /// Call recovery asks for the names and prototypes of callees through
@@ -3202,7 +3364,10 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 /// Encoding (LEB128 varints, strings as length and UTF-8 bytes):
 ///
 /// ```text
-/// version          3
+/// version          4 through 8, 10 through 12
+/// stack checks     v5 and v6: count and slot address deltas
+///                  v7, v8, v10 through v12: zero count
+/// literal answers  v6 through v8, v10 through v12: see literal_wire
 /// function names   count; per name: address as a zigzag delta from the
 ///                  previous one (the first from the function entry), name
 /// slot names       the same, for pointer slots
@@ -3225,18 +3390,28 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 mod callee_log {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     use anyhow::{Context, Result, bail, ensure};
 
+    use super::literal_answers::{self, LiteralAnswers, LiteralRecorder};
+    use super::literal_wire;
+    use crate::arm32::ArmMode;
     use crate::decompile::calls::{
         Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Pe32ImportThunk, Prototype, Start,
+        UsedReads,
     };
+    use crate::decompile::entry_registers::SideRegisters;
     use crate::decompile::library_types::BodySignature;
-    use crate::decompile::pair_results::SecondResult;
+    use crate::decompile::pair_results::{ResultRead, SecondResult};
+    use crate::decompile::result_addresses::Answer;
     use crate::decompile::return_uses::UnreadResult;
+    use crate::decompile::return_uses::float_results::{FloatResult, Shown};
+    use crate::decompile::second_registers::SecondRegister;
     use crate::decompile::stack_arguments::{StackReads, StackWidths};
     use crate::decompile::unwind_parts::{OwnerRow, UnwindEntry};
+    use crate::decompile::void_callees::NoResult;
     use crate::ir::CallConvention;
 
     /// Version 2 added the starts (`CalleeSource::start`), version 3 the
@@ -3252,22 +3427,84 @@ mod callee_log {
     // Logs that actually answer the new query use version 5. Historical
     // logs retain version 4 and their exact byte representation.
     const DARWIN_STACK_CHECK_VERSION: u8 = 5;
+    // The same sparse body for five distinct image and ABI combinations.
+    // Mach-O and ELF can select the same AArch64 profile id. The tag also
+    // distinguishes the six x86-64 positions from the eight on AArch64.
+    // Earlier profiles and runs with no literal answers keep v4/v5.
+    const LITERAL_VERSION: u8 = 6;
+    const ELF_X64_LITERAL_VERSION: u8 = 7;
+    const ELF_AARCH64_LITERAL_VERSION: u8 = 8;
+    // Version 9 remains unknown.
+    const PE_X64_LITERAL_VERSION: u8 = 10;
+    // Same graph and profile as v10, with at least one compact retry.
+    const PE_X64_RETRY_VERSION: u8 = 11;
+    // Scalar Mach-O x64 uses the full sparse body, without ARM64 stack checks.
+    const MACHO_X64_LITERAL_VERSION: u8 = 12;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(super) enum LiteralVersion {
+        #[default]
+        MachoAarch64 = LITERAL_VERSION,
+        ElfX64 = ELF_X64_LITERAL_VERSION,
+        ElfAarch64 = ELF_AARCH64_LITERAL_VERSION,
+        PeX64 = PE_X64_LITERAL_VERSION,
+        PeX64Retry = PE_X64_RETRY_VERSION,
+        MachoX64 = MACHO_X64_LITERAL_VERSION,
+    }
+
+    impl LiteralVersion {
+        fn from_byte(version: u8) -> Option<Self> {
+            match version {
+                LITERAL_VERSION => Some(Self::MachoAarch64),
+                ELF_X64_LITERAL_VERSION => Some(Self::ElfX64),
+                ELF_AARCH64_LITERAL_VERSION => Some(Self::ElfAarch64),
+                PE_X64_LITERAL_VERSION => Some(Self::PeX64),
+                PE_X64_RETRY_VERSION => Some(Self::PeX64Retry),
+                MACHO_X64_LITERAL_VERSION => Some(Self::MachoX64),
+                _ => None,
+            }
+        }
+
+        fn check_stack_count(self, count: usize) -> Result<()> {
+            if count != 0 {
+                match self {
+                    Self::MachoAarch64 => {}
+                    Self::MachoX64 => {
+                        bail!("Mach-O x64 literal answers cannot include Darwin stack checks")
+                    }
+                    Self::ElfX64 | Self::ElfAarch64 => {
+                        bail!("ELF literal answers cannot include Darwin stack checks")
+                    }
+                    Self::PeX64 | Self::PeX64Retry => {
+                        bail!("PE literal answers cannot include Darwin stack checks")
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 
     /// Whether `bytes` is a callee log of another version than this
     /// build's.
     pub(crate) fn other_version(bytes: &[u8]) -> bool {
-        bytes
-            .first()
-            .is_some_and(|&version| !matches!(version, VERSION | DARWIN_STACK_CHECK_VERSION))
+        bytes.first().is_some_and(|&version| {
+            !matches!(version, VERSION | DARWIN_STACK_CHECK_VERSION)
+                && LiteralVersion::from_byte(version).is_none()
+        })
     }
     /// The longest name or library one entry may hold.
-    const MAX_STRING_BYTES: u64 = 64 * 1024;
+    pub(super) const MAX_STRING_BYTES: u64 = 64 * 1024;
 
     type ImportKey = (String, Option<String>, Option<u16>);
 
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub(crate) struct CalleeLog {
         darwin_stack_checks: BTreeMap<u64, ()>,
+        /// Set only for a nonempty literal section.
+        literal_version: LiteralVersion,
+        literals: Option<Box<LiteralAnswers>>,
+        literal_error: Option<&'static str>,
         names: BTreeMap<u64, String>,
         slot_names: BTreeMap<u64, String>,
         starts: BTreeMap<u64, Start>,
@@ -3316,8 +3553,9 @@ mod callee_log {
         /// by function entry, as JSON. Encoded after the callee signatures,
         /// which are then written even when empty, only when there is one.
         unread_results: BTreeMap<u64, String>,
-        /// `CalleeSource::pe32_import_thunk` answers (semantic row 84), by
-        /// thunk: the slot, the library, then the name and the ordinal, each
+        /// `CalleeSource::pe32_import_thunk` answers (semantic row 84, and
+        /// bit 60 for the import stubs of an AArch64 PE image), by thunk:
+        /// the slot, the library, then the name and the ordinal, each
         /// with a presence flag. Encoded after the unread results, which
         /// are then written even when empty, only when there is one.
         pe32_thunks: BTreeMap<u64, Pe32ImportThunk>,
@@ -3362,7 +3600,9 @@ mod callee_log {
         vector_saves: BTreeMap<u64, u16>,
         /// The same-answers layer's answers: the `true` answers of
         /// `CalleeSource::returns_void`, by address or slot (`VOID_ADDRESS`
-        /// for a callee asked by address, `VOID_SLOT` by slot), then the
+        /// for a callee asked by address, `VOID_SLOT` by slot), with those of
+        /// `CalleeSource::declared_void` and `CalleeSource::no_result` as
+        /// further bits, then the
         /// `CalleeSource::string_at` answers, by address, as a wide flag and
         /// the text, the `CalleeSource::data_name` answers, by address, the
         /// `CalleeSource::unread_result_handed_on` answers, by entry, as
@@ -3375,21 +3615,230 @@ mod callee_log {
         data_names: BTreeMap<u64, String>,
         handed_on: BTreeMap<u64, String>,
         vfp_arguments: bool,
+        /// Only recorded with a positive VFP answer under bit 116.
+        /// Flags 0 and 1 keep their previous meaning on every profile.
+        arm32_output_layout: bool,
+        /// `CalleeSource::names_globals`, on the same profiles: bit 2 of
+        /// the flag byte.
+        names_globals: bool,
+        /// `CalleeSource::assumes_vfp_arguments`, on the same profiles and
+        /// with the VFP answer: bit 3 of the flag byte.
+        assumes_vfp: bool,
         /// Positive ARM32 tail-entry evidence from reachable discovery.
         /// The mode bits are the same as in the direct-call section.
         arm32_tail_entries: BTreeMap<u64, u8>,
         /// Byte extents of incoming x86-64 stack reads, when queried.
         stack_widths: BTreeMap<u64, StackWidths>,
+        /// `CalleeSource::stack_arguments_end`, for functions of
+        /// `stack_widths`: from bit 1 of their flag byte, one higher.
+        stack_ends: BTreeMap<u64, u8>,
         /// Nonzero `CalleeSource::call_pointers` answers by entry (bit 123).
         call_pointers: BTreeMap<u64, u16>,
         /// Nonzero `CalleeSource::call_widths` answers by entry (bit 124).
         call_widths: BTreeMap<u64, u16>,
+        /// Nonzero SysV x86-64 string slot masks by entry (bit 113).
+        string_slots: BTreeMap<u64, u8>,
+        /// A positive ELF i386 stack-entry answer for this graph only.
+        /// Unasked and negative answers both replay as false and append
+        /// nothing, preserving earlier logs byte for byte.
+        elf_i386_entry: Option<NonZeroU32>,
+        /// Nonempty `CalleeSource::caller_structs` answers by entry (bit
+        /// 107). Written after the ELF i386 entry, which is then written as
+        /// zero when there is none.
+        caller_structs: BTreeMap<u64, crate::decompile::calls::CallerStructs>,
+        /// Nonzero `CalleeSource::caller_widths` answers by entry (bit 95).
+        /// Written after the structure answers, which are then written
+        /// even when empty.
+        caller_widths: BTreeMap<u64, u16>,
+        /// Nonempty `CalleeSource::forwarded_pointers` answers by entry (bit
+        /// 96). Written after the caller widths, which are then written even
+        /// when empty.
+        forwarded_pointers: BTreeMap<u64, crate::decompile::calls::CallerStructs>,
+        /// `CalleeSource::itanium_name` answers (bit 98), by the kind and
+        /// key of the table name (`TableName::parts`): the printed name
+        /// asked about and the decoded spelling. Written after the
+        /// forwarded pointers, which are then written even when empty.
+        ///
+        /// One table name can be asked about by more than one printed
+        /// form: `name` prints the table's printed name and
+        /// `function_start` its `c_identifier`, which is another text for
+        /// a printed name that ends in `::`. Each form asked about is an
+        /// answer of its own, in the order of the forms, so that a replay
+        /// answers every question of the run as the source did.
+        itanium_names: BTreeMap<(u8, u64), Vec<(String, String)>>,
+        /// `CalleeSource::fixed_prototype` answers (bit 60), by the
+        /// address, slot or import asked about. Written after the Itanium
+        /// names, which are then written even when empty.
+        fixed_prototypes: FixedPrototypes,
+        /// `CalleeSource::result_address` answers (bit 60, AArch64), by the
+        /// entry asked about, a callee's or the function's own. Written after
+        /// the fixed prototypes, which are then written even when empty.
+        result_addresses: BTreeMap<u64, Answer>,
+        /// `CalleeSource::side_registers` answers (bit 60), by the entry asked
+        /// about, a callee's or the function's own. Written after the answers
+        /// about X8, which are then written even when empty.
+        side_registers: BTreeMap<u64, SideRegisters>,
+        /// `CalleeSource::second_register` answers (bit 60, ARM32), by
+        /// callee entry and its instruction set; in the record as the address
+        /// an ARM pointer to the function has, odd for Thumb. Written after
+        /// the answers for the registers read, which are then written even
+        /// when empty.
+        second_registers: BTreeMap<(u64, ArmMode), SecondRegister>,
+        /// `CalleeSource::float_result` answers (bit 60), by entry and by what
+        /// the text showed when it was asked. Written after the second
+        /// registers, which are then written even when empty.
+        float_results: BTreeMap<(u64, Shown), FloatResult>,
+        /// `CalleeSource::vector_argument_reads` answers (bit 60), by
+        /// address, packed (`arm_vectors::Reads::pack`), with
+        /// [`PASSES_FLOATS`] where `CalleeSource::passes_floats` answered
+        /// `true`. Written after the float results, which are then
+        /// written even when empty.
+        vector_reads: BTreeMap<u64, u64>,
+        /// `CalleeSource::result_read` answers (bit 60, AArch64), by function
+        /// entry: the call, relative to it, and [`ResultRead::code`]. Written
+        /// after the vector reads, which are then written even when
+        /// empty.
+        result_reads: BTreeMap<u64, ResultRead>,
+        /// `CalleeSource::argument_reads_at_most` answers (bit 60), by
+        /// function entry. Written after the result reads, which are
+        /// then written even when empty.
+        reads_at_most: BTreeMap<u64, u32>,
+        /// `CalleeSource::guarded_reads` answers (bit 60), by function entry:
+        /// the mask above the lowest bit, which says whether it is whole.
+        /// Written after the reads at most, which are then written even when
+        /// empty.
+        guarded_reads: BTreeMap<u64, u64>,
+        /// `CalleeSource::used_reads` answers (bit 60), by function entry:
+        /// four masks of 16 bits, from the lowest on in the order of
+        /// [`UsedReads`]. The upper four bits of the first one are
+        /// `UsedReads::open`, of R0 to R3.
+        /// Written after the reads behind a guard, which are then written even
+        /// when empty.
+        used_reads: BTreeMap<u64, u64>,
+        /// The places for which `CalleeSource::reads_argument_from` answered
+        /// `true` (bit 60), by function entry: a bit for each. Such an answer
+        /// says nothing of the register at the place itself, so it is no part
+        /// of `argument_reads`. Written after the used arguments, which are
+        /// then written even when empty.
+        reads_from: BTreeMap<u64, u32>,
+    }
+
+    /// Of a packed vector-read answer: the function was asked about by
+    /// `CalleeSource::passes_floats`, which said `true`. An answer of
+    /// `false` is one that is not recorded.
+    const PASSES_FLOATS: u64 = 1 << 62;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct FixedPrototypes {
+        addresses: BTreeMap<u64, Prototype>,
+        slots: BTreeMap<u64, Prototype>,
+        imports: BTreeMap<ImportKey, Prototype>,
+    }
+
+    impl FixedPrototypes {
+        fn is_empty(&self) -> bool {
+            self.addresses.is_empty() && self.slots.is_empty() && self.imports.is_empty()
+        }
+
+        fn insert(&mut self, callee: &Callee<'_>, prototype: Prototype) {
+            match *callee {
+                Callee::Import {
+                    library,
+                    name,
+                    ordinal,
+                } => {
+                    let key = (library.to_owned(), name.map(str::to_owned), ordinal);
+                    self.imports.insert(key, prototype);
+                }
+                Callee::Address(address) => {
+                    self.addresses.insert(address, prototype);
+                }
+                Callee::Slot(slot) => {
+                    self.slots.insert(slot, prototype);
+                }
+            }
+        }
+
+        fn get(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            match *callee {
+                Callee::Import {
+                    library,
+                    name,
+                    ordinal,
+                } => self
+                    .imports
+                    .get(&(library.to_owned(), name.map(str::to_owned), ordinal)),
+                Callee::Address(address) => self.addresses.get(&address),
+                Callee::Slot(slot) => self.slots.get(&slot),
+            }
+            .copied()
+        }
+
+        fn encode(&self, out: &mut Vec<u8>, entry: u64) {
+            push_prototypes(out, &self.addresses, entry);
+            push_prototypes(out, &self.slots, entry);
+            push_import_prototypes(out, &self.imports);
+        }
+
+        fn decode(input: &mut Reader<'_>, entry: u64) -> Result<Self> {
+            let prototypes = Self {
+                addresses: read_keyed(input, entry, Reader::prototype)?,
+                slots: read_keyed(input, entry, Reader::prototype)?,
+                imports: read_import_prototypes(input)?,
+            };
+            ensure!(
+                !prototypes.is_empty() || !input.0.is_empty(),
+                "callee answers have an empty fixed-prototype section"
+            );
+            ensure!(
+                prototypes
+                    .addresses
+                    .values()
+                    .chain(prototypes.slots.values())
+                    .chain(prototypes.imports.values())
+                    .all(|prototype| {
+                        let row = crate::decompile::protos::RowId(prototype.row);
+                        crate::decompile::protos::by_row_id(row).is_some_and(|row| {
+                            [CallConvention::MicrosoftX64, CallConvention::SysvAmd64]
+                                .into_iter()
+                                .any(|convention| {
+                                    crate::decompile::calls::x64::fixed(row, convention)
+                                        == Some(*prototype)
+                                })
+                                || crate::decompile::calls::arm::ABIS.iter().any(|&abi| {
+                                    crate::decompile::calls::arm::declared(row, abi)
+                                        == Some(*prototype)
+                                })
+                                || crate::decompile::calls::arm::core_words(row) == Some(*prototype)
+                        })
+                    }),
+                "callee answer is not a fixed prototype"
+            );
+            Ok(prototypes)
+        }
     }
 
     /// `Extension::void_returns`: the callee was asked by its address.
     const VOID_ADDRESS: u8 = 1;
     /// `Extension::void_returns`: the callee was asked by its slot.
     const VOID_SLOT: u8 = 2;
+    /// `Extension::void_returns`: `CalleeSource::declared_void`, asked by the
+    /// address of the callee.
+    const DECLARED_ADDRESS: u8 = 4;
+    /// `Extension::void_returns`: `CalleeSource::declared_void`, asked by the
+    /// slot of the callee.
+    const DECLARED_SLOT: u8 = 8;
+    /// `Extension::void_returns`: `NoResult::Leftover`.
+    const LEAVES_NOTHING: u8 = 16;
+    /// `Extension::void_returns`: `NoResult::Kept`.
+    const KEEPS_ARGUMENT: u8 = 32;
+    /// All of them.
+    const VOID_KINDS: u8 = VOID_ADDRESS
+        | VOID_SLOT
+        | DECLARED_ADDRESS
+        | DECLARED_SLOT
+        | LEAVES_NOTHING
+        | KEEPS_ARGUMENT;
 
     impl Extension {
         fn is_empty(&self) -> bool {
@@ -3419,10 +3868,28 @@ mod callee_log {
                 && self.data_names.is_empty()
                 && self.handed_on.is_empty()
                 && !self.vfp_arguments
+                && !self.names_globals
                 && self.arm32_tail_entries.is_empty()
                 && self.stack_widths.is_empty()
                 && self.call_pointers.is_empty()
                 && self.call_widths.is_empty()
+                && self.string_slots.is_empty()
+                && self.elf_i386_entry.is_none()
+                && self.caller_structs.is_empty()
+                && self.caller_widths.is_empty()
+                && self.forwarded_pointers.is_empty()
+                && self.itanium_names.is_empty()
+                && self.fixed_prototypes.is_empty()
+                && self.result_addresses.is_empty()
+                && self.side_registers.is_empty()
+                && self.second_registers.is_empty()
+                && self.float_results.is_empty()
+                && self.result_reads.is_empty()
+                && self.vector_reads.is_empty()
+                && self.reads_at_most.is_empty()
+                && self.guarded_reads.is_empty()
+                && self.used_reads.is_empty()
+                && self.reads_from.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3445,13 +3912,31 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let pointers = !self.call_pointers.is_empty() || !self.call_widths.is_empty();
+            let from = !self.reads_from.is_empty();
+            let used = !self.used_reads.is_empty() || from;
+            let guarded = !self.guarded_reads.is_empty() || used;
+            let most = !self.reads_at_most.is_empty() || guarded;
+            let reads = !self.result_reads.is_empty() || most;
+            let vectors = !self.vector_reads.is_empty() || reads;
+            let results = !self.float_results.is_empty() || vectors;
+            let registers = !self.second_registers.is_empty() || results;
+            let inputs = !self.side_registers.is_empty() || registers;
+            let addresses = !self.result_addresses.is_empty() || inputs;
+            let fixed = !self.fixed_prototypes.is_empty() || addresses;
+            let itanium = !self.itanium_names.is_empty() || fixed;
+            let forwarded = !self.forwarded_pointers.is_empty() || itanium;
+            let caller_widths = !self.caller_widths.is_empty() || forwarded;
+            let structs = !self.caller_structs.is_empty() || caller_widths;
+            let slots = !self.string_slots.is_empty() || self.elf_i386_entry.is_some() || structs;
+            let call_widths = !self.call_widths.is_empty() || slots;
+            let pointers = !self.call_pointers.is_empty() || call_widths;
             let widths = !self.stack_widths.is_empty() || pointers;
             let same = !self.void_returns.is_empty()
                 || !self.strings.is_empty()
                 || !self.data_names.is_empty()
                 || !self.handed_on.is_empty()
                 || self.vfp_arguments
+                || self.names_globals
                 || !self.arm32_tail_entries.is_empty()
                 || widths;
             let floats = !self.float_reads.is_empty() || !self.vector_saves.is_empty() || same;
@@ -3603,7 +4088,12 @@ mod callee_log {
                 }
                 push_names(out, &self.data_names, entry);
                 push_names(out, &self.handed_on, entry);
-                out.push(u8::from(self.vfp_arguments));
+                out.push(
+                    u8::from(self.vfp_arguments)
+                        | (u8::from(self.arm32_output_layout) << 1)
+                        | (u8::from(self.names_globals) << 2)
+                        | (u8::from(self.assumes_vfp) << 3),
+                );
             }
             if !self.arm32_tail_entries.is_empty() || widths {
                 push_arm32_starts(out, entry, &self.arm32_tail_entries);
@@ -3613,7 +4103,8 @@ mod callee_log {
                 let mut previous = entry;
                 for (&address, widths) in &self.stack_widths {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    out.push(u8::from(widths.exact));
+                    let end = self.stack_ends.get(&address).map_or(0, |end| end + 1);
+                    out.push(u8::from(widths.exact) | end << 1);
                     out.extend_from_slice(&widths.bytes);
                     previous = address;
                 }
@@ -3621,12 +4112,107 @@ mod callee_log {
             if pointers {
                 push_masks(out, entry, &self.call_pointers);
             }
-            if !self.call_widths.is_empty() {
+            if call_widths {
                 push_masks(out, entry, &self.call_widths);
+            }
+            if slots {
+                push_masks(out, entry, &self.string_slots);
+            }
+            if let Some(address) = self.elf_i386_entry {
+                push_varint(out, u64::from(address.get()));
+            } else if structs {
+                push_varint(out, 0);
+            }
+            if structs {
+                push_parameter_rows(out, entry, &self.caller_structs);
+            }
+            if caller_widths {
+                push_masks(out, entry, &self.caller_widths);
+            }
+            if forwarded {
+                push_parameter_rows(out, entry, &self.forwarded_pointers);
+            }
+            if itanium {
+                let count: usize = self.itanium_names.values().map(Vec::len).sum();
+                push_varint(out, count as u64);
+                for (&(kind, key), forms) in &self.itanium_names {
+                    for (shown, spelled) in forms {
+                        out.push(kind);
+                        push_varint(out, zigzag(key.wrapping_sub(entry) as i64));
+                        push_str(out, shown);
+                        push_str(out, spelled);
+                    }
+                }
+            }
+            if fixed {
+                self.fixed_prototypes.encode(out, entry);
+            }
+            if addresses {
+                let codes = self.result_addresses.iter();
+                push_codes(out, entry, codes.map(|(&at, answer)| (at, answer.code())));
+            }
+            if inputs {
+                push_varint(out, self.side_registers.len() as u64);
+                let mut previous = entry;
+                for (&address, answer) in &self.side_registers {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    answer.codes().for_each(|code| push_varint(out, code));
+                    previous = address;
+                }
+            }
+            if registers {
+                let codes = self.second_registers.iter();
+                let codes = codes.map(|(&(at, mode), answer)| {
+                    (at | u64::from(mode == ArmMode::Thumb), answer.code())
+                });
+                push_codes(out, entry, codes);
+            }
+            if results {
+                push_varint(out, self.float_results.len() as u64);
+                let mut previous = entry;
+                for (&(at, shown), &answer) in &self.float_results {
+                    push_varint(out, zigzag(at.wrapping_sub(previous) as i64));
+                    out.push(answer.code() | shown.code());
+                    if FloatResult::counts_calls(answer.code()) {
+                        push_varint(out, answer.calls().into());
+                    }
+                    previous = at;
+                }
+            }
+            if vectors {
+                push_varint(out, self.vector_reads.len() as u64);
+                let mut previous = entry;
+                for (&address, &reads) in &self.vector_reads {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, reads);
+                    previous = address;
+                }
+            }
+            if reads {
+                push_varint(out, self.result_reads.len() as u64);
+                let mut previous = entry;
+                for (&address, read) in &self.result_reads {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(read.call.wrapping_sub(address) as i64));
+                    out.push(read.code());
+                    previous = address;
+                }
+            }
+            if most {
+                push_masks(out, entry, &self.reads_at_most);
+            }
+            if guarded {
+                push_masks(out, entry, &self.guarded_reads);
+            }
+            if used {
+                push_masks(out, entry, &self.used_reads);
+            }
+            if from {
+                push_masks(out, entry, &self.reads_from);
             }
         }
 
-        fn decode(input: &mut Reader<'_>, entry: u64) -> Result<Self> {
+        fn decode(input: &mut Reader<'_>, entry: u64, positions: u32) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
             let data_slot_names = read_keyed(input, entry, Reader::string)?;
@@ -3867,55 +4453,67 @@ mod callee_log {
                 );
                 (reads, saves)
             };
-            let (void_returns, strings, data_names, handed_on, vfp_arguments) =
-                if input.0.is_empty() {
-                    (
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                        BTreeMap::new(),
-                        false,
-                    )
-                } else {
-                    let voids = read_keyed(input, entry, |input| {
-                        let kinds = input.byte()?;
-                        ensure!(
-                            (1..=VOID_ADDRESS | VOID_SLOT).contains(&kinds),
-                            "callee answer has an invalid void-result set"
-                        );
-                        Ok(kinds)
-                    })?;
-                    let strings = read_keyed(input, entry, |input| {
-                        let wide = match input.byte()? {
-                            0 => false,
-                            1 => true,
-                            _ => bail!("callee answer has an invalid string width"),
-                        };
-                        Ok((input.string()?, wide))
-                    })?;
-                    let names = read_keyed(input, entry, Reader::string)?;
-                    let handed_on = read_keyed(input, entry, |input| {
-                        let json = input.string()?;
-                        serde_json::from_str::<UnreadResult>(&json)
-                            .context("callee answer has an invalid handed-on unread result")?;
-                        Ok(json)
-                    })?;
-                    let vfp = match input.byte()? {
+            let (
+                void_returns,
+                strings,
+                data_names,
+                handed_on,
+                [vfp_arguments, layout, globals, assumes_vfp],
+            ) = if input.0.is_empty() {
+                (
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    [false; 4],
+                )
+            } else {
+                let voids = read_keyed(input, entry, |input| {
+                    let kinds = input.byte()?;
+                    let left = kinds & (LEAVES_NOTHING | KEEPS_ARGUMENT);
+                    ensure!(
+                        (1..=VOID_KINDS).contains(&kinds) && left.count_ones() < 2,
+                        "callee answer has an invalid void-result set"
+                    );
+                    Ok(kinds)
+                })?;
+                let strings = read_keyed(input, entry, |input| {
+                    let wide = match input.byte()? {
                         0 => false,
                         1 => true,
-                        _ => bail!("callee answer has an invalid VFP argument flag"),
+                        _ => bail!("callee answer has an invalid string width"),
                     };
-                    ensure!(
-                        !voids.is_empty()
-                            || !strings.is_empty()
-                            || !names.is_empty()
-                            || !handed_on.is_empty()
-                            || vfp
-                            || !input.0.is_empty(),
-                        "callee answers have an empty same-answers section"
-                    );
-                    (voids, strings, names, handed_on, vfp)
+                    Ok((input.string()?, wide))
+                })?;
+                let names = read_keyed(input, entry, Reader::string)?;
+                let handed_on = read_keyed(input, entry, |input| {
+                    let json = input.string()?;
+                    serde_json::from_str::<UnreadResult>(&json)
+                        .context("callee answer has an invalid handed-on unread result")?;
+                    Ok(json)
+                })?;
+                let flags = match input.byte()? {
+                    flags @ (0 | 1) => [flags == 1, false, false, false],
+                    // Four positions require a matching ARM32 ELF graph.
+                    // The selected profile is checked below as well. The
+                    // layout and the assumption need the VFP answer.
+                    flags @ (3..=5 | 7 | 9 | 11 | 13 | 15) if positions == 4 => {
+                        [1, 2, 4, 8].map(|bit| flags & bit != 0)
+                    }
+                    _ => bail!("callee answer has an invalid VFP argument flag"),
                 };
+                ensure!(
+                    !voids.is_empty()
+                        || !strings.is_empty()
+                        || !names.is_empty()
+                        || !handed_on.is_empty()
+                        || flags[0]
+                        || flags[2]
+                        || !input.0.is_empty(),
+                    "callee answers have an empty same-answers section"
+                );
+                (voids, strings, names, handed_on, flags)
+            };
             let arm32_tail_entries = if input.0.is_empty() {
                 BTreeMap::new()
             } else {
@@ -3933,25 +4531,33 @@ mod callee_log {
                 );
                 entries
             };
+            let mut stack_ends = BTreeMap::new();
             let stack_widths = if input.0.is_empty() {
                 BTreeMap::new()
             } else {
                 let entries = read_keyed(input, entry, |input| {
-                    let exact = match input.byte()? {
-                        0 => false,
-                        1 => true,
-                        _ => bail!("callee answer has an invalid stack-width flag"),
-                    };
+                    let flags = input.byte()?;
+                    let end = (flags >> 1).checked_sub(1);
                     let mut widths = StackWidths {
-                        exact,
+                        exact: flags & 1 != 0,
                         ..StackWidths::default()
                     };
+                    ensure!(
+                        end.is_none_or(|end| usize::from(end) <= widths.bytes.len()),
+                        "callee answer has an invalid stack-width flag"
+                    );
                     for width in &mut widths.bytes {
                         *width = input.byte()?;
                         ensure!(*width <= 8, "callee stack read exceeds one slot");
                     }
-                    Ok(widths)
+                    Ok((widths, end))
                 })?;
+                stack_ends = (entries.iter())
+                    .filter_map(|(&address, &(_, end))| Some((address, end?)))
+                    .collect();
+                let entries: BTreeMap<_, _> = (entries.into_iter())
+                    .map(|(address, (widths, _))| (address, widths))
+                    .collect();
                 ensure!(
                     !entries.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty stack-width section"
@@ -3967,7 +4573,7 @@ mod callee_log {
                     let pointers = mask & 0xff;
                     let bytes = mask >> 8;
                     ensure!(
-                        (1..=0x3f).contains(&pointers) && bytes & !pointers == 0,
+                        (1..1 << positions).contains(&pointers) && bytes & !pointers == 0,
                         "callee answer has an invalid pointer mask"
                     );
                     Ok(mask)
@@ -3984,16 +4590,280 @@ mod callee_log {
                 let entries = read_keyed(input, entry, |input| {
                     let mask = u16::try_from(input.varint()?).context("width mask is too large")?;
                     ensure!(
-                        (1..=0xfff).contains(&mask),
+                        (1..1 << (2 * positions)).contains(&u32::from(mask)),
                         "callee answer has an invalid width mask"
                     );
                     Ok(mask)
                 })?;
                 ensure!(
-                    !entries.is_empty(),
+                    !entries.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty call-width section"
                 );
                 entries
+            };
+            let string_slots = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_keyed(input, entry, |input| {
+                    let mask = input.byte()?;
+                    ensure!(
+                        (1..=0x3f).contains(&mask),
+                        "callee answer has an invalid string-slot mask"
+                    );
+                    Ok(mask)
+                })?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty string-slot section"
+                );
+                entries
+            };
+            let elf_i386_entry = if input.0.is_empty() {
+                None
+            } else {
+                let address = u32::try_from(input.varint()?).context("invalid ELF i386 entry")?;
+                // Zero only stands in for no entry before later answers.
+                ensure!(
+                    address != 0 || !input.0.is_empty(),
+                    "invalid ELF i386 entry"
+                );
+                NonZeroU32::new(address)
+            };
+            let caller_structs = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_parameter_rows(input, entry, positions, "structure")?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty structure section"
+                );
+                entries
+            };
+            let caller_widths = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_keyed(input, entry, |input| {
+                    let mask =
+                        u16::try_from(input.varint()?).context("caller width mask is too large")?;
+                    ensure!(
+                        (1..1 << (2 * positions.min(4))).contains(&u32::from(mask)),
+                        "callee answer has an invalid caller width mask"
+                    );
+                    Ok(mask)
+                })?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty caller-width section"
+                );
+                entries
+            };
+            let forwarded_pointers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_parameter_rows(input, entry, positions, "pointer")?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty forwarded-pointer section"
+                );
+                entries
+            };
+            let mut itanium_names: BTreeMap<(u8, u64), Vec<(String, String)>> = BTreeMap::new();
+            if !input.0.is_empty() {
+                let count = input.count()?;
+                for _ in 0..count {
+                    let kind = input.byte()?;
+                    ensure!(kind < 4, "callee answer names an unknown table");
+                    let key = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let shown = input.string()?;
+                    // By table name, then by the form asked about.
+                    let last = itanium_names.last_key_value();
+                    ensure!(
+                        last.is_none_or(|(&name, forms)| {
+                            let form = forms.last().map(|(asked, _)| asked.as_str());
+                            (name, form) < ((kind, key), Some(shown.as_str()))
+                        }),
+                        "callee answers are not in table-name order"
+                    );
+                    let spelled = input.string()?;
+                    ensure!(
+                        !spelled.is_empty(),
+                        "callee answers spell a name as the empty text"
+                    );
+                    let forms = itanium_names.entry((kind, key)).or_default();
+                    forms.push((shown, spelled));
+                }
+                ensure!(
+                    count != 0 || !input.0.is_empty(),
+                    "callee answers have an empty Itanium-name section"
+                );
+            }
+            let fixed_prototypes = if input.0.is_empty() {
+                FixedPrototypes::default()
+            } else {
+                FixedPrototypes::decode(input, entry)?
+            };
+            let result_addresses = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    Answer::from_code(input.byte()?)
+                        .context("callee answer has an unknown code for x8")
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section for x8"
+                );
+                answers
+            };
+            let side_registers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    SideRegisters::from_codes(|| input.varint())?.context(
+                        "callee answer has an unknown code for registers beside the arguments",
+                    )
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section for the registers read"
+                );
+                answers
+            };
+            let second_registers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    SecondRegister::from_code(input.byte()?)
+                        .context("callee answer has an unknown register code")
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty second-register section"
+                );
+                let start = |at: u64| match at % 4 {
+                    0 => Ok((at, ArmMode::Arm)),
+                    1 | 3 => Ok((at - 1, ArmMode::Thumb)),
+                    _ => bail!("callee answer names no ARM32 function start"),
+                };
+                let answers = answers.into_iter();
+                answers
+                    .map(|(at, answer)| Ok((start(at)?, answer)))
+                    .collect::<Result<_>>()?
+            };
+            let float_results = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let mut answers = BTreeMap::new();
+                let mut previous = entry;
+                for _ in 0..input.count()? {
+                    let at = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let (shown, code) = Shown::split(input.byte()?)
+                        .context("callee answer has an unknown question code")?;
+                    let calls = if FloatResult::counts_calls(code) {
+                        u32::try_from(input.varint()?)?
+                    } else {
+                        0
+                    };
+                    let answer = FloatResult::from_code(code, calls)
+                        .context("callee answer has an unknown result code")?;
+                    ensure!(
+                        answers
+                            .last_key_value()
+                            .is_none_or(|(&last, _)| last < (at, shown)),
+                        "callee answers are not in address order"
+                    );
+                    answers.insert((at, shown), answer);
+                    previous = at;
+                }
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty float-result section"
+                );
+                answers
+            };
+            let vector_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let reads = read_keyed(input, entry, Reader::varint)?;
+                ensure!(
+                    !reads.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty vector-read section"
+                );
+                ensure!(
+                    reads.values().all(|&packed| {
+                        crate::decompile::arm_vectors::Reads::unpack(packed & !PASSES_FLOATS)
+                            .is_some()
+                    }),
+                    "callee answer reads a vector register that is also open"
+                );
+                reads
+            };
+            let result_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    Ok((unzigzag(input.varint()?), input.byte()?))
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty result-use section"
+                );
+                let answers = answers.into_iter();
+                answers
+                    .map(|(address, (offset, code))| {
+                        let call = address.wrapping_add_signed(offset);
+                        let read = ResultRead::from_code(call, code)
+                            .context("callee answer has an unknown result use")?;
+                        Ok((address, read))
+                    })
+                    .collect::<Result<_>>()?
+            };
+            let reads_at_most = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?)
+                        .context("callee answer has an invalid argument mask")
+                })?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section of whole argument reads"
+                );
+                answers
+            };
+            let guarded_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, Reader::varint)?;
+                ensure!(
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&packed| packed >> 33 == 0),
+                    "callee answers have an invalid section of reads behind a guard"
+                );
+                answers
+            };
+            let used_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, Reader::varint)?;
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section of used arguments"
+                );
+                answers
+            };
+            let reads_from = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?)
+                        .context("callee answer has an invalid argument mask")
+                })?;
+                ensure!(
+                    !answers.is_empty() && answers.values().all(|&places| places != 0),
+                    "callee answers have an invalid section of reads from a place on"
+                );
+                answers
             };
             let extension = Self {
                 defined_names,
@@ -4022,10 +4892,31 @@ mod callee_log {
                 data_names,
                 handed_on,
                 vfp_arguments,
+                arm32_output_layout: layout,
+                names_globals: globals,
+                assumes_vfp,
                 arm32_tail_entries,
                 stack_widths,
+                stack_ends,
                 call_pointers,
                 call_widths,
+                string_slots,
+                elf_i386_entry,
+                caller_structs,
+                caller_widths,
+                forwarded_pointers,
+                itanium_names,
+                fixed_prototypes,
+                result_addresses,
+                side_registers,
+                second_registers,
+                float_results,
+                vector_reads,
+                result_reads,
+                reads_at_most,
+                guarded_reads,
+                used_reads,
+                reads_from,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4035,12 +4926,66 @@ mod callee_log {
         }
     }
 
-    fn push_masks(out: &mut Vec<u8>, entry: u64, masks: &BTreeMap<u64, u16>) {
+    /// Answers that name a prototype row and parameter for each position:
+    /// the positions as a mask, then the row and the parameter of each.
+    fn push_parameter_rows(
+        out: &mut Vec<u8>,
+        entry: u64,
+        answers: &BTreeMap<u64, crate::decompile::calls::CallerStructs>,
+    ) {
+        push_varint(out, answers.len() as u64);
+        let mut previous = entry;
+        for (&address, answer) in answers {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            let mask = answer
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, known)| known.is_some())
+                .fold(0u8, |mask, (i, _)| mask | 1 << i);
+            out.push(mask);
+            for &(row, param) in answer.0.iter().flatten() {
+                push_varint(out, u64::from(row));
+                out.push(param);
+            }
+            previous = address;
+        }
+    }
+
+    /// The answers [`push_parameter_rows`] writes; `what` names their kind
+    /// in an error.
+    fn read_parameter_rows(
+        input: &mut Reader<'_>,
+        entry: u64,
+        positions: u32,
+        what: &str,
+    ) -> Result<BTreeMap<u64, crate::decompile::calls::CallerStructs>> {
+        read_keyed(input, entry, |input| {
+            let mask = input.byte()?;
+            ensure!(
+                (1..1u32 << positions.min(6)).contains(&u32::from(mask)),
+                "callee answer has an invalid {what} mask"
+            );
+            let mut answer = crate::decompile::calls::CallerStructs::default();
+            for (i, known) in answer.0.iter_mut().enumerate() {
+                if mask & 1 << i == 0 {
+                    continue;
+                }
+                let row = u32::try_from(input.varint()?).context("invalid prototype row")?;
+                let param = input.byte()?;
+                ensure!(param < 6, "callee answer has an invalid {what} parameter");
+                *known = Some((row, param));
+            }
+            Ok(answer)
+        })
+    }
+
+    fn push_masks<M: Copy + Into<u64>>(out: &mut Vec<u8>, entry: u64, masks: &BTreeMap<u64, M>) {
         push_varint(out, masks.len() as u64);
         let mut previous = entry;
         for (&address, &mask) in masks {
             push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-            push_varint(out, u64::from(mask));
+            push_varint(out, mask.into());
             previous = address;
         }
     }
@@ -4055,7 +5000,7 @@ mod callee_log {
         }
     }
 
-    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    pub(super) fn push_varint(out: &mut Vec<u8>, mut value: u64) {
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
@@ -4104,29 +5049,29 @@ mod callee_log {
         }
     }
 
-    fn zigzag(value: i64) -> u64 {
+    pub(super) fn zigzag(value: i64) -> u64 {
         ((value << 1) ^ (value >> 63)) as u64
     }
 
-    fn unzigzag(value: u64) -> i64 {
+    pub(super) fn unzigzag(value: u64) -> i64 {
         ((value >> 1) as i64) ^ -((value & 1) as i64)
     }
 
-    struct Reader<'a>(&'a [u8]);
+    pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
     impl<'a> Reader<'a> {
-        fn take(&mut self, count: u64) -> Result<&'a [u8]> {
+        pub(super) fn take(&mut self, count: u64) -> Result<&'a [u8]> {
             ensure!(self.0.len() as u64 >= count, "callee answers are truncated");
             let (head, tail) = self.0.split_at(count as usize);
             self.0 = tail;
             Ok(head)
         }
 
-        fn byte(&mut self) -> Result<u8> {
+        pub(super) fn byte(&mut self) -> Result<u8> {
             Ok(self.take(1)?[0])
         }
 
-        fn varint(&mut self) -> Result<u64> {
+        pub(super) fn varint(&mut self) -> Result<u64> {
             let mut value = 0_u64;
             for shift in (0..64).step_by(7) {
                 let byte = self.byte()?;
@@ -4145,7 +5090,7 @@ mod callee_log {
         }
 
         /// A count of entries, each of which takes at least one byte.
-        fn count(&mut self) -> Result<usize> {
+        pub(super) fn count(&mut self) -> Result<usize> {
             let count = self.varint()?;
             ensure!(
                 count <= self.0.len() as u64,
@@ -4154,7 +5099,7 @@ mod callee_log {
             Ok(count as usize)
         }
 
-        fn string(&mut self) -> Result<String> {
+        pub(super) fn string(&mut self) -> Result<String> {
             let length = self.varint()?;
             ensure!(length <= MAX_STRING_BYTES, "callee answer name is too long");
             String::from_utf8(self.take(length)?.to_vec()).context("callee answer is not UTF-8")
@@ -4184,7 +5129,10 @@ mod callee_log {
             })
         }
 
-        fn option<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        pub(super) fn option<T>(
+            &mut self,
+            read: impl FnOnce(&mut Self) -> Result<T>,
+        ) -> Result<Option<T>> {
             match self.byte()? {
                 0 => Ok(None),
                 1 => read(self).map(Some),
@@ -4213,6 +5161,60 @@ mod callee_log {
         }
     }
 
+    fn push_import_prototypes(out: &mut Vec<u8>, prototypes: &BTreeMap<ImportKey, Prototype>) {
+        push_varint(out, prototypes.len() as u64);
+        for ((library, name, ordinal), prototype) in prototypes {
+            push_str(out, library);
+            match name {
+                Some(name) => {
+                    out.push(1);
+                    push_str(out, name);
+                }
+                None => out.push(0),
+            }
+            match ordinal {
+                Some(ordinal) => {
+                    out.push(1);
+                    push_varint(out, u64::from(*ordinal));
+                }
+                None => out.push(0),
+            }
+            push_prototype(out, prototype);
+        }
+    }
+
+    fn read_import_prototypes(input: &mut Reader<'_>) -> Result<BTreeMap<ImportKey, Prototype>> {
+        let count = input.count()?;
+        let mut prototypes = BTreeMap::new();
+        let mut previous: Option<ImportKey> = None;
+        for _ in 0..count {
+            let library = input.string()?;
+            let name = input.option(Reader::string)?;
+            let ordinal = input.option(|input| {
+                u16::try_from(input.varint()?).context("import ordinal is too large")
+            })?;
+            let key = (library, name, ordinal);
+            ensure!(
+                previous.as_ref().is_none_or(|previous| *previous < key),
+                "callee answers are not in import order"
+            );
+            previous = Some(key.clone());
+            prototypes.insert(key, input.prototype()?);
+        }
+        Ok(prototypes)
+    }
+
+    /// One byte per address, as [`read_keyed`] reads them.
+    fn push_codes(out: &mut Vec<u8>, base: u64, codes: impl ExactSizeIterator<Item = (u64, u8)>) {
+        push_varint(out, codes.len() as u64);
+        let mut previous = base;
+        for (address, code) in codes {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            out.push(code);
+            previous = address;
+        }
+    }
+
     /// Entries keyed by address, in strictly increasing order, so that every
     /// log has exactly one encoding.
     fn read_keyed<'a, T>(
@@ -4236,16 +5238,46 @@ mod callee_log {
     }
 
     impl CalleeLog {
+        fn check_elf_i386_entry(&self, entry: u64) -> Result<()> {
+            if let Some(address) = self.extension.elf_i386_entry {
+                ensure!(
+                    entry == u64::from(address.get())
+                        && self.starts.get(&entry) == Some(&Start::Function),
+                    "ELF i386 stack answer must name the graph's own function start"
+                );
+            }
+            Ok(())
+        }
+
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
-            let mut out = if self.darwin_stack_checks.is_empty() {
+            self.check_elf_i386_entry(entry)?;
+            if let Some(error) = self.literal_error {
+                bail!("{error}");
+            }
+            let mut omitted = 0;
+            let mut out = if self.darwin_stack_checks.is_empty() && self.literals.is_none() {
                 vec![VERSION]
             } else {
-                let mut answers = vec![DARWIN_STACK_CHECK_VERSION];
+                let mut answers = vec![if self.literals.is_some() {
+                    self.literal_version
+                        .check_stack_count(self.darwin_stack_checks.len())?;
+                    self.literal_version as u8
+                } else {
+                    DARWIN_STACK_CHECK_VERSION
+                }];
                 push_varint(&mut answers, self.darwin_stack_checks.len() as u64);
                 let mut previous = entry;
                 for &slot in self.darwin_stack_checks.keys() {
                     push_varint(&mut answers, zigzag(slot.wrapping_sub(previous) as i64));
                     previous = slot;
+                }
+                if let Some(literals) = &self.literals {
+                    omitted = literal_wire::encode(
+                        &mut answers,
+                        entry,
+                        literals,
+                        self.literal_version == LiteralVersion::PeX64Retry,
+                    )?;
                 }
                 answers
             };
@@ -4256,25 +5288,7 @@ mod callee_log {
             push_names(&mut out, &self.objc_classes, entry);
             push_prototypes(&mut out, &self.address_prototypes, entry);
             push_prototypes(&mut out, &self.slot_prototypes, entry);
-            push_varint(&mut out, self.import_prototypes.len() as u64);
-            for ((library, name, ordinal), prototype) in &self.import_prototypes {
-                push_str(&mut out, library);
-                match name {
-                    Some(name) => {
-                        out.push(1);
-                        push_str(&mut out, name);
-                    }
-                    None => out.push(0),
-                }
-                match ordinal {
-                    Some(ordinal) => {
-                        out.push(1);
-                        push_varint(&mut out, u64::from(*ordinal));
-                    }
-                    None => out.push(0),
-                }
-                push_prototype(&mut out, prototype);
-            }
+            push_import_prototypes(&mut out, &self.import_prototypes);
             push_varint(&mut out, self.argument_reads.len() as u64);
             let mut previous = entry;
             for (&address, &mask) in &self.argument_reads {
@@ -4289,22 +5303,257 @@ mod callee_log {
                 self.extension.encode(&mut out, entry);
             }
             ensure!(
-                out.len() as u64 <= super::MAX_CALLEE_LOG_BYTES,
+                out.len() as u64 + omitted <= super::MAX_CALLEE_LOG_BYTES,
                 "serialized artifact exceeds storage limit"
             );
             Ok(out)
         }
 
+        /// Historical logs allow the six integer registers of SysV x86-64.
+        /// Only a matching ARM profile and graph can select another limit.
+        pub(crate) fn decode_for_profile(
+            bytes: &[u8],
+            entry: u64,
+            profile: crate::decompile::profile::ProfileId,
+            architecture: &str,
+            format: &str,
+        ) -> Result<Self> {
+            use crate::decompile::profile::{
+                AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET, ARM_CALL_ARGUMENT_OFFSETS,
+                ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            };
+            if let Some(version) = bytes.first().copied().and_then(LiteralVersion::from_byte) {
+                let selected = literal_answers::version(profile, architecture, format);
+                ensure!(
+                    selected == Some(version)
+                        || (version == LiteralVersion::PeX64Retry
+                            && selected == Some(LiteralVersion::PeX64)
+                            && crate::decompile::profile::profile(profile)
+                                .is_some_and(|p| p.has_readable_structure())),
+                    match version {
+                        LiteralVersion::MachoAarch64 => {
+                            "literal answers require the Mach-O AArch64 argument profile"
+                        }
+                        LiteralVersion::MachoX64 => {
+                            "literal answers require the Mach-O x64 scalar profile"
+                        }
+                        LiteralVersion::ElfX64 | LiteralVersion::ElfAarch64 => {
+                            "ELF literal answers require the matching graph and profile"
+                        }
+                        LiteralVersion::PeX64 | LiteralVersion::PeX64Retry => {
+                            "PE literal answers require the matching graph and profile"
+                        }
+                    }
+                );
+            }
+            let positions = match (profile & ARM_CALL_ARGUMENT_OFFSETS, architecture, format) {
+                (ARM32_CALL_ARGUMENTS_PROFILE_OFFSET, "arm", "elf") => 4,
+                (AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET, arch, "elf" | "macho")
+                    if crate::aarch64::is_aarch64(arch) =>
+                {
+                    8
+                }
+                _ => 6,
+            };
+            let log = Self::decode_with_positions(bytes, entry, positions)?;
+            ensure!(
+                !(log.extension.arm32_output_layout
+                    || log.extension.names_globals
+                    || log.extension.assumes_vfp)
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(crate::decompile::callees::arm32_output_profile),
+                "ARM32 output layout requires the matching hard-float argument profile"
+            );
+            ensure!(
+                log.extension.string_slots.is_empty()
+                    || (profile & crate::decompile::profile::STRING_SLOTS_PROFILE_OFFSET != 0
+                        && architecture == "x86_64"
+                        && format == "elf"),
+                "string slot answers require the ELF x86-64 string slot profile"
+            );
+            ensure!(
+                log.extension.elf_i386_entry.is_none()
+                    || (architecture == "i386"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_elf_i386_stack_words())),
+                "ELF i386 stack answers require the matching graph and profile"
+            );
+            ensure!(
+                log.extension.caller_structs.is_empty()
+                    || (architecture == "x86_64"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_caller_structs())),
+                "structure answers require the ELF x86-64 caller-structure profile"
+            );
+            ensure!(
+                log.extension.caller_widths.is_empty()
+                    || (architecture == "arm"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_arm32_caller_widths())),
+                "caller width answers require the ARM32 ELF caller-width profile"
+            );
+            ensure!(
+                log.extension.forwarded_pointers.is_empty()
+                    || (architecture == "x86_64"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_forwarded_pointers())),
+                "forwarded pointer answers require the ELF x86-64 forwarded-pointer profile"
+            );
+            ensure!(
+                log.extension.itanium_names.is_empty()
+                    || (architecture == "x86_64"
+                        && format == "elf"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_itanium_names())),
+                "Itanium name answers require the ELF x86-64 Itanium-names profile"
+            );
+            ensure!(
+                log.extension.fixed_prototypes.is_empty()
+                    || (architecture == "x86_64"
+                        && crate::decompile::profile::profile(profile).is_some_and(|p| {
+                            match format {
+                                "pe" => p.has_win64_declared_floats(),
+                                "elf" | "macho" => p.has_outputs_025_later(),
+                                _ => false,
+                            }
+                        }))
+                    || (matches!(architecture, "aarch64" | "arm")
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_outputs_025_later())),
+                "fixed prototype answers require the declared-floats profile of PE x86-64, \
+                 or the 0.2.5 outputs on ELF or Mach-O x86-64, AArch64 or ARM32"
+            );
+            ensure!(
+                log.extension.vector_reads.is_empty()
+                    || (crate::decompile::calls::asks_vector_reads(format, architecture)
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_outputs_025_later())),
+                "vector read answers require the 0.2.5 outputs on ELF or Mach-O x86-64, \
+                 AArch64 or ELF ARM32"
+            );
+            ensure!(
+                (log.extension.reads_at_most.is_empty()
+                    && log.extension.guarded_reads.is_empty()
+                    && log.extension.used_reads.is_empty()
+                    && log.extension.reads_from.is_empty())
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(|p| p.has_outputs_025_later()),
+                "whole argument reads require a profile with bit 60"
+            );
+            ensure!(
+                log.extension.result_addresses.is_empty()
+                    || (crate::aarch64::is_aarch64(architecture)
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_outputs_025_later())),
+                "answers for x8 require an AArch64 profile with bit 60"
+            );
+            ensure!(
+                log.extension.side_registers.is_empty()
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(|p| p.has_outputs_025_later()),
+                "answers for the registers read require a profile with bit 60"
+            );
+            ensure!(
+                log.extension.result_reads.is_empty()
+                    || (architecture == "aarch64"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_shared_results())),
+                "result use answers require an AArch64 profile with bit 60"
+            );
+            ensure!(
+                log.extension.second_registers.is_empty()
+                    || (architecture == "arm"
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_outputs_025_later())),
+                "second register answers require an ARM32 profile with bit 60"
+            );
+            ensure!(
+                log.extension.float_results.is_empty()
+                    || crate::decompile::profile::profile(profile)
+                        .is_some_and(|p| p.has_outputs_025_later()),
+                "float result answers require a profile with bit 60"
+            );
+            Ok(log)
+        }
+
+        /// How many Itanium names there are, the last records 0.2.4 wrote,
+        /// and how many records in the sections behind them.
+        #[cfg(test)]
+        pub(crate) fn last_sections(&self) -> (usize, usize) {
+            let Extension {
+                itanium_names,
+                fixed_prototypes: fixed,
+                result_addresses,
+                side_registers,
+                second_registers,
+                float_results,
+                vector_reads,
+                result_reads,
+                reads_at_most,
+                guarded_reads,
+                used_reads,
+                reads_from,
+                ..
+            } = &self.extension;
+            let fixed = fixed.addresses.len() + fixed.slots.len() + fixed.imports.len();
+            let later = result_addresses.len()
+                + side_registers.len()
+                + second_registers.len()
+                + float_results.len()
+                + vector_reads.len()
+                + result_reads.len()
+                + reads_at_most.len()
+                + guarded_reads.len()
+                + used_reads.len()
+                + reads_from.len();
+            (itanium_names.len(), fixed + later)
+        }
+
+        #[cfg(test)]
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
+            Self::decode_with_positions(bytes, entry, 6)
+        }
+
+        fn decode_with_positions(bytes: &[u8], entry: u64, positions: u32) -> Result<Self> {
             let mut input = Reader(bytes);
-            let darwin_stack_checks = match input.byte()? {
-                VERSION => BTreeMap::new(),
-                DARWIN_STACK_CHECK_VERSION => {
+            let version = input.byte()?;
+            let literal_version = LiteralVersion::from_byte(version);
+            // The complete log includes the version and the stack-check
+            // slots consumed before the literal section.
+            ensure!(
+                literal_version.is_none() || bytes.len() as u64 <= super::MAX_CALLEE_LOG_BYTES,
+                "serialized artifact exceeds storage limit"
+            );
+            let darwin_stack_checks = match (version, literal_version) {
+                (VERSION, _) => BTreeMap::new(),
+                (DARWIN_STACK_CHECK_VERSION | LITERAL_VERSION, _) => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
-                    ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
+                    ensure!(
+                        version == LITERAL_VERSION || !slots.is_empty(),
+                        "empty Darwin stack-check answers"
+                    );
                     slots
                 }
+                (_, Some(tag)) => {
+                    tag.check_stack_count(usize::from(input.byte()?))?;
+                    BTreeMap::new()
+                }
                 _ => bail!("unsupported callee answer version"),
+            };
+            let literals = if let Some(version) = literal_version {
+                let (answers, omitted) =
+                    literal_wire::decode(&mut input, entry, version == LiteralVersion::PeX64Retry)?;
+                ensure!(
+                    bytes.len() as u64 + omitted <= super::MAX_CALLEE_LOG_BYTES,
+                    "serialized artifact exceeds storage limit"
+                );
+                Some(Box::new(answers))
+            } else {
+                None
             };
             let names = read_keyed(&mut input, entry, Reader::string)?;
             let slot_names = read_keyed(&mut input, entry, Reader::string)?;
@@ -4313,23 +5562,7 @@ mod callee_log {
             let objc_classes = read_keyed(&mut input, entry, Reader::string)?;
             let address_prototypes = read_keyed(&mut input, entry, Reader::prototype)?;
             let slot_prototypes = read_keyed(&mut input, entry, Reader::prototype)?;
-            let count = input.count()?;
-            let mut import_prototypes = BTreeMap::new();
-            let mut previous: Option<ImportKey> = None;
-            for _ in 0..count {
-                let library = input.string()?;
-                let name = input.option(Reader::string)?;
-                let ordinal = input.option(|input| {
-                    u16::try_from(input.varint()?).context("import ordinal is too large")
-                })?;
-                let key = (library, name, ordinal);
-                ensure!(
-                    previous.as_ref().is_none_or(|previous| *previous < key),
-                    "callee answers are not in import order"
-                );
-                previous = Some(key.clone());
-                import_prototypes.insert(key, input.prototype()?);
-            }
+            let import_prototypes = read_import_prototypes(&mut input)?;
             let argument_reads = read_keyed(&mut input, entry, |input| {
                 u32::try_from(input.varint()?).context("argument read mask is too large")
             })?;
@@ -4348,11 +5581,14 @@ mod callee_log {
             let extension = if input.0.is_empty() {
                 Extension::default()
             } else {
-                Extension::decode(&mut input, entry)?
+                Extension::decode(&mut input, entry, positions)?
             };
             ensure!(input.0.is_empty(), "callee answers have trailing bytes");
-            Ok(Self {
+            let log = Self {
                 darwin_stack_checks,
+                literal_version: literal_version.unwrap_or_default(),
+                literals,
+                literal_error: None,
                 names,
                 slot_names,
                 starts,
@@ -4364,13 +5600,27 @@ mod callee_log {
                 argument_reads,
                 inferred_names,
                 extension,
-            })
+            };
+            log.check_elf_i386_entry(entry)?;
+            Ok(log)
         }
     }
 
     /// Replays the recorded answers. A question the log does not hold was
     /// answered with nothing when the log was recorded.
     impl CalleeSource for CalleeLog {
+        fn constant_literals(&self) -> Option<&dyn crate::decompile::literals::LiteralSource> {
+            Some(self.literals.as_deref()?)
+        }
+
+        fn function_start(&self, address: u64) -> Option<(String, bool)> {
+            self.literals.as_ref()?.functions.get(&address).cloned()
+        }
+
+        fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
+            self.literals.as_ref()?.addresses.get(&address).cloned()
+        }
+
         fn darwin_stack_check_slot(&self, slot: u64) -> bool {
             self.darwin_stack_checks.contains_key(&slot)
         }
@@ -4437,6 +5687,12 @@ mod callee_log {
             self.starts.get(&address).copied()
         }
 
+        fn elf_i386_stack_entry(&self, entry: u64) -> bool {
+            self.extension
+                .elf_i386_entry
+                .is_some_and(|address| u64::from(address.get()) == entry)
+        }
+
         fn objc_selector(&self, slot: u64) -> Option<String> {
             self.objc_selectors.get(&slot).cloned()
         }
@@ -4460,12 +5716,70 @@ mod callee_log {
             }
         }
 
+        fn fixed_prototype(
+            &self,
+            callee: &Callee<'_>,
+            floats: Option<CallConvention>,
+        ) -> Option<Prototype> {
+            self.extension
+                .fixed_prototypes
+                .get(callee)
+                .filter(|&prototype| {
+                    floats.is_none_or(|convention| {
+                        convention == CallConvention::Aapcs32
+                            || crate::decompile::calls::x64::passes_floats(prototype, convention)
+                    })
+                })
+        }
+
         fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
             self.argument_reads.get(&address).copied()
         }
 
+        fn reads_argument_from(&self, address: u64, _: CallConvention, place: usize) -> bool {
+            let places = |answers: &BTreeMap<u64, u32>| answers.get(&address).copied();
+            let behind = |mask: u32| mask.checked_shr(place as u32).unwrap_or(0) != 0;
+            places(&self.extension.reads_from).is_some_and(behind)
+                || places(&self.argument_reads).is_some_and(behind)
+        }
+
+        fn float_result(&self, address: u64, shown: Shown) -> Option<FloatResult> {
+            self.extension.float_results.get(&(address, shown)).copied()
+        }
+
+        fn second_register(
+            &self,
+            address: u64,
+            mode: ArmMode,
+            _convention: CallConvention,
+        ) -> Option<SecondRegister> {
+            let answers = &self.extension.second_registers;
+            answers.get(&(address, mode)).copied()
+        }
+
         fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
             self.extension.closed_argument_reads.get(&address).copied()
+        }
+
+        fn argument_reads_at_most(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            self.extension.reads_at_most.get(&address).copied()
+        }
+
+        fn guarded_reads(&self, address: u64, _: CallConvention) -> Option<(u32, bool)> {
+            let &packed = self.extension.guarded_reads.get(&address)?;
+            Some((u32::try_from(packed >> 1).ok()?, packed & 1 != 0))
+        }
+
+        fn used_reads(&self, address: u64, _: CallConvention) -> Option<UsedReads> {
+            let &packed = self.extension.used_reads.get(&address)?;
+            let mask = |place: u32| (packed >> (16 * place)) as u32 & 0xffff;
+            Some(UsedReads {
+                registers: mask(0) & 0xfff,
+                used: mask(1),
+                moved: mask(2),
+                through: mask(3),
+                open: mask(0) >> 12,
+            })
         }
 
         fn call_pointers(&self, address: u64) -> u16 {
@@ -4478,6 +5792,41 @@ mod callee_log {
 
         fn call_widths(&self, address: u64) -> u16 {
             let widths = &self.extension.call_widths;
+            widths.get(&address).copied().unwrap_or(0)
+        }
+
+        fn string_slots(&self, address: u64) -> u8 {
+            self.extension
+                .string_slots
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn caller_structs(&self, address: u64) -> crate::decompile::calls::CallerStructs {
+            let structs = &self.extension.caller_structs;
+            structs.get(&address).copied().unwrap_or_default()
+        }
+
+        fn forwarded_pointers(&self, address: u64) -> crate::decompile::calls::CallerStructs {
+            let pointers = &self.extension.forwarded_pointers;
+            pointers.get(&address).copied().unwrap_or_default()
+        }
+
+        fn itanium_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            let forms = self.extension.itanium_names.get(&which.parts())?;
+            forms
+                .iter()
+                .find(|(asked, _)| asked == shown)
+                .map(|(_, spelled)| spelled.clone())
+        }
+
+        fn caller_widths(&self, address: u64) -> u16 {
+            let widths = &self.extension.caller_widths;
             widths.get(&address).copied().unwrap_or(0)
         }
 
@@ -4512,6 +5861,10 @@ mod callee_log {
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             let json = self.extension.unread_results.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
+        }
+
+        fn result_read(&self, address: u64) -> Option<ResultRead> {
+            self.extension.result_reads.get(&address).copied()
         }
 
         fn second_result(
@@ -4557,12 +5910,49 @@ mod callee_log {
             self.extension.stack_widths.get(&address).copied()
         }
 
+        fn stack_arguments_end(&self, address: u64, _convention: CallConvention) -> Option<u8> {
+            self.extension.stack_ends.get(&address).copied()
+        }
+
         fn float_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u8> {
             self.extension.float_reads.get(&address).copied()
         }
 
+        fn vector_argument_reads(
+            &self,
+            address: u64,
+            _convention: CallConvention,
+        ) -> Option<crate::decompile::arm_vectors::Reads> {
+            let packed = self.extension.vector_reads.get(&address)?;
+            crate::decompile::arm_vectors::Reads::unpack(*packed & !PASSES_FLOATS)
+        }
+
+        fn passes_floats(&self, address: u64, _convention: CallConvention) -> bool {
+            self.extension
+                .vector_reads
+                .get(&address)
+                .is_some_and(|packed| packed & PASSES_FLOATS != 0)
+        }
+
         fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
             self.extension.vector_saves.get(&entry).copied()
+        }
+
+        fn result_address(&self, address: u64, own: bool) -> Option<Answer> {
+            let answer = *self.extension.result_addresses.get(&address)?;
+            let result_read = own && answer.result_read;
+            Some(Answer {
+                result_read,
+                ..answer
+            })
+        }
+
+        fn side_registers(
+            &self,
+            address: u64,
+            _convention: CallConvention,
+        ) -> Option<SideRegisters> {
+            self.extension.side_registers.get(&address).copied()
         }
 
         fn returns_void(&self, callee: &Callee<'_>) -> bool {
@@ -4577,12 +5967,45 @@ mod callee_log {
                 .is_some_and(|&kinds| kinds & bit != 0)
         }
 
+        fn declared_void(&self, callee: &Callee<'_>) -> bool {
+            let (key, bit) = match *callee {
+                Callee::Address(address) => (address, DECLARED_ADDRESS),
+                Callee::Slot(slot) => (slot, DECLARED_SLOT),
+                Callee::Import { .. } => return false,
+            };
+            self.extension
+                .void_returns
+                .get(&key)
+                .is_some_and(|&kinds| kinds & bit != 0)
+        }
+
+        fn no_result(&self, address: u64) -> Option<NoResult> {
+            let kinds = *self.extension.void_returns.get(&address)?;
+            if kinds & LEAVES_NOTHING != 0 {
+                Some(NoResult::Leftover)
+            } else {
+                (kinds & KEEPS_ARGUMENT != 0).then_some(NoResult::Kept)
+            }
+        }
+
         fn string_at(&self, address: u64) -> Option<(String, bool)> {
             self.extension.strings.get(&address).cloned()
         }
 
         fn data_name(&self, address: u64) -> Option<String> {
-            self.extension.data_names.get(&address).cloned()
+            let name = self.extension.data_names.get(&address)?;
+            let place =
+                self.extension.names_globals && crate::decompile::calls::read_place(name).is_some();
+            (!place).then(|| name.clone())
+        }
+
+        fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+            let name = self.extension.data_names.get(&address)?;
+            crate::decompile::calls::read_place(name).filter(|_| self.extension.names_globals)
+        }
+
+        fn assumes_vfp_arguments(&self) -> bool {
+            self.extension.assumes_vfp
         }
 
         fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
@@ -4593,18 +6016,29 @@ mod callee_log {
         fn arm32_vfp_arguments(&self) -> bool {
             self.extension.vfp_arguments
         }
+
+        fn arm32_output_layout(&self) -> bool {
+            self.extension.arm32_output_layout
+        }
+
+        fn names_globals(&self) -> bool {
+            self.extension.names_globals
+        }
     }
 
     /// A callee source that records the answers of another.
     pub(crate) struct Recording<'a> {
         inner: &'a dyn CalleeSource,
         log: RefCell<CalleeLog>,
+        literals: Option<(LiteralVersion, LiteralRecorder<'a>)>,
         /// Whether `CalleeSource::returns_void`, `CalleeSource::string_at`,
         /// `CalleeSource::data_name`, `CalleeSource::unread_result_handed_on`
         /// and `CalleeSource::arm32_vfp_arguments` are passed on and
         /// recorded (the same-answers layer). Before it a recorded run was
         /// told no to each, and keeps that text.
         same_answers: bool,
+        arm32_output: bool,
+        elf_i386_stack_words: bool,
     }
 
     impl<'a> Recording<'a> {
@@ -4612,7 +6046,10 @@ mod callee_log {
             Self {
                 inner,
                 log: RefCell::default(),
+                literals: None,
                 same_answers: false,
+                arm32_output: false,
+                elf_i386_stack_words: false,
             }
         }
 
@@ -4626,12 +6063,51 @@ mod callee_log {
         ) -> Self {
             Self {
                 same_answers: profile.has_same_callee_answers(),
+                arm32_output: crate::decompile::callees::arm32_output_profile(profile),
+                elf_i386_stack_words: profile.has_elf_i386_stack_words(),
                 ..Self::new(inner)
             }
         }
 
+        /// A sweep records literal answers only under the selected profile
+        /// and image format that introduced them.
+        pub(crate) fn for_graph(
+            inner: &'a dyn CalleeSource,
+            profile: &crate::decompile::profile::SemanticProfile,
+            graph: &crate::analysis::FunctionGraph,
+        ) -> Self {
+            let mut recording = Self::for_profile(inner, profile);
+            if let Some(version) =
+                literal_answers::version(profile.id, &graph.architecture, &graph.format)
+                && let Some(source) = inner.constant_literals()
+            {
+                // Only the readable-structure layer issues layered retries.
+                // Keep v10 if this run needs no compact answers.
+                let version =
+                    if version == LiteralVersion::PeX64 && profile.has_readable_structure() {
+                        LiteralVersion::PeX64Retry
+                    } else {
+                        version
+                    };
+                recording.literals = Some((version, LiteralRecorder::new(source)));
+            }
+            recording
+        }
+
         pub(crate) fn into_log(self) -> CalleeLog {
-            self.log.into_inner()
+            let mut log = self.log.into_inner();
+            if let Some((version, source)) = self.literals {
+                (log.literals, log.literal_error) = source.finish();
+                if let Some(answers) = &mut log.literals {
+                    log.literal_version =
+                        if version == LiteralVersion::PeX64Retry && !answers.compact_pe_retries() {
+                            LiteralVersion::PeX64
+                        } else {
+                            version
+                        };
+                }
+            }
+            log
         }
     }
 
@@ -4657,7 +6133,11 @@ mod callee_log {
         };
         if answers.get(&address).is_some_and(|held| {
             serde_json::from_str::<UnreadResult>(held).is_ok_and(|held| {
-                (plain && !held.reached_calls.is_empty())
+                (plain
+                    && (!held.reached_calls.is_empty()
+                        || held.entered_above
+                        || held.past_switch
+                        || held.jumps_in_own_row))
                     || (floats(&held.reached_calls) && !floats(&unread.reached_calls))
             })
         }) {
@@ -4669,22 +6149,27 @@ mod callee_log {
     }
 
     impl CalleeSource for Recording<'_> {
-        /// Not recorded: the answers decide only the text of a constant's
-        /// one token, never the derived documents a replay checks.
         fn constant_literals(&self) -> Option<&dyn crate::decompile::literals::LiteralSource> {
-            self.inner.constant_literals()
+            match &self.literals {
+                Some((_, source)) => Some(source),
+                None => self.inner.constant_literals(),
+            }
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token, as `constant_literals` does.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {
-            self.inner.function_start(address)
+            let answer = self.inner.function_start(address)?;
+            if let Some((_, source)) = &self.literals {
+                source.function_start(address, &answer);
+            }
+            Some(answer)
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token (the names layer).
         fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
-            self.inner.address_name(address)
+            let answer = self.inner.address_name(address)?;
+            if let Some((_, source)) = &self.literals {
+                source.address_name(address, &answer);
+            }
+            Some(answer)
         }
 
         fn guard_dispatch_start(&self, address: u64) -> bool {
@@ -4842,6 +6327,20 @@ mod callee_log {
             answer
         }
 
+        fn elf_i386_stack_entry(&self, entry: u64) -> bool {
+            let Some(address) = u32::try_from(entry).ok().and_then(NonZeroU32::new) else {
+                return false;
+            };
+            if !self.elf_i386_stack_words
+                || !self.inner.elf_i386_stack_entry(entry)
+                || self.start(entry) != Some(Start::Function)
+            {
+                return false;
+            }
+            self.log.borrow_mut().extension.elf_i386_entry = Some(address);
+            true
+        }
+
         fn start(&self, address: u64) -> Option<Start> {
             let answer = self.inner.start(address);
             if let Some(start) = answer {
@@ -4898,10 +6397,69 @@ mod callee_log {
             answer
         }
 
+        fn fixed_prototype(
+            &self,
+            callee: &Callee<'_>,
+            floats: Option<CallConvention>,
+        ) -> Option<Prototype> {
+            let answer = self.inner.fixed_prototype(callee, floats);
+            if let Some(prototype) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .fixed_prototypes
+                    .insert(callee, prototype);
+            }
+            answer
+        }
+
         fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
             let answer = self.inner.argument_reads(address, convention);
             if let Some(mask) = answer {
                 self.log.borrow_mut().argument_reads.insert(address, mask);
+            }
+            answer
+        }
+
+        fn reads_argument_from(
+            &self,
+            address: u64,
+            convention: CallConvention,
+            place: usize,
+        ) -> bool {
+            let answer = self.inner.reads_argument_from(address, convention, place);
+            if answer {
+                let known = &mut self.log.borrow_mut().extension.reads_from;
+                *known.entry(address).or_default() |= 1 << place;
+            }
+            answer
+        }
+
+        fn float_result(&self, address: u64, shown: Shown) -> Option<FloatResult> {
+            let answer = self.inner.float_result(address, shown);
+            if let Some(answer) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .float_results
+                    .insert((address, shown), answer);
+            }
+            answer
+        }
+
+        fn second_register(
+            &self,
+            address: u64,
+            mode: ArmMode,
+            convention: CallConvention,
+        ) -> Option<SecondRegister> {
+            let answer = self.inner.second_register(address, mode, convention);
+            if let Some(answer) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .second_registers
+                    .insert((address, mode), answer);
             }
             answer
         }
@@ -4918,6 +6476,37 @@ mod callee_log {
             answer
         }
 
+        fn argument_reads_at_most(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let answer = self.inner.argument_reads_at_most(address, convention);
+            if let Some(mask) = answer {
+                let known = &mut self.log.borrow_mut().extension.reads_at_most;
+                known.insert(address, mask);
+            }
+            answer
+        }
+
+        fn guarded_reads(&self, address: u64, convention: CallConvention) -> Option<(u32, bool)> {
+            let answer = self.inner.guarded_reads(address, convention);
+            if let Some((mask, whole)) = answer {
+                let known = &mut self.log.borrow_mut().extension.guarded_reads;
+                known.insert(address, u64::from(mask) << 1 | u64::from(whole));
+            }
+            answer
+        }
+
+        fn used_reads(&self, address: u64, convention: CallConvention) -> Option<UsedReads> {
+            let answer = self.inner.used_reads(address, convention);
+            if let Some(reads) = answer {
+                let registers = reads.registers & 0xfff | (reads.open & 0b1111) << 12;
+                let masks = [registers, reads.used, reads.moved, reads.through];
+                let packed = (masks.iter().rev())
+                    .fold(0, |packed, &mask| packed << 16 | u64::from(mask & 0xffff));
+                let known = &mut self.log.borrow_mut().extension.used_reads;
+                known.insert(address, packed);
+            }
+            answer
+        }
+
         fn call_pointers(&self, address: u64) -> u16 {
             let mask = self.inner.call_pointers(address);
             if mask != 0 {
@@ -4930,11 +6519,91 @@ mod callee_log {
             mask
         }
 
+        fn string_slots(&self, address: u64) -> u8 {
+            let mask = self.inner.string_slots(address);
+            if mask != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .string_slots
+                    .insert(address, mask);
+            }
+            mask
+        }
+
         fn call_widths(&self, address: u64) -> u16 {
             let mask = self.inner.call_widths(address);
             if mask != 0 {
                 let mut log = self.log.borrow_mut();
                 log.extension.call_widths.insert(address, mask);
+            }
+            mask
+        }
+
+        fn caller_structs(&self, address: u64) -> crate::decompile::calls::CallerStructs {
+            let answer = self.inner.caller_structs(address);
+            if !answer.is_empty() {
+                let mut log = self.log.borrow_mut();
+                log.extension.caller_structs.insert(address, answer);
+            }
+            answer
+        }
+
+        fn forwarded_pointers(&self, address: u64) -> crate::decompile::calls::CallerStructs {
+            let answer = self.inner.forwarded_pointers(address);
+            if !answer.is_empty() {
+                let mut log = self.log.borrow_mut();
+                log.extension.forwarded_pointers.insert(address, answer);
+            }
+            answer
+        }
+
+        fn itanium_name(
+            &self,
+            which: crate::decompile::calls::TableName,
+            shown: &str,
+        ) -> Option<String> {
+            let answer = self.inner.itanium_name(which, shown);
+            if let Some(spelled) = &answer {
+                let mut log = self.log.borrow_mut();
+                let forms = log
+                    .extension
+                    .itanium_names
+                    .entry(which.parts())
+                    .or_default();
+                // Keyed by the form asked about too: the answer for one
+                // printed form of a name is not the answer for another.
+                match forms.binary_search_by(|(asked, _)| asked.as_str().cmp(shown)) {
+                    Ok(at) => forms[at].1.clone_from(spelled),
+                    Err(at) => forms.insert(at, (shown.to_owned(), spelled.clone())),
+                }
+            }
+            answer
+        }
+
+        fn imported_name(&self, slot: u64, symbol: &str) -> Option<String> {
+            // Only the layer's own source answers, and it asks
+            // `itanium_name`, which is recorded.
+            self.inner.imported_name(slot, symbol)
+        }
+
+        fn stub_name(&self, address: u64) -> Option<String> {
+            // As `imported_name`: the layer's source asks `itanium_name`.
+            self.inner.stub_name(address)
+        }
+
+        fn itanium_questions(&self) -> crate::decompile::calls::ItaniumQuestions<'_> {
+            // Which names are asked about is no answer: every answer
+            // comes by `itanium_name`, which is recorded, and a log
+            // alone is asked about every name.
+            self.inner.itanium_questions()
+        }
+
+        fn caller_widths(&self, address: u64) -> u16 {
+            let mask = self.inner.caller_widths(address);
+            if mask != 0 {
+                let mut log = self.log.borrow_mut();
+                log.extension.caller_widths.insert(address, mask);
             }
             mask
         }
@@ -5033,6 +6702,15 @@ mod callee_log {
             answer
         }
 
+        fn result_read(&self, address: u64) -> Option<ResultRead> {
+            let answer = self.inner.result_read(address);
+            if let Some(read) = answer {
+                let results = &mut self.log.borrow_mut().extension.result_reads;
+                results.insert(address, read);
+            }
+            answer
+        }
+
         /// The callers' second-register evidence, as this run's indexes
         /// gave it (an answer an earlier profile does not see is not
         /// recorded, so its log keeps its bytes).
@@ -5073,6 +6751,20 @@ mod callee_log {
             } else {
                 self.inner.unwind_entry_for(entry, x64_evidence)
             };
+            if let Some(found) = &answer
+                && let Ok(json) = serde_json::to_string(&**found)
+            {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .unwind_entries
+                    .insert(entry, json);
+            }
+            answer
+        }
+
+        fn unwind_entry_later(&self, entry: u64) -> Option<Arc<UnwindEntry>> {
+            let answer = self.inner.unwind_entry_later(entry);
             if let Some(found) = &answer
                 && let Ok(json) = serde_json::to_string(&**found)
             {
@@ -5152,6 +6844,16 @@ mod callee_log {
             Some(widths)
         }
 
+        fn stack_arguments_end(&self, address: u64, convention: CallConvention) -> Option<u8> {
+            let end = self.inner.stack_arguments_end(address, convention)?;
+            let extension = &mut self.log.borrow_mut().extension;
+            if !extension.stack_widths.contains_key(&address) {
+                return None;
+            }
+            extension.stack_ends.insert(address, end);
+            Some(end)
+        }
+
         fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
             let answer = self.inner.float_argument_reads(address, convention);
             if let Some(mask) = answer {
@@ -5164,6 +6866,31 @@ mod callee_log {
             answer
         }
 
+        fn vector_argument_reads(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<crate::decompile::arm_vectors::Reads> {
+            let answer = self.inner.vector_argument_reads(address, convention);
+            if let Some(reads) = answer {
+                let known = &mut self.log.borrow_mut().extension.vector_reads;
+                let packed = known.entry(address).or_default();
+                *packed = *packed & PASSES_FLOATS | reads.pack();
+            }
+            answer
+        }
+
+        fn passes_floats(&self, address: u64, convention: CallConvention) -> bool {
+            // The answer rests on the reads, which the caller asks for next.
+            let answer = self.inner.passes_floats(address, convention)
+                && self.vector_argument_reads(address, convention).is_some();
+            if answer {
+                let known = &mut self.log.borrow_mut().extension.vector_reads;
+                *known.entry(address).or_default() |= PASSES_FLOATS;
+            }
+            answer
+        }
+
         fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
             let answer = self.inner.saved_vector_registers(entry);
             if let Some(mask) = answer {
@@ -5172,6 +6899,30 @@ mod callee_log {
                     .extension
                     .vector_saves
                     .insert(entry, mask);
+            }
+            answer
+        }
+
+        fn result_address(&self, address: u64, own: bool) -> Option<Answer> {
+            let answer = self.inner.result_address(address, own);
+            if let Some(answer) = answer {
+                // A function that calls itself is asked about both ways: the
+                // question about its own code tells more.
+                let known = &mut self.log.borrow_mut().extension.result_addresses;
+                known.entry(address).or_insert(answer).result_read |= answer.result_read;
+            }
+            answer
+        }
+
+        fn side_registers(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<SideRegisters> {
+            let answer = self.inner.side_registers(address, convention);
+            if let Some(answer) = answer {
+                let known = &mut self.log.borrow_mut().extension.side_registers;
+                known.insert(address, answer);
             }
             answer
         }
@@ -5199,6 +6950,32 @@ mod callee_log {
                     .or_default() |= bit;
             }
             answer
+        }
+
+        /// Asked under semantic bit 60 only, and answered to every source.
+        fn declared_void(&self, callee: &Callee<'_>) -> bool {
+            let (key, bit) = match *callee {
+                Callee::Address(address) => (address, DECLARED_ADDRESS),
+                Callee::Slot(slot) => (slot, DECLARED_SLOT),
+                Callee::Import { .. } => return false,
+            };
+            let answer = self.inner.declared_void(callee);
+            if answer {
+                let known = &mut self.log.borrow_mut().extension.void_returns;
+                *known.entry(key).or_default() |= bit;
+            }
+            answer
+        }
+
+        /// As `declared_void`.
+        fn no_result(&self, address: u64) -> Option<NoResult> {
+            let answer = self.inner.no_result(address)?;
+            let known = &mut self.log.borrow_mut().extension.void_returns;
+            *known.entry(address).or_default() |= match answer {
+                NoResult::Leftover => LEAVES_NOTHING,
+                NoResult::Kept => KEEPS_ARGUMENT,
+            };
+            Some(answer)
         }
 
         /// Under the same-answers layer only: the string a call argument
@@ -5290,6 +7067,49 @@ mod callee_log {
             answer
         }
 
+        fn arm32_output_layout(&self) -> bool {
+            if !self.arm32_output
+                || !self.log.borrow().extension.vfp_arguments
+                || !self.inner.arm32_output_layout()
+            {
+                return false;
+            }
+            self.log.borrow_mut().extension.arm32_output_layout = true;
+            true
+        }
+
+        fn names_globals(&self) -> bool {
+            if !self.arm32_output || !self.inner.names_globals() {
+                return false;
+            }
+            self.log.borrow_mut().extension.names_globals = true;
+            true
+        }
+
+        fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+            if !self.names_globals() {
+                return None;
+            }
+            let place = self.inner.imported_place(address)?;
+            self.log
+                .borrow_mut()
+                .extension
+                .data_names
+                .insert(address, crate::decompile::calls::written_place(&place));
+            Some(place)
+        }
+
+        fn assumes_vfp_arguments(&self) -> bool {
+            if !self.arm32_output
+                || !self.log.borrow().extension.vfp_arguments
+                || !self.inner.assumes_vfp_arguments()
+            {
+                return false;
+            }
+            self.log.borrow_mut().extension.assumes_vfp = true;
+            true
+        }
+
         /// Passed on and not recorded: a landing pad's routine is text
         /// after the body, as an exception continuation's is, and no
         /// stored document derived again from the log (the body's IR, SSA
@@ -5297,6 +7117,629 @@ mod callee_log {
         fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
             self.inner.landing_pad_graph(pad)
         }
+    }
+
+    #[test]
+    fn elf_literal_logs_require_the_selected_row_and_register_layout() -> Result<()> {
+        use crate::decompile::profile::{
+            self, AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET as A64,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET as A32, PE_RESOURCE_CALLS_PROFILE,
+            SSA_PROVENANCE_PROFILE_OFFSET, SYSTEM_FLOAT_VALUES_PROFILE,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        let intel = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
+        let mut arm = crate::ir::arm64e_x1_tests::graph(0xd503_201f, ENTRY, "next");
+        let macho = profile::for_graph(profile::current(), &arm).id;
+        arm.format = "elf".to_owned();
+        let x64 = profile::for_graph(profile::current(), &intel).id;
+        let a64 = profile::for_graph(profile::current(), &arm).id;
+        let decode = |bytes: &[u8], id, arch: &str| {
+            CalleeLog::decode_for_profile(bytes, ENTRY, id, arch, "elf")
+        };
+        let mut log = CalleeLog::default();
+        log.literals
+            .get_or_insert_with(Default::default)
+            .symbols
+            .insert(0x2000, (0x2000, "counter".to_owned()));
+        let mut darwin = log.clone();
+        darwin.darwin_stack_checks.insert(ENTRY + 8, ());
+        let mut with_slot = darwin.encode(ENTRY)?;
+        assert_eq!(
+            CalleeLog::decode_for_profile(&with_slot, ENTRY, macho, "aarch64", "macho")?,
+            darwin
+        );
+        assert!(other_version(&[9]));
+        for (tag, version, id, arch) in [
+            (7, LiteralVersion::ElfX64, x64, "x86_64"),
+            (8, LiteralVersion::ElfAarch64, a64, "aarch64"),
+        ] {
+            darwin.literal_version = version;
+            assert!(darwin.encode(ENTRY).is_err());
+            with_slot[0] = tag;
+            assert!(decode(&with_slot, id, arch).is_err());
+            log.literal_version = version;
+            let bytes = log.encode(ENTRY)?;
+            assert_eq!(&bytes[..2], &[tag, 0]);
+            assert!(!other_version(&bytes));
+            assert_eq!(decode(&bytes, id, arch)?, log);
+            for wrong in [
+                id ^ SYSTEM_FLOAT_VALUES_PROFILE ^ PE_RESOURCE_CALLS_PROFILE,
+                id ^ SSA_PROVENANCE_PROFILE_OFFSET,
+                id ^ A32,
+                id ^ A64,
+                id ^ A32 ^ A64,
+            ] {
+                assert!(decode(&bytes, wrong, arch).is_err(), "{arch} {wrong:#x}");
+            }
+        }
+
+        // Position six fits either layout. Test the eighth pointer and width separately.
+        log.literal_version = LiteralVersion::ElfAarch64;
+        for (pointers, widths, fits_x64) in [
+            (0x2020, 0x0800, true),
+            (0x8080, 1, false),
+            (1, 0x8000, false),
+        ] {
+            log.extension.call_pointers.insert(ENTRY, pointers);
+            log.extension.call_widths.insert(ENTRY, widths);
+            let mut bytes = log.encode(ENTRY)?;
+            assert_eq!(decode(&bytes, a64, "aarch64")?, log);
+            bytes[0] = 7;
+            assert_eq!(decode(&bytes, x64, "x86_64").is_ok(), fits_x64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn macho_x64_literal_tag_requires_the_scalar_row_and_six_positions() -> Result<()> {
+        use crate::decompile::profile::{
+            self, AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET as A64,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET as A32, SCALAR_FLOATS_PROFILE_OFFSET,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        let mut graph =
+            crate::analysis::test_x64_graph(&[0xf2, 0x0f, 0x59, 0xc1, 0xc3], ENTRY, ENTRY);
+        let elf = profile::for_graph(profile::current(), &graph);
+        graph.format = "macho".to_owned();
+        let selected = profile::for_graph(profile::current(), &graph);
+        let id = selected.id;
+        let read =
+            |raw: &[u8], id| CalleeLog::decode_for_profile(raw, ENTRY, id, "x86_64", "macho");
+        let mut log = CalleeLog {
+            literal_version: LiteralVersion::MachoX64,
+            ..CalleeLog::default()
+        };
+        log.literals
+            .get_or_insert_with(Default::default)
+            .reads
+            .insert((0x2000, 32), 7);
+        let bytes = log.encode(ENTRY)?;
+        assert!(!other_version(&bytes));
+        assert_eq!(read(&bytes, id)?, log);
+        for wrong in [
+            id ^ profile::SYSTEM_FLOAT_VALUES_PROFILE ^ profile::PE_RESOURCE_CALLS_PROFILE,
+            id ^ SCALAR_FLOATS_PROFILE_OFFSET,
+            profile::without_constant_literals(selected).id,
+            id | A32,
+            id | A64,
+            id | A32 | A64,
+            elf.id,
+            profile::with_unwind_owners(selected).id,
+            profile::with_string_slots(selected).id,
+            profile::with_plt_arguments(selected).id,
+            profile::with_elf_i386_stack_words(selected).id,
+            profile::with_pe_zeroed_arguments(selected).id,
+        ] {
+            assert!(read(&bytes, wrong).is_err(), "{wrong:#x}");
+        }
+        for (arch, format) in [
+            ("aarch64", "macho"),
+            ("i386", "macho"),
+            ("x86_64", "elf"),
+            ("x86_64", "pe"),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err());
+        }
+        for tag in [6, 7, 8, 9, 10, 11] {
+            let mut wrong = bytes.clone();
+            wrong[0] = tag;
+            assert!(read(&wrong, id).is_err());
+            assert_eq!(other_version(&wrong), tag == 9);
+        }
+        let mut darwin = log.clone();
+        darwin.darwin_stack_checks.insert(ENTRY, ());
+        assert!(darwin.encode(ENTRY).is_err());
+        darwin.literal_version = LiteralVersion::MachoAarch64;
+        let mut with_slot = darwin.encode(ENTRY)?;
+        with_slot[0] = 12;
+        assert!(read(&with_slot, id).is_err());
+
+        for (pointers, widths, fits) in [
+            (0x2020, 0x800, true),
+            (0x4040, 1, false),
+            (1, 0x1000, false),
+        ] {
+            log.extension.call_pointers.insert(ENTRY, pointers);
+            log.extension.call_widths.insert(ENTRY, widths);
+            assert_eq!(read(&log.encode(ENTRY)?, id).is_ok(), fits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_x64_records_literal_answers_for_leaf_and_call_graphs() -> Result<()> {
+        use crate::decompile::{
+            literals::{StringWindow, WindowAnswer},
+            profile,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        let window = StringWindow {
+            bytes: b"A\0\0\0".to_vec(),
+            previous: Some(0),
+            pure: false,
+            wide: true,
+        };
+        let mut image = CalleeLog {
+            literal_version: LiteralVersion::PeX64,
+            ..CalleeLog::default()
+        };
+        let answers = image.literals.get_or_insert_with(Default::default);
+        answers
+            .windows
+            .insert((0x2000, true, 16), WindowAnswer::Bytes(window.clone()));
+        answers
+            .symbols
+            .insert(0x3000, (0x3000, "counter".to_owned()));
+        let ask = |source: &dyn CalleeSource| {
+            let view = source.constant_literals().unwrap();
+            assert_eq!(view.layer_string_window(0x2000, 16).as_ref(), Some(&window));
+            assert_eq!(
+                view.data_symbol(0x3000),
+                Some((0x3000, "counter".to_owned()))
+            );
+        };
+        for (code, row) in [
+            (&[0xc3][..], 39),
+            (&[0xc5, 0xf9, 0x7e, 0xc0, 0xc3], 69),
+            (&[0xf3, 0x0f, 0xe6, 0xc8, 0xc3], 74),
+            (&[0xe8, 0x10, 0, 0, 0, 0xc3], 81),
+        ] {
+            let mut graph = crate::analysis::test_x64_graph(code, ENTRY, ENTRY);
+            graph.format = "pe".to_owned();
+            let old = profile::for_graph(profile::before_ssa_provenance(), &graph);
+            let selected = profile::for_graph(profile::current(), &graph);
+            assert_eq!(profile::base_profile_id(selected.id), row);
+            assert_eq!(
+                selected.id ^ old.id,
+                profile::SSA_PROVENANCE_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
+            );
+            let previous = Recording::for_graph(&image, old, &graph);
+            ask(&previous);
+            let legacy = previous.into_log().encode(ENTRY)?;
+            assert_eq!(legacy, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let empty = Recording::for_graph(&image, selected, &graph);
+            assert_eq!(empty.constant_literals().unwrap().data_symbol(0), None);
+            assert_eq!(empty.into_log().encode(ENTRY)?, legacy);
+            let recording = Recording::for_graph(&image, selected, &graph);
+            ask(&recording);
+            let bytes = recording.into_log().encode(ENTRY)?;
+            assert_eq!(&bytes[..2], &[10, 0]);
+            assert!(!other_version(&bytes));
+            let read =
+                |raw: &[u8], id| CalleeLog::decode_for_profile(raw, ENTRY, id, "x86_64", "pe");
+            let replay = read(&bytes, selected.id)?;
+            assert_eq!(replay, image);
+            ask(&replay);
+            assert_eq!(replay.encode(ENTRY)?, bytes);
+            assert!(read(&bytes, old.id).is_err());
+            assert_eq!(read(&legacy, selected.id)?.encode(ENTRY)?, legacy);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_literal_retries_keep_the_exact_read_budget_and_log_limit() -> Result<()> {
+        use crate::decompile::{
+            literals::{
+                self, StringWindow,
+                WindowAnswer::{Bytes, RejectedFullRead},
+            },
+            profile,
+            rules::tests::Sketch,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
+        graph.format = "pe".to_owned();
+        let selected = profile::for_graph(profile::current(), &graph);
+        let decode =
+            |bytes: &[u8]| CalleeLog::decode_for_profile(bytes, ENTRY, selected.id, "x86_64", "pe");
+        let mut image = CalleeLog {
+            literal_version: LiteralVersion::PeX64,
+            ..CalleeLog::default()
+        };
+        let answers = image.literals.get_or_insert_with(Default::default);
+        let mut sketch = Sketch::new();
+        let mut values = Vec::new();
+        // Thirty failed retries leave 392 bytes. After the next first read
+        // the retry gets only 135 bytes. The final constant stays unexamined.
+        for i in 1..=32 {
+            let address = i * 0x2000;
+            values.push(sketch.k(u128::from(address), 64));
+            if i <= 31 {
+                for max in [256, if i == 31 { 135 } else { 4098 }] {
+                    answers.windows.insert(
+                        (address, true, max),
+                        Bytes(StringWindow {
+                            bytes: vec![0; usize::from(max)],
+                            previous: Some(0),
+                            pure: false,
+                            wide: true,
+                        }),
+                    );
+                }
+            }
+        }
+        sketch.returns(0, &values);
+        let function = sketch.finish();
+        let recording = Recording::for_graph(&image, selected, &graph);
+        let fresh = literals::resolve_with(&function, &recording, true);
+        assert_eq!(fresh.stats.examined, 31);
+        assert_eq!(fresh.stats.bytes_read, literals::MAX_BYTES as u32 + 1);
+        assert!(fresh.stats.limited);
+        let raw = image.encode(ENTRY)?;
+        assert_eq!(raw[0], 10);
+        assert_eq!(decode(&raw)?.encode(ENTRY)?, raw);
+        let plain = profile::without_readable_structure(selected);
+        let read_plain =
+            |bytes: &[u8]| CalleeLog::decode_for_profile(bytes, ENTRY, plain.id, "x86_64", "pe");
+        assert_eq!(read_plain(&raw)?.encode(ENTRY)?, raw);
+        let unlayered = Recording::for_graph(&image, plain, &graph);
+        assert_eq!(
+            literals::resolve_with(&function, &unlayered, true).stats,
+            fresh.stats
+        );
+        assert_eq!(unlayered.into_log().encode(ENTRY)?, raw);
+        let mut log = recording.into_log();
+        let mut bytes = log.encode(ENTRY)?;
+        let omitted = 30 * (4098 + 2 + 1);
+        assert_eq!(bytes.len() + omitted, raw.len());
+        assert_eq!(&bytes[..2], &[11, 0]);
+        assert!(!other_version(&bytes));
+        assert!(read_plain(&bytes).is_err());
+        let replay = decode(&bytes)?;
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        assert_eq!(
+            literals::resolve_with(&function, &replay, true).stats,
+            fresh.stats
+        );
+        let saved = replay.constant_literals().unwrap();
+        assert_eq!(saved.layer_string_window(0x2000, 4098), None);
+        assert_eq!(
+            saved.layer_literal_retry(0x2000, 4098),
+            Some(RejectedFullRead)
+        );
+        assert_eq!(saved.layer_literal_retry(0x2000, 4097), None);
+        assert_eq!(
+            saved.layer_string_window(0x2000, 256),
+            image
+                .constant_literals()
+                .unwrap()
+                .layer_string_window(0x2000, 256)
+        );
+        let repeated = Recording::for_graph(&replay, selected, &graph);
+        assert_eq!(
+            literals::resolve_with(&function, &repeated, true).stats,
+            fresh.stats
+        );
+        assert_eq!(repeated.into_log().encode(ENTRY)?, bytes);
+        assert!(
+            CalleeLog::decode_for_profile(&bytes, ENTRY, selected.id, "x86_64", "elf").is_err()
+        );
+        assert!(
+            CalleeLog::decode_for_profile(
+                &bytes,
+                ENTRY,
+                selected.id ^ profile::SSA_PROVENANCE_PROFILE_OFFSET,
+                "x86_64",
+                "pe"
+            )
+            .is_err()
+        );
+        bytes[1] = 1;
+        assert!(decode(&bytes).is_err());
+        bytes[1] = 0;
+        bytes[0] = 10;
+        assert!(decode(&bytes).is_err());
+
+        // Fill the ordinary body to the v10 limit, including omitted bytes.
+        // Each name has a one-byte address delta and three-byte length.
+        let limit = super::MAX_CALLEE_LOG_BYTES as usize - omitted;
+        let block = MAX_STRING_BYTES as usize;
+        let mut remaining = limit - log.encode(ENTRY)?.len();
+        let mut address = ENTRY;
+        while remaining > block {
+            log.names.insert(address, "n".repeat(block - 4));
+            address += 1;
+            remaining -= block;
+        }
+        assert!(remaining - 4 >= 1 << 14);
+        log.names.insert(address, "n".repeat(remaining - 4));
+        let mut full = log.encode(ENTRY)?;
+        assert_eq!(full.len(), limit);
+        assert_eq!(decode(&full)?, log);
+        log.names.get_mut(&address).unwrap().push('n');
+        full.push(0);
+        for error in [log.encode(ENTRY).unwrap_err(), decode(&full).unwrap_err()] {
+            assert_eq!(
+                error.to_string(),
+                "serialized artifact exceeds storage limit"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_bounded_literal_windows_replay_the_exact_requests() -> Result<()> {
+        use crate::decompile::{
+            literals::{self, LiteralSource, Shape, StringWindow, WindowAnswer},
+            profile,
+            rules::tests::Sketch,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        const STEP: u64 = 0x2000;
+        const TARGET: u64 = 32 * STEP;
+        struct Image<'a> {
+            left: usize,
+            tail: &'a [u8],
+            requests: RefCell<Vec<usize>>,
+        }
+        impl CalleeSource for Image<'_> {
+            fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+                Some(self)
+            }
+        }
+        impl LiteralSource for Image<'_> {
+            fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+                // 29 full failed probes and a 3000-byte retry leave 1490.
+                // The next probe costs 257 + the shorter retry + 1.
+                let bytes = match address / STEP {
+                    1..=29 => vec![0; max],
+                    30 => vec![0; max.min(3000)],
+                    31 => vec![0; max.min(1490 - 258 - self.left)],
+                    32 => {
+                        self.requests.borrow_mut().push(max);
+                        self.tail[..max.min(self.tail.len())].to_vec()
+                    }
+                    _ => return None,
+                };
+                Some(StringWindow {
+                    bytes,
+                    previous: Some(0),
+                    wide: true,
+                    pure: false,
+                })
+            }
+
+            fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+                (address == TARGET).then(|| (address, "fallback_name".to_owned()))
+            }
+        }
+
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY);
+        graph.format = "pe".to_owned();
+        let selected = profile::for_graph(profile::current(), &graph);
+        let mut sketch = Sketch::new();
+        let values: Vec<_> = (1_u64..=33)
+            .map(|i| sketch.k(u128::from(i * STEP), 64))
+            .collect();
+        sketch.returns(0, &values);
+        let function = sketch.finish();
+        let narrow = [vec![b'x'; 256], vec![0]].concat();
+        let wide = [[b'x', 0].repeat(128), vec![0, 0]].concat();
+        let cases: &[(usize, &[usize], &[u8])] = &[
+            (257, &[256], &narrow),
+            (258, &[256, 0], &narrow),
+            (392, &[256, 134], &narrow),
+            (514, &[256, 256], &narrow),
+            (515, &[256, 257], &narrow),
+            (515, &[256, 257], &wide),
+            (516, &[256, 258], &wide),
+        ];
+        for active in [selected, profile::without_readable_structure(selected)] {
+            assert!(active.has_ssa_provenance());
+            let layered = active.has_readable_structure();
+            let resolve = |source: &dyn CalleeSource| {
+                literals::resolve_layered(&function, source, layered, None, Some(active))
+            };
+            for &(left, requests, tail) in cases {
+                let image = Image {
+                    left,
+                    tail,
+                    requests: RefCell::default(),
+                };
+                let recording = Recording::for_graph(&image, active, &graph);
+                let fresh = resolve(&recording);
+                assert_eq!(image.requests.borrow().as_slice(), requests);
+                assert_eq!(fresh.stats.bytes_read as usize, literals::MAX_BYTES);
+                assert_eq!(fresh.stats.examined, 32);
+                assert!(fresh.stats.limited);
+                let shown = fresh.get(values[31]).unwrap();
+                if left == 258 + tail.len() {
+                    assert_eq!(shown.shape, Shape::String);
+                    assert_eq!(shown.text.contains("L\""), tail == wide.as_slice());
+                } else {
+                    assert_eq!(shown.shape, Shape::Name);
+                    assert!(shown.text.contains("fallback_name"));
+                }
+
+                let bytes = recording.into_log().encode(ENTRY)?;
+                assert_eq!(bytes[0], if layered { 11 } else { 10 });
+                let replay =
+                    CalleeLog::decode_for_profile(&bytes, ENTRY, active.id, "x86_64", "pe")?;
+                assert_eq!(replay.encode(ENTRY)?, bytes);
+                let windows = &replay.literals.as_ref().unwrap().windows;
+                assert_eq!(
+                    windows[&(STEP, layered, 4098)] == WindowAnswer::RejectedFullRead,
+                    layered
+                );
+                // Repeating 256 charges twice but occupies just one key.
+                let count = if matches!(left, 257 | 514) { 1 } else { 2 };
+                assert_eq!(windows.len(), 2 * 31 + count);
+                for &max in requests {
+                    let answer = &windows[&(TARGET, layered, max as u16)];
+                    assert!(
+                        matches!(answer, WindowAnswer::Bytes(w) if w.wide && w.bytes.len() == max)
+                    );
+                }
+                let repeated = Recording::for_graph(&replay, active, &graph);
+                let second = resolve(&repeated);
+                assert_eq!(second.stats, fresh.stats);
+                assert_eq!(second.get(values[31]), Some(shown));
+                assert_eq!(repeated.into_log().encode(ENTRY)?, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_literal_tag_checks_the_selected_row_and_x64_wire_layout() -> Result<()> {
+        use crate::decompile::profile::{
+            self, AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET as A64,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET as A32, SSA_PROVENANCE_PROFILE_OFFSET as SSA,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        let id = profile::with_constant_literals(profile::native()).id | SSA;
+        let layers = id ^ profile::base_profile_id(id);
+        let read =
+            |bytes: &[u8], id| CalleeLog::decode_for_profile(bytes, ENTRY, id, "x86_64", "pe");
+        let mut log = CalleeLog {
+            literal_version: LiteralVersion::PeX64,
+            ..CalleeLog::default()
+        };
+        log.literals
+            .get_or_insert_with(Default::default)
+            .symbols
+            .insert(0x2000, (0x2000, "counter".to_owned()));
+        let bytes = log.encode(ENTRY)?;
+        for row in [39, 69, 73, 74, 81, 82] {
+            let valid = layers | row;
+            assert_eq!(read(&bytes, valid)?, log);
+            for wrong in [
+                valid ^ SSA,
+                row | SSA,
+                valid | A32,
+                valid | A64,
+                valid | A32 | A64,
+            ] {
+                assert!(read(&bytes, wrong).is_err(), "{wrong:#x}");
+            }
+        }
+        for row in [36, 40, 72, 75, 79, 80, 83, 84, 85] {
+            assert!(read(&bytes, layers | row).is_err(), "row {row}");
+        }
+        for (arch, format) in [
+            ("aarch64", "pe"),
+            ("i386", "pe"),
+            ("x86_64", "elf"),
+            ("x86_64", "macho"),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err());
+        }
+        for tag in [6, 7, 8, 9] {
+            let mut wrong = bytes.clone();
+            wrong[0] = tag;
+            assert!(read(&wrong, id).is_err());
+            assert_eq!(other_version(&wrong), tag == 9);
+        }
+        let mut darwin = log.clone();
+        darwin.darwin_stack_checks.insert(ENTRY, ());
+        assert!(darwin.encode(ENTRY).is_err());
+        darwin.literal_version = LiteralVersion::MachoAarch64;
+        let mut with_slot = darwin.encode(ENTRY)?;
+        with_slot[0] = 10;
+        assert!(read(&with_slot, id).is_err());
+
+        // The x64 wire layout allows six positions, including for PE.
+        // Check the first out-of-range pointer and width independently.
+        for (pointers, widths, fits) in [
+            (0x2020, 0x800, true),
+            (0x4040, 1, false),
+            (1, 0x1000, false),
+        ] {
+            log.extension.call_pointers.insert(ENTRY, pointers);
+            log.extension.call_widths.insert(ENTRY, widths);
+            assert_eq!(read(&log.encode(ENTRY)?, id).is_ok(), fits);
+            let mut legacy = log.clone();
+            legacy.literals = None;
+            let bytes = legacy.encode(ENTRY)?;
+            assert_eq!(bytes[0], 4);
+            assert_eq!(read(&bytes, id ^ SSA).is_ok(), fits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_v6_size_limit_includes_the_stack_check_prefix() -> Result<()> {
+        use crate::decompile::profile;
+
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd503_201f, 0x1000, "next");
+        let selected = profile::for_graph(profile::current(), &graph);
+        let decode = |bytes: &[u8]| {
+            CalleeLog::decode_for_profile(
+                bytes,
+                graph.entry,
+                selected.id,
+                &graph.architecture,
+                &graph.format,
+            )
+        };
+        let mut log = CalleeLog::default();
+        log.literals
+            .get_or_insert_with(Default::default)
+            .reads
+            .insert((0x2000, 32), 0);
+        // Fill the ordinary name section to the exact limit. The last
+        // name's length has the same varint width at half and full size.
+        let limit = super::MAX_CALLEE_LOG_BYTES as usize;
+        let count = super::MAX_CALLEE_LOG_BYTES / MAX_STRING_BYTES;
+        for address in 1..count {
+            log.names
+                .insert(address, "n".repeat(MAX_STRING_BYTES as usize));
+        }
+        log.names
+            .insert(count, "n".repeat(MAX_STRING_BYTES as usize / 2));
+        let remaining = limit - log.encode(graph.entry)?.len();
+        log.names
+            .get_mut(&count)
+            .unwrap()
+            .push_str(&"n".repeat(remaining));
+        let mut bytes = log.encode(graph.entry)?;
+        assert_eq!(bytes.len(), limit);
+        assert_eq!(decode(&bytes)?, log);
+        drop(log);
+
+        // One slot at entry + 8 adds one byte to the prefix. The rest
+        // remains a valid encoding of exactly the same answers.
+        assert_eq!(&bytes[..2], &[LITERAL_VERSION, 0]);
+        bytes[1] = 1;
+        bytes.insert(2, zigzag(8) as u8);
+        assert_eq!(bytes.len(), limit + 1);
+        for error in [
+            decode(&bytes).unwrap_err(),
+            CalleeLog::decode(&bytes, graph.entry).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "serialized artifact exceeds storage limit"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -5383,6 +7826,208 @@ pub(crate) fn artifact_contents(
 mod callee_log_tests {
     use super::*;
     use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
+    use crate::decompile::void_callees::NoResult;
+
+    /// The registers a callee may read at most (bit 60) are the last section
+    /// of a log and replay, an answer of none among them; every byte is part
+    /// of the record. A log without such an answer ends where it did.
+    #[test]
+    fn the_registers_a_callee_may_read_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn argument_reads_at_most(&self, address: u64, _: CallConvention) -> Option<u32> {
+                match address {
+                    0x1200 => Some(0b1011),
+                    0x1280 => Some(0),
+                    _ => None,
+                }
+            }
+        }
+        let sysv = CallConvention::SysvAmd64;
+        let recording = Recording::new(&Answers);
+        assert_eq!(recording.argument_reads_at_most(0x1300, sysv), None);
+        let without = recording.into_log().encode(0x1000)?;
+        assert_eq!(without, Recording::new(&Answers).into_log().encode(0x1000)?);
+
+        let recording = Recording::new(&Answers);
+        for address in [0x1200, 0x1280] {
+            assert_eq!(
+                recording.argument_reads_at_most(address, sysv),
+                Answers.argument_reads_at_most(address, sysv)
+            );
+        }
+        let bytes = recording.into_log().encode(0x1000)?;
+        // Two functions: 0x200 above the entry, and 0x80 above that one.
+        let section = [2, 0x80, 0x08, 0b1011, 0x80, 0x02, 0];
+        assert!(bytes.ends_with(&section), "{bytes:?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        for address in [0x1200, 0x1280, 0x1300] {
+            assert_eq!(
+                replay.argument_reads_at_most(address, sysv),
+                Answers.argument_reads_at_most(address, sysv)
+            );
+        }
+        // The section with no answer in it is not written.
+        let mut empty = bytes[..bytes.len() - section.len()].to_vec();
+        empty.push(0);
+        assert!(CalleeLog::decode(&empty, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// What a callee reads behind a stack protector (bit 60) replays from the
+    /// log, alone and behind the registers one may read at most.
+    #[test]
+    fn the_reads_behind_a_guard_replay() -> Result<()> {
+        use crate::decompile::calls::UsedReads;
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn argument_reads_at_most(&self, address: u64, _: CallConvention) -> Option<u32> {
+                (address == 0x1200).then_some(0b11)
+            }
+
+            fn guarded_reads(&self, address: u64, _: CallConvention) -> Option<(u32, bool)> {
+                match address {
+                    0x1200 => Some((u32::MAX, true)),
+                    0x1280 => Some((0b111, false)),
+                    _ => None,
+                }
+            }
+
+            fn used_reads(&self, address: u64, _: CallConvention) -> Option<UsedReads> {
+                let (registers, used, moved, through, open) = match address {
+                    0x1200 => (0b1011, 0b0111, 0b0001, 0, 0),
+                    0x1240 => (0xfff, 0, 0b0100, 0b1000, 0b1111),
+                    0x1280 => (0, 0, 0, 0xffff, 0),
+                    0x12c0 => (0, 0, 0, 0, 0b1000),
+                    _ => return None,
+                };
+                Some(UsedReads {
+                    registers,
+                    used,
+                    moved,
+                    through,
+                    open,
+                })
+            }
+        }
+        let convention = CallConvention::Aapcs32;
+        for most in [false, true] {
+            let recording = Recording::new(&Answers);
+            if most {
+                recording.argument_reads_at_most(0x1200, convention);
+            }
+            for address in [0x1200, 0x1280, 0x1300] {
+                assert_eq!(
+                    recording.guarded_reads(address, convention),
+                    Answers.guarded_reads(address, convention)
+                );
+            }
+            let bytes = recording.into_log().encode(0x1000)?;
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay.encode(0x1000)?, bytes);
+            for address in [0x1200, 0x1280, 0x1300] {
+                assert_eq!(
+                    replay.guarded_reads(address, convention),
+                    Answers.guarded_reads(address, convention)
+                );
+            }
+            // A bit above the mask is none of an answer.
+            let mut wide = bytes;
+            let last = wide.pop();
+            assert_eq!(last, Some(0b1110));
+            wide.extend([0x8e, 0x80, 0x80, 0x80, 0x80, 0x01]);
+            assert!(CalleeLog::decode(&wide, 0x1000).is_err());
+        }
+        // What it uses stands behind that, also where that is empty.
+        for guarded in [false, true] {
+            let recording = Recording::new(&Answers);
+            if guarded {
+                recording.guarded_reads(0x1200, convention);
+            }
+            for address in [0x1200, 0x1240, 0x1280, 0x12c0, 0x1300] {
+                assert_eq!(
+                    recording.used_reads(address, convention),
+                    Answers.used_reads(address, convention)
+                );
+            }
+            let bytes = recording.into_log().encode(0x1000)?;
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay.encode(0x1000)?, bytes);
+            for address in [0x1200, 0x1240, 0x1280, 0x12c0, 0x1300] {
+                assert_eq!(
+                    replay.used_reads(address, convention),
+                    Answers.used_reads(address, convention)
+                );
+            }
+            // An answer that ends too early, and one behind the last.
+            assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x1000).is_err());
+            assert!(CalleeLog::decode(&[&bytes[..], &[0]].concat(), 0x1000).is_err());
+        }
+        Ok(())
+    }
+
+    /// That a callee reads an argument register or one behind it (bit 60) is an
+    /// answer of its own in the log: the mask of what it reads stays as it was
+    /// given, and stays unknown where it was.
+    #[test]
+    fn reads_from_a_place_on_leave_the_mask_alone() -> Result<()> {
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn argument_reads(&self, address: u64, _: CallConvention) -> Option<u32> {
+                (address == 0x1200).then_some(0b101)
+            }
+
+            fn reads_argument_from(&self, address: u64, _: CallConvention, place: usize) -> bool {
+                match address {
+                    0x1200 => 0b101 >> place != 0,
+                    0x1240 => place < 2,
+                    _ => false,
+                }
+            }
+        }
+        let sysv = CallConvention::SysvAmd64;
+        let same = |replay: &dyn CalleeSource, mask: bool| {
+            for address in [0x1200, 0x1240, 0x1280] {
+                for place in 0..4 {
+                    assert_eq!(
+                        replay.reads_argument_from(address, sysv, place),
+                        Answers.reads_argument_from(address, sysv, place)
+                    );
+                }
+                let reads = Answers.argument_reads(address, sysv).filter(|_| mask);
+                assert_eq!(replay.argument_reads(address, sysv), reads);
+            }
+        };
+        // The mask before the question, behind it, and not asked for at all.
+        for order in 0..3 {
+            let recording = Recording::new(&Answers);
+            let masks = || {
+                for address in [0x1200, 0x1240, 0x1280] {
+                    recording.argument_reads(address, sysv);
+                }
+            };
+            if order == 0 {
+                masks();
+            }
+            for (address, place) in [(0x1200, 1), (0x1200, 2), (0x1240, 1), (0x1280, 0)] {
+                recording.reads_argument_from(address, sysv, place);
+            }
+            if order == 1 {
+                masks();
+            }
+            let bytes = recording.into_log().encode(0x1000)?;
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay.encode(0x1000)?, bytes);
+            same(&replay, order < 2);
+            assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x1000).is_err());
+            assert!(CalleeLog::decode(&[&bytes[..], &[0]].concat(), 0x1000).is_err());
+        }
+        Ok(())
+    }
 
     /// The unwind-parts layer's answers replay from the log, in one section
     /// after every earlier optional one; either kind alone round-trips, and
@@ -5399,6 +8044,7 @@ mod callee_log_tests {
                         end: 0x4037,
                         record: Some(0x8b8),
                         record_file_offset: Some(0x8b8),
+                        record_kind: None,
                         part: Some(PartEvidence::ElfMidFrame {
                             rule: "DW_CFA_def_cfa rbp+16".to_owned(),
                             pad_owner: None,
@@ -5445,6 +8091,55 @@ mod callee_log_tests {
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        Ok(())
+    }
+
+    /// What callers do with a result (bit 60, AArch64) is the last section
+    /// of a log and replays; every byte is part of the record. A log without
+    /// such an answer ends where it did.
+    #[test]
+    fn result_uses_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::decompile::pair_results::{ResultRead, ResultUse};
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn result_read(&self, address: u64) -> Option<ResultRead> {
+                (address == 0x1200).then_some(ResultRead {
+                    call: 0x1180,
+                    by: ResultUse::Read,
+                    low_half: true,
+                    kept: false,
+                })
+            }
+        }
+        let recording = Recording::new(&Answers);
+        assert_eq!(recording.result_read(0x1300), None);
+        let without = recording.into_log().encode(0x1000)?;
+        assert_eq!(without, Recording::new(&Answers).into_log().encode(0x1000)?);
+
+        let recording = Recording::new(&Answers);
+        assert_eq!(recording.result_read(0x1200), Answers.result_read(0x1200));
+        let bytes = recording.into_log().encode(0x1000)?;
+        // One function 0x200 above the entry, the call 0x80 below it.
+        assert!(
+            bytes.ends_with(&[0, 0, 0, 1, 0x80, 0x08, 0xff, 0x01, 3]),
+            "{bytes:?}"
+        );
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        assert_eq!(replay.result_read(0x1200), Answers.result_read(0x1200));
+        assert_eq!(replay.result_read(0x1300), None);
+
+        let last = bytes.len() - 1;
+        for code in [0, 1, 8, 0xff] {
+            let mut unknown = bytes.clone();
+            unknown[last] = code;
+            let error = CalleeLog::decode(&unknown, 0x1000).unwrap_err();
+            assert!(format!("{error:#}").contains("unknown result use"));
+        }
+        // The section with no answer in it is not written.
+        let mut empty = bytes[..last - 5].to_vec();
+        *empty.last_mut().unwrap() = 0;
+        assert!(CalleeLog::decode(&empty, 0x1000).is_err());
         Ok(())
     }
 
@@ -5506,6 +8201,239 @@ mod callee_log_tests {
         Ok(())
     }
 
+    /// Logs that the released 0.2.4 stored (`tests/fixtures/callee_logs`). They
+    /// end at or before the Itanium names; every section added since is behind
+    /// those, and is empty when such a log is read.
+    #[test]
+    fn logs_of_the_released_0_2_4_keep_their_bytes() -> Result<()> {
+        use std::collections::BTreeSet;
+        let logs = include_str!("../tests/fixtures/callee_logs/0.2.4.txt");
+        let mut read = 0;
+        let (mut names, mut formats) = (0, BTreeSet::new());
+        for line in logs.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [profile, architecture, format, entry, log] = fields[..] else {
+                anyhow::bail!("not a log: {line}");
+            };
+            let entry = u64::from_str_radix(entry, 16)?;
+            let bytes = (0..log.len())
+                .step_by(2)
+                .map(|at| Ok(u8::from_str_radix(&log[at..at + 2], 16)?))
+                .collect::<Result<Vec<u8>>>()?;
+            let log = CalleeLog::decode_for_profile(
+                &bytes,
+                entry,
+                profile.parse()?,
+                architecture,
+                format,
+            )
+            .with_context(|| line.to_owned())?;
+            assert_eq!(log.encode(entry)?, bytes, "{line}");
+            let (itanium, later) = log.last_sections();
+            assert_eq!(later, 0, "{line}");
+            names += itanium;
+            formats.insert((architecture, format));
+            read += 1;
+        }
+        assert!(read >= 20, "{read} logs");
+        assert!(names >= 1, "no log with an Itanium name");
+        assert!(formats.len() >= 5, "{formats:?}");
+        Ok(())
+    }
+
+    /// What callees read of their vector argument registers (semantic bit
+    /// 60) replays from the log, an open answer too, and no answer is
+    /// written for a function nothing is known of.
+    #[test]
+    fn vector_argument_answers_round_trip() -> Result<()> {
+        use crate::decompile::abi::AbiId;
+        use crate::decompile::arm_vectors::Reads;
+        use crate::decompile::calls::{Callee, Prototype, arm};
+        use crate::decompile::protos::{Family, lookup};
+        use crate::decompile::second_registers::AfterCall;
+        use crate::ir::CallConvention;
+        struct Tables;
+        impl CalleeSource for Tables {
+            fn fixed_prototype(
+                &self,
+                callee: &Callee<'_>,
+                _: Option<CallConvention>,
+            ) -> Option<Prototype> {
+                matches!(callee, Callee::Address(0x4080)).then(|| {
+                    let sin = lookup(Family::Posix, None, "sin").unwrap().prototype;
+                    arm::declared(sin, AbiId::Aapcs32Vfp).unwrap()
+                })
+            }
+
+            fn vector_argument_reads(&self, address: u64, _: CallConvention) -> Option<Reads> {
+                match address {
+                    0x4100 => Some(Reads {
+                        read: 0b1011,
+                        double: 0b1,
+                        single: 0b10,
+                        open: 0xff00,
+                        result: crate::decompile::arm_vectors::FloatResult::Two,
+                        integer: AfterCall::GivenUp,
+                        weak: 0b1000_0000,
+                        kept: false,
+                    }),
+                    0x4200 => Some(Reads::UNKNOWN),
+                    _ => None,
+                }
+            }
+
+            fn passes_floats(&self, address: u64, _: CallConvention) -> bool {
+                address != 0x4200
+            }
+        }
+        let abi = CallConvention::Aapcs32Vfp;
+        let recording = Recording::new(&Tables);
+        for address in [0x4100, 0x4200, 0x4300] {
+            assert_eq!(
+                recording.vector_argument_reads(address, abi),
+                Tables.vector_argument_reads(address, abi)
+            );
+        }
+        // The question about a function keeps its answer beside the reads,
+        // whichever of the two is asked first. Where there are none there
+        // is nothing to pass.
+        let asks = |source: &dyn CalleeSource| {
+            [0x4100, 0x4200, 0x4300].map(|address| source.passes_floats(address, abi))
+        };
+        let unasked = Recording::new(&Tables);
+        unasked.vector_argument_reads(0x4100, abi);
+        assert_eq!(asks(&unasked.into_log()), [false; 3]);
+        assert_eq!(asks(&recording), [true, false, false]);
+        assert_eq!(
+            recording.vector_argument_reads(0x4100, abi),
+            Tables.vector_argument_reads(0x4100, abi)
+        );
+        let log = recording.into_log();
+        let bytes = log.encode(0x4100)?;
+        let replay = CalleeLog::decode(&bytes, 0x4100)?;
+        assert_eq!(replay, log);
+        for address in [0x4100, 0x4200, 0x4300] {
+            assert_eq!(
+                replay.vector_argument_reads(address, abi),
+                Tables.vector_argument_reads(address, abi)
+            );
+        }
+        assert_eq!(asks(&replay), [true, false, false]);
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x4100).is_err());
+        assert_eq!(log.last_sections(), (0, 2));
+        // With records in the section before it as well.
+        let recording = Recording::new(&Tables);
+        let sin = Callee::Address(0x4080);
+        assert!(recording.fixed_prototype(&sin, None).is_some());
+        assert!(recording.vector_argument_reads(0x4100, abi).is_some());
+        let log = recording.into_log();
+        assert_eq!(log.last_sections(), (0, 2));
+        let replay = CalleeLog::decode(&log.encode(0x4100)?, 0x4100)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            replay.fixed_prototype(&sin, None),
+            Tables.fixed_prototype(&sin, None)
+        );
+        assert_eq!(
+            replay.vector_argument_reads(0x4100, abi),
+            Tables.vector_argument_reads(0x4100, abi)
+        );
+        // A log without an answer keeps its bytes.
+        let recording = Recording::new(&Tables);
+        assert!(recording.vector_argument_reads(0x4300, abi).is_none());
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// What a run records of the vector registers of a callee can be read
+    /// back for the graph it ran on: under System V x86-64 those the callee
+    /// reads, in a PE image the positions.
+    #[test]
+    fn vector_answers_are_read_back_for_the_graph_that_asked() -> Result<()> {
+        use crate::decompile::arm_vectors::Reads;
+        use crate::decompile::pipeline;
+        use crate::ir::CallConvention;
+        const ENTRY: u64 = 0x4000;
+        const CALLEE: u64 = 0x4100;
+        struct TakesDouble;
+        impl CalleeSource for TakesDouble {
+            fn vector_argument_reads(&self, address: u64, _: CallConvention) -> Option<Reads> {
+                (address == CALLEE).then(|| Reads {
+                    read: 1,
+                    double: 1,
+                    ..Reads::default()
+                })
+            }
+
+            fn passes_floats(&self, address: u64, _: CallConvention) -> bool {
+                address == CALLEE
+            }
+
+            fn float_argument_reads(&self, address: u64, _: CallConvention) -> Option<u8> {
+                (address == CALLEE).then_some(1)
+            }
+        }
+        // cvtsi2sd xmm0, edi; call CALLEE; ret
+        let mut code = vec![0xf2, 0x0f, 0x2a, 0xc7, 0xe8];
+        code.extend_from_slice(&((CALLEE - ENTRY) as u32 - 9).to_le_bytes());
+        code.push(0xc3);
+        let mut graph = crate::analysis::test_x64_graph(&code, ENTRY, ENTRY);
+        let now = profile::current();
+        for (format, vectors) in [("elf", true), ("macho", true), ("pe", false)] {
+            format.clone_into(&mut graph.format);
+            let run = |source: &dyn CalleeSource| {
+                pipeline::run_with(&graph, &pipeline::Context::for_profile(now), source)
+            };
+            let recording = Recording::for_profile(&TakesDouble, now);
+            let output = run(&recording);
+            let text = output.decompilation.text();
+            assert!(text.contains("sub_4100(/*double*/ "), "{format}: {text}");
+            let log = recording.into_log();
+            assert_eq!(log.last_sections().1 != 0, vectors, "{format}");
+            let bytes = log.encode(ENTRY)?;
+            let id = output.profile.id;
+            let replay = CalleeLog::decode_for_profile(&bytes, ENTRY, id, "x86_64", format)
+                .with_context(|| format.to_owned())?;
+            assert_eq!(replay, log, "{format}");
+            assert_eq!(run(&replay).decompilation.text(), text, "{format}");
+        }
+        // The section alone, for every CPU and format: only where a
+        // function asks (`calls::asks_vector_reads`), and from bit 60 on.
+        let recording = Recording::new(&TakesDouble);
+        recording.vector_argument_reads(CALLEE, CallConvention::SysvAmd64);
+        let bytes = recording.into_log().encode(ENTRY)?;
+        let read = |id, architecture: &str, format: &str| {
+            CalleeLog::decode_for_profile(&bytes, ENTRY, id, architecture, format).is_ok()
+        };
+        for (architecture, format, asks) in [
+            ("x86_64", "elf", true),
+            ("x86_64", "macho", true),
+            ("x86_64", "pe", false),
+            ("x86_64", "raw_firmware", false),
+            ("aarch64", "elf", true),
+            ("aarch64", "macho", true),
+            ("aarch64", "pe", true),
+            ("aarch64", "raw_firmware", false),
+            ("aarch64_ilp32", "macho", false),
+            ("arm", "elf", true),
+            ("arm", "raw_firmware", false),
+            ("i386", "elf", false),
+            ("riscv64", "elf", false),
+        ] {
+            assert_eq!(
+                read(now.id, architecture, format),
+                asks,
+                "{architecture} {format}"
+            );
+            let before = profile::before_outputs_025();
+            assert!(!read(before.id, architecture, format), "{architecture}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn stack_width_answers_replay_only_when_queried() -> Result<()> {
         use crate::decompile::stack_arguments::StackWidths;
@@ -5525,15 +8453,22 @@ mod callee_log_tests {
                 widths.bytes[11] = 8;
                 (address != 0).then_some(widths)
             }
+
+            fn stack_arguments_end(&self, _: u64, _: CallConvention) -> Option<u8> {
+                Some(12)
+            }
         }
         let recording = Recording::new(&Tables);
         let abi = CallConvention::MicrosoftX64;
+        // The end is one of an answer about the widths.
+        assert_eq!(recording.stack_arguments_end(0x4040, abi), None);
         for address in [0x4040, 0x4030, 0] {
             assert_eq!(
                 recording.stack_argument_widths(address, abi),
                 Tables.stack_argument_widths(address, abi)
             );
         }
+        assert_eq!(recording.stack_arguments_end(0x4040, abi), Some(12));
         let log = recording.into_log();
         let mut bytes = log.encode(0x4040)?;
         let replay = CalleeLog::decode(&bytes, 0x4040)?;
@@ -5544,8 +8479,719 @@ mod callee_log_tests {
                 Tables.stack_argument_widths(address, abi)
             );
         }
+        assert_eq!(replay.stack_arguments_end(0x4040, abi), Some(12));
+        assert_eq!(replay.stack_arguments_end(0x4030, abi), None);
         *bytes.last_mut().unwrap() = 9;
         assert!(CalleeLog::decode(&bytes, 0x4040).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn string_slots_replay_the_exact_text_only_for_the_requesting_profile() -> Result<()> {
+        use crate::decompile::pipeline;
+        struct Slots;
+        impl CalleeSource for Slots {
+            fn string_slots(&self, _: u64) -> u8 {
+                1
+            }
+        }
+        const ENTRY: u64 = 0x4000;
+        let graph =
+            crate::analysis::test_x64_graph(&[0x48, 0x8b, 7, 0x48, 0x89, 0x37, 0xc3], ENTRY, ENTRY);
+        let run = |profile, source: &dyn CalleeSource| {
+            pipeline::run_with(&graph, &pipeline::Context::for_profile(profile), source)
+                .decompilation
+                .text()
+        };
+        let old = profile::before_string_slots();
+        let now = profile::current();
+        let after = Recording::for_profile(&Slots, now);
+        let current = run(now, &after);
+        let bytes = after.into_log().encode(ENTRY)?;
+        assert!(bytes.ends_with(&[0, 0, 1, 0, 1]));
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(run(now, &replay), current);
+        assert!(current.contains("char **rdi"), "{current}");
+        let before = Recording::for_profile(&Slots, old);
+        let previous = run(old, &before);
+        assert_eq!(run(old, &replay), previous);
+        assert!(previous.contains("uint64_t *rdi"), "{previous}");
+        let log = before.into_log();
+        assert_eq!(log.string_slots(ENTRY), 0);
+        assert_eq!(
+            run(old, &CalleeLog::decode(&log.encode(ENTRY)?, ENTRY)?),
+            previous
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elf_i386_stack_entry_answers_are_bound_to_the_profile_and_function() -> Result<()> {
+        use crate::decompile::callees::source_digest_for_profile;
+
+        const ENTRY: u64 = 0x4000;
+        struct Source(Option<Start>);
+        impl CalleeSource for Source {
+            fn start(&self, _: u64) -> Option<Start> {
+                self.0
+            }
+            fn elf_i386_stack_entry(&self, entry: u64) -> bool {
+                entry != ENTRY + 1
+            }
+        }
+        let before = profile::before_elf_i386_stack_words();
+        let now = profile::with_elf_i386_stack_words(before);
+        let mut hash = Sha256::new();
+        hash.update(source_digest_for_profile(before.id).as_bytes());
+        hash.update(b"\0elf-i386-stack-entry/v1");
+        assert_eq!(
+            source_digest_for_profile(now.id),
+            format!("sha256:{:x}", hash.finalize())
+        );
+
+        let source = Source(Some(Start::Function));
+        let old = Recording::for_profile(&source, before);
+        assert!(!old.elf_i386_stack_entry(ENTRY));
+        let empty = old.into_log().encode(ENTRY)?;
+        assert_eq!(empty, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let missing = CalleeLog::decode_for_profile(&empty, ENTRY, now.id, "i386", "elf")?;
+        assert!(!missing.elf_i386_stack_entry(ENTRY));
+        assert_eq!(missing.encode(ENTRY)?, empty);
+        let no = Recording::for_profile(&source, now);
+        for address in [0, ENTRY + 1, 1 << 32] {
+            assert!(!no.elf_i386_stack_entry(address));
+        }
+        assert_eq!(no.into_log().encode(ENTRY)?, empty);
+        for role in [None, Some(Start::Go), Some(Start::Fragment)] {
+            assert!(!Recording::for_profile(&Source(role), now).elf_i386_stack_entry(ENTRY));
+        }
+        let recording = Recording::for_profile(&source, now);
+        assert!(recording.elf_i386_stack_entry(ENTRY));
+        let log = recording.into_log();
+        assert!(log.encode(ENTRY + 1).is_err());
+        let bytes = log.encode(ENTRY)?;
+        assert!(bytes.ends_with(&[0, 0x80, 0x80, 1]));
+        let replay = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "i386", "elf")?;
+        assert_eq!(replay, log);
+        assert!(replay.elf_i386_stack_entry(ENTRY));
+        assert!(!replay.elf_i386_stack_entry(ENTRY + 1));
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        for (id, arch, format, entry) in [
+            (before.id, "i386", "elf", ENTRY),
+            (now.id, "i386", "pe", ENTRY),
+            (now.id, "x86_64", "elf", ENTRY),
+            (now.id, "i386", "elf", ENTRY + 1),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, entry, id, arch, format).is_err());
+        }
+        for tail in [
+            &[][..],
+            &[0],
+            &[0x80],
+            &[0x80, 0x80, 0x81, 0],
+            &[0x80, 0x80, 1, 0],
+        ] {
+            let mut bad = bytes[..bytes.len() - 3].to_vec();
+            bad.extend(tail);
+            assert!(CalleeLog::decode(&bad, ENTRY).is_err(), "{tail:x?}");
+        }
+        // Version, empty names, empty slot names, one start at delta 0.
+        assert_eq!(bytes[..6], [4, 0, 0, 1, 0, 0]);
+        for kind in [1, 2] {
+            let mut contradictory = bytes.clone();
+            contradictory[5] = kind;
+            assert!(CalleeLog::decode(&contradictory, ENTRY).is_err());
+        }
+        Ok(())
+    }
+
+    /// Bit 98's answers follow the forwarded pointers, which are then
+    /// written even when empty; logs without them keep their bytes.
+    #[test]
+    fn itanium_names_are_a_record_after_the_forwarded_pointers() -> Result<()> {
+        use crate::decompile::calls::{CallerStructs, TableName};
+        const ENTRY: u64 = 0x4000;
+        const SLOT: u64 = 0x8000;
+        const COLD: &str = "_ZN3fooIiE3barEv_cold";
+        const PUSH: &str = "_ZNSt6vectorIiSaIiEE9push_backEOi";
+        struct Source(bool);
+        fn forwarded() -> CallerStructs {
+            let mut answer = CallerStructs::default();
+            answer.0[0] = Some((300, 0));
+            answer
+        }
+        impl CalleeSource for Source {
+            fn forwarded_pointers(&self, address: u64) -> CallerStructs {
+                if self.0 && address == ENTRY {
+                    forwarded()
+                } else {
+                    CallerStructs::default()
+                }
+            }
+            fn itanium_name(&self, which: TableName, shown: &str) -> Option<String> {
+                match (which, shown) {
+                    (TableName::Function(ENTRY), COLD) => Some("foo_int::bar_cold".to_owned()),
+                    (TableName::Slot(SLOT), PUSH) => {
+                        Some("std::vector_int_std::allocator_int::push_back".to_owned())
+                    }
+                    (TableName::Data(ENTRY), "_ZTV3Foo") => Some("vtable_for_Foo".to_owned()),
+                    _ => None,
+                }
+            }
+        }
+        let old = profile::before_itanium_names();
+        let now = profile::current();
+        for with_pointers in [true, false] {
+            let source = Source(with_pointers);
+            // The earlier profile's log, when it has one.
+            let previous = Recording::for_profile(&source, old);
+            let _ = previous.forwarded_pointers(ENTRY);
+            let prefix = match with_pointers {
+                true => previous.into_log().encode(ENTRY)?,
+                false => Vec::new(),
+            };
+            let recording = Recording::for_profile(&source, now);
+            let _ = recording.forwarded_pointers(ENTRY);
+            // Answers are kept; a question answered with nothing is not.
+            assert_eq!(
+                recording
+                    .itanium_name(TableName::Function(ENTRY), COLD)
+                    .as_deref(),
+                Some("foo_int::bar_cold")
+            );
+            assert_eq!(
+                recording.itanium_name(TableName::Function(SLOT), PUSH),
+                None
+            );
+            assert!(
+                recording
+                    .itanium_name(TableName::Slot(SLOT), PUSH)
+                    .is_some()
+            );
+            assert!(
+                recording
+                    .itanium_name(TableName::Data(ENTRY), "_ZTV3Foo")
+                    .is_some()
+            );
+            let bytes = recording.into_log().encode(ENTRY)?;
+            if with_pointers {
+                assert_eq!(&bytes[..prefix.len()], prefix);
+                assert_eq!(bytes[prefix.len()], 3, "three names");
+            }
+            let replay = CalleeLog::decode(&bytes, ENTRY)?;
+            assert_eq!(replay.encode(ENTRY)?, bytes);
+            assert_eq!(
+                replay
+                    .itanium_name(TableName::Function(ENTRY), COLD)
+                    .as_deref(),
+                Some("foo_int::bar_cold")
+            );
+            assert_eq!(
+                replay.itanium_name(TableName::Slot(SLOT), PUSH).as_deref(),
+                Some("std::vector_int_std::allocator_int::push_back")
+            );
+            assert_eq!(
+                replay
+                    .itanium_name(TableName::Data(ENTRY), "_ZTV3Foo")
+                    .as_deref(),
+                Some("vtable_for_Foo")
+            );
+            // Another printed name, table or key was answered with nothing.
+            assert_eq!(replay.itanium_name(TableName::Function(ENTRY), PUSH), None);
+            assert_eq!(replay.itanium_name(TableName::Slot(ENTRY), COLD), None);
+            assert_eq!(
+                replay.itanium_name(TableName::DataSlot(ENTRY), "_ZTV3Foo"),
+                None
+            );
+            assert_eq!(replay.itanium_name(TableName::Function(SLOT), PUSH), None);
+            assert_eq!(
+                replay.forwarded_pointers(ENTRY),
+                source.forwarded_pointers(ENTRY)
+            );
+            assert_eq!(
+                CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf")?,
+                replay
+            );
+            // Only the Itanium-names profile on an ELF x86-64 graph reads it.
+            for (id, arch, format) in [
+                (old.id, "x86_64", "elf"),
+                (now.id, "x86_64", "pe"),
+                (now.id, "aarch64", "elf"),
+            ] {
+                assert!(
+                    CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err(),
+                    "{arch} {format}"
+                );
+            }
+            // A cut section, an empty one and names out of order are refused.
+            assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+            if with_pointers {
+                let mut empty = prefix.clone();
+                empty.push(0);
+                assert!(CalleeLog::decode(&empty, ENTRY).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    /// A name the source did not decode is no answer, whatever the reason
+    /// (a bound of the image among them): nothing is recorded for it, and
+    /// a section that spells a name as the empty text is refused.
+    #[test]
+    fn a_name_left_mangled_is_not_recorded() -> Result<()> {
+        use crate::decompile::calls::TableName;
+        const ENTRY: u64 = 0x4000;
+        const BAR: &str = "_ZN3fooIiE3barEv";
+        struct Source;
+        impl CalleeSource for Source {
+            fn itanium_name(&self, which: TableName, shown: &str) -> Option<String> {
+                (which == TableName::Function(ENTRY) && shown == BAR)
+                    .then(|| "foo_int::bar".to_owned())
+            }
+        }
+        let now = profile::current();
+        let asked_nothing = Recording::for_profile(&Source, now)
+            .into_log()
+            .encode(ENTRY)?;
+        let recording = Recording::for_profile(&Source, now);
+        for which in [TableName::Function(ENTRY + 16), TableName::Slot(ENTRY)] {
+            assert_eq!(recording.itanium_name(which, BAR), None);
+        }
+        assert_eq!(recording.into_log().encode(ENTRY)?, asked_nothing);
+        let recording = Recording::for_profile(&Source, now);
+        assert!(
+            recording
+                .itanium_name(TableName::Function(ENTRY), BAR)
+                .is_some()
+        );
+        let bytes = recording.into_log().encode(ENTRY)?;
+        let spelled = "foo_int::bar";
+        assert!(bytes.ends_with(spelled.as_bytes()));
+        assert!(CalleeLog::decode(&bytes, ENTRY).is_ok());
+        // The same name without a spelling.
+        let mut empty = bytes[..bytes.len() - spelled.len() - 1].to_vec();
+        empty.push(0);
+        assert!(CalleeLog::decode(&empty, ENTRY).is_err());
+        Ok(())
+    }
+
+    /// One table name asked about by two printed forms is two answers: a
+    /// replay answers each form as the source did, whatever the order of
+    /// the questions, and the bytes do not depend on that order.
+    #[test]
+    fn a_name_asked_about_by_two_printed_forms_replays_each() -> Result<()> {
+        use crate::decompile::calls::TableName;
+        const ENTRY: u64 = 0x4000;
+        const PRINTED: &str = "_Zab::";
+        const IDENTIFIER: &str = "_Zab";
+        struct Source;
+        impl CalleeSource for Source {
+            fn itanium_name(&self, which: TableName, shown: &str) -> Option<String> {
+                match (which, shown) {
+                    (TableName::Function(ENTRY), PRINTED | IDENTIFIER) => {
+                        Some("_Zab::f_1b9c04e7".to_owned())
+                    }
+                    (TableName::Slot(ENTRY), IDENTIFIER) => Some("other".to_owned()),
+                    _ => None,
+                }
+            }
+        }
+        let now = profile::current();
+        let questions = [
+            (TableName::Function(ENTRY), PRINTED),
+            (TableName::Function(ENTRY), IDENTIFIER),
+            (TableName::Function(ENTRY), "_Zab_"),
+            (TableName::Slot(ENTRY), PRINTED),
+            (TableName::Slot(ENTRY), IDENTIFIER),
+        ];
+        let ask = |source: &dyn CalleeSource, order: &[usize]| {
+            let mut answers = vec![None; questions.len()];
+            for &index in order {
+                let (which, shown) = questions[index];
+                answers[index] = source.itanium_name(which, shown);
+            }
+            answers
+        };
+        let all = [0, 1, 2, 3, 4];
+        let expected = ask(&Source, &all);
+        assert!(expected[0].is_some() && expected[0] == expected[1]);
+        let mut logs = Vec::new();
+        for order in [[0, 1, 2, 3, 4], [1, 0, 2, 4, 3], [4, 3, 2, 1, 0]] {
+            let recording = Recording::for_profile(&Source, now);
+            assert_eq!(ask(&recording, &order), expected);
+            // A form asked about again is the one answer.
+            assert_eq!(ask(&recording, &order), expected);
+            let bytes = recording.into_log().encode(ENTRY)?;
+            let replay = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf")?;
+            assert_eq!(replay.encode(ENTRY)?, bytes);
+            for replayed in [[0, 1, 2, 3, 4], [1, 0, 2, 4, 3]] {
+                assert_eq!(ask(&replay, &replayed), expected, "{order:?}");
+            }
+            logs.push(bytes);
+        }
+        assert!(logs.iter().all(|bytes| *bytes == logs[0]));
+        // A run that asked about one form answers the other with nothing.
+        let recording = Recording::for_profile(&Source, now);
+        let _ = ask(&recording, &[1]);
+        let one = recording.into_log().encode(ENTRY)?;
+        assert!(one.len() < logs[0].len());
+        let replay = CalleeLog::decode(&one, ENTRY)?;
+        assert_eq!(
+            ask(&replay, &all),
+            [None, expected[1].clone(), None, None, None]
+        );
+        // The forms of a name are in order and no form is given twice:
+        // the two forms of the function, swapped or repeated, are refused.
+        let spelled = expected[0].as_deref().unwrap();
+        let form = |shown: &str| {
+            let mut bytes = vec![0, 0, shown.len() as u8];
+            bytes.extend_from_slice(shown.as_bytes());
+            bytes.push(spelled.len() as u8);
+            bytes.extend_from_slice(spelled.as_bytes());
+            bytes
+        };
+        let (first, second) = (form(IDENTIFIER), form(PRINTED));
+        let both = [first.clone(), second.clone()].concat();
+        let at = logs[0]
+            .windows(both.len())
+            .position(|window| window == both)
+            .expect("the two forms, in their order");
+        for forms in [
+            [second.clone(), first.clone()],
+            [first.clone(), first.clone()],
+            [second.clone(), second.clone()],
+        ] {
+            let mut bad = logs[0][..at].to_vec();
+            bad.extend(forms.concat());
+            bad.extend_from_slice(&logs[0][at + both.len()..]);
+            assert!(CalleeLog::decode(&bad, ENTRY).is_err());
+        }
+        Ok(())
+    }
+
+    /// The names of a table through the questions that print one, as a
+    /// run records them and a log alone replays them: clone suffixes, a
+    /// symbol version, an import slot, a data name, and a name whose
+    /// printed form ends in `::`, which `name` and `function_start` ask
+    /// about by two texts. The replay is byte for byte the run.
+    #[test]
+    fn decoded_names_replay_byte_for_byte_from_the_log_alone() -> Result<()> {
+        use crate::decompile::callees::{CalleeNames, c_identifier};
+        use crate::decompile::calls::TableName;
+        use crate::decompile::itanium_names::ItaniumNames;
+        use crate::decompile::pipeline;
+        const ENTRY: u64 = 0x4000;
+        const COLD: u64 = 0x5000;
+        const CONSTPROP: u64 = 0x5010;
+        const VERSIONED: u64 = 0x5020;
+        const SCOPED: u64 = 0x5030;
+        const SLOT: u64 = 0x8000;
+        const DATA: u64 = 0x9000;
+        // `f` in an unnamed namespace of a namespace named `_Zaa..a`, 157
+        // bytes: every released profile prints the name-only decoding,
+        // `_Zaa..a::(anonymous namespace)::f`, cut at the printed bound
+        // after the `::`, and that text still starts as a mangled name.
+        let scope = format!("_Z{}", "a".repeat(155));
+        let scoped = format!("_ZN{}{scope}12_GLOBAL__N_11fEv", scope.len());
+        let table = CalleeNames::of_table_names(
+            &[
+                (COLD, "_ZN3fooIiE3barEv.cold"),
+                (CONSTPROP, "_ZN3fooIiE3bazEv.constprop.0"),
+                (VERSIONED, "_ZN3fooIiE3quxEv@@V2"),
+                (SCOPED, &scoped),
+            ],
+            &[(SLOT, "_ZNSt6vectorIiSaIiEE9push_backEOi@GLIBCXX_3.4")],
+            &[(DATA, "_ZTV3Foo")],
+        );
+        // Calls of the four functions, the addresses of two of them as
+        // arguments of a call through the slot, and a read of the data.
+        let mut code = Vec::new();
+        let mut rip = |opcode: &[u8], target: u64| {
+            code.extend_from_slice(opcode);
+            let next = ENTRY + code.len() as u64 + 4;
+            code.extend_from_slice(&(target.wrapping_sub(next) as u32).to_le_bytes());
+        };
+        for target in [COLD, CONSTPROP, VERSIONED, SCOPED] {
+            rip(&[0xe8], target);
+        }
+        rip(&[0x48, 0x8d, 0x3d], COLD);
+        rip(&[0x48, 0x8d, 0x35], SCOPED);
+        rip(&[0xff, 0x15], SLOT);
+        rip(&[0x48, 0x8b, 0x05], DATA);
+        code.push(0xc3);
+        let graph = crate::analysis::test_x64_graph(&code, ENTRY, ENTRY);
+        let now = profile::current();
+        let selected = profile::for_graph(now, &graph);
+        assert!(selected.has_itanium_names());
+        let run = |source: &dyn CalleeSource| {
+            let context = pipeline::Context::for_profile(now);
+            let output = pipeline::run_with(&graph, &context, source).decompilation;
+            (output.text(), serde_json::to_string(&output).unwrap())
+        };
+        // Every question that prints a name, of every address.
+        let ask = |source: &dyn CalleeSource| {
+            let names = ItaniumNames::for_profile(now, source).unwrap();
+            let mut answers = Vec::new();
+            for address in [COLD, CONSTPROP, VERSIONED, SCOPED, SLOT, DATA, ENTRY] {
+                answers.push(format!(
+                    "{address:#x}: {:?}",
+                    (
+                        names.name(address),
+                        names.defined_name(address),
+                        names.function_start(address),
+                        names.address_name(address),
+                        names.slot_name(address),
+                        names.delay_target(address, address),
+                        names.data_name(address),
+                        names.data_slot_name(address),
+                    )
+                ));
+            }
+            answers
+        };
+        // The log of the run alone, and the log of the questions.
+        let recording = Recording::for_graph(&table, selected, &graph);
+        let (text, document) = run(&recording);
+        let bytes = recording.into_log().encode(ENTRY)?;
+        let recording = Recording::for_graph(&table, selected, &graph);
+        let answers = ask(&recording);
+        let asked = recording.into_log().encode(ENTRY)?;
+        // What the run printed: the decoded names, by every path.
+        let names = ItaniumNames::for_profile(now, &table).unwrap();
+        let printed = table.name(SCOPED).unwrap();
+        let spelled = names.name(SCOPED).unwrap();
+        assert_eq!(printed, format!("{scope}::"));
+        assert_ne!(spelled, printed);
+        assert_eq!(names.function_start(SCOPED).unwrap().0, spelled);
+        for name in [
+            "foo_int::bar_cold(",
+            "foo_int::baz_constprop_0(",
+            "foo_int::qux(",
+            "std::vector_int_std::allocator_int::push_back(",
+            &format!("{spelled}("),
+        ] {
+            assert!(text.contains(name), "{name}:\n{text}");
+        }
+        assert!(!text.contains("_ZN3foo"), "{text}");
+        assert!(!text.contains(&format!("{printed}(")), "{text}");
+        // In a thread that has spelled no name, from the log alone.
+        let (replayed, replayed_answers) = std::thread::scope(|threads| {
+            let replay = || -> Result<_> {
+                let decode = |bytes: &[u8]| {
+                    CalleeLog::decode_for_profile(bytes, ENTRY, selected.id, "x86_64", "elf")
+                };
+                Ok((run(&decode(&bytes)?), ask(&decode(&asked)?)))
+            };
+            threads.spawn(replay).join().unwrap()
+        })?;
+        assert_eq!(replayed.0, text);
+        assert_eq!(replayed.1, document);
+        assert_eq!(replayed_answers, answers);
+        // The name with two printed forms is asked about by both in the
+        // one run, and its log answers both: `name` by the printed text,
+        // `function_start` by its identifier.
+        let identifier = c_identifier(&printed);
+        assert_ne!(identifier, printed);
+        for bytes in [&bytes, &asked] {
+            let log = CalleeLog::decode(bytes, ENTRY)?;
+            for shown in [&printed, &identifier] {
+                assert_eq!(
+                    log.itanium_name(TableName::Function(SCOPED), shown),
+                    Some(spelled.clone()),
+                    "{shown}"
+                );
+            }
+        }
+        // The other names have one printed form.
+        for address in [COLD, CONSTPROP, VERSIONED] {
+            let printed = table.name(address).unwrap();
+            assert_eq!(c_identifier(&printed), printed);
+        }
+        Ok(())
+    }
+
+    /// Bit 96's answers follow the caller widths, which are then written
+    /// even when empty; logs without them keep their bytes.
+    #[test]
+    fn forwarded_pointers_are_a_record_after_the_caller_widths() -> Result<()> {
+        use crate::decompile::calls::CallerStructs;
+        const ENTRY: u64 = 0x4000;
+        const OTHER: u64 = 0x4040;
+        struct Source;
+        fn structs() -> CallerStructs {
+            let mut answer = CallerStructs::default();
+            answer.0[1] = Some((7, 1));
+            answer
+        }
+        fn forwarded(address: u64) -> CallerStructs {
+            let mut answer = CallerStructs::default();
+            match address {
+                ENTRY => answer.0[0] = Some((300, 0)),
+                OTHER => {
+                    answer.0[2] = Some((5, 2));
+                    answer.0[5] = Some((70_000, 1));
+                }
+                _ => {}
+            }
+            answer
+        }
+        impl CalleeSource for Source {
+            fn caller_structs(&self, address: u64) -> CallerStructs {
+                if address == ENTRY {
+                    structs()
+                } else {
+                    CallerStructs::default()
+                }
+            }
+            fn forwarded_pointers(&self, address: u64) -> CallerStructs {
+                forwarded(address)
+            }
+        }
+        let old = profile::before_forwarded_pointers();
+        let now = profile::current();
+        // The earlier profile's log: structures only.
+        let previous = Recording::for_profile(&Source, old);
+        assert_eq!(previous.caller_structs(ENTRY), structs());
+        let prefix = previous.into_log().encode(ENTRY)?;
+        let replay = CalleeLog::decode(&prefix, ENTRY)?;
+        assert!(replay.forwarded_pointers(ENTRY).is_empty());
+        assert_eq!(replay.caller_structs(ENTRY), structs());
+        assert_eq!(replay.encode(ENTRY)?, prefix);
+        assert_eq!(
+            CalleeLog::decode_for_profile(&prefix, ENTRY, old.id, "x86_64", "elf")?,
+            replay
+        );
+        // The same answers and the forwarded types: an empty caller-width
+        // section, then the new one.
+        let recording = Recording::for_profile(&Source, now);
+        assert_eq!(recording.caller_structs(ENTRY), structs());
+        assert!(recording.forwarded_pointers(ENTRY + 8).is_empty());
+        assert_eq!(recording.forwarded_pointers(ENTRY), forwarded(ENTRY));
+        assert_eq!(recording.forwarded_pointers(OTHER), forwarded(OTHER));
+        let bytes = recording.into_log().encode(ENTRY)?;
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        let tail = &bytes[prefix.len()..];
+        assert_eq!(tail[0], 0, "empty caller widths");
+        assert_eq!(tail[1], 2, "two forwarded answers");
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.caller_structs(ENTRY), structs());
+        assert_eq!(replay.caller_widths(ENTRY), 0);
+        assert_eq!(replay.forwarded_pointers(ENTRY), forwarded(ENTRY));
+        assert_eq!(replay.forwarded_pointers(OTHER), forwarded(OTHER));
+        assert!(replay.forwarded_pointers(ENTRY + 8).is_empty());
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        assert_eq!(
+            CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf")?,
+            replay
+        );
+        // Only the forwarded-pointer profile on an ELF x86-64 graph reads it.
+        for (id, arch, format) in [
+            (old.id, "x86_64", "elf"),
+            (now.id, "x86_64", "pe"),
+            (now.id, "x86_64", "macho"),
+            (now.id, "aarch64", "elf"),
+            (now.id, "arm", "elf"),
+        ] {
+            assert!(
+                CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err(),
+                "{arch} {format}"
+            );
+        }
+        // Forwarded types alone: every earlier section is written empty.
+        struct Alone;
+        impl CalleeSource for Alone {
+            fn forwarded_pointers(&self, address: u64) -> CallerStructs {
+                forwarded(address)
+            }
+        }
+        let recording = Recording::for_profile(&Alone, now);
+        assert_eq!(recording.forwarded_pointers(OTHER), forwarded(OTHER));
+        let alone = recording.into_log().encode(ENTRY)?;
+        let replay = CalleeLog::decode(&alone, ENTRY)?;
+        assert_eq!(replay.forwarded_pointers(OTHER), forwarded(OTHER));
+        assert!(replay.caller_structs(ENTRY).is_empty());
+        assert_eq!(replay.encode(ENTRY)?, alone);
+        // A cut log, an empty or out-of-range mask, a parameter past the
+        // sixth and an empty section all fail.
+        for end in prefix.len() + 1..bytes.len() {
+            assert!(CalleeLog::decode(&bytes[..end], ENTRY).is_err(), "{end}");
+        }
+        let section = prefix.len() + 1;
+        let bad_tails: [Vec<u8>; 4] = [
+            vec![0],
+            vec![1, 0, 0],
+            vec![1, 0, 0x40, 1, 0],
+            vec![1, 0, 1, 1, 6],
+        ];
+        for tail in &bad_tails {
+            let mut bad = bytes[..section].to_vec();
+            bad.extend(tail);
+            assert!(CalleeLog::decode(&bad, ENTRY).is_err(), "{tail:x?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn string_slots_are_an_independent_canonical_record_after_widths() -> Result<()> {
+        use crate::decompile::callees::source_digest_for_profile;
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn string_slots(&self, address: u64) -> u8 {
+                if address == ENTRY { 0x21 } else { 0 }
+            }
+            fn call_widths(&self, _: u64) -> u16 {
+                0x000c
+            }
+        }
+        let old = profile::before_string_slots();
+        let now = profile::current();
+        assert_ne!(
+            source_digest_for_profile(now.id),
+            source_digest_for_profile(old.id)
+        );
+        let previous = Recording::for_profile(&Source, old);
+        assert_eq!(previous.call_widths(ENTRY), 12);
+        let prefix = previous.into_log().encode(ENTRY)?;
+        let replay = CalleeLog::decode(&prefix, ENTRY)?;
+        assert_eq!(replay.string_slots(ENTRY), 0);
+        assert_eq!(replay.encode(ENTRY)?, prefix);
+        let recording = Recording::for_profile(&Source, now);
+        assert_eq!(recording.string_slots(ENTRY + 1), 0);
+        assert_eq!(recording.call_widths(ENTRY), 12);
+        assert_eq!(recording.string_slots(ENTRY), 0x21);
+        let bytes = recording.into_log().encode(ENTRY)?;
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        assert_eq!(&bytes[prefix.len()..], [1, 0, 0x21]);
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.call_pointers(ENTRY), 0);
+        assert_eq!(replay.call_widths(ENTRY), 12);
+        assert_eq!(replay.string_slots(ENTRY), 0x21);
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        let decoded = CalleeLog::decode_for_profile(&bytes, ENTRY, now.id, "x86_64", "elf")?;
+        assert_eq!(decoded, replay);
+        for (id, arch, format) in [
+            (old.id, "x86_64", "elf"),
+            (now.id, "x86_64", "pe"),
+            (now.id, "x86_64", "macho"),
+            (now.id, "arm", "elf"),
+            (now.id, "aarch64", "elf"),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_err());
+            assert!(CalleeLog::decode_for_profile(&prefix, ENTRY, id, arch, format).is_ok());
+        }
+        for tail in [
+            &[0][..],
+            &[1, 0, 0],
+            &[1, 0, 64],
+            &[1, 0, 0x80],
+            &[1, 0],
+            &[2, 0, 1, 0, 2],
+        ] {
+            let mut bad = prefix.clone();
+            bad.extend(tail);
+            assert!(CalleeLog::decode(&bad, ENTRY).is_err(), "{tail:x?}");
+        }
         Ok(())
     }
 
@@ -5657,21 +9303,28 @@ mod callee_log_tests {
             assert_eq!(replay.call_pointers(0x4030), mask);
             assert_eq!(replay.call_widths(0x4030), 0x0c01);
             assert_eq!(replay.call_widths(0x4031), 0);
-            // Empty section, empty mask, a seventh position, truncation.
+            // Empty section, empty mask, seventh and ninth positions, truncation.
             let start = bytes.len() - 4;
-            for bad in [&[0][..], &[1, 0, 0], &[1, 0, 0x80, 0x20], &[1, 0, 0x81]] {
+            for bad in [
+                &[0][..],
+                &[1, 0, 0],
+                &[1, 0, 0x80, 0x20],
+                &[1, 0, 0x80, 0x80, 4],
+                &[1, 0, 0x81],
+            ] {
                 let mut bytes = bytes[..start].to_vec();
                 bytes.extend_from_slice(bad);
                 assert!(CalleeLog::decode(&bytes, 0x4030).is_err(), "{bad:x?}");
             }
         }
-        // Empty section, empty mask, seventh place, byte without pointer,
+        // Empty section, empty mask, seventh place, bytes of no pointer or of another one,
         // overflow, and truncation.
         let start = prior.len();
         for bad in [
             &[0][..],
             &[1, 0, 0],
             &[1, 0, 0x40],
+            &[1, 0, 0x80, 2],
             &[1, 0, 0x82, 2],
             &[1, 0, 0x81, 0x80, 4],
             &[1, 0, 0x83],
@@ -5679,6 +9332,59 @@ mod callee_log_tests {
             prior.truncate(start);
             prior.extend_from_slice(bad);
             assert!(CalleeLog::decode(&prior, 0x4030).is_err());
+        }
+        use crate::decompile::profile::{
+            AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET as A64,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET as A32,
+        };
+        for (bit, arch, address, mask, widths) in [
+            (A32, "arm", 0x4031, 0x0808, 0x80),
+            (A64, "aarch64", 0x4030, 0x8080, 0x8000),
+        ] {
+            struct Masks(u16, u16);
+            impl CalleeSource for Masks {
+                fn call_pointers(&self, _: u64) -> u16 {
+                    self.0
+                }
+                fn call_widths(&self, _: u64) -> u16 {
+                    self.1
+                }
+            }
+            let source = Masks(mask, widths);
+            let recording = Recording::new(&source);
+            recording.call_pointers(address);
+            recording.call_widths(address);
+            let log = recording.into_log();
+            let bytes = log.encode(0x4030)?;
+            let replay = CalleeLog::decode_for_profile(&bytes, 0x4030, bit, arch, "elf")?;
+            assert_eq!(replay, log);
+            assert_eq!(replay.call_pointers(address), mask);
+            assert_eq!(replay.call_widths(address), widths);
+            assert_eq!(replay.encode(0x4030)?, bytes);
+        }
+        // Position four fits ARM32. Five does not. Only a matching A64
+        // profile on a supported image admits position eight.
+        for (tail, arm32, x64, a64) in [
+            (&[1, 0, 0x08][..], true, true, true),
+            (&[1, 0, 0x10], false, true, true),
+            (&[1, 0, 0x80, 1], false, false, true),
+            (&[0, 1, 0, 0x40], true, true, true),
+            (&[0, 1, 0, 0x80, 2], false, true, true),
+            (&[0, 1, 0, 0x80, 0x80, 1], false, false, true),
+            (&[0, 1, 0, 0x80, 0x80, 4], false, false, false),
+        ] {
+            prior.truncate(start);
+            prior.extend_from_slice(tail);
+            let valid = |profile, arch, format| {
+                CalleeLog::decode_for_profile(&prior, 0x4030, profile, arch, format).is_ok()
+            };
+            assert_eq!(valid(A32, "arm", "elf"), arm32);
+            assert_eq!(valid(0, "x86_64", "elf"), x64);
+            assert_eq!(valid(A64, "x86_64", "elf"), x64);
+            assert_eq!(valid(0, "aarch64", "elf"), x64);
+            assert_eq!(valid(A64, "aarch64", "pe"), x64);
+            assert_eq!(valid(A64, "aarch64", "elf"), a64);
+            assert_eq!(valid(A64, "aarch64", "macho"), a64);
         }
         Ok(())
     }
@@ -5740,6 +9446,188 @@ mod callee_log_tests {
         Ok(())
     }
 
+    #[test]
+    fn arm32_output_layout_needs_both_answers_and_the_selected_elf_profile() -> Result<()> {
+        use crate::decompile::callees::{arm32_output_profile, source_digest_for_profile};
+        struct Source(bool, bool);
+        impl CalleeSource for Source {
+            fn arm32_vfp_arguments(&self) -> bool {
+                self.0
+            }
+            fn arm32_output_layout(&self) -> bool {
+                self.1
+            }
+        }
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x8000, 0x8000);
+        graph.format = "elf".into();
+        graph.architecture = "arm".into();
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        let old = profile::for_graph(profile::before_arm32_call_arguments(), &graph);
+        // Bit 95 asks a question of its own and is checked on its own.
+        let now = profile::for_graph(profile::before_arm32_caller_widths(), &graph);
+        graph.architecture = "aarch64".into();
+        graph.arm_mode = None;
+        let a64 = profile::for_graph(profile::current(), &graph);
+        assert!(arm32_output_profile(now));
+        assert!(!arm32_output_profile(old));
+        assert!(!arm32_output_profile(a64));
+        let mut expected = source_digest_for_profile(old.id).to_owned();
+        for suffix in [
+            "\0call-pointers/v1",
+            "\0call-widths/v1",
+            "\0arm-call-arguments/v1",
+            "\0arm32-output-layout/v1",
+        ] {
+            let mut hash = Sha256::new();
+            hash.update(expected.as_bytes());
+            hash.update(suffix.as_bytes());
+            expected = format!("sha256:{:x}", hash.finalize());
+        }
+        assert_eq!(source_digest_for_profile(now.id), expected);
+
+        let yes = Source(true, true);
+        let early = Recording::for_profile(&yes, now);
+        assert!(!early.arm32_output_layout());
+        let empty = early.into_log().encode(0)?;
+        assert_eq!(empty, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            !CalleeLog::decode_for_profile(&empty, 0, now.id, "arm", "elf")?.arm32_output_layout()
+        );
+        let record = |p, source: &Source| {
+            let rec = Recording::for_profile(source, p);
+            assert_eq!(rec.arm32_vfp_arguments(), source.0);
+            let can = rec.arm32_output_layout();
+            let log = rec.into_log();
+            assert_eq!(log.arm32_output_layout(), can);
+            log
+        };
+        let missing = record(now, &Source(false, true));
+        assert_eq!(missing.encode(0)?, empty);
+        let earlier = record(old, &yes).encode(0)?;
+        assert_eq!(earlier.last(), Some(&1));
+        assert_eq!(record(now, &Source(true, false)).encode(0)?, earlier);
+        assert_eq!(record(a64, &yes).encode(0)?, earlier);
+        for id in [old.id, now.id, a64.id] {
+            let log = CalleeLog::decode_for_profile(&earlier, 0, id, "arm", "elf")?;
+            assert!(log.arm32_vfp_arguments());
+            assert!(!log.arm32_output_layout());
+            assert_eq!(log.encode(0)?, earlier);
+        }
+        let saved = record(now, &yes);
+        let bytes = saved.encode(0)?;
+        assert_eq!(bytes.last(), Some(&3));
+        assert_eq!(bytes[..bytes.len() - 1], earlier[..earlier.len() - 1]);
+        let replay = CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "elf")?;
+        assert!(replay.arm32_vfp_arguments() && replay.arm32_output_layout());
+        assert_eq!(saved, replay);
+        assert_eq!(bytes, replay.encode(0)?);
+        assert!(CalleeLog::decode(&bytes, 0).is_err());
+        for (id, arch, format) in [
+            (old.id, "arm", "elf"),
+            (a64.id, "aarch64", "elf"),
+            (now.id, "arm", "raw_firmware"),
+            (now.id, "aarch64", "elf"),
+            (now.id, "arm", "macho"),
+            (profile::ARM32_CALL_ARGUMENTS_PROFILE_OFFSET, "arm", "elf"),
+            (
+                now.id | profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+                "arm",
+                "elf",
+            ),
+        ] {
+            assert!(CalleeLog::decode_for_profile(&bytes, 0, id, arch, format).is_err());
+        }
+        let mut invalid = bytes;
+        for flag in 2..=u8::MAX {
+            *invalid.last_mut().unwrap() = flag;
+            assert!(CalleeLog::decode_for_profile(&invalid, 0, old.id, "arm", "elf").is_err());
+            assert_eq!(
+                CalleeLog::decode_for_profile(&invalid, 0, now.id, "arm", "elf").is_ok(),
+                matches!(flag, 3..=5 | 7 | 9 | 11 | 13 | 15)
+            );
+        }
+        Ok(())
+    }
+
+    /// The answer that a Vita module names its globals is recorded with the
+    /// layout answer's flag byte, and only where that answer can be.
+    #[test]
+    fn the_answer_that_an_image_names_globals_replays() -> Result<()> {
+        struct Source(bool, bool);
+        impl CalleeSource for Source {
+            fn arm32_vfp_arguments(&self) -> bool {
+                self.0
+            }
+            fn arm32_output_layout(&self) -> bool {
+                self.1
+            }
+            fn names_globals(&self) -> bool {
+                true
+            }
+            fn data_name(&self, address: u64) -> Option<String> {
+                (address == 0x8100_0000).then(|| "imported".to_owned())
+            }
+            fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+                let offset = address as i64 - 0x9000_0000;
+                (offset.abs() < 16).then(|| ("Lib_0x1".to_owned(), offset))
+            }
+            fn assumes_vfp_arguments(&self) -> bool {
+                true
+            }
+        }
+        let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x8000, 0x8000);
+        graph.format = "elf".into();
+        graph.architecture = "arm".into();
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        let old = profile::for_graph(profile::before_arm32_call_arguments(), &graph);
+        let now = profile::for_graph(profile::before_arm32_caller_widths(), &graph);
+        for (vfp, layout, flag) in [(false, false, 4), (true, false, 5), (true, true, 7)] {
+            let source = Source(vfp, layout);
+            let recording = Recording::for_profile(&source, now);
+            assert_eq!(recording.arm32_vfp_arguments(), vfp);
+            assert_eq!(recording.arm32_output_layout(), layout);
+            assert!(recording.names_globals());
+            assert!(recording.data_name(0x8100_0000).is_some());
+            let log = recording.into_log();
+            let bytes = log.encode(0)?;
+            assert_eq!(bytes.last(), Some(&flag));
+            let replay = CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "elf")?;
+            assert!(replay.names_globals());
+            assert_eq!(replay.data_name(0x8100_0000).as_deref(), Some("imported"));
+            assert_eq!(replay, log);
+            assert!(CalleeLog::decode_for_profile(&bytes, 0, old.id, "arm", "elf").is_err());
+        }
+        // An address of an imported variable and the assumed convention.
+        for (vfp, layout, flag) in [(true, false, 13), (true, true, 15)] {
+            let source = Source(vfp, layout);
+            let recording = Recording::for_profile(&source, now);
+            assert!(recording.arm32_vfp_arguments());
+            assert_eq!(recording.arm32_output_layout(), layout);
+            for (address, offset) in [(0x9000_0008, 8), (0x8fff_fffc, -4), (0x9000_0000, 0)] {
+                let place = Some(("Lib_0x1".to_owned(), offset));
+                assert_eq!(recording.imported_place(address), place);
+            }
+            assert_eq!(recording.imported_place(0x8100_0000), None);
+            assert!(recording.assumes_vfp_arguments());
+            let log = recording.into_log();
+            let bytes = log.encode(0)?;
+            assert_eq!(bytes.last(), Some(&flag));
+            let replay = CalleeLog::decode_for_profile(&bytes, 0, now.id, "arm", "elf")?;
+            assert_eq!(replay, log);
+            assert!(replay.assumes_vfp_arguments());
+            let place = Some(("Lib_0x1".to_owned(), -4));
+            assert_eq!(replay.imported_place(0x8fff_fffc), place);
+            assert_eq!(replay.data_name(0x8fff_fffc), None);
+            assert!(CalleeLog::decode_for_profile(&bytes, 0, old.id, "arm", "elf").is_err());
+        }
+        let source = Source(true, true);
+        let recording = Recording::for_profile(&source, old);
+        assert!(recording.arm32_vfp_arguments());
+        assert!(!recording.names_globals() && !recording.assumes_vfp_arguments());
+        assert_eq!(recording.imported_place(0x9000_0000), None);
+        Ok(())
+    }
+
     /// The same-answers layer's answers (`void` results, strings, data
     /// names, handed-on unread results and the ARM32 VFP flag) replay from
     /// the log, in one section after the floats-and-saves answers, which
@@ -5776,6 +9664,10 @@ mod callee_log_tests {
                         reached_calls: Default::default(),
                         vector: None,
                         handed_on: vec![0x7200],
+                        entered_above: false,
+                        entered_from: None,
+                        past_switch: false,
+                        jumps_in_own_row: false,
                     })
                 })
             }
@@ -5898,6 +9790,67 @@ mod callee_log_tests {
         Ok(())
     }
 
+    /// What says that a callee returns nothing, its name or its code, is
+    /// recorded beside what the same-answers layer asks, and answers only the
+    /// question it was given to.
+    #[test]
+    fn callees_without_a_result_replay_by_the_question_that_was_asked() -> Result<()> {
+        struct Tables;
+        impl CalleeSource for Tables {
+            fn declared_void(&self, callee: &Callee<'_>) -> bool {
+                matches!(callee, Callee::Address(0x4100) | Callee::Slot(0x8000))
+            }
+
+            fn no_result(&self, address: u64) -> Option<NoResult> {
+                match address {
+                    0x4100 | 0x4200 => Some(NoResult::Leftover),
+                    0x4400 => Some(NoResult::Kept),
+                    _ => None,
+                }
+            }
+        }
+        let (named, by_slot) = (Callee::Address(0x4100), Callee::Slot(0x8000));
+        for profile in [profile::current(), profile::before_same_callee_answers()] {
+            let recording = Recording::for_profile(&Tables, profile);
+            assert!(!recording.declared_void(&Callee::Address(0x8000)));
+            assert_eq!(recording.no_result(0x4300), None);
+            // A question with no for an answer leaves no record.
+            assert_eq!(
+                recording.into_log(),
+                Recording::for_profile(&Tables, profile).into_log()
+            );
+        }
+        let recording = Recording::for_profile(&Tables, profile::current());
+        assert!(recording.declared_void(&named) && recording.declared_void(&by_slot));
+        assert_eq!(recording.no_result(0x4200), Some(NoResult::Leftover));
+        assert_eq!(recording.no_result(0x4400), Some(NoResult::Kept));
+        let log = recording.into_log();
+        let bytes = log.encode(0)?;
+        let replay = CalleeLog::decode(&bytes, 0)?;
+        assert_eq!(replay, log);
+        assert!(replay.declared_void(&named) && replay.declared_void(&by_slot));
+        assert_eq!(replay.no_result(0x4200), Some(NoResult::Leftover));
+        assert_eq!(replay.no_result(0x4400), Some(NoResult::Kept));
+        // Neither answers for the other, nor for `returns_void`.
+        assert_eq!(replay.no_result(0x4100), None);
+        assert!(!replay.declared_void(&Callee::Address(0x4200)));
+        assert!(!replay.declared_void(&Callee::Address(0x8000)));
+        assert!(!replay.returns_void(&named) && !replay.returns_void(&by_slot));
+        // The kind set, then no string, data name or handed-on result, and no
+        // VFP flag: a bit that no question has is refused.
+        let recording = Recording::for_profile(&Tables, profile::current());
+        assert!(recording.no_result(0x4200).is_some());
+        let mut invalid = recording.into_log().encode(0)?;
+        let at = invalid.len() - 5;
+        assert_eq!(invalid[at], 16);
+        // Nor has one callee both answers of one question.
+        for kinds in [64, 48] {
+            invalid[at] = kinds;
+            assert!(CalleeLog::decode(&invalid, 0).is_err());
+        }
+        Ok(())
+    }
+
     /// The part of an unread-result answer that semantic bit 91 reads is
     /// recorded with the answer and replayed with it.
     #[test]
@@ -5908,6 +9861,22 @@ mod callee_log_tests {
         struct Index;
         impl Index {
             fn answer(address: u64) -> Option<Arc<UnreadResult>> {
+                if address == 0x7200 || address == 0x7400 {
+                    // A jump into a caller above, and no call reached; at
+                    // the second address a switch behind the call too.
+                    return Some(Arc::new(UnreadResult {
+                        calls: vec![0x7100],
+                        jumps: Vec::new(),
+                        float_handed_on: false,
+                        reached_calls: ReachedCalls::default(),
+                        vector: None,
+                        handed_on: vec![0x7300],
+                        entered_above: true,
+                        entered_from: None,
+                        past_switch: address == 0x7400,
+                        jumps_in_own_row: true,
+                    }));
+                }
                 (address == 0x7000).then(|| {
                     Arc::new(UnreadResult {
                         calls: vec![0x7100],
@@ -5918,9 +9887,14 @@ mod callee_log_tests {
                             float_read: true,
                             float_callees: Vec::new(),
                             second: true,
+                            named_only: false,
                         },
                         vector: None,
                         handed_on: Vec::new(),
+                        entered_above: false,
+                        entered_from: None,
+                        past_switch: false,
+                        jumps_in_own_row: false,
                     })
                 })
             }
@@ -5967,6 +9941,18 @@ mod callee_log_tests {
         // answered as ever and leaves the fuller answer in the log.
         let stripped = recording.unread_result(0x7000).expect("unread");
         assert!(stripped.reached_calls.is_empty());
+        let entered = recording
+            .unread_result_handed_on_viewed(0x7200, view)
+            .expect("unread");
+        assert!(entered.entered_above && entered.jumps_in_own_row);
+        let stripped = recording.unread_result_handed_on(0x7200).expect("unread");
+        assert!(!stripped.entered_above && !stripped.jumps_in_own_row);
+        let switched = recording
+            .unread_result_handed_on_viewed(0x7400, view)
+            .expect("unread");
+        assert!(switched.past_switch);
+        // Before the bit such a result counted as read.
+        assert!(recording.unread_result_handed_on(0x7400).is_none());
         let log = recording.into_log();
         let replay = CalleeLog::decode(&log.encode(0x4030)?, 0x4030)?;
         assert_eq!(replay, log);
@@ -5980,6 +9966,14 @@ mod callee_log_tests {
         assert_eq!(
             replay.unread_result_handed_on_viewed(0x7000, view),
             Some(handed_on)
+        );
+        assert_eq!(
+            replay.unread_result_handed_on_viewed(0x7200, view),
+            Some(entered)
+        );
+        assert_eq!(
+            replay.unread_result_handed_on_viewed(0x7400, view),
+            Some(switched)
         );
         assert!(replay.unread_result_viewed(0x7100, view).is_none());
         // A profile before the bit asks the plain question and records the
@@ -6017,9 +10011,14 @@ mod callee_log_tests {
                             float_read: true,
                             float_callees: Vec::new(),
                             second: true,
+                            named_only: false,
                         },
                         vector: None,
                         handed_on: Vec::new(),
+                        entered_above: false,
+                        entered_from: None,
+                        past_switch: false,
+                        jumps_in_own_row: false,
                     })
                 })
             }
@@ -6350,6 +10349,651 @@ mod callee_log_tests {
         assert!(!replay.called_start(0x1200, ArmMode::Arm));
         assert!(replay.discovered_arm32_tail_entry(0x1200, ArmMode::Arm));
         assert!(!replay.discovered_arm32_tail_entry(0x1200, ArmMode::Thumb));
+        Ok(())
+    }
+
+    /// The answers of bit 60 about the registers a function reads beside its
+    /// arguments replay, and stand last in the log where no later section has
+    /// any; a damaged section is refused.
+    #[test]
+    fn answers_for_registers_read_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::decompile::entry_registers::SideRegisters;
+        use crate::decompile::left_registers::Left;
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn side_registers(&self, address: u64, _: CallConvention) -> Option<SideRegisters> {
+                let found = |read, dumped, variadic, some, all| {
+                    Some(SideRegisters {
+                        read,
+                        dumped,
+                        variadic,
+                        swift: false,
+                        left: Left { some, all },
+                    })
+                };
+                match address {
+                    0x1000 => found(0, false, true, 0, 0),
+                    0x1200 => found(5, false, false, 0x400, 1 << 31),
+                    0x1300 => found(1 << 20, true, false, 0, 0),
+                    _ => None,
+                }
+            }
+        }
+        let convention = CallConvention::Aapcs64;
+        let recording = Recording::new(&Answers);
+        for address in [0x1300, 0x1200, 0x1000, 0x1200, 0x1400] {
+            assert_eq!(
+                recording.side_registers(address, convention),
+                Answers.side_registers(address, convention)
+            );
+        }
+        let bytes = recording.into_log().encode(0x1000)?;
+        // The entry itself, the callee 0x200 above it, which leaves two
+        // registers as well, and 0x100 above that, behind an empty section for
+        // X8.
+        let section = [
+            0, 3, 0, 0x80, 0x80, 0x80, 0x80, 0x20, 0x80, 0x08, 0x85, 0x80, 0x80, 0x80, 0x40, 0x80,
+            0x08, 0x80, 0x80, 0x80, 0x80, 0x08, 0x80, 0x04, 0x80, 0x80, 0xc0, 0x80, 0x10,
+        ];
+        assert!(bytes.ends_with(&section), "{bytes:?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        for address in [0x1000, 0x1200, 0x1300, 0x1400] {
+            assert_eq!(
+                replay.side_registers(address, convention),
+                Answers.side_registers(address, convention)
+            );
+        }
+        let start = bytes.len() - section.len();
+        for cut in 1..section.len() {
+            assert!(CalleeLog::decode(&bytes[..start + cut], 0x1000).is_err());
+        }
+        // No answer is none, and neither a flag that does not exist nor
+        // registers left that are none, or too many, are taken.
+        for code in [
+            &[0][..],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 2],
+            &[0x80, 0x80, 0x80, 0x80, 0x40, 0, 0],
+            &[
+                0x80, 0x80, 0x80, 0x80, 0x40, 0, 0x80, 0x80, 0x80, 0x80, 0x10,
+            ],
+        ] {
+            let mut damaged = bytes[..bytes.len() - 5].to_vec();
+            damaged.extend_from_slice(code);
+            assert!(CalleeLog::decode(&damaged, 0x1000).is_err(), "{code:x?}");
+        }
+        // A log a run without such answers wrote keeps its encoding.
+        let recording = Recording::new(&Answers);
+        assert!(recording.side_registers(0x1400, convention).is_none());
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// A function can be asked about X8 and about the other registers: the
+    /// two sections stand one behind the other, each with its own answers.
+    #[test]
+    fn answers_for_x8_and_for_the_registers_read_stand_side_by_side() -> Result<()> {
+        use crate::decompile::entry_registers::SideRegisters;
+        use crate::decompile::result_addresses::{Answer, ResultAddress};
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn result_address(&self, address: u64, _: bool) -> Option<Answer> {
+                (address == 0x1200).then_some(Answer {
+                    address: ResultAddress::Read,
+                    by_stub: false,
+                    result_read: false,
+                    swift: false,
+                })
+            }
+
+            fn side_registers(&self, address: u64, _: CallConvention) -> Option<SideRegisters> {
+                (address == 0x1300).then_some(SideRegisters {
+                    read: 5,
+                    swift: true,
+                    ..SideRegisters::default()
+                })
+            }
+        }
+        let convention = CallConvention::Aapcs64;
+        let recording = Recording::new(&Answers);
+        for address in [0x1200, 0x1300] {
+            recording.result_address(address, false);
+            recording.side_registers(address, convention);
+        }
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        // One answer each: 0x200 above the entry, and 0x300 above it.
+        let sections = [
+            1, 0x80, 0x08, 1, 1, 0x80, 0x0c, 0x85, 0x80, 0x80, 0x80, 0x80, 1,
+        ];
+        assert!(bytes.ends_with(&sections), "{bytes:x?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        for address in [0x1200, 0x1300] {
+            assert_eq!(
+                replay.result_address(address, false),
+                Answers.result_address(address, false)
+            );
+            assert_eq!(
+                replay.side_registers(address, convention),
+                Answers.side_registers(address, convention)
+            );
+        }
+        // Nothing follows an empty last section.
+        let mut empty = bytes[..bytes.len() - 9].to_vec();
+        empty.push(0);
+        assert!(CalleeLog::decode(&empty, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// So can one about the registers it reads and about its second result
+    /// register: these two sections are neighbours as well, and the first is
+    /// written empty where only the second has answers.
+    #[test]
+    fn answers_for_the_registers_read_stand_before_the_second_registers() -> Result<()> {
+        use crate::arm32::ArmMode;
+        use crate::decompile::entry_registers::SideRegisters;
+        use crate::decompile::second_registers::{AfterCall, SecondRegister};
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn side_registers(&self, address: u64, _: CallConvention) -> Option<SideRegisters> {
+                (address == 0x1300).then_some(SideRegisters {
+                    read: 5,
+                    swift: true,
+                    ..SideRegisters::default()
+                })
+            }
+
+            fn second_register(
+                &self,
+                address: u64,
+                _: ArmMode,
+                _: CallConvention,
+            ) -> Option<SecondRegister> {
+                (address == 0x1200).then_some(SecondRegister {
+                    after: AfterCall::Unsettled,
+                    unread: false,
+                    first_read: false,
+                    first_after: AfterCall::Unsettled,
+                })
+            }
+        }
+        let aapcs = CallConvention::Aapcs32;
+        for (both, tail) in [
+            // No answer for X8, none for the registers read; then a callee
+            // 0x200 above the entry.
+            (false, &[0, 0, 1, 0x80, 0x08, 6][..]),
+            // The callee 0x300 above the entry in front of it.
+            (
+                true,
+                &[
+                    0, 1, 0x80, 0x0c, 0x85, 0x80, 0x80, 0x80, 0x80, 1, 1, 0x80, 0x08, 6,
+                ],
+            ),
+        ] {
+            let recording = Recording::new(&Answers);
+            if both {
+                assert!(recording.side_registers(0x1300, aapcs).is_some());
+            }
+            assert!(
+                recording
+                    .second_register(0x1200, ArmMode::Arm, aapcs)
+                    .is_some()
+            );
+            let log = recording.into_log();
+            let bytes = log.encode(0x1000)?;
+            assert!(bytes.ends_with(tail), "{bytes:x?}");
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay, log);
+            assert_eq!(
+                replay.side_registers(0x1300, aapcs),
+                Answers.side_registers(0x1300, aapcs).filter(|_| both)
+            );
+            assert_eq!(
+                replay.second_register(0x1200, ArmMode::Arm, aapcs),
+                Answers.second_register(0x1200, ArmMode::Arm, aapcs)
+            );
+        }
+        Ok(())
+    }
+
+    /// The answers of bit 60 about X8 replay, and stand last in the log where
+    /// no other register is asked about; a damaged section is refused.
+    #[test]
+    fn answers_for_x8_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::decompile::result_addresses::{Answer, ResultAddress};
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn result_address(&self, address: u64, own: bool) -> Option<Answer> {
+                Some(Answer {
+                    address: match address {
+                        0x1000 => ResultAddress::Stores,
+                        0x1200 => ResultAddress::Read,
+                        0x1300 => ResultAddress::Unsettled,
+                        _ => return None,
+                    },
+                    by_stub: address == 0x1200,
+                    result_read: own,
+                    swift: address == 0x1300,
+                })
+            }
+        }
+        let recording = Recording::new(&Answers);
+        assert!(recording.result_address(0x1400, false).is_none());
+        assert!(recording.result_address(0x1300, false).is_some());
+        assert!(recording.result_address(0x1200, false).is_some());
+        // The function calls itself, in front of the question about its own
+        // code and behind it.
+        for own in [false, true, false] {
+            assert!(recording.result_address(0x1000, own).is_some());
+        }
+        let bytes = recording.into_log().encode(0x1000)?;
+        // The entry itself, the callee 0x200 above it, and 0x100 above that.
+        let section = [3, 0, 4 | 16, 0x80, 0x08, 1 | 8, 0x80, 0x04, 3 | 32];
+        assert!(bytes.ends_with(&section), "{bytes:?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        for (address, own) in [
+            (0x1000, false),
+            (0x1000, true),
+            (0x1200, false),
+            (0x1300, false),
+            (0x1400, false),
+        ] {
+            assert_eq!(
+                replay.result_address(address, own),
+                Answers.result_address(address, own)
+            );
+        }
+        let start = bytes.len() - section.len();
+        for cut in 1..section.len() {
+            assert!(CalleeLog::decode(&bytes[..start + cut], 0x1000).is_err());
+        }
+        let mut empty = bytes[..start].to_vec();
+        empty.push(0);
+        assert!(CalleeLog::decode(&empty, 0x1000).is_err());
+        for unknown in [0, 5, 7, 8, 32, 64 | 1, 0x80 | 1] {
+            let mut code = bytes.clone();
+            *code.last_mut().expect("a code") = unknown;
+            assert!(CalleeLog::decode(&code, 0x1000).is_err(), "{unknown}");
+        }
+        // A log a run without such answers wrote keeps its encoding.
+        let recording = Recording::new(&Answers);
+        assert!(recording.result_address(0x1400, false).is_none());
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// The answers of bit 60 about a second result register replay; every
+    /// byte count is part of the record.
+    #[test]
+    fn second_register_answers_are_the_last_records_of_a_log() -> Result<()> {
+        use crate::arm32::ArmMode;
+        use crate::decompile::second_registers::{AfterCall, SecondRegister};
+        use crate::ir::CallConvention;
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn second_register(
+                &self,
+                address: u64,
+                mode: ArmMode,
+                _convention: CallConvention,
+            ) -> Option<SecondRegister> {
+                let (after, unread) = match mode {
+                    ArmMode::Arm => (AfterCall::Unsettled, false),
+                    ArmMode::Thumb => (AfterCall::Kept, true),
+                };
+                (address == 0x1200).then_some(SecondRegister {
+                    after,
+                    unread,
+                    first_read: unread,
+                    first_after: after,
+                })
+            }
+        }
+        let aapcs = CallConvention::Aapcs32;
+        let ask = |log: &dyn CalleeSource, address, mode| log.second_register(address, mode, aapcs);
+        for asked in [
+            &[ArmMode::Arm][..],
+            &[ArmMode::Thumb],
+            &[ArmMode::Thumb, ArmMode::Arm],
+        ] {
+            let recording = Recording::new(&Answers);
+            assert!(ask(&recording, 0x1300, ArmMode::Arm).is_none());
+            for &mode in asked {
+                assert!(ask(&recording, 0x1200, mode).is_some());
+            }
+            let bytes = recording.into_log().encode(0x1000)?;
+            // One callee 0x200 above the entry, or 0x201 as Thumb code.
+            let record: &[u8] = match asked {
+                [ArmMode::Arm] => &[0, 0, 0, 1, 0x80, 0x08, 6],
+                [ArmMode::Thumb] => &[0, 0, 0, 1, 0x82, 0x08, 25],
+                _ => &[0, 0, 0, 2, 0x80, 0x08, 6, 2, 25],
+            };
+            assert!(bytes.ends_with(record), "{bytes:?}");
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay.encode(0x1000)?, bytes);
+            for mode in [ArmMode::Arm, ArmMode::Thumb] {
+                let known = asked.contains(&mode);
+                let expected = ask(&Answers, 0x1200, mode).filter(|_| known);
+                assert_eq!(ask(&replay, 0x1200, mode), expected);
+                assert!(ask(&replay, 0x1300, mode).is_none());
+            }
+
+            // A code without an instruction set, as a development build wrote
+            // it, is no answer, and neither is an address no code can have.
+            let last = bytes.len() - 1;
+            for code in 1..=3 {
+                let mut old = bytes.clone();
+                old[last] = code;
+                let error = CalleeLog::decode(&old, 0x1000).unwrap_err();
+                assert!(format!("{error:#}").contains("unknown register code"));
+            }
+        }
+        let recording = Recording::new(&Answers);
+        assert!(ask(&recording, 0x1200, ArmMode::Arm).is_some());
+        let mut bytes = recording.into_log().encode(0x1000)?;
+        // 0x1202, which is neither A32 code nor a pointer to Thumb code.
+        let low = bytes.len() - 3;
+        assert_eq!(std::mem::replace(&mut bytes[low], 0x84), 0x80);
+        let error = CalleeLog::decode(&bytes, 0x1000).unwrap_err();
+        assert!(format!("{error:#}").contains("no ARM32 function start"));
+        Ok(())
+    }
+
+    /// A result read from XMM0 is recorded behind the second registers, which
+    /// are then written even when empty.
+    #[test]
+    fn float_results_stand_behind_the_second_registers_of_a_log() -> Result<()> {
+        use crate::arm32::ArmMode;
+        use crate::decompile::return_uses::float_results::{FloatResult, Shown};
+        use crate::decompile::second_registers::{AfterCall, SecondRegister};
+        use crate::ir::CallConvention;
+        const UNSETTLED: SecondRegister = SecondRegister {
+            after: AfterCall::Unsettled,
+            unread: false,
+            first_read: false,
+            first_after: AfterCall::Unsettled,
+        };
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn second_register(
+                &self,
+                address: u64,
+                _mode: ArmMode,
+                _convention: CallConvention,
+            ) -> Option<SecondRegister> {
+                (address == 0x1200).then_some(UNSETTLED)
+            }
+
+            fn float_result(&self, address: u64, shown: Shown) -> Option<FloatResult> {
+                match (address, shown) {
+                    (0x1000, _) => Some(FloatResult::SecondAlone),
+                    (0x1100, Shown::Integer) => Some(FloatResult::OneOf(300)),
+                    (0x1100, Shown::TailCall) => Some(FloatResult::SomePaths),
+                    _ => None,
+                }
+            }
+        }
+        let register = |log: &dyn CalleeSource| {
+            log.second_register(0x1200, ArmMode::Arm, CallConvention::Aapcs32)
+        };
+        for (both, tail) in [
+            // No second register; then the entry itself.
+            (false, &[0, 0, 0, 0, 1, 0, 3][..]),
+            // One callee 0x200 above the entry, then the entry.
+            (true, &[0, 0, 0, 1, 0x80, 0x08, 6, 1, 0, 3]),
+        ] {
+            let recording = Recording::new(&Answers);
+            assert!(recording.float_result(0x1300, Shown::Integer).is_none());
+            assert!(recording.float_result(0x1000, Shown::Integer).is_some());
+            if both {
+                assert!(register(&recording).is_some());
+            }
+            let log = recording.into_log();
+            let bytes = log.encode(0x1000)?;
+            assert!(bytes.ends_with(tail), "{bytes:?}");
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            // Every section: a shifted one could decode as well.
+            assert_eq!(replay, log);
+            assert_eq!(replay.encode(0x1000)?, bytes);
+            assert_eq!(
+                replay.float_result(0x1000, Shown::Integer),
+                Some(FloatResult::SecondAlone)
+            );
+            assert!(replay.float_result(0x1300, Shown::Integer).is_none());
+            assert_eq!(register(&replay), both.then_some(UNSETTLED));
+        }
+        // The calls of an answer stand behind its code.
+        let recording = Recording::new(&Answers);
+        let calls = recording.float_result(0x1100, Shown::Integer);
+        assert_eq!(calls, Some(FloatResult::OneOf(300)));
+        let mut bytes = recording.into_log().encode(0x1000)?;
+        assert!(
+            bytes.ends_with(&[1, 0x80, 0x04, 10, 0xac, 0x02]),
+            "{bytes:?}"
+        );
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay.encode(0x1000)?, bytes);
+        assert_eq!(replay.float_result(0x1100, Shown::Integer), calls);
+        // No call at all is no evidence.
+        bytes.truncate(bytes.len() - 2);
+        bytes.push(0);
+        assert!(CalleeLog::decode(&bytes, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// A function can be asked about twice, with another text each time, and
+    /// each answer stands for its own question. Every CPU has the section.
+    #[test]
+    fn a_log_keeps_each_question_about_a_float_result_apart() -> Result<()> {
+        use crate::decompile::calls::FloatLane;
+        use crate::decompile::profile;
+        use crate::decompile::return_uses::float_results::{FloatResult, Shown};
+        const ANSWERS: [(Shown, FloatResult); 3] = [
+            (Shown::Integer, FloatResult::OneOf(3)),
+            (Shown::Float, FloatResult::MayBeTwo),
+            (Shown::TailCall, FloatResult::Handed(FloatLane::Double)),
+        ];
+        struct Answers;
+        impl CalleeSource for Answers {
+            fn float_result(&self, _: u64, shown: Shown) -> Option<FloatResult> {
+                let row = ANSWERS.iter().find(|row| row.0 == shown);
+                row.map(|row| row.1)
+            }
+        }
+        let recording = Recording::new(&Answers);
+        for (shown, answer) in ANSWERS.iter().rev() {
+            assert_eq!(recording.float_result(0x1000, *shown), Some(*answer));
+        }
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        assert!(bytes.ends_with(&[3, 0, 10, 3, 0, 34, 0, 72]), "{bytes:?}");
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        for (shown, answer) in ANSWERS {
+            assert_eq!(replay.float_result(0x1000, shown), Some(answer));
+        }
+        // The same question twice.
+        let mut twice = bytes.clone();
+        *twice.last_mut().unwrap() = 34;
+        assert!(CalleeLog::decode(&twice, 0x1000).is_err());
+        let mut unknown = bytes.clone();
+        *unknown.last_mut().unwrap() = 104;
+        assert!(CalleeLog::decode(&unknown, 0x1000).is_err());
+        let now = profile::current().id;
+        let before = profile::before_outputs_025().id;
+        for architecture in ["x86_64", "aarch64", "arm", "mipsel", "ppc64le", "sparc64"] {
+            let read = |id| CalleeLog::decode_for_profile(&bytes, 0x1000, id, architecture, "elf");
+            assert_eq!(read(now)?, log, "{architecture}");
+            assert!(read(before).is_err(), "{architecture}");
+        }
+        Ok(())
+    }
+
+    /// Records as int/0.2.5 wrote them before the second results, each with
+    /// one question more than the one before, so that every later section is
+    /// once the last one. A log without a second result keeps these bytes.
+    #[test]
+    fn a_log_without_a_second_result_has_the_bytes_it_had() -> Result<()> {
+        use crate::arm32::ArmMode;
+        use crate::decompile::calls::{CallerStructs, TableName};
+        use crate::decompile::protos::{RowId, by_row_id};
+        use crate::decompile::return_uses::float_results::Shown;
+        use crate::ir::CallConvention;
+        const RECORDS: &[&str] = &[
+            "04000000000000000001880804",
+            "04000000000000000001880804000000000000000000000000000001880804",
+            "0400000000000000000188080400000000000000000000000000000188080401880801",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             000001880800",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             00000188080001880803000000000000018808020001880805",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802000188080501880809",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             000001880800018808030000000000000188080200018808050188080901880802",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802000188080501880809018808020000\
+             01880806",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802000188080501880809018808020000\
+             0188080601880801ac0200",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802000188080501880809018808020000\
+             0188080601880801ac020001008808075f5a33666f6f7607666f6f5f626172",
+            "0400000000000000000188080400000000000000000000000000000188080401880801\
+             0000018808000188080300000000000001880802000188080501880809018808020000\
+             0188080601880801ac020001008808075f5a33666f6f7607666f6f5f62617201880806\
+             0087d5160000",
+        ];
+        struct Source;
+        impl CalleeSource for Source {
+            fn argument_reads(&self, address: u64, _: CallConvention) -> Option<u32> {
+                Some(address as u32 & 0x3f)
+            }
+            fn closed_argument_reads(&self, address: u64, _: CallConvention) -> Option<u32> {
+                Some(address as u32 & 7)
+            }
+            fn called_start(&self, _: u64, _: ArmMode) -> bool {
+                true
+            }
+            fn exported_entry(&self, _: u64) -> bool {
+                true
+            }
+            fn float_argument_reads(&self, _: u64, _: CallConvention) -> Option<u8> {
+                Some(3)
+            }
+            fn discovered_arm32_tail_entry(&self, _: u64, _: ArmMode) -> bool {
+                true
+            }
+            fn call_pointers(&self, _: u64) -> u16 {
+                5
+            }
+            fn call_widths(&self, _: u64) -> u16 {
+                9
+            }
+            fn string_slots(&self, _: u64) -> u8 {
+                2
+            }
+            fn caller_widths(&self, _: u64) -> u16 {
+                6
+            }
+            fn forwarded_pointers(&self, _: u64) -> CallerStructs {
+                let mut answer = CallerStructs::default();
+                answer.0[0] = Some((300, 0));
+                answer
+            }
+            fn itanium_name(&self, _: TableName, _: &str) -> Option<String> {
+                Some("foo_bar".to_owned())
+            }
+            fn fixed_prototype(
+                &self,
+                _: &Callee<'_>,
+                _: Option<CallConvention>,
+            ) -> Option<Prototype> {
+                (0..).find_map(|row| {
+                    let row = by_row_id(RowId(row))?;
+                    crate::decompile::calls::x64::fixed(row, CallConvention::MicrosoftX64)
+                })
+            }
+        }
+        const AT: u64 = 0x1204;
+        let aapcs = CallConvention::Aapcs32;
+        let questions: &[fn(&Recording<'_>)] = &[
+            |log| {
+                let _ = log.argument_reads(AT, CallConvention::Aapcs32);
+            },
+            |log| {
+                let _ = log.closed_argument_reads(AT, CallConvention::Aapcs32);
+            },
+            |log| {
+                let _ = log.called_start(AT, ArmMode::Thumb);
+            },
+            |log| {
+                let _ = log.exported_entry(AT);
+            },
+            |log| {
+                let _ = log.float_argument_reads(AT, CallConvention::Aapcs32);
+            },
+            |log| {
+                let _ = log.discovered_arm32_tail_entry(AT, ArmMode::Arm);
+            },
+            |log| {
+                let _ = log.call_pointers(AT);
+            },
+            |log| {
+                let _ = log.call_widths(AT);
+            },
+            |log| {
+                let _ = log.string_slots(AT);
+            },
+            |log| {
+                let _ = log.caller_widths(AT);
+            },
+            |log| {
+                let _ = log.forwarded_pointers(AT);
+            },
+            |log| {
+                let _ = log.itanium_name(TableName::Function(AT), "_Z3foov");
+            },
+            |log| {
+                let _ = log.fixed_prototype(&Callee::Address(AT), None);
+            },
+        ];
+        let mut records = Vec::new();
+        for count in 1..=questions.len() {
+            let recording = Recording::new(&Source);
+            for question in &questions[..count] {
+                question(&recording);
+            }
+            // Asked and not answered: nothing is recorded.
+            let mode = ArmMode::Arm;
+            assert!(recording.second_register(AT, mode, aapcs).is_none());
+            assert!(recording.float_result(AT, Shown::Integer).is_none());
+            let bytes = recording.into_log().encode(0x1000)?;
+            records.push(
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            );
+            assert_eq!(CalleeLog::decode(&bytes, 0x1000)?.encode(0x1000)?, bytes);
+        }
+        assert_eq!(records, RECORDS, "{records:#?}");
         Ok(())
     }
 
@@ -6747,7 +11391,12 @@ mod callee_log_tests {
 }
 
 #[cfg(test)]
+#[path = "decomp_store"]
 mod tests {
+    mod ir_cache_tests;
+    mod literal_replay_tests;
+    mod mixed_status_tests;
+
     use std::fs::OpenOptions;
     use std::sync::Barrier;
     use std::thread;
@@ -7497,10 +12146,12 @@ mod tests {
             Unknown {
                 address: Some(ENTRY),
                 reason: "unresolved effect".to_owned(),
+                code: None,
             },
             Unknown {
                 address: Some(ENTRY + 1),
                 reason: "unresolved edge".to_owned(),
+                code: None,
             },
         ];
         let first = save_decompilation(&root.0, BINARY_ID, GRAPH_ID, &ir, &ssa, &result)?;
@@ -8290,6 +12941,461 @@ mod tests {
         Ok(())
     }
 
+    /// One graph and one signature, but two distinct semantic pins. Read
+    /// both after the newer answer has been saved, including their pages
+    /// with no header and their unmodified evidence lines.
+    #[test]
+    fn aapcs32_parameter_names_follow_the_decompilation_pin() -> Result<()> {
+        use crate::annotations::{self, Edit, Source, WriteOptions, present::finish_with};
+        use crate::decompile::pipeline;
+        use crate::types::{builtin::Platform, c, model::Abi, store as types};
+        use serde_json::json;
+
+        // GCC's Thumb mul_add is an MLA and BX LR. Its raw text is
+        // identical across the two profiles in the absence of callees.
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm32_gcc/m4-hard-O2.elf");
+        let image = crate::image::Image::open(&path)?;
+        let entry = 0x8000030;
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            entry,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+            crate::analysis::AnalysisProfile::Current,
+            Some(crate::arm32::ArmMode::Thumb),
+        )?;
+        let root = TestStore::new()?;
+        let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+        let before = profile::before_arm32_call_arguments();
+        let after = profile::with_arm32_call_arguments(before);
+        let old = pipeline::run(&graph, &pipeline::Context::for_profile(before));
+        let new = pipeline::run(&graph, &pipeline::Context::for_profile(after));
+        assert_eq!(
+            old.profile.id ^ new.profile.id,
+            profile::ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+        );
+        assert_eq!(old.decompilation.text(), new.decompilation.text());
+        let previous = save_output_for_sweep(
+            &root.0,
+            BINARY_ID,
+            &graph_id,
+            &old,
+            Some(&CalleeLog::default()),
+        )?;
+        let current = save_output(&root.0, BINARY_ID, &graph_id, &new)?;
+        assert_ne!(previous.artifact_id, current.artifact_id);
+
+        let abi = Abi::AAPCS32;
+        let proto = "uint32_t combine(uint32_t x, uint32_t y, uint32_t z)";
+        let (name, sig) = c::parse_prototype(proto, &abi, &c::NoTypes).unwrap();
+        let edits = [
+            Edit::set(
+                types::CONFIG,
+                types::CONFIG_KEY,
+                types::config_value(&abi, Platform::Posix, "elf", "arm"),
+            ),
+            Edit::set(
+                types::SIGNATURE,
+                annotations::address_key(entry),
+                types::signature_to_json(Some(&name), &sig, types::DECLARED),
+            ),
+        ];
+        let options = WriteOptions {
+            by: Source::Agent,
+            author: None,
+            expected_revision: None,
+        };
+        let saved = annotations::apply(&root.0, BINARY_ID, &edits, &options)?;
+        assert!(
+            matches!(saved, annotations::Applied::Applied { .. }),
+            "{saved:?}"
+        );
+        let raw = &new.decompilation.lines;
+        let header = raw
+            .iter()
+            .position(|line| line.text.contains("sub_8000030("))
+            .context("mul_add header")?;
+        let body = raw
+            .iter()
+            .position(|line| line.text.trim() == "return arm_r1 * arm_r0 + arm_r2;")
+            .context("mul_add expression")?;
+        let page = |pin: &SavedDecompilation,
+                    offset: usize,
+                    count: usize,
+                    typed: bool,
+                    evidence: bool,
+                    budget: Option<usize>| {
+            let lines = &raw[offset..offset + count];
+            let mut answer = json!({
+                "binary_id": BINARY_ID, "address": annotations::address_key(entry),
+                "decompilation": pin, "offset": offset, "lines_returned": count,
+                "complete_text": count == raw.len(),
+            });
+            if evidence {
+                answer["lines"] = json!(lines);
+            } else {
+                answer["pseudocode"] = json!(
+                    lines
+                        .iter()
+                        .map(|line| format!("{}\n", line.text))
+                        .collect::<String>()
+                );
+            }
+            finish_with(&root.0, BINARY_ID, answer, budget, typed, |value| value)
+        };
+        for (pin, modern) in [(&previous, false), (&current, true), (&previous, false)] {
+            let mut expected: Vec<_> = raw.iter().map(|line| line.text.clone()).collect();
+            for line in &mut expected {
+                *line = line
+                    .replace("sub_8000030", "combine")
+                    .replace("arm_r0", "x")
+                    .replace("arm_r1", "y")
+                    .replace("arm_r2", "z");
+            }
+            if !modern {
+                // In a text of an earlier version the whole header is
+                // replaced, not the names in it.
+                expected[header] = format!("{proto} {{");
+            }
+            let single = page(pin, body, 1, true, false, None);
+            assert_eq!(single["pseudocode"], format!("{}\n", expected[body]));
+            let whole = page(pin, 0, raw.len(), true, false, None);
+            assert_eq!(whole["pseudocode"], format!("{}\n", expected.join("\n")));
+            let plain = page(pin, 0, raw.len(), false, false, None);
+            let stored: String = raw.iter().map(|line| format!("{}\n", line.text)).collect();
+            assert_eq!(plain["pseudocode"], stored);
+            let evidence = page(pin, body, 1, true, true, None);
+            assert_eq!(evidence["lines"][0]["text"], raw[body].text);
+            assert_eq!(evidence["lines"][0]["annotated_text"], expected[body]);
+            let short = page(pin, 0, raw.len(), true, false, Some(1));
+            assert_eq!(short["pseudocode"], format!("{}\n", expected[0]));
+            assert_eq!(short["next_offset"], 1);
+        }
+        let rename = Edit::set(
+            annotations::VARIABLE_NAME,
+            annotations::variable_key(entry, "arm_r0"),
+            json!({"name": "chosen", "pin": current.artifact_id}),
+        );
+        let applied = annotations::apply(&root.0, BINARY_ID, &[rename], &options)?;
+        assert!(
+            matches!(applied, annotations::Applied::Applied { .. }),
+            "{applied:?}"
+        );
+        let chosen = page(&current, 0, raw.len(), true, false, None);
+        let text = chosen["pseudocode"].as_str().context("typed answer")?;
+        assert!(text.contains("return y * chosen + z;"), "{text}");
+        assert_eq!(text.matches("chosen").count(), 2);
+        // The other artifact has the same text, so the name is about it too.
+        let other = page(&previous, body, 1, true, false, None);
+        assert_eq!(other["pseudocode"], "    return y * chosen + z;\n");
+        // The post-write signature check must use this pin too. An older
+        // answer shows the declared void result despite the returned value.
+        let (_, mismatch) = c::parse_prototype(
+            "void combine(uint32_t x, uint32_t y, uint32_t z)",
+            &abi,
+            &c::NoTypes,
+        )
+        .unwrap();
+        let change = Edit::set(
+            types::SIGNATURE,
+            annotations::address_key(entry),
+            types::signature_to_json(Some(&name), &mismatch, types::DECLARED),
+        );
+        let changed = annotations::apply(&root.0, BINARY_ID, &[change], &options)?;
+        assert!(
+            matches!(changed, annotations::Applied::Applied { .. }),
+            "{changed:?}"
+        );
+        let set = annotations::load(&root.0, BINARY_ID)?;
+        let open = || -> Result<(PathBuf, crate::lookup::OpenedImage)> {
+            panic!("a display check opened the image")
+        };
+        let session = crate::onecall::Session::new(&root.0, BINARY_ID, &open);
+        for (pin, shown) in [(&previous, true), (&current, false)] {
+            let (actual, reason) = crate::types::tools::signature_shown(
+                &set,
+                &session,
+                entry,
+                &pin.artifact_id,
+                raw,
+                true,
+            );
+            assert_eq!(actual, shown, "{reason}");
+            if !shown {
+                assert!(reason.contains("AAPCS32"), "{reason}");
+            }
+        }
+        let missing = "d".repeat(64);
+        for id in [missing.as_str(), "invalid"] {
+            let unconfirmed =
+                crate::types::present::PinnedTypes::stored(&root.0, BINARY_ID, &set, entry, id);
+            let reason = unconfirmed
+                .err()
+                .context("a missing pin was treated as verified")?;
+            let (shown, message) =
+                crate::types::tools::signature_shown(&set, &session, entry, id, raw, true);
+            assert!(!shown);
+            assert_eq!(message, reason);
+            // The unpinned public API still replaces the whole header, and with
+            // the declared `void` the value returned.
+            let old = crate::types::present::apply(&set, BINARY_ID, entry, id, raw, true).unwrap();
+            assert_eq!(
+                old.edits[header][0].text,
+                "void combine(uint32_t x, uint32_t y, uint32_t z)"
+            );
+            let names = old.edits[body].iter().map(|edit| edit.text.as_str());
+            assert_eq!(names.collect::<Vec<_>>(), ["return"]);
+        }
+        Ok(())
+    }
+
+    /// A name saved for a decompilation of an earlier release stays where the
+    /// function's text is the same line for line. Where the text differs or
+    /// its artifact is gone, the name waits, and the answer says where.
+    #[test]
+    fn a_name_of_a_local_follows_the_same_text_to_a_new_decompilation() -> Result<()> {
+        use crate::annotations::{self, Edit, WriteOptions, present::finish_with};
+        use crate::decompile::pipeline;
+        use serde_json::json;
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm32_gcc/m4-hard-O2.elf");
+        let image = crate::image::Image::open(&path)?;
+        let entry = 0x8000030;
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            entry,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+            crate::analysis::AnalysisProfile::Current,
+            Some(crate::arm32::ArmMode::Thumb),
+        )?;
+        let root = TestStore::new()?;
+        let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+        let before = profile::before_arm32_call_arguments();
+        let mut saved = Vec::new();
+        for (profile, more) in [
+            (profile::with_arm32_call_arguments(before), ""),
+            (before, ""),
+            // Of a release that said more.
+            (before, " /* more */"),
+        ] {
+            let mut output = pipeline::run(&graph, &pipeline::Context::for_profile(profile));
+            let last = output.decompilation.lines.last_mut();
+            last.context("a text")?.text.push_str(more);
+            let artifact = save_output(&root.0, BINARY_ID, &graph_id, &output)?;
+            saved.push((artifact, output.decompilation.lines));
+        }
+        let [(current, lines), (same, same_lines), (other, other_lines)] = &saved[..] else {
+            unreachable!()
+        };
+        let text = |lines: &[SourceLine]| -> String {
+            lines
+                .iter()
+                .map(|line| format!("{}\n", line.text))
+                .collect()
+        };
+        assert_eq!(text(lines), text(same_lines));
+        assert_ne!(text(lines), text(other_lines));
+        let equal = |one: &SavedDecompilation, two: &SavedDecompilation| {
+            same_text(
+                &root.0,
+                BINARY_ID,
+                entry,
+                &one.artifact_id,
+                &two.artifact_id,
+            )
+        };
+        assert!(equal(current, same)? && equal(same, current)?);
+        assert!(!equal(current, other)? && !equal(other, same)?);
+
+        let gone = "d".repeat(64);
+        let edits = [
+            ("arm_r0", "factor", &same.artifact_id),
+            ("arm_r1", "width", &other.artifact_id),
+            ("arm_r2", "start", &gone),
+        ]
+        .map(|(variable, name, pin)| {
+            Edit::set(
+                annotations::VARIABLE_NAME,
+                annotations::variable_key(entry, variable),
+                json!({"name": name, "pin": pin}),
+            )
+        });
+        let applied = annotations::apply(&root.0, BINARY_ID, &edits, &WriteOptions::default())?;
+        assert!(matches!(applied, annotations::Applied::Applied { .. }));
+        let show = |artifact: &SavedDecompilation, lines: &[SourceLine]| {
+            let answer = json!({
+                "binary_id": BINARY_ID, "address": annotations::address_key(entry),
+                "decompilation": artifact, "offset": 0, "lines_returned": lines.len(),
+                "complete_text": true, "pseudocode": text(lines),
+            });
+            finish_with(&root.0, BINARY_ID, answer, None, true, |value| value)
+        };
+        let answer = show(current, lines);
+        assert_eq!(
+            answer["pseudocode"],
+            text(lines).replace("arm_r0", "factor"),
+            "{answer}"
+        );
+        let annotations = &answer["annotations"];
+        assert_eq!(
+            annotations["kept_variables"]["texts"],
+            json!([{"artifact_id": same.artifact_id, "names": 1}])
+        );
+        let stale = &annotations["stale_variables"];
+        assert_eq!(stale["count"], 2);
+        assert_eq!(stale["identifiers"], json!(["arm_r1", "arm_r2"]));
+        let mut texts = stale["texts"].as_array().unwrap().clone();
+        texts.sort_by_key(|row| row["state"].to_string());
+        assert_eq!(
+            texts,
+            [
+                json!({"artifact_id": other.artifact_id, "names": 1, "state": "other_text"}),
+                json!({"artifact_id": gone, "names": 1, "state": "unavailable"}),
+            ]
+        );
+        // The text the other name was given for shows it.
+        let answer = show(other, other_lines);
+        assert_eq!(
+            answer["pseudocode"],
+            text(other_lines).replace("arm_r1", "width"),
+            "{answer}"
+        );
+        Ok(())
+    }
+
+    /// The session kept the verified lines, but the pack becomes unavailable
+    /// before the read-time layer can check the profile. A retry must not
+    /// reuse either set of typed edits or the failed answer.
+    #[test]
+    fn aapcs32_a_failed_profile_read_is_partial_and_retried() -> Result<()> {
+        use crate::annotations::{self, Edit, Source, WriteOptions, present::finish_in};
+        use crate::onecall::{self, DecompileOptions, Session, Subject};
+        use crate::types::{builtin::Platform, c, model::Abi, store as types};
+        use std::sync::atomic::AtomicBool;
+
+        let root = TestStore::new()?;
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm32_gcc/m4-hard-O2.elf");
+        let binary = crate::store::snapshot_input(&path, &root.0, 1 << 20)?.binary_id;
+        let open = || {
+            Ok((
+                crate::store::open_snapshot(&root.0, &binary)?,
+                crate::lookup::open_image_in_store(&root.0, &binary)?,
+            ))
+        };
+        let unchecked = AtomicBool::new(false);
+        let mut session = Session::new(&root.0, &binary, &open);
+        session.unchecked_index = Some(&unchecked);
+        // The lines this session returned are read from it below, so it is
+        // not asked again as a new one: its preparation runs to the end.
+        session.budget = onecall::Budget::unbounded();
+        let entry = 0x8000030;
+        let answer = onecall::decompile(
+            &session,
+            &Subject::Address(entry),
+            DecompileOptions::default(),
+        )?;
+        let pin = answer["decompilation"]["artifact_id"]
+            .as_str()
+            .with_context(|| format!("no decompilation pin in {answer}"))?;
+        let count = answer["lines_returned"]
+            .as_u64()
+            .context("returned lines")? as usize;
+        let kept = session
+            .returned_lines(entry, pin, 0, count)
+            .context("retained lines")?;
+        let abi = Abi::AAPCS32;
+        let (name, sig) = c::parse_prototype(
+            "void combine(uint32_t x, uint32_t y, uint32_t z)",
+            &abi,
+            &c::NoTypes,
+        )
+        .unwrap();
+        let edits = [
+            Edit::set(
+                types::CONFIG,
+                types::CONFIG_KEY,
+                types::config_value(&abi, Platform::Posix, "elf", "arm"),
+            ),
+            Edit::set(
+                types::SIGNATURE,
+                annotations::address_key(entry),
+                types::signature_to_json(Some(&name), &sig, types::DECLARED),
+            ),
+        ];
+        let options = WriteOptions {
+            by: Source::Agent,
+            author: None,
+            expected_revision: None,
+        };
+        let saved = annotations::apply(&root.0, &binary, &edits, &options)?;
+        assert!(
+            matches!(saved, annotations::Applied::Applied { .. }),
+            "{saved:?}"
+        );
+        let display = || finish_in(&session, answer.clone(), None, true, |value| value);
+        unchecked.store(false, Ordering::Relaxed);
+        let verified = display();
+        assert!(
+            verified["pseudocode"]
+                .as_str()
+                .is_some_and(|text| text.contains("return y * x + z;")),
+            "{verified}"
+        );
+        assert!(verified["types"]["signature"]["header_partial"].is_string());
+        assert!(!unchecked.load(Ordering::Relaxed));
+        let directory = function_dir(&root.0, &binary, entry)?;
+        let pack = pack_path(&directory, pin);
+        let absent = pack.with_extension("absent");
+        fs::rename(&pack, &absent)?;
+        for _ in 0..2 {
+            let failed = display();
+            assert_eq!(failed["status"], "partial", "{failed}");
+            assert_eq!(failed["types"]["status"], "unavailable");
+            assert_eq!(failed["types"]["applied"], false);
+            assert_eq!(failed["types"]["substitution_count"], 0);
+            assert_eq!(failed["types"]["signature"]["header_rewritten"], false);
+            assert_eq!(failed["pseudocode"], answer["pseudocode"]);
+            assert!(failed["partial_reasons"].as_array().is_some_and(|reasons| {
+                reasons.iter().any(|reason| {
+                    reason
+                        .as_str()
+                        .is_some_and(|s| s.contains("profile could not be verified"))
+                })
+            }));
+            assert!(unchecked.swap(false, Ordering::Relaxed));
+            assert!(
+                session
+                    .returned_lines(entry, pin, 0, kept.lines.len())
+                    .is_some()
+            );
+        }
+        fs::rename(&absent, &pack)?;
+        assert_eq!(display(), verified);
+        assert!(!unchecked.load(Ordering::Relaxed));
+
+        // A readable file under the wrong digest is a verification error,
+        // not evidence for the historical profile.
+        let wrong = "e".repeat(64);
+        fs::copy(&pack, pack_path(&directory, &wrong))?;
+        let mut mismatch = answer.clone();
+        mismatch["decompilation"]["artifact_id"] = serde_json::json!(wrong);
+        let failed = finish_in(&session, mismatch, None, true, |value| value);
+        assert_eq!(failed["types"]["status"], "unavailable");
+        assert_eq!(failed["pseudocode"], answer["pseudocode"]);
+        assert!(unchecked.swap(false, Ordering::Relaxed));
+        assert_eq!(display(), verified);
+        assert!(!unchecked.load(Ordering::Relaxed));
+        Ok(())
+    }
+
     #[test]
     fn dit_profile_supersedes_an_opaque_cache_and_reopens_both_pins() -> Result<()> {
         use crate::decompile::pipeline;
@@ -8446,24 +13552,42 @@ mod tests {
         assert!(lookup()?.is_none());
         let after = pipeline::run(&graph, &pipeline::Context::current());
         assert!(after.profile.has_leavew());
+        let prior = profile::for_graph(profile::before_ssa_provenance(), &graph);
+        let status = profile::for_graph(profile::before_individual_frame_declarations(), &graph);
+        assert_eq!(status.id ^ prior.id, 1 << 105);
+        // Bits 60, 93, 94, 96, 98 and 106 to 108 all select an ELF x86-64
+        // graph.
+        assert_eq!(
+            after.profile.id ^ status.id,
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 96)
+                | (1 << 98)
+                | (1 << 106)
+                | (1 << 107)
+                | (1 << 108)
+        );
         // Bits 90 to 92, the tail jump bits, the unwind-owners bit and
         // the argument layers stand over the pointer layer.
         assert_eq!(
-            after.profile.id ^ frames.profile.id,
+            prior.id ^ frames.profile.id,
             (1 << 81)
                 | (7 << 90)
                 | (7 << 100)
                 | (1 << 110)
+                | (1 << 113)
                 | (1 << 115)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
                 | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
-            after.profile.id ^ pointers.profile.id,
+            prior.id ^ pointers.profile.id,
             (7 << 90)
                 | (7 << 100)
                 | (1 << 110)
+                | (1 << 113)
                 | (1 << 115)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
@@ -8493,8 +13617,8 @@ mod tests {
             (3 << 120) | profile::X64_LOCAL_TYPE_OFFSETS
         );
         assert_eq!(
-            after.profile.id ^ arguments.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            prior.id ^ arguments.profile.id,
+            (1 << 113) | (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         let saved_tails = save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &tails, Some(&log))?;
         let saved_owners =
@@ -8581,7 +13705,31 @@ mod tests {
         use crate::decompile::unwind_parts::{PAD_LIMITS, owner_tests};
 
         let before = profile::before_unwind_owners();
-        let now = profile::current();
+        // Bit 108 asks the callee source a question of its own.
+        let now = profile::before_caller_structs();
+        assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
+        // Bits 60, 93, 94, 97 and 99 ask the callee source nothing; bits 95,
+        // 96 and 98 each ask a question of their own.
+        assert_eq!(
+            profile::current().id ^ now.id,
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 95)
+                | (1 << 96)
+                | (1 << 97)
+                | (1 << 98)
+                | (1 << 99)
+                | (1 << 108)
+        );
+        assert_eq!(
+            source_digest_for_profile(profile::before_itanium_names().id),
+            source_digest_for_profile(profile::before_arm32_apcs_frames().id)
+        );
+        assert_ne!(
+            source_digest_for_profile(profile::current().id),
+            source_digest_for_profile(now.id)
+        );
         let previous = profile::before_call_pointers();
         let owners = profile::before_frame_cursors();
         assert_eq!(owners.id ^ before.id, 1 << 110);
@@ -8590,8 +13738,24 @@ mod tests {
             (7 << 120) | profile::X64_LOCAL_TYPE_OFFSETS
         );
         assert_eq!(
-            now.id ^ previous.id,
-            (3 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
+            profile::before_elf_i386_stack_words().id ^ previous.id,
+            (1 << 103) | (127 << 113) | profile::CALL_POINTERS_PROFILE_OFFSET
+        );
+        assert_eq!(
+            profile::before_ssa_provenance().id ^ previous.id,
+            (1 << 103) | (1 << 104) | (127 << 113) | profile::CALL_POINTERS_PROFILE_OFFSET
+        );
+        let prior = profile::before_ssa_provenance();
+        let status = profile::before_individual_frame_declarations();
+        assert_eq!(status.id ^ prior.id, 1 << 105);
+        assert_eq!(now.id ^ status.id, (1 << 106) | (1 << 107));
+        assert_eq!(
+            source_digest_for_profile(now.id),
+            source_digest_for_profile(status.id)
+        );
+        assert_eq!(
+            source_digest_for_profile(now.id),
+            source_digest_for_profile(prior.id)
         );
         assert_eq!(
             source_digest_for_profile(owners.id),
@@ -8634,6 +13798,26 @@ mod tests {
         };
         let (earlier, earlier_log) = record(before);
         let (current, current_log) = record(now);
+        let (before_status, prior_log) = record(prior);
+        let (status_output, status_log) = record(status);
+        assert_eq!(
+            before_status.profile.id ^ status_output.profile.id,
+            1 << 105
+        );
+        assert_eq!(
+            status_output.profile.id ^ current.profile.id,
+            (1 << 106) | (1 << 107)
+        );
+        assert_eq!(status_log, current_log);
+        assert_eq!(
+            status_output.decompilation.text(),
+            current.decompilation.text()
+        );
+        assert_eq!(prior_log, current_log);
+        assert_eq!(
+            before_status.decompilation.text(),
+            current.decompilation.text()
+        );
         let (arguments, arguments_log) = record(previous);
         let (with_owners, owners_log) = record(owners);
         assert_eq!(earlier.profile.id ^ with_owners.profile.id, 1 << 110);
@@ -8642,8 +13826,8 @@ mod tests {
             (3 << 120) | profile::X64_LOCAL_TYPE_OFFSETS
         );
         assert_eq!(
-            arguments.profile.id ^ current.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            arguments.profile.id ^ before_status.profile.id,
+            (1 << 113) | (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
             with_owners.decompilation.text(),
@@ -8755,6 +13939,258 @@ mod tests {
             manifest.semantic_profile = other.id;
             assert!(!manifest.matches_profile(other));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_cache_never_matches_the_prior_manifest() -> Result<()> {
+        use crate::decompile::pipeline;
+        let root = TestStore::new()?;
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd960_0129, ENTRY, "next");
+        let prior = profile::with_aarch64_call_arguments(profile::with_arm64e_x1(
+            profile::aarch64_system_dispatch(),
+        ));
+        let request = profile::with_aarch64_ldg(prior);
+        let previous = pipeline::run(&graph, &pipeline::Context::for_profile(prior));
+        let trial = pipeline::run(&graph, &pipeline::Context::for_profile(request));
+        let (old, new) = (previous.profile, trial.profile);
+        assert!(profile::fileset_ldg_overlay(new.id));
+        assert_eq!(new.id ^ old.id, 1 << 109);
+        let before = save_output(&root.0, BINARY_ID, GRAPH_ID, &previous)?;
+        let after = save_output(&root.0, BINARY_ID, GRAPH_ID, &trial)?;
+        assert_ne!(before.artifact_id, after.artifact_id);
+        let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
+        for (selected, other, saved) in [(old, new, &before), (new, old, &after)] {
+            let (_, manifest) = read_manifest(&root.0, BINARY_ID, ENTRY, &saved.artifact_id)?;
+            assert!(manifest.matches_profile(selected));
+            assert!(!manifest.matches_profile(other));
+            let name = cache_path(&directory, GRAPH_ID, selected);
+            let component = format!("-{}-{}-", selected.id, selected.document_ir_schema());
+            assert!(name.to_string_lossy().contains(&component));
+            let cached =
+                cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, GRAPH_ID, selected)?
+                    .context("missing pinned schema")?;
+            assert_eq!(cached.artifact_id, saved.artifact_id);
+        }
+        let (_, manifest) = read_manifest(&root.0, BINARY_ID, ENTRY, &before.artifact_id)?;
+        let mut stale: Manifest = serde_json::from_slice(&serde_json::to_vec(&*manifest)?)?;
+        stale.semantic_profile = new.id;
+        assert!(!stale.matches_profile(new));
+        let bytes = serde_json::to_vec(&stale)?;
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        assert!(decode_manifest(&bytes, &hash, BINARY_ID, ENTRY).is_err());
+        Ok(())
+    }
+
+    fn check_relabelled_ldg_document(sweep: bool) -> Result<()> {
+        use crate::decompile::pipeline;
+        use crate::ir::arm64e_x1_tests::graph;
+
+        let root = TestStore::new()?;
+        let mut body = graph(0xd960_0129, ENTRY, "next");
+        let mut ret = graph(0xd65f_03c0, ENTRY + 4, "return");
+        ret.blocks[0].instructions[0].successors.clear();
+        body.blocks[0]
+            .instructions
+            .extend(ret.blocks.remove(0).instructions);
+        body.instruction_count += 1;
+        let pin = crate::store::save_function(&root.0, BINARY_ID, &body)?.artifact_id;
+        let prior = profile::with_aarch64_call_arguments(profile::with_arm64e_x1(
+            profile::aarch64_system_dispatch(),
+        ));
+        let run = |p| pipeline::run(&body, &pipeline::Context::for_profile(p));
+        let valid = run(profile::with_aarch64_ldg(prior));
+        assert!(profile::fileset_ldg_overlay(valid.profile.id));
+        assert!(crate::ir::aarch64_ldg_partial(
+            &valid.ir.blocks[0].instructions[0]
+        ));
+
+        // The same graph under row 83 has an IR 60 header but no tag effect.
+        let mut ordinary = run(profile::with_aarch64_call_arguments(
+            profile::system_float_values(),
+        ));
+        assert_eq!(ordinary.ir.schema_version, valid.ir.schema_version);
+        assert_eq!(ordinary.profile.ssa_schema, valid.profile.ssa_schema);
+        assert_eq!(
+            ordinary.ir.blocks[0].instructions[0].status,
+            crate::ir::LiftStatus::Opaque
+        );
+        ordinary.profile = valid.profile;
+        let publish = |out: &pipeline::Output| {
+            if sweep {
+                save_output_for_sweep(&root.0, BINARY_ID, &pin, out, Some(&CalleeLog::default()))
+            } else {
+                save_output(&root.0, BINARY_ID, &pin, out)
+            }
+        };
+        let hit =
+            || cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, &pin, valid.profile);
+        let attempted = publish(&ordinary);
+        let stale = hit()?;
+        assert!(
+            attempted.is_err() && stale.is_none(),
+            "sweep={sweep}, published={}, cached={}",
+            attempted.is_ok(),
+            stale.is_some()
+        );
+        let saved = publish(&valid)?;
+        assert_eq!(hit()?.unwrap().artifact_id, saved.artifact_id);
+        Ok(())
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_rejects_relabelled_direct_ir_60() -> Result<()> {
+        check_relabelled_ldg_document(false)
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_rejects_relabelled_derived_ir_60() -> Result<()> {
+        check_relabelled_ldg_document(true)
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_needs_a_log_only_for_derived_documents() -> Result<()> {
+        use crate::decompile::pipeline;
+        let root = TestStore::new()?;
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd960_0129, ENTRY, "next");
+        let pin = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+        let old = profile::with_aarch64_call_arguments(profile::with_arm64e_x1(
+            profile::aarch64_system_dispatch(),
+        ));
+        let current = profile::with_aarch64_ldg(old);
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(current));
+        let id = output.profile.id;
+        assert!(profile::fileset_ldg_overlay(id));
+        require_recorded_answers(old.id, true, false)?;
+        require_recorded_answers(id, false, false)?;
+        require_recorded_answers(id, true, true)?;
+        let attempt = save_output_for_sweep(&root.0, BINARY_ID, &pin, &output, None);
+        let cached =
+            cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, &pin, output.profile)?;
+        assert!(
+            attempt.is_err() && cached.is_none(),
+            "no log, saved={}, cache hit={}",
+            attempt.is_ok(),
+            cached.is_some()
+        );
+        assert!(require_recorded_answers(id, true, false).is_err());
+        let correct = save_output_for_sweep(
+            &root.0,
+            BINARY_ID,
+            &pin,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
+        let (_, manifest) = read_manifest(&root.0, BINARY_ID, ENTRY, &correct.artifact_id)?;
+        assert!(manifest.callees.is_some());
+        assert!(manifest.matches_profile(output.profile));
+        Ok(())
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_refuses_mismatched_cache_lookup() -> Result<()> {
+        use crate::decompile::pipeline;
+        let root = TestStore::new()?;
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd960_0129, ENTRY, "next");
+        let prior = profile::with_aarch64_call_arguments(profile::with_arm64e_x1(
+            profile::aarch64_system_dispatch(),
+        ));
+        let request = profile::with_aarch64_ldg(prior);
+        let previous = pipeline::run(&graph, &pipeline::Context::for_profile(prior));
+        let trial = pipeline::run(&graph, &pipeline::Context::for_profile(request));
+        let (old, new) = (previous.profile, trial.profile);
+        assert!(profile::fileset_ldg_overlay(new.id));
+        assert_eq!(new.id ^ old.id, 1 << 109);
+        let before = save_output(&root.0, BINARY_ID, GRAPH_ID, &previous)?;
+        let after = save_output(&root.0, BINARY_ID, GRAPH_ID, &trial)?;
+        assert_ne!(before.artifact_id, after.artifact_id);
+        let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
+        assert!(directory.is_dir());
+        let mut forged = *new;
+        forged.ir_schema = trial.ir.schema_version;
+        assert_ne!(profile::profile(forged.id), Some(&forged));
+        let hint = cache_path(&directory, GRAPH_ID, new);
+        // Compare the actual hint before and after the rejected lookup.
+        // Windows may use a hard link to the pack. Unix uses link text.
+        let snapshot = || -> Result<_> {
+            assert_eq!(
+                read_cache_entry(&root.0, &hint)?.as_ref(),
+                Some(&after.artifact_id)
+            );
+            let mut entries = Vec::new();
+            for ext in ["ref", "link", "packref"] {
+                let path = hint.with_extension(ext);
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let (target, bytes) = if meta.file_type().is_symlink() {
+                    assert_eq!(ext, "link");
+                    (Some(fs::read_link(&path)?), Vec::new())
+                } else {
+                    assert!(meta.is_file() && ext != "link");
+                    (None, fs::read(&path)?)
+                };
+                entries.push((ext, target, bytes));
+            }
+            assert_eq!(entries.len(), 1);
+            Ok(entries)
+        };
+        let original = snapshot()?;
+        assert!(
+            cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, GRAPH_ID, &forged,)?
+                .is_none()
+        );
+        assert_eq!(snapshot()?, original);
+        let genuine = cached_decompilation_for_profile(&root.0, BINARY_ID, ENTRY, GRAPH_ID, new)?;
+        assert_eq!(genuine.unwrap().artifact_id, after.artifact_id);
+
+        Ok(())
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_refuses_relabelled_batch_output() -> Result<()> {
+        use crate::decompile::pipeline;
+        let root = TestStore::new()?;
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd960_0129, ENTRY, "next");
+        let prior = profile::with_aarch64_call_arguments(profile::with_arm64e_x1(
+            profile::aarch64_system_dispatch(),
+        ));
+        let request = profile::with_aarch64_ldg(prior);
+        let previous = pipeline::run(&graph, &pipeline::Context::for_profile(prior));
+        let trial = pipeline::run(&graph, &pipeline::Context::for_profile(request));
+        let (old, new) = (previous.profile, trial.profile);
+        assert!(profile::fileset_ldg_overlay(new.id));
+        assert_eq!(new.id ^ old.id, 1 << 109);
+        let before = save_output(&root.0, BINARY_ID, GRAPH_ID, &previous)?;
+        let after = save_output(&root.0, BINARY_ID, GRAPH_ID, &trial)?;
+        assert_ne!(before.artifact_id, after.artifact_id);
+        let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
+        assert!(directory.is_dir());
+        let mut relabelled = pipeline::run(
+            &graph,
+            &pipeline::Context::for_profile(profile::with_aarch64_call_arguments(
+                profile::system_float_values(),
+            )),
+        );
+        assert_eq!(relabelled.ir.schema_version, trial.ir.schema_version);
+        assert_eq!(
+            relabelled.ir.blocks[0].instructions[0].status,
+            crate::ir::LiftStatus::Opaque
+        );
+        relabelled.profile = new;
+        assert!(
+            stage_output_in_batch(
+                &root.0,
+                BINARY_ID,
+                GRAPH_ID,
+                &relabelled,
+                Some(&CalleeLog::default()),
+                false,
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -9031,7 +14467,7 @@ mod tests {
         // layers. The ARM32 subtract-to-zero select (62) and Linux exit
         // (59) layers are also part of the current dispatcher.
         assert_eq!(
-            profile::current().id,
+            profile::before_elf_i386_stack_words().id,
             x1.id
                 | 1 << 59
                 | 1 << 62
@@ -9065,16 +14501,74 @@ mod tests {
                 | 1 << 100
                 | 1 << 101
                 | 1 << 102
+                | 1 << 103
                 | 1 << 110
                 | 1 << 111
                 | 1 << 112
+                | 1 << 113
                 | 1 << 114
                 | 1 << 115
+                | 1 << 116
+                | 1 << 117
+                | 1 << 118
+                | 1 << 119
                 | 1 << 120
                 | 1 << 121
                 | 1 << 122
                 | profile::CALL_POINTERS_PROFILE_OFFSET
                 | profile::X64_LOCAL_TYPE_OFFSETS
+        );
+        assert_eq!(
+            profile::before_ssa_provenance().id,
+            profile::before_elf_i386_stack_words().id | (1 << 104)
+        );
+        assert_eq!(
+            profile::before_individual_frame_declarations().id,
+            profile::before_ssa_provenance().id | (1 << 105)
+        );
+        assert_eq!(
+            profile::before_wrapper_struct_pointers().id,
+            profile::before_individual_frame_declarations().id | (1 << 106)
+        );
+        assert_eq!(
+            profile::before_caller_structs().id,
+            profile::before_wrapper_struct_pointers().id | (1 << 107)
+        );
+        assert_eq!(
+            profile::before_loop_counter_names().id,
+            profile::before_caller_structs().id | (1 << 108)
+        );
+        assert_eq!(
+            profile::before_pointer_evidence().id,
+            profile::before_loop_counter_names().id | (1 << 93)
+        );
+        assert_eq!(
+            profile::before_arm32_caller_widths().id,
+            profile::before_pointer_evidence().id | (1 << 94)
+        );
+        assert_eq!(
+            profile::before_forwarded_pointers().id,
+            profile::before_arm32_caller_widths().id | (1 << 95)
+        );
+        assert_eq!(
+            profile::before_arm32_apcs_frames().id,
+            profile::before_forwarded_pointers().id | (1 << 96)
+        );
+        assert_eq!(
+            profile::before_explicit_returns().id,
+            profile::before_itanium_names().id | (1 << 98)
+        );
+        assert_eq!(
+            profile::before_itanium_names().id,
+            profile::before_arm32_apcs_frames().id | (1 << 97)
+        );
+        assert_eq!(
+            profile::before_outputs_025().id,
+            profile::before_explicit_returns().id | (1 << 99)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_outputs_025().id | (1 << 60)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -9148,10 +14642,16 @@ mod tests {
             &pipeline::Context::for_profile(profile::before_code_addresses()),
         );
         assert_eq!(
-            profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-                profile::with_expressions(old.profile)
-            ))),
-            pipeline::run(&graph, &pipeline::Context::current()).profile
+            profile::with_aarch64_call_arguments(profile::with_slot_layers(
+                profile::with_tail_jumps(profile::with_arm_operands(profile::with_expressions(
+                    old.profile
+                )))
+            )),
+            pipeline::run(
+                &graph,
+                &pipeline::Context::for_profile(profile::before_outputs_025()),
+            )
+            .profile
         );
         assert_eq!(
             profile::with_same_callee_answers(profile::with_source_conditions(
@@ -9565,6 +15065,36 @@ mod tests {
                                    "indirect": true, "tail": false}),
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn elf_i386_stack_entry_requires_a_log_only_for_derived_documents() -> Result<()> {
+        let root = TestStore::new()?;
+        let mut output = native_output(None);
+        let old = save_output_for_sweep(&root.0, BINARY_ID, GRAPH_ID, &output, None)?;
+        let (_, bytes, _) = pack_layout(&root.0, &old.artifact_id)?;
+        let mut manifest = decode_manifest(bytes.as_bytes(), &old.artifact_id, BINARY_ID, ENTRY)?;
+        output.profile = profile::with_elf_i386_stack_words(output.profile);
+        assert!(output.profile.has_elf_i386_stack_words());
+        manifest.semantic_profile = output.profile.id;
+        let changed = serde_json::to_vec(&manifest)?;
+        let digest = format!("{:x}", Sha256::digest(&changed));
+        let error = decode_manifest(&changed, &digest, BINARY_ID, ENTRY).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("require recorded callee answers")
+        );
+        assert!(save_output_for_sweep(&root.0, BINARY_ID, GRAPH_ID, &output, None).is_err());
+        save_output_for_sweep(
+            &root.0,
+            BINARY_ID,
+            GRAPH_ID,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
+        save_output(&root.0, BINARY_ID, GRAPH_ID, &output)?;
         Ok(())
     }
 

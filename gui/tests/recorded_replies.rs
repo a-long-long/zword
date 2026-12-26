@@ -22,7 +22,11 @@ fn fixture(name: &str) -> Value {
 /// Frame a fixture as the server would send it, decode the line and
 /// unwrap the tool answer.
 fn through_wire(name: &str, id: u64) -> Result<Value, CallError> {
-    let line = json!({"jsonrpc": "2.0", "id": id, "result": fixture(name)}).to_string() + "\n";
+    decode_result(fixture(name), id)
+}
+
+fn decode_result(result: Value, id: u64) -> Result<Value, CallError> {
+    let line = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string() + "\n";
     match decode_line(&line).unwrap().unwrap() {
         Incoming::Response { id: got, result } => {
             assert_eq!(got, id);
@@ -131,6 +135,239 @@ fn decompile_compact_evidence_lines_cite_instructions() {
     assert_eq!(ret.call_sites[0].bytes, "e883010000");
     let cited: Vec<u64> = ret.cited().iter().map(|s| s.address).collect();
     assert_eq!(cited, [0x1_4000_1062, 0x1_4000_1078]);
+}
+
+/// A Mach-O arm64 function that is partial for one unrendered
+/// floating-point value (0.2.4 engine, `hier-macho-O2.dylib` at 0x56c):
+/// the decompile answer counts the unknown, one diagnostics read names it,
+/// and the status hover and Details show the reason, not only the note.
+#[test]
+fn a_partial_answer_names_its_unknowns_from_one_diagnostics_read() {
+    use zword_gui::views::pseudocode;
+
+    let mut dec = Decompilation::parse(&through_wire("decompile_partial_float", 30).unwrap());
+    assert_eq!(dec.status, Status::Partial);
+    assert_eq!(dec.unknown_count, 1);
+    assert!(dec.unknowns.is_none());
+    // The generic note alone does not say why.
+    assert!(
+        dec.note
+            .as_deref()
+            .unwrap()
+            .contains("inferred calling convention")
+    );
+    let request = dec
+        .unknowns_request()
+        .expect("a partial answer with unknowns asks");
+    assert_eq!(request["address"], "0x56c");
+    assert_eq!(request["binary_id"], dec.binary_id.as_deref().unwrap());
+    assert_eq!(request["artifact_id"], dec.artifact_id.as_deref().unwrap());
+    assert_eq!(request["offset"], 0);
+    assert_eq!(request["limit"], 8);
+    dec.set_unknowns(through_wire("decompilation_diagnostics", 31).map_err(|e| format!("{e:?}")));
+    // Read once: the answer does not ask again.
+    assert!(dec.unknowns_request().is_none());
+    let unknowns = dec.unknowns.as_ref().unwrap();
+    assert_eq!(unknowns.total, 1);
+    assert!(unknowns.error.is_none());
+    assert_eq!(unknowns.rows.len(), 1);
+    assert_eq!(unknowns.rows[0].address, Some(0x56c));
+    assert_eq!(
+        unknowns.rows[0].reason,
+        "floating-point return value is not rendered"
+    );
+    let row = pseudocode::status_row(&dec, None).unwrap();
+    let hover = row.reasons.join("\n");
+    assert!(
+        hover.contains("0x56c: floating-point return value is not rendered"),
+        "{hover}"
+    );
+    // The reason comes before the generic note.
+    let reason = hover.find("floating-point").unwrap();
+    let note = hover.find("inferred calling convention").unwrap();
+    assert!(reason < note, "{hover}");
+    assert!(!hover.contains("more"), "{hover}");
+
+    // A complete answer counts none and asks nothing.
+    let mut complete = through_wire("decompile_partial_float", 32).unwrap();
+    complete["decompilation"]["unknown_count"] = json!(0);
+    assert!(Decompilation::parse(&complete).unknowns_request().is_none());
+}
+
+/// Many unknowns: the hover names the first four, Details the eight read,
+/// each with "and N more" counting the unsaved ones too; a row without an
+/// address shows its reason alone; a failed read keeps the count.
+#[test]
+fn unknowns_are_bounded_with_the_rest_counted() {
+    use zword_gui::views::pseudocode;
+
+    let mut dec = Decompilation::parse(&through_wire("decompile_partial_float", 33).unwrap());
+    dec.unknown_count = 12;
+    let rows: Vec<Value> = (0..8)
+        .map(|i| match i {
+            0 => json!({"address": null, "reason": "the order between integer and floating-point parameters is not determined by the registers the body reads"}),
+            _ => json!({"address": format!("0x{:x}", 0x56c + 4 * i), "reason": format!("reason {i}")}),
+        })
+        .collect();
+    let page = json!({"structuredContent": {
+        "unknown_count": 12, "omitted_unknowns": 3, "unknowns": rows,
+        "offset": 0, "next_offset": 8
+    }});
+    dec.set_unknowns(decode_result(page, 34).map_err(|e| format!("{e:?}")));
+    let unknowns = dec.unknowns.as_ref().unwrap();
+    assert_eq!(unknowns.total, 15);
+    assert_eq!(unknowns.rows.len(), 8);
+    assert_eq!(unknowns.rows[0].address, None);
+    assert_eq!(unknowns.more(unknowns.rows.len()), 7);
+    let details = unknowns.lines(8);
+    assert_eq!(details.len(), 9);
+    assert_eq!(details[1], "0x570: reason 1");
+    assert_eq!(details[8], "and 7 more");
+    let hover = pseudocode::status_row(&dec, None).unwrap().reasons;
+    assert!(
+        hover
+            .iter()
+            .any(|line| line.contains("15 effects not resolved")),
+        "{hover:?}"
+    );
+    assert!(hover.iter().any(|line| line.trim() == "the order between integer and floating-point parameters is not determined by the registers the body reads"), "{hover:?}");
+    assert!(
+        hover.iter().any(|line| line.trim() == "0x578: reason 3"),
+        "{hover:?}"
+    );
+    assert!(
+        !hover.iter().any(|line| line.contains("reason 4")),
+        "{hover:?}"
+    );
+    assert!(
+        hover.iter().any(|line| line.trim() == "and 11 more"),
+        "{hover:?}"
+    );
+
+    // The read failed: the count stays, with why.
+    let mut failed = Decompilation::parse(&through_wire("decompile_partial_float", 35).unwrap());
+    failed.set_unknowns(Err("artifact not found".into()));
+    let unknowns = failed.unknowns.as_ref().unwrap();
+    assert_eq!((unknowns.total, unknowns.rows.len()), (1, 0));
+    let hover = pseudocode::status_row(&failed, None)
+        .unwrap()
+        .reasons
+        .join("\n");
+    assert!(hover.contains("1 effect not resolved"), "{hover}");
+    assert!(
+        hover.contains("The reasons were not read (artifact not found)"),
+        "{hover}"
+    );
+}
+
+#[test]
+fn declared_elf_start_does_not_require_an_index_row_or_upgrade_coverage() {
+    let result = json!({"structuredContent": {
+        "address_match": "elf_symbol", "address": "0x40010a", "function": null,
+        "status": "partial", "partial_reasons": ["partial index"],
+        "decompilation": {"status": "complete"}, "inferred": ["pseudocode"]
+    }});
+    let reply = decode_result(result, 20).unwrap();
+    let dec = Decompilation::parse(&reply);
+    assert!(dec.declared_elf_start);
+    assert_eq!(dec.address, Some(0x40010a));
+    assert!(dec.name.is_none() && dec.named_by.is_empty());
+    assert_eq!(dec.status, Status::Partial);
+    assert_eq!(dec.partial_reasons, ["partial index"]);
+    assert_eq!(dec.coverage_status, Status::Complete);
+    assert_eq!(dec.inferred, ["pseudocode"]);
+}
+
+#[test]
+fn only_an_explicit_elf_symbol_match_declares_the_start() {
+    let mut reply = json!({
+        "status": "complete", "address": "0x8048108",
+        "function": {"address": "0x8048108", "name": "start", "named_by": ["symbol"]}
+    });
+    assert!(!Decompilation::parse(&reply).declared_elf_start);
+    for other in [
+        "entry",
+        "body",
+        "assumed_entry",
+        "unresolved",
+        "elf_symbol\n",
+        "new_kind",
+    ] {
+        reply["address_match"] = json!(other);
+        assert!(!Decompilation::parse(&reply).declared_elf_start);
+    }
+    reply["address_match"] = Value::Null;
+    assert!(!Decompilation::parse(&reply).declared_elf_start);
+    reply["address_match"] = json!("elf_symbol");
+    reply["status"] = json!("failed");
+    assert!(!Decompilation::parse(&reply).declared_elf_start);
+    reply["status"] = json!("complete");
+    reply["address"] = json!("bad");
+    assert!(!Decompilation::parse(&reply).declared_elf_start);
+    reply.as_object_mut().unwrap().remove("address");
+    let fallback = Decompilation::parse(&reply);
+    assert_eq!(fallback.address, Some(0x8048108));
+    assert!(!fallback.declared_elf_start);
+}
+
+#[test]
+fn thumb_declaration_tracks_the_selected_answer_across_pages_and_renames() {
+    use zword_gui::model::AppState;
+    use zword_gui::worker::Event;
+
+    let mut reply = json!({
+        "address_match": "elf_symbol", "address": "0x8048108", "status": "complete",
+        "function": {"address": "0x8048108", "name": "start", "named_by": ["symbol"]},
+        "decompilation": {"artifact_id": "a"}, "lines": [{"text": "int start(void)"}],
+        "next_offset": 1
+    });
+    let result = json!({"content": [{"type": "text", "text": reply.to_string()}]});
+    let first = Decompilation::parse(&decode_result(result, 21).unwrap());
+    let mut state = AppState::default();
+    state.begin_select(0x8048109, 7);
+    state.apply(Event::Decompiled {
+        selection: 7,
+        address: 0x8048109,
+        result: Box::new(first),
+        elapsed: Default::default(),
+    });
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(view.address, 0x8048109);
+    assert!(view.pseudocode_loading);
+    let dec = view.decompilation.as_ref().unwrap();
+    assert_eq!(dec.address, Some(0x8048108));
+    assert_eq!(dec.name.as_deref(), Some("start"));
+    assert_eq!(dec.named_by, ["symbol"]);
+    assert!(dec.declared_elf_start);
+
+    // Reading the same artifact by canonical address can report an ordinary entry.
+    reply["address_match"] = json!("entry");
+    reply["next_offset"] = Value::Null;
+    reply["lines"] = json!([{"text": "return 42;"}]);
+    state.apply(Event::DecompileMore {
+        selection: 7,
+        lines: Decompilation::parse(&reply).lines,
+        done: true,
+    });
+    reply["lines"] = json!([
+        {"text": "int start(void)", "annotated_text": "int renamed(void)"}, {"text": "return 42;"}
+    ]);
+    let refresh = |selection, reply: &Value| Event::DecompileRefreshed {
+        selection,
+        result: Ok(Box::new(Decompilation::parse(reply))),
+    };
+    state.apply(refresh(7, &reply));
+    reply["decompilation"]["artifact_id"] = json!("b");
+    state.apply(refresh(6, &reply));
+    let view = state.view.as_ref().unwrap();
+    assert!(!view.pseudocode_loading);
+    assert_eq!(view.lines()[0].shown(), "int renamed(void)");
+    assert_eq!(view.lines()[1].shown(), "return 42;");
+    assert!(view.decompilation.as_ref().unwrap().declared_elf_start);
+    state.apply(refresh(7, &reply));
+    let replacement = state.view.unwrap().decompilation.unwrap();
+    assert_eq!(replacement.artifact_id.as_deref(), Some("b"));
+    assert!(!replacement.declared_elf_start);
 }
 
 #[test]

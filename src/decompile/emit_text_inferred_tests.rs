@@ -102,6 +102,59 @@ fn a_parameter_read_only_at_32_bits_is_declared_at_32_bits() {
     assert_eq!(row.source, "inferred_from_use");
 }
 
+/// Both operands are the same widened value: a cast stays on one of them, or
+/// C would compute the result in 32 bits and lose its upper half.
+#[test]
+fn a_widened_value_combined_with_itself_is_computed_at_the_full_width() {
+    // mov eax, ecx; lea r9, [rax+rax]; mov [rdx], r9; mov [r8], ecx; ret
+    let code: [&[u8]; 5] = [
+        &[0x89, 0xc8],
+        &[0x4c, 0x8d, 0x0c, 0x00],
+        &[0x4c, 0x89, 0x0a],
+        &[0x41, 0x89, 0x08],
+        RET,
+    ];
+    let now = run_with(&block(&code), profile::current());
+    let now = now.decompilation.text();
+    assert!(now.contains(" = rcx + (uint64_t)rcx;"), "{now}");
+    let (_, saved, _) = texts(&code);
+    assert!(saved.contains(" = rcx + rcx;"), "{saved}");
+
+    let returned = |multiply: &str, profile| {
+        let graph = super::tail_paths_tests::graph_of(
+            "elf",
+            "aarch64",
+            &[
+                (
+                    0x1000,
+                    &[("60000034", "conditional_branch", &[0x100c, 0x1004])],
+                ), // cbz w0, +12
+                (
+                    0x1004,
+                    &[(multiply, "next", &[]), ("c0035fd6", "return", &[])],
+                ),
+                (0x100c, &[("c0035fd6", "return", &[])]),
+            ],
+        );
+        let output = run_with(&graph, profile);
+        let text = output.decompilation.text();
+        let line = text.lines().find(|line| line.contains(" * "));
+        line.unwrap_or_else(|| panic!("{text}")).trim().to_owned()
+    };
+    // umull x0, w0, w0
+    let unsigned = returned("007ca09b", profile::current());
+    assert_eq!(unsigned, "return (uint32_t)x0 * (uint64_t)(uint32_t)x0;");
+    // A plan made before 0.2.5 keeps its text.
+    let saved = returned("007ca09b", profile::before_outputs_025());
+    assert_eq!(saved, "return (uint32_t)x0 * (uint32_t)x0;");
+    // smull x0, w0, w0
+    let signed = returned("007c209b", profile::current());
+    assert_eq!(
+        signed,
+        "return (uint64_t)(int32_t)(uint32_t)x0 * (uint64_t)(int32_t)(uint32_t)x0;"
+    );
+}
+
 #[test]
 fn mixed_boolean_add_keeps_the_native_sum_and_its_citations() {
     use super::pipeline::{Context, run};

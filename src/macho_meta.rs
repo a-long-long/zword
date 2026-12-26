@@ -475,6 +475,21 @@ pub trait PointerSource {
     fn read_ptr(&self, address: u64) -> PtrRead;
     /// A short name of the decoding, reported in responses.
     fn describe(&self) -> &'static str;
+    /// Whether the image is one of a dyld shared cache, whose structures also
+    /// point into the rest of the cache.
+    fn in_shared_cache(&self) -> bool {
+        false
+    }
+    /// `length` bytes at an address that no copied section covers, from the
+    /// rest of the cache.
+    fn bytes_outside(&self, _address: u64, _length: usize) -> Option<Vec<u8>> {
+        None
+    }
+    /// The NUL-terminated UTF-8 string at such an address, at most
+    /// [`MAX_STRING_BYTES`] long.
+    fn string_outside(&self, _address: u64) -> Option<String> {
+        None
+    }
 }
 
 /// Stored pointers of an image without chained fixups: the stored value is

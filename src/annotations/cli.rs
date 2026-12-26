@@ -24,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_REVISION_BYTES, Source,
+    MAX_REVISION_BYTES, MAX_TREE_BYTES, Source,
     tools::{self, Listing, Writer},
 };
 use crate::onecall::{Detail, Session};
@@ -95,10 +95,10 @@ pub struct AnnotateArgs {
 fn read_bounded(path: &str) -> Result<Vec<u8>> {
     let file = fs::File::open(path).with_context(|| format!("opening {path}"))?;
     let mut bytes = Vec::new();
-    file.take(MAX_REVISION_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(MAX_TREE_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= MAX_REVISION_BYTES,
-        "{path} exceeds {MAX_REVISION_BYTES} bytes"
+        bytes.len() as u64 <= MAX_TREE_BYTES,
+        "{path} exceeds {MAX_TREE_BYTES} bytes"
     );
     Ok(bytes)
 }
@@ -444,7 +444,10 @@ mod private_windows_export_tests {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ImportArgs {
-    /// The document written by annotations-export.
+    /// The document written by annotations-export. For a PlayStation Vita
+    /// module, also a NID database in the YAML form VitaSDK uses: the names
+    /// it gives the module's imports and exports are saved. A folder of such
+    /// files, one a module, is read as one database.
     pub file: PathBuf,
     /// Also remove the entries the document does not hold.
     #[arg(long)]
@@ -456,29 +459,58 @@ pub struct ImportArgs {
     pub writer: WriterArgs,
 }
 
+fn is_vita(session: &Session<'_>) -> Result<bool> {
+    let snapshot = crate::store::open_snapshot(session.root, session.binary_id)?;
+    Ok(crate::vita::probe_file(&snapshot)?.is_some())
+}
+
 pub fn import(session: &Session<'_>, args: &ImportArgs) -> Result<Value> {
     let path = args.file.to_string_lossy();
-    // Read straight into the import's own form, without a JSON tree of the
-    // whole document; any other JSON falls back to the general reader for
-    // its exact answer.
-    let file = fs::File::open(&*path).with_context(|| format!("opening {path}"))?;
-    ensure!(
-        file.metadata()?.len() <= MAX_REVISION_BYTES,
-        "{path} exceeds {MAX_REVISION_BYTES} bytes"
-    );
-    let reader = std::io::BufReader::with_capacity(1 << 16, file.take(MAX_REVISION_BYTES + 1));
-    if let Ok(document) = serde_json::from_reader::<_, tools::ImportDocument>(reader) {
-        return tools::import_document(
+    if args.file.is_dir() {
+        ensure!(is_vita(session)?, "{path} is a folder, not a document");
+        return tools::import(
             session.root,
             session.binary_id,
-            document,
+            &Value::String(crate::vita::nid_db::read_directory(&args.file)?),
             args.replace,
             args.allow_other_binary,
             &args.writer.writer()?,
         );
     }
+    // Read straight into the import's own form, without a JSON tree of the
+    // whole document; any other JSON of a size that fits a tree falls back
+    // to the general reader for its exact answer.
+    let file = fs::File::open(&*path).with_context(|| format!("opening {path}"))?;
+    let length = file.metadata()?.len();
+    ensure!(
+        length <= MAX_REVISION_BYTES,
+        "{path} exceeds {MAX_REVISION_BYTES} bytes"
+    );
+    let reader = std::io::BufReader::with_capacity(1 << 16, file.take(MAX_REVISION_BYTES + 1));
+    match serde_json::from_reader::<_, tools::ImportDocument>(reader) {
+        Ok(document) => {
+            return tools::import_document(
+                session.root,
+                session.binary_id,
+                document,
+                args.replace,
+                args.allow_other_binary,
+                &args.writer.writer()?,
+            );
+        }
+        Err(error) if length > MAX_TREE_BYTES => {
+            return Err(error).context("the file is not an annotation document");
+        }
+        Err(_) => {}
+    }
     let bytes = read_bounded(&path)?;
-    let document: Value = serde_json::from_slice(&bytes).context("the file is not JSON")?;
+    let document: Value = match serde_json::from_slice(&bytes) {
+        Ok(document) => document,
+        Err(_) if is_vita(session)? => {
+            Value::String(String::from_utf8(bytes).context("the NID database is not UTF-8")?)
+        }
+        Err(error) => return Err(error).context("the file is not JSON"),
+    };
     tools::import(
         session.root,
         session.binary_id,

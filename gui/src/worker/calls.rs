@@ -312,6 +312,7 @@ mod tests {
                 total: Some(2),
                 next_offset: Some(1),
                 warnings: Vec::new(),
+                limit_hit: None,
             }),
             (100, _) => Ok(ReferencePage {
                 status: Status::Partial,
@@ -319,6 +320,7 @@ mod tests {
                 total: Some(2),
                 next_offset: None,
                 warnings: vec!["bounded".into()],
+                limit_hit: None,
             }),
             _ => Ok(ReferencePage {
                 status: Status::Complete,
@@ -326,6 +328,7 @@ mod tests {
                 total: Some(2),
                 next_offset: None,
                 warnings: Vec::new(),
+                limit_hit: None,
             }),
         }
     }

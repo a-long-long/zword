@@ -971,6 +971,13 @@ class DialectFairness(unittest.TestCase):
         bare = T.zword_unit(plain, L.ABI_MS, lambda n: "fn:0x2000", set())
         self.assertIn("sub_2000(rcx, 1, rsp - 0x18, rcx)", unit.source)
         self.assertEqual(unit.source, bare.source)
+        # A parameter with the same mark in the header is one like the others.
+        marked[0] = "uint64_t sub_1000(uint64_t rcx, /*?*/ uint64_t rdx, /*?*/ uint64_t r8) {"
+        plain[0] = "uint64_t sub_1000(uint64_t rcx, uint64_t rdx, uint64_t r8) {"
+        unit = T.zword_unit(marked, L.ABI_MS, lambda n: "fn:0x2000", set())
+        bare = T.zword_unit(plain, L.ABI_MS, lambda n: "fn:0x2000", set())
+        self.assertIn("uint64_t r8", unit.source)
+        self.assertEqual(unit.source, bare.source)
         # An uncertain argument followed by a certain one stays in place.
         marked[1] = "    return sub_2000(rcx, /*?*/ rsp - 0x18, 7);"
         unit = T.zword_unit(marked, L.ABI_MS, lambda n: "fn:0x2000", set())
@@ -1315,6 +1322,58 @@ int main(int argc, char **argv) {
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_scalar_sse_lane_wrappers(self):
+        """Bit 118 keeps the low IEEE 754 bits under the supplied MXCSR."""
+        program = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+#define CHECK(test) do { if (!(test)) { printf("failed at %d\n", __LINE__); return 1; } } while (0)
+#define QNAN64 0x7ff800000000deadULL
+#define QNAN32 0x7fc0deadU
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        (void)zw_divss(0x1d80, 1.0f, 0.0f);
+        return 1;
+    }
+    CHECK(zw_bits32(zw_as_float(QNAN32)) == QNAN32);
+    CHECK(zw_bits64(zw_as_double(QNAN64)) == QNAN64);
+    CHECK(zw_bits32(zw_addss(0x1f80, 1.0f, 2.0f)) == 0x40400000);
+    CHECK(zw_bits64(zw_addsd(0x1f80, 1.0, 2.0)) == 0x4008000000000000ULL);
+    CHECK(zw_bits32(zw_subss(0x1f80, 1.0f, 2.0f)) == 0xbf800000);
+    CHECK(zw_bits64(zw_subsd(0x1f80, 1.0, 2.0)) == 0xbff0000000000000ULL);
+    CHECK(zw_bits32(zw_mulss(0x1f80, -0.0f, 2.0f)) == 0x80000000);
+    CHECK(zw_bits64(zw_mulsd(0x1f80, -0.0, 2.0)) == 0x8000000000000000ULL);
+    /* One third rounds up in binary32 and down in binary64 at nearest.
+     * Change MXCSR.RC to round down and up respectively. */
+    CHECK(zw_bits32(zw_divss(0x1f80, 1.0f, 3.0f)) == 0x3eaaaaab);
+    CHECK(zw_bits32(zw_divss(0x3f80, 1.0f, 3.0f)) == 0x3eaaaaaa);
+    CHECK(zw_bits64(zw_divsd(0x1f80, 1.0, 3.0)) == 0x3fd5555555555555ULL);
+    CHECK(zw_bits64(zw_divsd(0x5f80, 1.0, 3.0)) == 0x3fd5555555555556ULL);
+    CHECK(zw_bits32(zw_addss(0x1f80, zw_as_float(QNAN32), 0.0f)) == QNAN32);
+    CHECK(zw_bits64(zw_mulsd(0x1f80, zw_as_double(QNAN64), 0.0)) == QNAN64);
+    /* DAZ treats a subnormal input as zero. FTZ flushes a tiny result. */
+    CHECK(zw_bits32(zw_addss(0x1fc0, zw_as_float(1), 0.0f)) == 0);
+    CHECK(zw_bits64(zw_divsd(0x9f80, zw_as_double(1ULL << 52), 2.0)) == 0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="zword-scalar-sse-") as tmp:
+            src, exe = Path(tmp) / "t.c", Path(tmp) / "t"
+            src.write_text(program)
+            for opt in ("-O0", "-O2"):
+                with self.subTest(optimization=opt):
+                    subprocess.run(["clang", opt, "-std=gnu11", "-I", str(HERE.parents[2] / "include"),
+                                    "-I", str(HERE / "harness"), str(src), "-o", str(exe)], check=True)
+                    out = subprocess.run([str(exe)], capture_output=True, text=True)
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    out = subprocess.run([str(exe), "unmasked"], capture_output=True, text=True)
+                    self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+                    self.assertIn("stop x86 float with unmasked MXCSR exceptions", out.stdout)
+
 
 @unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
 class ZwordHeaderBitCounts(unittest.TestCase):
@@ -1487,6 +1546,254 @@ int main(int argc, char **argv) {
                 self.assertIn(reason, out.stdout, arg)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderWideFlags(unittest.TestCase):
+    """The results and the flags of the one-operand multiplies and divides at
+    every width, against the processor's own instructions."""
+
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+static zw_state run(const char *name, uint64_t a, uint64_t d, uint64_t m) {
+    return zw_effect(name, (zw_state){.rax = a, .rdx = d, .src = m,
+                                      .set = ZW_HAS(rax) | ZW_HAS(rdx) | ZW_HAS(src)});
+}
+static void show(zw_state o) {
+    printf("%llx/%llx/%d%d ", o.rax, o.rdx, zw_flag(ZW_FLAG_CARRY, o.flags), zw_x86_cond(ZW_CC_O, o.flags));
+}
+static int failed;
+#define CHECK(op, name, type, a0, d0, m0, multiply) do {                                          \
+        uint64_t a_ = (a0), d_ = (d0), m_ = (m0);                                                 \
+        unsigned char c_, o_;                                                                     \
+        zw_state s_ = run(name, a_, d_, m_);                                                      \
+        __asm__ volatile(op " %4" : "+a"(a_), "+d"(d_), "=@ccc"(c_), "=@cco"(o_) : "r"((type)m_)); \
+        if (s_.rax != a_ || s_.rdx != d_                                                          \
+            || (multiply && (zw_flag(ZW_FLAG_CARRY, s_.flags) != c_                               \
+                             || zw_x86_cond(ZW_CC_O, s_.flags) != o_)))                           \
+            failed++;                                                                             \
+    } while (0)
+#define WIDTH(bits, suffix, type, signed_type) do {                                               \
+        type low = (type)m | 1;                                                                   \
+        /* Dividends whose quotient fits: the high half is below the divisor, or the             \
+         * dividend is the sign extension of its low half. */                                     \
+        uint64_t high = (d & ~(uint64_t)zw_mask(bits)) | (type)d % low;                           \
+        type sign = (signed_type)(type)a < 0 ? (type)-1 : 0;                                      \
+        uint64_t filled = (d & ~(uint64_t)zw_mask(bits)) | sign;                                  \
+        uint64_t unsigned8 = (a & ~0xff00ULL) | ((d & 0xff) % (low & 0xff)) << 8;                 \
+        uint64_t signed8 = (a & ~0xff00ULL) | (a & 0x80 ? 0xff00 : 0);                            \
+        CHECK("mul" suffix, "x86_wide_multiply_bits" #bits, type, a, d, m, 1);                    \
+        CHECK("imul" suffix, "x86_wide_multiply_bits" #bits "_signed", type, a, d, m, 1);         \
+        CHECK("div" suffix, "x86_divide_bits" #bits, type, bits == 8 ? unsigned8 : a, high, low, 0); \
+        if (low != (type)-1)                                                                      \
+            CHECK("idiv" suffix, "x86_divide_bits" #bits "_signed", type, bits == 8 ? signed8 : a, \
+                  filled, low, 0);                                                                \
+    } while (0)
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        zw_state s;
+        switch (argv[1][0]) {
+        case 'z': s = run("x86_wide_multiply_bits64", 2, 0, 3); return zw_x86_cond(ZW_CC_E, s.flags);
+        case 'l': s = run("x86_wide_multiply_bits32_signed", 2, 0, 3); return zw_x86_cond(ZW_CC_L, s.flags);
+        case 'c': s = run("x86_divide_bits64", 7, 0, 2); return zw_flag(ZW_FLAG_CARRY, s.flags);
+        case 'q': run("x86_divide_bits8", 0x1000, 0, 1); return 0;
+        default:  /* imul r64, r64: only CF and OF are defined */
+            return zw_flag(ZW_FLAG_SIGN, zw_flags(ZW_RULE_X86_SIGNED_MULTIPLY, ZW_OP_MULTIPLY, 64, 2,
+                                                  (zw_u128[]){0, 2, 3}));
+        }
+    }
+    show(run("x86_wide_multiply_bits64", 0x100000000ULL, 9, 0xffffffffULL));
+    show(run("x86_wide_multiply_bits64", 0x100000000ULL, 9, 0x100000000ULL));
+    show(run("x86_wide_multiply_bits64_signed", 0x4000000000000000ULL, 9, 2));
+    show(run("x86_wide_multiply_bits64_signed", -3ULL, 9, 5));
+    show(run("x86_wide_multiply_bits16", 0x1111222233334000ULL, 0xaaaabbbbccccddddULL, 8));
+    show(run("x86_wide_multiply_bits8", 0x1122334455667710ULL, 9, 0x10));
+    show(run("x86_wide_multiply_bits8_signed", 0xff, 9, 0x7f));
+    printf("\n");
+    uint64_t state = 0x9e3779b97f4a7c15ULL, v[3];
+    for (int round = 0; round < 20000; round++) {
+        for (int i = 0; i < 3; i++) {
+            state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+            /* Every other value is short, so that products fit too. */
+            v[i] = round & (1 << i) ? state >> (state & 63) : state;
+        }
+        uint64_t a = v[0], d = v[1], m = v[2];
+        WIDTH(8, "b", uint8_t, int8_t);
+        WIDTH(16, "w", uint16_t, int16_t);
+        WIDTH(32, "l", uint32_t, int32_t);
+        WIDTH(64, "q", uint64_t, int64_t);
+    }
+    printf("%d\n", failed);
+    return 0;
+}
+"""
+
+    def test_results_and_flags_are_the_processors(self):
+        tmp = Path(tempfile.mkdtemp(prefix="zword-wide-flags-test-"))
+        try:
+            (tmp / "t.c").write_text(self.PROGRAM)
+            repo = HERE.parents[2]
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(repo / "include"), "-I", str(HERE / "harness"),
+                            str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            # Worked by hand from the Intel SDM; the last word counts the
+            # differences from the processor.
+            self.assertEqual(out.stdout.split(), [
+                "ffffffff00000000/0/00",                  # 2^32 * (2^32 - 1) fits
+                "0/1/11",                                 # 2^32 * 2^32 = 2^64
+                "8000000000000000/0/11",                  # 2^62 * 2 = 2^63 is no int64_t
+                "fffffffffffffff1/ffffffffffffffff/00",   # -3 * 5 = -15
+                "1111222233330000/aaaabbbbcccc0002/11",   # 0x4000 * 8 = 0x2_0000: DX 2, AX 0
+                "1122334455660100/9/11",                  # 0x10 * 0x10 = 0x100: AX, and RDX is kept
+                "ff81/9/00",                              # -1 * 127 = -127
+                "0",
+            ])
+            undefined = "stop read of a flag a multiply or divide leaves undefined"
+            for arg, reason in (("z", undefined), ("l", undefined), ("c", undefined), ("i", undefined),
+                                ("q", "stop divide overflow")):
+                out = subprocess.run([str(tmp / "t"), arg], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 3, arg + out.stdout)
+                self.assertIn(reason, out.stdout, arg)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ZwordIntrinsicWidths(unittest.TestCase):
+    """An intrinsic has the width its name gives, and what the text computes
+    with it wraps there."""
+
+    LINES = [
+        "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+        "    uint64_t v1 = (__multiply_high_64(rdi, rsi) - rdx) / 2;",
+        "    uint64_t v2 = (__rotate_left32((uint32_t)rdi, 4) + 0xffffffff) / 2;",
+        "    uint64_t v3 = (__zext24_64((uint32_t)rdi) - rdx) / 2;",
+        "    uint128_t v4 = __add128((uint128_t)rdi << 64, rsi);",
+        "    return v1 ^ v2 ^ v3 ^ (uint64_t)(v4 >> 64);",
+        "}"]
+
+    def test_the_helper_result_has_the_width_of_the_name(self):
+        source = T.zword_unit(self.LINES, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        for line in ("#define __multiply_high_64(a, b) ((uint64_t)zw_mulh(0, 64, (a), (b)))",
+                     "#define __rotate_left32(a, b) ((uint32_t)zw_bin(ZW_OP_ROTATE_LEFT, 32, (a), (b)))",
+                     "#define __zext24_64(a) ((uint64_t)zw_zext(24, 64, (a)))",
+                     "#define __add128(a, b) zw_bin(ZW_OP_ADD, 128, (a), (b))"):
+            self.assertIn(line, source)
+
+    @unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+    def test_arithmetic_on_a_result_wraps_at_its_width(self):
+        source = T.zword_unit(self.LINES, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        defines = "\n".join(line for line in source.splitlines() if line.startswith("#define __"))
+        program = """
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\\n", reason); exit(3); }
+""" + defines + """
+int main(void) {
+    uint64_t a = 0x8000000000000000ULL, b = 4, c = 5;
+    printf("%llx ", (unsigned long long)((__multiply_high_64(a, b) - c) / 2));
+    printf("%llx ", (unsigned long long)((__rotate_left32((uint32_t)0x10, 4) + 0xffffffff) / 2));
+    printf("%llx\\n", (unsigned long long)((__zext24_64((uint32_t)3) - c) / 2));
+    return 0;
+}
+"""
+        tmp = Path(tempfile.mkdtemp(prefix="zword-width-test-"))
+        try:
+            (tmp / "t.c").write_text(program)
+            repo = HERE.parents[2]
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(repo / "include"), "-I", str(HERE / "harness"),
+                            str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            # The high half is 2: 2 - 5 = 2^64 - 3; 0x100 - 1 = 0xff at 32
+            # bits; 3 - 5 = 2^64 - 2. Each is halved.
+            self.assertEqual(out.stdout.split(), ["7ffffffffffffffe", "7f", "7fffffffffffffff"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ZwordAarch64SystemTranslation(unittest.TestCase):
+    # IR schema 47 and PAC-LR. Only translate and type-check these fixtures.
+    LINES = [
+        "uint64_t sub_1000(uint64_t x0) {",
+        "    uint64_t v1 = __mrs_tpidr_el1__x30();",
+        "    uint64_t v2 = __mrs_s3_5_c15_c1_2().x8;",
+        "    __msr_daif(x8=v2);",
+        "    __msr_ttbr0_el1();",
+        "    __msr_daifset_15();",
+        "    __msr_tindex(0x7f);",
+        "    __msr_tindex(x1=x0 & 0x7f);",
+        "    __dmb_ishst(); __dsb_sy(); __dsb_oshnxs(); __isb(); __clrex();",
+        "    __aarch64_pointer_auth_ia_authenticate(sp=sp, x30=v1, pc_modifier=0x0);",
+        "    return __aarch64_pointer_auth_ib_sign__x30(sp=sp, x30=v1, pc_modifier=0xfffffe000700c000);",
+        "}"]
+
+    def test_system_operations_use_the_effect_state(self):
+        unit = T.zword_unit(self.LINES, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        self.assertEqual(unit.callees, {})
+        self.assertIn('(zw_effect("mrs_tpidr_el1", (zw_state){.set = 0})).x30', unit.source)
+        self.assertIn('zw_effect("mrs_s3_5_c15_c1_2", (zw_state){.set = 0}).x8', unit.source)
+        self.assertIn('zw_effect("msr_daif", (zw_state){.x8 = (zr_u64)(v2), .set = ZW_HAS(x8)})', unit.source)
+        for field, value in (("src", "0x7f"), ("x1", "x0 & 0x7f")):
+            self.assertIn(f'zw_effect("msr_tindex", (zw_state){{.{field} = (zr_u64)({value}), '
+                          f'.set = ZW_HAS({field})}})', unit.source)
+        for name in ("msr_ttbr0_el1", "msr_daifset_15", "dmb_ishst", "dsb_sy", "dsb_oshnxs", "isb", "clrex"):
+            self.assertIn(f'zw_effect("{name}", (zw_state){{.set = 0}})', unit.source)
+        for pc in ("0x0", "0xfffffe000700c000"):
+            self.assertIn(f".pc_modifier = (zr_u64)({pc}), .set = ZW_HAS(sp) | ZW_HAS(x30) | ZW_HAS(pc_modifier)",
+                          unit.source)
+        header = (HERE.parents[2] / "include" / "zword.h").read_text()
+        self.assertIn("if (s.set & ZW_HAS(pc_modifier)) zr_stop(", header)
+
+    def test_x86_fences_use_the_effect_state(self):
+        lines = ["void sub_1000() {", "    __mfence();", "    __sfence();", "    __lfence();", "    __mfence(1);", "}"]
+        for abi in (L.ABI_SYSV, L.ABI_MS):
+            unit = T.zword_unit(lines, abi, lambda n: "unresolved:" + n, set())
+            self.assertEqual(list(unit.callees.values()), ["__mfence"])
+            for name in ("mfence", "sfence", "lfence"):
+                self.assertIn(f'zw_effect("{name}", (zw_state){{.set = 0}})', unit.source)
+        unit = T.zword_unit(lines[:2] + ["}"], L.ABI_SYSV, lambda n: "import:" + n, set())
+        self.assertEqual(list(unit.callees.values()), ["__mfence"])
+
+    def test_other_names_and_call_shapes_still_record_callees(self):
+        for abi, calls in ((L.ABI_A64, ["__mrs_custom_el1()", "__msr_daif(1)", "__dmb_ish(1)", "__isb_helper()",
+                                       "__msr_tindex()", "__msr_tindex(x1=x1)", "__msr_tindex(0x80)"]),
+                           (L.ABI_SYSV, ["__mrs_tpidr_el1__x0()", "__isb()"])):
+            for call in calls:
+                with self.subTest(abi=abi, call=call):
+                    lines = ["void sub_1000() {", "    " + call + ";", "}"]
+                    unit = T.zword_unit(lines, abi, lambda n: "unresolved:" + n, set())
+                    self.assertEqual(unit.callees, {0: call.split("(")[0]})
+                    self.assertNotIn("zw_effect", unit.source)
+
+    def test_image_symbols_with_matching_names_are_calls(self):
+        lines = ["uint64_t __sb() {", "    __sb();", "    __dmb_ish@PLT();", "    __msr_tindex(2);",
+                 "    __mrs_tpidr_el1__x0();", "    return __isb();", "}"]
+        known = {"__msr_tindex": "fn:0x2000", "__mrs_tpidr_el1__x0": frozenset({"fn:0x3000", "fn:0x4000"}),
+                 "__isb": "import:isb"}
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: known.get(n, "unresolved:" + n), set())
+        self.assertEqual(list(unit.callees.values()), ["__sb", "__dmb_ish@PLT", *known])
+        self.assertNotIn("zw_effect", unit.source)
+
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_syntax_on_aarch64_and_x86_64(self):
+        unit = T.zword_unit(self.LINES, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        source = unit.source + '\n_Static_assert(ZW_pc_modifier < 128, "pc_modifier fits the effect mask");\n'
+        source += '_Static_assert(sizeof(((zw_state *)0)->pc_modifier) == 8, "64-bit PAC modifier");\n'
+        for target in ("aarch64-linux-gnu", "x86_64-linux-gnu"):
+            result = subprocess.run(["clang", "--target=" + target, "-std=gnu11", "-ffreestanding", "-Werror",
+                                     "-I", str(HERE / "harness"), "-I", str(HERE.parents[2] / "include"),
+                                     "-I", str(HERE / "shims"), "-fsyntax-only", "-x", "c", "-"],
+                                    input=source, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, f"{target}: {result.stderr[:2000]}")
 
 
 class ZwordWideOperandTranslation(unittest.TestCase):

@@ -173,7 +173,7 @@ These areas feed gates or tests, so they were audited but left as they are.
 
 - **`tests/fixtures/`** (1.4 MiB) holds only fixtures built from sources in the repository, each with a README giving the toolchain:
   - `classes/` (GCC, MinGW and clang-cl builds of `hier.cpp`);
-  - `types/pdb/` (clang/lld-link builds of `t.c` and `c.cpp`, freestanding, with no C runtime);
+  - `types/pdb/` (clang/lld-link builds of `t.c`, `c.cpp` and `m.cpp`, freestanding, with no C runtime, and rustc builds of `r.rs`, which hold a few small functions of Rust's `core`, MIT or Apache-2.0);
   - `types/dwarf/`, `macho_catch/`, `macho_fixups/` and `relocatable/` (all from local C/C++ sources);
   - `apple_platform/` (synthetic XZ, AAR and PBZX streams from `generate.py`; the `usr/lib/dyld` entry is generated data, not Apple's dyld);
   - `fuzz/` (three crafted inputs).

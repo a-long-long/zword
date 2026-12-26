@@ -1,0 +1,51 @@
+There are 21 section headers, starting at offset 0x10688:
+
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        00000000 000034 010008 00  AX  0   0  4
+  [ 2] .data             PROGBITS        00000000 01003c 000000 00  WA  0   0  1
+  [ 3] .bss              NOBITS          00000000 01003c 000000 00  WA  0   0  1
+  [ 4] .debug_info       PROGBITS        00000000 01003c 0000a7 00      0   0  1
+  [ 5] .rel.debug_info   REL             00000000 010500 000090 08   I 18   4  4
+  [ 6] .debug_abbrev     PROGBITS        00000000 0100e3 000092 00      0   0  1
+  [ 7] .debug_loc        PROGBITS        00000000 010175 00004f 00      0   0  1
+  [ 8] .debug_aranges    PROGBITS        00000000 0101c4 000020 00      0   0  1
+  [ 9] .rel.debug_aranges REL             00000000 010590 000010 08   I 18   8  4
+  [10] .debug_line       PROGBITS        00000000 0101e4 00004b 00      0   0  1
+  [11] .rel.debug_line   REL             00000000 0105a0 000008 08   I 18  10  4
+  [12] .debug_str        PROGBITS        00000000 01022f 0000fd 01  MS  0   0  1
+  [13] .comment          PROGBITS        00000000 01032c 00002e 01  MS  0   0  1
+  [14] .note.GNU-stack   PROGBITS        00000000 01035a 000000 00      0   0  1
+  [15] .debug_frame      PROGBITS        00000000 01035c 000030 00      0   0  4
+  [16] .rel.debug_frame  REL             00000000 0105a8 000020 08   I 18  15  4
+  [17] .ARM.attributes   ARM_ATTRIBUTES  00000000 01038c 000033 00      0   0  1
+  [18] .symtab           SYMTAB          00000000 0103c0 000120 10     19  16  4
+  [19] .strtab           STRTAB          00000000 0104e0 000020 00      0   0  1
+  [20] .shstrtab         STRTAB          00000000 0105c8 0000bd 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), y (purecode), p (processor specific)
+
+Symbol table '.symtab' contains 18 entries:
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+     0: 00000000     0 NOTYPE  LOCAL  DEFAULT  UND 
+     1: 00000000     0 FILE    LOCAL  DEFAULT  ABS far.c
+     2: 00000000     0 SECTION LOCAL  DEFAULT    1 .text
+     3: 00000000     0 SECTION LOCAL  DEFAULT    2 .data
+     4: 00000000     0 SECTION LOCAL  DEFAULT    3 .bss
+     5: 00000000     0 NOTYPE  LOCAL  DEFAULT    1 $a
+     6: 00000000     0 SECTION LOCAL  DEFAULT    4 .debug_info
+     7: 00000000     0 SECTION LOCAL  DEFAULT    6 .debug_abbrev
+     8: 00000000     0 SECTION LOCAL  DEFAULT    7 .debug_loc
+     9: 00000000     0 SECTION LOCAL  DEFAULT    8 .debug_aranges
+    10: 00000000     0 SECTION LOCAL  DEFAULT   10 .debug_line
+    11: 00000000     0 SECTION LOCAL  DEFAULT   12 .debug_str
+    12: 00000000     0 SECTION LOCAL  DEFAULT   14 .note.GNU-stack
+    13: 00000000     0 SECTION LOCAL  DEFAULT   15 .debug_frame
+    14: 00000000     0 SECTION LOCAL  DEFAULT   13 .comment
+    15: 00000000     0 SECTION LOCAL  DEFAULT   17 .ARM.attributes
+    16: 00000000     8 FUNC    GLOBAL DEFAULT    1 near_first
+    17: 00010000     8 FUNC    GLOBAL DEFAULT    1 far_second

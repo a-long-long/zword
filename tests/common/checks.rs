@@ -92,6 +92,7 @@ pub fn families() -> Vec<Family> {
             ..family("apfs", corpus::apfs_seeds, check_apfs, 4_000)
         },
         family("slb2", corpus::slb2_seeds, check_slb2, 20_000),
+        family("gba", corpus::gba_seeds, check_native, 1_200),
         family("dex", corpus::dex_seeds, check_dex, 20_000),
         family("jvm_class", corpus::jvm_seeds, check_jvm_class, 20_000),
         family("wasm", corpus::wasm_seeds, check_wasm, 1_500),
@@ -1011,6 +1012,7 @@ fn dispatch_seeds() -> Vec<Seed> {
         corpus::img4_seeds(),
         corpus::dmg_seeds(),
         corpus::slb2_seeds(),
+        corpus::gba_seeds(),
         corpus::dex_seeds(),
         corpus::jvm_seeds(),
         corpus::wasm_seeds(),

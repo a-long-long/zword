@@ -624,7 +624,12 @@ class ZwordDecompiler(Decompiler):
                         )
                     except Exception as e:  # noqa: BLE001 - the text stands without them
                         no_line_maps[label] = str(e)[:200]
-                funcs[name] = FunctionDecompilation(
+                # Two starts can print the same name: an ELF exports one
+                # name at several symbol versions (libbsd's strnunvis@@LIBBSD_0.2
+                # and strnunvis@LIBBSD_0.9.1). Keep both; the scorer relabels
+                # each by its address.
+                key = name if name not in funcs else f"{name}@0x{addr:x}"
+                funcs[key] = FunctionDecompilation(
                     name=name,
                     address=addr,
                     decompiled_code=code,

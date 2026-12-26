@@ -342,6 +342,25 @@ pub(crate) const HANDLER_KINDS_IN_CURRENT: bool = true;
 /// not a gap in the function, and a complete function carries it too.
 pub(crate) const HANDLER_PROVENANCE_PREFIX: &str = "Windows language handler provenance: ";
 
+/// Around the address and the proof in the provenance warning of a catch
+/// funclet that throws the exception again.
+const CATCH_FUNCLET: &str = "FH4 catch funclet at 0x";
+const RETHROWS: &str = " rethrows through ";
+
+/// The catch funclets of the function that never come back into it, because
+/// they throw the exception again: the first of each proof and how many there
+/// are ([`append_by_kind`]).
+pub(crate) fn rethrowing_catches(graph: &FunctionGraph) -> Vec<(u64, usize)> {
+    let of = |warning: &String| {
+        let text = warning.strip_prefix(HANDLER_PROVENANCE_PREFIX)?;
+        let (address, proof) = text.strip_prefix(CATCH_FUNCLET)?.split_once(RETHROWS)?;
+        let (_, count) = proof.rsplit_once(" (")?;
+        let (count, _) = count.split_once(' ')?;
+        Some((u64::from_str_radix(address, 16).ok()?, count.parse().ok()?))
+    };
+    graph.warnings.iter().filter_map(of).collect()
+}
+
 /// The store keeps a warning of at most 512 bytes and refuses a graph that
 /// has a longer one.
 const MAX_WARNING_BYTES: usize = 512;
@@ -427,7 +446,7 @@ pub(super) fn append_by_kind(
             push_warning(
                 &mut graph.warnings,
                 format!(
-                    "{HANDLER_PROVENANCE_PREFIX}FH4 catch funclet at 0x{first:x} rethrows through _CxxThrowException with both arguments null and has no normal continuation ({imported} proved catch funclets)"
+                    "{HANDLER_PROVENANCE_PREFIX}{CATCH_FUNCLET}{first:x}{RETHROWS}_CxxThrowException with both arguments null and has no normal continuation ({imported} proved catch funclets)"
                 ),
             );
         }
@@ -435,7 +454,7 @@ pub(super) fn append_by_kind(
             push_warning(
                 &mut graph.warnings,
                 format!(
-                    "{HANDLER_PROVENANCE_PREFIX}FH4 catch funclet at 0x{first:x} rethrows through a local CRT routine and KERNEL32!RaiseException with a noncontinuable C++ exception record and has no normal continuation ({} proved catch funclets)",
+                    "{HANDLER_PROVENANCE_PREFIX}{CATCH_FUNCLET}{first:x}{RETHROWS}a local CRT routine and KERNEL32!RaiseException with a noncontinuable C++ exception record and has no normal continuation ({} proved catch funclets)",
                     fh4.static_rethrow_catches.len()
                 ),
             );

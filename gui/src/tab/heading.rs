@@ -243,11 +243,14 @@ impl Tab {
                 format!(
                     "{} · {}",
                     text::counted(count, "function", "functions"),
-                    text::sentence_case(&format!("{} index", binary.list_status.label()))
+                    text::sentence_case(&format!("{} index", binary.index_status().label()))
                 ),
             );
-            if binary.list_status == crate::mcp::tools::Status::Partial
-                || !binary.partial_reasons.is_empty()
+            if !matches!(
+                binary.index_status(),
+                crate::mcp::tools::Status::Complete | crate::mcp::tools::Status::Missing
+            ) || !binary.partial_reasons.is_empty()
+                || !binary.index.warnings.is_empty()
             {
                 row = row
                     .tip(crate::views::function_list::index_tip(binary))

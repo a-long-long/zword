@@ -88,6 +88,7 @@ fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
 
 /// The names under which an instruction's text may mention a register of
 /// [`candidates`]: its whole-register and narrower names.
+#[cfg(test)]
 pub(crate) fn text_names(root: &str) -> Vec<String> {
     match root {
         "rcx" => ["rcx", "ecx", "cx", "cl", "ch"].map(str::to_owned).to_vec(),
@@ -225,9 +226,9 @@ fn fingerprint_bytes(fingerprint: &Fingerprint) -> usize {
         .sum()
 }
 
-/// What identifies an image for the cache: its layout and the bytes at its
-/// entry, so that every handle a sweep opens on one binary shares the
-/// summaries. Two binaries can share a key (a patched copy of a binary has
+/// What identifies an image for the cache: its layout, entry bytes and
+/// decoder policy. Every handle a sweep opens on one binary
+/// shares the key. Two binaries can share a key (a patched copy has
 /// its layout and usually its entry bytes): a summary is therefore reused
 /// only after every byte of the callee code it was computed from is read
 /// again and found equal ([`Fingerprint`]).
@@ -257,6 +258,16 @@ fn image_key_uncached(image: &crate::image::Image) -> u64 {
             segment.executable,
         )
             .hash(&mut hasher);
+    }
+    // The same instruction bytes may decode differently. Separate both
+    // sources of x1 decoding from the original unextended layout key.
+    if image.uses_arm64e_x1_decoder() {
+        let policy = if image.is_arm64e_x1() {
+            "arm64e.x1"
+        } else {
+            "fileset-arm64e-x1-v2"
+        };
+        policy.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -299,6 +310,9 @@ const DYLINKER_DEPTH: u32 = 1 << 27;
 /// Only a summary built with the new register branch proofs can answer
 /// for that profile. This also separates depth-independent summaries.
 const BRANCH_PROOFS_DEPTH: u32 = 1 << 26;
+/// The cache depth bit of a summary whose callee graph settles call cycles
+/// to the end (`analysis::call_cycles`), which answers only for that rule.
+const CYCLES_DEPTH: u32 = 1 << 25;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
 /// Instructions of a callee whose own callees are summarized in turn: the
@@ -308,9 +322,9 @@ const MAX_NESTED_CALLEES: usize = 4;
 const MAX_NESTING_INSTRUCTIONS: usize = 32;
 
 /// The [`Summary`] of `target`, or an empty one when the callee is not
-/// understood completely. The summary is a function of the image's bytes
-/// alone; handles of one capture reuse it for later callers of the same
-/// callee.
+/// understood completely. The summary depends on the image's bytes and
+/// decoder policy. Handles of one capture reuse it for later callers of
+/// the same callee.
 /// `key` is the image's [`image_key`].
 pub(crate) fn summarize(image: &crate::image::Image, key: u64, target: u64) -> Summary {
     summarize_at(image, key, target, NESTED_DEPTH).0
@@ -333,7 +347,12 @@ fn summarize_at(
     let setting_bits = match crate::analysis::callee_keeps::setting() {
         None => 0,
         Some(setting) if setting.profile == crate::analysis::AnalysisProfile::Current => {
-            KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH | BRANCH_PROOFS_DEPTH
+            let cycles = if crate::analysis::call_cycles::active() {
+                CYCLES_DEPTH
+            } else {
+                0
+            };
+            KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH | BRANCH_PROOFS_DEPTH | cycles
         }
         Some(setting) if setting.dylinker_tables => {
             KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH
@@ -406,7 +425,10 @@ fn summarize_at(
 /// callee's instructions (a jump table's entries), or on an analysis that
 /// failed, is not cached.
 #[cfg(test)]
-fn summarize_uncached(image: &crate::image::Image, target: u64) -> (Summary, Option<Fingerprint>) {
+pub(crate) fn summarize_uncached(
+    image: &crate::image::Image,
+    target: u64,
+) -> (Summary, Option<Fingerprint>) {
     let (summary, fingerprint, _) = summarize_uncached_at(image, image_key(image), target, 0);
     (summary, fingerprint)
 }
@@ -440,34 +462,43 @@ fn summarize_uncached_at(
                 image,
                 target,
                 SUMMARY_LIMITS,
-                setting.profile,
+                match setting.profile {
+                    crate::analysis::AnalysisProfile::Current
+                        if !crate::analysis::call_cycles::active() =>
+                    {
+                        crate::analysis::AnalysisProfile::PreOutputs025
+                    }
+                    profile => profile,
+                },
                 None,
             )
             .ok()
         })
         .filter(|graph| graph.status == AnalysisStatus::Complete);
     let returning_only = own.is_some();
-    let graph = match own {
-        Some(graph) => graph,
+    let code = match own {
+        Some(graph) => graph.into(),
         None => {
-            let Ok(graph) = crate::analysis::analyze_function_with_profile(
+            let Ok(code) = crate::analysis::analyze_callee_code(
                 image,
                 target,
                 SUMMARY_LIMITS,
                 crate::analysis::AnalysisProfile::PreFunctionBounds,
-                None,
             ) else {
                 return (Summary::default(), None, true);
             };
-            graph
+            code
         }
     };
-    let mut fingerprint = fingerprint(&graph, image.verified_capture_id().is_none());
+    let graph = code.to_lift();
+    let mut fingerprint = fingerprint(graph, image.verified_capture_id().is_none());
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
+    // Both lifts must interpret the same words as the callee traversal.
+    let arm64e_x1 = image.uses_arm64e_x1_decoder();
     if graph.status != AnalysisStatus::Complete {
         let summary = Summary {
             preserved_writes: if check_preserved {
-                return_suffix_writes(&graph, image.is_arm64e_x1())
+                return_suffix_writes(graph, arm64e_x1)
             } else {
                 Vec::new()
             },
@@ -475,16 +506,14 @@ fn summarize_uncached_at(
         };
         return (summary, fingerprint, true);
     }
-    // An arm64e.x1 callee is lifted with the words only its traversal
-    // decodes (`crate::aarch64_ext`); with barriers modeled where the
-    // setting says so.
+    // Model barriers where the setting says so.
     let native = crate::decompile::profile::native().ir_schema;
     let schema = if setting.is_some_and(|setting| setting.system_summaries) {
         native.max(crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
     } else {
         native
     };
-    let mut ir = crate::ir::lift_function_for_schema_x1(&graph, schema, image.is_arm64e_x1());
+    let mut ir = crate::ir::lift_function_for_schema_x1(graph, schema, arm64e_x1);
     // Blocks no path from which reaches a return, for a graph whose calls
     // that do not return end their paths.
     let ends = if returning_only {
@@ -498,7 +527,7 @@ fn summarize_uncached_at(
     // `register branch:` record) goes on within the callee; a callee with
     // any other indirect jump (a jump table) still has no summary.
     let register_jumps =
-        setting.is_some_and(|setting| setting.auth_slots) && register_jumps_only(&graph);
+        setting.is_some_and(|setting| setting.auth_slots) && register_jumps_only(graph);
     let summarize_ir = |ir: &FunctionIr, candidates, check_preserved| {
         summarize_ir_with(ir, candidates, check_preserved, &ends, register_jumps)
     };
@@ -821,7 +850,13 @@ pub(crate) fn summarize_ir_with(
         observe_all_exits: true,
         ..BuildOptions::default()
     };
-    let Ok(build) = ssa_build::build(ir, &options) else {
+    let Ok(outline) = ssa_build::Outline::of(ir, &options) else {
+        return Summary::default();
+    };
+    if says_nothing(&outline, candidates, &conventions, register_jumps) {
+        return Summary::default();
+    }
+    let Ok(build) = outline.build(&options) else {
         return Summary::default();
     };
     summarize_returns(
@@ -831,6 +866,174 @@ pub(crate) fn summarize_ir_with(
         check_preserved,
         register_jumps,
     )
+}
+
+/// Whether [`summarize_returns`] can only give an empty summary, by the way
+/// the blocks end and by what is written last: most functions call others that
+/// change all of `candidates`, or leave by a jump. The values are not needed
+/// for that.
+fn says_nothing(
+    outline: &ssa_build::Outline<'_>,
+    candidates: &[&'static str],
+    conventions: &[CallConvention],
+    recovered_jumps: bool,
+) -> bool {
+    if outline.leaves(recovered_jumps) {
+        return true;
+    }
+    let mut asked_for = Asked::of(candidates);
+    let all = (1u32 << candidates.len()) - 1;
+    // Back from the returns: a register is not handed back where the last thing
+    // that happens to it on some path is a call that does not preserve it, or
+    // a write of something it did not hold before.
+    let mut waiting: Vec<(usize, u32)> = outline.returns().map(|block| (block, all)).collect();
+    if waiting.is_empty() {
+        return true;
+    }
+    // Without a call there are the registers the function writes itself.
+    if conventions.is_empty() {
+        return false;
+    }
+    let schema = outline.schema_version();
+    let mut lost = 0;
+    let mut seen: BTreeMap<usize, u32> = BTreeMap::new();
+    while let Some((block, asked)) = waiting.pop() {
+        let seen = seen.entry(block).or_default();
+        let mut open = asked & !*seen & !lost;
+        *seen |= open;
+        for instruction in outline.code(block).iter().rev() {
+            if open == 0 {
+                break;
+            }
+            let changes = asked_for.changes(instruction, schema);
+            open &= !changes.written;
+            lost |= open & changes.lost;
+            open &= !changes.lost;
+        }
+        if open != 0 {
+            let before = outline.before(block).iter();
+            waiting.extend(before.map(|&block| (block as usize, open)));
+        }
+    }
+    lost == all
+}
+
+/// What an instruction does to the candidates, one bit each.
+#[derive(Default)]
+struct Changes {
+    /// It writes the register, perhaps with what that held at the entry.
+    written: u32,
+    /// The register holds something else after it.
+    lost: u32,
+}
+
+/// The candidates, in a form that is quick to ask.
+struct Asked<'a> {
+    candidates: &'a [&'static str],
+    /// Their names as numbers, in their order.
+    names: Vec<u32>,
+    /// What calls of a convention change of them.
+    calls: Vec<(CallConvention, u32)>,
+}
+
+impl<'a> Asked<'a> {
+    fn of(candidates: &'a [&'static str]) -> Self {
+        Self {
+            candidates,
+            names: candidates.iter().map(|name| short_name(name)).collect(),
+            calls: Vec::new(),
+        }
+    }
+
+    /// The bit of a register, none for one that is not asked about.
+    fn place(&self, root: &str) -> u32 {
+        let name = short_name(root);
+        let index = self.names.iter().position(|&asked| asked == name);
+        index.map_or(0, |index| 1 << index)
+    }
+
+    fn changed_by_call(&mut self, convention: CallConvention) -> u32 {
+        if let Some((_, changed)) = self.calls.iter().find(|(known, _)| *known == convention) {
+            return *changed;
+        }
+        let mut changed = 0;
+        for (index, root) in self.candidates.iter().enumerate() {
+            changed |= u32::from(!convention.preserves_register(root)) << index;
+        }
+        self.calls.push((convention, changed));
+        changed
+    }
+
+    fn changes(&mut self, instruction: &crate::ir::InstructionIr, schema_version: u32) -> Changes {
+        let mut changes = Changes::default();
+        let mut kept = 0;
+        for effect in &instruction.effects {
+            match effect {
+                // What a call hands back is noted beside it.
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } if keeps(effect) => kept |= self.place(&slice.root),
+                Effect::AbiCall { convention, .. } => {
+                    changes.lost |= self.changed_by_call(*convention);
+                }
+                // What stands in memory is not followed, also not on the
+                // function's own stack.
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    value,
+                    ..
+                } if matches!(value, Value::Constant { .. })
+                    || matches!(value, Value::Read { location }
+                        if matches!(**location, Location::Memory { .. })) =>
+                {
+                    changes.lost |= self.place(&slice.root);
+                }
+                Effect::Write { destination, .. } => {
+                    if let Location::Register { slice } = destination {
+                        changes.written |= self.place(&slice.root);
+                    }
+                }
+                Effect::Return { .. } | Effect::RegisterReturn { .. } => {}
+                _ => changes.written |= writes(effect, |root| self.place(root), schema_version),
+            }
+        }
+        changes.lost &= !kept;
+        changes
+    }
+}
+
+/// The name of a register as a number: 0 for one of more than four letters,
+/// which no candidate has.
+fn short_name(name: &str) -> u32 {
+    let name = name.as_bytes();
+    if name.len() > 4 {
+        return 0;
+    }
+    name.iter()
+        .fold(0, |number, &letter| number << 8 | u32::from(letter))
+}
+
+/// The registers `effect` writes, each as `place` has it, or all.
+fn writes(effect: &Effect, place: impl Fn(&str) -> u32, schema_version: u32) -> u32 {
+    use crate::ssa::Read;
+    let mut found = 0;
+    let mut add = |variable: Read<'_>| match variable {
+        Read::Root(root) => found |= place(root),
+        Read::Variable(Variable::Register { root }) => found |= place(&root),
+        Read::Variable(_) => {}
+    };
+    let known = crate::ssa::simple_effect_variables(effect, schema_version, &mut |_| {}, &mut add)
+        .or_else(|| {
+            let (_, written) = crate::ssa::effect_variables(effect, schema_version)?;
+            written.into_iter().map(Read::Variable).for_each(&mut add);
+            Some(true)
+        })
+        // Such as the check of a signed return address.
+        .or_else(|| {
+            crate::ssa::native_arm_effect_variables(effect, &mut |_| {}, &mut add).map(|()| true)
+        });
+    if known == Some(true) { found } else { u32::MAX }
 }
 
 fn summarize_returns(
@@ -1207,6 +1410,43 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
     changed
 }
 
+/// Add to every direct call of a 32-bit x86 function to one of `callees` a
+/// write of the register `root` with its value from before the call: the
+/// callee is one whose code shows that it keeps the register.
+pub(crate) fn keep_i386_register_across(ir: &mut FunctionIr, root: &str, callees: &[u64]) {
+    let slice = RegisterSlice {
+        root: root.into(),
+        low_bit: 0,
+        bits: 32,
+    };
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        if let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention: CallConvention::I386(_),
+                ..
+            },
+        ] = instruction.effects.as_slice()
+            && callees.contains(address)
+        {
+            let location = Location::Register {
+                slice: slice.clone(),
+            };
+            instruction.effects.push(Effect::Write {
+                destination: location.clone(),
+                value: Value::Read {
+                    location: Box::new(location),
+                },
+                zero_extend_upper: false,
+            });
+        }
+    }
+}
+
 /// Add to every direct call of `ir` under `convention` whose callee
 /// `keeps_all` accepts a write of each register of `roots` with its value
 /// from before the call, beside those [`keep_across_calls`] added. The
@@ -1271,3 +1511,87 @@ pub(crate) fn keep_registers_across(
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]
 mod tests;
+
+#[test]
+fn mixed_fileset_callee_proofs_follow_the_view_decoder() -> anyhow::Result<()> {
+    use crate::decompile::callee_reads::{ClosedBody, analyze, analyze_closed};
+    use crate::image::Image;
+    use crate::image::fileset_starts::tests::cssc_kernel;
+    use crate::native_view::ImageSource;
+    use crate::strings::fixtures::{Scratch, write};
+
+    let scratch = Scratch::new("mixed-callee");
+    let (mut bytes, entry) = cssc_kernel(0xc000_000c);
+    // UMAX W9, W1, W2; RET. The summary sees the write to X9 and both
+    // argument readers see the reads of X1 and X2.
+    bytes[0x4000..0x4004].copy_from_slice(&0x1ac2_6429_u32.to_le_bytes());
+    let parent = write(&scratch.0, &bytes);
+    let original = ImageSource::Fileset {
+        parent: parent.clone(),
+        ordinal: 0,
+    }
+    .open()?;
+    let mixed = ImageSource::FilesetX1 {
+        parent: parent.clone(),
+        ordinal: 0,
+    }
+    .open()?;
+    assert_eq!(
+        original.info.architecture_variant,
+        mixed.info.architecture_variant
+    );
+    assert_eq!(original.read_code(entry, 8)?, mixed.read_code(entry, 8)?);
+    assert_ne!(image_key(&original), image_key(&mixed));
+
+    // The observed subtype differs in a separate copy of the parent,
+    // with the callee at the same address and the same bytes.
+    bytes[0x1008..0x100c].copy_from_slice(&0xc000_000c_u32.to_le_bytes());
+    let observed_parent = write(&scratch.0, &bytes);
+    assert_ne!(parent, observed_parent);
+    let observed = ImageSource::Fileset {
+        parent: observed_parent,
+        ordinal: 0,
+    }
+    .open()?;
+    assert!(observed.is_arm64e_x1());
+    assert_eq!(original.read_code(entry, 8)?, observed.read_code(entry, 8)?);
+    assert_ne!(image_key(&observed), image_key(&original));
+    assert_ne!(image_key(&observed), image_key(&mixed));
+
+    // Fileset handles normally have independent caches. Transfer a real
+    // cached answer to exercise key rejection in both directions when
+    // the instruction fingerprint alone would admit it.
+    let transfer = |from: &Image, to: &Image| {
+        let cache = std::mem::take(&mut *from.callee_summaries().lock().unwrap());
+        let (fingerprint, _) = cache.held(entry, NESTED_DEPTH).expect("cached summary");
+        assert!(!fingerprint.is_empty());
+        assert!(still_holds(to, &fingerprint));
+        *to.callee_summaries().lock().unwrap() = cache;
+    };
+
+    let abi = CallConvention::Aapcs64;
+    let original_summary = summarize(&original, image_key(&original), entry);
+    assert_eq!(original_summary, Summary::default());
+    assert!(!analyze(&original, entry, abi).is_some_and(|body| body.exact));
+    assert!(analyze_closed(&original, entry, abi).is_none());
+    for image in [&observed, &mixed] {
+        transfer(&original, image);
+        let summary = summarize(image, image_key(image), entry);
+        assert!(summary.written.iter().any(|name| name == "x9"));
+        assert!(!summary.kept.contains(&"x9"));
+        let body = analyze(image, entry, abi).expect("fully decoded UMAX and RET");
+        assert!(body.exact);
+        assert_eq!(body.direct, 0b110);
+        assert_eq!(
+            analyze_closed(image, entry, abi),
+            Some(ClosedBody::Body(body))
+        );
+        assert_eq!(summarize(image, image_key(image), entry), summary);
+        transfer(image, &original);
+        assert_eq!(
+            summarize(&original, image_key(&original), entry),
+            original_summary
+        );
+    }
+    Ok(())
+}

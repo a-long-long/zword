@@ -22,7 +22,7 @@ use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
     PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BcdOp, X86BitCountOp, X86BitUpdate,
-    X86Flag, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    X86Flag, X86Implicit, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
 };
 use crate::ssa::{Variable, segment_base_root};
 
@@ -502,6 +502,13 @@ pub fn flags(
                 ..FlagsValue::default()
             }
         }
+        FlagRule::Arm32Shifter => FlagsValue {
+            n: Some(msb(left & all, bits)),
+            z: Some(left & all == 0),
+            c: Some(right & all != 0),
+            v: previous.v,
+            ..FlagsValue::default()
+        },
         FlagRule::Arm32LogicKeepCv | FlagRule::Arm32LogicClearC | FlagRule::Arm32LogicSetC => {
             let result = binary(op, left, right, bits);
             FlagsValue {
@@ -1582,11 +1589,14 @@ impl Machine {
                 signed: sign,
                 accumulator,
                 product_high,
+                ia32,
+                ..
             } => {
                 let Some(pair) = crate::ir::x86_wide_multiply_registers(
                     *bits,
                     accumulator.as_ref(),
                     product_high.as_ref(),
+                    *ia32,
                 ) else {
                     return unmodeled("wide multiply accumulator slices");
                 };
@@ -1627,7 +1637,7 @@ impl Machine {
                     // AL and AH share one register root: one 16-bit staged
                     // write keeps the high byte from overwriting the low one.
                     let ax = RegisterSlice {
-                        root: "rax".into(),
+                        root: crate::ir::X86Implicit::A.root(*ia32).into(),
                         low_bit: 0,
                         bits: 16,
                     };
@@ -1926,6 +1936,8 @@ impl Machine {
                 signed,
                 dividend_low,
                 dividend_high,
+                ia32,
+                ..
             } => self.stage_x86_divide(
                 staged,
                 index,
@@ -1934,6 +1946,7 @@ impl Machine {
                 *signed,
                 dividend_low.as_ref(),
                 dividend_high.as_ref(),
+                *ia32,
             )?,
             Effect::X86BitTest {
                 target,
@@ -1950,7 +1963,10 @@ impl Machine {
                 destination,
                 source,
                 bits,
-            } => self.stage_x86_compare_exchange(staged, index, destination, source, *bits)?,
+                ia32,
+            } => {
+                self.stage_x86_compare_exchange(staged, index, destination, source, *bits, *ia32)?
+            }
             Effect::X86RotateCarry {
                 destination,
                 count,
@@ -1972,7 +1988,7 @@ impl Machine {
                 *left,
                 *bits,
             )?,
-            Effect::X86LoadAh { ah } => {
+            Effect::X86LoadAh { ah, ia32, .. } => {
                 let flags = self.flags;
                 let ah_value = (|| {
                     Some(
@@ -1984,7 +2000,7 @@ impl Machine {
                             | u128::from(flags.cf?),
                     )
                 })();
-                let slice = crate::ir::x86_load_ah_slice(ah.as_ref());
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32);
                 self.stage_register(staged, index, &slice, ah_value, false)?;
             }
             Effect::X86String {
@@ -1992,12 +2008,18 @@ impl Machine {
                 element_bits,
                 repeat,
                 registers,
-            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat, registers)?,
+                ia32,
+                ..
+            } => {
+                self.stage_x86_string(staged, index, *op, *element_bits, *repeat, registers, *ia32)?
+            }
             Effect::X86Enter { alloc, level } => {
                 self.stage_x86_enter(staged, index, *alloc, *level)?
             }
             Effect::X86StackAll { pop } => self.stage_x86_stack_all(staged, index, *pop)?,
-            Effect::X86Xlat { segment } => self.stage_x86_xlat(staged, index, segment.as_deref())?,
+            Effect::X86Xlat { segment } => {
+                self.stage_x86_xlat(staged, index, segment.as_deref())?
+            }
             Effect::X86BcdAdjust { op, immediate } => {
                 self.stage_x86_bcd_adjust(staged, index, *op, *immediate)?
             }
@@ -2017,6 +2039,9 @@ impl Machine {
                 if let Some(slice) = destination {
                     self.stage_register(staged, index, slice, None, false)?;
                 }
+            }
+            Effect::Aarch64LoadTag { .. } => {
+                return unmodeled("allocation tag memory is unavailable");
             }
             Effect::Aarch64Trap { .. } => staged.controls.push(Control::Trap),
             Effect::Aarch64Divide {
@@ -2744,8 +2769,10 @@ impl Machine {
         sign: bool,
         dividend_low: Option<&RegisterSlice>,
         dividend_high: Option<&RegisterSlice>,
+        ia32: bool,
     ) -> Result<(), Unmodeled> {
-        let Some(pair) = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high) else {
+        let Some(pair) = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high, ia32)
+        else {
             return unmodeled("divide accumulator slices");
         };
         let low = self.slice(&pair.low)?;
@@ -2801,7 +2828,7 @@ impl Machine {
             // staged write keeps both halves.
             let slice = if dividend_low.is_none() && dividend_high.is_none() {
                 RegisterSlice {
-                    root: "rax".into(),
+                    root: crate::ir::X86Implicit::A.root(ia32).into(),
                     low_bit: 0,
                     bits: 16,
                 }
@@ -2818,8 +2845,8 @@ impl Machine {
             };
             self.stage_register(staged, effect, &slice, value, false)?;
         } else {
-            self.stage_register(staged, effect, &pair.low, quotient, bits == 32)?;
-            self.stage_register(staged, effect, &pair.high, remainder, bits == 32)?;
+            self.stage_register(staged, effect, &pair.low, quotient, bits == 32 && !ia32)?;
+            self.stage_register(staged, effect, &pair.high, remainder, bits == 32 && !ia32)?;
         }
         Ok(())
     }
@@ -2930,6 +2957,7 @@ impl Machine {
         self.stage_register(staged, effect, destination, result, bits == 32)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_x86_compare_exchange(
         &self,
         staged: &mut Staged,
@@ -2937,11 +2965,13 @@ impl Machine {
         destination: &Location,
         source: &Value,
         bits: u16,
+        ia32: bool,
     ) -> Result<(), Unmodeled> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("compare exchange width");
         }
-        let accumulator = self.register("rax").map(|rax| rax & mask(bits));
+        let root = X86Implicit::A.root(ia32);
+        let accumulator = self.register(root).map(|rax| rax & mask(bits));
         let (at, old) = self.location_value(destination)?;
         let source = self.value(source)?.map(|value| value & mask(bits));
         let flags = flags(
@@ -2954,12 +2984,12 @@ impl Machine {
         )?;
         self.stage_flags(staged, effect, flags);
         let rax = RegisterSlice {
-            root: "rax".into(),
+            root: root.into(),
             low_bit: 0,
             bits: bits as u8,
         };
         let same_register =
-            matches!(destination, Location::Register { slice } if slice.root == "rax");
+            matches!(destination, Location::Register { slice } if slice.root == root);
         match (accumulator, old) {
             (Some(accumulator), Some(old)) if accumulator == old => {
                 self.stage_location(staged, effect, destination, at, source)?;
@@ -2968,13 +2998,13 @@ impl Machine {
                 if let Location::Memory { .. } = destination {
                     self.stage_location(staged, effect, destination, at, Some(old))?;
                 }
-                self.stage_register(staged, effect, &rax, Some(old), bits == 32)?;
+                self.stage_register(staged, effect, &rax, Some(old), bits == 32 && !ia32)?;
             }
             _ => {
                 // Which of the two writes happens is not determined.
                 self.stage_location(staged, effect, destination, at, None)?;
                 if !same_register {
-                    self.stage_register(staged, effect, &rax, None, bits == 32)?;
+                    self.stage_register(staged, effect, &rax, None, bits == 32 && !ia32)?;
                 }
             }
         }
@@ -3113,6 +3143,7 @@ impl Machine {
         element_bits: u16,
         repeat: X86Repeat,
         registers: &Option<crate::ir::X86StringRegisters>,
+        ia32: bool,
     ) -> Result<(), Unmodeled> {
         if !matches!(element_bits, 8 | 16 | 32 | 64)
             || !registers
@@ -3121,12 +3152,18 @@ impl Machine {
         {
             return unmodeled("string element width");
         }
-        let layout = crate::ir::x86_string_registers(registers);
+        let layout = crate::ir::x86_string_registers(registers, ia32);
         let address_mask = mask(layout.address_bits);
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register(layout.source_index.as_str()).map(|v| v & address_mask);
-        let mut rdi = self.register(layout.destination_index.as_str()).map(|v| v & address_mask);
-        let mut rcx = self.register(layout.counter.as_str()).map(|v| v & address_mask);
+        let mut rsi = self
+            .register(layout.source_index.as_str())
+            .map(|v| v & address_mask);
+        let mut rdi = self
+            .register(layout.destination_index.as_str())
+            .map(|v| v & address_mask);
+        let mut rcx = self
+            .register(layout.counter.as_str())
+            .map(|v| v & address_mask);
         let mut rax = self.register(layout.accumulator.as_str());
         let segment_base = |segment: Option<&str>| match segment {
             Some(segment) => self.segment(segment).map(|base| base << 4),
@@ -3368,9 +3405,9 @@ impl Machine {
             Some(value)
         };
         let mut push = |value: Scalar,
-                    sp: &mut Scalar,
-                    written: &mut HashMap<u64, Option<u8>>,
-                    order: &mut Vec<(u64, u16, Scalar)>| {
+                        sp: &mut Scalar,
+                        written: &mut HashMap<u64, Option<u8>>,
+                        order: &mut Vec<(u64, u16, Scalar)>| {
             *sp = sp.map(|sp| sp.wrapping_sub(2) & mask(16));
             let Some(at) = absolute(*sp) else {
                 staged.stop.get_or_insert(StopReason::PoisonAddress);
@@ -3841,6 +3878,32 @@ impl HirRun<'_> {
         Ok(self.get(id)?.int()?)
     }
 
+    /// Check that `word` is what a 32-bit x86 tail call hands on `offset` bytes
+    /// above the return address: what memory holds there at the jump. The
+    /// stack pointer is at the return address then, as it was at the entry.
+    fn handed_word(&self, offset: u64, word: ValueId) -> Result<(), HirError> {
+        let function = self.function;
+        let mut values = function.values.iter();
+        let entry = values
+            .position(|value| matches!(value.op, Op::LiveIn(var) if function.var_is(var, "esp")));
+        let Some(entry) = entry else {
+            return invalid("a tail call hands on stack words without a stack pointer");
+        };
+        let Some(esp) = self.int(entry as ValueId)? else {
+            return Ok(());
+        };
+        let bits = function.value(word).bits;
+        let address = (esp as u64).wrapping_add(4 + offset) & u64::from(u32::MAX);
+        let left = self.machine.load(address, 32).map(|left| left & mask(bits));
+        let given = self.int(word)?;
+        if left.is_some() && given != left {
+            return invalid(format!(
+                "a tail call hands on {given:x?} at {offset}, and the stack holds {left:x?} there"
+            ));
+        }
+        Ok(())
+    }
+
     fn memory(&self, id: ValueId) -> Result<(), HirError> {
         match self.get(id)? {
             V::Mem(version) if version == self.machine.memory_version => Ok(()),
@@ -4120,6 +4183,7 @@ impl HirRun<'_> {
                     }
                     V::Int(value_op(op, &operands, bits)?)
                 }
+                Some(IntrinsicDef::Fence { .. }) => V::Tuple(Vec::new()),
                 None => return invalid(format!("value {id}: unknown intrinsic")),
             },
             Op::Result { of, index } => match self.get(*of)? {
@@ -4270,8 +4334,15 @@ pub fn run_hir_from(
             // for the callee, which may read the argument registers and
             // must leave the listed state as this function's caller
             // expects it.
-            Terminator::TailCall { site, values } => {
+            Terminator::TailCall {
+                site,
+                values,
+                words,
+            } => {
                 run.memory(site.mem)?;
+                for (offset, &word) in (0..).step_by(4).zip(words) {
+                    run.handed_word(offset, word)?;
+                }
                 let arguments: Vec<(hir::RetLoc, ValueId)> = site
                     .args
                     .iter()
@@ -4951,7 +5022,7 @@ impl TreeRun<'_> {
             }
         };
         let mut args = self.arguments(call)?;
-        if let Some(carried) = call.carried {
+        for carried in call.carried.iter().chain(&call.inputs) {
             self.operand(carried.value, 0)?;
             if let ArgPlace::Register(var) = carried.place {
                 args.push((function.var_name(var), self.run.int(carried.value)?));
@@ -5170,18 +5241,22 @@ impl TreeRun<'_> {
                         stack_pop_bytes: *stack_pop_bytes,
                     }
                 }
-                Terminator::TailCall { site, .. } => {
+                Terminator::TailCall { site, words, .. } => {
                     state.run.memory(site.mem)?;
                     let Some(call) = calls.of_block(block) else {
                         return invalid("tail call was not recovered");
                     };
-                    for arg in &call.args {
+                    for arg in call.args.iter().copied().chain(call.register_inputs()) {
                         state.operand(arg.value, 0)?;
-                        if let ArgPlace::Register(var) = arg.place {
-                            observed.push((
+                        match arg.place {
+                            ArgPlace::Register(var) => observed.push((
                                 function.vars[usize::from(var)].variable.clone(),
                                 state.run.get(arg.value)?,
-                            ));
+                            )),
+                            ArgPlace::Stack { offset } if !words.is_empty() => {
+                                state.run.handed_word(offset.into(), arg.value)?;
+                            }
+                            _ => {}
                         }
                     }
                     match site.target {

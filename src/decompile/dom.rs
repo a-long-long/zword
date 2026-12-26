@@ -22,11 +22,21 @@ pub struct DomTree {
     pub rpo: Vec<u32>,
     /// Position of each node in `rpo`, or `NONE`.
     pub rpo_index: Vec<u32>,
-    /// Dominator-tree children, each list in reverse postorder.
-    pub children: Vec<Vec<u32>>,
+    /// Where each node's dominator-tree children start in `child_list`;
+    /// one more entry than nodes, so node `n`'s run ends where `n + 1`'s
+    /// starts.
+    child_start: Vec<u32>,
+    /// Every node's dominator-tree children, node by node, each run in
+    /// reverse postorder: two lists instead of one per parent.
+    child_list: Vec<u32>,
 }
 
 impl DomTree {
+    /// The dominator-tree children of `node`, in reverse postorder.
+    pub fn children(&self, node: usize) -> &[u32] {
+        &self.child_list[self.child_start[node] as usize..self.child_start[node + 1] as usize]
+    }
+
     /// Whether `a` dominates `b`. Every node dominates itself.
     pub fn dominates(&self, a: u32, mut b: u32) -> bool {
         if self.idom[a as usize] == NONE || self.idom[b as usize] == NONE {
@@ -238,7 +248,8 @@ pub(super) fn dominators_from<S: AsRef<[u32]>, P: AsRef<[u32]>>(
             idom,
             rpo,
             rpo_index,
-            children: vec![Vec::new(); count],
+            child_start: vec![0; count + 1],
+            child_list: Vec::new(),
         });
     }
     idom[entry as usize] = entry;
@@ -269,15 +280,27 @@ pub(super) fn dominators_from<S: AsRef<[u32]>, P: AsRef<[u32]>>(
             }
         }
     }
-    let mut children = vec![Vec::new(); count];
+    // Count each parent's children, then place them in reverse postorder.
+    let mut child_start = vec![0u32; count + 1];
     for &node in &rpo[1..] {
-        children[idom[node as usize] as usize].push(node);
+        child_start[idom[node as usize] as usize + 1] += 1;
+    }
+    for index in 1..=count {
+        child_start[index] += child_start[index - 1];
+    }
+    let mut next = child_start.clone();
+    let mut child_list = vec![0u32; rpo.len() - 1];
+    for &node in &rpo[1..] {
+        let slot = &mut next[idom[node as usize] as usize];
+        child_list[*slot as usize] = node;
+        *slot += 1;
     }
     Ok(DomTree {
         idom,
         rpo,
         rpo_index,
-        children,
+        child_start,
+        child_list,
     })
 }
 

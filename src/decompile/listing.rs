@@ -29,6 +29,7 @@ struct Listing<'a> {
     bytes: usize,
     call_site_evidence: bool,
     explicit_call_arguments: bool,
+    aarch64_ldg: bool,
 }
 
 impl Listing<'_> {
@@ -277,6 +278,40 @@ impl Listing<'_> {
                 function.var_name(loc.var())
             ),
             Op::Intrinsic { name, args } => {
+                // The LDG displacement is in the effect, and the SSA reads
+                // are in variable order. Label each input at its actual use.
+                if self.aarch64_ldg
+                    && let Some(IntrinsicDef::Effect { effect, reads, .. }) =
+                        function.intrinsics.get(*name as usize)
+                    && let Effect::Aarch64LoadTag {
+                        base,
+                        destination,
+                        offset,
+                    } = effect.as_ref()
+                {
+                    let form = match destination {
+                        None => "ldg_discard",
+                        Some(old) if old == base => "ldg_in_place",
+                        Some(_) => "ldg",
+                    };
+                    let is_old = |var| {
+                        destination
+                            .as_ref()
+                            .is_some_and(|r| function.var_is(var, &r.root))
+                    };
+                    let mut text = format!("intrinsic_aarch64_{form}_{name}(");
+                    for (index, &arg) in args.iter().enumerate() {
+                        let role = match reads.get(index) {
+                            Some(&var) if function.var_is(var, &base.root) => "base",
+                            Some(&var) if function.var_is(var, "memory") => "memory",
+                            Some(&var) if is_old(var) => "old",
+                            _ => "unknown",
+                        };
+                        let _ = write!(text, "{role} = {}, ", self.name(arg));
+                    }
+                    let _ = write!(text, "offset = {offset})");
+                    return text;
+                }
                 let label = match function.intrinsics.get(*name as usize) {
                     Some(IntrinsicDef::Effect { effect, .. }) => variant_name(effect),
                     Some(IntrinsicDef::Value { op }) => {
@@ -285,6 +320,9 @@ impl Listing<'_> {
                             .find(|c: char| !c.is_ascii_alphanumeric())
                             .unwrap_or(text.len());
                         text[..end].to_ascii_lowercase()
+                    }
+                    Some(IntrinsicDef::Fence { fence }) => {
+                        fence.intrinsic().trim_start_matches('_').to_owned()
                     }
                     None => "invalid".to_owned(),
                 };
@@ -494,12 +532,101 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::SecondResultInRdx => {
             "a value is left in rdx at the return; it may be the second half of the result"
         }
+        IssueKind::SecondResultInEdx => {
+            "a value is left in edx at the return; it may be the second half of the result"
+        }
+        IssueKind::SecondResultInV1 => {
+            "a value is left in v1 at the return; it may be the second half of a 64-bit result"
+        }
+        IssueKind::SecondResultInR4 => {
+            "a value is left in r4 at the return; it may be the low half of a 64-bit result"
+        }
+        IssueKind::SecondResultInArmR1 => {
+            "a value is left in r1 at the return; it may be the high half of a 64-bit result"
+        }
+        IssueKind::ResultAddressNotShown => {
+            "x8 holds the address of a stack object that the call may write, and the text does not show it"
+        }
+        IssueKind::CalleeInputUnknown => {
+            "a register that the function called reads holds what an earlier call or instruction left there, which is not known"
+        }
         IssueKind::M68kValueLeftInRegister => {
             "a value the function wrote is left in a register other than d0 at the return; it may be a result"
         }
         IssueKind::M68kConditionCodesLeft => {
             "the condition codes of a compare or test reach the return unread; they may be a result"
         }
+        IssueKind::CallArgumentNotRendered => {
+            "an argument the call's format string takes is not rendered"
+        }
+        IssueKind::RegisterPairNotRendered => {
+            "a value in an argument register that may be an argument of the call is not rendered"
+        }
+        IssueKind::StackArgumentNotRendered => {
+            "an argument on the stack that the function called reads is not rendered"
+        }
+        IssueKind::NarrowStackArgument => {
+            "an argument on the stack of the call is stored in part and not shown"
+        }
+        IssueKind::FloatResultReadByCaller => {
+            "a caller reads a floating-point result in xmm0, which is not shown"
+        }
+        IssueKind::IntegerBesideFloatResult => {
+            "a value the function wrote is left in rax beside the floating-point result; it may be another part of it"
+        }
+        IssueKind::TailResultNotFollowed => {
+            "the tail calls the function ends in were not followed to a return, and may return a floating-point value"
+        }
+        IssueKind::SecondFloatResultNotProven => {
+            "xmm1 may hold the second half of the floating-point result"
+        }
+        IssueKind::SecondFloatResultInD1 => {
+            "s1 or d1 may hold the second half of the floating-point result"
+        }
+        IssueKind::CallersDisagree => {
+            "the result is that of a call through a pointer, and the callers do not agree whether it is an integer or a floating-point value, or how wide that is"
+        }
+        IssueKind::BothResultsRead => {
+            "an integer and a floating-point result are both read after the call, and a function returns only one of them"
+        }
+        IssueKind::SecondResultNotProven => {
+            "the second result register is read after the call, and the callee is not known to return a value in it"
+        }
+        IssueKind::ConventionNotKnown => {
+            "the calling convention of this code is not known: parameters and a result are not shown"
+        }
+        IssueKind::FloatLeft(register) => float_left_reason(register),
+        IssueKind::UsedResultNotProven => {
+            "the function reads the value it leaves in the result register itself; whether that is a result is not known"
+        }
+    }
+}
+
+/// The reason of a register that may hold a floating-point result, or part
+/// of one, and is not shown.
+fn float_left_reason(register: super::hir::FloatRegister) -> &'static str {
+    use super::hir::FloatRegister;
+    macro_rules! left {
+        ($register:literal) => {
+            concat!(
+                "a value is left in ",
+                $register,
+                " at the return, which does not show it; it may be a floating-point result or part of one"
+            )
+        };
+    }
+    match register {
+        FloatRegister::D0 => left!("d0"),
+        FloatRegister::S1 => left!("s1"),
+        FloatRegister::D1 => left!("d1"),
+        FloatRegister::D2 => left!("d2"),
+        FloatRegister::D3 => left!("d3"),
+        FloatRegister::V1 => left!("v1"),
+        FloatRegister::Fa0 => left!("fa0"),
+        FloatRegister::Fa1 => left!("fa1"),
+        FloatRegister::F0 => left!("f0"),
+        FloatRegister::F1 => left!("f1"),
+        FloatRegister::F2 => left!("f2"),
     }
 }
 
@@ -524,6 +651,7 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
         bytes: 0,
         call_site_evidence: profile.has_call_site_evidence(),
         explicit_call_arguments: profile.has_explicit_call_arguments(),
+        aarch64_ldg: profile.has_aarch64_ldg(),
         result: Decompilation {
             schema_version: profile.decompilation_schema,
             ir_schema_version: ir.schema_version,
@@ -575,4 +703,87 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
         });
     }
     listing.result
+}
+
+#[cfg(test)]
+#[test]
+fn ldg_listing_preserves_input_roles_signed_bytes_and_instruction_origin() {
+    use crate::decompile::{profile, ssa_build};
+    use crate::ir::{arm64e_x1_tests::graph, lift_function_for_profile};
+
+    let prior = profile::before_aarch64_ldg();
+    let request = profile::with_aarch64_ldg(prior);
+    for (word, expected) in [
+        (
+            0xd960_1020,
+            "ldg_0(old = in_x0, base = in_x1, memory = in_memory, offset = 16)",
+        ),
+        (
+            0xd97f_f020,
+            "ldg_0(old = in_x0, base = in_x1, memory = in_memory, offset = -16)",
+        ),
+        (
+            0xd960_1001,
+            "ldg_0(base = in_x0, old = in_x1, memory = in_memory, offset = 16)",
+        ),
+        (
+            0xd960_0000,
+            "ldg_in_place_0(base = in_x0, memory = in_memory, offset = 0)",
+        ),
+        (
+            0xd960_001f,
+            "ldg_discard_0(base = in_x0, memory = in_memory, offset = 0)",
+        ),
+        (
+            0xd970_03ff,
+            "ldg_discard_0(base = in_sp, memory = in_memory, offset = -4096)",
+        ),
+    ] {
+        let mut g = graph(word, 0x1000, "next");
+        let mut ret = graph(0xd65f_03c0, 0x1004, "return");
+        ret.blocks[0].instructions[0].successors.clear();
+        g.blocks[0]
+            .instructions
+            .extend(ret.blocks.remove(0).instructions);
+        g.instruction_count = 2;
+        let selected = profile::for_graph(request, &g);
+        let ir = lift_function_for_profile(&g, selected);
+        let f = ssa_build::build(&ir, &Default::default()).unwrap().function;
+        let listing = render(&ir, &f, selected);
+        assert_eq!(listing.status, DecompilationStatus::Partial);
+        assert!(!listing.coverage.output_limited);
+        let line = listing
+            .lines
+            .iter()
+            .find(|line| line.text.contains("intrinsic_aarch64_ldg"))
+            .unwrap();
+        assert!(
+            line.text.ends_with(&format!("{expected};")),
+            "{}",
+            line.text
+        );
+        let source = line.source.as_ref().unwrap();
+        assert_eq!((source.address, source.size), (0x1000, 4));
+        assert_eq!(source.bytes, ir.blocks[0].instructions[0].bytes.as_str());
+        let [token] = line.tokens.as_slice() else {
+            panic!("{line:?}");
+        };
+        assert_eq!(token.kind, TokenKind::Intrinsic);
+        assert_eq!(token.basis, Basis::Unknown);
+        assert_eq!(f.origins.members(token.origin), [0]);
+        assert_eq!(
+            token.start as usize + usize::from(token.len),
+            line.text.len()
+        );
+        assert!(matches!(token.entity, Some(EntityRef::Value { .. })));
+
+        let old = profile::for_graph(prior, &g);
+        let old_ir = lift_function_for_profile(&g, old);
+        let old_f = ssa_build::build(&old_ir, &Default::default())
+            .unwrap()
+            .function;
+        let previous = render(&old_ir, &old_f, old);
+        assert_eq!(previous.coverage.rendered_opaque, 1);
+        assert!(!previous.text().contains("intrinsic_aarch64_ldg"));
+    }
 }

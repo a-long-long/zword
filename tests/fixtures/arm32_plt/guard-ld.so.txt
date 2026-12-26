@@ -1,0 +1,96 @@
+
+guard-ld.so:     file format elf32-littlearm
+
+
+Disassembly of section .plt:
+
+000001e8 <.plt>:
+ 1e8:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 1ec:	e59fe004 	ldr	lr, [pc, #4]	@ 1f8 <.plt+0x10>
+ 1f0:	e08fe00e 	add	lr, pc, lr
+ 1f4:	e5bef008 	ldr	pc, [lr, #8]!
+ 1f8:	00001e08 	.word	0x00001e08
+
+000001fc <__stack_chk_fail@plt>:
+ 1fc:	e28fc600 	add	ip, pc, #0, 12
+ 200:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 204:	e5bcfe08 	ldr	pc, [ip, #3592]!	@ 0xe08
+
+00000208 <fill@plt>:
+ 208:	e28fc600 	add	ip, pc, #0, 12
+ 20c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 210:	e5bcfe00 	ldr	pc, [ip, #3584]!	@ 0xe00
+
+Disassembly of section .text:
+
+00000214 <guarded>:
+ 214:	b500      	push	{lr}
+ 216:	4602      	mov	r2, r0
+ 218:	2303      	movs	r3, #3
+ 21a:	b085      	sub	sp, #20
+ 21c:	a801      	add	r0, sp, #4
+ 21e:	e9cd 2301 	strd	r2, r3, [sp, #4]
+ 222:	4a0e      	ldr	r2, [pc, #56]	@ (25c <guarded+0x48>)
+ 224:	4b0e      	ldr	r3, [pc, #56]	@ (260 <guarded+0x4c>)
+ 226:	447a      	add	r2, pc
+ 228:	58d3      	ldr	r3, [r2, r3]
+ 22a:	681b      	ldr	r3, [r3, #0]
+ 22c:	9303      	str	r3, [sp, #12]
+ 22e:	f04f 0300 	mov.w	r3, #0
+ 232:	f7ff efea 	blx	208 <fill@plt>
+ 236:	e9dd 0301 	ldrd	r0, r3, [sp, #4]
+ 23a:	4a0a      	ldr	r2, [pc, #40]	@ (264 <guarded+0x50>)
+ 23c:	4418      	add	r0, r3
+ 23e:	4b08      	ldr	r3, [pc, #32]	@ (260 <guarded+0x4c>)
+ 240:	447a      	add	r2, pc
+ 242:	58d3      	ldr	r3, [r2, r3]
+ 244:	681a      	ldr	r2, [r3, #0]
+ 246:	9b03      	ldr	r3, [sp, #12]
+ 248:	405a      	eors	r2, r3
+ 24a:	f04f 0300 	mov.w	r3, #0
+ 24e:	d102      	bne.n	256 <guarded+0x42>
+ 250:	b005      	add	sp, #20
+ 252:	f85d fb04 	ldr.w	pc, [sp], #4
+ 256:	f7ff efd2 	blx	1fc <__stack_chk_fail@plt>
+ 25a:	bf00      	nop
+ 25c:	00001dd6 	.word	0x00001dd6
+ 260:	00000014 	.word	0x00000014
+ 264:	00001dbc 	.word	0x00001dbc
+
+00000268 <after>:
+ 268:	4a0e      	ldr	r2, [pc, #56]	@ (2a4 <after+0x3c>)
+ 26a:	4b0f      	ldr	r3, [pc, #60]	@ (2a8 <after+0x40>)
+ 26c:	447a      	add	r2, pc
+ 26e:	b500      	push	{lr}
+ 270:	b083      	sub	sp, #12
+ 272:	58d3      	ldr	r3, [r2, r3]
+ 274:	4a0d      	ldr	r2, [pc, #52]	@ (2ac <after+0x44>)
+ 276:	681b      	ldr	r3, [r3, #0]
+ 278:	9301      	str	r3, [sp, #4]
+ 27a:	f04f 0300 	mov.w	r3, #0
+ 27e:	e9d0 3001 	ldrd	r3, r0, [r0, #4]
+ 282:	447a      	add	r2, pc
+ 284:	fb03 f000 	mul.w	r0, r3, r0
+ 288:	4b07      	ldr	r3, [pc, #28]	@ (2a8 <after+0x40>)
+ 28a:	58d3      	ldr	r3, [r2, r3]
+ 28c:	681a      	ldr	r2, [r3, #0]
+ 28e:	9b01      	ldr	r3, [sp, #4]
+ 290:	405a      	eors	r2, r3
+ 292:	f04f 0300 	mov.w	r3, #0
+ 296:	d103      	bne.n	2a0 <after+0x38>
+ 298:	3007      	adds	r0, #7
+ 29a:	b003      	add	sp, #12
+ 29c:	f85d fb04 	ldr.w	pc, [sp], #4
+ 2a0:	f7ff efac 	blx	1fc <__stack_chk_fail@plt>
+ 2a4:	00001d90 	.word	0x00001d90
+ 2a8:	00000014 	.word	0x00000014
+ 2ac:	00001d7a 	.word	0x00001d7a
+
+Relocation section '.rel.dyn' at offset 0x1d0 contains 1 entry:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00002014  00000215 R_ARM_GLOB_DAT         00000000   __stack_chk_guard
+
+Relocation section '.rel.plt' at offset 0x1d8 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+0000200c  00000316 R_ARM_JUMP_SLOT        00000000   __stack_chk_fail
+00002010  00000416 R_ARM_JUMP_SLOT        00000000   fill

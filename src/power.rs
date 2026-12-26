@@ -10,10 +10,16 @@ use iced_x86::FlowControl;
 
 #[path = "power/decode.rs"]
 pub(crate) mod decode;
+#[path = "power/espresso.rs"]
+pub(crate) mod espresso;
 
 pub(crate) use decode::{Flow, Insn, Op};
 
 pub(crate) const PPC32_ARCHITECTURE: &str = "ppc";
+/// The Wii U's Espresso, a PowerPC 750 with paired singles: 32-bit code
+/// like `ppc`, with its own opcode 4 and 56 to 61 instructions
+/// (`espresso.rs`). Only a Cafe OS file (`wiiu_rpx`) has this architecture.
+pub(crate) const ESPRESSO_ARCHITECTURE: &str = "ppc_espresso";
 pub(crate) const PPC64_ARCHITECTURE: &str = "ppc64";
 pub(crate) const PPC64LE_ARCHITECTURE: &str = "ppc64le";
 /// ELF `e_machine` values.
@@ -24,6 +30,9 @@ pub(crate) const EM_PPC64: u16 = 21;
 pub(crate) enum Variant {
     /// 32-bit big-endian, System V PowerPC ABI.
     Ppc32,
+    /// 32-bit big-endian with the paired-single instructions of the
+    /// PowerPC 750CL family.
+    Espresso,
     /// 64-bit big-endian.
     Ppc64,
     /// 64-bit little-endian, ELFv2.
@@ -34,6 +43,7 @@ impl Variant {
     pub(crate) fn for_architecture(architecture: &str) -> Option<Self> {
         match architecture {
             PPC32_ARCHITECTURE => Some(Self::Ppc32),
+            ESPRESSO_ARCHITECTURE => Some(Self::Espresso),
             PPC64_ARCHITECTURE => Some(Self::Ppc64),
             PPC64LE_ARCHITECTURE => Some(Self::Ppc64Le),
             _ => None,
@@ -57,6 +67,9 @@ impl Variant {
         if header.len() < 20 || !header.starts_with(b"\x7fELF") || header[7] == 0x66 {
             return None;
         }
+        if crate::wiiu_rpx::is_rpx(header) {
+            return Some(Self::Espresso);
+        }
         let machine = if header[5] == 1 {
             u16::from_le_bytes([header[18], header[19]])
         } else {
@@ -65,16 +78,30 @@ impl Variant {
         Self::for_elf(machine, header[4], header[5])
     }
 
+    /// [`Self::for_elf_header`] of the image `file`, which also knows the
+    /// image zword lays out from a Wii U RPX/RPL: its header alone does not
+    /// say so. Nothing is read of any other file.
+    pub(crate) fn for_elf_image(
+        header: &[u8],
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> Option<Self> {
+        match Self::for_elf_header(header) {
+            Some(Self::Ppc32) if crate::wiiu_rpx::is_laid_out(header, file) => Some(Self::Espresso),
+            variant => variant,
+        }
+    }
+
     pub(crate) const fn architecture(self) -> &'static str {
         match self {
             Self::Ppc32 => PPC32_ARCHITECTURE,
+            Self::Espresso => ESPRESSO_ARCHITECTURE,
             Self::Ppc64 => PPC64_ARCHITECTURE,
             Self::Ppc64Le => PPC64LE_ARCHITECTURE,
         }
     }
 
     pub(crate) const fn wide(self) -> bool {
-        !matches!(self, Self::Ppc32)
+        !matches!(self, Self::Ppc32 | Self::Espresso)
     }
 
     pub(crate) const fn little_endian(self) -> bool {
@@ -84,14 +111,14 @@ impl Variant {
     /// One past the highest address.
     pub(crate) const fn address_space_end(self) -> u64 {
         match self {
-            Self::Ppc32 => 1 << 32,
+            Self::Ppc32 | Self::Espresso => 1 << 32,
             _ => u64::MAX,
         }
     }
 
     pub(crate) fn wrap(self, address: u64) -> u64 {
         match self {
-            Self::Ppc32 => address & 0xffff_ffff,
+            Self::Ppc32 | Self::Espresso => address & 0xffff_ffff,
             _ => address,
         }
     }
@@ -121,13 +148,27 @@ pub(crate) fn decode(variant: Variant, address: u64, bytes: &[u8]) -> (Option<In
         .get(4..8)
         .filter(|_| address % 64 != 60)
         .map(|next| variant.word(next.try_into().expect("four bytes")));
-    match decode::decode(word, next, address, variant.wide()) {
+    match decode_words(variant, word, next, address) {
         Some(instruction) => {
             let len = usize::from(instruction.len);
             (Some(instruction), len)
         }
         None => (None, 4),
     }
+}
+
+/// Decode one instruction from its words. Espresso shares every encoding
+/// with `ppc` but the opcodes that its paired-single unit uses.
+pub(crate) fn decode_words(
+    variant: Variant,
+    word: u32,
+    next: Option<u32>,
+    address: u64,
+) -> Option<Insn> {
+    if variant == Variant::Espresso && espresso::owns(word) {
+        return espresso::decode(word);
+    }
+    decode::decode(word, next, address, variant.wide())
 }
 
 pub(crate) fn flow_control(flow: Flow) -> FlowControl {
@@ -200,7 +241,7 @@ impl Compact {
             return None;
         }
         let next = (self.len == 8).then_some(self.words[1]);
-        decode::decode(self.words[0], next, self.address, self.variant.wide())
+        decode_words(self.variant, self.words[0], next, self.address)
     }
 
     pub(crate) fn text(&self) -> String {
@@ -212,6 +253,14 @@ impl Compact {
     }
 }
 
+/// `bcl 20,31,$+4`: a branch that always goes to the next instruction and
+/// leaves its address in the link register, and that a processor does not take
+/// for a call.
+pub(crate) const BCL_NEXT: u32 = 0x429f_0005;
+/// `bl .+4`, with which Clang's code reads its own address. It is also the call
+/// of a function laid out right behind it, where one is declared there.
+pub(crate) const BL_NEXT: u32 = 0x4800_0005;
+
 /// Whether two words are an ELFv2 global entry's TOC setup from r12:
 /// `addis r2,r12,hi ; addi r2,r2,lo`, or the large-model
 /// `ld r2,-8(r12) ; add r2,r2,r12`. A call through the local entry point
@@ -219,6 +268,19 @@ impl Compact {
 pub(crate) fn is_global_entry_setup(words: [u32; 2]) -> bool {
     (words[0] & 0xffff_0000 == 0x3c4c_0000 && words[1] & 0xffff_0000 == 0x3842_0000)
         || words == [0xe84c_fff8, 0x7c42_6214]
+}
+
+/// The TOC pointer an ELFv2 function that starts at `entry` with `words` puts
+/// into r2: r12 holds the address of the global entry point there. Only the
+/// form that computes it from constants (see [`is_global_entry_setup`]).
+pub(crate) fn toc_set_at_entry(entry: u64, words: [u32; 2]) -> Option<u64> {
+    let constants = words[0] >> 16 == 0x3c4c && words[1] >> 16 == 0x3842;
+    let half = |word: u32| i64::from(word as u16 as i16);
+    constants.then(|| {
+        entry
+            .wrapping_add_signed(half(words[0]) << 16)
+            .wrapping_add_signed(half(words[1]))
+    })
 }
 
 /// For 64-bit code: the global entry point of a function whose local entry
@@ -317,6 +379,15 @@ mod tests {
         assert_eq!(Variant::for_elf_header(&header), Some(Variant::Ppc32));
         header[5] = 1;
         assert_eq!(Variant::for_elf_header(&header), None);
+    }
+
+    #[test]
+    fn the_toc_pointer_of_a_global_entry_is_a_constant() {
+        let toc = |words| toc_set_at_entry(0xc280, words);
+        assert_eq!(toc([0x3c4c_0007, 0x3842_bc80]), Some(0x7_7f00));
+        // The large model loads the distance; `li r2,5` sets another value.
+        assert_eq!(toc([0xe84c_fff8, 0x7c42_6214]), None);
+        assert_eq!(toc([0x3840_0005, 0x3842_bc80]), None);
     }
 
     #[test]

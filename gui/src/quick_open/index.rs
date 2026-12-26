@@ -129,15 +129,14 @@ fn symbols(
         };
         rows.extend(page.rows.into_iter().filter_map(|row| {
             let address = row.address?;
+            // The engine's demangling is the shown name wherever it gives
+            // one (the Overview and the function list show the same).
+            let raw = row.raw_name.unwrap_or_else(|| row.name.clone());
+            let engine = (raw != row.name).then_some(row.name.as_str());
             (!row.name.is_empty()).then(|| Symbol {
                 export: exports,
-                name: symbol_display(
-                    &row.name,
-                    macho,
-                    demangle_symbol(&row.name).as_deref(),
-                    None,
-                ),
-                raw: row.name,
+                name: symbol_display(&raw, macho, demangle_symbol(&raw).as_deref(), engine),
+                raw,
                 address,
                 library: row.library,
                 data: row.bytes.is_some(),

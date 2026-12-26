@@ -10,15 +10,13 @@
 //! that constant, a branch on a constant becomes a jump, and blocks no edge
 //! reaches are removed with their instructions recorded as never executed.
 
-use std::collections::HashSet;
-
 use super::dom;
 use super::eval::mips_divide;
 use super::hir::{
     Block, BlockId, Class, Elimination, Fate, Function, IntrinsicDef, Op, Terminator, ValueId,
     ValueOp,
 };
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, InputSet};
 use super::limits::{Budget, LimitHit, Stage};
 use super::rules::{self, SCCP_CONSTANT, low_mask};
 
@@ -60,8 +58,8 @@ struct Solver<'a> {
     /// Blocks whose branch tests a value.
     branches: IdMap<ValueId, Vec<BlockId>>,
     executable: Vec<bool>,
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    edges: HashSet<(BlockId, BlockId)>,
+    // Pairs the input chooses: a randomly keyed hasher (`id_hash`).
+    edges: InputSet<(BlockId, BlockId)>,
     flow: Vec<(BlockId, BlockId)>,
     pending: Vec<ValueId>,
 }
@@ -320,7 +318,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         users,
         branches,
         executable: vec![false; blocks],
-        edges: HashSet::new(),
+        edges: InputSet::default(),
         flow: Vec::new(),
         pending: Vec::new(),
     };
@@ -535,8 +533,13 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
 ///
 /// This runs after `run` has made every address it can a constant; the
 /// simplification that follows propagates the new constants. Returns how
-/// many loads were replaced.
-pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option<u128>) -> u64 {
+/// many loads were replaced. Addresses are 64 bits wide, or with `narrow` 32.
+pub fn fold_read_only(
+    function: &mut Function,
+    narrow: bool,
+    read: &dyn Fn(u64, u16) -> Option<u128>,
+) -> u64 {
+    let width = if narrow { 32 } else { 64 };
     let mut folded = 0_u64;
     for block in 0..function.blocks.len() {
         for position in 0..function.blocks[block].body.len() {
@@ -552,7 +555,7 @@ pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option
             let Op::Const(constant) = address.op else {
                 continue;
             };
-            if address.class != Class::Int || address.bits != 64 {
+            if address.class != Class::Int || address.bits != width {
                 continue;
             }
             let Ok(at) = u64::try_from(constant.get()) else {
@@ -581,10 +584,10 @@ pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option
 }
 
 /// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
+/// by them keeps a randomly keyed hasher (`id_hash`).
 #[cfg(test)]
 #[test]
-fn executable_edges_keep_the_default_hasher() {
+fn executable_edges_keep_a_randomly_keyed_hasher() {
     fn check(solver: &Solver<'_>) {
         super::id_hash::randomly_keyed_set(&solver.edges);
     }

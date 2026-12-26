@@ -7,9 +7,8 @@ use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::ir::{
     Aarch64BtiTarget, Aarch64Condition, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
     CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr,
-    IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value,
-    X86BcdOp, X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp,
-    supports_schema,
+    IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BcdOp,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, supports_schema,
 };
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
 use crate::ssa::{
@@ -19,9 +18,22 @@ use crate::ssa::{
 pub mod abi;
 #[cfg(test)]
 mod argument_slots_tests;
+#[cfg(test)]
+mod arm32_apcs_tests;
+#[cfg(test)]
+mod arm32_call_argument_tests;
+pub mod arm32_caller_widths;
 pub mod arm32_calls;
 #[cfg(test)]
+mod arm32_carry_text_tests;
+mod arm32_float_results;
+#[cfg(test)]
+mod arm32_float_results_tests;
+#[cfg(test)]
+mod arm32_predicated_tests;
+#[cfg(test)]
 mod arm_semantics_tests;
+pub(crate) mod arm_vectors;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;
@@ -36,8 +48,12 @@ mod call_contracts_tests;
 #[cfg(test)]
 mod call_pointer_render_tests;
 pub mod call_results;
+#[cfg(test)]
+mod called_through_tests;
 pub mod callee_reads;
 pub mod callees;
+#[cfg(test)]
+mod caller_structs_tests;
 pub mod calls;
 pub mod cancel;
 #[cfg(test)]
@@ -52,6 +68,8 @@ pub mod condense_loads;
 pub mod condense_status;
 pub mod conditions;
 pub mod confidence;
+#[cfg(test)]
+mod cxx_runtime_tests;
 mod darwin_stack_check;
 #[cfg(test)]
 mod data_symbols_tests;
@@ -60,23 +78,40 @@ pub mod dce;
 mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
+pub(crate) mod device_memory;
 mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
 pub mod dom;
+mod elf_i386_words;
 pub(crate) mod elf_plt_exports;
 pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
+pub(crate) mod entry_registers;
+#[cfg(test)]
+mod entry_registers_tests;
 #[cfg(test)]
 mod entry_spill_types_tests;
 pub mod eval;
+pub(crate) mod explicit_returns;
+#[cfg(test)]
+mod explicit_returns_tests;
+mod first_reads;
+mod float_arguments;
+#[cfg(test)]
+mod float_arguments_tests;
 pub(crate) mod float_calls;
 #[cfg(test)]
 mod float_calls_tests;
+mod float_lanes;
+mod float_look;
+pub(crate) mod float_returns;
 #[cfg(test)]
 mod forwarded_floats_tests;
+#[cfg(test)]
+mod forwarded_pointers_tests;
 #[cfg(test)]
 mod frame_cursor_tests;
 #[cfg(test)]
@@ -84,55 +119,116 @@ mod frame_local_tests;
 #[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
+mod framework_imports_tests;
+#[cfg(test)]
 mod globals_protos_tests;
 pub mod go_recovery;
 pub(crate) mod graph_facts;
+mod guard_registers;
+#[cfg(test)]
+mod guard_registers_tests;
+#[cfg(test)]
+mod handed_on_tests;
 pub mod hir;
+pub(crate) mod i386_pushes;
+#[cfg(test)]
+mod i386_pushes_tests;
 pub mod id_hash;
 pub mod inferred_types;
+pub(crate) mod itanium_names;
+#[cfg(test)]
+mod kept_lanes_tests;
+mod left_floats;
+#[cfg(test)]
+mod left_floats_tests;
+mod left_in_r0;
+pub(crate) mod left_registers;
+#[cfg(test)]
+mod left_registers_tests;
 pub mod library_types;
+mod lifted_callees;
 pub mod limits;
 pub mod listing;
 pub mod literals;
 pub mod liveness;
 #[cfg(test)]
 mod load_reuse_tests;
+#[cfg(test)]
+mod loop_counter_names_tests;
 pub(crate) mod m68k_results;
 pub mod macho_cleanup;
+pub(crate) mod made_room;
+#[cfg(test)]
+mod made_room_tests;
+mod may_read;
+pub mod memory_order;
 #[cfg(test)]
 mod named_objects_tests;
 pub mod names;
 pub mod narrow_args;
+pub(crate) mod narrow_results;
+#[cfg(test)]
+mod narrow_results_tests;
+mod no_convention;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
 pub mod origin;
+mod outlined;
+pub(crate) mod overwritten;
 pub mod pac;
 pub mod pair_results;
 #[cfg(test)]
 mod partial_causes_tests;
+#[cfg(test)]
+mod pe32_tail_tests;
 pub(crate) mod pe32_thunks;
 pub(crate) mod pe_catch;
 mod pe_stack_probe;
 #[cfg(test)]
 mod pe_stack_probe_tests;
 pub mod pipeline;
+#[cfg(test)]
+mod pointer_evidence_tests;
+pub(crate) mod printer_names;
 pub mod profile;
 pub mod protos;
 #[cfg(test)]
 mod prototype_width_tests;
 pub mod provenance;
+mod put_away;
+#[cfg(test)]
+mod put_away_tests;
+mod read_since;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
+mod recent;
 pub(crate) mod resource_calls;
+pub(crate) mod result_address_stores;
+pub(crate) mod result_addresses;
+mod results_i386;
 mod return_targets;
 pub mod return_uses;
+#[cfg(test)]
+mod riscv_slots_tests;
 pub mod rules;
 #[cfg(test)]
 mod same_callee_answers_tests;
+mod saved_halves;
+#[cfg(test)]
+mod saved_halves_tests;
+#[cfg(test)]
+mod scalar_float_tests;
 pub mod sccp;
+pub mod second_registers;
+pub(crate) mod shared_results;
+#[cfg(test)]
+mod shared_results_cpus_tests;
+#[cfg(test)]
+mod shared_returns_tests;
 #[cfg(test)]
 mod shared_void_exit_tests;
+mod side_look;
 pub mod simplify;
 #[cfg(test)]
 mod slot_types_tests;
@@ -155,8 +251,11 @@ mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+mod switch_targets;
 #[cfg(test)]
 mod system_float_values_tests;
+#[cfg(test)]
+mod sysv_float_call_tests;
 pub(crate) mod tail_entry;
 #[cfg(test)]
 mod tail_mixed_tests;
@@ -165,12 +264,22 @@ mod tail_paths_tests;
 #[cfg(test)]
 mod tail_register_tests;
 pub mod tailcall;
+mod target_order;
+#[cfg(test)]
+mod target_order_tests;
 pub mod tokens;
 pub mod unwind_parts;
 #[cfg(test)]
 mod use_types_tests;
 #[cfg(test)]
+mod variable_names_tests;
+pub(crate) mod void_callees;
+#[cfg(test)]
 mod wide_operand_text_tests;
+#[cfg(test)]
+mod win64_float_call_tests;
+#[cfg(test)]
+mod x86_memory_operand_tests;
 mod x87;
 mod xmm_results;
 #[cfg(test)]
@@ -334,6 +443,20 @@ fn evidence_from_instruction(
 pub struct Unknown {
     pub address: Option<u64>,
     pub reason: String,
+    /// What the reason is, where another layer may settle it: a reader asks
+    /// for this and not for the words. The 0.2.5 outputs write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReasonCode>,
+}
+
+/// The reasons with a code of their own ([`Unknown::code`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    /// The header lists integer and floating-point parameters, and the
+    /// registers do not say how the two follow each other. A declaration
+    /// that names every parameter of the header does.
+    ParameterOrder,
 }
 
 impl Decompilation {
@@ -353,9 +476,19 @@ impl Decompilation {
             self.unknowns.push(Unknown {
                 address,
                 reason: reason.into(),
+                code: None,
             });
         } else {
             self.omitted_unknowns += 1;
+        }
+    }
+
+    /// [`Self::unknown`] with a code, where the list still has room.
+    fn unknown_as(&mut self, code: Option<ReasonCode>, reason: &str) {
+        let listed = self.unknowns.len();
+        self.unknown(None, reason);
+        if let Some(unknown) = self.unknowns.get_mut(listed) {
+            unknown.code = code;
         }
     }
 }
@@ -943,6 +1076,7 @@ fn render_instructions(
                         FlagRule::Arm32LogicClearC => "arm32_logic_clear_c",
                         FlagRule::Arm32LogicSetC => "arm32_logic_set_c",
                         FlagRule::Arm32ShiftCarry => "arm32_shift_carry",
+                        FlagRule::Arm32Shifter => "arm32_shifter_nzcv",
                         FlagRule::X86Add => "x86_add_flags",
                         FlagRule::X86Subtract => "x86_sub_flags",
                         FlagRule::X86AddCarry => "x86_adc_flags",
@@ -991,12 +1125,15 @@ fn render_instructions(
                     signed,
                     dividend_low,
                     dividend_high,
+                    ia32,
+                    ..
                 } => match expression.x86_divide(
                     divisor,
                     *bits,
                     *signed,
                     dividend_low.as_ref(),
                     dividend_high.as_ref(),
+                    *ia32,
                 ) {
                     Some(text) => text,
                     None => {
@@ -1032,13 +1169,28 @@ fn render_instructions(
                     signed,
                     accumulator,
                     product_high,
+                    ia32,
+                    ..
                 } => expression.x86_multiply(
                     multiplier,
                     *bits,
                     *signed,
                     accumulator.as_ref(),
                     product_high.as_ref(),
+                    *ia32,
                 ),
+                // Profile bit 60 only, which no legacy profile has.
+                Effect::X86Divide { ia32: true, .. }
+                | Effect::X86WideMultiply { ia32: true, .. }
+                | Effect::X86String { ia32: true, .. }
+                | Effect::X86LoadAh { ia32: true, .. }
+                | Effect::X86CompareExchange { ia32: true, .. } => {
+                    output.result.unknown(
+                        Some(instruction.address),
+                        "this 32-bit x86 effect is outside the legacy renderer",
+                    );
+                    "unknown_effects();".to_owned()
+                }
                 Effect::X86Endbranch => "x86_endbranch64();".to_owned(),
                 Effect::Aarch64Float {
                     op,
@@ -1272,8 +1424,9 @@ fn render_instructions(
                         Some(instruction.address),
                         "call signature, target effects, and return behavior remain unknown",
                     );
-                    let target = resolved_far_target(instruction, target, expression.schema_version)
-                        .unwrap_or_else(|| expression.target(target));
+                    let target =
+                        resolved_far_target(instruction, target, expression.schema_version)
+                            .unwrap_or_else(|| expression.target(target));
                     let call = if *convention == CallConvention::GoUnresolved {
                         format!("call({target}); /* Go calling convention unresolved */")
                     } else if *convention == CallConvention::GoStackI386
@@ -1344,8 +1497,8 @@ fn render_instructions(
                     let prior = expression.read(&variable);
                     assignment(binding, format!("x86_{update}_{flag}({prior})"))
                 }
-                Effect::X86LoadAh { ah } => {
-                    let root = crate::ir::x86_load_ah_slice(ah.as_ref()).root;
+                Effect::X86LoadAh { ah, ia32, .. } => {
+                    let root = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32).root;
                     let accumulator = expression.read(&Variable::Register {
                         root: root.to_string(),
                     });
@@ -1391,6 +1544,7 @@ fn render_instructions(
                     destination,
                     source,
                     bits,
+                    ia32: false,
                 } => {
                     // Outputs are the destination, RAX and the flags; a
                     // destination in RAX shares the accumulator's output.
@@ -1439,7 +1593,9 @@ fn render_instructions(
                     element_bits,
                     repeat,
                     registers,
-                } => expression.x86_string(*op, *element_bits, *repeat, registers),
+                    ia32,
+                    ..
+                } => expression.x86_string(*op, *element_bits, *repeat, registers, *ia32),
                 Effect::X86Enter { alloc, level } => expression.x86_enter(*alloc, *level),
                 Effect::X86StackAll { pop } => expression.x86_stack_all(*pop),
                 Effect::X86Xlat { segment } => expression.x86_xlat(segment.as_deref()),
@@ -1481,6 +1637,7 @@ fn render_instructions(
                     }
                 },
                 Effect::Aarch64PointerAuth { .. }
+                | Effect::Aarch64LoadTag { .. }
                 | Effect::Aarch64Trap { .. }
                 | Effect::Aarch64Divide { .. }
                 | Effect::Aarch64ConditionalCompare { .. }
@@ -1739,8 +1896,8 @@ fn transfer(
     match target {
         ControlTarget::Direct { address } => direct_transfer(*address, labels, instruction, output),
         ControlTarget::Indirect { value } => {
-            let target =
-                resolved_far_target(instruction, target, expression.schema_version).unwrap_or_else(|| expression.value(value));
+            let target = resolved_far_target(instruction, target, expression.schema_version)
+                .unwrap_or_else(|| expression.value(value));
             if successors.is_empty() || !successors.iter().all(|target| labels.contains(target)) {
                 output.result.unknown(
                     Some(instruction.address),
@@ -1923,8 +2080,10 @@ impl Expression<'_> {
         signed: bool,
         accumulator: Option<&crate::ir::RegisterSlice>,
         product_high: Option<&crate::ir::RegisterSlice>,
+        ia32: bool,
     ) -> String {
-        let Some(pair) = crate::ir::x86_wide_multiply_registers(bits, accumulator, product_high)
+        let Some(pair) =
+            crate::ir::x86_wide_multiply_registers(bits, accumulator, product_high, ia32)
         else {
             return self.unknown_outputs();
         };
@@ -1990,8 +2149,9 @@ impl Expression<'_> {
         bits: u16,
         repeat: X86Repeat,
         registers: &Option<crate::ir::X86StringRegisters>,
+        ia32: bool,
     ) -> String {
-        let layout = crate::ir::x86_string_registers(registers);
+        let layout = crate::ir::x86_string_registers(registers, ia32);
         let register = |root: &crate::ir::RegisterName| Variable::Register {
             root: root.as_str().into(),
         };
@@ -2099,10 +2259,7 @@ impl Expression<'_> {
     fn x86_bcd_adjust(&mut self, op: X86BcdOp, immediate: u8) -> String {
         let ax = self.read(&Variable::Register { root: "ax".into() });
         let flags = self.read(&Variable::Flags);
-        self.x86_outputs(
-            2,
-            format!("x86_bcd_{op:?}({ax}, {flags}, {immediate})"),
-        )
+        self.x86_outputs(2, format!("x86_bcd_{op:?}({ax}, {flags}, {immediate})"))
     }
 
     fn unknown_outputs(&mut self) -> String {
@@ -2117,8 +2274,9 @@ impl Expression<'_> {
         signed: bool,
         dividend_low: Option<&crate::ir::RegisterSlice>,
         dividend_high: Option<&crate::ir::RegisterSlice>,
+        ia32: bool,
     ) -> Option<String> {
-        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)?;
+        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high, ia32)?;
         let archived = dividend_low.is_none() && dividend_high.is_none();
         let (results, register_semantics) = match (bits, self.binding.writes.as_slice()) {
             (8, [low, flags]) => (
@@ -3715,10 +3873,13 @@ mod tests {
     }
 
     /// The callee-types layer reads a function's own signature by
-    /// decompiling it again under the profile without that layer
-    /// (`callee_reads::body_signature`). A run that answers the read from
-    /// its own recovered function (`pipeline::SignatureFork`) gives the
-    /// read's answer and leaves its own output as it was.
+    /// decompiling it again under the profile of its callee reads
+    /// (`profile::callee_reader`, `callee_reads::body_signature`). A run
+    /// that answers the read from its own recovered function
+    /// (`pipeline::SignatureFork`) gives the read's answer and leaves its
+    /// own output as it was. That holds for a function the explicit-returns
+    /// layer is selected for as well: the reader's profile is without that
+    /// layer, and the fork is matched on it.
     #[test]
     fn a_run_answers_the_signature_read_of_its_own_function() {
         use crate::decompile::calls::NoCallees;
@@ -3726,11 +3887,47 @@ mod tests {
         let current = pipeline::Context::current();
         assert!(current.profile.has_callee_types());
         let mut answered = 0;
-        for format in ["elf", "pe"] {
-            for graph in corpus_graphs("x86_64", format, &corpus) {
+        let mut explicit = (0, 0);
+        // The functions of the explicit-returns fixtures: compiler output
+        // with more than one return instruction, which the one-block
+        // graphs of the instruction corpus do not have.
+        let fixture = |bytes: &'static [u8]| {
+            let image =
+                crate::image::Image::open_snapshot_bytes("returns.elf".as_ref(), bytes.into())
+                    .unwrap();
+            let symbols = image.function_symbols(1 << 16).unwrap().entries;
+            symbols
+                .into_values()
+                .filter(|symbol| symbol.name.is_some())
+                .map(|symbol| {
+                    crate::analysis::analyze_function_with_profile(
+                        &image,
+                        symbol.address,
+                        Limits {
+                            max_instructions: 4096,
+                            max_blocks: 512,
+                        },
+                        crate::analysis::AnalysisProfile::Current,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let fixtures = [
+            &include_bytes!("../tests/fixtures/explicit_returns/returns-gcc-O2.x64")[..],
+            &include_bytes!("../tests/fixtures/explicit_returns/returns-clang-O2.a64")[..],
+        ];
+        for format in ["elf", "pe", "fixtures"] {
+            let graphs: Vec<FunctionGraph> = match format {
+                "fixtures" => fixtures.into_iter().flat_map(fixture).collect(),
+                _ => corpus_graphs("x86_64", format, &corpus).collect(),
+            };
+            for graph in graphs {
                 let plain = pipeline::run_owned_with(graph.clone(), &current, &NoCallees);
                 let selected = profile::for_graph_with_callees(current.profile, &graph, &NoCallees);
-                let shadow = profile::without_callee_types(selected);
+                let shadow = profile::callee_reader(selected);
+                assert!(!shadow.has_callee_types() && !shadow.has_explicit_returns());
                 let read = pipeline::run_owned_with(
                     graph.clone(),
                     &pipeline::Context::for_profile(shadow),
@@ -3753,13 +3950,36 @@ mod tests {
                 // No answer where the run cannot give the read's (PE x64
                 // rows annotate resource calls after the text) or does not
                 // reach the typed text.
-                if let Some(answer) = fork.answer() {
+                let answer = fork.answer();
+                if let Some(answer) = &answer {
                     answered += 1;
-                    assert_eq!(answer, expected, "0x{:x} ({format})", graph.entry);
+                    assert_eq!(*answer, expected, "0x{:x} ({format})", graph.entry);
+                }
+                // A graph with two returns runs under the explicit-returns
+                // layer, which the reader's profile is without: its read is
+                // answered wherever the read of the same graph without the
+                // layer is.
+                if selected.has_explicit_returns() {
+                    assert!(explicit_returns::candidate(&graph));
+                    let before = profile::without_explicit_returns(selected);
+                    assert_eq!(profile::callee_reader(before).id, shadow.id);
+                    let mut fork = pipeline::SignatureFork::new(shadow, &NoCallees);
+                    pipeline::run_owned_with_signature(
+                        graph.clone(),
+                        &pipeline::Context::for_profile(before),
+                        &NoCallees,
+                        Some(&mut fork),
+                    );
+                    assert_eq!(answer, fork.answer(), "0x{:x} ({format})", graph.entry);
+                    explicit.0 += 1;
+                    explicit.1 += usize::from(answer.is_some());
                 }
             }
         }
         assert!(answered > 0);
+        // Some graph took the layer, and each of those was answered.
+        assert!(explicit.0 > 0);
+        assert_eq!(explicit.0, explicit.1);
     }
 
     #[test]
@@ -4105,6 +4325,10 @@ mod tests {
                     reached_calls: Default::default(),
                     vector: None,
                     handed_on: Vec::new(),
+                    entered_above: false,
+                    entered_from: None,
+                    past_switch: false,
+                    jumps_in_own_row: false,
                 }))
             }
         }
@@ -4113,7 +4337,9 @@ mod tests {
             work_budget: build.stats.work + 10,
             ..BuildOptions::default()
         };
-        let output = pipeline::native(ir, None, profile::current(), &options, &UnreadCallers);
+        // Later outputs show the result: the body makes it for the return.
+        let requested = profile::before_outputs_025();
+        let output = pipeline::native(ir, None, requested, &options, &UnreadCallers);
         assert!(
             matches!(output.fallback, Some(pipeline::Fallback::Emitter { .. })),
             "{:?}",

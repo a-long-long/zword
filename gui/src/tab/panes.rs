@@ -652,6 +652,21 @@ impl Tab {
             return;
         }
         let view = self.state.view.as_ref();
+        let binary = self.state.binary.as_ref();
+        // The raw symbol of the shown function, to match the names that
+        // pseudocode and other tools print against the list.
+        let symbol = view.and_then(|view| {
+            let entry = view
+                .decompilation
+                .as_ref()
+                .and_then(|d| d.address)
+                .unwrap_or(view.address);
+            self.state
+                .function(entry)
+                .and_then(|row| row.name.as_deref())
+                .or_else(|| view.decompilation.as_ref().and_then(|d| d.name.as_deref()))
+                .map(text::display_label)
+        });
         let panel = self.details.panel;
         let references = self.details.refs();
         let strings = &self.details.strings;
@@ -670,6 +685,19 @@ impl Tab {
                             citation = disassembly::source_details(ui, view);
                             widgets::rule(ui);
                             pseudocode::coverage_details(ui, view);
+                            if let Some(symbol) = symbol.as_deref() {
+                                ui.add(
+                                    egui::Label::new(
+                                        text::caption(format!("Symbol {symbol}"))
+                                            .color(DARK.observed),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        if let Some(binary) = binary {
+                            widgets::rule(ui);
+                            function_list::index_details(ui, binary);
                         }
                         match panel {
                             DetailPanel::References => references.diagnostics(ui, "References"),
@@ -709,6 +737,27 @@ impl Tab {
             Some(function_list::ListAction::Item(action, target)) => {
                 self.item_action(ui.ctx(), action, target);
             }
+            None => {}
+        }
+        self.look_up_filter_name(ui.ctx());
+        if std::mem::take(&mut self.state.open_details) {
+            self.show_details = true;
+        }
+    }
+
+    /// Ask the engine which functions the filter text names once it has
+    /// rested: pseudocode prints some names in a spelling no row holds.
+    fn look_up_filter_name(&mut self, ctx: &egui::Context) {
+        match self.state.name_lookup_due(std::time::Instant::now()) {
+            Some(Ok(name)) => {
+                if let Some(binary) = &self.state.binary
+                    && let Some(binary_id) = binary.binary_id.clone()
+                {
+                    self.worker
+                        .find_printed_name(binary_id, binary.generation, name);
+                }
+            }
+            Some(Err(wait)) => ctx.request_repaint_after(wait),
             None => {}
         }
     }
@@ -1145,6 +1194,69 @@ mod tests {
             Some("Graph")
         );
         assert!(texts.iter().any(|text| text == "Decompiling…"), "{texts:?}");
+    }
+
+    /// At every inspector width the layout allows, from its minimum up,
+    /// each text of the panes is drawn whole inside its clip (no heading
+    /// loses its first letters under the code pane, none is cut at the far
+    /// edge), and the code pane ends where the inspector begins.
+    #[test]
+    fn headings_are_whole_at_every_inspector_width() {
+        use crate::pane_layout::{INSPECTOR_DEFAULT, INSPECTOR_MIN};
+        for width in [INSPECTOR_MIN, 260.0, 300.0, 314.0, INSPECTOR_DEFAULT] {
+            for window in [tokens::MIN_CENTER + width, 1000.0] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let mut tab = opened();
+                tab.state.view.as_mut().unwrap().disasm_source =
+                    Some(crate::worker::DisasmSource::PinnedGraph);
+                let fit = Fit::Shown { width, max: width };
+                let input = || egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(window, 700.0))),
+                    ..Default::default()
+                };
+                let mut texts = Vec::new();
+                for _ in 0..3 {
+                    let mut output = ctx.run_ui(input(), |ui| tab.panes_with(ui, fit));
+                    output.textures_delta.clear();
+                    texts = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some((
+                                text.galley.text().to_owned(),
+                                text.visual_bounding_rect(),
+                                shape.clip_rect,
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                let left = window - width;
+                let headings = texts
+                    .iter()
+                    .filter(|(text, ..)| text == "Disassembly")
+                    .count();
+                assert_eq!(headings, 2, "{width} in {window}: the tab and the header");
+                for (text, rect, clip) in &texts {
+                    assert!(
+                        rect.left() >= clip.left() - 0.5 && rect.right() <= clip.right() + 0.5,
+                        "{width} in {window}: {text:?} at {:?} is cut by {:?}",
+                        rect.x_range(),
+                        clip.x_range()
+                    );
+                    // The function header spans both panes.
+                    if clip.width() >= window - 0.5 {
+                        continue;
+                    }
+                    if rect.left() < left {
+                        assert!(clip.right() <= left + 0.5, "{width} in {window}: {text:?}");
+                    } else {
+                        assert!(clip.left() >= left - 0.5, "{width} in {window}: {text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

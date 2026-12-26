@@ -151,7 +151,10 @@ fn a_guard_that_tests_something_else_keeps_the_do_while() {
     let (now, before) = both("rotated_other_guard", &ir);
     assert!(before.contains("do {"), "{before}");
     assert!(now.contains("do {"), "{now}");
-    assert_eq!(now, before);
+    // The long tail stores RAX, which nothing sets.
+    let note =
+        "// assumes: rax is read as the function received it, and is not declared as a parameter\n";
+    assert_eq!(now, format!("{note}{before}"));
 }
 
 /// ```c

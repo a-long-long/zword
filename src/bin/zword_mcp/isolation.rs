@@ -235,6 +235,16 @@ pub(crate) fn start_pool(cli: &Cli, state: &Arc<State>, bootstrap: bool) -> Resu
     if let Some(per_binary) = cli.jobs_per_binary {
         worker_args.extend(["--jobs-per-binary".into(), per_binary.to_string().into()]);
     }
+    // A worker refuses the reference index bounds the server would.
+    for (option, ceiling) in [
+        ("--xref-max-graphs", cli.xref_max_graphs),
+        ("--xref-max-instructions", cli.xref_max_instructions),
+        ("--xref-max-references", cli.xref_max_references),
+    ] {
+        if let Some(ceiling) = ceiling {
+            worker_args.extend([option.into(), ceiling.to_string().into()]);
+        }
+    }
     if cli.structured_content {
         worker_args.push("--structured-content".into());
     }
@@ -261,6 +271,8 @@ pub(crate) fn start_pool(cli: &Cli, state: &Arc<State>, bootstrap: bool) -> Resu
     if let Some(symbol_path) = &cli.symbol_path {
         worker_args.extend(["--symbol-path".into(), symbol_path.into()]);
     }
+    // Path opens, the default budget and the output cap, as resolved.
+    worker_args.extend(state.launch.worker_args());
     let hooks = args.worker_test_hooks && cfg!(debug_assertions);
     if hooks {
         worker_args.push("--worker-test-hooks".into());
@@ -294,6 +306,15 @@ pub(crate) fn start_pool(cli: &Cli, state: &Arc<State>, bootstrap: bool) -> Resu
     );
     let _ = POOL.set((pool, hooks));
     Ok(())
+}
+
+/// Whether no analysis worker runs a call or a background job (sweep,
+/// index preparation): each live worker is asked. True without a pool.
+pub(crate) async fn workers_quiescent() -> bool {
+    match POOL.get() {
+        Some((pool, _)) => pool.quiescent(Duration::from_secs(2)).await,
+        None => true,
+    }
 }
 
 const IN_PROCESS: &[&str] = &[

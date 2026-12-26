@@ -1,0 +1,116 @@
+{
+ "title": "Zword 0.2.4 vs Kuna, Borer and Ghidra: decompile every function in the binary",
+ "subtitle": "Same machine, same inputs, each tool pinned to one CPU core. Ghidra 12.2 and Kuna 1.1017 in their fastest configurations; Borer 0.3.",
+ "tiles": [
+  [
+   "40×",
+   "faster than Ghidra",
+   "5.7× faster than Borer; 58 s for all eight"
+  ],
+  [
+   "44×",
+   "less CPU time than Ghidra",
+   "5.8× less than Borer"
+  ],
+  [
+   "46×",
+   "less memory than Ghidra",
+   "5.0× less than Borer; never above 64 MiB"
+  ]
+ ],
+ "rows": [
+  {
+   "name": "notepad.exe",
+   "zword_wall": 0.476292083,
+   "borer_wall": 2.838294603,
+   "ghidra_wall": 56.9,
+   "zword_rss": 35.54296875,
+   "borer_rss": 115.1640625,
+   "ghidra_rss": 1609.6,
+   "kuna_wall": 14.28,
+   "kuna_rss": 427.8
+  },
+  {
+   "name": "GNU tar",
+   "zword_wall": 1.164658396,
+   "borer_wall": 4.726314467,
+   "ghidra_wall": 38.0,
+   "zword_rss": 23.66796875,
+   "borer_rss": 79.1796875,
+   "ghidra_rss": 595.3,
+   "kuna_wall": 19.41,
+   "kuna_rss": 177.3
+  },
+  {
+   "name": "gofmt (Mach-O arm64)",
+   "zword_wall": 3.808248779,
+   "borer_wall": 15.784995431,
+   "ghidra_wall": 112.34,
+   "zword_rss": 26.1875,
+   "borer_rss": 105.0390625,
+   "ghidra_rss": 690.1,
+   "kuna_wall": 34.28,
+   "kuna_rss": 209.6
+  },
+  {
+   "name": "gofmt (ELF arm64)",
+   "zword_wall": 3.547966838,
+   "borer_wall": 15.912158814,
+   "ghidra_wall": 64.38,
+   "zword_rss": 24.58984375,
+   "borer_rss": 92.1015625,
+   "ghidra_rss": 566.9,
+   "kuna_wall": 38.71,
+   "kuna_rss": 194.7
+  },
+  {
+   "name": "ntdll.dll",
+   "zword_wall": 6.394404589,
+   "borer_wall": 24.715694349,
+   "ghidra_wall": 96.33,
+   "zword_rss": 36.29296875,
+   "borer_rss": 139.0,
+   "ghidra_rss": 816.8,
+   "kuna_wall": 76.6,
+   "kuna_rss": 325.4
+  },
+  {
+   "name": "Apple BootabilityBrain",
+   "zword_wall": 10.231047833,
+   "borer_wall": 48.067933552,
+   "ghidra_wall": 314.75,
+   "zword_rss": 38.87890625,
+   "borer_rss": 224.859375,
+   "ghidra_rss": 908.2,
+   "kuna_wall": 92.18,
+   "kuna_rss": 427.9
+  },
+  {
+   "name": "Python 3.12",
+   "zword_wall": 12.449374728,
+   "borer_wall": 75.159959551,
+   "ghidra_wall": 1001.47,
+   "zword_rss": 36.49609375,
+   "borer_rss": 278.43359375,
+   "ghidra_rss": 2872.2,
+   "kuna_wall": 2942.89,
+   "kuna_rss": 797.8
+  },
+  {
+   "name": "shell32.dll",
+   "zword_wall": 19.937846108,
+   "borer_wall": 145.457698261,
+   "ghidra_wall": 656.62,
+   "zword_rss": 63.44140625,
+   "borer_rss": 382.875,
+   "ghidra_rss": 5098.6,
+   "kuna_wall": 494.48,
+   "kuna_rss": 770.3
+  }
+ ],
+ "footnote": "Zword 0.2.4 (profile-guided build 1ba4e3e21) and Borer 0.3 measured 2026-12-21; in the same session the released Zword 0.2.3 took 62.27 s (61.65 s on 2026-12-15). Kuna 1.1017 (2026-12-10) and Ghidra 12.2 (2026-12-09) were not rerun, and the host was busier on 2026-12-10. Same harness, sandbox and machine (AMD Ryzen 9 9950X3D, WSL2). Wall time for analysis plus decompiling every function, medians of three runs (Kuna on Python 3.12 and shell32.dll: one run). Peak memory sums every process. Replay (the same build 1ba4e3e21): 100 functions per binary for each of two seeds; a function passes when its pseudocode, compiled and run, agrees with the original on every input. Tables: benchmarks/results/whole-binary-0.2.4 and kuna-compare-0.2.1.",
+ "replay": [
+  "1,233 of 1,600",
+  "decompiled functions run correctly when recompiled and executed against the original.  Ghidra 988 · Borer 922 · Kuna 779"
+ ]
+}

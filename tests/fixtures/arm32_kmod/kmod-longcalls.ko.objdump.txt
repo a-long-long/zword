@@ -1,0 +1,205 @@
+
+kmod-longcalls.ko:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <zw_sum>:
+   0:	e3510000 	cmp	r1, #0
+   4:	da000007 	ble	28 <zw_sum+0x28>
+   8:	e1a03000 	mov	r3, r0
+   c:	e3a00000 	mov	r0, #0
+  10:	e0831101 	add	r1, r3, r1, lsl #2
+  14:	e4932004 	ldr	r2, [r3], #4
+  18:	e1530001 	cmp	r3, r1
+  1c:	e0800002 	add	r0, r0, r2
+  20:	1afffffb 	bne	14 <zw_sum+0x14>
+  24:	e12fff1e 	bx	lr
+  28:	e3a00000 	mov	r0, #0
+  2c:	e12fff1e 	bx	lr
+
+00000030 <dev_open>:
+  30:	e3003000 	movw	r3, #0
+			30: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  34:	e3403000 	movt	r3, #0
+			34: R_ARM_MOVT_ABS	.LANCHOR0
+  38:	e92d4010 	push	{r4, lr}
+  3c:	e3000000 	movw	r0, #0
+			3c: R_ARM_MOVW_ABS_NC	.LC0
+  40:	e3400000 	movt	r0, #0
+			40: R_ARM_MOVT_ABS	.LC0
+  44:	e5931000 	ldr	r1, [r3]
+  48:	e3002000 	movw	r2, #0
+			48: R_ARM_MOVW_ABS_NC	printk
+  4c:	e3402000 	movt	r2, #0
+			4c: R_ARM_MOVT_ABS	printk
+  50:	e2811001 	add	r1, r1, #1
+  54:	e5831000 	str	r1, [r3]
+  58:	e12fff32 	blx	r2
+  5c:	e3a00000 	mov	r0, #0
+  60:	e8bd8010 	pop	{r4, pc}
+
+00000064 <dev_ioctl>:
+  64:	e3510001 	cmp	r1, #1
+  68:	0a000007 	beq	8c <dev_ioctl+0x28>
+  6c:	e3510002 	cmp	r1, #2
+  70:	0202200f 	andeq	r2, r2, #15
+  74:	03003000 	movweq	r3, #0
+			74: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  78:	03403000 	movteq	r3, #0
+			78: R_ARM_MOVT_ABS	.LANCHOR0
+  7c:	05933004 	ldreq	r3, [r3, #4]
+  80:	07930102 	ldreq	r0, [r3, r2, lsl #2]
+  84:	13e00018 	mvnne	r0, #24
+  88:	e12fff1e 	bx	lr
+  8c:	e3001000 	movw	r1, #0
+			8c: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  90:	e3401000 	movt	r1, #0
+			90: R_ARM_MOVT_ABS	.LANCHOR0
+  94:	e3003000 	movw	r3, #0
+			94: R_ARM_MOVW_ABS_NC	jiffies
+  98:	e3403000 	movt	r3, #0
+			98: R_ARM_MOVT_ABS	jiffies
+  9c:	e202200f 	and	r2, r2, #15
+  a0:	e3a00000 	mov	r0, #0
+  a4:	e5911004 	ldr	r1, [r1, #4]
+  a8:	e5933000 	ldr	r3, [r3]
+  ac:	e7813102 	str	r3, [r1, r2, lsl #2]
+  b0:	e12fff1e 	bx	lr
+
+000000b4 <zw_sum16>:
+  b4:	e3003000 	movw	r3, #0
+			b4: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  b8:	e3403000 	movt	r3, #0
+			b8: R_ARM_MOVT_ABS	.LANCHOR0
+  bc:	e3a00000 	mov	r0, #0
+  c0:	e5931004 	ldr	r1, [r3, #4]
+  c4:	e2413004 	sub	r3, r1, #4
+  c8:	e281103c 	add	r1, r1, #60	@ 0x3c
+  cc:	e5b32004 	ldr	r2, [r3, #4]!
+  d0:	e1530001 	cmp	r3, r1
+  d4:	e0800002 	add	r0, r0, r2
+  d8:	1afffffb 	bne	cc <zw_sum16+0x18>
+  dc:	e12fff1e 	bx	lr
+
+000000e0 <zw_release>:
+  e0:	e3002000 	movw	r2, #0
+			e0: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  e4:	e3402000 	movt	r2, #0
+			e4: R_ARM_MOVT_ABS	.LANCHOR0
+  e8:	e3003000 	movw	r3, #0
+			e8: R_ARM_MOVW_ABS_NC	kfree
+  ec:	e3403000 	movt	r3, #0
+			ec: R_ARM_MOVT_ABS	kfree
+  f0:	e5920004 	ldr	r0, [r2, #4]
+  f4:	e12fff13 	bx	r3
+
+Disassembly of section .init.text:
+
+00000000 <init_module>:
+   0:	e92d4030 	push	{r4, r5, lr}
+   4:	e3004000 	movw	r4, #0
+			4: R_ARM_MOVW_ABS_NC	.LANCHOR0
+   8:	e3404000 	movt	r4, #0
+			8: R_ARM_MOVT_ABS	.LANCHOR0
+   c:	e24dd00c 	sub	sp, sp, #12
+  10:	e3a010c0 	mov	r1, #192	@ 0xc0
+  14:	e3401240 	movt	r1, #576	@ 0x240
+  18:	e3a00040 	mov	r0, #64	@ 0x40
+  1c:	e3003000 	movw	r3, #0
+			1c: R_ARM_MOVW_ABS_NC	__kmalloc
+  20:	e3403000 	movt	r3, #0
+			20: R_ARM_MOVT_ABS	__kmalloc
+  24:	e12fff33 	blx	r3
+  28:	e3500000 	cmp	r0, #0
+  2c:	e5840004 	str	r0, [r4, #4]
+  30:	0a00001d 	beq	ac <init_module+0xac>
+  34:	e3a01000 	mov	r1, #0
+  38:	e3003000 	movw	r3, #0
+			38: R_ARM_MOVW_ABS_NC	.LANCHOR1
+  3c:	e3403000 	movt	r3, #0
+			3c: R_ARM_MOVT_ABS	.LANCHOR1
+  40:	e1a00001 	mov	r0, r1
+  44:	e58d3000 	str	r3, [sp]
+  48:	e3a02c01 	mov	r2, #256	@ 0x100
+  4c:	e3003000 	movw	r3, #0
+			4c: R_ARM_MOVW_ABS_NC	.LC1
+  50:	e3403000 	movt	r3, #0
+			50: R_ARM_MOVT_ABS	.LC1
+  54:	e3005000 	movw	r5, #0
+			54: R_ARM_MOVW_ABS_NC	__register_chrdev
+  58:	e3405000 	movt	r5, #0
+			58: R_ARM_MOVT_ABS	__register_chrdev
+  5c:	e12fff35 	blx	r5
+  60:	e1a01000 	mov	r1, r0
+  64:	e3500000 	cmp	r0, #0
+  68:	e5840008 	str	r0, [r4, #8]
+  6c:	ba000007 	blt	90 <init_module+0x90>
+  70:	e3000000 	movw	r0, #0
+			70: R_ARM_MOVW_ABS_NC	.LC2
+  74:	e3400000 	movt	r0, #0
+			74: R_ARM_MOVT_ABS	.LC2
+  78:	e3003000 	movw	r3, #0
+			78: R_ARM_MOVW_ABS_NC	printk
+  7c:	e3403000 	movt	r3, #0
+			7c: R_ARM_MOVT_ABS	printk
+  80:	e12fff33 	blx	r3
+  84:	e3a00000 	mov	r0, #0
+  88:	e28dd00c 	add	sp, sp, #12
+  8c:	e8bd8030 	pop	{r4, r5, pc}
+  90:	e5940004 	ldr	r0, [r4, #4]
+  94:	e3003000 	movw	r3, #0
+			94: R_ARM_MOVW_ABS_NC	kfree
+  98:	e3403000 	movt	r3, #0
+			98: R_ARM_MOVT_ABS	kfree
+  9c:	e12fff33 	blx	r3
+  a0:	e5940008 	ldr	r0, [r4, #8]
+  a4:	e28dd00c 	add	sp, sp, #12
+  a8:	e8bd8030 	pop	{r4, r5, pc}
+  ac:	e3e0000b 	mvn	r0, #11
+  b0:	eafffff4 	b	88 <init_module+0x88>
+
+Disassembly of section .exit.text:
+
+00000000 <cleanup_module>:
+   0:	e92d4070 	push	{r4, r5, r6, lr}
+   4:	e3004000 	movw	r4, #0
+			4: R_ARM_MOVW_ABS_NC	.LANCHOR0
+   8:	e3404000 	movt	r4, #0
+			8: R_ARM_MOVT_ABS	.LANCHOR0
+   c:	e3a01000 	mov	r1, #0
+  10:	e3a02c01 	mov	r2, #256	@ 0x100
+  14:	e3003000 	movw	r3, #0
+			14: R_ARM_MOVW_ABS_NC	.LC1
+  18:	e3403000 	movt	r3, #0
+			18: R_ARM_MOVT_ABS	.LC1
+  1c:	e5940008 	ldr	r0, [r4, #8]
+  20:	e3005000 	movw	r5, #0
+			20: R_ARM_MOVW_ABS_NC	__unregister_chrdev
+  24:	e3405000 	movt	r5, #0
+			24: R_ARM_MOVT_ABS	__unregister_chrdev
+  28:	e12fff35 	blx	r5
+  2c:	e5940004 	ldr	r0, [r4, #4]
+  30:	e3003000 	movw	r3, #0
+			30: R_ARM_MOVW_ABS_NC	kfree
+  34:	e3403000 	movt	r3, #0
+			34: R_ARM_MOVT_ABS	kfree
+  38:	e12fff33 	blx	r3
+  3c:	e5940004 	ldr	r0, [r4, #4]
+  40:	e3a01000 	mov	r1, #0
+  44:	e2403004 	sub	r3, r0, #4
+  48:	e280003c 	add	r0, r0, #60	@ 0x3c
+  4c:	e5b32004 	ldr	r2, [r3, #4]!
+  50:	e0811002 	add	r1, r1, r2
+  54:	e1530000 	cmp	r3, r0
+  58:	1afffffb 	bne	4c <cleanup_module+0x4c>
+  5c:	e3000000 	movw	r0, #0
+			5c: R_ARM_MOVW_ABS_NC	.LC3
+  60:	e3400000 	movt	r0, #0
+			60: R_ARM_MOVT_ABS	.LC3
+  64:	e3003000 	movw	r3, #0
+			64: R_ARM_MOVW_ABS_NC	printk
+  68:	e3403000 	movt	r3, #0
+			68: R_ARM_MOVT_ABS	printk
+  6c:	e8bd4070 	pop	{r4, r5, r6, lr}
+  70:	e12fff13 	bx	r3

@@ -642,12 +642,201 @@ pub(crate) fn same_secret(expected: &[u8], given: &[u8]) -> bool {
         == 0
 }
 
+/// One origin whose pages may call the HTTP transport from a browser
+/// (`--cors-origin`): the exact text a browser sends as `Origin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CorsOrigin(String);
+
+impl CorsOrigin {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The same origin for the transport's own Origin check, which reads an
+    /// entry without a port as any port: an http or https origin is given
+    /// with the port its scheme implies.
+    pub(crate) fn with_port(&self) -> String {
+        let default = if self.0.starts_with("http://") {
+            ":80"
+        } else if self.0.starts_with("https://") {
+            ":443"
+        } else {
+            return self.0.clone();
+        };
+        let authority = self.0.split_once("://").map_or("", |(_, rest)| rest);
+        let host_end = authority.rfind(']').unwrap_or(0);
+        if authority[host_end..].contains(':') {
+            self.0.clone()
+        } else {
+            format!("{}{default}", self.0)
+        }
+    }
+}
+
+/// The schemes of a `--cors-origin` value: web pages, and the pages of a
+/// Firefox or Chromium extension.
+const CORS_WEB_SCHEMES: [(&str, &str); 2] = [("http", "80"), ("https", "443")];
+const CORS_EXTENSION_SCHEMES: [&str; 2] = ["moz-extension", "chrome-extension"];
+
+/// Check one `--cors-origin` value. An origin is matched byte for byte
+/// against the `Origin` header, so only the form a browser sends is
+/// accepted: a value in another form would never match, and the operator
+/// is told at start-up instead. There is no wildcard and no pattern, and
+/// no plain-http origin other than this machine's own loopback names.
+pub(crate) fn parse_cors_origin(value: &str) -> Result<CorsOrigin, String> {
+    const FORM: &str = "give one exact origin as a browser sends it: scheme://host[:port] (https, or http for localhost, 127.0.0.1 or [::1] only), moz-extension://ID or chrome-extension://ID";
+    if value == "*" || value.eq_ignore_ascii_case("any") || value.eq_ignore_ascii_case("all") {
+        return Err(format!(
+            "there is no wildcard: every website the browser visits could then drive this server; {FORM}"
+        ));
+    }
+    if value.eq_ignore_ascii_case("null") {
+        return Err(format!(
+            "the null origin is not accepted: sandboxed frames, local files and redirects of any website all send it; {FORM}"
+        ));
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(format!(
+            "an origin is printable ASCII without spaces (write an international host name in its xn-- form); {FORM}"
+        ));
+    }
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return Err(format!("no scheme://; {FORM}"));
+    };
+    let extension = CORS_EXTENSION_SCHEMES.contains(&scheme);
+    let web = CORS_WEB_SCHEMES.iter().find(|(name, _)| *name == scheme);
+    if !extension && web.is_none() {
+        return Err(format!(
+            "the scheme must be http, https, moz-extension or chrome-extension, in lower case; {FORM}"
+        ));
+    }
+    if authority.is_empty() {
+        return Err(format!("no host; {FORM}"));
+    }
+    if let Some(found) = authority
+        .bytes()
+        .find(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\' | b'*' | b'%'))
+    {
+        return Err(format!(
+            "'{}' is not part of an origin: no path, trailing slash, query, user name or pattern; {FORM}",
+            found as char
+        ));
+    }
+    if authority.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(format!(
+            "a browser sends the host in lower case, and the match is exact; {FORM}"
+        ));
+    }
+    let label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    if extension {
+        if !(authority.len() <= 64 && label(authority)) {
+            return Err(format!(
+                "an extension origin is its scheme and the extension's ID, with no port; {FORM}"
+            ));
+        }
+        return Ok(CorsOrigin(value.to_owned()));
+    }
+    let (host, port) = if authority.starts_with('[') {
+        match authority.split_once(']') {
+            Some((host, "")) => (&host[1..], None),
+            Some((host, rest)) if rest.starts_with(':') => (&host[1..], Some(&rest[1..])),
+            _ => return Err(format!("the bracketed IPv6 address is not closed; {FORM}")),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = if authority.starts_with('[') {
+        host.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.to_string() == host)
+    } else {
+        host.len() <= 253 && host.split('.').all(label)
+    };
+    if !host_ok {
+        return Err(format!(
+            "the host is not a host name or address in the form a browser sends; {FORM}"
+        ));
+    }
+    // A browser reads a host whose last label is a number (decimal, or
+    // hexadecimal after 0x) as an IPv4 address in any of its spellings and
+    // sends the address as four decimal numbers: `127.1`, `0x7f.0.0.1` and
+    // `2130706433` all arrive as `127.0.0.1`, and a host it cannot read so
+    // is no URL at all. Any other spelling would never match.
+    let numeric = |label: &str| {
+        label.bytes().all(|byte| byte.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    if !authority.starts_with('[')
+        && host.rsplit('.').next().is_some_and(numeric)
+        && host
+            .parse::<std::net::Ipv4Addr>()
+            .map_or(true, |address| address.to_string() != host)
+    {
+        return Err(format!(
+            "the host '{host}' ends in a number, so a browser reads it as an IPv4 address and sends that address as four decimal numbers (127.0.0.1, never 127.1 or 0x7f.0.0.1); the match is exact, so this value would never match: write the address in full; {FORM}"
+        ));
+    }
+    if let Some(port) = port {
+        let number = port.parse::<u16>().ok().filter(|number| *number != 0);
+        if number.is_none()
+            || port.starts_with('0')
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(format!("the port must be 1 to 65535 in decimal; {FORM}"));
+        }
+        if web.is_some_and(|(_, default)| *default == port) {
+            return Err(format!(
+                "a browser leaves out the default port {port} of {scheme}, and the match is exact: write the origin without it; {FORM}"
+            ));
+        }
+    }
+    // A plain-http page from another machine can be rewritten on the way
+    // by anyone on the network path, and the rewritten page holds the
+    // token. Only a page this machine serves to itself is accepted without
+    // TLS.
+    if scheme == "http" && !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Err(format!(
+            "a plain http origin is accepted only for localhost, 127.0.0.1 or [::1]: anyone on the network path can inject script into an http page of another host, and that script would hold the token. Serve the page over https; {FORM}"
+        ));
+    }
+    Ok(CorsOrigin(value.to_owned()))
+}
+
+/// The request methods a preflight answer lists: the ones the transport
+/// serves. This server runs it without sessions and without a replay store,
+/// so it answers POST and refuses GET and DELETE with 405 (`Allow: POST`);
+/// `the_http_transport_serves_pages_of_named_origins_only` holds the two
+/// together.
+const CORS_ALLOW_METHODS: &str = "POST";
+/// The request headers an MCP client in a browser sends: the bearer token,
+/// the content negotiation and the transport's own headers.
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Mcp-Method, Mcp-Name";
+/// The response header a page may read besides the safelisted ones.
+const CORS_EXPOSE_HEADERS: &str = "Mcp-Session-Id";
+/// Seconds a browser may reuse a preflight answer.
+const CORS_MAX_AGE_SECONDS: &str = "600";
+
 /// The checks every request of the HTTP transport passes before it reaches
 /// the MCP service.
 pub(crate) struct HttpGuard {
     token: String,
     /// `host:port` forms a client may address this server by.
     hosts: Vec<String>,
+    /// The origins of `--cors-origin`. Empty unless the operator named
+    /// some: then no request with a foreign `Origin` is served and no
+    /// response carries a CORS header.
+    cors: Vec<CorsOrigin>,
     /// Units of `BODY_BUDGET_UNIT` bytes that request bodies may occupy at
     /// once; see `BODY_BUDGET_BYTES`.
     body_budget: Arc<Semaphore>,
@@ -664,18 +853,34 @@ impl HttpGuard {
         Self {
             token,
             hosts,
+            cors: Vec::new(),
             body_budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES / BODY_BUDGET_UNIT)),
         }
     }
 
-    /// Why a request is refused, if it is.
-    ///
+    /// Let pages of these origins, and no others, call the server from a
+    /// browser (`--cors-origin`).
+    pub(crate) fn with_cors_origins(mut self, origins: Vec<CorsOrigin>) -> Self {
+        self.cors = origins;
+        self
+    }
+
+    /// The origin of `--cors-origin` a request comes from: its one `Origin`
+    /// header, when that is byte for byte an origin the operator named.
+    fn cors_origin(&self, headers: &HeaderMap) -> Option<&CorsOrigin> {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let (Some(origin), None) = (origins.next(), origins.next()) else {
+            return None;
+        };
+        self.cors
+            .iter()
+            .find(|allowed| allowed.as_str().as_bytes() == origin.as_bytes())
+    }
+
+    /// Why a request is refused for the name it addresses the server by.
     /// `Host` must name this server's loopback address and port, which a
-    /// page that rebinds its own name to 127.0.0.1 cannot do. A request
-    /// with an `Origin` comes from a browser page: it is refused unless the
-    /// origin is this server itself, and so is one a browser marks as
-    /// cross-site. Then the bearer token is required.
-    pub(crate) fn refusal(
+    /// page that rebinds its own name to 127.0.0.1 cannot do.
+    fn host_refusal(
         &self,
         headers: &HeaderMap,
         authority: Option<&str>,
@@ -702,8 +907,35 @@ impl HttpGuard {
                 "the Host header does not name this server's loopback address and port",
             ));
         }
+        None
+    }
+
+    /// Why a request is refused, if it is.
+    ///
+    /// `Host` must name this server ([`HttpGuard::host_refusal`]). A request
+    /// with an `Origin` comes from a browser page: it is refused unless the
+    /// origin is this server itself or one the operator named with
+    /// `--cors-origin`, and so is one a browser marks as cross-site that
+    /// does not come from such a named origin. Then the bearer token is
+    /// required, whatever the origin.
+    ///
+    /// This check lets the server's own origin through, but the transport
+    /// behind it does not (`http_router` gives it the named origins only):
+    /// end to end, every request with an `Origin` that is not a named one
+    /// is answered 403, the server's own included.
+    pub(crate) fn refusal(
+        &self,
+        headers: &HeaderMap,
+        authority: Option<&str>,
+    ) -> Option<(StatusCode, &'static str)> {
+        if let Some(refusal) = self.host_refusal(headers, authority) {
+            return Some(refusal);
+        }
+        let text = |name: header::HeaderName| headers.get(name).map(|value| value.to_str());
+        let named = self.cors_origin(headers).is_some();
         match text(header::ORIGIN) {
             None => {}
+            Some(_) if named => {}
             Some(Ok(origin))
                 if origin.strip_prefix("http://").is_some_and(|origin| {
                     self.hosts
@@ -717,7 +949,10 @@ impl HttpGuard {
                 ));
             }
         }
-        if let Some(site) = headers.get("sec-fetch-site")
+        // A page of a named origin is cross-site by definition; the
+        // browser's mark adds nothing to the exact Origin match.
+        if !named
+            && let Some(site) = headers.get("sec-fetch-site")
             && !matches!(site.as_bytes(), b"same-origin" | b"none")
         {
             return Some((
@@ -759,7 +994,95 @@ pub(crate) async fn guard(
     guard_with_timeout(guard, request, next, BODY_READ_TIMEOUT, MAX_HTTP_BODY_BYTES).await
 }
 
+/// The guard, with the CORS headers of `--cors-origin` on its answer.
+///
+/// Without the option this is [`guard_checked`] and nothing else. With it,
+/// every response names `Origin` in `Vary`. A request whose `Host` names
+/// this server and whose `Origin` is one the operator named gets that
+/// origin back in `Access-Control-Allow-Origin` on whatever is answered
+/// (the MCP reply, a stream, or a 401, 408 or 413 of the guard, so the page
+/// can read why it failed), and its preflight is answered here: a browser
+/// sends a preflight without the token, and it never reaches the MCP
+/// service. No other request gets a CORS header, and credentials (cookies)
+/// are never allowed: the token travels in `Authorization`, which the page
+/// sets itself.
 async fn guard_with_timeout(
+    guard: Arc<HttpGuard>,
+    request: Request,
+    next: Next,
+    body_timeout: std::time::Duration,
+    body_limit: usize,
+) -> Response {
+    if guard.cors.is_empty() {
+        return guard_checked(guard, request, next, body_timeout, body_limit).await;
+    }
+    let authority = request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_owned());
+    let origin = match guard.host_refusal(request.headers(), authority.as_deref()) {
+        None => guard
+            .cors_origin(request.headers())
+            .and_then(|origin| header::HeaderValue::from_str(origin.as_str()).ok()),
+        Some(_) => None,
+    };
+    let vary = header::HeaderValue::from_static("Origin");
+    let preflight = request.method() == axum::http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    // Chromium asks before a page of a public site may call a loopback
+    // address at all; the operator named this origin for exactly that.
+    let private_network = preflight
+        && request
+            .headers()
+            .get("access-control-request-private-network")
+            .is_some_and(|value| value.as_bytes() == b"true");
+    let mut response = match (&origin, preflight) {
+        (Some(_), true) => {
+            // A preflight has no body; what a client sent anyway is read
+            // within the bounds of a refused request.
+            let (_, body) = request.into_parts();
+            let _ = tokio::time::timeout(
+                REFUSAL_DRAIN_TIMEOUT,
+                axum::body::to_bytes(body, REFUSAL_DRAIN_BYTES),
+            )
+            .await;
+            (
+                StatusCode::NO_CONTENT,
+                [
+                    (header::ACCESS_CONTROL_ALLOW_METHODS, CORS_ALLOW_METHODS),
+                    (header::ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS),
+                    (header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE_SECONDS),
+                    // As the guard's refusals: nothing was authenticated
+                    // on this connection, so it is not kept.
+                    (header::CONNECTION, "close"),
+                ],
+            )
+                .into_response()
+        }
+        _ => guard_checked(guard, request, next, body_timeout, body_limit).await,
+    };
+    let headers = response.headers_mut();
+    headers.append(header::VARY, vary);
+    if let Some(origin) = origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        if !preflight {
+            headers.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                header::HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+            );
+        } else if private_network {
+            headers.insert(
+                "access-control-allow-private-network",
+                header::HeaderValue::from_static("true"),
+            );
+        }
+    }
+    response
+}
+
+async fn guard_checked(
     guard: Arc<HttpGuard>,
     request: Request,
     next: Next,
@@ -1317,6 +1640,7 @@ pub(crate) fn startup_notes(
     policy: &Policy,
     import_roots: &[&Path],
     listening: bool,
+    path_open: bool,
 ) -> Vec<String> {
     let mut notes = Vec::new();
     if std::env::var_os(OLD_PIPE_ALLOW_ENV).is_some() {
@@ -1324,7 +1648,7 @@ pub(crate) fn startup_notes(
             "zword-mcp: {OLD_PIPE_ALLOW_ENV} is set but no longer read: it listed program names only, so a listed program ran with any arguments a client gave. Use --enable-debugger with --debug-profile NAME=[\"/abs/program\",...]."
         ));
     }
-    if import_roots.is_empty() {
+    if import_roots.is_empty() && !path_open {
         notes.push(
             "zword-mcp: no --import-root: tools that take a file path are refused; binary IDs of the store still work. Pass --import-root DIR (a directory holding only the files to analyse; repeat it for more directories)."
                 .to_owned(),
@@ -2767,5 +3091,663 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    const EXTENSION: &str = "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    const CHROME_EXTENSION: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+    fn named_origins() -> Vec<CorsOrigin> {
+        [
+            "https://app.example",
+            "http://localhost:3000",
+            EXTENSION,
+            CHROME_EXTENSION,
+        ]
+        .into_iter()
+        .map(|origin| parse_cors_origin(origin).unwrap())
+        .collect()
+    }
+
+    /// --cors-origin takes the exact text a browser sends as Origin and
+    /// nothing else: no wildcard, no `null`, no pattern, and no spelling a
+    /// browser would not send (which could never match).
+    #[test]
+    fn cors_origin_values_are_exact_origins_or_refused() {
+        for origin in [
+            "https://app.example",
+            "https://app.example:8443",
+            "http://localhost:3000",
+            "http://localhost",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1",
+            "http://[::1]:5173",
+            "http://[::1]",
+            "https://192.168.1.5:3000",
+            "https://127.0.0.1",
+            "https://0.0.0.0:8443",
+            "https://255.255.255.255",
+            "https://xn--bcher-kva.example",
+            // A number that is not the last label is a name like any other.
+            "https://127.1.example",
+            "https://0x7f.example",
+            "https://1e3.example.x1",
+            "https://app.example.0xg",
+            EXTENSION,
+            CHROME_EXTENSION,
+        ] {
+            assert_eq!(
+                parse_cors_origin(origin).map(|parsed| parsed.as_str().to_owned()),
+                Ok(origin.to_owned()),
+                "{origin}"
+            );
+        }
+        for (value, reason) in [
+            ("*", "no wildcard"),
+            ("any", "no wildcard"),
+            ("ALL", "no wildcard"),
+            ("null", "null origin"),
+            ("Null", "null origin"),
+            ("", "no scheme://"),
+            ("app.example", "no scheme://"),
+            ("https:app.example", "no scheme://"),
+            ("https://", "no host"),
+            ("https://*", "not part of an origin"),
+            ("https://*.example", "not part of an origin"),
+            ("https://app.example:*", "not part of an origin"),
+            ("https://app.example/", "not part of an origin"),
+            ("https://app.example/mcp", "not part of an origin"),
+            ("https://app.example?x", "not part of an origin"),
+            ("https://app.example#x", "not part of an origin"),
+            ("https://user@app.example", "not part of an origin"),
+            ("https://app%2eexample", "not part of an origin"),
+            ("https://App.example", "lower case"),
+            ("HTTPS://app.example", "scheme must be"),
+            ("ftp://app.example", "scheme must be"),
+            ("file://app", "scheme must be"),
+            ("safari-web-extension://abc", "scheme must be"),
+            ("https://app.example:443", "default port"),
+            ("http://app.example:80", "default port"),
+            ("https://app.example:0", "port must be"),
+            ("https://app.example:08443", "port must be"),
+            ("https://app.example:65536", "port must be"),
+            ("https://app.example:", "port must be"),
+            ("https://app.example:+80", "port must be"),
+            ("https://app.example:80:80", "port must be"),
+            ("https://app..example", "host is not"),
+            ("https://.example", "host is not"),
+            ("https://app.example.", "host is not"),
+            ("https://-app.example", "host is not"),
+            ("https://app.(example|other)", "host is not"),
+            // Spellings of an IPv4 address that a browser rewrites, and
+            // number-like hosts it refuses: none can ever match.
+            ("https://127.1", "ends in a number"),
+            ("https://127.0.1", "ends in a number"),
+            ("https://2130706433", "ends in a number"),
+            ("https://0x7f000001", "ends in a number"),
+            ("https://0x7f.0.0.1", "ends in a number"),
+            ("https://127.0.0.0x1", "ends in a number"),
+            ("https://127.0.0.01", "ends in a number"),
+            ("https://127.000.0.1", "ends in a number"),
+            ("https://127.0.0.1.1", "ends in a number"),
+            ("https://256.0.0.1", "ends in a number"),
+            ("https://1.2.3.4.5", "ends in a number"),
+            ("https://app.example.0x", "ends in a number"),
+            ("https://app.example.123", "ends in a number"),
+            ("https://127.1:8443", "ends in a number"),
+            ("http://127.1", "ends in a number"),
+            ("http://127.1:3000", "ends in a number"),
+            ("http://2130706433:3000", "ends in a number"),
+            (
+                "https://app.example,https://b.example",
+                "not part of an origin",
+            ),
+            ("http://[::1", "not closed"),
+            ("http://[::1]x", "not closed"),
+            ("http://[0:0:0:0:0:0:0:1]:5173", "host is not"),
+            ("http://[::g]", "host is not"),
+            // Plain http is for this machine's own loopback names only.
+            ("http://app.example", "plain http origin"),
+            ("http://app.example:8080", "plain http origin"),
+            ("http://192.168.1.5:3000", "plain http origin"),
+            ("http://127.0.0.2:3000", "plain http origin"),
+            (
+                "http://localhost.attacker.example:3000",
+                "plain http origin",
+            ),
+            ("http://sub.localhost:3000", "plain http origin"),
+            ("http://[::2]:3000", "plain http origin"),
+            ("http://0.0.0.0:3000", "plain http origin"),
+            ("https://app.example ", "printable ASCII"),
+            (" https://app.example", "printable ASCII"),
+            ("https://b\u{fc}cher.example", "printable ASCII"),
+            ("https://app.example\n", "printable ASCII"),
+            ("moz-extension://", "no host"),
+            ("moz-extension://abc:80", "extension origin"),
+            ("moz-extension://abc.def", "extension origin"),
+            ("chrome-extension://ABCDEF", "lower case"),
+            ("chrome-extension://abc/", "not part of an origin"),
+        ] {
+            let error = parse_cors_origin(value).expect_err(value);
+            assert!(error.contains(reason), "{value:?}: {error}");
+            // Every refusal says what to write instead.
+            assert!(error.contains("scheme://host[:port]"), "{value:?}: {error}");
+        }
+        // The transport's own check reads a portless entry as any port, so
+        // it is given the port the scheme implies; extensions have none.
+        let with_port = |origin: &str| parse_cors_origin(origin).unwrap().with_port();
+        assert_eq!(with_port("https://app.example"), "https://app.example:443");
+        assert_eq!(with_port("http://localhost"), "http://localhost:80");
+        assert_eq!(with_port("http://[::1]"), "http://[::1]:80");
+        assert_eq!(with_port("http://[::1]:5173"), "http://[::1]:5173");
+        assert_eq!(with_port("http://localhost:3000"), "http://localhost:3000");
+        assert_eq!(with_port(EXTENSION), EXTENSION);
+    }
+
+    /// A page of a named origin passes the Origin check, with the token and
+    /// under this server's Host like every client. Any other spelling of
+    /// that origin is another origin and is refused, as every page is
+    /// without the option.
+    #[test]
+    fn only_the_exact_named_origin_passes_the_guard() {
+        let token = generate_token().unwrap();
+        let bearer = format!("Bearer {token}");
+        let address: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let guard = HttpGuard::new(token.clone(), address).with_cors_origins(named_origins());
+        let status = |guard: &HttpGuard, pairs: &[(&str, &str)]| {
+            guard
+                .refusal(&headers(pairs), None)
+                .map(|(status, _)| status)
+        };
+        for origin in [
+            "https://app.example",
+            "http://localhost:3000",
+            EXTENSION,
+            CHROME_EXTENSION,
+        ] {
+            let request = [
+                ("host", "127.0.0.1:8765"),
+                ("origin", origin),
+                ("sec-fetch-site", "cross-site"),
+                ("authorization", bearer.as_str()),
+            ];
+            assert_eq!(status(&guard, &request), None, "{origin}");
+            // The token is still required: 401 without it or with another.
+            assert_eq!(
+                status(&guard, &request[..3]),
+                Some(StatusCode::UNAUTHORIZED),
+                "{origin}"
+            );
+            let wrong = format!("Bearer {}", "0".repeat(64));
+            assert_eq!(
+                status(
+                    &guard,
+                    &[
+                        ("host", "127.0.0.1:8765"),
+                        ("origin", origin),
+                        ("authorization", wrong.as_str()),
+                    ]
+                ),
+                Some(StatusCode::UNAUTHORIZED),
+                "{origin}"
+            );
+            // A rebound name is refused whatever the origin.
+            assert_eq!(
+                status(
+                    &guard,
+                    &[
+                        ("host", "attacker.example:8765"),
+                        ("origin", origin),
+                        ("authorization", bearer.as_str()),
+                    ]
+                ),
+                Some(StatusCode::FORBIDDEN),
+                "{origin}"
+            );
+            // Without the option the same page is refused, as before.
+            assert_eq!(
+                status(&HttpGuard::new(token.clone(), address), &request),
+                Some(StatusCode::FORBIDDEN),
+                "{origin}"
+            );
+        }
+        let upper_extension = EXTENSION.to_ascii_uppercase();
+        let extension_slash = format!("{EXTENSION}/");
+        let extension_port = format!("{EXTENSION}:443");
+        for origin in [
+            // Case, port and trailing slash: the match is byte for byte.
+            "https://APP.example",
+            "https://app.EXAMPLE",
+            "HTTPS://app.example",
+            "https://app.example:443",
+            "https://app.example:8443",
+            "https://app.example/",
+            "https://app.example ",
+            "http://app.example",
+            "http://localhost",
+            "http://localhost:3001",
+            "http://localhost:30000",
+            "https://localhost:3000",
+            "http://127.0.0.1:3000",
+            // A name that only starts or ends like a named one.
+            "https://app.example.attacker.example",
+            "https://attacker-app.example",
+            "https://sub.app.example",
+            "https://app.exampl",
+            "null",
+            "*",
+            "",
+            "https://attacker.example",
+            "moz-extension://00000000-0000-4000-8000-000000000000",
+            upper_extension.as_str(),
+            extension_slash.as_str(),
+            extension_port.as_str(),
+            "chrome-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        ] {
+            assert_eq!(
+                status(
+                    &guard,
+                    &[
+                        ("host", "127.0.0.1:8765"),
+                        ("origin", origin),
+                        ("authorization", bearer.as_str()),
+                    ]
+                ),
+                Some(StatusCode::FORBIDDEN),
+                "{origin:?}"
+            );
+        }
+        // Two Origin headers are no named origin, whatever they hold.
+        for second in ["https://app.example", "https://attacker.example"] {
+            assert_eq!(
+                status(
+                    &guard,
+                    &[
+                        ("host", "127.0.0.1:8765"),
+                        ("origin", "https://app.example"),
+                        ("origin", second),
+                        ("authorization", bearer.as_str()),
+                    ]
+                ),
+                Some(StatusCode::FORBIDDEN),
+                "{second}"
+            );
+        }
+        // Naming origins changes nothing for a request without an Origin:
+        // a cross-site mark is still refused, and a client that is not a
+        // browser is served.
+        assert_eq!(
+            status(
+                &guard,
+                &[
+                    ("host", "127.0.0.1:8765"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("authorization", bearer.as_str()),
+                ]
+            ),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            status(
+                &guard,
+                &[
+                    ("host", "127.0.0.1:8765"),
+                    ("authorization", bearer.as_str())
+                ]
+            ),
+            None
+        );
+    }
+
+    /// One request to a test server, and its answer: the status, the header
+    /// lines in lower case and the body.
+    async fn exchange(address: SocketAddr, request: String) -> (u16, Vec<String>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut reply).await {
+            assert!(!reply.is_empty(), "reading the answer: {error}");
+        }
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").expect("an HTTP answer");
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("an HTTP status line");
+        let headers = lines.map(str::to_ascii_lowercase).collect();
+        (status, headers, body.to_owned())
+    }
+
+    /// The values of one header of an `exchange` answer.
+    fn values<'a>(headers: &'a [String], name: &str) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(header, _)| *header == name)
+            .map(|(_, value)| value.trim())
+            .collect()
+    }
+
+    fn cors_headers(headers: &[String]) -> Vec<&String> {
+        headers
+            .iter()
+            .filter(|line| line.starts_with("access-control-"))
+            .collect()
+    }
+
+    /// A guarded test service: POST answers the body's length, GET answers
+    /// an event stream of three paced pieces.
+    async fn guarded(cors: Vec<CorsOrigin>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let guard = Arc::new(HttpGuard::new("a".repeat(64), address).with_cors_origins(cors));
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move {
+                    (
+                        [(header::HeaderName::from_static("mcp-session-id"), "s1")],
+                        body.len().to_string(),
+                    )
+                })
+                .get(|| async {
+                    let pause = std::time::Duration::from_millis(50);
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::new(PacedBody {
+                            left: 3,
+                            pause,
+                            next: Box::pin(tokio::time::sleep(pause)),
+                        }),
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(guard, super::guard));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(LimitedListener::new(listener), router).await;
+        });
+        (address, server)
+    }
+
+    /// CORS end to end through the guard. A named origin gets its preflight
+    /// answered (without the token, as browsers send it) and its own origin
+    /// back on every answer, a stream included; credentials are never
+    /// allowed. Every other origin gets 403 and no CORS header, so the
+    /// browser shows its page nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn named_origins_get_cors_headers_and_no_other_origin_does() {
+        let (address, server) = guarded(named_origins()).await;
+        let host = format!("127.0.0.1:{}", address.port());
+        let token = "a".repeat(64);
+        let preflight = |host: &str, origin: &str| {
+            format!(
+                "OPTIONS /mcp HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type,mcp-protocol-version\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: cors\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let call = |method: &str, extra: &str| {
+            let body = if method == "POST" { "{\"x\":1}" } else { "" };
+            format!(
+                "{method} /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                body.len()
+            )
+        };
+        let bearer = format!("Authorization: Bearer {token}\r\n");
+
+        // Preflight from each named origin: answered here, 204, no token.
+        for origin in [
+            "https://app.example",
+            "http://localhost:3000",
+            EXTENSION,
+            CHROME_EXTENSION,
+        ] {
+            let (status, headers, body) = exchange(address, preflight(&host, origin)).await;
+            assert_eq!(status, 204, "{origin}: {headers:?}");
+            assert!(body.is_empty(), "{origin}: {body}");
+            assert_eq!(
+                values(&headers, "access-control-allow-origin"),
+                [origin],
+                "{headers:?}"
+            );
+            assert_eq!(values(&headers, "vary"), ["origin"], "{headers:?}");
+            assert_eq!(
+                values(&headers, "access-control-allow-methods"),
+                ["post"],
+                "{headers:?}"
+            );
+            let allowed = values(&headers, "access-control-allow-headers").join(",");
+            let allowed: Vec<&str> = allowed.split(',').map(str::trim).collect();
+            for needed in [
+                "authorization",
+                "content-type",
+                "accept",
+                "mcp-session-id",
+                "mcp-protocol-version",
+                "last-event-id",
+            ] {
+                assert!(allowed.contains(&needed), "{needed}: {headers:?}");
+            }
+            assert!(!allowed.contains(&"*"), "{headers:?}");
+            assert_eq!(
+                values(&headers, "access-control-max-age"),
+                ["600"],
+                "{headers:?}"
+            );
+            assert_eq!(values(&headers, "connection"), ["close"], "{headers:?}");
+            assert!(
+                values(&headers, "access-control-allow-credentials").is_empty(),
+                "{headers:?}"
+            );
+        }
+
+        // A browser that asks whether a public page may call a loopback
+        // address is told yes for a named origin, and only when it asks.
+        let asking = |origin: &str| {
+            preflight(&host, origin).replacen(
+                "Connection: close",
+                "Access-Control-Request-Private-Network: true\r\nConnection: close",
+                1,
+            )
+        };
+        let (status, headers, _) = exchange(address, asking("https://app.example")).await;
+        assert_eq!(status, 204, "{headers:?}");
+        assert_eq!(
+            values(&headers, "access-control-allow-private-network"),
+            ["true"],
+            "{headers:?}"
+        );
+        let (status, headers, _) = exchange(address, preflight(&host, "https://app.example")).await;
+        assert_eq!(status, 204, "{headers:?}");
+        assert!(
+            values(&headers, "access-control-allow-private-network").is_empty(),
+            "{headers:?}"
+        );
+        let (status, headers, _) = exchange(address, asking("https://attacker.example")).await;
+        assert_eq!(status, 403, "{headers:?}");
+        assert!(cors_headers(&headers).is_empty(), "{headers:?}");
+
+        // Preflight from any other origin, a near spelling included, or
+        // under a rebound name: 403 and no CORS header.
+        for (host, origin) in [
+            (host.as_str(), "https://attacker.example"),
+            (host.as_str(), "https://APP.example"),
+            (host.as_str(), "https://app.example:443"),
+            (host.as_str(), "https://app.example/"),
+            (host.as_str(), "http://localhost:3001"),
+            (host.as_str(), "null"),
+            ("attacker.example:80", "https://app.example"),
+        ] {
+            let (status, headers, _) = exchange(address, preflight(host, origin)).await;
+            assert_eq!(status, 403, "{host} {origin}: {headers:?}");
+            assert!(
+                cors_headers(&headers).is_empty(),
+                "{host} {origin}: {headers:?}"
+            );
+        }
+
+        // The call itself, from a named origin with the token.
+        for origin in ["https://app.example", EXTENSION] {
+            let (status, headers, body) = exchange(
+                address,
+                call(
+                    "POST",
+                    &format!("{bearer}Origin: {origin}\r\nSec-Fetch-Site: cross-site\r\n"),
+                ),
+            )
+            .await;
+            assert_eq!(status, 200, "{origin}: {headers:?}");
+            assert!(body.ends_with('7'), "{body}");
+            assert_eq!(
+                values(&headers, "access-control-allow-origin"),
+                [origin],
+                "{headers:?}"
+            );
+            assert_eq!(values(&headers, "vary"), ["origin"], "{headers:?}");
+            assert_eq!(
+                values(&headers, "access-control-expose-headers"),
+                ["mcp-session-id"],
+                "{headers:?}"
+            );
+            assert_eq!(values(&headers, "mcp-session-id"), ["s1"], "{headers:?}");
+            assert!(
+                values(&headers, "access-control-allow-credentials").is_empty(),
+                "{headers:?}"
+            );
+        }
+        // Without the token it is a 401 the page can read.
+        let (status, headers, _) =
+            exchange(address, call("POST", "Origin: https://app.example\r\n")).await;
+        assert_eq!(status, 401, "{headers:?}");
+        assert_eq!(
+            values(&headers, "access-control-allow-origin"),
+            ["https://app.example"],
+            "{headers:?}"
+        );
+
+        // Another origin with the token: 403, nothing for its page to read.
+        for origin in [
+            "https://attacker.example",
+            "https://app.example:443",
+            "https://APP.example",
+            "https://app.example/",
+            "null",
+        ] {
+            let (status, headers, _) = exchange(
+                address,
+                call("POST", &format!("{bearer}Origin: {origin}\r\n")),
+            )
+            .await;
+            assert_eq!(status, 403, "{origin}: {headers:?}");
+            assert!(cors_headers(&headers).is_empty(), "{origin}: {headers:?}");
+            assert_eq!(values(&headers, "vary"), ["origin"], "{headers:?}");
+        }
+        // A client that is no browser: served, no CORS header, and the
+        // answer still says it depends on the Origin.
+        let (status, headers, _) = exchange(address, call("POST", &bearer)).await;
+        assert_eq!(status, 200, "{headers:?}");
+        assert!(cors_headers(&headers).is_empty(), "{headers:?}");
+        assert_eq!(values(&headers, "vary"), ["origin"], "{headers:?}");
+
+        // A streamed answer carries the header before its first event, and
+        // arrives whole.
+        let (status, headers, body) = exchange(
+            address,
+            call(
+                "GET",
+                &format!("{bearer}Origin: {EXTENSION}\r\nAccept: text/event-stream\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{headers:?}");
+        assert_eq!(
+            values(&headers, "content-type"),
+            ["text/event-stream"],
+            "{headers:?}"
+        );
+        assert_eq!(
+            values(&headers, "transfer-encoding"),
+            ["chunked"],
+            "{headers:?}"
+        );
+        assert_eq!(
+            values(&headers, "access-control-allow-origin"),
+            [EXTENSION],
+            "{headers:?}"
+        );
+        assert_eq!(values(&headers, "vary"), ["origin"], "{headers:?}");
+        assert_eq!(body.matches('x').count(), 3 * 1024, "{}", body.len());
+        // The same stream to another origin is refused before it starts.
+        let (status, headers, _) = exchange(
+            address,
+            call(
+                "GET",
+                &format!("{bearer}Origin: https://attacker.example\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "{headers:?}");
+        assert!(cors_headers(&headers).is_empty(), "{headers:?}");
+        server.abort();
+    }
+
+    /// Without --cors-origin nothing of the above exists: no preflight
+    /// answer, no CORS header and no Vary on any response, and every page
+    /// is refused as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_named_origins_no_response_has_a_cors_header() {
+        let (address, server) = guarded(Vec::new()).await;
+        let host = format!("127.0.0.1:{}", address.port());
+        let bearer = format!("Authorization: Bearer {}\r\n", "a".repeat(64));
+        let plain = |headers: &[String]| {
+            headers
+                .iter()
+                .all(|line| !line.starts_with("access-control-") && !line.starts_with("vary"))
+        };
+        let post = |extra: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\nConnection: close\r\n{extra}\r\n{{}}"
+            )
+        };
+        let (status, headers, body) = exchange(address, post(&bearer)).await;
+        assert_eq!((status, body.as_str()), (200, "2"), "{headers:?}");
+        assert!(plain(&headers), "{headers:?}");
+        // The whole answer, apart from its date: nothing was added to it.
+        let mut names: Vec<&str> = headers
+            .iter()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "connection",
+                "content-length",
+                "content-type",
+                "date",
+                "mcp-session-id"
+            ],
+            "{headers:?}"
+        );
+        for origin in ["https://app.example", EXTENSION, "null"] {
+            let (status, headers, _) =
+                exchange(address, post(&format!("{bearer}Origin: {origin}\r\n"))).await;
+            assert_eq!(status, 403, "{origin}: {headers:?}");
+            assert!(plain(&headers), "{origin}: {headers:?}");
+            let (status, headers, _) = exchange(
+                address,
+                format!(
+                    "OPTIONS /mcp HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "{origin}: {headers:?}");
+            assert!(plain(&headers), "{origin}: {headers:?}");
+        }
+        let (status, headers, _) = exchange(address, post("")).await;
+        assert_eq!(status, 401, "{headers:?}");
+        assert!(plain(&headers), "{headers:?}");
+        server.abort();
     }
 }

@@ -144,35 +144,70 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_min_size(vec2(width, tokens::HEADER_H));
-            ui.label(text::header("Disassembly"));
+            let title = ui.label(text::header("Disassembly"));
             if view.disasm_loading {
                 ui.spinner();
             }
+            // A narrow pane drops the facts that do not fit, last first,
+            // to the title's hover, rather than cutting them at the edge.
+            let mut dropped: Vec<&str> = Vec::new();
+            let fits = |ui: &mut Ui, fact: &str, dotted: bool| {
+                let caption = crate::theme::fonts::caption();
+                let mut need = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(fact.to_owned(), caption.clone(), DARK.text)
+                        .size()
+                        .x
+                }) + ui.spacing().item_spacing.x;
+                if dotted {
+                    need += ui.fonts_mut(|f| {
+                        f.layout_no_wrap(SEPARATOR.to_owned(), caption, DARK.text)
+                            .size()
+                            .x
+                    }) + ui.spacing().item_spacing.x;
+                }
+                ui.available_width() >= need
+            };
             let dot = |ui: &mut Ui| {
                 ui.label(text::caption(SEPARATOR).color(DARK.text_muted));
             };
-            ui.label(text::caption("Observed bytes").color(DARK.observed));
+            const OBSERVED: &str = "Observed bytes";
+            const SAVED: &str = "Saved graph";
+            let linear = format!("{} Linear decode", text::WARN_GLYPH);
+            let count = instruction_count(view.instructions.len());
+            let observed = fits(ui, OBSERVED, false);
+            if observed {
+                ui.label(text::caption(OBSERVED).color(DARK.observed));
+            } else {
+                dropped.push(OBSERVED);
+            }
             match view.disasm_source {
-                Some(DisasmSource::PinnedGraph) => {
+                Some(DisasmSource::PinnedGraph) if observed && fits(ui, SAVED, true) => {
                     dot(ui);
-                    ui.label(text::caption("Saved graph")).on_hover_text(
+                    ui.label(text::caption(SAVED)).on_hover_text(
                         "Function membership is inferred from the saved control-flow graph.",
                     );
                 }
-                Some(DisasmSource::Linear) => {
+                Some(DisasmSource::PinnedGraph) => dropped.push(SAVED),
+                Some(DisasmSource::Linear) if observed && fits(ui, &linear, true) => {
                     dot(ui);
-                    ui.label(
-                    text::caption(format!("{} Linear decode", text::WARN_GLYPH)).color(DARK.warn),
-                )
-                .on_hover_text(
-                    "No saved graph. Linear decoding may include data or neighbouring functions.",
-                );
+                    ui.label(text::caption(&linear).color(DARK.warn))
+                        .on_hover_text(
+                            "No saved graph. Linear decoding may include data or neighbouring functions.",
+                        );
                 }
+                Some(DisasmSource::Linear) => dropped.push(&linear),
                 None => {}
             }
             if !view.instructions.is_empty() {
-                dot(ui);
-                ui.label(text::caption(instruction_count(view.instructions.len())));
+                if dropped.is_empty() && fits(ui, &count, true) {
+                    dot(ui);
+                    ui.label(text::caption(&count));
+                } else {
+                    dropped.push(&count);
+                }
+            }
+            if !dropped.is_empty() {
+                title.on_hover_text(dropped.join(" · "));
             }
             if !view.disasm_warnings.is_empty() {
                 // A narrow pane puts the warnings on a line of their own
@@ -224,6 +259,18 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
         }
     }
     citation_evidence(ui, view);
+}
+
+/// The offset that shows listing row `row` a third of the way down a
+/// view `height` tall, at a whole row: the top row is never left partly
+/// hidden under the header (a function's label and first instruction
+/// stay whole when the target is near the top).
+fn scroll_target(row: usize, row_height: f32, height: f32) -> f32 {
+    if row_height <= 0.0 {
+        return 0.0;
+    }
+    let target = (row as f32 * row_height - height / 3.0).max(0.0);
+    (target / row_height).floor() * row_height
 }
 
 /// "1 instruction", "33 instructions".
@@ -1180,7 +1227,7 @@ pub fn instructions_with(
                 Some(Row::Label { .. }) => row - 1,
                 _ => row,
             };
-            let target = (row as f32 * fonts.row_height - ui.available_height() / 3.0).max(0.0);
+            let target = scroll_target(row, fonts.row_height, ui.available_height());
             scroll = scroll.vertical_scroll_offset(target);
         }
         if index.is_some() || !view.disasm_loading {
@@ -1655,6 +1702,18 @@ fn citation_evidence(ui: &mut Ui, view: &FunctionView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scroll_target_starts_at_a_whole_row() {
+        // Near the top: nothing above the label is scrolled off.
+        assert_eq!(scroll_target(7, 19.0, 351.0), 0.0);
+        assert_eq!(scroll_target(0, 19.0, 600.0), 0.0);
+        // Further down: a third of the way, rounded down to a row.
+        let target = scroll_target(100, 19.0, 600.0);
+        assert_eq!(target % 19.0, 0.0);
+        assert!(target <= 100.0 * 19.0 - 200.0 && target > 100.0 * 19.0 - 200.0 - 19.0);
+        assert_eq!(scroll_target(5, 0.0, 600.0), 0.0);
+    }
 
     fn ins(address: u64, bytes: &str, text: &str, block: Option<u64>) -> Instruction {
         Instruction {

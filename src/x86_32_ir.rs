@@ -16,15 +16,27 @@ use crate::analysis::InstructionRecord;
 
 #[path = "x86_32_arithmetic.rs"]
 mod arithmetic;
+#[path = "x86_32_implicit.rs"]
+mod implicit;
+#[path = "x86_32_shared.rs"]
+mod shared;
 
-pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
-    lift_record_with_leavew(record, schema_version, false)
+/// The layers of a semantic profile that change the lift of 32-bit code.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Layers {
+    pub(super) leavew: bool,
+    /// The outputs of 0.2.5 (profile bit 60): [`implicit`] and [`shared`].
+    pub(super) outputs_025: bool,
 }
 
-pub(super) fn lift_record_with_leavew(
+pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
+    lift_record_with_layers(record, schema_version, Layers::default())
+}
+
+pub(super) fn lift_record_with_layers(
     record: &InstructionRecord,
     schema_version: u32,
-    leavew: bool,
+    layers: Layers,
 ) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -47,7 +59,7 @@ pub(super) fn lift_record_with_leavew(
             "source bytes do not decode to the recorded 32-bit instruction",
         );
     }
-    let (status, effects) = if leavew && super::is_x86_leavew(record, &instruction) {
+    let (status, effects) = if layers.leavew && super::is_x86_leavew(record, &instruction) {
         (
             LiftStatus::Exact,
             x86_core::leave_with_operand(
@@ -57,7 +69,7 @@ pub(super) fn lift_record_with_leavew(
             ),
         )
     } else {
-        lift(&instruction, schema_version)
+        lift(&instruction, schema_version, layers.outputs_025)
     };
     InstructionIr {
         address: record.address,
@@ -69,17 +81,34 @@ pub(super) fn lift_record_with_leavew(
     }
 }
 
-fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix()
-        || instruction.has_rep_prefix()
-        || instruction.has_repne_prefix()
-    {
+fn lift(
+    instruction: &Instruction,
+    schema_version: u32,
+    outputs_025: bool,
+) -> (LiftStatus, Vec<Effect>) {
+    let repeats = instruction.has_rep_prefix() || instruction.has_repne_prefix();
+    if outputs_025 && let Some(lifted) = implicit::string(instruction) {
+        return lifted;
+    }
+    // A repeat prefix on any other instruction changes nothing: `rep ret`
+    // and the BND prefix of a branch.
+    let is_locked = instruction.has_lock_prefix();
+    if (is_locked || repeats) && !outputs_025 {
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
     let operands = Operands {
         instruction,
         model_segments: schema_version >= I386_SEGMENT_IR_SCHEMA_VERSION,
     };
+    if is_locked {
+        return match shared::lift_atomic(operands) {
+            Some(effects) => (LiftStatus::Exact, effects),
+            None => shared::bounded(
+                instruction,
+                "atomic instruction form is not modeled for 32-bit x86",
+            ),
+        };
+    }
     match instruction.flow_control() {
         FlowControl::ConditionalBranch
             if instruction.condition_code() != ConditionCode::None
@@ -173,12 +202,25 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         Mnemonic::And => lift_binary(operands, BinaryOp::And, FlagRule::X86Logic, true),
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
-        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => lift_integer(operands),
+        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => {
+            lift_integer(operands).or_else(|| {
+                outputs_025
+                    .then(|| implicit::lift(operands).or_else(|| shared::lift(operands)))
+                    .flatten()
+            })
+        }
         _ => None,
     };
     match effects {
         Some(effects) => (LiftStatus::Exact, effects),
-        None => unsupported("instruction or operand form is not modeled for 32-bit x86"),
+        None => {
+            let reason = "instruction or operand form is not modeled for 32-bit x86";
+            if outputs_025 {
+                shared::bounded(instruction, reason)
+            } else {
+                unsupported(reason)
+            }
+        }
     }
 }
 
@@ -509,23 +551,29 @@ impl Operands<'_> {
                 slice: register_slice(instruction.op_register(operand))?,
             }),
             OpKind::Memory => {
-                let segment = match instruction.segment_prefix() {
-                    Register::FS if self.model_segments => Some("fs"),
-                    Register::GS if self.model_segments => Some("gs"),
-                    Register::FS | Register::GS => return None,
-                    _ => None,
-                };
+                let address = self.address()?;
                 let bits = instruction.memory_size().size().checked_mul(8)?;
                 if !matches!(bits, 8 | 16 | 32) {
                     return None;
                 }
                 Some(Location::Memory {
-                    address: effective_address(instruction, segment)?,
+                    address,
                     bits: bits as u16,
                 })
             }
             _ => None,
         }
+    }
+
+    /// The address of the operand in memory.
+    fn address(self) -> Option<EffectiveAddress> {
+        let segment = match self.instruction.segment_prefix() {
+            Register::FS if self.model_segments => Some("fs"),
+            Register::GS if self.model_segments => Some("gs"),
+            Register::FS | Register::GS => return None,
+            _ => None,
+        };
+        effective_address(self.instruction, segment)
     }
 }
 

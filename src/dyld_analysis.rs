@@ -23,11 +23,13 @@ use anyhow::Result;
 use crate::{
     dyld_code::{self, CodeFact},
     dyld_macho::ImageLayout,
-    dyld_reader::DyldFiles,
+    dyld_reader::{DyldFiles, FileRole},
     dyld_sparse::{SparseManifest, SparseReadError, SparseSource, sparse_read_error},
     dyld_symbols::NameSource,
+    dyld_view,
     image::{FunctionSymbol, FunctionSymbols, MachoDiscovery},
     native_view::ImageSource,
+    snapshot_verify,
     symbols::{Collected, ImportSlot, IndirectBinding, SymbolRole, SymbolRow},
 };
 
@@ -73,7 +75,13 @@ pub(crate) struct CacheAware {
 
 #[derive(PartialEq, Eq)]
 enum ViewKey {
-    Full(PathBuf, Vec<PathBuf>, Option<PathBuf>, u64),
+    Full {
+        parent: PathBuf,
+        companions: Vec<PathBuf>,
+        symbols: Option<PathBuf>,
+        image_index: u64,
+        stamps: Vec<snapshot_verify::Stamp>,
+    },
     Sparse(PathBuf, u64, Vec<SparseManifest>),
 }
 
@@ -83,34 +91,62 @@ fn views() -> &'static Mutex<Vec<(ViewKey, Arc<CacheAware>)>> {
 }
 
 impl CacheAware {
-    /// Open a view's cache files, or reuse this process's open copy. Store
-    /// snapshots are immutable, so the paths identify the bytes.
+    /// V2 can name mutable originals as well as immutable store snapshots.
+    /// Reuse decoded tables only for the same files at the same paths.
     pub(crate) fn open(
         parent: &Path,
         companions: &[PathBuf],
         symbols: Option<&Path>,
         image_index: u64,
     ) -> Result<Arc<Self>> {
-        let key = ViewKey::Full(
-            parent.to_owned(),
-            companions.to_vec(),
-            symbols.map(Path::to_owned),
-            image_index,
-        );
-        if let Ok(list) = views().lock()
-            && let Some((_, view)) = list.iter().find(|(cached, _)| *cached == key)
+        let key =
+            dyld_view::source_stamps(parent, companions, symbols).map(|stamps| ViewKey::Full {
+                parent: parent.to_owned(),
+                companions: companions.to_vec(),
+                symbols: symbols.map(Path::to_owned),
+                image_index,
+                stamps,
+            });
+        if let Some(key) = &key
+            && let Ok(list) = views().lock()
+            && let Some((_, view)) = list.iter().find(|(cached, _)| cached == key)
         {
             return Ok(view.clone());
         }
         let files = DyldFiles::open_explicit(parent, companions, symbols)?;
         let layout = files.layout(image_index)?;
+        if let Some(ViewKey::Full { stamps, .. }) = &key {
+            // The reader can reject an optional .symbols file. Require every
+            // other requested path in its original role and order.
+            let expected = dyld_view::full_sources(parent, companions, symbols)
+                .filter(|(role, _)| *role != FileRole::Symbols || files.symbols_path().is_some());
+            anyhow::ensure!(
+                files
+                    .files
+                    .iter()
+                    .map(|source| (source.role, source.path.as_path()))
+                    .eq(expected),
+                "opened dyld cache sources differ from the requested files"
+            );
+            for (source, expected) in files.files.iter().zip(stamps) {
+                anyhow::ensure!(
+                    source.file.as_ref().is_some_and(|file| {
+                        snapshot_verify::stamp(file).is_ok_and(|actual| actual == *expected)
+                    }),
+                    "dyld cache source {} changed while opening the view",
+                    source.source_index
+                );
+            }
+        }
         let view = Arc::new(Self {
             files,
             layout,
             foreign: OnceLock::new(),
             stubs: OnceLock::new(),
         });
-        if let Ok(mut list) = views().lock() {
+        if let Some(key) = key
+            && let Ok(mut list) = views().lock()
+        {
             if list.len() >= MAX_OPEN_VIEWS {
                 list.remove(0);
             }
@@ -354,7 +390,7 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
             demangled: entry
                 .name
                 .strip_prefix('_')
-                .and_then(crate::symbols::demangle)
+                .and_then(crate::symbols::demangle_name_only)
                 .map(|(text, _)| text),
             demangle_scheme: None,
             address: Some(entry.address),
@@ -405,7 +441,7 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
             entry_file_offset: 0,
             demangled: name
                 .strip_prefix('_')
-                .and_then(crate::symbols::demangle)
+                .and_then(crate::symbols::demangle_name_only)
                 .map(|(text, _)| text),
             name,
             name_file_offset: None,

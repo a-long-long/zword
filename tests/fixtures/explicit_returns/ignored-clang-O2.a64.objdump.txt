@@ -1,0 +1,33 @@
+
+ignored-clang-O2.a64:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+000000000001033c <ignored>:
+   1033c:      	cbz	x1, 0x1034c <ignored+0x10>
+   10340:      	ldr	x8, [x1]
+   10344:      	add	x0, x8, x8, lsl #1
+   10348:      	ret
+   1034c:      	adrp	x8, 0x30000
+   10350:      	ldr	x9, [x8, #0x420]
+   10354:      	sub	x9, x9, #0x1
+   10358:      	str	x9, [x8, #0x420]
+   1035c:      	ret
+
+0000000000010360 <main>:
+   10360:      	sub	sp, sp, #0x20
+   10364:      	stp	x29, x30, [sp, #0x10]
+   10368:      	add	x29, sp, #0x10
+   1036c:      	mov	w8, #0x4                // =4
+   10370:      	add	x1, sp, #0x8
+   10374:      	mov	w0, #0x1                // =1
+   10378:      	str	x8, [sp, #0x8]
+   1037c:      	bl	0x1033c <ignored>
+   10380:      	mov	w0, #0x2                // =2
+   10384:      	mov	x1, xzr
+   10388:      	bl	0x1033c <ignored>
+   1038c:      	adrp	x8, 0x30000
+   10390:      	ldr	w0, [x8, #0x420]
+   10394:      	ldp	x29, x30, [sp, #0x10]
+   10398:      	add	sp, sp, #0x20
+   1039c:      	ret

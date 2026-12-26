@@ -37,6 +37,13 @@
 use super::*;
 use crate::decompile::inferred_types::{Decl, Step};
 
+/// One operand of an operation with two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
 /// The C type of a printed expression, as far as the layer needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CTy {
@@ -244,9 +251,13 @@ impl Printer<'_> {
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
                 Some(Decl::Bool) => CTy::S(32),
-                Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_) | Decl::String) => {
-                    CTy::Other
-                }
+                Some(
+                    Decl::Pointer(_)
+                    | Decl::VoidPointer
+                    | Decl::StringSlot
+                    | Decl::Struct(_)
+                    | Decl::String,
+                ) => CTy::Other,
                 Some(Decl::Int32) => CTy::I(32),
                 Some(Decl::Int64) => CTy::I(64),
                 None => promoted(bits),
@@ -277,8 +288,9 @@ impl Printer<'_> {
                     CTy::I(32)
                 } else if let Some(Decl::Int64) = self.decls.param(var) {
                     CTy::I(64)
-                } else if let Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_)) =
-                    self.decls.param(var)
+                } else if let Some(
+                    Decl::Pointer(_) | Decl::VoidPointer | Decl::StringSlot | Decl::Struct(_),
+                ) = self.decls.param(var)
                 {
                     CTy::Other
                 } else {
@@ -808,8 +820,9 @@ impl Printer<'_> {
                 Op::Load { .. } => {
                     if let Some(&entry) = self.decls.forwarded.get(&id)
                         && let Op::LiveIn(register) = self.function.value(entry).op
-                        && let Some(decl @ (Decl::Pointer(_) | Decl::VoidPointer)) =
-                            self.decls.param(register)
+                        && let Some(
+                            decl @ (Decl::Pointer(_) | Decl::VoidPointer | Decl::StringSlot),
+                        ) = self.decls.param(register)
                     {
                         return Some(decl);
                     }
@@ -996,6 +1009,7 @@ impl Printer<'_> {
         let passed = self.calls.calls.iter().any(|call| {
             call.args.iter().any(|arg| arg.value == id)
                 || call.carried.is_some_and(|arg| arg.value == id)
+                || call.inputs.iter().any(|arg| arg.value == id)
         });
         read && !passed
     }
@@ -1059,7 +1073,7 @@ impl Printer<'_> {
     pub(super) fn pointer_expression(&self, id: ValueId) -> bool {
         if matches!(
             self.pointer_decl(id),
-            Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::VoidPointer)
+            Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::VoidPointer | Decl::StringSlot)
         ) || self.decls.taken_slot(id).is_some()
             || self.object_address(id).is_some()
             || self.string_var(id)
@@ -1074,6 +1088,12 @@ impl Printer<'_> {
                 .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    pub(super) fn string_slot(&self, address: ValueId, bits: u16) -> bool {
+        self.decls.string_slots
+            && bits == 64
+            && self.pointer_decl(address) == Some(Decl::StringSlot)
+    }
+
     /// An access of `bits` at `address` through a typed pointer: `*p` at
     /// the pointer, `p[k]` at a step of whole elements, `p[x]` at a byte
     /// pointer plus an integer. False when the address is no such pointer.
@@ -1085,7 +1105,14 @@ impl Printer<'_> {
         address: ValueId,
     ) -> bool {
         let value = self.function.value(id);
-        if self.typed_pointer(address) == Some(bits) {
+        let slot = self.string_slot(address, bits);
+        if slot || self.typed_pointer(address) == Some(bits) {
+            // A plain word load needs the same unsigned bits even when
+            // the C lvalue is now a char pointer. A load used as a typed
+            // pointer already has its own explicit dereference cast.
+            if slot && matches!(value.op, Op::Load { .. }) {
+                self.cast(line, id, "uint64_t");
+            }
             self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
             self.pointer_ok = Some(address);
             self.operand(line, address, UNARY);
@@ -1274,19 +1301,27 @@ impl Printer<'_> {
             return false;
         }
         let whole = |side: ValueId| self.printed_type(side, false) == CTy::U(bits);
-        let dropped = match (self.widened(left.0, bits), self.widened(right.0, bits)) {
+        // One side only: `x * x` has the same operand on both, and without a
+        // cast C computes it in the narrower type. Text from before 0.2.5 has
+        // none there.
+        let both = !self.outputs_025 && left.0 == right.0;
+        let (dropped, inner) = match (self.widened(left.0, bits), self.widened(right.0, bits)) {
             (Some(inner), _) if whole(right.0) && !self.pointer_expression(right.0) => {
-                (left.0, inner)
+                (Side::Left, inner)
             }
             (_, Some(inner)) if whole(left.0) && !self.pointer_expression(left.0) => {
-                (right.0, inner)
+                (Side::Right, inner)
             }
             _ => return false,
         };
         let value = self.function.value(id);
-        let side = |this: &mut Self, line: &mut Line, (operand, min): (ValueId, u8)| {
-            if operand == dropped.0 {
-                let (inner, signed) = dropped.1;
+        let side = |this: &mut Self, line: &mut Line, at: Side| {
+            let (operand, min) = match at {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            if at == dropped || both {
+                let (inner, signed) = inner;
                 this.cite(line, operand);
                 if let Some((into, _)) = this.zero_insert(operand).filter(|_| this.casts()) {
                     this.cite(line, into);
@@ -1306,11 +1341,11 @@ impl Printer<'_> {
                 this.operand(line, operand, min);
             }
         };
-        side(self, line, left);
+        side(self, line, Side::Left);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
-        side(self, line, right);
+        side(self, line, Side::Right);
         true
     }
 

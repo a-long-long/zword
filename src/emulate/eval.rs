@@ -12,7 +12,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BcdOp, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp, X86SystemOp,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -912,7 +913,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 };
                 self.pending.push(Pending::Flags(flags));
             }
-            Effect::X86LoadAh { ah } => {
+            Effect::X86LoadAh { ah, ia32, .. } => {
                 let flags = self.machine.flags;
                 let bit = |flag: Option<bool>, name: &str, position: u32| {
                     defined(flag, name).map(|flag| u128::from(flag) << position)
@@ -923,7 +924,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     | bit(flags.pf, "PF", 2)?
                     | 2
                     | bit(flags.cf, "CF", 0)?;
-                let slice = crate::ir::x86_load_ah_slice(ah.as_ref());
+                let slice = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32);
                 self.pending.push(Pending::Register {
                     root: slice.root,
                     low: slice.low_bit,
@@ -938,12 +939,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 signed: is_signed,
                 dividend_low,
                 dividend_high,
+                ia32,
+                ..
             } => self.divide(
                 divisor,
                 *bits,
                 *is_signed,
                 dividend_low.as_ref(),
                 dividend_high.as_ref(),
+                *ia32,
             )?,
             Effect::X86WideMultiply {
                 multiplier,
@@ -951,12 +955,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 signed: is_signed,
                 accumulator,
                 product_high,
+                ia32,
+                ..
             } => self.wide_multiply(
                 multiplier,
                 *bits,
                 *is_signed,
                 accumulator.as_ref(),
                 product_high.as_ref(),
+                *ia32,
             )?,
             Effect::X86BitTest {
                 target,
@@ -1129,8 +1136,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 destination,
                 source,
                 bits,
+                ia32,
             } => {
-                let accumulator = self.machine.register("rax") & mask(*bits);
+                let root = X86Implicit::A.root(*ia32);
+                let accumulator = self.machine.register(root) & mask(*bits);
                 let old = self.read(destination)?;
                 let flags = self.subtract(accumulator, old, false, *bits);
                 self.pending.push(Pending::Flags(flags));
@@ -1141,9 +1150,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     let rax = if *bits == 32 {
                         old
                     } else {
-                        (self.machine.register("rax") & !mask(*bits)) | old
+                        (self.machine.register(root) & !mask(*bits)) | old
                     };
-                    self.write_root("rax", rax);
+                    self.write_root(root, rax);
                     if matches!(destination, Location::Memory { .. }) {
                         self.write_location(destination, old, false)?;
                     }
@@ -1175,7 +1184,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 element_bits,
                 repeat,
                 registers,
-            } => self.string(*op, *element_bits, *repeat, registers)?,
+                ia32,
+                ..
+            } => self.string(*op, *element_bits, *repeat, registers, *ia32)?,
             Effect::X86Enter { alloc, level } => self.enter(*alloc, *level)?,
             Effect::X86StackAll { pop } => self.stack_all(*pop)?,
             Effect::X86Xlat { .. } => self.xlat()?,
@@ -1215,6 +1226,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     let _ = matches!(op, Aarch64PacOp::Sign);
                     self.write_slice(destination, pointer);
                 }
+            }
+            Effect::Aarch64LoadTag { .. } => {
+                return Err(Stop::Unmodeled(
+                    "allocation tag memory is unavailable".to_owned(),
+                ));
             }
             Effect::Aarch64Trap { trap, immediate } => {
                 return Err(Stop::Trap(format!("{trap:?} #{immediate:#x}")));
@@ -1429,8 +1445,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         is_signed: bool,
         dividend_low: Option<&RegisterSlice>,
         dividend_high: Option<&RegisterSlice>,
+        ia32: bool,
     ) -> Result<(), Stop> {
-        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high)
+        let pair = crate::ir::x86_divide_registers(bits, dividend_low, dividend_high, ia32)
             .ok_or_else(|| Stop::Unmodeled("divide accumulator slices".to_owned()))?;
         let divisor = self.value(divisor)? & mask(bits);
         if divisor == 0 {
@@ -1447,10 +1464,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             ((high & mask(bits)) << bits) | (low & mask(bits))
         };
         let (quotient, remainder) = if bits == 64 {
-            let high = high & mask(64);
-            let low = low & mask(64);
+            let dividend = ((high & mask(64)) << 64) | (low & mask(64));
             if is_signed {
-                let wide = ((high << 64) | low) as i128;
+                let wide = dividend as i128;
                 let divisor = divisor as u64 as i64 as i128;
                 if wide == i128::MIN && divisor == -1 {
                     return Err(Stop::Trap(
@@ -1468,14 +1484,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     (wide % divisor) as u128 & mask(64),
                 )
             } else {
-                let wide = (high << 64) | low;
-                let quotient = wide / divisor;
+                let quotient = dividend / divisor;
                 if quotient > mask(64) {
                     return Err(Stop::Trap(
                         "divide error (#DE): quotient overflow".to_owned(),
                     ));
                 }
-                (quotient, wide % divisor)
+                (quotient, dividend % divisor)
             }
         } else if is_signed {
             let wide = signed(dividend, bits * 2);
@@ -1502,7 +1517,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
         if bits == 8 && dividend_low.is_none() && dividend_high.is_none() {
             self.pending.push(Pending::Register {
-                root: RegisterName::new("rax"),
+                root: RegisterName::new(crate::ir::X86Implicit::A.root(ia32)),
                 low: 0,
                 bits: 16,
                 value: quotient | (remainder << 8),
@@ -1514,14 +1529,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 low: pair.low.low_bit,
                 bits: pair.low.bits,
                 value: quotient,
-                zero_upper: bits == 32,
+                zero_upper: bits == 32 && !ia32,
             });
             self.pending.push(Pending::Register {
                 root: pair.high.root.clone(),
                 low: pair.high.low_bit,
                 bits: pair.high.bits,
                 value: remainder,
-                zero_upper: bits == 32,
+                zero_upper: bits == 32 && !ia32,
             });
         }
         self.pending.push(Pending::Flags(X86Flags {
@@ -1538,13 +1553,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         is_signed: bool,
         accumulator_slice: Option<&RegisterSlice>,
         product_high: Option<&RegisterSlice>,
+        ia32: bool,
     ) -> Result<(), Stop> {
-        let pair = crate::ir::x86_wide_multiply_registers(
-            bits,
-            accumulator_slice,
-            product_high,
-        )
-        .ok_or_else(|| Stop::Unmodeled("wide multiply accumulator slices".to_owned()))?;
+        let pair =
+            crate::ir::x86_wide_multiply_registers(bits, accumulator_slice, product_high, ia32)
+                .ok_or_else(|| Stop::Unmodeled("wide multiply accumulator slices".to_owned()))?;
         let source = self.value(multiplier)? & mask(bits);
         let accumulator = self.machine.read_slice(&pair.low) & mask(bits);
         let (low, high, overflow) = if is_signed {
@@ -1559,7 +1572,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
         if bits == 8 && accumulator_slice.is_none() && product_high.is_none() {
             self.pending.push(Pending::Register {
-                root: RegisterName::new("rax"),
+                root: RegisterName::new(crate::ir::X86Implicit::A.root(ia32)),
                 low: 0,
                 bits: 16,
                 value: low | (high << 8),
@@ -1571,14 +1584,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 low: pair.low.low_bit,
                 bits: pair.low.bits,
                 value: low,
-                zero_upper: bits == 32,
+                zero_upper: bits == 32 && !ia32,
             });
             self.pending.push(Pending::Register {
                 root: pair.high.root.clone(),
                 low: pair.high.low_bit,
                 bits: pair.high.bits,
                 value: high,
-                zero_upper: bits == 32,
+                zero_upper: bits == 32 && !ia32,
             });
         }
         self.pending.push(Pending::Flags(X86Flags {
@@ -1596,6 +1609,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         bits: u16,
         repeat: X86Repeat,
         registers: &Option<crate::ir::X86StringRegisters>,
+        ia32: bool,
     ) -> Result<(), Stop> {
         if !self.pending.is_empty()
             || !registers
@@ -1606,7 +1620,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 "a string instruction with other effects".to_owned(),
             ));
         }
-        let layout = crate::ir::x86_string_registers(registers);
+        let layout = crate::ir::x86_string_registers(registers, ia32);
         let full_mask = mask(layout.address_bits);
         let address_mask = full_mask as u64;
         let bytes = u64::from(bits / 8);
@@ -1705,7 +1719,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         let mut bp = (self.machine.register("bp") & mask(16)) as u64;
         let mut sp = (self.machine.register("sp") & mask(16)) as u64;
         let m16 = mask(16) as u64;
-        self.memory.write_value(sp.wrapping_sub(2), 16, u128::from(bp))?;
+        self.memory
+            .write_value(sp.wrapping_sub(2), 16, u128::from(bp))?;
         sp = sp.wrapping_sub(2) & m16;
         let frame_temp = sp;
         for _ in 1..level {
@@ -1713,7 +1728,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             let entry = self.memory.read_value(bp, 16)?;
             self.memory.write_value(sp.wrapping_sub(2), 16, entry)?;
             sp = sp.wrapping_sub(2) & m16;
-            self.memory.write_value(sp.wrapping_sub(2), 16, u128::from(frame_temp))?;
+            self.memory
+                .write_value(sp.wrapping_sub(2), 16, u128::from(frame_temp))?;
             sp = sp.wrapping_sub(2) & m16;
         }
         bp = frame_temp;

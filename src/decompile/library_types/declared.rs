@@ -246,6 +246,27 @@ pub fn declaring_library(format: &str, library: &str) -> bool {
     }
 }
 
+/// The row declaring the import a Mach-O image binds to `symbol` of the
+/// library with the install name `library`, both as the image spells them:
+/// the symbol with the underscore of a C name, the library by the whole path
+/// of its load command. macOS records the versioned path of a framework, iOS
+/// the one without a version. No other path is taken, however alike, and a
+/// function only from the library that declares it.
+pub fn import_row(library: &str, symbol: &str) -> Option<&'static FnSig> {
+    let name = symbol.strip_prefix('_')?;
+    let declares = match library {
+        "/usr/lib/libSystem.B.dylib" => name == "os_log_create",
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+        | "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" => {
+            name.starts_with("CF")
+        }
+        "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
+        | "/System/Library/Frameworks/IOKit.framework/IOKit" => name.starts_with("IO"),
+        _ => false,
+    };
+    declares.then(|| row("macho", name)).flatten()
+}
+
 /// The row of `name` in any table: the tables declare no name twice.
 pub fn by_name(name: &str) -> Option<&'static FnSig> {
     all().find(|row| row.name == name)
@@ -257,4 +278,53 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .iter()
         .chain(DARWIN.iter())
         .chain(DARWIN_FRAMEWORKS.iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_import_is_declared_by_its_exact_library_alone() {
+        const CF: &str = "/System/Library/Frameworks/CoreFoundation.framework";
+        const IO: &str = "/System/Library/Frameworks/IOKit.framework";
+        let named = |library: &str, symbol: &str| import_row(library, symbol).map(|row| row.name);
+        for (library, symbol) in [
+            (format!("{CF}/Versions/A/CoreFoundation"), "_CFRelease"),
+            (format!("{CF}/CoreFoundation"), "_CFRelease"),
+            (format!("{CF}/CoreFoundation"), "_CFStringCompare"),
+            (format!("{IO}/Versions/A/IOKit"), "_IOObjectRelease"),
+            (format!("{IO}/IOKit"), "_IOObjectRelease"),
+            ("/usr/lib/libSystem.B.dylib".into(), "_os_log_create"),
+        ] {
+            assert_eq!(named(&library, symbol), Some(&symbol[1..]), "{library}");
+            // The image's spelling of a C name has the underscore.
+            assert_eq!(named(&library, &symbol[1..]), None, "{library}");
+            assert_eq!(named(&library, &format!("_{symbol}")), None, "{library}");
+            assert_eq!(named(&library, "_CFNotDeclaredHere"), None, "{library}");
+        }
+        for library in [
+            "",
+            "CoreFoundation",
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/B/CoreFoundation",
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation/",
+            "/System/Library/Frameworks/CoreFoundation.framework/corefoundation",
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation2",
+            "/tmp/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+            "@rpath/CoreFoundation.framework/CoreFoundation",
+            "/System/Library/PrivateFrameworks/CoreFoundation.framework/CoreFoundation",
+            "/System/Library/Frameworks/IOKit.framework/IOKit",
+            "/usr/lib/libSystem.B.dylib",
+        ] {
+            assert_eq!(named(library, "_CFRelease"), None, "{library}");
+        }
+        assert_eq!(
+            named(&format!("{CF}/CoreFoundation"), "_IOObjectRelease"),
+            None
+        );
+        assert_eq!(
+            named(&format!("{CF}/CoreFoundation"), "_os_log_create"),
+            None
+        );
+    }
 }

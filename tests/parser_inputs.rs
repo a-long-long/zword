@@ -257,7 +257,9 @@ fn selected_encrypted_macho_address_is_unsupported_without_publishing_code() -> 
             })?;
             Ok((snapshot.path.clone(), image))
         };
-        let session = Session::new(root, &snapshot.binary_id, &open);
+        // The tests ask what one call says of the range, not how long it takes.
+        let mut session = Session::new(root, &snapshot.binary_id, &open);
+        session.budget = onecall::Budget::unbounded();
         let result = onecall::decompile(&session, &Subject::Address(entry), options)?;
         Ok((result, snapshot.binary_id))
     };

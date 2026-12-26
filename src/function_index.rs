@@ -31,7 +31,7 @@ use crate::{
     arm32::ArmMode,
     discovery::{
         CandidateConfidence, CandidateEvidence, Discovery, DiscoveryLimits, DiscoveryScope,
-        DiscoveryStatus, discover,
+        DiscoveryStatus, discover_for_function_index, prelinked,
     },
     image::{FunctionSymbols, Image},
     nav_file::{self, Loaded, ReadOutcome, u32_at, u64_at},
@@ -40,7 +40,30 @@ use crate::{
     symbols::{self, SymbolRole},
 };
 
+/// Schema 2 stores the full decoding of an Itanium C++ name as its detail
+/// (`symbols::demangle`: templates, operators, substitutions, special
+/// names, clone suffixes), where schema 1 stored the name-only decoding
+/// and left most such names without a detail.
+///
+/// The record layout is the same. A schema 1 file without an Itanium name
+/// is read as it is; one with such a name is built again on first use
+/// (`FunctionIndex::holds_name_only_details`), as is every index derived
+/// from its identity (references, class model, bindiff features).
 pub const FUNCTION_INDEX_SCHEMA_VERSION: u32 = 2;
+/// The schema whose details are name-only decodings.
+const NAME_ONLY_DETAIL_SCHEMA_VERSION: u32 = 1;
+/// Beside a schema 1 index whose names were all read and none of which is
+/// a C++ name (`FunctionIndex::stored_with_name_only_details`): a
+/// container of one section, the content ID of that index.
+const NO_CXX_NAMES_FILE_NAME: &str = "function-index-v6.no-cxx-names-v1.zwi";
+const NO_CXX_NAMES_MAGIC: &[u8; 8] = b"ZWFNNOCX";
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read an index's names to tell whether one is
+    /// a C++ name.
+    static NAME_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// Names the discovery rules and name sources this index was built with. A
 /// change to either is a new profile and a new file; older files stay valid.
 ///
@@ -71,7 +94,13 @@ const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf
 /// v13 names the import slots of a PE32 i386 image (its 4-byte import
 /// address table, ordinary and delay-load rows), which v6 left unnamed
 /// (tester report H6). A v6 file of such an image is not reused.
-const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// Superseded by v26.
+const PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// v26 is v13 with the start of a hot-patchable function at its `mov edi,
+/// edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). A v13 index has many of
+/// these two bytes late, so it is built again. (v22 to v25 name the profiles
+/// of other images.)
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v26-pe-i386-hotpatch-starts";
 /// A PE32+ x64 image whose exception directory is larger than the readers of
 /// sweep v124 read in full (`Image::pe_x64_large_exception_directory`):
 /// discovery reads every row of it, as sweep v129 does, under the discovery
@@ -88,7 +117,11 @@ const ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-arm32-el
 /// that leaves the function it lies in starts a function at its target, in
 /// the branch's mode (`CandidateEvidence::TailJump`). An ARM32 index under
 /// v15 lacks those starts, so it is built again.
-const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// Superseded by v22.
+const ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// v22 is v18 with the import stubs of the image named after the import
+/// (`arm32_plt`), as an AArch64 image's are.
+const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v22-arm32-elf-import-stubs";
 /// An ELF image with PLT stubs that discovery named `<symbol>@plt`
 /// (x86-64 `.plt.sec` and `.plt.got` entries, Orbis PLT entries): each stub
 /// also answers to the bare `<symbol>`, as an import thunk (PR #35). An
@@ -107,13 +140,41 @@ const ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v17-arm32-elf-core-plt-aliases";
 /// v18 and v16 together, as v17 was v15 and v16: an ARM32 ELF with branch
 /// starts whose `<symbol>@plt` stubs also answer to the bare `<symbol>`.
-const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+/// Superseded by v23.
+const ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v19-arm32-elf-branch-starts-plt-aliases";
+/// v22 and v16 together.
+const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+    "function-index-v23-arm32-elf-import-stubs-plt-aliases";
+/// v24 names the import stubs of an i386 ELF image after the import
+/// (`i386_plt`), as v22 does those of an ARM32 one, and has v16's rule for
+/// stubs that are named `<symbol>@plt`. An i386 index under v6 or v16 is
+/// built again.
+const I386_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v24-i386-elf-import-stubs";
+/// v25 does the same for a PowerPC (`power_plt`) or RV32 ELF image.
+const POWER_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v25-power-elf-import-stubs";
+/// Kernel symbol analysis v4 changes the kmod_info names and starts of a
+/// collection. Older indexes of thin kernels (v11 on arm64, v6 on x86-64)
+/// and fileset members (v6) can lack them even when they have no kernel
+/// names at all. Other Mach-O images keep their existing profiles.
+const KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v20-kernel-symbols";
+/// v21 adds the verified member instruction sections of a thin split
+/// kernelcache to discovery and to the bounds of inferred extents.
+const SPLIT_KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-split-kernel";
+/// A MIPS or SPARC ELF image, with the starts of the functions nothing in
+/// its code reaches directly ([`crate::discovery::searches_frame_starts`])
+/// and the names of v16. An index such an image was given under v6 or v16
+/// lacks most functions of a program without symbols, so it is built again.
+/// (v22 to v26 name the profiles of other images.)
+const FRAME_STARTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v27-elf-frame-starts";
 /// The name the PLT-alias profile had on the branch of PR #35 before it was
 /// merged with the ARM32 one, which also took v15. An index saved under it
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
 /// that build did not have.
 const UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-elf-plt-aliases";
+/// Of a stored index of an ELF image whose input the store no longer holds.
+const NO_INPUT_WARNING: &str = "the store no longer holds the input file, so it is not known \
+     whether this index was built with the import slots of Android's packed relocations";
 /// v20 names NE exported entry points from the entry table and the resident
 /// or non-resident name tables. v21 adds the internal targets of relocated
 /// NE far calls as inferred function starts. An NE index built under v20 or
@@ -320,6 +381,18 @@ pub struct FunctionIndexHeader {
     /// not reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_definitions: Option<String>,
+    /// The version of the reader of Android's older packed relocations
+    /// (`elf_aps2`) the import slots were read with; only for an ELF image
+    /// that declares such a table. An index of one without it lacks the
+    /// slots that table binds, and is built again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_aps2: Option<u32>,
+    /// Set from 0.2.5 on where no function starts behind a call that only
+    /// reads its own address (`analysis::only_reads_own_address`), for the
+    /// images of `analysis::knows_own_address_reads`. An index of such an
+    /// image without it is built again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_address_reads: bool,
 }
 
 /// Union sizes within the image's file-backed executable virtual mappings.
@@ -510,12 +583,18 @@ pub enum Containing {
 pub struct FunctionIndex {
     loaded: Loaded,
     pub header: FunctionIndexHeader,
+    // A detached legacy index or one with a failed kernel name source
+    // may answer this call. The next call must check the backing again.
+    pub(crate) unchecked_backing: bool,
     function_count: usize,
     name_count: usize,
     // Presentation overrides by function ordinal. The saved aliases and index
     // identity remain valid for callers using an index from an earlier build.
     aarch64_elf_names: Vec<(usize, Option<usize>)>,
     legacy_extent_coverage: OnceLock<FunctionExtentCoverage>,
+    // What the `_Z` names of this index can be spelled as, read once for
+    // this loaded index (`onecall`'s search by a decoded C++ name).
+    pub(crate) spelling_words: OnceLock<Option<crate::onecall::SpellingWords>>,
 }
 
 impl std::fmt::Debug for FunctionIndex {
@@ -576,6 +655,117 @@ impl FunctionIndex {
                 plt_stub_symbol(name.name, name.kind, thunk).is_some()
             })
         })
+    }
+
+    /// Whether this index, at `path`, lists the file header of an ELF image
+    /// as a function (`discovery::elf_header`), as every build up to 0.2.4
+    /// did for a library without an entry point that maps its header with
+    /// its code. It is built again; an index the store holds no input for
+    /// keeps its rows.
+    fn lists_elf_header(&self, path: &Path) -> bool {
+        // Few indexes have such a row: one bit test per function.
+        self.header.format == "elf"
+            && (0..self.len())
+                .map(|ordinal| self.function(ordinal))
+                .filter(|function| function.has_evidence(evidence::RANGE_START))
+                .any(|function| {
+                    path.parent()
+                        .and_then(|directory| {
+                            crate::elf_relr::of_stored_input(
+                                directory,
+                                crate::discovery::elf_header::earlier_start,
+                            )
+                        })
+                        .flatten()
+                        == Some(function.address)
+                })
+    }
+
+    /// Ordinals of the names that start with `prefix`, by binary search.
+    pub(crate) fn names_with_prefix(&self, prefix: &str) -> std::ops::Range<usize> {
+        let lower = self.name_partition(|name| name < prefix);
+        let upper = self.name_partition(|name| name < prefix || name.starts_with(prefix));
+        lower..upper
+    }
+
+    /// The names that can be Itanium C++ names: `_Z..`, and on Mach-O,
+    /// which adds an underscore, `__Z..`.
+    fn itanium_candidates(&self) -> impl Iterator<Item = Name<'_>> {
+        let macho = (self.header.format == "macho").then(|| self.names_with_prefix("__Z"));
+        self.names_with_prefix("_Z")
+            .chain(macho.unwrap_or(0..0))
+            .map(|ordinal| self.name(ordinal))
+            .filter(|name| name.kind != NameKind::Import)
+    }
+
+    /// Whether the index names a symbol that can be an Itanium C++ name
+    /// (`_Z..`): two binary searches.
+    pub(crate) fn has_itanium_names(&self) -> bool {
+        !self.names_with_prefix("_Z").is_empty()
+    }
+
+    /// Whether this is a schema 1 index of an image with C++ names: their
+    /// details are name-only decodings, and most have none. Two binary
+    /// searches for the index of any other image. A Rust image, whose
+    /// legacy paths are spelled alike and keep their decoding, is not
+    /// built again.
+    ///
+    /// The decision is exact: every name that can be a C++ name is looked
+    /// at until one is (a mixed Rust and C++ image may sort thousands of
+    /// Rust paths before its first C++ name). No name is decoded in full
+    /// for it. A legacy Rust path ends in `17h` and sixteen hexadecimal
+    /// digits, so a name without `17h` is C++ at once and only the others
+    /// are read by the name-only decoder, which says which of the two a
+    /// name is.
+    fn holds_name_only_details(&self) -> bool {
+        if self.header.schema_version != NAME_ONLY_DETAIL_SCHEMA_VERSION {
+            return false;
+        }
+        #[cfg(test)]
+        NAME_SCANS.with(|scans| scans.set(scans.get() + 1));
+        self.itanium_candidates().any(|name| {
+            let mangled = name
+                .name
+                .strip_prefix("__Z")
+                .map_or(name.name, |_| &name.name[1..]);
+            !mangled.contains("17h")
+                || !matches!(
+                    symbols::demangle_name_only(mangled),
+                    Some((_, "rust_legacy" | "swift"))
+                )
+        })
+    }
+
+    /// [`Self::holds_name_only_details`] of the index stored at `path`,
+    /// read from every candidate name once for an index.
+    ///
+    /// A schema 1 index that holds none (a Rust image's) is kept and read
+    /// by every later process, so the answer is kept beside it: a marker
+    /// file that names the index by its content ID. The index itself is
+    /// left as 0.2.3 wrote it. Had it been stored again under schema 2,
+    /// which 0.2.3 does not read, a store both versions use would have its
+    /// index built again by each in turn. A marker that is missing, names
+    /// another index or cannot be written costs the scan and nothing else.
+    fn stored_with_name_only_details(&self, root: &Path, path: &Path) -> bool {
+        if self.header.schema_version != NAME_ONLY_DETAIL_SCHEMA_VERSION
+            || self.itanium_candidates().next().is_none()
+        {
+            return false;
+        }
+        let marker = path.with_file_name(NO_CXX_NAMES_FILE_NAME);
+        let read = nav_file::read_with_admission(&marker, NO_CXX_NAMES_MAGIC, 4096, |opened| {
+            crate::store::trust::admit_local_cached_file(root, &marker, opened)
+        });
+        if let Ok(ReadOutcome::Loaded(known)) = read
+            && known.section(0) == self.loaded.id.as_bytes()
+        {
+            return false;
+        }
+        let holds = self.holds_name_only_details();
+        if !holds {
+            let _ = nav_file::write(&marker, NO_CXX_NAMES_MAGIC, &[self.loaded.id.as_bytes()]);
+        }
+        holds
     }
 
     pub fn len(&self) -> usize {
@@ -806,10 +996,17 @@ impl FunctionIndex {
                     return prefixed.collect();
                 }
             }
+            // A name answers to its detail and to the text schema 1 stored
+            // for it ([`Self::earlier_detail_is`]), which only a name with
+            // a detail has.
             return (0..self.name_count)
                 .filter(|&ordinal| {
                     let name = self.name(ordinal);
-                    name.kind != NameKind::Import && name.detail == Some(query.text.as_str())
+                    name.kind != NameKind::Import
+                        && name.detail.is_some_and(|detail| {
+                            detail == query.text
+                                || self.earlier_detail_is(&name, &query.text, false)
+                        })
                 })
                 .collect();
         }
@@ -827,9 +1024,55 @@ impl FunctionIndex {
         (0..self.name_count)
             .filter(|&ordinal| {
                 let name = self.name(ordinal);
-                hit(name.name) || (name.kind != NameKind::Import && name.detail.is_some_and(&hit))
+                hit(name.name)
+                    || (name.kind != NameKind::Import
+                        && name.detail.is_some_and(|detail| {
+                            hit(detail)
+                                || (!query.contains
+                                    && self.earlier_detail_is(&name, &needle, query.ignore_case))
+                        }))
             })
             .collect()
+    }
+
+    /// Whether the detail schema 1 stored for a C++ name is `text` (in
+    /// lower case when `ignore_case`): the name-only decoding, which
+    /// leaves a clone suffix out (`foo::bar` for `_ZN3foo3barEv.cold`,
+    /// whose detail is now `foo::bar [clone .cold]`) and does not read the
+    /// unnamed namespace (`_GLOBAL__N_1::foo`).
+    ///
+    /// A query for the whole name answers to it as it did before schema 2,
+    /// so `foo::bar` still finds the function and its `.cold` part
+    /// together. Only a name with a detail had one then: the bare name a
+    /// PLT stub also answers to has none, and is found by its spelling.
+    /// Every part of a name-only decoding is a piece of the mangled name,
+    /// so only a name that holds the text's last part is decoded.
+    fn earlier_detail_is(&self, name: &Name<'_>, text: &str, ignore_case: bool) -> bool {
+        let macho = self.header.format == "macho";
+        // The earlier text of any other name is its detail still, which
+        // the caller has compared: only a clone suffix (`.cold`) and the
+        // unnamed namespace (`_GLOBAL__N_1`) are read differently now.
+        if name.detail.is_none()
+            || !(name.name.starts_with("_Z") || (macho && name.name.starts_with("__Z")))
+            || !(name.name.contains('.') || name.name.contains("_GLOBAL_"))
+        {
+            return false;
+        }
+        let last = text.rsplit("::").next().unwrap_or(text);
+        let last = last.strip_prefix('~').unwrap_or(last);
+        let holds = if ignore_case {
+            name.name.to_lowercase().contains(last)
+        } else {
+            name.name.contains(last)
+        };
+        holds
+            && name_only_detail(name.name, macho).is_some_and(|earlier| {
+                if ignore_case {
+                    earlier.to_lowercase() == text
+                } else {
+                    earlier == text
+                }
+            })
     }
 
     /// Every name attached to one function. One pass over the name table.
@@ -872,12 +1115,30 @@ fn profile_for_format(format: &str) -> &'static str {
     }
 }
 
-fn is_pe_i386(format: &str, architecture: &str) -> bool {
+pub(crate) fn is_pe_i386(format: &str, architecture: &str) -> bool {
     format == "pe" && architecture == "i386"
+}
+
+/// The index profile of an ELF image whose import stubs are named from 0.2.5
+/// on only (`analysis::has_later_elf_calls`): v24 or v25. Those of an RV64
+/// image had their names before.
+fn later_elf_profile(format: &str, architecture: &str) -> Option<&'static str> {
+    if !crate::analysis::has_later_elf_calls(format, architecture) {
+        return None;
+    }
+    match architecture {
+        "i386" => Some(I386_ELF_FUNCTION_INDEX_PROFILE),
+        crate::riscv::RV64_ARCHITECTURE => None,
+        _ => Some(POWER_ELF_FUNCTION_INDEX_PROFILE),
+    }
 }
 
 fn is_arm64_macho(format: &str, architecture: &str) -> bool {
     format == "macho" && architecture == "aarch64"
+}
+
+fn is_macho64(header: &FunctionIndexHeader) -> bool {
+    header.format == "macho" && matches!(header.architecture.as_str(), "aarch64" | "x86_64")
 }
 
 /// The bare symbol of an ELF PLT stub's `<symbol>@plt` name: a function
@@ -889,29 +1150,55 @@ fn is_arm64_macho(format: &str, architecture: &str) -> bool {
 /// The index profile of an ELF image whose PLT stubs answer to their bare
 /// symbol: v19 for a linked ARM32 ELF, which also keeps v18's rules (its
 /// declared Thumb-only core is mode evidence, and a branch that leaves its
-/// function starts one), and v16 for every other architecture.
+/// function starts one), v24 or v25 for one of [`later_elf_profile`], and v16
+/// for every other architecture.
 fn plt_alias_profile(architecture: &str) -> &'static str {
-    if architecture == "arm" {
-        ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
-    } else {
-        ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    match architecture {
+        "arm" => ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+        _ => later_elf_profile("elf", architecture).unwrap_or(ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE),
     }
 }
 
 /// Whether an index of this profile was built with the bare-symbol names of
-/// its PLT stubs: v16 and v19. ARM32's v18 was not, so an ARM32 index under
-/// v18 whose stubs are named `<symbol>@plt` is built again, under v19. (A
-/// v17 index is built again whatever its stubs: `superseded_arm32_profile`.)
+/// its PLT stubs: v16, v23, v24, v25 and v27. ARM32's v22 was not, so an ARM32
+/// index under v22 whose stubs are named `<symbol>@plt` is built again, under
+/// v23. (An older one is built again whatever its stubs:
+/// `superseded_arm32_profile`.)
 fn is_plt_alias_profile(profile: &str) -> bool {
-    profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
-        || profile == ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    matches!(
+        profile,
+        ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | I386_ELF_FUNCTION_INDEX_PROFILE
+            | POWER_ELF_FUNCTION_INDEX_PROFILE
+            | FRAME_STARTS_FUNCTION_INDEX_PROFILE
+    )
+}
+
+/// An index of an ELF image of [`later_elf_profile`] built before its import
+/// stubs were named: v6 or v16.
+fn superseded_later_elf_index(header: &FunctionIndexHeader) -> bool {
+    later_elf_profile(&header.format, &header.architecture)
+        .is_some_and(|profile| header.profile != profile)
+}
+
+/// Whether an index of a MIPS or SPARC ELF image was built before v27.
+fn lacks_frame_starts(header: &FunctionIndexHeader) -> bool {
+    header.profile != FRAME_STARTS_FUNCTION_INDEX_PROFILE
+        && crate::discovery::searches_frame_starts(&header.format, &header.architecture)
 }
 
 /// The ARM32 ELF profiles an index is built again from: v15 and v17, which
-/// predate the branch starts of v18 and v19.
+/// predate the branch starts of v18 and v19, and those two, which predate
+/// the import stub names of v22 and v23.
 fn superseded_arm32_profile(profile: &str) -> bool {
-    profile == ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
-        || profile == ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    matches!(
+        profile,
+        ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    )
 }
 
 fn plt_stub_symbol(name: &str, kind: NameKind, thunk: bool) -> Option<&str> {
@@ -941,43 +1228,54 @@ fn open(
     let header: FunctionIndexHeader =
         serde_json::from_slice(loaded.section(0)).context("function index header")?;
     ensure!(
-        matches!(header.schema_version, 1 | FUNCTION_INDEX_SCHEMA_VERSION)
-            && ((header.profile == profile_for_format(&header.format)
-                && !is_pe_i386(&header.format, &header.architecture))
-                || (is_pe_i386(&header.format, &header.architecture)
-                    && header.profile == PE_I386_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == "x86_64"
-                    && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && crate::cell_decode::CellIsa::for_architecture(&header.architecture)
-                        .is_some()
-                    && header.profile == CELL_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == crate::mips::R5900_ARCHITECTURE
-                    && header.profile == R5900_ABI2_FUNCTION_INDEX_PROFILE)
-                || (is_arm64_macho(&header.format, &header.architecture)
-                    && header.profile == MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == "aarch64"
-                    && header.profile == AARCH64_ELF_FUNCTION_INDEX_PROFILE)
-                || (header.format == "pe"
-                    && header.architecture == "x86_64"
-                    && header.profile == LARGE_PE_X64_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == "arm"
-                    && header.profile == ARM32_ELF_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture != "arm"
-                    && header.profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == "arm"
-                    && header.profile == ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
-                || (header.format == "elf"
-                    && header.architecture == "arm"
-                    && superseded_arm32_profile(&header.profile))
-                || (header.format == "elf"
-                    && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)),
+        matches!(
+            header.schema_version,
+            NAME_ONLY_DETAIL_SCHEMA_VERSION | FUNCTION_INDEX_SCHEMA_VERSION
+        ) && ((header.profile == profile_for_format(&header.format)
+            && !is_pe_i386(&header.format, &header.architecture))
+            || (is_pe_i386(&header.format, &header.architecture)
+                && matches!(
+                    header.profile.as_str(),
+                    PE_I386_FUNCTION_INDEX_PROFILE | PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE
+                ))
+            || (header.format == "elf"
+                && header.architecture == "x86_64"
+                && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && crate::cell_decode::CellIsa::for_architecture(&header.architecture).is_some()
+                && header.profile == CELL_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.architecture == crate::mips::R5900_ARCHITECTURE
+                && header.profile == R5900_ABI2_FUNCTION_INDEX_PROFILE)
+            || (is_arm64_macho(&header.format, &header.architecture)
+                && header.profile == MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE)
+            || (is_macho64(&header) && header.profile == KERNEL_FUNCTION_INDEX_PROFILE)
+            || (is_arm64_macho(&header.format, &header.architecture)
+                && header.profile == SPLIT_KERNEL_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.architecture == "aarch64"
+                && header.profile == AARCH64_ELF_FUNCTION_INDEX_PROFILE)
+            || (header.format == "pe"
+                && header.architecture == "x86_64"
+                && header.profile == LARGE_PE_X64_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.architecture == "arm"
+                && header.profile == ARM32_ELF_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.architecture != "arm"
+                && header.profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
+            || later_elf_profile(&header.format, &header.architecture)
+                .is_some_and(|profile| header.profile == profile)
+            || (header.format == "elf"
+                && header.architecture == "arm"
+                && header.profile == ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.architecture == "arm"
+                && superseded_arm32_profile(&header.profile))
+            || (crate::discovery::searches_frame_starts(&header.format, &header.architecture)
+                && header.profile == FRAME_STARTS_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
+                && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)),
         "function index has another schema or profile"
     );
     ensure!(
@@ -1026,10 +1324,12 @@ fn open(
     let mut index = FunctionIndex {
         function_count: header.function_count,
         name_count: header.name_count,
+        unchecked_backing: false,
         header,
         loaded,
         aarch64_elf_names: Vec::new(),
         legacy_extent_coverage: OnceLock::new(),
+        spelling_words: OnceLock::new(),
     };
     index.resolve_aarch64_elf_names(read_symbols);
     Ok(index)
@@ -1075,21 +1375,227 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             image.function_symbols(MAX_SYMBOL_ROWS).ok()
         }) {
             Ok(index) if obsolete_native_index(&path, &index.header) => Stored::Absent,
+            // Built from an ARM32 relocatable object as it is stored,
+            // before such objects were laid out.
+            Ok(index) if unlaid_arm32_object_index(&path, &index.header) => Stored::Absent,
+            // Likewise from a PlayStation Vita module as it is stored.
+            Ok(index) if unlaid_vita_index(&path, &index.header) => Stored::Absent,
             // Built by a build of PR #35 that named the alias profile v15.
             Ok(index) if index.header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE => {
                 Stored::Absent
             }
             // An ARM32 index built before direct branches that leave their
-            // function started one (v15, v17).
+            // function started one (v15, v17), or before import stubs were
+            // named (v18, v19).
             Ok(index) if superseded_arm32_profile(&index.header.profile) => Stored::Absent,
+            Ok(index) if superseded_later_elf_index(&index.header) => Stored::Absent,
+            // Built when the code behind `call $+5` was taken for a function.
+            Ok(index)
+                if !index.header.own_address_reads
+                    && crate::analysis::knows_own_address_reads(
+                        &index.header.format,
+                        &index.header.architecture,
+                    ) =>
+            {
+                Stored::Absent
+            }
+            // Built before functions of MIPS and SPARC programs were found by
+            // the instructions that open them (v6, v16).
+            Ok(index) if lacks_frame_starts(&index.header) => Stored::Absent,
+            // Built when the file header of an ELF image could be a function.
+            Ok(index) if index.lists_elf_header(&path) => Stored::Absent,
+            // A PE i386 index built before hot-patchable functions started
+            // at their first instruction (v13).
+            Ok(index) if index.header.profile == PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE => {
+                Stored::Absent
+            }
             // Built before ELF PLT stubs answered to their bare symbol (v15).
             Ok(index) if index.lacks_plt_stub_aliases() => Stored::Absent,
+            // Built when the detail of a C++ name was its name-only
+            // decoding (schema 1).
+            Ok(index) if index.stored_with_name_only_details(root, &path) => Stored::Absent,
+            Ok(index) if lacks_large_pe_imports(root, binary_id, &index.header) => Stored::Absent,
             // Built before the user's function definitions last changed.
             Ok(index) if !definitions_current(root, binary_id, &index.header)? => Stored::Absent,
-            Ok(index) => Stored::Ready(index),
+            Ok(mut index) => {
+                if index.header.format == "elf"
+                    && index.header.elf_aps2 != Some(crate::elf_aps2::VERSION)
+                {
+                    let declares = path
+                        .parent()
+                        .and_then(crate::elf_relr::stored_input_has_older_packing);
+                    match declares {
+                        Some(true) => return Ok(Stored::Absent),
+                        Some(false) => {}
+                        // The index can answer now, and says what it may
+                        // lack; it must be checked when the input is back.
+                        None => {
+                            index.unchecked_backing = true;
+                            index.header.warnings.push(NO_INPUT_WARNING.to_owned());
+                        }
+                    }
+                }
+                if index.header.profile == KERNEL_FUNCTION_INDEX_PROFILE {
+                    // v20 did not distinguish split kernels. A detached
+                    // index can answer now but must be checked on restore.
+                    if index.header.architecture == "aarch64" {
+                        match open_snapshot(root, binary_id)
+                            .and_then(|input| prelinked::split_index_input(&input))
+                        {
+                            Ok(true) => return Ok(Stored::Absent),
+                            Ok(false) => {}
+                            Err(_) => index.unchecked_backing = true,
+                        }
+                    }
+                } else if is_macho64(&index.header)
+                    && index.header.profile != SPLIT_KERNEL_FUNCTION_INDEX_PROFILE
+                {
+                    let before_selector_tails = index.header.architecture == "aarch64"
+                        && index.header.profile == FUNCTION_INDEX_PROFILE;
+                    match obsolete_macho_index(
+                        binary_id,
+                        before_selector_tails,
+                        || open_snapshot(root, binary_id),
+                        kernel_image,
+                    ) {
+                        Some(true) => return Ok(Stored::Absent),
+                        Some(false) => {}
+                        None => index.unchecked_backing = true,
+                    }
+                }
+                Stored::Ready(index)
+            }
             Err(error) => Stored::Damaged(format!("{error:#}")),
         },
     })
+}
+
+fn kernel_image(path: &Path) -> Result<bool> {
+    let source = crate::kernelcache::Source::open(path)?;
+    match crate::kernelcache::parse_macho(&source, 0) {
+        Ok(header) => Ok(header.is_kernel_image()),
+        // An unrelated malformed command can defeat the names probe
+        // while the split marker and instruction sections remain usable.
+        // Such a kernel could have a v11 index instead of v20.
+        Err(_) if prelinked::split_index_input(path)? => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The CLI already verified this ID when checking it for a universal
+/// Mach-O. Remember the backing now so loading a v11 index (or v6 on
+/// x86-64) does not have to verify the same snapshot a second time.
+pub(crate) fn remember_verified_macho(binary_id: &str, input: PathBuf) {
+    let _ = obsolete_macho_index(binary_id, false, || Ok(input), kernel_image);
+}
+
+/// v6 and v11 do not record which Mach-O backing supplied the names.
+/// Remember ordinary images by verified input digest so a long-lived
+/// client pays for this check once. The value says whether v11 supersedes
+/// v6 (thin arm64 or a slice, never a dyld image).
+/// A missing input or a failed probe leaves the backing unknown.
+fn obsolete_macho_index(
+    binary_id: &str,
+    before_selector_tails: bool,
+    verified_input: impl FnOnce() -> Result<PathBuf>,
+    is_kernel: impl FnOnce(&Path) -> Result<bool>,
+) -> Option<bool> {
+    const MAX_KNOWN: usize = 512;
+    static ORDINARY: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
+    if let Ok(known) = ORDINARY.lock()
+        && let Some(selector_tails) = known.as_ref().and_then(|known| known.get(binary_id))
+    {
+        return Some(before_selector_tails && *selector_tails);
+    }
+    // A repaired store may hold the verified input under a different
+    // name from input.bin. Detached indexes remain readable, but do not
+    // remember that answer: the snapshot may be restored later.
+    let input = verified_input().ok()?;
+    let mut prefix = [0; 32];
+    File::open(&input).ok()?.read_exact(&mut prefix).ok()?;
+    let selector_tails =
+        crate::image::is_thin_arm64_macho(&prefix) || crate::macho_slice_view::has_magic(&prefix);
+    // A fileset descriptor identifies the backing without opening the
+    // parent. Only a thin executable or collection needs the bounded
+    // load-command check used when building the index.
+    use crate::kernelcache::{MH_EXECUTE, MH_FILESET, MH_MAGIC_64};
+    if crate::fileset_view::has_magic(&prefix)
+        || (before_selector_tails && selector_tails)
+        || (u32_at(&prefix, 0) == MH_MAGIC_64
+            && matches!(u32_at(&prefix, 12), MH_EXECUTE | MH_FILESET)
+            && is_kernel(&input).ok()?)
+    {
+        return Some(true);
+    }
+    if let Ok(mut known) = ORDINARY.lock() {
+        let known = known.get_or_insert_with(HashMap::new);
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(binary_id.to_owned(), selector_tails);
+    }
+    Some(false)
+}
+
+/// Whether this is the index of a little-endian ELF32 ARM relocatable
+/// object built before zword laid such objects out (`elf_rel`): the object
+/// was read as it is stored, discovery was unsupported and no function was
+/// indexed. An index built from the laid-out image carries the layout's
+/// warning, so it is not built again.
+fn unlaid_arm32_object_index(path: &Path, header: &FunctionIndexHeader) -> bool {
+    if header.format != "elf"
+        || header.architecture != "arm"
+        || header.function_count != 0
+        || header.discovery_status != DiscoveryStatus::Unsupported
+        || header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("laid out by zword"))
+    {
+        return false;
+    }
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let mut head = [0; 20];
+    File::open(directory.join("input.bin"))
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && crate::elf_rel::relocatable_architecture(&head) == Some("arm")
+}
+
+/// Built when an image with larger import tables than releases up to 0.2.4
+/// read had no import names (`store::large_pe_imports`). An index built
+/// since never has this warning for such an image: its tables are read, in
+/// part if need be.
+pub(crate) fn lacks_large_pe_imports(
+    root: &Path,
+    binary_id: &str,
+    header: &FunctionIndexHeader,
+) -> bool {
+    header.format == "pe"
+        && header
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("PE imports were not read: "))
+        && crate::store::large_pe_imports(root, binary_id)
+}
+
+/// As [`unlaid_arm32_object_index`], for an SCE ELF. Its own symbols can be
+/// in such an index.
+fn unlaid_vita_index(path: &Path, header: &FunctionIndexHeader) -> bool {
+    header.format == "elf"
+        && header.architecture == "arm"
+        && !header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("laid out by zword"))
+        && path.parent().is_some_and(|directory| {
+            matches!(
+                crate::vita::probe_file(&directory.join("input.bin")),
+                Ok(Some(_))
+            )
+        })
 }
 
 fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
@@ -1100,14 +1606,6 @@ fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
         return false;
     };
     let input = directory.join("input.bin");
-    if is_arm64_macho(&header.format, &header.architecture) {
-        let mut header = [0; 8];
-        return File::open(input)
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
-            && (crate::image::is_thin_arm64_macho(&header)
-                || crate::macho_slice_view::has_magic(&header));
-    }
     if header.format == "pe" && header.architecture == "x86_64" {
         // Built before discovery read every row of a large directory.
         return File::open(&input).is_ok_and(|mut file| {
@@ -1142,6 +1640,9 @@ fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
             crate::cell_decode::CellIsa::for_elf_file(&directory.join("input.bin")).is_some()
                 || (header.architecture == "machine_21" && is_power_elf_file(&input))
         }
+        // An index built from a Wii U RPX/RPL as it is stored, before it
+        // was laid out.
+        crate::power::PPC32_ARCHITECTURE => crate::wiiu_rpx::is_rpx_file(&input),
         // An index built before PowerPC images were decoded.
         "machine_20" => is_power_elf_file(&input),
         // An index built before SPARC images were decoded.
@@ -1269,6 +1770,9 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,
             CandidateEvidence::LiteralBranch { .. } => bits |= evidence::LITERAL_BRANCH,
             CandidateEvidence::Arm32LiteralPool { .. } => bits |= evidence::ARM32_LITERAL_POOL,
+            // Sweep-only speculative evidence. This is not a reached call.
+            CandidateEvidence::Arm32ThumbCalls { .. }
+            | CandidateEvidence::Arm32SpeculativeCall { .. } => bits |= evidence::PROLOGUE_PATTERN,
             CandidateEvidence::NeFarCall { .. } => bits |= evidence::NE_FAR_CALL,
             CandidateEvidence::NeCallback { .. } => bits |= evidence::NE_CALLBACK,
             CandidateEvidence::MachoObjcTailStub { .. } => {
@@ -1285,13 +1789,38 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
 
 /// Demangle a symbol name. Mach-O prefixes every C and C++ symbol with one
 /// underscore, so `__ZN..` there is the Itanium name `_ZN..`.
-fn demangled(name: &str, macho: bool) -> Option<String> {
-    symbols::demangle(name)
+///
+/// `work` bounds the full decoding of the Itanium names of one index: a
+/// name it does not cover keeps the name-only decoding
+/// (`symbols::NameWork::limited`).
+fn demangled(name: &str, macho: bool, work: &mut symbols::NameWork) -> Option<String> {
+    symbols::demangle_within(name, work)
         .or_else(|| {
             macho
                 .then(|| name.strip_prefix('_'))
                 .flatten()
-                .and_then(symbols::demangle)
+                .and_then(|name| symbols::demangle_within(name, work))
+        })
+        .map(|(text, _)| text)
+}
+
+/// The warning of an index whose build reached its bound on decoding
+/// work (`symbols::NameWork::for_index`). An index can be complete in its
+/// functions and still carry it: answers show it beside the index
+/// (`onecall`'s `index.name_details`).
+pub const NAME_DETAILS_BOUNDED: &str = "Itanium C++ names were decoded in full only until the \
+     index reached its bound on decoding work: the other names keep the name-only decoding as \
+     their detail, or none";
+
+/// The detail schema 1 gave a name ([`demangled`] with the name-only
+/// decoder).
+fn name_only_detail(name: &str, macho: bool) -> Option<String> {
+    symbols::demangle_name_only(name)
+        .or_else(|| {
+            macho
+                .then(|| name.strip_prefix('_'))
+                .flatten()
+                .and_then(symbols::demangle_name_only)
         })
         .map(|(text, _)| text)
 }
@@ -1374,7 +1903,7 @@ pub(crate) fn pointer_data_ranges(root: &Path, snapshot: &Path, image: &Image) -
                         .map(|end| (section.address, end))
                 }));
             }
-            nav_format::Details::Elf(_) => {}
+            nav_format::Details::Elf(_) | nav_format::Details::Gba => {}
             nav_format::Details::Pe | nav_format::Details::Mach(_) => {
                 ranges.extend(layout.sections.iter().filter_map(|section| {
                     let start = section.address?;
@@ -1418,6 +1947,10 @@ impl<'a> CodeWindow<'a> {
             start: 0,
             bytes: Vec::new(),
         }
+    }
+
+    pub fn image(&self) -> &'a Image {
+        self.image
     }
 
     /// Up to `want` bytes at `address`. Shorter at the end of a mapping.
@@ -1482,7 +2015,7 @@ fn helper_signatures(
     }
 }
 
-/// The import slot an x86 or AArch64 thunk at `bytes` jumps through.
+/// The import slot an x86, ARM or RISC-V thunk at `bytes` jumps through.
 fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
     match isa {
         InstructionSet::X86 | InstructionSet::X86_32 => {
@@ -1565,14 +2098,11 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
         // A RISC-V PLT entry: `auipc t3, hi`, `ld t3, lo(t3)`,
         // `jalr t1, t3` (any link and base register accepted as long as the
         // three agree).
-        InstructionSet::Riscv(crate::riscv::Xlen::Rv64) => {
-            crate::riscv::plt_entry_slot(address, bytes)
-        }
-        InstructionSet::Arm32(_)
-        | InstructionSet::MipsI
+        InstructionSet::Riscv(xlen) => crate::riscv::plt_entry_slot(xlen, address, bytes),
+        InstructionSet::Arm32(_) => crate::arm32_plt::stub_slot(address, bytes),
+        InstructionSet::MipsI
         | InstructionSet::R5900
         | InstructionSet::Cell(_)
-        | InstructionSet::Riscv(_)
         | InstructionSet::Power(_)
         | InstructionSet::Sparc(_)
         | InstructionSet::Avr
@@ -1702,37 +2232,8 @@ pub fn build(
     snapshot: &Path,
     image: &Image,
 ) -> Result<FunctionIndex> {
-    let (discovery, user_definitions) = discover_with_definitions(root, binary_id, image)?;
-    let index = build_index(
-        root,
-        binary_id,
-        snapshot,
-        image,
-        discovery,
-        user_definitions,
-    )?;
+    let index = build_transient(root, binary_id, snapshot, image)?;
     publish(root, binary_id, index)
-}
-
-/// Discovery with the binary's current function definitions as seeds, and
-/// their digest.
-fn discover_with_definitions(
-    root: &Path,
-    binary_id: &str,
-    image: &Image,
-) -> Result<(Discovery, Option<String>)> {
-    let definitions = crate::function_definitions::load(root, binary_id)?;
-    if definitions.starts.is_empty() {
-        return Ok((discover(image, discovery_limits(image)), None));
-    }
-    Ok((
-        crate::discovery::discover_with_user_starts(
-            image,
-            discovery_limits(image),
-            definitions.starts.clone(),
-        ),
-        definitions.digest.clone(),
-    ))
 }
 
 /// Whether an index was built with the binary's current function
@@ -1746,6 +2247,9 @@ pub fn definitions_current(
 }
 
 fn publish(root: &Path, binary_id: &str, index: FunctionIndex) -> Result<FunctionIndex> {
+    if index.unchecked_backing {
+        return Ok(index);
+    }
     let path = index_path(root, binary_id, true)?;
     nav_file::publish_loaded(&path, &index.loaded)?;
     crate::store::trust::attest_named(TRUST_KIND, &path);
@@ -1760,7 +2264,7 @@ pub(crate) fn build_from_discovery(
     image: &Image,
     discovery: Discovery,
 ) -> Result<FunctionIndex> {
-    let index = build_index(root, binary_id, snapshot, image, discovery, None)?;
+    let index = build_index(root, binary_id, snapshot, image, discovery, None, None)?;
     publish(root, binary_id, index)
 }
 
@@ -1770,14 +2274,17 @@ pub(crate) fn build_transient(
     snapshot: &Path,
     image: &Image,
 ) -> Result<FunctionIndex> {
-    let (discovery, user_definitions) = discover_with_definitions(root, binary_id, image)?;
+    let definitions = crate::function_definitions::load(root, binary_id)?;
+    let (discovery, split_ranges) =
+        discover_for_function_index(image, discovery_limits(image), definitions.starts.clone())?;
     build_index(
         root,
         binary_id,
         snapshot,
         image,
         discovery,
-        user_definitions,
+        definitions.digest.clone(),
+        split_ranges.as_deref(),
     )
 }
 
@@ -1788,11 +2295,15 @@ fn build_index(
     image: &Image,
     discovery: Discovery,
     user_definitions: Option<String>,
+    split_ranges: Option<&[crate::discovery::ExecutableRange]>,
 ) -> Result<FunctionIndex> {
     let isa = InstructionSet::for_image(image);
     let arm = matches!(isa, Some(InstructionSet::Arm32(_)));
     let macho = image.info.format == "macho";
     let mut warnings: Vec<String> = Vec::new();
+    // What decoding the C++ names of this index may cost in all.
+    let mut name_work = symbols::NameWork::for_index();
+    let mut imports_partial = false;
     let mut functions: BTreeMap<u64, PendingFunction> = BTreeMap::new();
     let mut names: Vec<PendingName> = Vec::new();
     let candidates_truncated = discovery.candidates.len() >= discovery.limits.max_candidates;
@@ -1815,7 +2326,7 @@ fn build_index(
         );
         if let Some(name) = candidate.name.as_deref().and_then(bounded_name) {
             names.push(PendingName {
-                detail: demangled(&name, macho),
+                detail: demangled(&name, macho, &mut name_work),
                 inferred_from: None,
                 name,
                 address: candidate.address,
@@ -1823,6 +2334,15 @@ fn build_index(
             });
         }
     }
+
+    // The symbol tables below name most candidates again: a row with a
+    // candidate's name and address takes that name's detail, so a C++ name
+    // is decoded once. (Looked up by address in the names pushed so far
+    // when the candidates came in address order, which costs no table.)
+    let candidate_names = names.len();
+    let candidates_ordered = names
+        .windows(2)
+        .all(|pair| pair[0].address <= pair[1].address);
 
     // Aliases, data names, and import slots from ELF and Mach-O symbol tables.
     let mut symbol_tables = "not_applicable";
@@ -1841,7 +2361,7 @@ fn build_index(
                 continue;
             }
             for name in row.names {
-                let detail = demangled(&name.name, false);
+                let detail = demangled(&name.name, false, &mut name_work);
                 names.push(PendingName {
                     name: name.name,
                     detail,
@@ -1934,8 +2454,24 @@ fn build_index(
                 } else {
                     NameKind::Data
                 };
+                let known = candidates_ordered
+                    .then(|| {
+                        let named = &names[..candidate_names];
+                        let first = named.partition_point(|known| known.address < address);
+                        named[first..]
+                            .iter()
+                            .take_while(|known| known.address == address)
+                            .find(|known| known.name == name)
+                    })
+                    .flatten();
+                // The collected rows carry the name-only decoding of the
+                // callee table; the index shows the full one.
+                let detail = match known {
+                    Some(known) => known.detail.clone(),
+                    None => demangled(&name, macho, &mut name_work),
+                };
                 names.push(PendingName {
-                    detail: row.demangled.or_else(|| demangled(&name, macho)),
+                    detail: detail.or(row.demangled),
                     inferred_from: None,
                     name,
                     address,
@@ -1984,7 +2520,8 @@ fn build_index(
                     if !image.is_executable_address(address) {
                         continue;
                     }
-                    let (name, inferred_from) = match export.name.as_deref().and_then(bounded_name) {
+                    let (name, inferred_from) = match export.name.as_deref().and_then(bounded_name)
+                    {
                         Some(name) => (name, None),
                         // An entry-table ordinal with no resident or
                         // non-resident name is still an exported entry point:
@@ -1995,7 +2532,9 @@ fn build_index(
                         ),
                     };
                     if names.iter().any(|entry| {
-                        entry.kind == NameKind::Function && entry.address == address && entry.name == name
+                        entry.kind == NameKind::Function
+                            && entry.address == address
+                            && entry.name == name
                     }) {
                         continue;
                     }
@@ -2006,9 +2545,10 @@ fn build_index(
                         evidence: 0,
                     });
                     function.evidence |= evidence::NE_ENTRY_TABLE;
-                    if !names.iter().any(|entry| {
-                        entry.kind == NameKind::Function && entry.address == address
-                    }) {
+                    if !names
+                        .iter()
+                        .any(|entry| entry.kind == NameKind::Function && entry.address == address)
+                    {
                         names.push(PendingName {
                             name,
                             detail: None,
@@ -2140,7 +2680,8 @@ fn build_index(
                         evidence: evidence::EXPORT,
                     });
                     names.push(PendingName {
-                        detail: symbols::demangle(&name).map(|(text, _)| text),
+                        detail: symbols::demangle_within(&name, &mut name_work)
+                            .map(|(text, _)| text),
                         inferred_from: None,
                         name,
                         address,
@@ -2164,19 +2705,26 @@ fn build_index(
         };
         match imports {
             Ok(Some(imports)) => {
-                for (slot, target) in imports {
+                if let Some(reason) = imports.incomplete() {
+                    imports_partial = true;
+                    warnings.push(format!(
+                        "{}{reason}",
+                        crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX
+                    ));
+                }
+                for (slot, target) in imports.iter() {
                     let name = match (&target.name, target.ordinal) {
                         (Some(name), _) => bounded_name(&name.text),
                         (None, Some(ordinal)) => Some(format!("ordinal#{ordinal}")),
                         (None, None) => None,
                     };
                     let Some(name) = name else { continue };
-                    import_slots.entry(*slot).or_insert(names.len());
+                    import_slots.entry(slot).or_insert(names.len());
                     names.push(PendingName {
                         name,
                         detail: bounded_name(&target.library.text),
                         inferred_from: None,
-                        address: *slot,
+                        address: slot,
                         kind: NameKind::Import,
                     });
                 }
@@ -2276,6 +2824,46 @@ fn build_index(
         }
     }
 
+    // A slot of an ARM32 ELF image, or of one of `later_elf_profile`, is an
+    // import's where the loader's own tables say so: the image may have no
+    // sections, and a slot two rows write has no name.
+    let later_elf = later_elf_profile(&image.info.format, &image.info.architecture);
+    if arm || later_elf.is_some() {
+        if let Some(reason) = image.import_stubs_unread() {
+            imports_partial = true;
+            warnings.push(format!(
+                "{}{reason}",
+                crate::image::loader_slots::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+        import_slots.clear();
+        let mut listed: HashMap<u64, usize> = HashMap::new();
+        for (ordinal, row) in names.iter().enumerate() {
+            if row.kind == NameKind::Import {
+                listed.entry(row.address).or_insert(ordinal);
+            }
+        }
+        for (&slot, symbol) in image.loader_slots() {
+            let Some(name) = bounded_name(symbol) else {
+                continue;
+            };
+            let listed = listed
+                .get(&slot)
+                .copied()
+                .filter(|&ordinal| names[ordinal].name == name);
+            import_slots.insert(slot, listed.unwrap_or(names.len()));
+            if listed.is_none() {
+                names.push(PendingName {
+                    name,
+                    detail: None,
+                    inferred_from: None,
+                    address: slot,
+                    kind: NameKind::Import,
+                });
+            }
+        }
+    }
+
     // Names inferred from the code of functions no table names: a function
     // whose body is one jump through a named import slot, and a compiler
     // runtime helper recognized by its exact leading bytes.
@@ -2296,7 +2884,16 @@ fn build_index(
                 continue;
             }
             let bytes = window.get(address, MAX_HELPER_SIGNATURE_BYTES);
-            if let Some(slot) = thunk_slot(isa, address, bytes)
+            let slot = match isa {
+                InstructionSet::X86_32 if later_elf.is_some() => {
+                    crate::i386_plt::stub_slot(bytes, image.loader_got())
+                }
+                InstructionSet::Power(_) if later_elf.is_some() => {
+                    image.power_stubs().get(&address).copied()
+                }
+                _ => thunk_slot(isa, address, bytes),
+            };
+            if let Some(slot) = slot
                 && let Some(&import) = import_slots.get(&slot)
             {
                 function.evidence |= evidence::IMPORT_THUNK;
@@ -2377,9 +2974,18 @@ fn build_index(
     // classes and vtables, kmod_info. Each name records its confidence and
     // source apart from the detail, which name queries match as demangled
     // text; inferred names never replace a symbol.
-    if let Some(backing) = image.kernelcache_backing()
-        && crate::kernelcache::is_kernel_image(backing)
-    {
+    let backing = image.kernelcache_backing();
+    let kernel = match backing {
+        Some(path)
+            if crate::kernelcache::checked_kernel_image(path)
+                .context("checking the kernelcache backing for the function index")? =>
+        {
+            Some(path)
+        }
+        _ => None,
+    };
+    let mut kernel_names_failed = false;
+    if let Some(backing) = kernel {
         let ranges: Vec<(u64, u64)> = image
             .info
             .segments
@@ -2420,7 +3026,10 @@ fn build_index(
                         });
                     }
                 }
-                Err(error) => warnings.push(format!("kernelcache names were not read: {error:#}")),
+                Err(error) => {
+                    kernel_names_failed = true;
+                    warnings.insert(0, format!("kernelcache names were not read: {error:#}"));
+                }
             }
         }
     }
@@ -2431,14 +3040,38 @@ fn build_index(
     // section, when the image has section headers, is the tighter bound.
     let ranges = executable_ranges(image);
     let extent_coverage_unsupported = image.extent_coverage_backing_issue().map(str::to_owned);
-    let sections = executable_sections(root, snapshot);
+    let sections = if split_ranges.is_none() {
+        executable_sections(root, snapshot)
+    } else {
+        Vec::new()
+    };
     let range_end = |address: u64| {
+        if let Some(code) = split_ranges {
+            return code
+                .get(code.partition_point(|r| r.end <= address))
+                .filter(|r| r.start <= address)
+                .map(|r| r.end);
+        }
         sections
             .iter()
             .chain(ranges.iter())
             .find(|(start, end)| address >= *start && address < *end)
             .map(|(_, end)| *end)
     };
+    // The supplementary name readers see the entire executable mapping,
+    // including the padding between split members. Preserve their names
+    // without assigning functions there.
+    let mut invalid_split_starts = 0;
+    if split_ranges.is_some() {
+        let previous = functions.len();
+        functions.retain(|&address, _| {
+            address.is_multiple_of(4) && range_end(address).is_some_and(|end| end - address >= 4)
+        });
+        invalid_split_starts = previous - functions.len();
+        if invalid_split_starts != 0 {
+            warnings.insert(0, format!("split kernelcache omitted {invalid_split_starts} starts outside aligned instruction boundaries"));
+        }
+    }
     let starts: Vec<u64> = functions.keys().copied().collect();
     let ordinals: HashMap<u64, u32> = starts
         .iter()
@@ -2480,6 +3113,18 @@ fn build_index(
     let plt_aliased = !plt_aliases.is_empty();
     names.extend(plt_aliases);
 
+    // ARM mapping symbols (`$a`, `$t`, `$d`, `$x`, with a suffix or not) say how
+    // bytes are read; they are not names. In the layout of a relocatable
+    // object they are left out, so the function symbol at an address is its
+    // name (`$a` is shorter than any). A linked image keeps them as its
+    // index profile lists them.
+    if image.info.format == "elf" && image.info.architecture == "arm" && image.is_laid_out_object()
+    {
+        names.retain(|name| {
+            !crate::elf_rel::is_arm_mapping_name(&name.name)
+                && !aarch64_elf_mapping_name(&name.name)
+        });
+    }
     names.sort_by(|a, b| {
         (a.name.as_str(), a.address, a.kind as u8).cmp(&(b.name.as_str(), b.address, b.kind as u8))
     });
@@ -2604,11 +3249,18 @@ fn build_index(
         name_bytes.extend_from_slice(&function.to_le_bytes());
     }
 
+    if name_work.limited() {
+        // First, so the bound on warnings keeps it.
+        warnings.insert(0, NAME_DETAILS_BOUNDED.to_owned());
+    }
     warnings.extend(discovery.warnings.iter().take(8).cloned());
     warnings.truncate(MAX_WARNINGS);
     let status = if discovery.status == DiscoveryStatus::Unsupported {
         IndexStatus::Unsupported
     } else if discovery.status == DiscoveryStatus::Complete
+        && !kernel_names_failed
+        && !imports_partial
+        && invalid_split_starts == 0
         && !candidates_truncated
         && matches!(symbol_tables, "read" | "not_applicable")
     {
@@ -2618,12 +3270,19 @@ fn build_index(
     };
     let header = FunctionIndexHeader {
         schema_version: FUNCTION_INDEX_SCHEMA_VERSION,
-        profile: if plt_aliased {
+        profile: if crate::discovery::searches_frame_starts(
+            &image.info.format,
+            &image.info.architecture,
+        ) {
+            FRAME_STARTS_FUNCTION_INDEX_PROFILE
+        } else if plt_aliased {
             plt_alias_profile(&image.info.architecture)
         } else if image.info.format == "elf" && image.info.architecture == "aarch64" {
             AARCH64_ELF_FUNCTION_INDEX_PROFILE
         } else if image.info.format == "elf" && image.info.architecture == "arm" {
             ARM32_ELF_FUNCTION_INDEX_PROFILE
+        } else if let Some(profile) = later_elf {
+            profile
         } else if is_pe_i386(&image.info.format, &image.info.architecture) {
             PE_I386_FUNCTION_INDEX_PROFILE
         } else if image.pe_x64_large_exception_directory() {
@@ -2642,6 +3301,13 @@ fn build_index(
             && crate::discovery::is_orbis_elf_file(snapshot)
         {
             ORBIS_FUNCTION_INDEX_PROFILE
+        } else if split_ranges.is_some() {
+            SPLIT_KERNEL_FUNCTION_INDEX_PROFILE
+        } else if kernel.is_some() || (backing.is_some() && image.fileset_header_range().is_some())
+        {
+            // Every selected fileset member, even if the collection's
+            // command table could not be read by the symbol analyzer.
+            KERNEL_FUNCTION_INDEX_PROFILE
         } else if is_arm64_macho(&image.info.format, &image.info.architecture)
             && image.fileset_header_range().is_none()
         {
@@ -2664,6 +3330,12 @@ fn build_index(
         decoded_instructions: discovery.decoded_instructions,
         unexplored_bytes,
         user_definitions,
+        elf_aps2: (image.info.format == "elf" && crate::elf_relr::file_has_older_packing(snapshot))
+            .then_some(crate::elf_aps2::VERSION),
+        own_address_reads: crate::analysis::knows_own_address_reads(
+            &image.info.format,
+            &image.info.architecture,
+        ),
         discovery_scope: discovery.scope,
         extent_coverage: extent_coverage_unsupported
             .is_none()
@@ -2679,10 +3351,24 @@ fn build_index(
         &[&header_bytes, &function_bytes, &name_bytes, &blob],
         MAX_INDEX_BYTES,
     )?;
-    open(loaded, binary_id, || {
+    let mut index = open(loaded, binary_id, || {
         image.function_symbols(MAX_SYMBOL_ROWS).ok()
-    })
+    })?;
+    index.unchecked_backing = kernel_names_failed;
+    Ok(index)
 }
+
+#[cfg(test)]
+#[path = "../tests/kernel_fixture.rs"]
+mod kernel_fixture;
+
+#[cfg(test)]
+#[path = "../tests/common/i386_elf.rs"]
+pub(crate) mod i386_elf;
+
+#[cfg(test)]
+#[path = "../tests/common/cpu_clock.rs"]
+mod cpu_clock;
 
 #[cfg(test)]
 mod tests {
@@ -2697,13 +3383,456 @@ mod tests {
         let scratch = fixtures::Scratch::new(name);
         let root = scratch.0.clone();
         let binary_id = import_fixture(&root, bytes);
-        let snapshot = open_snapshot(&root, &binary_id).unwrap();
-        let image = ImageSource::resolve_in_store(&root, &snapshot)
+        let index = build_stored(&root, &binary_id);
+        (scratch, binary_id, index)
+    }
+
+    fn build_stored(root: &Path, binary_id: &str) -> FunctionIndex {
+        let snapshot = open_snapshot(root, binary_id).unwrap();
+        let image = ImageSource::resolve_in_store(root, &snapshot)
             .unwrap()
             .open()
             .unwrap();
-        let index = build(&root, &binary_id, &snapshot, &image).unwrap();
-        (scratch, binary_id, index)
+        build(root, binary_id, &snapshot, &image).unwrap()
+    }
+
+    // A valid, trusted older index with no names or starts. In particular
+    // the load check cannot rely on a kernel name already being present.
+    fn publish_empty(root: &Path, current: &FunctionIndex, profile: &str) {
+        let mut header = current.header.clone();
+        header.profile = profile.to_owned();
+        header.function_count = 0;
+        header.named_function_count = 0;
+        header.name_count = 0;
+        header.import_count = 0;
+        header.extent_coverage = None;
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let loaded = nav_file::pack(MAGIC, &[&bytes, &[], &[], &[]], MAX_INDEX_BYTES).unwrap();
+        let old = open(loaded, &header.binary_id, || None).unwrap();
+        publish(root, &header.binary_id, old).unwrap();
+    }
+
+    fn check_kernel_upgrade(
+        root: &Path,
+        current: &FunctionIndex,
+        old: &str,
+        bundle: &str,
+        start: u64,
+    ) {
+        assert_eq!(current.header.profile, KERNEL_FUNCTION_INDEX_PROFILE);
+        let binary_id = &current.header.binary_id;
+        publish_empty(root, current, old);
+        assert!(matches!(load(root, binary_id).unwrap(), Stored::Absent));
+        let rebuilt = build_stored(root, binary_id);
+        assert_eq!(rebuilt.index_id(), current.index_id());
+        let Stored::Ready(stored) = load(root, binary_id).unwrap() else {
+            panic!("the upgraded kernel index should be reused");
+        };
+        assert_eq!(stored.index_id(), current.index_id());
+        let entry = stored.at_entry(start).expect("kmod_info start");
+        let name = stored.function_name(&entry).expect("kmod_info name");
+        assert_eq!(name.name, format!("{bundle}::kmod_start"));
+        assert_eq!(name.inferred_from, Some("observed; kmod_info"));
+    }
+
+    fn split_with_kmod(start: u64, stop: u64) -> Vec<u8> {
+        let mut bytes = prelinked::tests::fixture();
+        let at = 0x4000
+            + bytes[0x4000..]
+                .windows(7)
+                .position(|w| w == b"</dict>")
+                .unwrap();
+        let field = b"<key>_PrelinkKmodInfo</key><integer>0xfffffff007006800</integer>";
+        bytes[at..].rotate_right(field.len());
+        bytes[at..at + field.len()].copy_from_slice(field);
+        for (offset, address) in [(180, start), (188, stop)] {
+            let slot = 0x2800 + offset;
+            bytes[slot..slot + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn split_kernel_names_cannot_cut_an_instruction_or_start_in_padding() {
+        const START: u64 = 0xffff_fff0_0700_7040;
+        let bytes = split_with_kmod(START + 1, START + 4);
+        let (_scratch, _, index) = built("fnidx-split-kmod", &bytes);
+        assert_eq!(index.header.status, IndexStatus::Partial);
+        assert_eq!(index.at_entry(START).unwrap().end, START + 4);
+        for (name, address) in [("kmod_start", START + 1), ("kmod_stop", START + 4)] {
+            assert!(index.at_entry(address).is_none());
+            let ordinal = index
+                .names_exact(&format!("com.example.fixture::{name}"))
+                .next()
+                .unwrap();
+            assert_eq!(index.name(ordinal).address, address);
+            assert!(index.name(ordinal).function.is_none());
+        }
+    }
+
+    #[test]
+    fn split_outer_section_must_hold_the_whole_instruction() -> Result<()> {
+        const ENTRY: u64 = 0xffff_fff0_0700_5000;
+        let mut bytes = split_with_kmod(ENTRY, 0);
+        // The outer __TEXT_EXEC region maps four bytes but its instruction
+        // section only declares three. The inner section is still intact.
+        let size = 32 + 152 + 72 + 40;
+        bytes[size..size + 8].copy_from_slice(&3_u64.to_le_bytes());
+        let (scratch, id, index) = built("fnidx-split-short", &bytes);
+        assert!(index.at_entry(ENTRY).is_none());
+        assert!(index.at_entry(0xffff_fff0_0700_7040).is_some());
+        let image = Image::open(&open_snapshot(&scratch.0, &id)?)?;
+        let allowed = crate::discovery::user_start_code_ranges(&image)?;
+        assert!(!allowed.iter().any(|r| r.start <= ENTRY && ENTRY < r.end));
+        Ok(())
+    }
+
+    #[test]
+    fn split_upgrade_does_not_require_the_kernel_symbol_reader() -> Result<()> {
+        let mut bytes = prelinked::tests::fixture();
+        // This MH_EXECUTE has an unrelated LC_FILESET_ENTRY whose name
+        // points past the command. The kernel symbol reader rejects it.
+        let at = 32 + 5 * 152;
+        bytes[16..20].copy_from_slice(&6_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&(5_u32 * 152 + 32).to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&0x8000_0035_u32.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&32_u32.to_le_bytes());
+        bytes[at + 24..at + 28].copy_from_slice(&32_u32.to_le_bytes());
+        let (scratch, id, current) = built("fnidx-split-v11", &bytes);
+        let root = &scratch.0;
+        let snapshot = open_snapshot(root, &id)?;
+        assert!(!crate::kernelcache::checked_kernel_image(&snapshot)?);
+        assert_eq!(current.header.profile, SPLIT_KERNEL_FUNCTION_INDEX_PROFILE);
+        assert_eq!(current.len(), 2);
+        publish_empty(root, &current, MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(root, &id)?, Stored::Absent));
+        assert_eq!(build_stored(root, &id).index_id(), current.index_id());
+        Ok(())
+    }
+
+    #[test]
+    fn split_kernel_index_upgrades_after_reattachment_and_stays_readable_detached() -> Result<()> {
+        let (scratch, id, current) = built("fnidx-split", &prelinked::tests::fixture());
+        let root = &scratch.0;
+        assert_eq!(current.header.profile, SPLIT_KERNEL_FUNCTION_INDEX_PROFILE);
+        let input = open_snapshot(root, &id)?;
+        let detached = root.join("detached");
+        publish_empty(root, &current, MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(root, &id)?, Stored::Absent));
+        publish_empty(root, &current, KERNEL_FUNCTION_INDEX_PROFILE);
+        std::fs::rename(&input, &detached)?;
+        let Stored::Ready(old) = load(root, &id)? else {
+            panic!("a detached v20 index is still readable");
+        };
+        assert!(old.unchecked_backing);
+        let repaired = input.with_file_name("input-repaired.bin");
+        std::fs::rename(&detached, &repaired)?;
+        assert!(matches!(load(root, &id)?, Stored::Absent));
+        assert_eq!(build_stored(root, &id).index_id(), current.index_id());
+        std::fs::rename(&repaired, &detached)?;
+        let Stored::Ready(stored) = load(root, &id)? else {
+            panic!("v21 no longer needs to check the backing");
+        };
+        assert_eq!(stored.index_id(), current.index_id());
+        assert!(!stored.unchecked_backing);
+        Ok(())
+    }
+
+    #[test]
+    fn split_member_definition_is_bounded_indexed_and_pinned_in_the_sweep() -> Result<()> {
+        use crate::{
+            annotations::{Source, tools::Writer},
+            function_definitions::{self, Requested},
+            onecall::Session,
+            sweep::{prepare_sweep, read_sweep_page},
+        };
+        const START: u64 = 0xffff_fff0_0700_7040;
+        let (scratch, id, original) = built("fnidx-split-seed", &prelinked::tests::fixture());
+        let root = &scratch.0;
+        let open = || {
+            Ok((
+                open_snapshot(root, &id)?,
+                crate::lookup::open_image_in_store(root, &id)?,
+            ))
+        };
+        let edit = |addresses: &[u64], remove| {
+            let requests: Vec<_> = addresses
+                .iter()
+                .map(|address| Requested {
+                    address: format!("{address:#x}"),
+                    name: None,
+                })
+                .collect();
+            function_definitions::define(
+                &Session::new(root, &id, &open),
+                &requests,
+                remove,
+                &Writer {
+                    by: Source::User,
+                    ..Default::default()
+                },
+            )
+        };
+        let plan = || prepare_sweep(root, &id, DISCOVERY_LIMITS);
+        let before = plan()?;
+        assert_eq!(before.candidate_count, 2);
+        assert_eq!(original.len(), 2);
+        assert_eq!(original.at_entry(START).unwrap().end, START + 4);
+        let result = edit(&[START - 64, START, START + 4, START + 1], false)?;
+        assert_eq!(result["defined"], 1, "{result}");
+        assert_eq!(result["refused_count"], 3);
+        assert!(matches!(load(root, &id)?, Stored::Absent));
+        let index = build_stored(root, &id);
+        let member = index.at_entry(START).expect("verified member");
+        assert_eq!(member.confidence(), CandidateConfidence::User);
+        assert!(member.has_evidence(evidence::USER_DEFINITION));
+        assert_eq!(member.end, START + 4);
+        for padding in [START - 64, START + 4] {
+            assert!(!matches!(index.containing(padding), Containing::Inside(_)));
+        }
+        let seeded = plan()?;
+        assert!(seeded.user_definitions.is_some());
+        assert_eq!(index.header.user_definitions, seeded.user_definitions);
+        assert_ne!(before.sweep_id, seeded.sweep_id);
+        assert_eq!(edit(&[START], true)?["removed"], 1);
+        assert_eq!(build_stored(root, &id).index_id(), original.index_id());
+        assert_eq!(plan()?.sweep_id, before.sweep_id);
+        for (sweep, user) in [(before, false), (seeded, true)] {
+            let page = read_sweep_page(root, &id, &sweep.sweep_id, 0, 3)?;
+            assert_eq!(page.entries.len(), 2);
+            let candidate = &page.entries[1].candidate;
+            assert_eq!(candidate.address, START);
+            assert_eq!(candidate.confidence == CandidateConfidence::User, user);
+            assert_eq!(
+                candidate
+                    .evidence
+                    .contains(&CandidateEvidence::UserDefinition),
+                user
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thin_kernel_index_is_upgraded_even_after_a_snapshot_repair() {
+        use kernel_fixture::{OLD_BASE, OLD_KEXT_ID, OLD_PRELINK_TEXT, prelinked_kernelcache};
+
+        let (scratch, binary_id, current) = built("fnidx-prelinked", &prelinked_kernelcache());
+        let root = &scratch.0;
+        let old = MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE;
+        let start = OLD_BASE + OLD_PRELINK_TEXT + 0x1000;
+        // Even after opening a verified snapshot, the command read can
+        // fail. That must not classify this ID as an ordinary executable.
+        assert_eq!(
+            obsolete_macho_index(
+                &binary_id,
+                false,
+                || open_snapshot(root, &binary_id),
+                |_| anyhow::bail!("transient read error")
+            ),
+            None
+        );
+        check_kernel_upgrade(root, &current, old, OLD_KEXT_ID, start);
+
+        let input = open_snapshot(root, &binary_id).unwrap();
+        let detached = root.join("detached");
+        std::fs::rename(&input, &detached).unwrap();
+        publish_empty(root, &current, old);
+        assert!(matches!(load(root, &binary_id).unwrap(), Stored::Ready(_)));
+        let cache = crate::onecall::IndexCache::default();
+        let lookup = || {
+            let mut session = crate::onecall::Session::new(root, &binary_id, &|| panic!());
+            session.cache = Some(&cache);
+            session.stored_function_index().unwrap()
+        };
+        assert!(lookup().unwrap().is_empty());
+        assert!(!cache.is_warm(&binary_id, false, false));
+        // Another file under the snapshot's name, private like every store
+        // file (a macOS store refuses one that is not, before its bytes).
+        use std::io::Write as _;
+        crate::store::private_file_options()
+            .open(&input)
+            .unwrap()
+            .write_all(&fixtures::macho64())
+            .unwrap();
+        std::fs::rename(detached, input.with_file_name("input-repaired.bin")).unwrap();
+        assert!(lookup().is_none());
+        check_kernel_upgrade(root, &current, old, OLD_KEXT_ID, start);
+        assert_eq!(lookup().unwrap().index_id(), current.index_id());
+        assert!(cache.is_warm(&binary_id, false, false));
+    }
+
+    #[test]
+    fn kernel_io_failures_do_not_publish_an_incomplete_index() {
+        use kernel_fixture::{OLD_KEXT_ID, prelinked_kernelcache};
+
+        let scratch = fixtures::Scratch::new("fnidx-kernel-io");
+        let root = &scratch.0;
+        let id = import_fixture(root, &prelinked_kernelcache());
+        let input = open_snapshot(root, &id).unwrap();
+        let image = Image::open(&input).unwrap();
+        let detached = root.join("detached");
+        std::fs::rename(&input, &detached).unwrap();
+        let error = build(root, &id, &input, &image).unwrap_err();
+        assert!(
+            error.to_string().contains("kernelcache backing"),
+            "{error:#}"
+        );
+        assert!(matches!(load(root, &id).unwrap(), Stored::Absent));
+        std::fs::rename(detached, &input).unwrap();
+
+        // A failed cache write in index_names must not become the
+        // permanent result of a successful probe.
+        let blocked = root.join("kernel-analysis-v1");
+        std::fs::write(&blocked, b"blocked").unwrap();
+        let partial = build_stored(root, &id);
+        assert_eq!(partial.header.status, IndexStatus::Partial);
+        assert!(partial.header.warnings[0].contains("kernelcache names were not read"));
+        assert!(partial.unchecked_backing);
+        assert!(matches!(load(root, &id).unwrap(), Stored::Absent));
+        std::fs::remove_file(blocked).unwrap();
+        let repaired = build_stored(root, &id);
+        assert!(!repaired.unchecked_backing);
+        assert_eq!(
+            repaired
+                .names_exact(&format!("{OLD_KEXT_ID}::kmod_start"))
+                .len(),
+            1
+        );
+        assert!(matches!(load(root, &id).unwrap(), Stored::Ready(_)));
+    }
+
+    #[test]
+    fn fileset_member_index_is_upgraded_from_the_view_descriptor() {
+        use kernel_fixture::{KEXT_ID, KMOD_START, fileset_kernelcache, va};
+
+        let scratch = fixtures::Scratch::new("fnidx-fileset");
+        let root = &scratch.0;
+        let id = import_fixture(root, &fileset_kernelcache());
+        let parent = open_snapshot(root, &id).unwrap();
+        let (view, _) = crate::fileset_view::select(root, &parent, &id, 1).unwrap();
+        let current = build_stored(root, &view.binary_id);
+        check_kernel_upgrade(
+            root,
+            &current,
+            FUNCTION_INDEX_PROFILE,
+            KEXT_ID,
+            va(KMOD_START),
+        );
+    }
+
+    /// A MIPS or SPARC program without symbols lists the functions only a
+    /// register reaches, and an index built before that is built again.
+    #[test]
+    fn mips_and_sparc_indexes_have_the_functions_found_by_their_opening() {
+        use crate::discovery::frame_starts_tests::{mips, sparc64};
+
+        let programs = [
+            mips(&[0x03e0_0008, 0, 0x27bd_ffe0, 0xafbf_001c, 0x03e0_0008, 0]),
+            sparc64(&[
+                0x81c3_e008,
+                0x0100_0000,
+                0x9de3_bf50,
+                0x81c7_e008,
+                0x81e8_0000,
+            ]),
+        ];
+        for bytes in programs {
+            let (scratch, binary_id, index) = built("fnidx-frame-starts", &bytes);
+            assert_eq!(index.header.profile, FRAME_STARTS_FUNCTION_INDEX_PROFILE);
+            assert!(is_plt_alias_profile(&index.header.profile));
+            assert_eq!(index.len(), 2);
+            let found = index.at_entry(0x40_0008).unwrap();
+            assert!(found.has_evidence(evidence::PROLOGUE_PATTERN));
+            for old in [FUNCTION_INDEX_PROFILE, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE] {
+                publish_empty(&scratch.0, &index, old);
+                assert!(matches!(
+                    load(&scratch.0, &binary_id).unwrap(),
+                    Stored::Absent
+                ));
+                let again = build_stored(&scratch.0, &binary_id);
+                assert_eq!(again.index_id(), index.index_id());
+                assert!(matches!(
+                    load(&scratch.0, &binary_id).unwrap(),
+                    Stored::Ready(_)
+                ));
+            }
+        }
+        // No other image takes the profile.
+        for (format, architecture) in [("elf", "arm"), ("elf", "mips"), ("pe", "mips32le")] {
+            assert!(!crate::discovery::searches_frame_starts(
+                format,
+                architecture
+            ));
+        }
+    }
+
+    #[test]
+    fn x86_64_kernel_segments_are_checked_only_for_a_thin_image() {
+        // __KLD is a kernel marker in the load commands of a thin
+        // executable. The same bytes in a selected slice are not a
+        // kernelcache backing and keep the ordinary x86-64 profile.
+        let mut fat = fixtures::fat_macho();
+        let thin = &mut fat[0x1000..];
+        let segment = 32 + 232 + 8; // name of the second LC_SEGMENT_64
+        thin[segment..segment + 16].fill(0);
+        thin[segment..segment + 5].copy_from_slice(b"__KLD");
+        let (scratch, id, index) = built("fnidx-kld", thin);
+        assert_eq!(index.header.profile, KERNEL_FUNCTION_INDEX_PROFILE);
+        publish_empty(&scratch.0, &index, FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Absent));
+
+        let root = &scratch.0;
+        let parent_id = import_fixture(root, &fat);
+        assert!(crate::onecall::is_universal_id(root, &parent_id));
+        let parent = open_snapshot(root, &parent_id).unwrap();
+        let (view, _) = crate::macho_slice_view::select(root, &parent, &parent_id, 0).unwrap();
+        let index = build_stored(root, &view.binary_id);
+        assert_eq!(index.header.profile, FUNCTION_INDEX_PROFILE);
+        let Stored::Ready(stored) = load(root, &view.binary_id).unwrap() else {
+            panic!("the slice index should be reused");
+        };
+        assert_eq!(stored.index_id(), index.index_id());
+    }
+
+    #[test]
+    fn ordinary_macho_and_elf_indexes_keep_their_profiles_and_names() {
+        let mut arm = fixtures::macho64();
+        arm[4..8].copy_from_slice(&crate::kernelcache::CPU_TYPE_ARM64.to_le_bytes());
+        arm[8..12].fill(0);
+        arm[0x300..0x304].copy_from_slice(&kernel_fixture::RET.to_le_bytes());
+        for (bytes, profile, name) in [
+            (arm, MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE, "_main"),
+            (fixtures::macho64(), FUNCTION_INDEX_PROFILE, "_main"),
+            (fixtures::elf64(), FUNCTION_INDEX_PROFILE, "main"),
+        ] {
+            let (scratch, id, index) = built("fnidx-ordinary", &bytes);
+            assert_eq!(index.header.profile, profile);
+            assert!(!crate::onecall::is_universal_id(&scratch.0, &id));
+            if index.header.format == "macho" {
+                assert_eq!(
+                    obsolete_macho_index(
+                        &id,
+                        false,
+                        || panic!("the CLI already verified the snapshot"),
+                        kernel_image
+                    ),
+                    Some(false)
+                );
+            }
+            for _ in 0..2 {
+                let Stored::Ready(stored) = load(&scratch.0, &id).unwrap() else {
+                    panic!("{profile} should be reused");
+                };
+                assert_eq!(stored.index_id(), index.index_id());
+                assert!(!stored.unchecked_backing);
+                assert_eq!(stored.names_exact(name).len(), 1);
+            }
+            if profile == MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE {
+                publish_empty(&scratch.0, &index, FUNCTION_INDEX_PROFILE);
+                assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Absent));
+            }
+        }
     }
 
     #[test]
@@ -3071,6 +4200,8 @@ mod tests {
         assert_eq!(index.name(plain[0]).address, 0x1_0000_0308);
         // `__ZN3foo3barE` is the Mach-O spelling of `_ZN3foo3barE`, the
         // Itanium encoding of the nested name foo::bar.
+        let demangled =
+            |name: &str, macho: bool| demangled(name, macho, &mut symbols::NameWork::for_index());
         assert_eq!(
             demangled("__ZN3foo3barE", true).as_deref(),
             Some("foo::bar")
@@ -3081,6 +4212,472 @@ mod tests {
             Some("foo::bar")
         );
         assert_eq!(demangled("_main", true), None);
+        // The detail is the full decoding (schema 2); the text schema 1
+        // stored is the name-only decoding, which an exact query still
+        // matches (`FunctionIndex::search`).
+        for (name, detail, before) in [
+            (
+                "_ZN12_GLOBAL__N_13fooEv",
+                "(anonymous namespace)::foo",
+                Some("_GLOBAL__N_1::foo"),
+            ),
+            (
+                "_ZN3foo3barEv.cold",
+                "foo::bar [clone .cold]",
+                Some("foo::bar"),
+            ),
+            ("_ZN3fooIiE3barEv", "foo<int>::bar", None),
+            ("_ZTV3Foo", "vtable for Foo", None),
+        ] {
+            for macho in [false, true] {
+                let name = if macho {
+                    format!("_{name}")
+                } else {
+                    name.to_owned()
+                };
+                assert_eq!(demangled(&name, macho).as_deref(), Some(detail), "{name}");
+                assert_eq!(name_only_detail(&name, macho).as_deref(), before, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_of_costly_names_is_decoded_within_the_index_bound() {
+        // A pack expansion over template arguments that each hold the one
+        // before twice (`C<A, A>`, `C<C<A, A>, C<A, A> >`, ...): the
+        // decoder stops at its own bound, after more work than a thousand
+        // names compilers emit.
+        let mut bomb = "_Z1fDp1CI1A".to_owned();
+        for level in 0..40_u32 {
+            let digit = |value| char::from_digit(value, 36).unwrap().to_ascii_uppercase();
+            let earlier = if level < 36 {
+                format!("S{}_", digit(level))
+            } else {
+                format!("S{}{}_", digit(level / 36), digit(level % 36))
+            };
+            bomb.push_str(&format!("S_I{earlier}{earlier}E"));
+        }
+        bomb.push('E');
+        assert_eq!(
+            demangled(
+                "_Z1fI1a1bIS0_S0_E1bIS2_S2_EEvT_",
+                false,
+                &mut symbols::NameWork::for_index()
+            )
+            .as_deref(),
+            Some("f<a, b<a, a>, b<b<a, a>, b<a, a> > >")
+        );
+        let alone = {
+            let mut work = symbols::NameWork::one_name();
+            let before = work.left();
+            let _ = symbols::demangle_within(&bomb, &mut work);
+            before - work.left()
+        };
+        assert!(alone > 100_000, "{alone}");
+        // A million of them: what the build grants is spent on the first
+        // few, after which no name is parsed again.
+        const NAMES: u64 = 1_000_000;
+        let mut work = symbols::NameWork::for_index();
+        let granted = work.left() + NAMES * 1_000;
+        let started = std::time::Instant::now();
+        // No name gets the full decoding: each keeps what the name-only
+        // reader makes of it.
+        let name_only = name_only_detail(&bomb, false);
+        let mut decoded = 0_u64;
+        for index in 0..NAMES {
+            let detail = demangled(&bomb, false, &mut work);
+            decoded += u64::from(detail != name_only);
+            // The first is stopped by the bound every name has.
+            assert!(index != 0 || !work.limited());
+        }
+        assert!(work.limited());
+        assert_eq!(decoded, 0);
+        // Never more than was granted (the last name before the bound may
+        // finish its parse).
+        assert!(work.left() <= granted);
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        // An ordinary table is unaffected: every name is decoded.
+        let mut work = symbols::NameWork::for_index();
+        for _ in 0..200_000 {
+            assert_eq!(
+                demangled("_ZNSt6vectorIiSaIiEE9push_backEOi", false, &mut work).as_deref(),
+                Some("std::vector<int, std::allocator<int> >::push_back")
+            );
+        }
+        assert!(!work.limited());
+    }
+
+    #[test]
+    fn twenty_thousand_costly_names_are_indexed_within_a_fixed_bound_on_work() {
+        use crate::classes::demangle::units_done;
+        use symbols::NameWork;
+        // Of this thread alone, so that other tests and programs do not
+        // count. An unoptimized build takes 2.5 s for the longest of the
+        // loops it holds for, and 44 s for 200,000 of the refused names
+        // when nothing ends their work.
+        const CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        // The name of the review: a conversion operator whose arguments
+        // were read ahead 2^16 times (2.8 ms a name; 20,000 of them did
+        // not finish in five minutes). And names that stay costly: one the
+        // parser refuses after reading 450 class names, and one that is
+        // decoded, with 300 template arguments.
+        let reviewed = format!("_ZcvT_{}{}v", "IT_".repeat(16), "E".repeat(16));
+        let refused = format!("_Z1fI{}", "1A".repeat(450));
+        let decoded = format!("_Z1fI{}Evv", "1A".repeat(300));
+        assert!(demangled(&decoded, false, &mut NameWork::one_name()).is_some());
+        for (name, costly) in [(&reviewed, false), (&refused, true), (&decoded, true)] {
+            // What the name is charged: its bytes and the decoder's units.
+            let alone = {
+                let mut work = NameWork::of(1 << 40);
+                let _ = demangled(name, false, &mut work);
+                (1 << 40) - work.left()
+            };
+            // More than a name's allowance, or (the reviewed name, now)
+            // less than a name compilers emit.
+            assert_eq!(alone > NameWork::INDEX_NAME, costly, "{name}: {alone}");
+            let mut spent = Vec::new();
+            for names in [20_000_u64, 200_000] {
+                let mut work = NameWork::for_index();
+                let before = units_done();
+                let (started, cpu) = (std::time::Instant::now(), cpu_clock::thread_cpu_time());
+                for _ in 0..names {
+                    let _ = demangled(name, false, &mut work);
+                }
+                let done = units_done() - before;
+                // The time ends with the work. The reviewed name is cheap
+                // and always read, so ten times the names take ten times
+                // as long.
+                if costly || names == 20_000 {
+                    match cpu_clock::cpu_since(cpu) {
+                        Some(used) => assert!(used < CPU_LIMIT, "{names} names used {used:?}"),
+                        None => assert!(started.elapsed() < std::time::Duration::from_secs(60)),
+                    }
+                }
+                // Never more than the build's own units and the names'
+                // allowances, whatever the names are.
+                assert!(
+                    done <= NameWork::INDEX + names * NameWork::INDEX_NAME,
+                    "{name}: {done} units for {names} names"
+                );
+                assert_eq!(work.limited(), costly, "{name}");
+                spent.push(done);
+            }
+            if costly {
+                // The work ends: once the build's units are spent and
+                // `MAX_CUTS` names were stopped, no name is read, so ten
+                // times the names cost not one unit more.
+                assert_eq!(spent[0], spent[1], "{name}");
+                assert!(
+                    spent[0]
+                        <= NameWork::INDEX * (alone + 1_000) / (alone - NameWork::INDEX_NAME)
+                            + u64::from(NameWork::MAX_CUTS) * NameWork::INDEX_NAME,
+                    "{name}: {} units",
+                    spent[0]
+                );
+            }
+        }
+        // The allowances end too: a table of more than a million names is
+        // granted the first million's, so the whole of an index build is
+        // at most `INDEX + INDEX_GRANTS` units.
+        let mut work = NameWork::for_index();
+        for _ in 0..1_100_000 {
+            let _ = work.decoder();
+        }
+        assert_eq!(work.left(), NameWork::INDEX + NameWork::INDEX_GRANTS);
+    }
+
+    /// A library that maps its file header with its code: the header is no
+    /// function, and an index that lists it is built again.
+    #[test]
+    fn an_index_that_lists_an_elf_header_is_built_again() {
+        use crate::discovery::elf_header::tests::{CODE, library};
+
+        let file = library(0, 0x40_0000, &CODE);
+        let (scratch, binary_id, index) = built("fnidx-elf-header", &file);
+        assert!(index.at_entry(0x40_0000).is_none());
+        assert!(index.at_entry(0x40_0080).is_some());
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Ready(_)
+        ));
+
+        // The same index with a row for the header, as 0.2.4 wrote it.
+        let mut rows = index.loaded.section(1).to_vec();
+        let mut row = rows[..FUNCTION_BYTES].to_vec();
+        row[..8].copy_from_slice(&0x40_0000_u64.to_le_bytes());
+        row[8..16].copy_from_slice(&0x40_0080_u64.to_le_bytes());
+        let flags = u32_at(&row, 20) & 0xff | evidence::RANGE_START << 8;
+        row[20..24].copy_from_slice(&flags.to_le_bytes());
+        rows.splice(..0, row);
+        let mut header = index.header.clone();
+        header.function_count += 1;
+        let header = serde_json::to_vec(&header).unwrap();
+        let sections = [
+            &header[..],
+            &rows,
+            index.loaded.section(2),
+            index.loaded.section(3),
+        ];
+        let loaded = nav_file::pack(MAGIC, &sections, MAX_INDEX_BYTES).unwrap();
+        let old = open(loaded, &binary_id, || None).unwrap();
+        assert_eq!(old.function(0).evidence(), ["executable_range_start"]);
+        publish(&scratch.0, &binary_id, old).unwrap();
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Absent
+        ));
+        let again = build_stored(&scratch.0, &binary_id);
+        assert_eq!(again.index_id(), index.index_id());
+    }
+
+    /// The same sections under the schema that stored name-only details.
+    fn as_schema_1(index: &FunctionIndex, binary_id: &str) -> FunctionIndex {
+        let mut header = index.header.clone();
+        header.schema_version = NAME_ONLY_DETAIL_SCHEMA_VERSION;
+        let header = serde_json::to_vec(&header).unwrap();
+        let rows: Vec<u8> = index
+            .loaded
+            .section(1)
+            .chunks_exact(FUNCTION_BYTES)
+            .flat_map(|row| row[..FUNCTION_BYTES_V1].iter().copied())
+            .collect();
+        let loaded = nav_file::pack(
+            MAGIC,
+            &[
+                &header,
+                &rows,
+                index.loaded.section(2),
+                index.loaded.section(3),
+            ],
+            MAX_INDEX_BYTES,
+        )
+        .unwrap();
+        open(loaded, binary_id, || None).unwrap()
+    }
+
+    /// A Rust image with one C++ name that sorts after thousands of Rust
+    /// paths: the first names of the table do not decide.
+    #[test]
+    fn a_schema_1_index_of_a_mixed_rust_and_c_image_is_built_again() {
+        let mut names: Vec<String> = (0..3_000)
+            .map(|index| format!("_ZN4core6f{index:05}17h0123456789abcdefE"))
+            .collect();
+        let rust_only = names.clone();
+        names.push("_ZN9zzzzzzzzzIiE3barEv".to_owned());
+        for (name, names, c_names) in [
+            ("fnidx-schema-mixed", &names, true),
+            ("fnidx-schema-rust-many", &rust_only, false),
+        ] {
+            let (scratch, binary_id, index) = built(name, &symbols::tests::elf_of_names(names));
+            let candidates: Vec<&str> = index.itanium_candidates().map(|name| name.name).collect();
+            assert_eq!(candidates.len(), names.len(), "{name}");
+            if c_names {
+                // The C++ name is the last of them, past any sample.
+                assert_eq!(candidates.last(), Some(&"_ZN9zzzzzzzzzIiE3barEv"));
+                let detail = index.name(index.names_exact("_ZN9zzzzzzzzzIiE3barEv").start);
+                assert_eq!(detail.detail, Some("zzzzzzzzz<int>::bar"));
+            }
+            let older = as_schema_1(&index, &binary_id);
+            assert_eq!(older.holds_name_only_details(), c_names, "{name}");
+            publish(&scratch.0, &binary_id, older).unwrap();
+            assert_eq!(
+                matches!(load(&scratch.0, &binary_id).unwrap(), Stored::Absent),
+                c_names,
+                "{name}"
+            );
+        }
+    }
+
+    /// A schema 1 index of a Rust image is kept, and whether one of its
+    /// thousands of `_Z` names is a C++ name is read once: the answer is
+    /// stored beside the index, which stays the file 0.2.3 wrote.
+    #[test]
+    fn the_names_of_a_kept_schema_1_index_are_read_once() {
+        let names = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|index| format!("_ZN4core6f{index:05}17h0123456789abcdefE"))
+                .collect()
+        };
+        let scans = || NAME_SCANS.with(std::cell::Cell::get);
+        let (scratch, binary_id, index) = built(
+            "fnidx-schema-once",
+            &symbols::tests::elf_of_names(&names(3_000)),
+        );
+        let older = as_schema_1(&index, &binary_id);
+        let id = older.loaded.id.clone();
+        publish(&scratch.0, &binary_id, older).unwrap();
+        let path = index_path(&scratch.0, &binary_id, false).unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        let marker = path.with_file_name(NO_CXX_NAMES_FILE_NAME);
+        assert!(!marker.exists());
+        let kept = |context: &str| {
+            let Stored::Ready(kept) = load(&scratch.0, &binary_id).unwrap() else {
+                panic!("{context}: the schema 1 index is not read");
+            };
+            assert_eq!(kept.header.schema_version, 1, "{context}");
+            assert_eq!(kept.loaded.id, id, "{context}");
+        };
+        // The first load reads the names and leaves the marker.
+        let before = scans();
+        kept("first");
+        assert_eq!(scans() - before, 1);
+        let ReadOutcome::Loaded(known) = nav_file::read(&marker, NO_CXX_NAMES_MAGIC, 4096).unwrap()
+        else {
+            panic!("no marker");
+        };
+        assert_eq!(known.section(0), id.as_bytes());
+        // Later loads read no name, and the index is byte for byte the
+        // file an earlier version stored.
+        for _ in 0..3 {
+            kept("again");
+        }
+        assert_eq!(scans() - before, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+        // A marker that is damaged, or names another index, costs a scan
+        // and is written again.
+        std::fs::write(&marker, b"not a marker").unwrap();
+        kept("damaged marker");
+        assert_eq!(scans() - before, 2);
+        kept("marker written again");
+        assert_eq!(scans() - before, 2);
+        nav_file::write(&marker, NO_CXX_NAMES_MAGIC, &[&[b'0'; 64][..]]).unwrap();
+        kept("another index's marker");
+        assert_eq!(scans() - before, 3);
+        // The marker speaks for the index it names only: the same store
+        // with an index that holds a C++ name builds it again.
+        let mut mixed = names(3_000);
+        mixed.push("_ZN9zzzzzzzzzIiE3barEv".to_owned());
+        let (other, other_id, index) = built(
+            "fnidx-schema-once-mixed",
+            &symbols::tests::elf_of_names(&mixed),
+        );
+        let older = as_schema_1(&index, &other_id);
+        publish(&other.0, &other_id, older).unwrap();
+        let other_path = index_path(&other.0, &other_id, false).unwrap();
+        std::fs::copy(&marker, other_path.with_file_name(NO_CXX_NAMES_FILE_NAME)).unwrap();
+        assert!(matches!(load(&other.0, &other_id).unwrap(), Stored::Absent));
+    }
+
+    /// An exact search answers to a name's detail and to the text schema 1
+    /// stored for it, together: `foo::bar` finds the function and its
+    /// `.cold` part, as it did in 0.2.3.
+    #[test]
+    fn an_exact_search_finds_a_function_and_its_clones_by_the_earlier_text() {
+        let names: Vec<String> = [
+            "_ZN3foo3barEv",
+            "_ZN3foo3barEv.cold",
+            "_ZN3foo3barEv.constprop.0",
+            "_ZN3foo3barEi",
+            "_ZN3foo3bazEv",
+            "_ZN3fooIiE3barEv",
+            "_ZN12_GLOBAL__N_13fooEv",
+            "_ZN3fooD1Ev",
+            "_ZN3fooD1Ev.cold",
+            "main",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        let (_scratch, _, index) =
+            built("fnidx-earlier-text", &symbols::tests::elf_of_names(&names));
+        let found = |text: &str, ignore_case: bool| -> Vec<&str> {
+            let mut found: Vec<&str> = index
+                .search(&NameQuery {
+                    text: text.to_owned(),
+                    contains: false,
+                    ignore_case,
+                })
+                .into_iter()
+                .map(|ordinal| index.name(ordinal).name)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        // 0.2.3 stored `foo::bar` for all four; the `.cold` and
+        // `.constprop.0` details now say so, and still answer.
+        let bar = [
+            "_ZN3foo3barEi",
+            "_ZN3foo3barEv",
+            "_ZN3foo3barEv.cold",
+            "_ZN3foo3barEv.constprop.0",
+        ];
+        assert_eq!(found("foo::bar", false), bar);
+        assert_eq!(found("FOO::Bar", true), bar);
+        assert_eq!(
+            found("foo::bar [clone .cold]", false),
+            ["_ZN3foo3barEv.cold"]
+        );
+        assert_eq!(
+            found("foo::~foo", false),
+            ["_ZN3fooD1Ev", "_ZN3fooD1Ev.cold"]
+        );
+        assert_eq!(found("foo::baz", false), ["_ZN3foo3bazEv"]);
+        // The unnamed namespace under both spellings.
+        assert_eq!(
+            found("_GLOBAL__N_1::foo", false),
+            ["_ZN12_GLOBAL__N_13fooEv"]
+        );
+        assert_eq!(
+            found("(anonymous namespace)::foo", false),
+            ["_ZN12_GLOBAL__N_13fooEv"]
+        );
+        // A name schema 1 gave no detail answers to its detail only.
+        assert_eq!(found("foo<int>::bar", false), ["_ZN3fooIiE3barEv"]);
+        assert!(found("foo::qux", false).is_empty());
+        // A raw name is found as before, alone.
+        assert_eq!(found("_ZN3foo3barEv", false), ["_ZN3foo3barEv"]);
+        assert_eq!(found("main", false), ["main"]);
+    }
+
+    #[test]
+    fn a_schema_1_index_is_built_again_only_where_it_holds_c_names() {
+        // A C++ image: the older index is not used, and the next build
+        // stores full details.
+        let bytes = include_bytes!("../tests/fixtures/classes/hier-gcc-O2");
+        let (scratch, binary_id, index) = built("fnidx-schema-cxx", bytes);
+        assert_eq!(index.header.schema_version, 2);
+        assert!(!index.holds_name_only_details());
+        assert!(index.itanium_candidates().next().is_some());
+        let older = as_schema_1(&index, &binary_id);
+        assert!(older.holds_name_only_details());
+        publish(&scratch.0, &binary_id, older).unwrap();
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Absent
+        ));
+        let again = build_stored(&scratch.0, &binary_id);
+        assert_eq!(again.header.schema_version, 2);
+        assert_eq!(again.index_id(), index.index_id());
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Ready(_)
+        ));
+        // Images without one (C; Rust, whose legacy paths are spelled
+        // alike): the older index is read as it is.
+        for (name, bytes) in [
+            (
+                "fnidx-schema-c",
+                include_bytes!("../tests/fixtures/elf_plt/libplt-gcc-O2.x64.so").to_vec(),
+            ),
+            (
+                "fnidx-schema-rust",
+                symbols::tests::elf_of_names(&[fixtures::RUST_LEGACY_SYMBOL.to_owned()]),
+            ),
+        ] {
+            let (scratch, binary_id, index) = built(name, &bytes);
+            assert_eq!(
+                index.itanium_candidates().count(),
+                usize::from(name == "fnidx-schema-rust"),
+                "{name}"
+            );
+            let older = as_schema_1(&index, &binary_id);
+            assert!(!older.holds_name_only_details(), "{name}");
+            publish(&scratch.0, &binary_id, older).unwrap();
+            let Stored::Ready(kept) = load(&scratch.0, &binary_id).unwrap() else {
+                panic!("{name}: the schema 1 index is not read");
+            };
+            assert_eq!(kept.header.schema_version, 1, "{name}");
+        }
     }
 
     #[test]
@@ -3348,6 +4945,158 @@ mod tests {
         }
     }
 
+    /// An i386 ELF index names the import stubs, and has no function behind
+    /// a call that only reads its own address. One saved under v6 or v16 has
+    /// neither rule, and is built again, to the same index.
+    #[test]
+    fn i386_import_stubs_are_named_and_older_indexes_are_rebuilt() {
+        use i386_elf::{Linkage, Starts, stub_address};
+        const CODE: [i386_elf::Function; 2] = [
+            // call puts; ret
+            ("calls", &|code| {
+                code.call_import("puts").put(&[0xc3]);
+            }),
+            // call +0; pop ebx; ret
+            ("reads_itself", &|code| {
+                code.put(&[0xe8, 0, 0, 0, 0, 0x5b, 0xc3]);
+            }),
+        ];
+        for linkage in [Linkage::Fixed, Linkage::Independent] {
+            let bytes = i386_elf::image(linkage, false, Starts::Both, &CODE);
+            let (scratch, binary_id, index) = built("fnidx-i386-stubs", &bytes);
+            assert_eq!(index.header.profile, I386_ELF_FUNCTION_INDEX_PROFILE);
+            let stub = u64::from(stub_address(linkage, "puts"));
+            let thunk = |index: &FunctionIndex| {
+                let mut named = index.names_exact("puts").map(|name| index.name(name));
+                named.any(|name| name.kind == NameKind::ImportThunk && name.address == stub)
+            };
+            assert!(thunk(&index), "{linkage:?}");
+            let start = u64::from(i386_elf::addresses(linkage, &CODE)[1]);
+            let starts = |address: u64| {
+                (0..index.len()).any(|ordinal| index.function(ordinal).address == address)
+            };
+            assert!(starts(start) && !starts(start + 5), "{linkage:?}");
+            let snapshot = open_snapshot(&scratch.0, &binary_id).unwrap();
+            let image = Image::open(&snapshot).unwrap();
+            for older in [FUNCTION_INDEX_PROFILE, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE] {
+                let mut header = index.header.clone();
+                header.profile = older.to_owned();
+                let header = serde_json::to_vec(&header).unwrap();
+                let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+                let parts: [&[u8]; 4] = [&header, functions, names, text];
+                let loaded = nav_file::pack(MAGIC, &parts, MAX_INDEX_BYTES).unwrap();
+                let older = open(loaded, &binary_id, || None).unwrap();
+                publish(&scratch.0, &binary_id, older).unwrap();
+                let stored = || load(&scratch.0, &binary_id).unwrap();
+                assert!(matches!(stored(), Stored::Absent), "{linkage:?}");
+                let again = build(&scratch.0, &binary_id, &snapshot, &image).unwrap();
+                assert_eq!(again.index_id(), index.index_id());
+                let Stored::Ready(stored) = stored() else {
+                    panic!("{linkage:?}: the rebuilt index is reused");
+                };
+                assert!(thunk(&stored));
+            }
+        }
+    }
+
+    /// No function of an x86-64 ELF or PE index starts behind a call that
+    /// only reads its own address. An index saved before that was known does
+    /// not say so, and is built again, to the same index.
+    #[test]
+    fn x86_64_own_address_reads_start_no_function_and_older_indexes_are_rebuilt() {
+        let elf = &include_bytes!("../tests/fixtures/own_address/x86_64.elf")[..];
+        let pe = &include_bytes!("../tests/fixtures/own_address/x86_64.exe")[..];
+        for (bytes, starts, behind) in [
+            (elf, [0x40_1000, 0x40_1040], 5),
+            (pe, [0x1_4000_1000, 0x1_4000_1050], 9),
+        ] {
+            let (scratch, binary_id, index) = built("fnidx-own-address", bytes);
+            assert!(index.header.own_address_reads);
+            let listed = |address: u64| {
+                (0..index.len()).any(|ordinal| index.function(ordinal).address == address)
+            };
+            for start in starts {
+                assert!(listed(start) && !listed(start + behind), "0x{start:x}");
+            }
+            let mut header = index.header.clone();
+            header.own_address_reads = false;
+            let header = serde_json::to_vec(&header).unwrap();
+            assert!(!String::from_utf8_lossy(&header).contains("own_address_reads"));
+            let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+            let parts: [&[u8]; 4] = [&header, functions, names, text];
+            let loaded = nav_file::pack(MAGIC, &parts, MAX_INDEX_BYTES).unwrap();
+            let older = open(loaded, &binary_id, || None).unwrap();
+            publish(&scratch.0, &binary_id, older).unwrap();
+            let stored = || load(&scratch.0, &binary_id).unwrap();
+            assert!(matches!(stored(), Stored::Absent));
+            let snapshot = open_snapshot(&scratch.0, &binary_id).unwrap();
+            let image = Image::open(&snapshot).unwrap();
+            let again = build(&scratch.0, &binary_id, &snapshot, &image).unwrap();
+            assert_eq!(again.index_id(), index.index_id());
+            let Stored::Ready(stored) = stored() else {
+                panic!("the rebuilt index is reused");
+            };
+            assert_eq!(stored.index_id(), index.index_id());
+        }
+    }
+
+    /// The import slots of Android's older packed relocations are names of
+    /// the index. One stored before they were read is built again; without
+    /// the input it answers and says what it may lack.
+    #[test]
+    fn an_index_from_before_the_older_packing_is_rebuilt() {
+        let older = include_bytes!("../tests/fixtures/elf_relr/x86_64-lld-imports-older.so");
+        let plain = include_bytes!("../tests/fixtures/elf_relr/x86_64-lld-imports-plain.so");
+        for (bytes, has_table) in [(&older[..], true), (&plain[..], false)] {
+            let (scratch, binary_id, index) = built("fnidx-aps2", bytes);
+            assert_eq!(index.header.elf_aps2.is_some(), has_table);
+            // `counter` is bound by that table alone.
+            assert!(
+                index
+                    .names_exact("counter")
+                    .any(|ordinal| index.name(ordinal).kind == NameKind::Import)
+            );
+            let current = index.index_id().to_owned();
+            let mut header = index.header.clone();
+            header.elf_aps2 = None;
+            let header = serde_json::to_vec(&header).unwrap();
+            assert!(!String::from_utf8_lossy(&header).contains("elf_aps2"));
+            let sections = [1, 2, 3].map(|section| index.loaded.section(section).to_vec());
+            let [functions, names, text] = &sections;
+            let stored = || load(&scratch.0, &binary_id).unwrap();
+            let input = object_directory(&scratch.0, &binary_id, false)
+                .unwrap()
+                .join("input.bin");
+            let aside = scratch.0.join("aside");
+            let warned = |index: &FunctionIndex| {
+                index
+                    .header
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == NO_INPUT_WARNING)
+            };
+            std::fs::rename(&input, &aside).unwrap();
+            let Stored::Ready(detached) = stored() else {
+                panic!("the index of this build is found without its input");
+            };
+            // Only the marked index shows that it has those names.
+            assert_eq!(warned(&detached), !has_table);
+            assert_eq!(detached.unchecked_backing, !has_table);
+
+            let loaded =
+                nav_file::pack(MAGIC, &[&header, functions, names, text], MAX_INDEX_BYTES).unwrap();
+            let old = open(loaded, &binary_id, || None).unwrap();
+            publish(&scratch.0, &binary_id, old).unwrap();
+            let Stored::Ready(detached) = stored() else {
+                panic!("an old index answers without its input");
+            };
+            assert!(warned(&detached) && detached.unchecked_backing);
+            std::fs::rename(&aside, &input).unwrap();
+            assert_eq!(matches!(stored(), Stored::Absent), has_table);
+            assert_eq!(build_stored(&scratch.0, &binary_id).index_id(), current);
+        }
+    }
+
     /// PR #35: a PLT stub that discovery named `<symbol>@plt` also answers
     /// to `<symbol>`, as an import thunk, under profile v15. An index of such
     /// an image written under an earlier profile (0.2.0 wrote v6) is built
@@ -3468,10 +5217,11 @@ mod tests {
         assert_eq!(again.index_id(), index.index_id());
         assert_eq!(again.header.profile, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE);
 
-        // An ARM32 ELF with such stubs needs both rules: v19. ARM32's v18
-        // has the core and branch-start rules only, so a v18 index with
-        // such stubs is built again; v16 and v19 have the names. v15 and
-        // v17 predate the branch starts and are built again.
+        // An ARM32 ELF with such stubs needs both rules: v23. ARM32's v22
+        // lacks the alias rule, so a v22 index with such stubs is built
+        // again; v16 and v23 have the names. v15 and v17 predate the branch
+        // starts, v18 and v19 the import stub names: all four are built
+        // again.
         assert_eq!(
             plt_alias_profile("arm"),
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
@@ -3492,6 +5242,8 @@ mod tests {
         for profile in [
             ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
         ] {
             assert!(superseded_arm32_profile(profile), "{profile}");
         }
@@ -3507,8 +5259,12 @@ mod tests {
             ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             LARGE_PE_X64_FUNCTION_INDEX_PROFILE,
+            I386_ELF_FUNCTION_INDEX_PROFILE,
+            FRAME_STARTS_FUNCTION_INDEX_PROFILE,
         ];
         for (i, a) in profiles.iter().enumerate() {
             assert!(profiles[i + 1..].iter().all(|b| a != b), "{a}");

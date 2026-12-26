@@ -5,28 +5,33 @@
 //! revision of source `debug_info`.
 
 use std::{
-    collections::HashMap,
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolIndex, read::ReadRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
     c::{self, Resolver},
     dwarf, layout,
-    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, Ty, TypeDef},
+    model::{
+        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, NO_FUNCTION_TYPE, THIS, Ty,
+        TypeDef,
+    },
     pdb,
     store::{self},
     tools::{self, Target},
 };
 use crate::{
-    annotations::{self, Applied, Edit, address_key, load, tools::Writer},
+    annotations::{self, Applied, Edit, address_key, tools::Writer},
+    elf_rel,
     onecall::Session,
 };
 
@@ -94,10 +99,144 @@ fn admit_section(
 /// Bytes of edits one import writes (the annotation revision bound is 64
 /// MiB; the rest is framing).
 const MAX_IMPORT_BYTES: usize = 56 * 1024 * 1024;
-/// Value bytes of one entry before it is slimmed.
+/// Stored bytes of one entry before it is slimmed.
 const SLIM_VALUE_BYTES: usize = annotations::MAX_VALUE_BYTES - 1024;
+/// Raised when the same file gives other entries than before. An automatic
+/// import of an earlier reader is made again (2, in 0.2.5: `this` and the
+/// order of a PDB's parameters, and the pointer of a class to its virtual
+/// functions; in DWARF the registers of location lists, how a class is
+/// passed, and Rust).
+pub(super) const READER: u64 = 2;
+/// The key of a debug file's entry with the revision of the import it was
+/// read again from: what was removed after that stays away.
+const AGAIN: &str = "again_since";
+/// The key of a debug file's entry that says which version last tried to
+/// read an import of an earlier one again.
+const READ_AGAIN: &str = "read_again";
+/// How often the mark of an attempt is taken back while others write.
+const MAX_CONFLICTS: usize = 4;
+/// The counts of the entries of an earlier import that a new reading does
+/// not have, in a reply.
+const OUTDATED_REMOVED: &str = "outdated_removed";
+const OUTDATED_KEPT: &str = "outdated_kept";
 /// Problems shown in a reply.
 const MAX_SHOWN_PROBLEMS: usize = 32;
+
+/// The one attempt of this version to read the import of an earlier one
+/// again: the edit that records it, and the revision of that import. None
+/// if this version made the import, or the attempt.
+pub(super) fn attempt(set: &annotations::AnnotationSet, sha256: &str) -> Option<(Edit, u64)> {
+    let stored = set.get(store::DEBUG_FILE, sha256)?;
+    let mut entry = stored.value.clone();
+    if entry["reader"] == READER || entry[READ_AGAIN] == READER {
+        return None;
+    }
+    let first = entry[AGAIN].as_u64().unwrap_or(stored.revision);
+    entry[READ_AGAIN] = json!(READER);
+    entry[AGAIN] = json!(first);
+    Some((Edit::set(store::DEBUG_FILE, sha256, entry), first))
+}
+
+/// Let the next `decompile` read the import again after an attempt that
+/// stored nothing. Says whether it will.
+fn forget_attempt(root: &Path, id: &str, sha256: &str, writer: &Writer) -> Result<bool> {
+    let mut options = tools::options(writer);
+    for _ in 0..MAX_CONFLICTS {
+        let set = annotations::load_stored(root, id)?;
+        let Some(entry) = set.get(store::DEBUG_FILE, sha256) else {
+            return Ok(false);
+        };
+        let mut value = entry.value.clone();
+        if value
+            .as_object_mut()
+            .and_then(|value| value.remove(READ_AGAIN))
+            != Some(json!(READER))
+        {
+            return Ok(false);
+        }
+        options.expected_revision = Some(set.revision());
+        let edit = Edit::set(store::DEBUG_FILE, sha256, value);
+        match annotations::apply(root, id, &[edit], &options)? {
+            Applied::Conflict { .. } => {}
+            applied => return Ok(!matches!(applied, Applied::Rejected { .. })),
+        }
+    }
+    Ok(false)
+}
+
+/// Edits that remove what the import of revision `first` stored at addresses
+/// and `edits`, a new reading of the same file, does not. An entry that
+/// another writer than `reader` changed since is not the import's any more.
+/// Types stay: they have names, which a declaration may use.
+fn outdated(
+    set: &annotations::AnnotationSet,
+    debug_file: &str,
+    edits: &[Edit],
+    first: u64,
+    reader: Option<&str>,
+) -> Vec<Edit> {
+    let imported = |entry: &annotations::Entry| {
+        let value = &entry.value;
+        value["source"] == store::DEBUG_INFO
+            && value["debug_file"] == debug_file
+            && value["forced"] != true
+            && (entry.revision <= first || (reader.is_some() && entry.author.as_deref() == reader))
+    };
+    let mut outdated = Vec::new();
+    for kind in [store::SIGNATURE, store::GLOBAL] {
+        let of_kind = edits.iter().filter(|edit| edit.kind() == kind);
+        let mut read: Vec<&str> = of_kind.map(Edit::key).collect();
+        read.sort_unstable();
+        outdated.extend(
+            set.kind(kind)
+                .filter(|(key, entry)| read.binary_search(key).is_err() && imported(entry))
+                .map(|(key, _)| Edit::remove(kind, key)),
+        );
+    }
+    outdated
+}
+
+/// Leave out of `edits`, which were made for `set`, those of entries that
+/// were changed or removed since: whoever did it was not asked. Returns the
+/// revision the rest fits, which is the old one, a conflict, when it was the
+/// record of the debug file `sha256`.
+fn leave_changed(
+    root: &Path,
+    id: &str,
+    set: &annotations::AnnotationSet,
+    sha256: &str,
+    edits: &mut Vec<Edit>,
+) -> Result<u64> {
+    let now = annotations::load_stored(root, id)?;
+    if now.revision() == set.revision() {
+        return Ok(set.revision());
+    }
+    let removed = annotations::removed_since(root, id, &now, set.revision(), None)?;
+    let changed = |kind: &str, key: &str| match now.get(kind, key) {
+        Some(entry) => entry.revision > set.revision(),
+        None => !removed.is_empty() && removed.contains(&(kind.to_owned(), key.to_owned())),
+    };
+    if changed(store::DEBUG_FILE, sha256) {
+        return Ok(set.revision());
+    }
+    edits.retain(|edit| !changed(edit.kind(), edit.key()));
+    Ok(now.revision())
+}
+
+/// Copy what reading an import again left out or removed from the `answer`
+/// into the block an automatic load reports.
+pub(super) fn again_notes(answer: &Value, block: &mut Value) {
+    let mut notes = Vec::new();
+    for count in ["skipped_removed", OUTDATED_REMOVED, OUTDATED_KEPT] {
+        if answer[count].is_u64() {
+            block["import"][count] = answer[count].clone();
+            notes.extend(answer[format!("{count}_note")].as_str());
+        }
+    }
+    if !notes.is_empty() {
+        block["message"] = json!(notes.join(" "));
+    }
+}
 
 /// What a `load_debug_info` call asks.
 #[derive(Debug, Clone, Default)]
@@ -111,6 +250,9 @@ pub struct Load {
     pub replace: bool,
     /// Read and report; store nothing.
     pub dry_run: bool,
+    /// Reads an earlier import again, by its revision: the entries removed
+    /// after it stay away.
+    pub again: Option<u64>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -129,7 +271,7 @@ fn guid_text(guid: &[u8; 16]) -> String {
     )
 }
 
-fn identity_json(identity: &DebugIdentity) -> Value {
+pub(super) fn identity_json(identity: &DebugIdentity) -> Value {
     let mut value = json!({});
     if let Some(build_id) = &identity.build_id {
         value["build_id"] = json!(hex(build_id));
@@ -147,16 +289,31 @@ fn identity_json(identity: &DebugIdentity) -> Value {
 /// kept), within [`MAX_DEBUG_FILE_BYTES`].
 type CachedFile = object::read::ReadCache<fs::File>;
 
+fn open(path: &Path) -> Result<fs::File> {
+    fs::File::open(path).with_context(|| format!("opening {}", path.display()))
+}
+
 fn open_cached(path: &Path) -> Result<CachedFile> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    file.seek(SeekFrom::Start(0))?;
+    cached(&open(path)?, path)
+}
+
+/// A cache over the open `file` itself, named `path` in a refusal. Both use
+/// one position in the file; the cache sets it before each read.
+fn cached(file: &fs::File, path: &Path) -> Result<CachedFile> {
     let length = file.metadata()?.len();
     anyhow::ensure!(
         length <= MAX_DEBUG_FILE_BYTES,
         "{} is {length} bytes; debug files of at most {MAX_DEBUG_FILE_BYTES} bytes are read",
         path.display()
     );
-    Ok(object::read::ReadCache::new(file))
+    Ok(object::read::ReadCache::new(file.try_clone()?))
+}
+
+/// The size of an open file and when it was last written, to notice that it
+/// was written to while it was read.
+fn stamp(file: &fs::File) -> Result<(u64, Option<SystemTime>)> {
+    let metadata = file.metadata()?;
+    Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// The size bound of a debug file by its signature, and the files it
@@ -189,9 +346,17 @@ pub fn debug_file_limit(file: &mut fs::File, shown: &Path) -> Result<u64> {
     Ok(max)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Debug files this thread has hashed.
+    pub(super) static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The SHA-256 of a file (hexadecimal), its size and its first 16 bytes,
 /// read in pieces. `path` names the file in a refusal.
-fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, u64, Vec<u8>)> {
+pub(super) fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, u64, Vec<u8>)> {
+    #[cfg(test)]
+    DIGESTS.set(DIGESTS.get() + 1);
     file.seek(SeekFrom::Start(0))?;
     let length = file.metadata()?.len();
     let max = debug_file_limit(file, path)?;
@@ -234,16 +399,63 @@ fn binary_identity(data: &CachedFile) -> (DebugIdentity, Option<String>) {
     (identity, pdb_path)
 }
 
+/// Symbols at one address that are compared with a name.
+const MAX_SYMBOLS_AT: usize = 64;
+
+/// The function symbols of a linked ELF, read when one is first asked for.
+#[derive(Debug)]
+struct Symbols<'a> {
+    file: object::File<'a, &'a CachedFile>,
+    /// Address and index of each, in this order.
+    rows: OnceCell<Vec<(u64, u32)>>,
+}
+
+impl dwarf::FunctionSymbols for Symbols<'_> {
+    fn has(&self, address: u64, name: &str) -> bool {
+        let Some(table) = self.file.symbol_table() else {
+            return false;
+        };
+        let rows = self.rows.get_or_init(|| {
+            // Bit 0 of an ARM function symbol says Thumb.
+            let arm = self.file.architecture() == object::Architecture::Arm;
+            let mut rows: Vec<(u64, u32)> = table
+                .symbols()
+                .filter(|symbol| {
+                    symbol.kind() == object::SymbolKind::Text && symbol.is_definition()
+                })
+                .filter_map(|symbol| {
+                    let index = u32::try_from(symbol.index().0).ok()?;
+                    Some((symbol.address() & !u64::from(arm), index))
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        });
+        rows[rows.partition_point(|row| row.0 < address)..]
+            .iter()
+            .take_while(|row| row.0 == address)
+            .take(MAX_SYMBOLS_AT)
+            .filter_map(|row| table.symbol_by_index(SymbolIndex(row.1 as usize)).ok())
+            .any(|symbol| symbol.name().is_ok_and(|found| found == name))
+    }
+}
+
 /// DWARF sections of an ELF, decompressed within bounds.
 struct ElfDwarf<'a> {
     sections: HashMap<&'static str, std::borrow::Cow<'a, [u8]>>,
+    /// Not for a relocatable object, whose symbols state no address.
+    symbols: Option<Symbols<'a>>,
+    /// Set for a relocatable object, whose sections were relocated.
+    relocated: Option<elf_rel::dwarf::Relocated>,
     little_endian: bool,
     arch: dwarf::Arch,
     build_id: Option<Vec<u8>>,
     problems: Vec<String>,
 }
 
-const DWARF_SECTIONS: [&str; 9] = [
+/// In the order they are admitted: the lists come last, so that a bound cuts
+/// the registers of parameters and not types or names.
+const DWARF_SECTIONS: [&str; 11] = [
     ".debug_info",
     ".debug_abbrev",
     ".debug_str",
@@ -253,24 +465,181 @@ const DWARF_SECTIONS: [&str; 9] = [
     ".debug_ranges",
     ".debug_rnglists",
     ".debug_types",
+    ".debug_loc",
+    ".debug_loclists",
 ];
+
+impl<'a> ElfDwarf<'a> {
+    fn new(file: &object::File<'a, &'a CachedFile>) -> Self {
+        let arch = match file.architecture() {
+            object::Architecture::X86_64 => dwarf::Arch::X86_64,
+            object::Architecture::I386 => dwarf::Arch::X86,
+            object::Architecture::Aarch64 => dwarf::Arch::Aarch64,
+            object::Architecture::Arm => dwarf::Arch::Arm,
+            _ => dwarf::Arch::Other,
+        };
+        ElfDwarf {
+            sections: HashMap::new(),
+            symbols: None,
+            relocated: None,
+            little_endian: file.is_little_endian(),
+            arch,
+            build_id: file.build_id().ok().flatten().map(<[u8]>::to_vec),
+            problems: Vec::new(),
+        }
+    }
+}
+
+/// Whether the ELF `data` holds is a relocatable object (`ET_REL`) of any
+/// machine.
+fn is_relocatable(data: &CachedFile) -> bool {
+    data.read_bytes_at(0, 18).is_ok_and(|header| {
+        header.starts_with(b"\x7fELF")
+            && match header[5] {
+                2 => header[16..18] == [0, 1],
+                _ => header[16..18] == [1, 0],
+            }
+    })
+}
+
+/// The DWARF of the relocatable object `source`, which `data` also reads,
+/// relocated to the addresses of `layout` ([`elf_rel::dwarf`]).
+///
+/// A section is read from the file into a buffer of its own and changed
+/// there, not through `data`, which would keep a second copy of it.
+fn relocated_dwarf<'a>(
+    data: &'a CachedFile,
+    source: &mut fs::File,
+    layout: Option<&elf_rel::dwarf::Layout>,
+) -> Result<ElfDwarf<'a>> {
+    let file = object::File::parse(data).context("the debug file is not an object file")?;
+    let length = source.metadata()?.len();
+    let mut out = ElfDwarf::new(&file);
+    let mut joined = Vec::new();
+    // Bytes expanded, and bytes read: sections that share bytes are not read
+    // more than once in all.
+    let (mut total, mut stored) = (0, 0u64);
+    for name in DWARF_SECTIONS {
+        let gnu_name = name.replacen(".debug_", ".zdebug_", 1);
+        let mut buffer = elf_rel::dwarf::Joined {
+            name,
+            ..Default::default()
+        };
+        let mut whole = true;
+        for section in file.sections() {
+            if !section
+                .name()
+                .is_ok_and(|found| found == name || found == gnu_name)
+            {
+                continue;
+            }
+            let start = buffer.bytes.len();
+            if let Err(problem) = read_part(
+                &section,
+                name,
+                source,
+                length,
+                &mut buffer.bytes,
+                (&mut total, &mut stored),
+                &mut out.problems,
+            ) {
+                out.problems.extend(problem);
+                whole = false;
+                break;
+            }
+            let part = (section.index().0, start, buffer.bytes.len() - start);
+            buffer.parts.push(part);
+        }
+        // With a part missing, offsets into the others would be wrong.
+        if whole && !buffer.parts.is_empty() {
+            joined.push(buffer);
+        }
+    }
+    let relocated = elf_rel::dwarf::relocate(data, source, &mut joined, layout)?;
+    out.relocated = Some(relocated);
+    for buffer in joined {
+        out.sections.insert(buffer.name, buffer.bytes.into());
+    }
+    Ok(out)
+}
+
+/// Append the contents of one debug section to `bytes`, expanded. `Err` is
+/// the reason it was not read, or None when it is among `problems` already.
+fn read_part<'a>(
+    section: &impl ObjectSection<'a>,
+    name: &str,
+    source: &mut fs::File,
+    length: u64,
+    bytes: &mut Vec<u8>,
+    (total, stored): (&mut u64, &mut u64),
+    problems: &mut Vec<String>,
+) -> Result<(), Option<String>> {
+    let range = section
+        .compressed_file_range()
+        .map_err(|error| format!("{name}: {error}"))?;
+    let compressed = range.format != object::CompressionFormat::None;
+    if !admit_section(
+        name,
+        compressed,
+        range.compressed_size,
+        range.uncompressed_size,
+        total,
+        problems,
+    ) {
+        return Err(None);
+    }
+    *stored = stored.saturating_add(range.compressed_size);
+    if *stored > length || bytes.len() as u64 + range.uncompressed_size > MAX_SECTION_BYTES {
+        return Err(Some(format!(
+            "{name} not read: the debug sections of its name are together larger than \
+             {MAX_SECTION_BYTES} bytes, or debug sections share bytes of the file"
+        )));
+    }
+    let size = usize::try_from(range.compressed_size).map_err(|error| error.to_string())?;
+    let read = |source: &mut fs::File, into: &mut Vec<u8>| -> std::io::Result<()> {
+        source.seek(SeekFrom::Start(range.offset))?;
+        into.reserve_exact(size);
+        let read = source.take(range.compressed_size).read_to_end(into)?;
+        if read == size {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    };
+    if !compressed {
+        return read(source, bytes).map_err(|error| Some(format!("{name}: {error}")));
+    }
+    if range.uncompressed_size > max_expansion(size) {
+        return Err(Some(expansion_problem(name, range.uncompressed_size, size)));
+    }
+    let mut packed = Vec::new();
+    read(source, &mut packed).map_err(|error| format!("{name}: {error}"))?;
+    let data = object::CompressedData {
+        format: range.format,
+        data: &packed,
+        uncompressed_size: range.uncompressed_size,
+    }
+    .decompress()
+    .map_err(|error| format!("{name}: {error}"))?
+    .into_owned();
+    if bytes.is_empty() {
+        *bytes = data;
+    } else {
+        bytes.extend_from_slice(&data);
+    }
+    Ok(())
+}
+
+/// A compressed section that claims more than its bytes can hold.
+fn expansion_problem(name: &str, claimed: u64, stored: usize) -> String {
+    format!(
+        "{name} claims {claimed} bytes uncompressed, more than its {stored} stored bytes can hold"
+    )
+}
 
 fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
     let file = object::File::parse(data).context("the debug file is not an object file")?;
-    let arch = match file.architecture() {
-        object::Architecture::X86_64 => dwarf::Arch::X86_64,
-        object::Architecture::I386 => dwarf::Arch::X86,
-        object::Architecture::Aarch64 => dwarf::Arch::Aarch64,
-        object::Architecture::Arm => dwarf::Arch::Arm,
-        _ => dwarf::Arch::Other,
-    };
-    let mut out = ElfDwarf {
-        sections: HashMap::new(),
-        little_endian: file.is_little_endian(),
-        arch,
-        build_id: file.build_id().ok().flatten().map(<[u8]>::to_vec),
-        problems: Vec::new(),
-    };
+    let mut out = ElfDwarf::new(&file);
     let mut total = 0;
     for name in DWARF_SECTIONS {
         let Some(section) = file.section_by_name(name) else {
@@ -294,11 +663,10 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
                 if compressed.format != object::CompressionFormat::None
                     && compressed.uncompressed_size > max_expansion(compressed.data.len())
                 {
-                    out.problems.push(format!(
-                        "{name} claims {} bytes uncompressed, more than its {} stored bytes can \
-                         hold",
+                    out.problems.push(expansion_problem(
+                        name,
                         compressed.uncompressed_size,
-                        compressed.data.len()
+                        compressed.data.len(),
                     ));
                     continue;
                 }
@@ -312,6 +680,10 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
             Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
+    out.symbols = Some(Symbols {
+        file,
+        rows: OnceCell::new(),
+    });
     Ok(out)
 }
 
@@ -333,6 +705,7 @@ struct Import {
     skipped_declared: usize,
     /// Entries of a matched debug file a forced import left in place (T2).
     skipped_matched: usize,
+    skipped_removed: usize,
     slimmed: usize,
     dropped: Vec<String>,
     dropped_count: usize,
@@ -341,15 +714,21 @@ struct Import {
 
 impl Import {
     fn push(&mut self, kind: &'static str, key: String, value: Value) -> bool {
-        let mut value = value;
-        let mut size = annotations::json_size(&value).unwrap_or(usize::MAX);
+        // Both bounds are of what is stored. Packing keeps the value as text
+        // in a JSON string, where each of its quotes takes two bytes: an
+        // entry measured before it may be refused with the whole batch.
+        let stored_bytes = |value: &Value| annotations::json_size(value).unwrap_or(usize::MAX);
+        let mut stored = store::pack(value);
+        let mut size = stored_bytes(&stored);
         if size > SLIM_VALUE_BYTES {
             // Drop the readable parts first: the C text and listed locals.
+            let mut value = store::unpack(&stored).into_owned();
             if let Some(object) = value.as_object_mut() {
                 object.remove("decl");
                 object.remove("locals");
             }
-            size = annotations::json_size(&value).unwrap_or(usize::MAX);
+            stored = store::pack(value);
+            size = stored_bytes(&stored);
             self.slimmed += 1;
         }
         if size > SLIM_VALUE_BYTES {
@@ -369,7 +748,7 @@ impl Import {
         }
         self.bytes += size + key.len() + 64;
         *self.counts.entry(kind).or_default() += 1;
-        self.edits.push(Edit::set(kind, key, store::pack(value)));
+        self.edits.push(Edit::set(kind, key, stored));
         true
     }
 }
@@ -394,6 +773,7 @@ impl Resolver for DebugResolver<'_> {
 fn location_json(location: &Location) -> Value {
     match location {
         Location::Register { name } => json!({"register": name}),
+        Location::Entry { name } => json!({"entry_register": name}),
         Location::Frame { base, offset } => json!({"base": base, "offset": offset}),
         Location::Static { address } => json!({"static": format!("0x{address:x}")}),
         Location::Complex { what } => json!({"complex": what}),
@@ -418,6 +798,20 @@ fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'static str)> {
     }
 }
 
+/// The entries the import of `info` writes: their kind, key and value.
+#[cfg(test)]
+pub(super) fn entries(info: &mut DebugInfo, abi: &Abi, file: &str) -> Vec<(String, String, Value)> {
+    let set = annotations::AnnotationSet::default();
+    let import = convert(info, abi, file, &set, false, false, &HashSet::new());
+    let written = import.edits.into_iter().filter_map(|edit| match edit {
+        Edit::Set {
+            kind, key, value, ..
+        } => Some((kind.to_string(), key, value)),
+        _ => None,
+    });
+    written.collect()
+}
+
 /// The import of `info`. The functions, public functions and globals are
 /// taken out of `info` and each is dropped once its entry is built, so the
 /// model and the import are not both held whole.
@@ -428,6 +822,7 @@ fn convert(
     set: &annotations::AnnotationSet,
     replace: bool,
     forced: bool,
+    removed: &HashSet<(String, String)>,
 ) -> Import {
     let functions = std::mem::take(&mut info.functions);
     let public_functions = std::mem::take(&mut info.public_functions);
@@ -449,6 +844,7 @@ fn convert(
         counts: HashMap::new(),
         skipped_declared: 0,
         skipped_matched: 0,
+        skipped_removed: 0,
         slimmed: 0,
         dropped: Vec::new(),
         dropped_count: 0,
@@ -457,9 +853,12 @@ fn convert(
     // Declared and imported entries are kept unless the caller replaces
     // them. A forced import (a file that did not match the binary) also
     // keeps the entries of a debug file that was not forced (T2).
+    // An entry skipped here must not be one that `outdated` can remove: the
+    // file has it, but the edits do not.
     let keep = |kind: &str, key: &str| -> Keep {
         let Some(entry) = set.get(kind, key) else {
-            return Keep::Write;
+            let gone = !removed.is_empty() && removed.contains(&(kind.to_owned(), key.to_owned()));
+            return if gone { Keep::Removed } else { Keep::Write };
         };
         let value = &entry.value;
         if replace {
@@ -485,6 +884,7 @@ fn convert(
     let skip = |import: &mut Import, kept: Keep| match kept {
         Keep::Declared => import.skipped_declared += 1,
         Keep::Matched => import.skipped_matched += 1,
+        Keep::Removed => import.skipped_removed += 1,
         Keep::Write => {}
     };
     for function in functions {
@@ -498,12 +898,20 @@ fn convert(
             continue;
         }
         // A procedure record without a type (CodeView `T_NOTYPE`, common
-        // in stripped PDBs) and without variables states only the name: it
-        // is stored as a name, not as an unknown-returning prototype.
-        let untyped = matches!(function.signature.ret, Some(Ty::Unknown { .. }))
-            && function.signature.params.is_empty()
-            && function.params.is_empty()
-            && function.locals.is_empty();
+        // in stripped PDBs) states only the name, and its variables are
+        // those of another function ([`NO_FUNCTION_TYPE`]): it is stored as
+        // a name, not as an unknown-returning prototype. So is a function of
+        // a DWARF unit that describes no types.
+        let untyped = function.name_only
+            || match &function.signature.ret {
+                Some(Ty::Unknown { reason, .. }) => {
+                    reason == NO_FUNCTION_TYPE
+                        || function.signature.params.is_empty()
+                            && function.params.is_empty()
+                            && function.locals.is_empty()
+                }
+                _ => false,
+            };
         let mut value = if untyped {
             json!({
                 "source": store::DEBUG_INFO,
@@ -515,6 +923,30 @@ fn convert(
         };
         value["debug_file"] = json!(debug_file);
         mark(&mut value);
+        // `this` is a parameter of the prototype. An import before 0.2.5
+        // left it out of a PDB's, so this one says whether there is one.
+        if info.format == "pdb" && !untyped {
+            let first = function.signature.params.first();
+            let listed = first.is_some_and(|(name, _)| name == THIS);
+            value[THIS] = json!(listed && !function.rust && function.name.contains("::"));
+        }
+        if function.rust && !untyped {
+            value["language"] = json!("rust");
+        } else if function.go && !untyped {
+            value["language"] = json!(store::GO);
+        } else if *abi == Abi::AAPCS32 && !function.c && !untyped {
+            // An `extern "C"` function can take a C++ class, and its name
+            // does not say so. In 32-bit ARM code the parameters behind one
+            // depend on it.
+            value["language"] = json!(store::NOT_C);
+        }
+        let empty = function.signature.ret.is_none() && function.signature.params.is_empty();
+        if info.format == "dwarf" && empty && !function.name_only {
+            value[store::DESCRIBED] = json!(true);
+        }
+        if function.reordered && !untyped {
+            value[store::REORDERED] = json!(true);
+        }
         if let Some(linkage) = &function.linkage_name {
             value["linkage_name"] = json!(linkage);
         }
@@ -523,15 +955,18 @@ fn convert(
         }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {
+                // A compiler can leave out the record of an unused parameter;
+                // the others then name no row, and their place is not known.
                 let location = location_json(&param.location);
-                if !location.is_null() {
+                if !location.is_null() && row["name"].as_str().unwrap_or_default() == param.name {
                     row["location"] = location;
                 }
             }
         }
         let mut slots = Vec::new();
         let mut assumed = false;
-        for variable in function.params.iter().chain(&function.locals) {
+        let variables = function.params.iter().chain(&function.locals);
+        for variable in variables.filter(|_| !untyped) {
             if let Some((offset, base)) = entry_slot(abi, &variable.location)
                 && !variable.name.is_empty()
             {
@@ -553,7 +988,7 @@ fn convert(
         }
         // Locals at a frame slot are in `slots`; the rest (registers,
         // location lists) are counted only, to keep large imports small.
-        if !function.locals.is_empty() {
+        if !function.locals.is_empty() && !untyped {
             value["locals_count"] = json!(function.locals.len());
         }
         if !import.push(store::SIGNATURE, key, value) {
@@ -671,6 +1106,8 @@ enum Keep {
     Declared,
     /// From a debug file that matched; the import is forced.
     Matched,
+    /// Removed after the import that is read again.
+    Removed,
 }
 
 /// Do two identities name the same build?
@@ -719,10 +1156,13 @@ pub fn load_debug_info_with_display(
     // The files are read, checked and converted to the debug model in
     // this block; their bytes are freed before the import is converted
     // and written.
+    let mut relocations = Value::Null;
+    let mut object = false;
     let (info, file_identity, extra_problems, size, sha256, path_shown, own, binary) = {
         // ELF files are read in the ranges their headers and DWARF sections
         // occupy (a cache of file reads), not whole.
-        let binary_file = open_cached(&target.path)?;
+        let binary_source = open(&target.path)?;
+        let binary_file = cached(&binary_source, &target.path)?;
         let (binary, pdb_path) = binary_identity(&binary_file);
         let (debug_path, path_shown, own) = match &request.path {
             Some(path) => (
@@ -743,8 +1183,14 @@ pub fn load_debug_info_with_display(
             Some(path) => displayed_path.unwrap_or(path.as_path()),
             None => target.path.as_path(),
         };
-        let mut debug_source =
-            fs::File::open(debug_path).with_context(|| format!("opening {}", named.display()))?;
+        // One handle: what is hashed is what is read, also when another file
+        // takes the path in between.
+        let mut debug_source = if own {
+            binary_source
+        } else {
+            fs::File::open(debug_path).with_context(|| format!("opening {}", named.display()))?
+        };
+        let before = stamp(&debug_source)?;
         let mut signature = Vec::new();
         (&mut debug_source).take(16).read_to_end(&mut signature)?;
         let is_pdb = signature.starts_with(b"Microsoft C/C++ ");
@@ -830,10 +1276,34 @@ pub fn load_debug_info_with_display(
             let file = if own {
                 &binary_file
             } else {
-                separate = open_cached(debug_path)?;
+                separate = cached(&debug_source, named)?;
                 &separate
             };
-            let elf = match elf_dwarf(file) {
+            let relocatable = is_relocatable(file);
+            object = is_relocatable(&binary_file);
+            if object && !relocatable {
+                return Ok(json!({
+                    "status": "unsupported",
+                    "binary_id": session.binary_id,
+                    "path": path_shown,
+                    "message": "the debug file is linked and this binary is a relocatable object: the addresses in the file are not addresses of this object",
+                }));
+            }
+            if relocatable && let Some(reason) = elf_rel::dwarf::unsupported(file) {
+                return Ok(json!({
+                    "status": "unsupported",
+                    "binary_id": session.binary_id,
+                    "path": path_shown,
+                    "message": reason,
+                }));
+            }
+            let read = if relocatable {
+                object_layout(&binary_file, target.layout.as_deref())
+                    .and_then(|layout| relocated_dwarf(file, &mut debug_source, layout.as_ref()))
+            } else {
+                elf_dwarf(file)
+            };
+            let elf = match read {
                 Ok(elf) => elf,
                 Err(error) => {
                     return Ok(json!({
@@ -881,9 +1351,26 @@ pub fn load_debug_info_with_display(
                 addr: get(".debug_addr"),
                 ranges: get(".debug_ranges"),
                 rnglists: get(".debug_rnglists"),
+                loc: get(".debug_loc"),
+                loclists: get(".debug_loclists"),
                 types: get(".debug_types"),
+                relocated: elf.relocated.as_ref(),
+                symbols: elf
+                    .symbols
+                    .as_ref()
+                    .map(|symbols| symbols as &dyn dwarf::FunctionSymbols),
             };
             let info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
+            if let Some(relocated) = &elf.relocated {
+                relocations = json!({
+                    "layout_version": elf_rel::LAYOUT_VERSION,
+                    "applied": relocated.applied,
+                    "not_applied": relocated.unresolved,
+                });
+                if relocated.unresolved != 0 {
+                    relocations["examples"] = json!(relocated.examples);
+                }
+            }
             (info, file_identity, elf.problems)
         } else {
             return Ok(json!({
@@ -893,6 +1380,14 @@ pub fn load_debug_info_with_display(
                 "message": "the file is neither a PDB (MSF 7.0) nor an ELF with DWARF; Mach-O dSYM bundles and other formats are not read",
             }));
         };
+        if stamp(&debug_source)? != before {
+            return Ok(json!({
+                "status": "failed",
+                "binary_id": session.binary_id,
+                "path": path_shown,
+                "message": "the file was written to while it was read; nothing was imported",
+            }));
+        }
         (
             info,
             file_identity,
@@ -913,8 +1408,16 @@ pub fn load_debug_info_with_display(
             Err(reason) => json!({"result": "forced", "reason": reason}),
         }
     };
-    let set = load(session.root, session.binary_id)?;
+    let stored = annotations::load_stored(session.root, session.binary_id)?;
+    let set = annotations::shown(session.root, session.binary_id, stored.clone());
     let forced = identity_check["result"] == "forced";
+    let removed = match request.again {
+        Some(earlier) => {
+            let own = writer.author.as_deref();
+            annotations::removed_since(session.root, session.binary_id, &set, earlier, own)?
+        }
+        None => HashSet::new(),
+    };
     // Counted before the import takes the functions and globals.
     let counts = json!({
         "types": info.types.len(),
@@ -934,7 +1437,12 @@ pub fn load_debug_info_with_display(
         &set,
         request.replace,
         forced,
+        &removed,
     );
+    let whole = extra_problems.is_empty()
+        && info.is_whole()
+        && !import.truncated
+        && import.dropped_count == 0;
     let mut problems: Vec<String> = extra_problems;
     problems.extend(info.problems.iter().cloned());
     problems.extend(import.dropped.iter().cloned());
@@ -944,11 +1452,12 @@ pub fn load_debug_info_with_display(
     // The stored record names the file, not where it lay on this host (E2):
     // the SHA-256 identifies it, and the operator supplies the path again
     // to read it again. The reply below still shows the path given.
-    let file_entry = json!({
+    let mut file_entry = json!({
         "path": stored_file_name(&path_shown),
         "size": size,
         "sha256": sha256,
         "format": info.format,
+        "reader": READER,
         "version": info.version,
         "identity": identity_json(&file_identity),
         "binary_identity": identity_json(&binary),
@@ -959,6 +1468,22 @@ pub fn load_debug_info_with_display(
         "problem_count": info.problem_count + import.dropped_count,
         "problems": problems,
     });
+    if !relocations.is_null() {
+        file_entry["relocations"] = relocations;
+    }
+    // What an earlier version read from a relocatable object without its
+    // relocations is taken back in the same revision.
+    let mut taken_back = Vec::new();
+    if object {
+        let written: HashSet<(&str, &str)> = import
+            .edits
+            .iter()
+            .map(|edit| (edit.kind(), edit.key()))
+            .collect();
+        taken_back = unplaced_entries(&stored, |kind, key| {
+            written.contains(&(kind, key)) || (kind == store::DEBUG_FILE && key == sha256)
+        });
+    }
     let imported: serde_json::Map<String, Value> = import
         .counts
         .iter()
@@ -976,6 +1501,12 @@ pub fn load_debug_info_with_display(
         },
     });
     answer["debug_file"]["path"] = json!(path_shown);
+    if !taken_back.is_empty() {
+        answer["taken_back"] = json!(taken_back.len());
+        answer["taken_back_note"] = json!(
+            "Entries that an earlier version read from this object's debug information without applying its relocations had wrong names or addresses. They were removed; entries a user or an agent declared were kept."
+        );
+    }
     if import.skipped_matched > 0 {
         answer["skipped_matched"] = json!(import.skipped_matched);
         answer["skipped_matched_note"] = json!(
@@ -986,6 +1517,12 @@ pub fn load_debug_info_with_display(
         answer["skipped_declared"] = json!(import.skipped_declared);
         answer["skipped_note"] = json!(
             "Entries a user or an agent declared were kept; pass replace true to overwrite them with the debug file's."
+        );
+    }
+    if import.skipped_removed > 0 {
+        answer["skipped_removed"] = json!(import.skipped_removed);
+        answer["skipped_removed_note"] = json!(
+            "Entries removed after the earlier import of this file stay away; types-load (load_debug_info) imports them again."
         );
     }
     if import.slimmed > 0 {
@@ -1009,6 +1546,20 @@ pub fn load_debug_info_with_display(
     let info_format = info.format;
     drop(info);
     let mut edits = import.edits;
+    let any_taken_back = !taken_back.is_empty();
+    edits.append(&mut taken_back);
+    let mut kept = 0;
+    if let Some(earlier) = request.again {
+        file_entry[AGAIN] = json!(earlier);
+        let debug_file = store::debug_ref(&sha256);
+        let old = outdated(&set, debug_file, &edits, earlier, writer.author.as_deref());
+        let bytes: usize = old.iter().map(|edit| edit.key().len() + 64).sum();
+        if whole && import.bytes + bytes <= MAX_IMPORT_BYTES {
+            edits.extend(old);
+        } else {
+            kept = old.len();
+        }
+    }
     edits.push(Edit::set(store::DEBUG_FILE, sha256.clone(), file_entry));
     if own {
         // The binary's own DWARF was imported once: a decompile does not
@@ -1019,24 +1570,22 @@ pub fn load_debug_info_with_display(
             super::embedded::MARKER_KEY,
             json!({"format": info_format, "path": "(the binary itself)"}),
         ));
+    } else if info_format == "pdb" && identity_check["result"] == "match" {
+        edits.push(super::symbols::marker(identity_json(&file_identity)));
     }
-    edits.push(Edit::set(
-        store::CONFIG,
-        store::CONFIG_KEY,
-        store::config_value(
-            &target.abi,
-            target.platform,
-            &target.format,
-            &target.architecture,
-        ),
-    ));
+    edits.push(Edit::set(store::CONFIG, store::CONFIG_KEY, target.config()));
+    let mut options = tools::options(writer);
+    if request.again.is_some() {
+        let (root, id) = (session.root, session.binary_id);
+        options.expected_revision = Some(leave_changed(root, id, &set, &sha256, &mut edits)?);
+    }
+    let removals = edits
+        .iter()
+        .filter(|edit| matches!(edit, Edit::Remove { .. }));
+    // An import that is taken back is counted as that, whole.
+    let gone = if any_taken_back { 0 } else { removals.count() };
     // The batch moves into the store: a large import is held once.
-    let applied = annotations::apply_owned(
-        session.root,
-        session.binary_id,
-        edits,
-        &tools::options(writer),
-    )?;
+    let applied = annotations::apply_owned(session.root, session.binary_id, edits, &options)?;
     let (status, revision) = match &applied {
         Applied::Applied { revision, .. } => {
             (if partial { "partial" } else { "applied" }, *revision)
@@ -1052,15 +1601,107 @@ pub fn load_debug_info_with_display(
             );
             ("failed", *revision)
         }
-        Applied::Conflict { revision, .. } => ("conflict", *revision),
+        Applied::Conflict { revision, .. } => {
+            if request.again.is_some() {
+                let next = forget_attempt(session.root, session.binary_id, &sha256, writer)?;
+                answer["reason"] = json!(if next {
+                    "the annotations were changed while the debug information was read; the next decompile reads it again"
+                } else {
+                    "the annotations were changed while the debug information was read"
+                });
+            }
+            ("conflict", *revision)
+        }
     };
     answer["status"] = json!(status);
     answer["revision"] = json!(revision);
     answer["total_ms"] = json!(started.elapsed().as_millis() as u64);
+    if matches!(applied, Applied::Rejected { .. } | Applied::Conflict { .. }) {
+        // The batch is stored whole or not at all.
+        answer["imported"] = json!({});
+        answer["next"] =
+            json!("Nothing of this debug file was stored; what was imported before is unchanged.");
+        return Ok(answer);
+    }
+    for (count, value, note) in [
+        (
+            OUTDATED_REMOVED,
+            gone,
+            "signatures and globals of the earlier import were removed: the file, now read whole, has none at their addresses.",
+        ),
+        (
+            OUTDATED_KEPT,
+            kept,
+            "signatures and globals of the earlier import are not in this reading, which did not cover the whole file; they stay and may be wrong.",
+        ),
+    ] {
+        if value > 0 {
+            answer[count] = json!(value);
+            answer[format!("{count}_note")] = json!(format!("{value} {note}"));
+        }
+    }
     answer["next"] = json!(
         "decompile now shows the debug file's names, prototypes, locals and field accesses where they match exactly; types lists what was imported; remove_types with debug_file removes it."
     );
     Ok(answer)
+}
+
+/// Where the layout at `path` put the sections of the relocatable object
+/// `object`; None when the binary is not one.
+fn object_layout(
+    object: &CachedFile,
+    path: Option<&Path>,
+) -> Result<Option<elf_rel::dwarf::Layout>> {
+    let Some(path) = path.filter(|_| is_relocatable(object)) else {
+        return Ok(None);
+    };
+    let image = open_cached(path)?;
+    elf_rel::dwarf::Layout::read(object, &image).map(Some)
+}
+
+/// The debug files recorded for a relocatable object whose names and
+/// addresses are not those of its layout: 0.2.4 read the DWARF of an object
+/// without applying its relocations and recorded nothing about them.
+pub(super) fn unplaced_files(
+    set: &annotations::AnnotationSet,
+) -> impl Iterator<Item = (&str, &Value)> {
+    set.kind(store::DEBUG_FILE)
+        .map(|(sha256, entry)| (sha256, &entry.value))
+        .filter(|(_, value)| {
+            value["format"] == "dwarf"
+                && value["relocations"]["layout_version"] != elf_rel::LAYOUT_VERSION
+        })
+}
+
+/// Edits that remove the [`unplaced_files`] and what was read from them,
+/// except the entries `keep` names. What a user or an agent stated is not
+/// from a debug file and stays.
+pub(super) fn unplaced_entries(
+    set: &annotations::AnnotationSet,
+    keep: impl Fn(&str, &str) -> bool,
+) -> Vec<Edit> {
+    let files: HashSet<&str> = unplaced_files(set)
+        .map(|(sha256, _)| store::debug_ref(sha256))
+        .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let from_them = |kind: &str, key: &str, value: &Value| match kind {
+        store::DEBUG_FILE => files.contains(store::debug_ref(key)),
+        _ => {
+            value["source"] == store::DEBUG_INFO
+                && value["debug_file"]
+                    .as_str()
+                    .is_some_and(|file| files.contains(store::debug_ref(file)))
+        }
+    };
+    store::KINDS
+        .into_iter()
+        .filter(|kind| *kind != store::CONFIG)
+        .flat_map(|kind| set.kind(kind).map(move |(key, entry)| (kind, key, entry)))
+        .filter(|(kind, key, entry)| from_them(kind, key, &entry.value) && !keep(kind, key))
+        .map(|(kind, key, _)| Edit::remove(kind, key))
+        .collect()
 }
 
 fn refused(
@@ -1086,6 +1727,133 @@ fn refused(
         answer["binary_pdb_path"] = json!(pdb_path);
     }
     answer
+}
+
+#[cfg(test)]
+mod changed_meanwhile_tests {
+    use super::*;
+    use crate::strings::{fixtures, import_fixture};
+
+    /// A store whose debug file "file" an earlier version imported, with the
+    /// entries `a` to `d`.
+    fn imported(name: &str) -> (fixtures::Scratch, String) {
+        let scratch = fixtures::Scratch::new(name);
+        let id = import_fixture(&scratch.0, &fixtures::elf64());
+        let entries = ["a", "b", "c", "d"].map(|key| Edit::set(store::SIGNATURE, key, "old"));
+        let record = Edit::set(store::DEBUG_FILE, "file", json!({"format": "dwarf"}));
+        write(&scratch.0, &id, &[&entries[..], &[record]].concat());
+        (scratch, id)
+    }
+
+    fn write(root: &Path, id: &str, edits: &[Edit]) {
+        let applied = annotations::apply(root, id, edits, &Default::default()).unwrap();
+        assert!(matches!(applied, Applied::Applied { .. }), "{applied:?}");
+    }
+
+    /// What a second reading writes: `new` everywhere, and `d` is gone.
+    fn reading() -> Vec<Edit> {
+        let mut edits = ["a", "b", "c", "e"]
+            .map(|key| Edit::set(store::SIGNATURE, key, "new"))
+            .to_vec();
+        edits.push(Edit::remove(store::SIGNATURE, "d"));
+        edits.push(Edit::set(
+            store::DEBUG_FILE,
+            "file",
+            json!({"reader": READER}),
+        ));
+        edits
+    }
+
+    fn apply(
+        root: &Path,
+        id: &str,
+        set: &annotations::AnnotationSet,
+        between: impl FnOnce(),
+    ) -> Applied {
+        let mut edits = reading();
+        between();
+        let revision = leave_changed(root, id, set, "file", &mut edits).unwrap();
+        let options = annotations::WriteOptions {
+            expected_revision: Some(revision),
+            ..Default::default()
+        };
+        annotations::apply_owned(root, id, edits, &options).unwrap()
+    }
+
+    #[test]
+    fn what_was_written_while_a_file_was_read_again_stays() {
+        let (scratch, id) = imported("changed-meanwhile");
+        let (root, id) = (&*scratch.0, id.as_str());
+        let set = annotations::load_stored(root, id).unwrap();
+        let applied = apply(root, id, &set, || {
+            write(
+                root,
+                id,
+                &[
+                    Edit::set(store::SIGNATURE, "a", "ours"),
+                    Edit::remove(store::SIGNATURE, "b"),
+                    Edit::set(store::SIGNATURE, "d", "ours"),
+                ],
+            );
+        });
+        assert!(matches!(applied, Applied::Applied { .. }), "{applied:?}");
+        let set = annotations::load_stored(root, id).unwrap();
+        let value = |key| Some(set.get(store::SIGNATURE, key)?.value.clone());
+        let expected = [
+            ("a", Some(json!("ours"))),
+            ("b", None),
+            ("c", Some(json!("new"))),
+            ("d", Some(json!("ours"))),
+            ("e", Some(json!("new"))),
+        ];
+        for (key, expected) in expected {
+            assert_eq!(value(key), expected, "{key}");
+        }
+    }
+
+    /// Somebody removed the import or loaded the file while it was read.
+    #[test]
+    fn a_reading_writes_nothing_when_the_record_of_its_file_changed() {
+        for (name, change) in [
+            ("record-removed", Edit::remove(store::DEBUG_FILE, "file")),
+            (
+                "record-changed",
+                Edit::set(store::DEBUG_FILE, "file", json!({"loaded": true})),
+            ),
+        ] {
+            let (scratch, id) = imported(name);
+            let (root, id) = (&*scratch.0, id.as_str());
+            let set = annotations::load_stored(root, id).unwrap();
+            let applied = apply(root, id, &set, || write(root, id, &[change]));
+            assert!(matches!(applied, Applied::Conflict { .. }), "{applied:?}");
+            let set = annotations::load_stored(root, id).unwrap();
+            let entry = set.get(store::SIGNATURE, "c").unwrap();
+            assert_eq!(entry.value, json!("old"), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_attempt_that_stored_nothing_is_made_again() {
+        let (scratch, id) = imported("attempt-forgotten");
+        let (root, id) = (&*scratch.0, id.as_str());
+        let writer = Writer {
+            by: annotations::Source::Agent,
+            author: None,
+            expected_revision: None,
+        };
+        let mark = || attempt(&annotations::load_stored(root, id).unwrap(), "file");
+        let forget = || forget_attempt(root, id, "file", &writer).unwrap();
+        assert!(!forget(), "no attempt was made");
+        let (edit, first) = mark().unwrap();
+        write(root, id, &[edit]);
+        assert!(mark().is_none());
+        assert!(forget());
+        // The next one keeps the revision of the import.
+        assert_eq!(mark().unwrap().1, first);
+        write(root, id, &[Edit::remove(store::DEBUG_FILE, "file")]);
+        assert!(!forget());
+        assert!(mark().is_none(), "it is not brought back");
+    }
 }
 
 #[cfg(test)]
@@ -1176,6 +1944,113 @@ mod section_budget_tests {
         assert_eq!(max_expansion(usize::MAX), u64::MAX);
     }
 
+    fn object_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/object_dwarf")
+            .join(name)
+    }
+
+    /// A compressed section of a relocatable object is expanded and then
+    /// relocated: its rows count bytes of the expanded section.
+    #[test]
+    fn compressed_sections_of_an_object_are_expanded_and_then_relocated() {
+        let read = |name: &str| -> HashMap<&'static str, Vec<u8>> {
+            let path = object_fixture(name);
+            let image = elf_rel::layout(&fs::read(&path).unwrap(), &"0".repeat(64)).unwrap();
+            let mut source = open(&path).unwrap();
+            let data = cached(&source, &path).unwrap();
+            let layout = elf_rel::dwarf::Layout::read(&data, &image.bytes[..]).unwrap();
+            let elf = relocated_dwarf(&data, &mut source, Some(&layout)).unwrap();
+            assert!(elf.problems.is_empty(), "{name}: {:?}", elf.problems);
+            elf.sections
+                .into_iter()
+                .map(|(name, bytes)| (name, bytes.into_owned()))
+                .collect()
+        };
+        let plain = read("pair-x86_64.o");
+        assert!(plain.contains_key(".debug_info") && plain.contains_key(".debug_str"));
+        assert_eq!(read("compressed-x86_64.o"), plain);
+    }
+
+    /// Hash, sections and relocation rows come from one open file: another
+    /// file at its path changes none of them, and a write to the file itself
+    /// is noticed.
+    #[test]
+    fn a_replaced_file_is_not_read_and_a_changed_one_is_noticed() {
+        let folder = std::env::temp_dir().join(format!("zword-onehandle-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (path, aside) = (folder.join("object.o"), folder.join("aside.o"));
+        let (first, second) = (
+            object_fixture("one-x86_64.o"),
+            object_fixture("pair-x86_64.o"),
+        );
+        let sections = |file: &mut fs::File, path: &Path| -> HashMap<&'static str, Vec<u8>> {
+            let data = cached(file, path).unwrap();
+            let elf = relocated_dwarf(&data, file, None).unwrap();
+            elf.sections
+                .into_iter()
+                .map(|(name, bytes)| (name, bytes.into_owned()))
+                .collect()
+        };
+        fs::copy(&first, &path).unwrap();
+        let mut file = open(&path).unwrap();
+        let before = stamp(&file).unwrap();
+        let whole = sections(&mut file, &path);
+        fs::rename(&path, &aside).unwrap();
+        fs::copy(&second, &path).unwrap();
+        assert_eq!(
+            digest_file(&mut file, &path).unwrap().0,
+            hex(&Sha256::digest(fs::read(&first).unwrap()))
+        );
+        assert_eq!(sections(&mut file, &path), whole);
+        assert_ne!(sections(&mut open(&path).unwrap(), &path), whole);
+        assert_eq!(stamp(&file).unwrap(), before);
+        // Written in place, with the same length.
+        let writer = fs::OpenOptions::new().write(true).open(&aside).unwrap();
+        writer.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_ne!(stamp(&file).unwrap(), before);
+        drop((writer, file));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&aside).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    /// The size a compressed section claims is checked before anything is
+    /// reserved for it, and nothing is read from the section.
+    #[test]
+    fn a_compressed_section_of_an_object_that_claims_too_much_is_not_read() {
+        let whole = fs::read(object_fixture("compressed-x86_64.o")).unwrap();
+        let range = object::File::parse(&whole[..])
+            .unwrap()
+            .section_by_name(".debug_info")
+            .unwrap()
+            .compressed_file_range()
+            .unwrap();
+        // The compressed bytes follow the header: type, reserved, size, align.
+        let size = range.offset as usize - 16;
+        let folder = std::env::temp_dir().join(format!("zword-objdwarf-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        for claimed in [MAX_SECTION_BYTES + 1, MAX_SECTION_BYTES] {
+            let mut damaged = whole.clone();
+            damaged[size..size + 8].copy_from_slice(&claimed.to_le_bytes());
+            let path = folder.join(format!("{claimed}.o"));
+            fs::write(&path, &damaged).unwrap();
+            let mut source = open(&path).unwrap();
+            let data = cached(&source, &path).unwrap();
+            let elf = relocated_dwarf(&data, &mut source, None).unwrap();
+            assert!(!elf.sections.contains_key(".debug_info"));
+            assert!(
+                elf.problems.iter().any(|text| text.contains(".debug_info")),
+                "{:?}",
+                elf.problems
+            );
+            drop(elf);
+            drop((data, source));
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&folder).unwrap();
+    }
+
     /// T2: a forced import marks every entry it writes and leaves the
     /// entries of a matched debug file in place.
     #[test]
@@ -1221,6 +2096,7 @@ mod section_budget_tests {
             &set,
             false,
             true,
+            &HashSet::new(),
         );
         assert_eq!(forced.skipped_matched, 1);
         let rows = written(&forced);
@@ -1236,6 +2112,7 @@ mod section_budget_tests {
             &set,
             true,
             true,
+            &HashSet::new(),
         );
         assert_eq!(written(&replaced).len(), 2);
         let matched_import = convert(
@@ -1245,6 +2122,7 @@ mod section_budget_tests {
             &set,
             false,
             false,
+            &HashSet::new(),
         );
         let rows = written(&matched_import);
         assert_eq!(rows.len(), 2);
@@ -1252,6 +2130,135 @@ mod section_budget_tests {
             rows.iter()
                 .all(|(_, value)| value["forced"].is_null() && value["layout"] == "observed")
         );
+    }
+
+    /// The record of an exception filter has no type, and the parameters in
+    /// it are those of the function around it.
+    #[test]
+    fn a_function_without_a_type_is_stored_by_its_name() {
+        use crate::types::model::{Abi, Function, Signature, Ty, Variable};
+        let int = || Ty::Base {
+            name: "int".into(),
+            size: 4,
+            encoding: crate::types::model::Encoding::Signed,
+        };
+        let stored = |reason: &str| {
+            let variable = |name: &str, offset| Variable {
+                name: name.into(),
+                ty: int(),
+                location: Location::Frame {
+                    base: "rsp".into(),
+                    offset,
+                },
+            };
+            let mut info = DebugInfo {
+                format: "pdb",
+                functions: vec![Function {
+                    name: "read$filt$0".into(),
+                    linkage_name: None,
+                    low: 0x1000,
+                    high: Some(0x1010),
+                    signature: Signature {
+                        ret: Some(Ty::Unknown {
+                            reason: reason.into(),
+                            size: None,
+                        }),
+                        params: vec![("fd".into(), int())],
+                        ..Default::default()
+                    },
+                    params: vec![variable("fd", 8)],
+                    reordered: false,
+                    name_only: false,
+                    locals: vec![variable("count", 0x20)],
+                    external: false,
+                    rust: false,
+                    c: false,
+                    go: false,
+                }],
+                ..Default::default()
+            };
+            let import = convert(
+                &mut info,
+                &Abi::WIN64,
+                &"a".repeat(16),
+                &annotations::AnnotationSet::default(),
+                false,
+                false,
+                &HashSet::new(),
+            );
+            let Some(Edit::Set { value, .. }) = import.edits.first() else {
+                panic!("nothing was stored");
+            };
+            store::unpack(value).into_owned()
+        };
+        let value = stored(NO_FUNCTION_TYPE);
+        assert_eq!(value["name"], "read$filt$0");
+        assert_eq!(value["name_only"], true, "{value}");
+        for key in ["params", "slots", "locals_count", "return"] {
+            assert!(value[key].is_null(), "{key}: {value}");
+        }
+        // The record of a type that is not read has its own variables.
+        let value = stored("type 0x1234 is not a procedure type");
+        assert_eq!(value["params"][0]["name"], "fd", "{value}");
+        assert_eq!(value["locals_count"], 1, "{value}");
+    }
+
+    /// A structure whose value fits an entry and whose packed form does not
+    /// made the store refuse the whole import (python313.dll has one).
+    #[test]
+    fn an_entry_is_measured_as_it_is_stored() {
+        use crate::types::model::{Abi, DefKind, Encoding, Field, Ty, TypeDef};
+        let set = annotations::AnnotationSet::default();
+        let int = Ty::Base {
+            name: "int".into(),
+            size: 4,
+            encoding: Encoding::Signed,
+        };
+        let mut only_unpacked = 0;
+        for fields in (300..1500).step_by(20) {
+            let mut large = TypeDef::new(DefKind::Struct, "Large");
+            large.size = Some(fields * 4);
+            large.fields = (0..fields)
+                .map(|index| Field {
+                    name: format!("member_{index}"),
+                    ty: int.clone(),
+                    offset: index * 4,
+                    bits: None,
+                })
+                .collect();
+            let mut info = DebugInfo {
+                types: vec![large, TypeDef::new(DefKind::Struct, "Small")],
+                ..Default::default()
+            };
+            let import = convert(
+                &mut info,
+                &Abi::SYSV_X86_64,
+                &"a".repeat(16),
+                &set,
+                false,
+                false,
+                &HashSet::new(),
+            );
+            let mut total = 0;
+            for edit in &import.edits {
+                let Edit::Set { key, value, .. } = edit else {
+                    unreachable!("an import only sets entries");
+                };
+                let stored = annotations::json_size(value).unwrap();
+                assert!(
+                    stored <= annotations::MAX_VALUE_BYTES,
+                    "{key} with {fields} fields is stored in {stored} bytes"
+                );
+                total += stored + key.len();
+                let unpacked = annotations::json_size(&*store::unpack(value)).unwrap();
+                only_unpacked += usize::from(import.slimmed > 0 && unpacked <= SLIM_VALUE_BYTES);
+            }
+            assert!(import.bytes >= total, "{} < {total}", import.bytes);
+            // The entry beside it is imported whatever becomes of the large one.
+            assert!(import.edits.iter().any(|edit| edit.key() == "Small"));
+            assert_eq!(import.edits.len() + import.dropped_count, 2);
+        }
+        assert!(only_unpacked > 0, "no size reached the bound");
     }
 }
 
@@ -1337,6 +2344,7 @@ mod pinned_tests {
             force: false,
             replace: false,
             dry_run: true,
+            again: None,
         };
         let shown = Path::new("admitted/t64.pdb");
         let error =

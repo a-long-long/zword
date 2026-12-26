@@ -47,10 +47,12 @@ use crate::{
     nav_format::{self, Source, ViewOrigin},
 };
 
-use super::abi::{AbiId, AssignStatus, Place};
+use super::abi::{AbiId, AssignStatus, Assignment, Place};
 use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
+use super::id_hash::InputMap;
 use super::protos::{self, Family};
+use super::void_callees::{Left, NoResult};
 
 /// Names the name sources and their rules. A change to either is a new
 /// version, and a new digest. v4 was taken by three separate batch 5
@@ -87,7 +89,7 @@ const WINDOW_OVERLAP: usize = 32;
 /// Images whose names one process keeps.
 const MAX_CACHED_IMAGES: usize = 8;
 /// Longest printed name.
-const MAX_NAME_BYTES: usize = 160;
+pub(crate) const MAX_NAME_BYTES: usize = 160;
 
 /// Digest of everything that decides the answers besides the binary: this
 /// module's version and the prototype database.
@@ -137,6 +139,25 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let owners = semantic.has_unwind_owners();
     let pointers = semantic.has_call_pointers();
     let widths = semantic.has_call_widths();
+    let arm_calls = semantic.has_arm_call_arguments();
+    let arm_output = arm32_output_profile(semantic);
+    let zeroes = semantic.has_pe_zeroed_arguments();
+    let slots = semantic.has_string_slots();
+    let plt_arguments = semantic.has_plt_arguments();
+    let i386_stack = semantic.has_elf_i386_stack_words();
+    // Bit 108 asks `CalleeSource::caller_structs`.
+    let structs = semantic.has_caller_structs();
+    // Bit 95 asks `CalleeSource::caller_widths`.
+    let extended = semantic.has_arm32_caller_widths();
+    // Bit 96 asks `CalleeSource::forwarded_pointers`.
+    let forwarded = semantic.has_forwarded_pointers();
+    // Bit 98 asks `CalleeSource::itanium_name`.
+    let itanium = semantic.has_itanium_names();
+    // Bit 60 asks `CalleeSource::fixed_prototype` where the row shows XMM
+    // values.
+    let fixed = semantic.has_win64_declared_floats();
+    // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
+    let arm_stubs = semantic.names_arm32_import_stubs();
     if !coverage
         && !evidence
         && !code_addresses
@@ -146,10 +167,20 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !owners
         && !pointers
         && !widths
+        && !zeroes
+        && !slots
+        && !plt_arguments
+        && !i386_stack
+        && !structs
+        && !extended
+        && !forwarded
+        && !itanium
+        && !fixed
+        && !arm_stubs
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 9]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -168,6 +199,18 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 owners,
                 pointers,
                 widths,
+                arm_calls,
+                zeroes,
+                slots,
+                plt_arguments,
+                i386_stack,
+                arm_output,
+                structs,
+                extended,
+                forwarded,
+                itanium,
+                fixed,
+                arm_stubs,
             ],
         ))
         .or_insert_with(|| {
@@ -182,6 +225,39 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (owners, "\0unwind-branch-owners/v1"),
                 (pointers, "\0call-pointers/v1"),
                 (widths, "\0call-widths/v1"),
+                (arm_calls, "\0arm-call-arguments/v1"),
+                (zeroes, "\0pe-zeroed-arguments/v1"),
+                (slots, "\0string-slots/v1"),
+                (plt_arguments, "\0elf-plt-arguments/v1"),
+                (i386_stack, "\0elf-i386-stack-entry/v1"),
+                (arm_output, "\0arm32-output-layout/v1"),
+                (structs, "\0caller-structs/v1"),
+                (extended, "\0arm32-caller-widths/v1"),
+                (forwarded, "\0forwarded-pointers/v1"),
+                // v2: a name's decoded spelling is one table spelling's
+                // in the image, by a tag where it has to be
+                // (`ItaniumCensus`), and has words for `*`, `&`, `&&`, a
+                // negative literal and a `const` member function. v3: no
+                // spelling is a name of the printer's own
+                // (`printer_names`), and a name the image's bound left
+                // mangled is an answer. v4: such a name is no answer
+                // again (it changes nothing of a function's text, status
+                // or unknowns), and a name asked about by two printed
+                // forms is recorded for each. v5: the symbol of a PLT
+                // stub or of an import transfer takes the name of its
+                // definition or slot, also where the released profiles
+                // print that decoded or the table holds another symbol
+                // spelled alike. v6: a released name another table
+                // spelling prints or is prints its decoded or tagged
+                // spelling, a symbol named from elsewhere prints what
+                // the header of its definition prints, one the tables
+                // hold another name for at its address prints its own
+                // name where that is its alone, and a PLT stub has a
+                // name of its own. The bit is not released: v1 to v5
+                // were never in a published build.
+                (itanium, "\0itanium-names/v6"),
+                (fixed, "\0win64-fixed-prototypes/v1"),
+                (arm_stubs, "\0arm32-import-stubs/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -719,9 +795,21 @@ struct Entry {
     split: u32,
     library: Option<Box<str>>,
     source: NameSource,
+    /// An unambiguous sized ELF i386 definition (`Builder::elf_i386_entries`).
+    elf_i386_entry: bool,
 }
 
 impl Entry {
+    /// The library and symbol of the import this entry reaches, where the
+    /// tables name the library.
+    fn bound_import(&self) -> Option<(&str, &str)> {
+        matches!(
+            self.source,
+            NameSource::ImportStub | NameSource::ImportSlot | NameSource::JumpThunk
+        )
+        .then(|| self.library.as_deref().map(|library| (library, self.raw())))?
+    }
+
     fn new(name: &str, raw: &str, library: Option<Box<str>>, source: NameSource) -> Self {
         let mut text = String::with_capacity(name.len() + raw.len());
         text.push_str(name);
@@ -731,6 +819,7 @@ impl Entry {
             split: u32::try_from(name.len()).expect("a callee name is shorter than 4 GiB"),
             library,
             source,
+            elf_i386_entry: false,
         }
     }
 
@@ -745,6 +834,58 @@ impl Entry {
     }
 }
 
+/// What the prototype tables declare for one import of a PE image, or, as
+/// to [`Self::fixed`], of an x86-64 ELF or Mach-O image.
+#[derive(Debug, Clone, Copy)]
+struct ImportRow {
+    /// [`CalleeNames::prototype_for`].
+    prototype: Option<Prototype>,
+    /// The declaration that fixes the place of every parameter, and whether
+    /// one of them is in an XMM register (`calls::x64::fixed`).
+    fixed: Option<(Prototype, bool)>,
+}
+
+/// The most rows [`ImportRows`] holds. An import past them is looked up
+/// each time it is asked about.
+const MAX_IMPORT_ROWS: usize = 1 << 14;
+
+/// The rows of the imports asked about so far, by library and symbol: every
+/// call of an import asks several times. A row depends on its key and the
+/// image's format and architecture alone, so the order of the questions
+/// changes no answer.
+#[derive(Debug, Default)]
+struct ImportRows {
+    libraries: InputMap<Box<str>, InputMap<Box<str>, ImportRow>>,
+    held: usize,
+}
+
+impl ImportRows {
+    fn insert(&mut self, library: &str, symbol: &str, row: ImportRow) {
+        // The tables have no name longer than the first bound.
+        if symbol.len().max(library.len()) <= protos::MAX_SYMBOL_BYTES
+            && self.held < MAX_IMPORT_ROWS
+        {
+            let symbols = self.libraries.entry(library.into()).or_default();
+            symbols.insert(symbol.into(), row);
+            self.held += 1;
+        }
+    }
+}
+
+/// What the names in one image say returns nothing, each list ascending.
+#[derive(Debug, Default)]
+struct VoidNames {
+    /// Imports, exports of Windows libraries, and `operator delete`: a name of
+    /// one of these is that of the declared function
+    /// (`CalleeSource::declared_void`).
+    functions: Vec<u64>,
+    slots: Vec<u64>,
+    /// Functions of the image that have the name of a library function. It can
+    /// be another function: many programs have an `error` that returns a
+    /// number.
+    own: Vec<u64>,
+}
+
 /// The names of one image's call targets.
 #[derive(Debug, Default)]
 pub struct CalleeNames {
@@ -753,17 +894,32 @@ pub struct CalleeNames {
     /// The image is a linked ARM ELF that declares the hard-float AAPCS32
     /// (`Image::arm32_vfp_arguments`).
     arm32_vfp_arguments: bool,
-    functions: HashMap<u64, Entry>,
+    /// The image is one that says it passes numbers in the core registers
+    /// (`Image::arm32_float_abi`).
+    arm32_core_numbers: bool,
+    /// Verified on the same image as the VFP declaration. A later
+    /// callee-body lookup need not be able to reopen the snapshot.
+    arm32_output_layout: bool,
+    /// What zword gave the laid-out image of a PlayStation Vita module
+    /// (`CalleeSource::names_globals`).
+    vita: Option<Arc<crate::vita::layout::Given>>,
+    /// The separate symbol reader lost access to the opened i386 image.
+    /// A malformed or unsupported table is an ordinary negative answer.
+    elf_i386_symbols_unavailable: bool,
+    functions: InputMap<u64, Entry>,
     /// Selected definitions whose printed identifier is the exact table
     /// spelling and has just one address. Sorted for value lookups.
     exact_starts: Vec<u64>,
-    slots: HashMap<u64, Entry>,
-    objc_arc_registers: HashMap<u64, ObjcArcRegister>,
+    /// Exact ELF function exports naming fixed table candidates, in address order.
+    plt_declarations: Vec<u64>,
+    plt_slots: Vec<(u64, u64)>,
+    slots: InputMap<u64, Entry>,
+    objc_arc_registers: InputMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
     /// Objective-C selector-reference slots and their selectors.
-    objc_selectors: HashMap<u64, Box<str>>,
+    objc_selectors: InputMap<u64, Box<str>>,
     /// Objective-C class- and super-reference slots and the class named.
-    objc_classes: HashMap<u64, Box<str>>,
+    objc_classes: InputMap<u64, Box<str>>,
     /// A table was unreadable or a bound was reached: a missing name is
     /// then not evidence that the target has none.
     pub partial: bool,
@@ -774,6 +930,14 @@ pub struct CalleeNames {
     /// Bits 123 and 124. Only the resolved ABI masks survive the bounded
     /// code walk.
     call_evidence: OnceLock<super::return_uses::call_pointers::Answers>,
+    /// The same with the forwarded pointer types (bit 96), made only when
+    /// that layer asks; its masks are those of `call_evidence`, which then
+    /// answers from it.
+    forwarded_evidence: OnceLock<super::return_uses::call_pointers::Answers>,
+    /// Bits 116 and 117: the same of ARM32 and AArch64 code, for the
+    /// functions asked so far: for the sweep plans of an earlier analyzer,
+    /// and for every other question (`callee_reads::analyzes_as_current`).
+    arm_evidence: [super::return_uses::call_pointers::arm::Cache; 2],
     /// The bytes of the image's read-only string sections, for
     /// `CalleeSource::string_at`.
     strings: StringSections,
@@ -781,13 +945,53 @@ pub struct CalleeNames {
     /// for the readable-structure layer's literals only.
     log_strings: StringSections,
     /// Data objects symbol tables name, by address.
-    data: HashMap<u64, Box<str>>,
+    data: InputMap<u64, Box<str>>,
+    /// The addresses of `data` (and the slots of `data_slots`) whose
+    /// printed name is a mangled Itanium name that printing cut or changed
+    /// (`itanium_changed`), ascending: such a name is not decoded
+    /// (`CalleeSource::itanium_name`).
+    itanium_data_changed: Vec<u64>,
+    itanium_data_slots_changed: Vec<u64>,
+    /// Bit 98: which names of the tables print their decoded spelling,
+    /// read once, when the first is asked for ([`ItaniumCensus`]).
+    itanium_census: OnceLock<ItaniumCensus>,
+    /// Whether the tables print some mangled Itanium name decoded
+    /// already (`Self::released_symbol`): read once.
+    itanium_released: OnceLock<bool>,
+    /// Read once, when the first is asked for.
+    void_names: OnceLock<VoidNames>,
+    /// Bit 98: the import slots of an ELF x86-64 image that are bound to
+    /// a symbol the image itself defines, with the address of the
+    /// definition and the symbol as the relocation spells it, by slot. No
+    /// other table names such a slot.
+    export_slots: Vec<(u64, u64, Box<str>)>,
+    /// Bit 98: the mangled Itanium symbols of `export_slots` that the
+    /// tables do not hold, because they print another table spelling at
+    /// the address (`_ZNKSt13runtime_error4whatEv` where the tables kept
+    /// `_ZNKSt11logic_error4whatEv`): the address and the symbol,
+    /// ascending, at most [`ItaniumCensus::MAX_ALIASES`].
+    itanium_aliases: Vec<(u64, Box<str>)>,
+    /// Bit 98: the PLT stubs of an ELF x86-64 image and the slot each
+    /// jumps through, by stub (`ItaniumCensus::stub_names`).
+    plt_stubs: Vec<(u64, u64)>,
+    /// The stubs of `plt_stubs` that lead to an export of the image, by the
+    /// export: `(definition, stub)`, built on first use.
+    own_stubs: OnceLock<Vec<(u64, u64)>>,
+    /// Another ELF image: its import slots and stubs that lead to an export
+    /// of its own. They name nothing.
+    own_exports: OwnExports,
+    /// The store and binary the census of a stored image is kept in
+    /// (`census_store`).
+    census_store: Option<(PathBuf, String)>,
     /// The cache view of a dyld image, and the targets outside the image
     /// resolved through it so far.
     dyld: Option<DyldView>,
     dyld_resolved: Mutex<HashMap<u64, Option<String>>>,
+    /// The declarations of the imports calls of a PE image asked about so
+    /// far.
+    import_rows: Mutex<ImportRows>,
     /// The `crate::libid` rule that named each identified routine.
-    identified: HashMap<u64, &'static str>,
+    identified: InputMap<u64, &'static str>,
     /// MSVC delay-load tail-merge routines (see `Builder::pe_delay_thunks`):
     /// a jump to one with the address of a delay-load import's address
     /// table row in rax reaches that import.
@@ -795,7 +999,7 @@ pub struct CalleeNames {
     /// The address table rows of delay-load imports.
     delay_rows: std::collections::HashSet<u64>,
     /// Decoded delay-load thunks: entry to (tail merge, row).
-    delay_thunks: HashMap<u64, (u64, u64)>,
+    delay_thunks: InputMap<u64, (u64, u64)>,
     /// Control Flow Guard dispatch routines and thunks, and their slots, in
     /// an image whose load configuration names none (see
     /// `Builder::pe_guard_without_load_config`). Only semantic row 81 and
@@ -804,23 +1008,23 @@ pub struct CalleeNames {
     guard_dispatch_slots: BTreeSet<u64>,
     /// PE32 i386 import thunks (`Builder::pe32_thunks`). Only semantic row
     /// 84 reads them; earlier rows keep the names they printed.
-    pe32_thunks: HashMap<u64, calls::Pe32ImportThunk>,
+    pe32_thunks: InputMap<u64, calls::Pe32ImportThunk>,
     /// Routines of the Microsoft x64 C runtime recognised from their code
     /// (`Builder::msvc_x64_helpers`). Only the use-types layer reads them
     /// (`CalleeSource::msvc_x64_helper`); the names every other profile
     /// prints stay as they were.
-    msvc_x64_helpers: HashMap<u64, calls::MsvcX64Helper>,
+    msvc_x64_helpers: InputMap<u64, calls::MsvcX64Helper>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
-    data_slots: HashMap<u64, Box<str>>,
+    data_slots: InputMap<u64, Box<str>>,
     /// `(start, end)` of the data objects `data` names whose symbol gives a
     /// size, ascending: an address inside one is an offset into it
     /// (`literals`).
     data_extents: Vec<(u64, u64)>,
     /// PE exports at non-executable addresses (data the module exports),
     /// for `literals` only: `data_name` answers as it did before.
-    data_exports: HashMap<u64, Box<str>>,
+    data_exports: InputMap<u64, Box<str>>,
     /// The image's entry point and the reserved prototype row of its
     /// documented signature (`library_types::DRIVER_ENTRY_ROW`,
     /// `EFI_ENTRY_ROW`), read from the PE optional header: the entry
@@ -849,10 +1053,12 @@ pub struct CalleeNames {
     /// Mach-O `__got` slots and the import the loader binds each to
     /// (`LiteralSource::import_pointer`). Only the use-types layer reads
     /// them; earlier rows keep the text they printed.
-    import_pointers: HashMap<u64, super::literals::ImportPointer>,
+    import_pointers: InputMap<u64, super::literals::ImportPointer>,
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
+    /// The cartridge of a Game Boy Advance image.
+    gba_rom: Option<crate::gba_rom::RomReader>,
 }
 
 /// Bytes of constant data kept per image.
@@ -916,9 +1122,9 @@ impl ConstantData {
 /// none), and an encrypted image's file bytes are not what runs.
 fn macho_layer_facts(
     image: &Image,
-) -> (HashMap<u64, super::literals::ImportPointer>, ConstantData) {
+) -> (InputMap<u64, super::literals::ImportPointer>, ConstantData) {
     use crate::macho_fixups::{FixupStatus, FixupTarget};
-    let mut pointers = HashMap::new();
+    let mut pointers = InputMap::default();
     let mut data = ConstantData::default();
     if image.info.encryption.is_some() {
         return (pointers, data);
@@ -1365,10 +1571,36 @@ impl StringSections {
 /// Every other character becomes one `_`, so a name from the image can
 /// neither end a comment nor start another token.
 pub fn c_identifier(name: &str) -> String {
+    c_identifier_of(name, MAX_NAME_BYTES)
+}
+
+/// Whether [`c_identifier`] writes `name` as `shown`. A name that starts
+/// with a letter or `_` keeps that byte first, and one of identifier
+/// characters within the bound is written as it is: neither is written
+/// out to be compared.
+fn identifier_is(name: &str, shown: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    match name.as_bytes().first() {
+        Some(&first) if first.is_ascii_alphabetic() || first == b'_' => {
+            if shown.as_bytes().first() != Some(&first) {
+                return false;
+            }
+            if name.len() <= MAX_NAME_BYTES && name.bytes().all(plain) {
+                return name == shown;
+            }
+            c_identifier(name) == shown
+        }
+        _ => c_identifier(name) == shown,
+    }
+}
+
+/// [`c_identifier`], cut once `max` bytes are written and not at the
+/// printed bound.
+pub(crate) fn c_identifier_of(name: &str, max: usize) -> String {
     let mut out = String::new();
     let bytes = name.as_bytes();
     let mut index = 0;
-    while index < bytes.len() && out.len() < MAX_NAME_BYTES {
+    while index < bytes.len() && out.len() < max {
         let byte = bytes[index];
         if byte.is_ascii_alphanumeric() || byte == b'_' {
             out.push(byte as char);
@@ -1473,11 +1705,55 @@ thread_local! {
     static DISPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The names [`display_name`] made on this thread: a table that is built
+/// makes one for each of its names.
+#[cfg(test)]
+pub(crate) fn displayed_names() -> usize {
+    DISPLAYED.with(std::cell::Cell::get)
+}
+
 /// The printed form of a table name: the Mach-O extra underscore and an ELF
 /// symbol version removed, and a decorated C++ name shown qualified.
 pub fn display_name(raw: &str, format: &str) -> String {
     #[cfg(test)]
     DISPLAYED.with(|count| count.set(count.get() + 1));
+    let name = table_name(raw, format);
+    if let Some(qualified) = crate::demangle_msvc::qualified_name(name) {
+        return c_identifier(&qualified);
+    }
+    // The name-only decoder: every released profile prints these names.
+    // The full decoding is `itanium_names`' (profile bit 98).
+    if let Some((text, _)) = crate::symbols::demangle_name_only(name) {
+        return c_identifier(&text);
+    }
+    // `_ZL<length><name>`: an entity with internal linkage, which some
+    // demanglers reject; the `L` only says the symbol is file-local.
+    if let Some(rest) = name.strip_prefix("_ZL")
+        && let Some((text, _)) = crate::symbols::demangle_name_only(&format!("_Z{rest}"))
+    {
+        return c_identifier(&text);
+    }
+    c_identifier(name)
+}
+
+/// The addresses of the rows whose printed name still starts as a mangled
+/// Itanium name and is not the table's own name: cut at the name bound, or
+/// with a byte that is no identifier's written `_`. Ascending.
+fn itanium_changed(rows: &[(u64, String)], names: &[Box<str>], format: &str) -> Vec<u64> {
+    let mut changed: Vec<u64> = rows
+        .iter()
+        .zip(names)
+        .filter(|((_, raw), name)| name.starts_with("_Z") && table_name(raw, format) != &***name)
+        .map(|((address, _), _)| *address)
+        .collect();
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
+/// The symbol [`display_name`] spells: a table name without the Mach-O
+/// extra underscore and the ELF symbol version.
+fn table_name<'a>(raw: &'a str, format: &str) -> &'a str {
     let mut name = raw;
     // A dyld cache view names a target in another image `image!symbol`
     // (`dyld_code::resolve_target`), which is kept: it says which image
@@ -1503,21 +1779,1464 @@ pub fn display_name(raw: &str, format: &str) -> String {
     {
         name = base;
     }
-    if let Some(qualified) = crate::demangle_msvc::qualified_name(name) {
-        return c_identifier(&qualified);
-    }
-    if let Some((text, _)) = crate::symbols::demangle(name) {
-        return c_identifier(&text);
-    }
-    // `_ZL<length><name>`: an entity with internal linkage, which some
-    // demanglers reject; the `L` only says the symbol is file-local.
-    if let Some(rest) = name.strip_prefix("_ZL")
-        && let Some((text, _)) = crate::symbols::demangle(&format!("_Z{rest}"))
-    {
-        return c_identifier(&text);
-    }
-    c_identifier(name)
+    name
 }
+
+#[cfg(test)]
+impl CalleeNames {
+    /// Every name of the tables: the kind and key of `TableName::parts`,
+    /// the table spelling without its version, and the released printed
+    /// name. Ascending.
+    pub(crate) fn table_rows(&self) -> Vec<(u8, u64, String, String)> {
+        let mut rows = Vec::new();
+        for (kind, entries) in [(0_u8, &self.functions), (1, &self.slots)] {
+            for (key, entry) in entries.iter() {
+                let symbol = match entry.raw() {
+                    "" => entry.name(),
+                    raw => table_name(raw, &self.format),
+                };
+                rows.push((kind, *key, symbol.to_owned(), entry.name().to_owned()));
+            }
+        }
+        // Kind 4 is no kind of `TableName`: a data object the image
+        // exports, whose name other names are compared with.
+        let data = [
+            (2_u8, &self.data),
+            (3, &self.data_slots),
+            (4, &self.data_exports),
+        ];
+        for (kind, names) in data {
+            for (key, name) in names.iter() {
+                let symbol = table_name(name, &self.format);
+                rows.push((kind, *key, symbol.to_owned(), name.to_string()));
+            }
+        }
+        rows.sort();
+        rows
+    }
+}
+
+#[cfg(test)]
+impl CalleeNames {
+    /// The names of an ELF x86-64 image whose tables hold these functions,
+    /// import slots and data objects, each under its table spelling.
+    pub(crate) fn of_table_names(
+        functions: &[(u64, &str)],
+        slots: &[(u64, &str)],
+        data: &[(u64, &str)],
+    ) -> Self {
+        let format = "elf";
+        let entry = |raw: &str, source| Entry::new(&display_name(raw, format), raw, None, source);
+        let rows: Vec<(u64, String)> = data
+            .iter()
+            .map(|&(address, raw)| (address, raw.to_owned()))
+            .collect();
+        let names: Vec<Box<str>> = rows
+            .iter()
+            .map(|(_, raw)| display_name(raw, format).into_boxed_str())
+            .collect();
+        Self {
+            format: format.to_owned(),
+            architecture: "x86_64".to_owned(),
+            functions: functions
+                .iter()
+                .map(|&(address, raw)| (address, entry(raw, NameSource::Symbol)))
+                .collect(),
+            slots: slots
+                .iter()
+                .map(|&(slot, raw)| (slot, entry(raw, NameSource::ImportSlot)))
+                .collect(),
+            itanium_data_changed: itanium_changed(&rows, &names, format),
+            data: rows.iter().map(|row| row.0).zip(names).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// [`Self::of_table_names`] of an image with these PLT stubs (`(stub,
+    /// slot)`) and these import slots bound to symbols the image itself
+    /// defines (`(slot, definition, symbol)`).
+    pub(crate) fn with_plt(mut self, stubs: &[(u64, u64)], exports: &[(u64, u64, &str)]) -> Self {
+        self.own_stubs = OnceLock::new();
+        self.plt_stubs = stubs.to_vec();
+        self.plt_stubs.sort_unstable();
+        self.export_slots = exports
+            .iter()
+            .map(|&(slot, address, symbol)| (slot, address, symbol.into()))
+            .collect();
+        self.export_slots.sort_unstable();
+        self.itanium_aliases = itanium_aliases(&self.functions, &self.export_slots, &self.format);
+        self
+    }
+}
+
+/// Which names of one image's tables print their decoded Itanium spelling
+/// under bit 98 (`itanium_names`, "One name, one table spelling").
+///
+/// A name does if no name with another table spelling prints the same
+/// text, as its printed name or as its decoded spelling. One whose
+/// spelling is shared prints it with its tag (`itanium_names::tagged`) if
+/// no other name prints that text, and stays mangled otherwise. Whether
+/// two spellings are the same text is asked of their 64-bit FNV-1a values,
+/// so two different texts with one value count as the same: a name is then
+/// tagged or left mangled that need not have been, never the reverse.
+/// Whether two names are the same symbol is asked of the names themselves.
+///
+/// The names are decoded once, in the order of their kind and address,
+/// within a bound on the decoder's work for the whole image
+/// ([`ItaniumCensus::WORK`] and [`ItaniumCensus::NAME`] a name): the ones
+/// it does not cover keep the mangled name and `limited` says there were
+/// some. Nothing of the decoded text is kept: a name that prints decoded
+/// is decoded again when it is asked for.
+///
+/// Comparing the spellings is bounded too ([`ItaniumCensus::TABLE`], in
+/// steps over the rows: a sort and two binary searches a printed name).
+/// What the tables of an image would cost is known from their sizes before
+/// a name is read; above the bound no name is decoded and every one keeps
+/// its mangled spelling (`all_bounded`).
+///
+/// A name a bound left mangled is printed as every released profile
+/// prints it, and that is all a function's text has of the bound: its
+/// status and unknowns do not change. The image says it once
+/// ([`CalleeNames::itanium_names_note`]).
+///
+/// Three more kinds of name are decided with the tables, each after the
+/// ones before it, and each gives way to them:
+///
+/// - a function or slot entry whose released decoded name (the name-only
+///   decoder's, `shop::scale` for both overloads) another table spelling
+///   prints or is (`released`): it is a name of the census like one the
+///   tables print mangled, and prints its decoded spelling or the tagged
+///   one, or keeps the released name where both are taken;
+/// - a symbol an import slot is bound to that the tables do not hold at
+///   its address (`CalleeNames::itanium_aliases`): it prints its own name
+///   where nothing else prints or is spelled that text (`alias_own`), and
+///   the name of the entry at its address otherwise;
+/// - a PLT stub (`CalleeNames::plt_stubs`): it prints the name of what it
+///   jumps to and `_plt` where nothing else prints or is spelled that
+///   text (`stub_names`), and its generated name otherwise.
+///
+/// The census is a function of the tables. A stored image keeps it beside
+/// its function index (`census_store`), so only the first process that
+/// asks reads the names.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ItaniumCensus {
+    /// The keys of the names that keep the mangled spelling, by the kind
+    /// of `TableName::parts`, ascending.
+    refused: [Vec<u64>; 4],
+    /// The keys of the names that print their spelling with its tag, by
+    /// kind, ascending.
+    tagged: [Vec<u64>; 4],
+    /// The names that print decoded, by kind: the FNV-1a value of the
+    /// printed spelling and the key, ascending. What a search by a printed
+    /// name reads ([`CalleeNames::itanium_spelled`]).
+    spelled: [Vec<(u64, u64)>; 4],
+    /// The keys of the function and slot entries whose released decoded
+    /// name another table spelling prints or is, ascending: the entries
+    /// that are names of the census though the tables print them decoded.
+    released: [Vec<u64>; 2],
+    /// The tables are larger than the bound on comparing the released
+    /// names covers: none is in `released`, and no symbol named from
+    /// elsewhere takes one.
+    released_bounded: bool,
+    /// The symbols of `CalleeNames::itanium_aliases` that print their own
+    /// name: its FNV-1a value and the index of the symbol, ascending.
+    alias_own: Vec<(u64, u32)>,
+    /// The PLT stubs that print a name of their own: its FNV-1a value and
+    /// the stub, ascending.
+    stub_names: Vec<(u64, u64)>,
+    /// The stubs of `stub_names`, ascending ([`Self::index_stubs`]).
+    stubs_named: Vec<u64>,
+    /// The tables are larger than [`Self::TABLE`] covers: every name that
+    /// could be decoded keeps its mangled spelling, and no list holds one.
+    all_bounded: bool,
+    /// Whether a bound on the work left names undecoded.
+    limited: bool,
+    /// Decoder work spent (tests read it).
+    spent: u64,
+    /// What comparing the spellings may cost at most, from the sizes of
+    /// the tables ([`Self::table_cost`]), and the steps it took.
+    table_cost: u64,
+    table_steps: u64,
+    /// The name of its own each stub of `stub_names` prints, by stub,
+    /// ascending, when this process read the census from the names: what
+    /// [`CalleeNames::own_stub_name`] answers. Not kept in the store: a
+    /// census taken from there works out the text of a stub when it is
+    /// asked for, which is what a function's text needs.
+    stub_texts: Option<Vec<(u64, Box<str>)>>,
+}
+
+/// A decoded spelling of the census: its FNV-1a value, the symbol, the
+/// kind and key of the name, and the value of the spelling with its tag.
+type CensusRow<'a> = (u64, &'a str, u8, u64, u64);
+
+/// Which rows share their value with another symbol
+/// ([`ItaniumCensus::shared`]), and the steps that took.
+type SharedRows = for<'a, 'b> fn(&CalleeNames, &'b mut [CensusRow<'a>], &mut u64) -> Vec<bool>;
+
+/// The steps of a binary search over `rows` rows, and of a row's share of
+/// a sort of them.
+fn search_steps(rows: usize) -> u64 {
+    u64::from(usize::BITS - rows.leading_zeros()) + 1
+}
+
+impl ItaniumCensus {
+    /// What decoding the names of one image may cost besides
+    /// [`Self::NAME`] a name, in the decoder's units
+    /// (`classes::demangle::Work`).
+    const WORK: u64 = 4_000_000;
+    /// The allowance of a name: three times what a name compilers emit
+    /// takes.
+    const NAME: u64 = 1_000;
+    /// The most the names are allowed one by one: the first million.
+    const NAMES: u64 = 1_000_000 * Self::NAME;
+    /// The names the bound may stop before no other is read.
+    const MAX_CUTS: u32 = 64;
+    /// What comparing the spellings of one image may cost, in steps over
+    /// its rows ([`Self::table_cost`]). Tables of a million decodable
+    /// names among four million printed ones stay under it.
+    ///
+    /// The largest tables under it, by the formula of
+    /// [`Self::table_cost`]: 4,364,804 names when every printed name is a
+    /// decodable one (4,364,805 are over), and 6,075,395 printed names of
+    /// which a million are decodable (6,075,396 are over). A test holds
+    /// the figures to the formula
+    /// (`the_largest_tables_under_the_bound_on_comparing`).
+    const TABLE: u64 = 1 << 30;
+    /// The most symbols the tables keep that they do not hold at their
+    /// address (`CalleeNames::itanium_aliases`): the ones past it print
+    /// the name of the entry at their address.
+    const MAX_ALIASES: usize = 1 << 16;
+
+    /// The most steps [`Self::shared`] takes, twice (the plain spellings,
+    /// then the tagged ones), over `rows` decoded spellings and `printed`
+    /// printed names, and a step for every name that is looked at.
+    fn table_cost(rows: usize, printed: usize) -> u64 {
+        let (rows, printed) = (rows as u64, printed as u64);
+        let search = search_steps(rows as usize);
+        // A pass: the sort, the runs, at most two printed texts a name
+        // with two searches each, and each row marked once.
+        let pass = rows
+            .saturating_mul(search + 2)
+            .saturating_add(printed.saturating_mul(4 * search));
+        pass.saturating_mul(2)
+            .saturating_add(printed)
+            .saturating_add(rows)
+    }
+
+    /// Whether the name of `which` keeps the mangled spelling.
+    fn refuses(&self, which: calls::TableName) -> bool {
+        let (kind, key) = which.parts();
+        self.all_bounded || self.refused[usize::from(kind)].binary_search(&key).is_ok()
+    }
+
+    /// Whether the name of `which` prints its spelling with its tag.
+    fn tags(&self, which: calls::TableName) -> bool {
+        let (kind, key) = which.parts();
+        self.tagged[usize::from(kind)].binary_search(&key).is_ok()
+    }
+
+    /// Whether the entry `which` is one whose released decoded name
+    /// another table spelling prints or is.
+    fn respells(&self, which: calls::TableName) -> bool {
+        let (kind, key) = which.parts();
+        self.released
+            .get(usize::from(kind))
+            .is_some_and(|keys| keys.binary_search(&key).is_ok())
+    }
+
+    /// Whether the symbol `index` of `CalleeNames::itanium_aliases`
+    /// prints its own name.
+    fn alias_owns(&self, index: u32) -> bool {
+        self.alias_own.iter().any(|row| row.1 == index)
+    }
+
+    /// Order the stubs of `stub_names` by address, for a census that was
+    /// read or loaded.
+    fn index_stubs(&mut self) {
+        self.stubs_named = self.stub_names.iter().map(|row| row.1).collect();
+        self.stubs_named.sort_unstable();
+    }
+
+    /// Whether a name of the census prints a text of the value `value`.
+    fn prints(&self, value: u64) -> bool {
+        self.spelled.iter().any(|names| {
+            names
+                .get(names.partition_point(|name| name.0 < value))
+                .is_some_and(|name| name.0 == value)
+        })
+    }
+
+    /// `rows` in the order of their values and symbols, and which of them
+    /// have a value that a row of another symbol or a printed name of
+    /// another symbol of `names` has too. `steps` counts the work: a sort,
+    /// and one or two binary searches a printed name, whatever the rows
+    /// hold (a run of rows with one value is marked once).
+    fn shared<'a>(names: &CalleeNames, rows: &mut [CensusRow<'a>], steps: &mut u64) -> Vec<bool> {
+        rows.sort_unstable();
+        let search = search_steps(rows.len());
+        *steps += rows.len() as u64 * (search + 1);
+        // A symbol's version is no part of its name (`table_name` leaves
+        // it out), so one symbol named by two tables is one.
+        let mut shared = vec![false; rows.len()];
+        let mut first = 0;
+        while first < rows.len() {
+            let run = rows[first..]
+                .iter()
+                .take_while(|row| row.0 == rows[first].0)
+                .count();
+            // Sorted by value, then symbol: one symbol when the ends agree.
+            if rows[first].1 != rows[first + run - 1].1 {
+                shared[first..first + run].fill(true);
+            }
+            first += run;
+        }
+        // Values that are the printed name of another symbol. The rows of
+        // one value are marked together, so the first says it for all.
+        let rows = &*rows;
+        let mut printed = |name: &str, symbol: &str| {
+            let value = fnv1a(name);
+            *steps += search;
+            let first = rows.partition_point(|row| row.0 < value);
+            if first == rows.len() || rows[first].0 != value || shared[first] {
+                return;
+            }
+            *steps += search;
+            let end = first + rows[first..].partition_point(|row| row.0 == value);
+            // Sorted by value, then symbol: all rows are `symbol`'s when
+            // the ends are.
+            if rows[first].1 != symbol || rows[end - 1].1 != symbol {
+                shared[first..end].fill(true);
+                *steps += (end - first) as u64;
+            }
+        };
+        names.each_printed_name(&mut printed);
+        shared
+    }
+
+    /// [`Self::shared`] as it was first written: every printed name reads
+    /// the whole run of rows with its value. The tests compare the two.
+    #[cfg(test)]
+    fn shared_by_runs<'a>(
+        names: &CalleeNames,
+        rows: &mut [CensusRow<'a>],
+        _steps: &mut u64,
+    ) -> Vec<bool> {
+        rows.sort_unstable();
+        let mut shared = vec![false; rows.len()];
+        let mut first = 0;
+        while first < rows.len() {
+            let run = rows[first..]
+                .iter()
+                .take_while(|row| row.0 == rows[first].0)
+                .count();
+            if rows[first].1 != rows[first + run - 1].1 {
+                shared[first..first + run].fill(true);
+            }
+            first += run;
+        }
+        let rows = &*rows;
+        let mut printed = |name: &str, symbol: &str| {
+            let value = fnv1a(name);
+            let first = rows.partition_point(|row| row.0 < value);
+            let run = rows[first..]
+                .iter()
+                .take_while(|row| row.0 == value)
+                .count();
+            if rows[first..first + run].iter().any(|row| row.1 != symbol) {
+                shared[first..first + run].fill(true);
+            }
+        };
+        names.each_printed_name(&mut printed);
+        shared
+    }
+}
+
+impl CalleeNames {
+    /// Every text the tables print for a name, with the symbol it is
+    /// printed for: `printed(text, symbol)`.
+    fn each_printed_name(&self, printed: &mut dyn FnMut(&str, &str)) {
+        for entry in self.functions.values().chain(self.slots.values()) {
+            let symbol = match entry.raw() {
+                "" => entry.name(),
+                raw => table_name(raw, &self.format),
+            };
+            printed(entry.name(), symbol);
+            // Nor is a spelling another symbol's own table name, where
+            // that is printed otherwise.
+            if symbol != entry.name() {
+                printed(symbol, symbol);
+            }
+        }
+        for name in self
+            .data
+            .values()
+            .chain(self.data_slots.values())
+            .chain(self.data_exports.values())
+        {
+            // A data name keeps its printed spelling only.
+            printed(name, name);
+        }
+    }
+
+    /// The names a census compares its spellings with
+    /// ([`Self::each_printed_name`] gives at most two texts for each).
+    fn printed_names(&self) -> usize {
+        self.functions.len()
+            + self.slots.len()
+            + self.data.len()
+            + self.data_slots.len()
+            + self.data_exports.len()
+    }
+}
+
+/// The 64-bit FNV-1a value of a text.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// What an image whose tables are over [`ItaniumCensus::TABLE`] says of
+/// its C++ names ([`CalleeNames::itanium_names_note`]).
+pub(crate) const ITANIUM_NAMES_NOT_DECODED: &str = "C++ names were not decoded for this image: \
+     its symbol table is over the bound on comparing decoded names, so pseudocode prints every \
+     Itanium C++ name as the symbol table spells it. No function's status depends on this.";
+
+/// What an image says of its C++ names when the bound on decoding work
+/// left some unread ([`CalleeNames::itanium_names_note`]).
+pub(crate) const ITANIUM_NAMES_PARTLY_DECODED: &str = "Some C++ names were not decoded for this \
+     image: decoding its names reached the bound on that work, so pseudocode prints the names \
+     past the bound as the symbol table spells them. No function's status depends on this.";
+
+/// [`ItaniumCensus::table_cost`] of tables of these sizes, and the bound
+/// it is held to.
+#[cfg(test)]
+pub(crate) fn itanium_table_cost(rows: usize, printed: usize) -> (u64, u64) {
+    (
+        ItaniumCensus::table_cost(rows, printed),
+        ItaniumCensus::TABLE,
+    )
+}
+
+impl CalleeNames {
+    fn itanium_census(&self) -> &ItaniumCensus {
+        self.itanium_census.get_or_init(|| {
+            // What an earlier process read for this image, or the names
+            // read now and kept for the next one.
+            // An image without a C++ name keeps no file: its census names
+            // PLT stubs only, which costs less than a file does.
+            let kept = self.census_names_cpp();
+            let loaded = kept.then(|| census_store::load(self)).flatten();
+            let mut census = match loaded {
+                Some(census) => census,
+                None => {
+                    let census = self.read_itanium_census();
+                    if kept {
+                        census_store::save(self, &census);
+                    }
+                    census
+                }
+            };
+            census.index_stubs();
+            census
+        })
+    }
+
+    /// Keep the census of this image in `root`, the store that holds it
+    /// as `binary_id`, and read it from there.
+    pub(crate) fn keep_census_in(&mut self, root: &Path, binary_id: &str) {
+        if super::itanium_names::printed_for(&self.format, &self.architecture) {
+            self.census_store = Some((root.to_path_buf(), binary_id.to_owned()));
+        }
+    }
+
+    /// What an answer about this image says of its C++ names, when a
+    /// bound of the census left names mangled that bit 98 would have
+    /// decoded: every one of them ([`ITANIUM_NAMES_NOT_DECODED`]) or the
+    /// ones past the bound on work ([`ITANIUM_NAMES_PARTLY_DECODED`]).
+    ///
+    /// It is a remark on the image and no part of a function's text,
+    /// status or unknowns: a mangled name is the table's own spelling.
+    /// Nothing is read for it: `None` until a name of the table has been
+    /// asked for by a text or a search, which is when the census is read.
+    pub(crate) fn itanium_names_note(&self) -> Option<&'static str> {
+        let census = self.itanium_census.get()?;
+        match (census.all_bounded, census.limited) {
+            (true, _) => Some(ITANIUM_NAMES_NOT_DECODED),
+            (false, true) => Some(ITANIUM_NAMES_PARTLY_DECODED),
+            (false, false) => None,
+        }
+    }
+
+    /// Whether the bound on decoding work left names of this image
+    /// mangled that bit 98 would otherwise have decoded.
+    #[cfg(test)]
+    pub(crate) fn itanium_names_limited(&self) -> bool {
+        self.itanium_census().limited
+    }
+
+    #[cfg(test)]
+    pub(crate) fn itanium_census_work(&self) -> u64 {
+        self.itanium_census().spent
+    }
+
+    /// What comparing the spellings was allowed to cost and the steps it
+    /// took.
+    #[cfg(test)]
+    pub(crate) fn itanium_census_table_work(&self) -> (u64, u64) {
+        let census = self.itanium_census();
+        (census.table_cost, census.table_steps)
+    }
+
+    /// The census as it is read within `table` steps of comparing, by
+    /// [`ItaniumCensus::shared`] or, for `by_runs`, by the routine it
+    /// replaced: the names that stay mangled, the tagged ones and the
+    /// spellings, by kind, and whether a bound was reached.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn itanium_census_decisions(
+        &self,
+        table: u64,
+        by_runs: bool,
+    ) -> (
+        [Vec<u64>; 4],
+        [Vec<u64>; 4],
+        [Vec<(u64, u64)>; 4],
+        bool,
+        bool,
+    ) {
+        let shared: SharedRows = match by_runs {
+            true => ItaniumCensus::shared_by_runs,
+            false => ItaniumCensus::shared,
+        };
+        let census = self.read_itanium_census_within(table, shared);
+        (
+            census.refused,
+            census.tagged,
+            census.spelled,
+            census.all_bounded,
+            census.limited,
+        )
+    }
+
+    /// Decide the names of this table within `table` steps of comparing,
+    /// before the first is asked for.
+    #[cfg(test)]
+    pub(crate) fn decide_itanium_names_within(&self, table: u64) {
+        let mut census = self.read_itanium_census_within(table, ItaniumCensus::shared);
+        census.index_stubs();
+        assert!(self.itanium_census.set(census).is_ok());
+    }
+
+    /// The table spelling a function or slot entry is decoded from, when
+    /// its printed name is still a mangled Itanium name.
+    fn itanium_symbol<'a>(&self, entry: &'a Entry) -> Option<&'a str> {
+        entry
+            .name()
+            .starts_with("_Z")
+            .then(|| table_name(entry.raw(), &self.format))
+    }
+
+    /// The data name at `address` of `names`, when it is the table's own
+    /// spelling of a mangled Itanium name.
+    fn itanium_data<'a>(
+        names: &'a InputMap<u64, Box<str>>,
+        changed: &[u64],
+        address: u64,
+    ) -> Option<&'a str> {
+        names
+            .get(&address)
+            .map(|name| &**name)
+            .filter(|name| name.starts_with("_Z") && changed.binary_search(&address).is_err())
+    }
+
+    /// The table's own spelling of the name printed as `shown` for
+    /// `which`, when it is a mangled Itanium name the table can vouch for.
+    fn itanium_table_symbol(&self, which: calls::TableName, shown: &str) -> Option<&str> {
+        // A function or slot entry keeps the table's own spelling beside
+        // the printed one: that is what is decoded.
+        fn kept<'a>(names: &CalleeNames, entry: Option<&'a Entry>, shown: &str) -> Option<&'a str> {
+            let entry = entry?;
+            (entry.name() == shown || identifier_is(entry.name(), shown))
+                .then(|| names.itanium_symbol(entry))
+                .flatten()
+        }
+        // A data name keeps the printed spelling only, which is the
+        // table's own unless the address is listed as changed.
+        let unchanged = |names, changed: &[u64], address: u64| {
+            Self::itanium_data(names, changed, address).filter(|name| *name == shown)
+        };
+        match which {
+            calls::TableName::Function(address) => kept(self, self.functions.get(&address), shown),
+            calls::TableName::Slot(slot) => kept(self, self.slots.get(&slot), shown),
+            calls::TableName::Data(address) => {
+                unchanged(&self.data, &self.itanium_data_changed, address)
+            }
+            calls::TableName::DataSlot(slot) => {
+                unchanged(&self.data_slots, &self.itanium_data_slots_changed, slot)
+            }
+        }
+    }
+
+    fn read_itanium_census(&self) -> ItaniumCensus {
+        self.read_itanium_census_within(ItaniumCensus::TABLE, ItaniumCensus::shared)
+    }
+
+    fn read_itanium_census_within(&self, table: u64, shared: SharedRows) -> ItaniumCensus {
+        use super::itanium_names::NAME_WORK;
+        use crate::classes::demangle::Work;
+        #[cfg(test)]
+        CENSUS_READS.with(|reads| reads.set(reads.get() + 1));
+        let mut census = ItaniumCensus::default();
+        self.decide_released_names(&mut census, table);
+        let plain = self.decide_table_names(&mut census, table, shared);
+        if census.all_bounded || (self.itanium_aliases.is_empty() && self.plt_stubs.is_empty()) {
+            return census;
+        }
+        // The symbols and stubs named after the tables' names, within a
+        // bound on the decoder's work of their own: what the names of the
+        // tables are allowed, a name.
+        let named = (self.itanium_aliases.len() + self.plt_stubs.len()) as u64;
+        let mut left = ItaniumCensus::WORK + named * ItaniumCensus::NAME;
+        let mut cut = false;
+        let mut spell = |symbol: &str| {
+            let allowed = NAME_WORK.min(left);
+            let mut work = Work::new(allowed);
+            let spelled = super::itanium_names::spell(symbol, &mut work);
+            left -= allowed - work.left();
+            cut |= spelled.is_none() && work.cut_short() && allowed < NAME_WORK;
+            spelled
+        };
+        let aliases = self.decide_aliases(&mut census, &plain, &mut spell);
+        self.decide_stubs(&mut census, &plain, &aliases, &mut spell);
+        census.limited |= cut;
+        census
+    }
+
+    /// The function and slot entries whose released decoded name another
+    /// table spelling prints or is (`ItaniumCensus::released`), by the
+    /// comparison of the census and within `table` steps of it.
+    fn decide_released_names(&self, census: &mut ItaniumCensus, table: u64) {
+        if !super::itanium_names::printed_for(&self.format, &self.architecture)
+            || !self.any_released()
+        {
+            return;
+        }
+        let mut rows: Vec<CensusRow<'_>> = Vec::new();
+        for (kind, entries) in [(0, &self.functions), (1, &self.slots)] {
+            rows.extend(entries.iter().filter_map(|(key, entry)| {
+                let symbol = self.released_symbol(entry)?;
+                Some((fnv1a(entry.name()), symbol, kind, *key, 0))
+            }));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        if ItaniumCensus::table_cost(rows.len(), self.printed_names()) > table {
+            census.released_bounded = true;
+            census.limited = true;
+            return;
+        }
+        let mut steps = 0;
+        let marks = ItaniumCensus::shared(self, &mut rows, &mut steps);
+        for (row, shared) in rows.iter().zip(marks) {
+            if shared {
+                census.released[usize::from(row.2)].push(row.3);
+            }
+        }
+        for keys in &mut census.released {
+            keys.sort_unstable();
+            keys.shrink_to_fit();
+        }
+    }
+
+    /// The names of the tables: which keep the mangled spelling, which
+    /// print the decoded one and which the tagged one. The answer is the
+    /// values of the decoded spellings, tagged or not, ascending.
+    fn decide_table_names(
+        &self,
+        census: &mut ItaniumCensus,
+        table: u64,
+        shared: SharedRows,
+    ) -> Vec<u64> {
+        use super::itanium_names::{NAME_WORK, spell, tagged};
+        use crate::classes::demangle::Work;
+        // The names that can be decoded, in a fixed order: the bound then
+        // stops at the same name whatever order the maps iterate in.
+        let mut eligible: Vec<(u8, u64, &str)> = Vec::new();
+        for (kind, entries) in [(0_u8, &self.functions), (1, &self.slots)] {
+            let released = &census.released[usize::from(kind)];
+            eligible.extend(entries.iter().filter_map(|(key, entry)| {
+                self.itanium_symbol(entry)
+                    .or_else(|| {
+                        released
+                            .binary_search(key)
+                            .ok()
+                            .and_then(|_| self.released_symbol(entry))
+                    })
+                    .map(|symbol| (kind, *key, symbol))
+            }));
+        }
+        for (kind, names, changed) in [
+            (2, &self.data, &self.itanium_data_changed),
+            (3, &self.data_slots, &self.itanium_data_slots_changed),
+        ] {
+            eligible.extend(names.keys().filter_map(|key| {
+                Self::itanium_data(names, changed, *key).map(|symbol| (kind, *key, symbol))
+            }));
+        }
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        // What the comparisons below can cost is a function of the sizes
+        // alone. Tables above the bound are not read: every name keeps the
+        // spelling the released profiles print.
+        census.table_cost = ItaniumCensus::table_cost(eligible.len(), self.printed_names());
+        if census.table_cost > table {
+            census.all_bounded = true;
+            census.limited = true;
+            return Vec::new();
+        }
+        eligible.sort_unstable_by_key(|row| (row.0, row.1));
+        // Each decoded spelling: its value, the symbol, the name, and the
+        // value of the spelling with its tag.
+        let eligible_count = eligible.len();
+        let mut rows: Vec<CensusRow<'_>> = Vec::with_capacity(eligible.len());
+        let (mut left, mut grants, mut cuts) = (ItaniumCensus::WORK, ItaniumCensus::NAMES, 0);
+        for (kind, key, symbol) in eligible {
+            let grant = ItaniumCensus::NAME.min(grants);
+            grants -= grant;
+            left += grant;
+            if cuts >= ItaniumCensus::MAX_CUTS {
+                census.refused[usize::from(kind)].push(key);
+                continue;
+            }
+            // A name costs no more than it may when it is asked for
+            // (`itanium_names::identifier`), and no more than is left.
+            let allowed = NAME_WORK.min(left);
+            let mut work = Work::new(allowed);
+            let spelled = spell(symbol, &mut work);
+            left -= allowed - work.left();
+            match spelled {
+                Some(spelled) => rows.push((
+                    fnv1a(&spelled),
+                    symbol,
+                    kind,
+                    key,
+                    fnv1a(&tagged(&spelled, symbol)),
+                )),
+                None => {
+                    census.refused[usize::from(kind)].push(key);
+                    if work.cut_short() && allowed < NAME_WORK {
+                        cuts += 1;
+                        census.limited = true;
+                    }
+                }
+            }
+        }
+        census.spent = (ItaniumCensus::WORK + ItaniumCensus::NAMES - grants) - left;
+        // The spellings two symbols share give way to the tagged ones:
+        // each row then holds the value of the text it would print, and
+        // the other value marks the rows that are tagged (0: it is not).
+        let mut steps = eligible_count as u64 + self.printed_names() as u64;
+        let marks = shared(self, &mut rows, &mut steps);
+        let mut plain: Vec<u64> = rows.iter().map(|row| row.0).collect();
+        for (row, shared) in rows.iter_mut().zip(marks) {
+            *row = match shared {
+                true => (row.4, row.1, row.2, row.3, 1),
+                false => (row.0, row.1, row.2, row.3, 0),
+            };
+        }
+        // A tagged spelling another symbol prints too (as its name, its
+        // spelling or its own tagged spelling) is not printed. The plain
+        // spellings stay: no two of them are one text, and none is a
+        // printed name.
+        let marks = shared(self, &mut rows, &mut steps);
+        census.table_steps = steps;
+        debug_assert!(steps <= census.table_cost, "{steps}");
+        plain.extend(rows.iter().map(|row| row.0));
+        plain.sort_unstable();
+        plain.dedup();
+        for (&(value, _, kind, key, tagged), shared) in rows.iter().zip(marks) {
+            let kind = usize::from(kind);
+            match (tagged != 0, shared) {
+                (true, true) => census.refused[kind].push(key),
+                (true, false) => {
+                    census.tagged[kind].push(key);
+                    census.spelled[kind].push((value, key));
+                }
+                (false, _) => census.spelled[kind].push((value, key)),
+            }
+        }
+        for keys in census.refused.iter_mut().chain(&mut census.tagged) {
+            keys.sort_unstable();
+            keys.shrink_to_fit();
+        }
+        for names in &mut census.spelled {
+            // In the order of `rows`: by value, then symbol.
+            names.sort_unstable();
+            names.shrink_to_fit();
+        }
+        plain
+    }
+
+    /// `rows` (the value of a name and what it is the name of) without
+    /// the ones whose value two of them have, a name of the tables prints
+    /// or is, a name of the census is spelled as, or a list of `others`
+    /// holds: the names that are one thing's alone. Ascending.
+    ///
+    /// `ends`: the letters every row's name ends with, where they share
+    /// an end (`plt` for the stubs' `_plt`). [`c_identifier`] copies
+    /// letters one for one and writes a byte that is no letter or digit
+    /// as `_` or `::`, left off the end of a name: a printed name within
+    /// the bound whose identifier ends so ends so too, before such bytes.
+    /// No other is compared.
+    fn keep_unprinted(
+        &self,
+        census: &ItaniumCensus,
+        others: &[&[u64]],
+        rows: &mut Vec<(u64, u32)>,
+        ends: Option<&str>,
+    ) {
+        rows.sort_unstable();
+        let mut taken = vec![false; rows.len()];
+        for index in 1..rows.len() {
+            if rows[index].0 == rows[index - 1].0 {
+                taken[index - 1] = true;
+                taken[index] = true;
+            }
+        }
+        if !rows.is_empty() {
+            let values = &*rows;
+            let mut take = |value: u64| {
+                let first = values.partition_point(|row| row.0 < value);
+                if values.get(first).is_some_and(|row| row.0 == value) {
+                    // The others of the value are taken already.
+                    taken[first] = true;
+                }
+            };
+            self.each_printed_name(&mut |name, _| {
+                if let Some(ends) = ends
+                    && name.len() <= MAX_NAME_BYTES
+                    && !name
+                        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                        .ends_with(ends)
+                {
+                    return;
+                }
+                take(fnv1a(name));
+                // A name with a character no identifier has is printed
+                // with `_` in its place (`foo.plt` as `foo_plt`).
+                let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+                if !name.bytes().all(plain) {
+                    take(fnv1a(&c_identifier(name)));
+                }
+            });
+        }
+        let mut index = 0;
+        rows.retain(|row| {
+            let taken = taken[index]
+                || census.prints(row.0)
+                || others
+                    .iter()
+                    .any(|values| values.binary_search(&row.0).is_ok());
+            index += 1;
+            !taken
+        });
+    }
+
+    /// The symbols of `itanium_aliases` that print their own name
+    /// (`ItaniumCensus::alias_own`); the answer is the values of those
+    /// names, ascending.
+    fn decide_aliases(
+        &self,
+        census: &mut ItaniumCensus,
+        plain: &[u64],
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Vec<u64> {
+        let mut rows: Vec<(u64, u32)> = self
+            .itanium_aliases
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, symbol))| {
+                let name = self.alias_name(symbol, spell)?;
+                Some((fnv1a(&name), index as u32))
+            })
+            .collect();
+        self.keep_unprinted(census, &[plain], &mut rows, None);
+        rows.shrink_to_fit();
+        let values = rows.iter().map(|row| row.0).collect();
+        census.alias_own = rows;
+        values
+    }
+
+    /// The PLT stubs that print a name of their own
+    /// (`ItaniumCensus::stub_names`).
+    fn decide_stubs(
+        &self,
+        census: &mut ItaniumCensus,
+        plain: &[u64],
+        aliases: &[u64],
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) {
+        let mut names: Vec<Option<String>> = vec![None; self.plt_stubs.len()];
+        let mut rows: Vec<(u64, u32)> = self
+            .plt_stubs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(stub, slot))| {
+                let name = self.stub_name(census, stub, slot, spell)?;
+                let value = fnv1a(&name);
+                names[index] = Some(name);
+                Some((value, index as u32))
+            })
+            .collect();
+        // Every stub's name ends in `_plt` (`Self::stub_text`).
+        self.keep_unprinted(census, &[plain, aliases], &mut rows, Some("plt"));
+        // The stubs are in address order: so are the texts.
+        let mut texts: Vec<(u64, Box<str>)> = rows
+            .iter()
+            .filter_map(|&(_, index)| {
+                let name = names[index as usize].take()?;
+                Some((self.plt_stubs[index as usize].0, name.into_boxed_str()))
+            })
+            .collect();
+        texts.sort_unstable_by_key(|row| row.0);
+        census.stub_texts = Some(texts);
+        census.stub_names = rows
+            .into_iter()
+            .map(|(value, index)| (value, self.plt_stubs[index as usize].0))
+            .collect();
+        census.stub_names.shrink_to_fit();
+    }
+
+    /// The name a symbol the tables do not hold at its address would
+    /// print as its own: the released decoding where the name-only
+    /// decoder reads it, the decoded spelling otherwise. None for a name
+    /// that is no spelling or is a C library function's.
+    fn alias_name(
+        &self,
+        symbol: &str,
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let released = display_name(symbol, &self.format);
+        let name = match released.starts_with("_Z") {
+            true => spell(symbol)?,
+            false => released,
+        };
+        (super::itanium_names::may_be_spelling(&name) && !c_library_name(&name)).then_some(name)
+    }
+
+    /// Where `itanium_aliases` lists `symbol` at `address`.
+    fn alias_index(&self, address: u64, symbol: &str) -> Option<u32> {
+        self.itanium_aliases
+            .binary_search_by(|alias| (alias.0, &*alias.1).cmp(&(address, symbol)))
+            .ok()
+            .map(|index| index as u32)
+    }
+
+    /// The slot the PLT stub at `address` jumps through, when `shown` is
+    /// the generated name of that address.
+    fn plt_stub(&self, address: u64, shown: &str) -> Option<u64> {
+        let hex = shown.strip_prefix("sub_")?;
+        let index = self
+            .plt_stubs
+            .binary_search_by_key(&address, |stub| stub.0)
+            .ok()?;
+        // `sub_` and the address as `{:x}` writes it: lowercase digits
+        // without a leading zero.
+        let canonical = hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && (hex == "0" || !hex.starts_with('0'));
+        (canonical && u64::from_str_radix(hex, 16) == Ok(address)).then(|| self.plt_stubs[index].1)
+    }
+
+    /// The name the PLT stub `stub`, which jumps through `slot`, would
+    /// print as its own: the name bit 98 prints for a call to it and
+    /// `_plt` (`run_all_plt`, `std::terminate_plt`). None where the
+    /// tables name the address as a function of its own, where what the
+    /// stub jumps to has no name or prints mangled, and where the name is
+    /// longer than a printed name or one of the printer's own.
+    fn stub_name(
+        &self,
+        census: &ItaniumCensus,
+        stub: u64,
+        slot: u64,
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let name = self.stub_text(census, stub, slot, spell)?;
+        super::itanium_names::may_be_spelling(&name).then_some(name)
+    }
+
+    /// [`Self::stub_name`] before it is held against the names of the
+    /// printer's own: the text of a stub the census has named.
+    fn stub_text(
+        &self,
+        census: &ItaniumCensus,
+        stub: u64,
+        slot: u64,
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        // An import's stub is named by the tables, at the stub or its
+        // slot; the stub of an export by the symbol its slot is bound to.
+        let at_stub = self.functions.get(&stub);
+        if at_stub.is_some_and(|entry| entry.source != NameSource::ImportStub) {
+            return None;
+        }
+        let entry = at_stub
+            .map(|entry| (calls::TableName::Function(stub), entry))
+            .or_else(|| {
+                let entry = self.slots.get(&slot)?;
+                Some((calls::TableName::Slot(slot), entry))
+            });
+        let target = match entry {
+            // Only a name printed mangled or a released decoding has
+            // another name (`Self::entry_name`).
+            Some((which, entry)) if entry.name().starts_with("_Z") || self.any_released() => self
+                .entry_name(census, which, entry.name(), spell)
+                .unwrap_or_else(|| c_identifier(entry.name())),
+            Some((_, entry)) => c_identifier(entry.name()),
+            None => {
+                let slots = &self.export_slots;
+                let index = slots.binary_search_by_key(&slot, |row| row.0).ok()?;
+                let symbol = table_name(&slots[index].2, &self.format);
+                let definition = calls::TableName::Function(slots[index].1);
+                match symbol.starts_with("_Z") {
+                    true => self.symbol_name(census, definition, symbol, spell)?,
+                    false => c_identifier(symbol),
+                }
+            }
+        };
+        if target.is_empty() || target.starts_with("_Z") {
+            return None;
+        }
+        let mut text = target;
+        text.push_str("_plt");
+        Some(text)
+    }
+
+    /// The table spelling of the function or slot entry `which` when
+    /// `shown` is the released decoding the tables print for it.
+    fn released_table_symbol(&self, which: calls::TableName, shown: &str) -> Option<&str> {
+        let entry = match which {
+            calls::TableName::Function(address) => self.functions.get(&address)?,
+            calls::TableName::Slot(slot) => self.slots.get(&slot)?,
+            calls::TableName::Data(_) | calls::TableName::DataSlot(_) => return None,
+        };
+        (entry.name() == shown || identifier_is(entry.name(), shown))
+            .then(|| self.released_symbol(entry))
+            .flatten()
+    }
+
+    /// The name bit 98 prints for the table name `which` in place of
+    /// `shown`, the name the tables print for it: the decoded spelling of
+    /// a name printed mangled, or of one whose released decoding another
+    /// table spelling prints or is, with its tag where the census says
+    /// so. None: `shown` stays.
+    fn entry_name(
+        &self,
+        census: &ItaniumCensus,
+        which: calls::TableName,
+        shown: &str,
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let symbol = match self.itanium_table_symbol(which, shown) {
+            Some(symbol) => symbol,
+            None => self
+                .released_table_symbol(which, shown)
+                .filter(|_| census.respells(which))?,
+        };
+        // Only a spelling no other symbol of the image prints.
+        if census.refuses(which) {
+            return None;
+        }
+        let spelled = spell(symbol)?;
+        Some(match census.tags(which) {
+            true => super::itanium_names::tagged(&spelled, symbol),
+            false => spelled,
+        })
+    }
+
+    /// The table spellings of the names bit 98 prints as `text`, and
+    /// whether the answer may lack some: the bound on the image's decoding
+    /// work left names mangled, or `work` did not cover the names whose
+    /// spelling had to be read again.
+    ///
+    /// A data name prints decoded only as one identifier
+    /// (`itanium_names`), so only such a text finds one.
+    pub(crate) fn itanium_spelled(
+        &self,
+        text: &str,
+        work: &mut crate::classes::demangle::Work,
+    ) -> (Vec<&str>, bool) {
+        let census = self.itanium_census();
+        let value = fnv1a(text);
+        let mut symbols: Vec<&str> = Vec::new();
+        let mut limited = census.limited;
+        for (kind, names) in census.spelled.iter().enumerate() {
+            if kind >= 2 && !super::literals::identifier(text) {
+                continue;
+            }
+            let first = names.partition_point(|name| name.0 < value);
+            for &(_, key) in names[first..].iter().take_while(|name| name.0 == value) {
+                let symbol = match kind {
+                    0 => self.functions.get(&key).and_then(|e| self.census_symbol(e)),
+                    1 => self.slots.get(&key).and_then(|e| self.census_symbol(e)),
+                    2 => Self::itanium_data(&self.data, &self.itanium_data_changed, key),
+                    _ => {
+                        Self::itanium_data(&self.data_slots, &self.itanium_data_slots_changed, key)
+                    }
+                };
+                let Some(symbol) = symbol else { continue };
+                if symbols.contains(&symbol) {
+                    continue;
+                }
+                // The value is the text's; the spelling is read to be sure.
+                let tags = census.tagged[kind].binary_search(&key).is_ok();
+                match super::itanium_names::spell(symbol, work) {
+                    Some(spelled) if !tags && spelled == text => symbols.push(symbol),
+                    Some(spelled)
+                        if tags && super::itanium_names::tagged(&spelled, symbol) == text =>
+                    {
+                        symbols.push(symbol);
+                    }
+                    Some(_) => {}
+                    None => limited |= work.cut_short(),
+                }
+            }
+        }
+        // A symbol the tables do not hold that prints its own name.
+        let first = census.alias_own.partition_point(|row| row.0 < value);
+        for &(_, index) in census.alias_own[first..]
+            .iter()
+            .take_while(|row| row.0 == value)
+        {
+            let Some((_, symbol)) = self.itanium_aliases.get(index as usize) else {
+                continue;
+            };
+            let mut spell = |symbol: &str| super::itanium_names::spell(symbol, work);
+            if !symbols.contains(&&**symbol)
+                && self.alias_name(symbol, &mut spell).as_deref() == Some(text)
+            {
+                symbols.push(symbol);
+            }
+        }
+        (symbols, limited)
+    }
+
+    /// The PLT stubs bit 98 prints as `text` (`run_all_plt`), ascending.
+    pub(crate) fn itanium_stubs_named(&self, text: &str) -> Vec<u64> {
+        if !text.ends_with("_plt") || self.plt_stubs.is_empty() {
+            return Vec::new();
+        }
+        let census = self.itanium_census();
+        let value = fnv1a(text);
+        let first = census.stub_names.partition_point(|row| row.0 < value);
+        let mut stubs: Vec<u64> = census.stub_names[first..]
+            .iter()
+            .take_while(|row| row.0 == value)
+            .filter(|&&(_, stub)| self.own_stub_name(census, stub).as_deref() == Some(text))
+            .map(|row| row.1)
+            .collect();
+        stubs.sort_unstable();
+        stubs
+    }
+
+    /// The name the PLT stub at `stub` prints as its own under bit 98.
+    fn own_stub_name(&self, census: &ItaniumCensus, stub: u64) -> Option<String> {
+        if let Some(texts) = &census.stub_texts {
+            let index = texts.binary_search_by_key(&stub, |row| row.0).ok()?;
+            return Some(texts[index].1.to_string());
+        }
+        census.stubs_named.binary_search(&stub).ok()?;
+        self.worked_stub_text(census, stub)
+    }
+
+    /// The text of the stub `stub` that `census` names. The census held
+    /// the name against every other when it named the stub: only its
+    /// text is worked out again.
+    fn worked_stub_text(&self, census: &ItaniumCensus, stub: u64) -> Option<String> {
+        let index = self
+            .plt_stubs
+            .binary_search_by_key(&stub, |row| row.0)
+            .ok()?;
+        let mut spell = |symbol: &str| super::itanium_names::identifier(symbol);
+        self.stub_text(census, stub, self.plt_stubs[index].1, &mut spell)
+    }
+
+    /// Whether the census reads a C++ name of these tables: a decodable
+    /// name of a function, slot or data object, or a symbol of
+    /// `itanium_aliases`. Without one it names PLT stubs only.
+    fn census_names_cpp(&self) -> bool {
+        // A census symbol is one printed mangled or a released decoding.
+        let mut entries = self.functions.values().chain(self.slots.values());
+        !self.itanium_aliases.is_empty()
+            || self.any_released()
+            || entries.any(|entry| self.itanium_symbol(entry).is_some())
+            || [
+                (&self.data, &self.itanium_data_changed),
+                (&self.data_slots, &self.itanium_data_slots_changed),
+            ]
+            .into_iter()
+            .any(|(names, changed)| {
+                names
+                    .keys()
+                    .any(|key| Self::itanium_data(names, changed, *key).is_some())
+            })
+    }
+
+    /// Whether a function or slot entry prints the released decoding of a
+    /// mangled name (`Self::released_symbol`), read once.
+    fn any_released(&self) -> bool {
+        *self.itanium_released.get_or_init(|| {
+            let mut entries = self.functions.values().chain(self.slots.values());
+            entries.any(|entry| self.released_symbol(entry).is_some())
+        })
+    }
+
+    /// Every stub of the tables and the name it prints as its own under
+    /// bit 98, or `None` for one that keeps its generated name.
+    #[cfg(test)]
+    pub(crate) fn plt_stub_names(&self) -> Vec<(u64, Option<String>)> {
+        let census = self.itanium_census();
+        self.plt_stubs
+            .iter()
+            .map(|&(stub, _)| (stub, self.own_stub_name(census, stub)))
+            .collect()
+    }
+
+    /// The import stubs whose slot is bound to the export defined at `entry`.
+    fn stubs_of(&self, entry: u64) -> Vec<u64> {
+        let stubs = self.own_stubs.get_or_init(|| {
+            let mut stubs: Vec<(u64, u64)> = self
+                .plt_stubs
+                .iter()
+                .filter_map(|&(stub, slot)| Some((self.slot_definition(slot)?, stub)))
+                .chain(self.own_exports.stubs.iter().map(|&(stub, to)| (to, stub)))
+                .collect();
+            stubs.sort_unstable();
+            stubs.shrink_to_fit();
+            stubs
+        });
+        let from = stubs.partition_point(|&(definition, _)| definition < entry);
+        stubs[from..]
+            .iter()
+            .take_while(|&&(definition, _)| definition == entry)
+            .map(|&(_, stub)| stub)
+            .collect()
+    }
+
+    /// The export the image binds this slot of its own to.
+    fn slot_definition(&self, slot: u64) -> Option<u64> {
+        let at = self.export_slots.partition_point(|row| row.0 < slot);
+        let row = self.export_slots.get(at)?;
+        (row.0 == slot).then_some(row.1)
+    }
+
+    /// The export that a PLT stub or a slot of the image leads to.
+    fn own_definition(&self, callee: &Callee<'_>) -> Option<u64> {
+        let led = |rows: &[(u64, u64)], from: u64| {
+            let at = rows.binary_search_by_key(&from, |row| row.0).ok()?;
+            Some(rows[at].1)
+        };
+        let slot = match *callee {
+            Callee::Slot(slot) => match led(&self.own_exports.slots, slot) {
+                Some(definition) => return Some(definition),
+                None => slot,
+            },
+            Callee::Address(stub) => {
+                if let Some(definition) = led(&self.own_exports.stubs, stub) {
+                    return Some(definition);
+                }
+                let at = self.plt_stubs.partition_point(|row| row.0 < stub);
+                self.plt_stubs.get(at).filter(|row| row.0 == stub)?.1
+            }
+            _ => return None,
+        };
+        self.slot_definition(slot)
+    }
+
+    /// Every stub of an export of the image: the stub, the symbol its
+    /// slot is bound to (without a version) and the symbol's definition.
+    #[cfg(test)]
+    pub(crate) fn plt_stub_exports(&self) -> Vec<(u64, String, u64)> {
+        let slots = &self.export_slots;
+        self.plt_stubs
+            .iter()
+            .filter_map(|&(stub, slot)| {
+                let index = slots.binary_search_by_key(&slot, |row| row.0).ok()?;
+                let symbol = table_name(&slots[index].2, &self.format);
+                Some((stub, symbol.to_owned(), slots[index].1))
+            })
+            .collect()
+    }
+
+    /// Whether a table of the image gives the function at `address` a mangled
+    /// name of Swift, of any version of the mangling.
+    fn is_swift(&self, address: u64) -> bool {
+        self.functions.get(&address).is_some_and(|entry| {
+            let symbol = table_name(entry.raw(), &self.format);
+            // The oldest prefix is `_T0`: a C function may be called `T0`.
+            !entry.source.inferred()
+                && !symbol.starts_with("T0")
+                && crate::demangle_swift::is_swift_symbol(symbol)
+        })
+    }
+
+    /// The table spelling of a function or slot entry whose printed name
+    /// is the released decoding of a mangled Itanium name.
+    fn released_symbol<'a>(&self, entry: &'a Entry) -> Option<&'a str> {
+        if entry.raw().is_empty() || entry.name().starts_with("_Z") {
+            return None;
+        }
+        Some(table_name(entry.raw(), &self.format)).filter(|symbol| symbol.starts_with("_Z"))
+    }
+
+    /// The table spelling of a function or slot entry the census may
+    /// hold: a mangled Itanium name, printed mangled or decoded.
+    fn census_symbol<'a>(&self, entry: &'a Entry) -> Option<&'a str> {
+        self.itanium_symbol(entry)
+            .or_else(|| self.released_symbol(entry))
+    }
+
+    /// The table entry the symbol of a PLT stub or of an import transfer
+    /// is bound to, by the definition or slot `which`, and whether the
+    /// entry is bound to that one symbol.
+    fn symbol_entry(&self, which: calls::TableName) -> Option<(calls::TableName, &Entry, bool)> {
+        // A slot of the tables is bound to its one symbol; a function may
+        // be the definition of several (`C1` and `C2`).
+        match which {
+            calls::TableName::Function(address) => {
+                Some((which, self.functions.get(&address)?, false))
+            }
+            calls::TableName::Slot(slot) => match self.slots.get(&slot) {
+                Some(entry) => Some((which, entry, true)),
+                // A slot bound to a symbol the image defines: the name is
+                // that of the definition.
+                None => {
+                    let slots = &self.export_slots;
+                    let index = slots.binary_search_by_key(&slot, |row| row.0).ok()?;
+                    let address = slots[index].1;
+                    Some((
+                        calls::TableName::Function(address),
+                        self.functions.get(&address)?,
+                        false,
+                    ))
+                }
+            },
+            calls::TableName::Data(_) | calls::TableName::DataSlot(_) => None,
+        }
+    }
+
+    /// The name bit 98 prints for `symbol`, a mangled Itanium name that is
+    /// not what the tables print for `which`: the symbol of a PLT stub
+    /// whose definition is the function `which`, or of an import transfer
+    /// through the slot `which` (`itanium_names`, "A symbol named from
+    /// elsewhere"). `None`: the symbol keeps its mangled name.
+    fn itanium_symbol_name(&self, which: calls::TableName, symbol: &str) -> Option<String> {
+        if !super::itanium_names::printed_for(&self.format, &self.architecture) {
+            return None;
+        }
+        let symbol = table_name(symbol, &self.format);
+        if !symbol.starts_with("_Z") {
+            return None;
+        }
+        self.symbol_entry(which)?;
+        let mut spell = |symbol: &str| super::itanium_names::identifier(symbol);
+        self.symbol_name(self.itanium_census(), which, symbol, &mut spell)
+    }
+
+    /// [`Self::itanium_symbol_name`] of a table spelling, by `census`.
+    fn symbol_name(
+        &self,
+        census: &ItaniumCensus,
+        which: calls::TableName,
+        symbol: &str,
+        spell: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let (which, entry, only) = self.symbol_entry(which)?;
+        if entry.raw().is_empty() {
+            return None;
+        }
+        let own = table_name(entry.raw(), &self.format);
+        if own != symbol {
+            // A slot of the tables is bound to no other symbol.
+            let calls::TableName::Function(address) = which else {
+                return None;
+            };
+            if only {
+                return None;
+            }
+            // Another symbol the image defines at the entry's address,
+            // as its tables say: its own name where that is its alone,
+            // and the entry's otherwise. A symbol they do not list there
+            // is not named on the word of who asks.
+            let index = self.alias_index(address, symbol)?;
+            if census.alias_owns(index) {
+                return self.alias_name(symbol, spell);
+            }
+        }
+        let printed = entry.name();
+        if printed.starts_with("_Z") || census.respells(which) {
+            // The census decides the entry's name: the symbol prints it,
+            // or stays mangled where the entry's name is not its alone.
+            return self.entry_name(census, which, printed, spell);
+        }
+        // The released profiles print the entry decoded, and no other
+        // table spelling prints that text or is it.
+        if !own.starts_with("_Z")
+            || census.released_bounded
+            || !super::itanium_names::may_be_spelling(printed)
+        {
+            return None;
+        }
+        // Nor a name the text's layers know a C function by: they type a
+        // call to a symbol by its printed name (`library_types`), and a
+        // C++ `open(Foo *)` is not the C library's `open`.
+        (!c_library_name(printed)).then(|| printed.to_owned())
+    }
+}
+
+/// Whether the text's layers know a C function by `name`.
+fn c_library_name(name: &str) -> bool {
+    protos::lookup_exact(Family::Posix, name).is_some()
+        || super::library_types::known::openssl(name).is_some()
+}
+
+/// The mangled Itanium symbols of `export_slots` that `functions` does
+/// not hold at their address (`CalleeNames::itanium_aliases`).
+fn itanium_aliases(
+    functions: &InputMap<u64, Entry>,
+    export_slots: &[(u64, u64, Box<str>)],
+    format: &str,
+) -> Vec<(u64, Box<str>)> {
+    let mut aliases: Vec<(u64, Box<str>)> = export_slots
+        .iter()
+        .filter_map(|(_, address, symbol)| {
+            let symbol = table_name(symbol, format);
+            let entry = functions.get(address)?;
+            (symbol.starts_with("_Z")
+                && !entry.raw().is_empty()
+                && table_name(entry.raw(), format) != symbol)
+                .then(|| (*address, symbol.into()))
+        })
+        .collect();
+    aliases.sort_unstable();
+    aliases.dedup();
+    aliases.truncate(ItaniumCensus::MAX_ALIASES);
+    aliases.shrink_to_fit();
+    aliases
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a census from an image's names.
+    pub(crate) static CENSUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[path = "itanium_census_store.rs"]
+mod census_store;
 
 impl CalleeNames {
     pub fn len(&self) -> usize {
@@ -1592,6 +3311,18 @@ impl CalleeNames {
         self.slots.get(&address).map(Entry::name)
     }
 
+    /// A failed attempt to open the snapshot has neither field. A table
+    /// cached for this same store and binary still has the image's facts.
+    pub(crate) fn has_elf_i386_image(&self) -> bool {
+        self.format == "elf" && self.architecture == "i386" && !self.elf_i386_symbols_unavailable
+    }
+
+    /// The image supplied its floating-point ABI when the names were built.
+    /// Both a soft-float ABI and incomplete symbol tables are valid here.
+    pub(crate) fn has_elf_arm_image(&self) -> bool {
+        self.format == "elf" && self.architecture == "arm"
+    }
+
     /// Build the names of an image. `tables` is the store root and the
     /// verified snapshot the image was opened from; without it only the
     /// tables the image handle reads are used.
@@ -1632,9 +3363,16 @@ impl CalleeNames {
                 Some(tables) => {
                     builder.symbols(image, tables);
                     builder.library_routines(image);
+                    builder.loader_stubs(image);
                 }
                 None => builder.partial = true,
             },
+            crate::gba::FORMAT => {
+                for (address, size, name) in crate::gba::data_names() {
+                    builder.data.push((address, name));
+                    builder.data_sizes.push((address, size));
+                }
+            }
             _ => {}
         }
         // Objective-C metadata names method IMPs and msgSend stubs that a
@@ -1682,6 +3420,7 @@ impl CalleeNames {
         if image.info.format == "macho" && tables.is_some() {
             (names.import_pointers, names.constant_data) = macho_layer_facts(image);
         }
+        names.gba_rom = crate::gba_rom::RomReader::new(image);
         names.forwarded_entry = names
             .entry_signature
             .filter(|(_, row)| *row == super::library_types::DRIVER_ENTRY_ROW)
@@ -1717,16 +3456,156 @@ impl CalleeNames {
         result
     }
 
-    fn library_prototype(&self, entry: &Entry) -> Option<Prototype> {
-        let library_call = match entry.source {
+    fn void_names(&self) -> &VoidNames {
+        use super::void_callees::{is_declared, is_operator_delete};
+        self.void_names.get_or_init(|| {
+            let family = Family::for_format(&self.format);
+            let mut names = VoidNames::default();
+            let symbol = |entry: &Entry| -> String {
+                let raw = entry.raw();
+                let bare = raw.strip_prefix('_').filter(|_| self.format == "macho");
+                bare.unwrap_or(raw).to_owned()
+            };
+            for (&address, entry) in &self.functions {
+                let library = match entry.source {
+                    NameSource::ImportStub => true,
+                    NameSource::JumpThunk => entry.library.is_some(),
+                    NameSource::Export => self.format == "pe",
+                    NameSource::Symbol | NameSource::LocalSymbol => false,
+                    // Inferred, or not the names of functions.
+                    _ => continue,
+                };
+                let symbol = symbol(entry);
+                if is_operator_delete(&symbol)
+                    || library && is_declared(family, entry.library.as_deref(), &symbol)
+                {
+                    names.functions.push(address);
+                } else if !library
+                    && let Some(row) =
+                        family.and_then(|family| protos::lookup_exact(family, &symbol))
+                    && !row.is_unprototyped()
+                    && row.return_type().is_void()
+                {
+                    names.own.push(address);
+                }
+            }
+            for (&slot, entry) in &self.slots {
+                if entry.source == NameSource::ImportSlot
+                    && is_declared(family, entry.library.as_deref(), &symbol(entry))
+                {
+                    names.slots.push(slot);
+                }
+            }
+            for list in [&mut names.functions, &mut names.slots, &mut names.own] {
+                list.sort_unstable();
+                list.shrink_to_fit();
+            }
+            names
+        })
+    }
+
+    /// Whether an import stub that is not in the table of names
+    /// (`CalleeSource::pe32_import_thunk`) leads to a function declared without
+    /// a result.
+    fn stub_declared_void(&self, address: u64) -> bool {
+        let family = Family::for_format(&self.format);
+        self.pe32_import_thunk(address).is_some_and(|stub| {
+            // An ELF file names no library.
+            let library = Some(stub.library.as_str()).filter(|library| !library.is_empty());
+            let name = stub.name.as_deref();
+            name.is_some_and(|name| super::void_callees::is_declared(family, library, name))
+        })
+    }
+
+    /// What the function at `address` leaves in the integer result register, by
+    /// its code (`void_callees::resolve`).
+    fn left_by(&self, address: u64) -> Left {
+        use super::void_callees::Place;
+        let declared = |place| {
+            self.declared_void(&match place {
+                Place::Address(address) => Callee::Address(address),
+                Place::Slot(slot) => Callee::Slot(slot),
+            })
+        };
+        let named = |address: u64| self.void_names().own.binary_search(&address).is_ok();
+        // The result of such a function is in the memory of its caller.
+        let stores = |address| {
+            self.result_address(address, true).is_some_and(|answer| {
+                answer.address == super::result_addresses::ResultAddress::Stores
+                    && !answer.result_read
+                    && !answer.swift
+            })
+        };
+        let reads = self.reads.as_ref();
+        reads.map_or(Left::Unknown, |reads| {
+            reads.left_by(address, declared, named, stores, |address| {
+                self.shows_argument(address)
+            })
+        })
+    }
+
+    /// Whether the function at `address`, which leaves its first argument in the
+    /// result register and no value of its own, has a result all the same: by the
+    /// declaration of its name, or because a caller uses the register behind a
+    /// call and nothing says that the value is the caller's own
+    /// (`shared_results`).
+    fn shows_argument(&self, address: u64) -> bool {
+        use super::library_types::{OwnResult, own_symbol_result};
+        use super::pair_results::ResultUse;
+        // As `shared_results` asks for the function itself.
+        let convention = calls::convention_for_image(&self.format, &self.architecture);
+        let wide =
+            convention.is_some_and(|convention| calls::stack_argument_slot_bytes(convention) == 8);
+        if let Some(declared) = own_symbol_result(self, &self.format, wide, address) {
+            return declared != OwnResult::Void;
+        }
+        let read = CalleeSource::result_read(self, address);
+        read.is_some_and(|read| !read.kept && read.by != ResultUse::KeptWithOthers)
+    }
+
+    /// Whether an entry is a function of a library.
+    fn library_call(&self, entry: &Entry) -> bool {
+        match entry.source {
             NameSource::ImportStub | NameSource::ImportSlot => true,
             NameSource::JumpThunk => entry.library.is_some(),
             // A DLL's exports are the documented entry points of a system
             // library; other images' own symbols may reuse a library name.
             NameSource::Export => self.format == "pe",
             _ => false,
+        }
+    }
+
+    /// The declaration of the import `callee` names, whatever registers its
+    /// parameters are in ([`convert`] has none for a parameter outside the
+    /// integer registers). In a PE image the import table has to bind the
+    /// name to a library that exports it.
+    fn declaration(&self, callee: &Callee<'_>) -> Option<protos::Prototype> {
+        let (library, symbol) = match *callee {
+            Callee::Import { library, name, .. } => (Some(library), name?),
+            Callee::Address(_) | Callee::Slot(_) => {
+                let entry = match callee {
+                    Callee::Address(address) => self.functions.get(address)?,
+                    Callee::Slot(slot) => self.slots.get(slot)?,
+                    Callee::Import { .. } => return None,
+                };
+                if !self.library_call(entry) {
+                    return None;
+                }
+                (entry.library.as_deref(), entry.raw())
+            }
         };
-        if !library_call {
+        let symbol = match self.format.as_str() {
+            "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
+            _ => symbol,
+        };
+        let family = Family::for_format(&self.format)?;
+        let found = protos::lookup(family, library, symbol)?;
+        let bound = self.format != "pe" || found.basis == protos::MatchBasis::LibrarySymbol;
+        (bound && found.name.stack_bytes_agree != Some(false)).then_some(found.prototype)
+    }
+
+    fn library_prototype(&self, entry: &Entry) -> Option<Prototype> {
+        if !self.library_call(entry) {
             return None;
         }
         let contract = || {
@@ -1743,19 +3622,241 @@ impl CalleeNames {
         }
     }
 
+    /// The platform convention of an AArch64 or hard-float ARM32 image.
+    fn arm_abi(&self) -> Option<AbiId> {
+        if !matches!(self.architecture.as_str(), "aarch64" | "arm") {
+            return None;
+        }
+        calls::arm::platform(&self.format, &self.architecture, self.arm32_vfp_arguments)
+    }
+
+    /// What the declaration of the import the stub at `stub` reaches says
+    /// of its vector registers.
+    fn declared_vector_reads(
+        &self,
+        stub: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        // No declaration describes a Go function.
+        if convention == crate::ir::CallConvention::GoInternalArm64 {
+            return None;
+        }
+        let abi = match convention {
+            crate::ir::CallConvention::SysvAmd64 => AbiId::SysvAmd64,
+            _ => self.arm_abi()?,
+        };
+        let callee = self.stub_callee(stub);
+        let prototype = self
+            .fixed_prototype(&callee, None)
+            .or_else(|| self.prototype(&callee))?;
+        match abi {
+            AbiId::SysvAmd64 => calls::x64::declared_reads(prototype),
+            abi => calls::arm::declared_reads(prototype, abi),
+        }
+    }
+
+    /// The import the stub at `address` of an AArch64 PE image jumps to
+    /// (`analysis::import_stub_slot`). The stub is read when a call of it is
+    /// shown; `Pe32ImportThunks` says which profiles ask.
+    fn arm64_pe_stub(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
+        if self.format != "pe" || self.architecture != "aarch64" {
+            return None;
+        }
+        let image = self.reads.as_ref()?.image()?;
+        let slot = crate::analysis::import_stub_slot(image, address)?;
+        let target = image.pe_import_index().ok().flatten()?.get(&slot)?;
+        image
+            .capture_failure()
+            .is_none()
+            .then(|| calls::Pe32ImportThunk {
+                slot,
+                library: target.library.text.clone(),
+                name: target
+                    .name
+                    .map(|name| name.text)
+                    .filter(|name| !name.is_empty()),
+                ordinal: target.ordinal,
+            })
+    }
+
+    /// The import stub at `address`, as its declaration is asked for: an
+    /// AArch64 PE image names the slot, not the stub, and an ARM32 ELF image
+    /// the import alone (`loader_stubs`).
+    fn stub_callee(&self, address: u64) -> Callee<'_> {
+        if self.format == "elf"
+            && self.architecture == "arm"
+            && let Some(import) = self.pe32_thunks.get(&address)
+        {
+            return import.callee();
+        }
+        match self.arm64_pe_stub(address) {
+            Some(import) => Callee::Slot(import.slot),
+            None => Callee::Address(address),
+        }
+    }
+
+    /// The integer argument registers that the declaration of the import the
+    /// stub at `stub` reaches puts something in, as a mask over
+    /// [`calls::argument_registers`], where [`CalleeSource::prototype`] has no
+    /// answer because a parameter is a floating-point number. `pow` reads none
+    /// of them, and `ldexp` the one its `int` is in.
+    fn integer_parameters(&self, stub: u64, convention: crate::ir::CallConvention) -> Option<u32> {
+        use crate::ir::CallConvention::{GoInternalAmd64, GoInternalArm64};
+        // No declaration describes a Go function.
+        if matches!(convention, GoInternalAmd64 | GoInternalArm64) {
+            return None;
+        }
+        // The convention of the file, whatever the question is asked under:
+        // the lift gives the calls of a hard-float file the base variant.
+        let abi = match self.architecture.as_str() {
+            "arm" if self.arm32_core_numbers => AbiId::Aapcs32,
+            "arm" | "aarch64" => self.arm_abi()?,
+            _ => AbiId::default_for(&self.format, &self.architecture)?,
+        };
+        let declared = self.fixed_prototype(&self.stub_callee(stub), None)?;
+        let row = protos::by_row_id(protos::RowId(declared.row))?;
+        integer_registers(row, abi, calls::argument_registers(convention))
+    }
+
+    /// The argument registers of `convention` that the import the stub at
+    /// `stub` reaches may read, by its declaration. What an import takes behind
+    /// its named parameters is not known.
+    fn import_reads(&self, stub: u64, convention: crate::ir::CallConvention) -> Option<u32> {
+        let Some(prototype) = self.prototype(&self.stub_callee(stub)) else {
+            return self.integer_parameters(stub, convention);
+        };
+        match prototype.parameters {
+            _ if prototype.variadic => None,
+            count @ 0..=31 => Some((1u32 << count) - 1),
+            _ => Some(u32::MAX),
+        }
+    }
+
+    /// The declaration of the library function an import names, when it
+    /// passes a parameter in a vector register (`calls::arm::declared`).
+    fn arm_declaration(&self, entry: &Entry, abi: AbiId) -> Option<Prototype> {
+        let import = match entry.source {
+            NameSource::ImportStub | NameSource::ImportSlot => true,
+            NameSource::JumpThunk => entry.library.is_some(),
+            _ => false,
+        };
+        if !import {
+            return None;
+        }
+        self.arm_row(entry.library.as_deref(), entry.raw(), abi)
+    }
+
+    /// [`Self::arm_declaration`] of the import `name` of `library`.
+    fn arm_row(&self, library: Option<&str>, name: &str, abi: AbiId) -> Option<Prototype> {
+        let symbol = match self.format.as_str() {
+            "macho" => name.strip_prefix('_').unwrap_or(name),
+            _ => name,
+        };
+        let family = Family::for_format(&self.format)?;
+        let found = protos::lookup(family, library, symbol)?;
+        calls::arm::declared(found.prototype, abi)
+    }
+
     fn prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
+        if self.format == "pe"
+            && let Some(library) = library
+        {
+            return self.import_row(library, symbol).prototype;
+        }
         let family = Family::for_format(&self.format)?;
         let symbol = match self.format.as_str() {
             "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
             _ => symbol,
         };
-        let found = protos::lookup(family, library, symbol)?;
+        self.declared(&protos::lookup(family, library, symbol)?)
+    }
+
+    fn declared(&self, found: &protos::Lookup) -> Option<Prototype> {
         // A `name@N` decoration whose byte count contradicts the row says
         // the row is not this function's declaration.
         if found.name.stack_bytes_agree == Some(false) {
             return None;
         }
         convert(found.prototype, &self.format, &self.architecture)
+    }
+
+    /// The declaration of the library function an import of an x86-64 ELF
+    /// or Mach-O image names, when it fixes the place of every parameter,
+    /// and whether one of them is in an XMM register. It is taken on the
+    /// terms of [`Self::library_prototype`], which has no answer for one
+    /// with a floating-point parameter.
+    fn import_declaration(&self, entry: &Entry) -> Option<(Prototype, bool)> {
+        let import = match entry.source {
+            NameSource::ImportStub | NameSource::ImportSlot => true,
+            NameSource::JumpThunk => entry.library.is_some(),
+            _ => false,
+        };
+        if !import {
+            return None;
+        }
+        self.declared_import(entry.library.as_deref(), entry.raw())
+    }
+
+    /// [`Self::import_declaration`] of the import `name` of `library`.
+    fn declared_import(&self, library: Option<&str>, name: &str) -> Option<(Prototype, bool)> {
+        let mut rows = self
+            .import_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = rows.libraries.get(library.unwrap_or_default());
+        if let Some(row) = held.and_then(|symbols| symbols.get(name)) {
+            return row.fixed;
+        }
+        let symbol = match self.format.as_str() {
+            "macho" => name.strip_prefix('_').unwrap_or(name),
+            _ => name,
+        };
+        let convention = calls::convention_for_image(&self.format, &self.architecture)?;
+        let family = Family::for_format(&self.format)?;
+        let fixed = protos::lookup(family, library, symbol)
+            .filter(|found| found.name.stack_bytes_agree != Some(false))
+            .and_then(|found| calls::x64::fixed_and_floats(found.prototype, convention));
+        rows.insert(
+            library.unwrap_or_default(),
+            name,
+            ImportRow {
+                prototype: None,
+                fixed,
+            },
+        );
+        fixed
+    }
+
+    /// The row of the function `symbol` of `library`, in a PE image.
+    fn import_row(&self, library: &str, symbol: &str) -> ImportRow {
+        let mut rows = self
+            .import_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = rows.libraries.get(library);
+        if let Some(row) = held.and_then(|symbols| symbols.get(symbol)) {
+            return *row;
+        }
+        let found = protos::lookup(Family::Windows, Some(library), symbol);
+        let row = ImportRow {
+            prototype: found.as_ref().and_then(|found| self.declared(found)),
+            // The import table binds the name to a library whose export
+            // list has it. Any other match is by name alone.
+            fixed: found
+                .filter(|found| {
+                    self.architecture == "x86_64"
+                        && found.basis == protos::MatchBasis::LibrarySymbol
+                        && found.name.stack_bytes_agree != Some(false)
+                })
+                .and_then(|found| {
+                    calls::x64::fixed_and_floats(
+                        found.prototype,
+                        crate::ir::CallConvention::MicrosoftX64,
+                    )
+                }),
+        };
+        rows.insert(library, symbol, row);
+        row
     }
 }
 
@@ -1824,6 +3925,31 @@ fn darwin_runtime_prototype(library: Option<&str>, symbol: &str) -> Option<Proto
     })
 }
 
+/// How many parameters the function `name` of the C++ runtime has, each a
+/// pointer or a `size_t`. The Itanium C++ ABI declares them, and the exception
+/// handling ABI of ARM32 the same way. A compiler makes the calls, mostly in
+/// landing pads, so nothing else says what they take. Only the name is asked
+/// for, of an import and of a function of the image alike: both are reserved
+/// for the runtime. Read under `PassSet::OUTPUTS_025_LATER` (`calls`), after
+/// every other declaration.
+///
+/// https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html
+/// https://github.com/ARM-software/abi-aa/blob/main/ehabi32/ehabi32.rst
+pub(super) fn cxx_runtime_parameters(name: &str) -> Option<u8> {
+    if let Some(unwinder) = name.strip_prefix("_Unwind_") {
+        return match unwinder {
+            "Resume" | "Resume_or_Rethrow" | "DeleteException" => Some(1),
+            _ => None,
+        };
+    }
+    match name.strip_prefix("__cxa_")? {
+        "end_catch" | "rethrow" => Some(0),
+        "allocate_exception" | "begin_catch" | "free_exception" => Some(1),
+        "throw" => Some(3),
+        _ => None,
+    }
+}
+
 /// Clang ARC specifies `void objc_release(id)`. Restrict that fact to the
 /// same exact libobjc import binding used for ARC argument prototypes.
 fn objc_arc_runtime_returns_void(library: Option<&str>, symbol: &str) -> bool {
@@ -1865,8 +3991,82 @@ pub fn convert(
     }
     let abi = AbiId::default_for(format, architecture)?;
     let convention = calls::convention_for_image(format, architecture)?;
-    let registers = calls::argument_registers(convention);
     let assignment = prototype.assign(abi)?;
+    placed(
+        prototype,
+        &assignment,
+        calls::argument_registers(convention),
+    )
+}
+
+/// The declaration of an import that an ARM32 ELF image calls through a
+/// stub. Its image may be built for either variant of AAPCS32: the hard-float
+/// one leaves no floating-point parameter in a core register, and without
+/// such a parameter both place all of them alike. A parameter of two words,
+/// in registers or on the stack, has no place in the argument walk.
+fn convert_arm32_import(prototype: protos::Prototype) -> Option<Prototype> {
+    if prototype.is_unprototyped() {
+        return None;
+    }
+    let abi = AbiId::Aapcs32Vfp;
+    // The model's names of the core registers; a call has them as `arm_r0`.
+    let registers = abi.model().int_args;
+    let assignment = prototype.assign(abi)?;
+    let words = assignment
+        .params
+        .iter()
+        .enumerate()
+        .all(|(index, loc)| match &loc.place {
+            Place::Stack(slot) => {
+                slot.bytes == 4
+                    && index
+                        .checked_sub(registers.len())
+                        .is_some_and(|word| slot.call_sp_offset == word as i32 * 4)
+            }
+            _ => true,
+        });
+    if !words {
+        return None;
+    }
+    placed(prototype, &assignment, registers)
+}
+
+/// Which of `registers` the parameters of `prototype` are in under `abi`, or
+/// the address of its result, as a mask.
+fn integer_registers(prototype: protos::Prototype, abi: AbiId, registers: &[&str]) -> Option<u32> {
+    let assignment = prototype.assign(abi)?;
+    if assignment.status != AssignStatus::Complete {
+        return None;
+    }
+    let result = assignment.results.iter().filter_map(|result| match result {
+        super::abi::RetLoc::Memory { pointer, .. } => Some(pointer),
+        _ => None,
+    });
+    let places = assignment.params.iter().map(|param| &param.place);
+    let mut mask = 0;
+    for place in places.chain(result) {
+        let names = match place {
+            Place::Duplicated { int, .. } => std::slice::from_ref(int),
+            place => place.registers(),
+        };
+        for name in names {
+            // A call has the core registers of ARM32 as `arm_r0`.
+            let found = registers
+                .iter()
+                .position(|root| root == name || root.strip_prefix("arm_") == Some(name));
+            mask |= found.map_or(0, |index| 1 << index);
+        }
+    }
+    Some(mask)
+}
+
+/// `prototype`, when each parameter has the place the argument walk gives
+/// its position.
+fn placed(
+    prototype: protos::Prototype,
+    assignment: &Assignment,
+    registers: &[&str],
+) -> Option<Prototype> {
     if assignment.status != AssignStatus::Complete || assignment.params.len() > 255 {
         return None;
     }
@@ -1932,9 +4132,46 @@ impl std::fmt::Debug for DyldView {
     }
 }
 
+/// The exact table name is an unaliased global ELF function export.
+pub(super) const EXACT_ELF_EXPORT: &str = "elf_function_export";
+
+pub(super) fn plt_slot_evidence(definition: u64) -> String {
+    format!("elf_jump_slot:{definition:x}")
+}
+
+/// Only a selected ARM32 graph can record or consume this answer.
+/// In particular, neither an AArch64 graph nor a dispatcher selects it.
+pub(crate) fn arm32_output_profile(p: &super::profile::SemanticProfile) -> bool {
+    use super::profile::{ARM_CALL_ARGUMENT_OFFSETS, ARM32_CALL_ARGUMENTS_PROFILE_OFFSET};
+    p.id & ARM_CALL_ARGUMENT_OFFSETS == ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+        && p.passes
+            .contains(super::profile::PassSet::ARM32_CALL_ARGUMENTS)
+        && p.has_same_callee_answers()
+        && p.names_arm32_frame()
+}
+
 impl CalleeSource for CalleeNames {
     fn arm32_vfp_arguments(&self) -> bool {
         self.arm32_vfp_arguments
+    }
+
+    fn arm32_output_layout(&self) -> bool {
+        self.arm32_output_layout
+    }
+
+    fn names_globals(&self) -> bool {
+        self.vita.is_some()
+    }
+
+    fn imported_place(&self, address: u64) -> Option<(String, i64)> {
+        let (name, _, offset) = self.vita.as_ref()?.variables.at(address)?;
+        Some((name.to_owned(), offset))
+    }
+
+    fn assumes_vfp_arguments(&self) -> bool {
+        self.vita
+            .as_ref()
+            .is_some_and(|given| given.assumed_float_convention)
     }
 
     fn name(&self, address: u64) -> Option<String> {
@@ -1973,7 +4210,10 @@ impl CalleeSource for CalleeNames {
     }
 
     fn pe32_import_thunk(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
-        self.pe32_thunks.get(&address).cloned()
+        self.pe32_thunks
+            .get(&address)
+            .cloned()
+            .or_else(|| self.arm64_pe_stub(address))
     }
 
     fn msvc_x64_helper(&self, address: u64) -> Option<calls::MsvcX64Helper> {
@@ -1990,8 +4230,22 @@ impl CalleeSource for CalleeNames {
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
+        if !self.partial
+            && !self.functions.contains_key(&address)
+            && let Ok(index) = self.plt_slots.binary_search_by_key(&address, |pair| pair.0)
+        {
+            return Some(plt_slot_evidence(self.plt_slots[index].1));
+        }
         let entry = self.functions.get(&address)?;
         match entry.source {
+            NameSource::Symbol
+                if !self.partial
+                    && self.plt_declarations.binary_search(&address).is_ok()
+                    && self.exact_starts.binary_search(&address).is_ok()
+                    && entry.name() == entry.raw() =>
+            {
+                Some(EXACT_ELF_EXPORT.to_owned())
+            }
             NameSource::VtableSlot => Some("vtable_slot".to_owned()),
             NameSource::EntryArgument => Some("entry_argument".to_owned()),
             NameSource::Identified => Some(format!(
@@ -2073,6 +4327,10 @@ impl CalleeSource for CalleeNames {
             .unwind_entry_with(entry, x64_evidence, branch_owner)
     }
 
+    fn unwind_entry_later(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.reads.as_ref()?.unwind_entry_later(entry)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.reads.as_ref()?.unwind_owner(address)
     }
@@ -2114,6 +4372,16 @@ impl CalleeSource for CalleeNames {
             .stack_argument_widths(address, convention)
     }
 
+    fn stack_arguments_end(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u8> {
+        self.reads
+            .as_ref()?
+            .stack_arguments_end(address, convention)
+    }
+
     fn float_argument_reads(
         &self,
         address: u64,
@@ -2124,12 +4392,67 @@ impl CalleeSource for CalleeNames {
             .float_argument_reads(address, convention)
     }
 
+    fn vector_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::arm_vectors::Reads> {
+        self.reads
+            .as_ref()?
+            .vector_argument_reads(address, convention, &mut |stub| {
+                self.declared_vector_reads(stub, convention)
+            })
+    }
+
+    fn passes_floats(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        self.reads.as_ref().is_some_and(|reads| {
+            reads.passes_floats(address, convention, &mut |stub| {
+                self.declared_vector_reads(stub, convention)
+            })
+        })
+    }
+
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
         self.reads.as_ref()?.saved_vector_registers(entry)
     }
 
+    fn result_address(&self, address: u64, own: bool) -> Option<super::result_addresses::Answer> {
+        let name = |entry| self.name(entry);
+        let declared = |entry| {
+            let callee = Callee::Address(entry);
+            super::result_addresses::declared_without(self, &callee, self.name(entry).as_deref())
+        };
+        let mut answer = self
+            .reads
+            .as_ref()?
+            .result_address(address, own, declared, name)?;
+        answer.swift = answer.address == super::result_addresses::ResultAddress::Stores
+            && self.is_swift(address);
+        Some(answer)
+    }
+
+    fn side_registers(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::entry_registers::SideRegisters> {
+        let mut answer = self.reads.as_ref()?.side_registers(address, convention)?;
+        answer.swift = answer.may_be_swift(convention) && self.is_swift(address);
+        Some(answer)
+    }
+
     fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
         self.reads.as_ref()?.landing_pad_graph(pad)
+    }
+
+    fn elf_i386_stack_entry(&self, entry: u64) -> bool {
+        !self.partial
+            && self
+                .functions
+                .get(&entry)
+                .is_some_and(|row| row.elf_i386_entry)
+            && self.exact_starts.binary_search(&entry).is_ok()
+            && self.start(entry) == Some(calls::Start::Function)
     }
 
     fn start(&self, address: u64) -> Option<calls::Start> {
@@ -2164,6 +4487,16 @@ impl CalleeSource for CalleeNames {
                 name: Some(name),
                 ..
             } => {
+                // The stubs of an ARM32 ELF image name no library; no other
+                // question reaches a declaration for that architecture.
+                if self.format == "elf" && self.architecture == "arm" {
+                    let family = Family::for_format(&self.format)?;
+                    return library
+                        .is_empty()
+                        .then(|| protos::lookup(family, None, name))
+                        .flatten()
+                        .and_then(|found| convert_arm32_import(found.prototype));
+                }
                 // An import use can transfer through its bound slot without
                 // going through a separately indexed stub or slot entry.
                 // Its library and raw name are still the observed binding.
@@ -2221,6 +4554,67 @@ impl CalleeSource for CalleeNames {
         }
     }
 
+    fn fixed_prototype(
+        &self,
+        callee: &Callee<'_>,
+        floats: Option<crate::ir::CallConvention>,
+    ) -> Option<Prototype> {
+        if self.arm32_core_numbers {
+            // The stubs of an ARM32 ELF image name no library.
+            let Callee::Import {
+                library: "",
+                name: Some(name),
+                ..
+            } = *callee
+            else {
+                return None;
+            };
+            let found = protos::lookup(Family::for_format(&self.format)?, None, name)?;
+            return calls::arm::core_words(found.prototype);
+        }
+        if let Some(abi) = self.arm_abi() {
+            let entry = match *callee {
+                Callee::Address(address) => self.functions.get(&address)?,
+                Callee::Slot(slot) => self.slots.get(&slot)?,
+                // A transfer through a bound slot. An ELF file does not say
+                // which library a symbol comes from.
+                Callee::Import { library, name, .. } => {
+                    let library = Some(library).filter(|library| !library.is_empty());
+                    return self.arm_row(library, name?, abi);
+                }
+            };
+            return self.arm_declaration(entry, abi);
+        }
+        if self.architecture != "x86_64" {
+            return None;
+        }
+        if self.format != "pe" {
+            let (prototype, in_xmm) = match *callee {
+                Callee::Address(address) => {
+                    self.import_declaration(self.functions.get(&address)?)?
+                }
+                Callee::Slot(slot) => self.import_declaration(self.slots.get(&slot)?)?,
+                Callee::Import { library, name, .. } => {
+                    let library = Some(library).filter(|library| !library.is_empty());
+                    self.declared_import(library, name?)?
+                }
+            };
+            return (floats.is_none() || in_xmm).then_some(prototype);
+        }
+        let (library, symbol) = match *callee {
+            Callee::Import {
+                library,
+                name: Some(name),
+                ..
+            } => (library, name),
+            Callee::Import { .. } => return None,
+            Callee::Address(address) => self.functions.get(&address)?.bound_import()?,
+            Callee::Slot(slot) => self.slots.get(&slot)?.bound_import()?,
+        };
+        let (prototype, in_xmm) = self.import_row(library, symbol).fixed?;
+        (floats.is_none() || in_xmm).then_some(prototype)
+    }
+
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
         let entry = match *callee {
             Callee::Address(address) => self.functions.get(&address),
@@ -2233,6 +4627,32 @@ impl CalleeSource for CalleeNames {
                 NameSource::ImportStub | NameSource::ImportSlot
             ) && objc_arc_runtime_returns_void(entry.library.as_deref(), entry.raw())
         })
+    }
+
+    fn declared_void(&self, callee: &Callee<'_>) -> bool {
+        let names = self.void_names();
+        match *callee {
+            Callee::Address(address) => {
+                names.functions.binary_search(&address).is_ok() || self.stub_declared_void(address)
+            }
+            Callee::Slot(slot) => names.slots.binary_search(&slot).is_ok(),
+            Callee::Import { .. } => false,
+        }
+    }
+
+    fn no_result(&self, address: u64) -> Option<NoResult> {
+        match self.left_by(address) {
+            Left::Nothing => Some(NoResult::Leftover),
+            Left::Kept => {
+                // What is in another register is no value of the callee, whoever
+                // uses it.
+                let argument = calls::convention_for_image(&self.format, &self.architecture)
+                    .is_none_or(super::void_callees::passes_argument);
+                (!argument || !self.shows_argument(address)).then_some(NoResult::Kept)
+            }
+            Left::Argument => (!self.shows_argument(address)).then_some(NoResult::Leftover),
+            Left::Value | Left::Unknown => None,
+        }
     }
 
     fn objc_selector(&self, slot: u64) -> Option<String> {
@@ -2249,6 +4669,47 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.argument_reads(address, convention)
     }
 
+    fn reads_argument_from(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        place: usize,
+    ) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.reads_argument_from(address, convention, place))
+    }
+
+    fn guarded_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<(u32, bool)> {
+        let import_reads = |stub| self.import_reads(stub, convention);
+        self.reads
+            .as_ref()?
+            .guarded_reads(address, convention, import_reads)
+    }
+
+    fn used_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::calls::UsedReads> {
+        self.reads.as_ref()?.used_reads(address, convention)
+    }
+
+    fn argument_reads_at_most(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        let import_reads = |stub| self.import_reads(stub, convention);
+        self.reads
+            .as_ref()?
+            .argument_reads_at_most(address, convention, import_reads)
+    }
+
     fn closed_argument_reads(
         &self,
         address: u64,
@@ -2259,7 +4720,12 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .closed_argument_reads(address, convention, |thunk| {
-                let prototype = self.prototype(&super::calls::Callee::Address(thunk))?;
+                let Some(prototype) = self.prototype(&super::calls::Callee::Address(thunk)) else {
+                    // Earlier profiles have no answer.
+                    return super::callee_reads::takes_reads()
+                        .then(|| self.integer_parameters(thunk, convention))
+                        .flatten();
+                };
                 Some(match prototype.parameters {
                     0 => 0,
                     count @ 1..=31 => (1u32 << count) - 1,
@@ -2277,11 +4743,58 @@ impl CalleeSource for CalleeNames {
     }
 
     fn call_pointers(&self, address: u64) -> u16 {
+        if self.is_arm() {
+            return self.arm_call_evidence(address).0;
+        }
         self.call_evidence().pointers(address)
     }
 
+    fn string_slots(&self, address: u64) -> u8 {
+        if self.format != "elf" {
+            return 0;
+        }
+        self.call_evidence().string_slots(
+            address,
+            self,
+            || self.reads.as_ref()?.caller_index(),
+            || {
+                self.reads
+                    .as_ref()
+                    .and_then(|r| r.image())
+                    .is_some_and(|image| image.capture_failure().is_none())
+            },
+        )
+    }
+
     fn call_widths(&self, address: u64) -> u16 {
+        if self.is_arm() {
+            return self.arm_call_evidence(address).1;
+        }
         self.call_evidence().widths(address)
+    }
+
+    fn caller_widths(&self, address: u64) -> u16 {
+        if self.architecture != "arm" || self.format != "elf" {
+            return 0;
+        }
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.arm32_caller_widths())
+            .map_or(0, |widths| widths.widths(address))
+    }
+
+    fn caller_structs(&self, address: u64) -> super::calls::CallerStructs {
+        if self.is_arm() {
+            return Default::default();
+        }
+        self.call_evidence().structs(address)
+    }
+
+    fn forwarded_pointers(&self, address: u64) -> super::calls::CallerStructs {
+        if self.is_arm() {
+            return Default::default();
+        }
+        self.forwarded_evidence().forwarded(address)
     }
 
     fn unread_result(
@@ -2305,6 +4818,132 @@ impl CalleeSource for CalleeNames {
             reads.unread_result(address)
         };
         super::return_uses::visible_unread_result(answer, view)
+    }
+
+    fn result_read(&self, address: u64) -> Option<super::pair_results::ResultRead> {
+        self.reads.as_ref()?.result_read(address)
+    }
+
+    fn float_result(
+        &self,
+        address: u64,
+        shown: super::return_uses::float_results::Shown,
+    ) -> Option<super::return_uses::float_results::FloatResult> {
+        use super::float_look::{Code, Last};
+        use super::return_uses::float_results::{Links, Shown, returns_float, takes_float};
+        let pe = self.format == "pe";
+        let x86 = self.architecture == "x86_64";
+        let reads = self.reads.as_ref()?;
+        let image = reads.image()?;
+        // ARM32 code is named with its instruction set in bit 0.
+        let arm32 = self.architecture == "arm";
+        let plain = |entry: u64| if arm32 { entry & !1 } else { entry };
+        fn bare<'a>(names: &'a CalleeNames, callee: &Callee<'a>) -> Callee<'a> {
+            match *callee {
+                Callee::Address(entry) if names.architecture == "arm" => {
+                    names.stub_callee(entry & !1)
+                }
+                callee => callee,
+            }
+        }
+        let own = |callee: &Callee<'_>| {
+            let own = self.own_definition(&match *callee {
+                Callee::Address(entry) => Callee::Address(plain(entry)),
+                callee => callee,
+            })?;
+            if arm32 {
+                reads.arm32_place(own)
+            } else {
+                Some(own)
+            }
+        };
+        let named = |callee: &Callee<'_>| match bare(self, callee) {
+            Callee::Address(entry) => self.functions.contains_key(&entry),
+            Callee::Slot(slot) => self.slots.contains_key(&slot),
+            Callee::Import { name, .. } => name.is_some(),
+        };
+        // What the function or slot at an address is: code of the image, or an
+        // import, for whose declaration `floats` answers.
+        let look = Code::of_image(image);
+        let goes =
+            |at: u64,
+             code: Code,
+             floats: &dyn Fn(Option<super::protos::Prototype>) -> Option<bool>| {
+                let callee = if image.is_executable_address(at) {
+                    Callee::Address(at)
+                } else {
+                    Callee::Slot(at)
+                };
+                let found = reads.code_at(image, at, || {
+                    if let Some(own) = own(&callee) {
+                        return Some(plain(own));
+                    }
+                    let stub = crate::analysis::import_stub_slot(image, at).is_some()
+                        || arm32 && super::callee_reads::is_arm32_plt_entry(image, at);
+                    (matches!(callee, Callee::Address(_)) && !stub).then_some(at)
+                });
+                if let Some(found) = found {
+                    return Last::Code(found);
+                }
+                let declared = self.declaration(&bare(self, &callee));
+                Last::of_import(code, floats(declared), named(&callee))
+            };
+        let takes = |declared, passes| takes_float(declared, !(pe && x86), passes);
+        let links = Links {
+            pairs: !(pe && x86),
+            exported: &|entry| self.exported_entry(plain(entry)),
+            stubs: &|entry| {
+                let mut stubs = self.stubs_of(plain(entry));
+                if arm32 {
+                    stubs = stubs.iter().flat_map(|&stub| [stub, stub | 1]).collect();
+                }
+                stubs
+            },
+            takes: &|callee, passes| takes(self.declaration(&bare(self, callee))?, passes),
+            returns: &|callee| returns_float(self.declaration(&bare(self, callee))?),
+            own: &own,
+            leaves: &|entry, jump| !x86 || reads.leaves_by_pointer(entry, jump),
+            named: &named,
+            untaken: &|entry, calls, passed| {
+                look.is_some_and(|code| {
+                    // One without a declaration is not known to take any. One
+                    // of the functions on the way may call a variadic one with
+                    // such a value.
+                    let takes = |declared: Option<_>| {
+                        Some(declared.is_some_and(|declared| takes(declared, true).is_some()))
+                    };
+                    let within = (calls, passed);
+                    !reads.may_take_float(entry, within, &mut |at| goes(at, code, &takes))
+                })
+            },
+        };
+        // The instructions of most functions show that they leave nothing there.
+        if shown != Shown::Float
+            && let Some(code) = look
+        {
+            let returns =
+                |declared: Option<_>| declared.map(|declared| returns_float(declared).is_some());
+            if !reads.may_leave_float(plain(address), &mut |at| goes(at, code, &returns)) {
+                return None;
+            }
+        }
+        if x86 {
+            return reads.caller_index()?.float_result(address, shown, &links);
+        }
+        // Their callers are not read for this question, only what they call.
+        (shown == Shown::TailCall)
+            .then(|| reads.float_result_handed_on(address, &links))
+            .flatten()
+    }
+
+    fn second_register(
+        &self,
+        address: u64,
+        mode: crate::arm32::ArmMode,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::second_registers::SecondRegister> {
+        let reads = self.reads.as_ref()?;
+        reads.second_register((address, mode), convention)
     }
 
     fn second_result(
@@ -2348,7 +4987,53 @@ impl CalleeSource for CalleeNames {
     }
 
     fn data_name(&self, address: u64) -> Option<String> {
-        self.data.get(&address).map(|name| name.to_string())
+        // An address zword made up is a place of its variable, and nothing
+        // else reads as one (`imported_place`, `callee_log`).
+        let name = self.data.get(&address)?.to_string();
+        let made_up = self.vita.is_some()
+            && (self.imported_place(address).is_some() || calls::read_place(&name).is_some());
+        (!made_up).then_some(name)
+    }
+
+    fn itanium_name(&self, which: calls::TableName, shown: &str) -> Option<String> {
+        let mut spell = |symbol: &str| super::itanium_names::identifier(symbol);
+        // The generated name of a PLT stub the tables do not name: the
+        // tables print nothing there.
+        if let calls::TableName::Function(address) = which
+            && !self.functions.contains_key(&address)
+            && self.plt_stub(address, shown).is_some()
+        {
+            return self.own_stub_name(self.itanium_census(), address);
+        }
+        // The name the tables print there: mangled, or the released
+        // decoding of a mangled name.
+        if self.itanium_table_symbol(which, shown).is_some()
+            || self.released_table_symbol(which, shown).is_some()
+        {
+            return self.entry_name(self.itanium_census(), which, shown, &mut spell);
+        }
+        // The generated name of a PLT stub.
+        if let calls::TableName::Function(address) = which
+            && self.plt_stub(address, shown).is_some()
+        {
+            return self.own_stub_name(self.itanium_census(), address);
+        }
+        // The symbol a PLT stub or an import transfer names.
+        self.itanium_symbol_name(which, shown)
+    }
+
+    fn itanium_questions(&self) -> calls::ItaniumQuestions<'_> {
+        if !super::itanium_names::printed_for(&self.format, &self.architecture) {
+            // No name of such tables has an answer.
+            return calls::ItaniumQuestions {
+                released: false,
+                stubs: Some(&[]),
+            };
+        }
+        calls::ItaniumQuestions {
+            released: self.any_released(),
+            stubs: Some(&self.plt_stubs),
+        }
     }
 
     fn constant_literals(&self) -> Option<&dyn super::literals::LiteralSource> {
@@ -2370,18 +5055,55 @@ impl CalleeSource for CalleeNames {
 
 impl CalleeNames {
     fn call_evidence(&self) -> &super::return_uses::call_pointers::Answers {
-        self.call_evidence.get_or_init(|| {
-            let Some(reads) = &self.reads else {
-                return Default::default();
-            };
-            let Some(index) = reads.caller_index() else {
-                return Default::default();
-            };
-            let Some(image) = reads.image() else {
-                return Default::default();
-            };
-            index.pointer_arguments(self, &self.runtime_starts, image)
-        })
+        if let Some(answers) = self.forwarded_evidence.get() {
+            return answers;
+        }
+        self.call_evidence
+            .get_or_init(|| self.read_call_evidence(false))
+    }
+
+    /// The call evidence with the forwarded pointer types (bit 96). Only
+    /// that layer reads them, so only it pays for them.
+    fn forwarded_evidence(&self) -> &super::return_uses::call_pointers::Answers {
+        self.forwarded_evidence
+            .get_or_init(|| self.read_call_evidence(true))
+    }
+
+    fn read_call_evidence(&self, forwarded: bool) -> super::return_uses::call_pointers::Answers {
+        let Some(reads) = &self.reads else {
+            return Default::default();
+        };
+        let Some(index) = reads.caller_index() else {
+            return Default::default();
+        };
+        let Some(image) = reads.image() else {
+            return Default::default();
+        };
+        index.pointer_arguments(self, &self.runtime_starts, image, forwarded)
+    }
+
+    fn is_arm(&self) -> bool {
+        self.architecture == "arm" || crate::aarch64::is_aarch64(&self.architecture)
+    }
+
+    /// Both masks of the ARM32 or AArch64 function at `start`, whose bit 0
+    /// is set for Thumb.
+    fn arm_call_evidence(&self, start: u64) -> (u16, u16) {
+        let Some(reads) = &self.reads else {
+            return (0, 0);
+        };
+        // Go code has a convention of its own, also where a call site does
+        // not tell.
+        let image = reads.image().filter(|image| {
+            super::return_uses::call_pointers::arm::supported(image)
+                && image.go_call_index().is_none()
+        });
+        let calls = |image| Some((image, reads.arm_calls(&self.runtime_starts)?));
+        let Some((image, calls)) = image.and_then(calls) else {
+            return (0, 0);
+        };
+        let current = usize::from(super::callee_reads::analyzes_as_current());
+        self.arm_evidence[current].answer(self, image, &calls, start)
     }
 
     /// The callee-types layer's stored reader of this image's function
@@ -2538,7 +5260,18 @@ impl super::literals::LiteralSource for CalleeNames {
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
-        self.constant_data.value(address, bits)
+        match &self.gba_rom {
+            Some(rom) => rom.value(address, bits),
+            None => self.constant_data.value(address, bits),
+        }
+    }
+
+    fn narrow_addresses(&self) -> bool {
+        self.gba_rom.is_some()
+    }
+
+    fn literal_pool_word(&self, address: u64) -> Option<u32> {
+        self.gba_rom.as_ref()?.pool_word(address)
     }
 }
 
@@ -2551,11 +5284,23 @@ fn scan_windows(
     start: u64,
     length: u64,
     scanned: &mut usize,
+    visit: impl FnMut(u64, &[u8]),
+) -> bool {
+    scan_windows_within(MAX_THUNK_SCAN_BYTES, image, start, length, scanned, visit)
+}
+
+/// [`scan_windows`] with another bound.
+fn scan_windows_within(
+    bound: usize,
+    image: &Image,
+    start: u64,
+    length: u64,
+    scanned: &mut usize,
     mut visit: impl FnMut(u64, &[u8]),
 ) -> bool {
     let mut offset = 0_u64;
     while offset < length {
-        if *scanned >= MAX_THUNK_SCAN_BYTES {
+        if *scanned >= bound {
             return false;
         }
         let want = (length - offset).min(SCAN_WINDOW as u64) as usize;
@@ -3332,11 +6077,49 @@ fn first_row_names<T>(
         .collect()
 }
 
+/// The import slots and stubs of an image that lead to an export it defines
+/// itself, each with the address of the definition, ascending.
+#[derive(Debug, Default)]
+struct OwnExports {
+    slots: Vec<(u64, u64)>,
+    stubs: Vec<(u64, u64)>,
+}
+
+impl OwnExports {
+    /// `stubs`: the import stubs of the image and the slot each jumps through.
+    fn new(image: &Image, stubs: &[(u64, u64)]) -> Self {
+        if stubs.is_empty() {
+            return Self::default();
+        }
+        let definitions = image.elf_slot_definitions();
+        let slots = definitions.iter().map(|(&slot, to)| (slot, to.address));
+        let mut stubs: Vec<(u64, u64)> = stubs
+            .iter()
+            .filter_map(|&(stub, slot)| Some((stub, definitions.get(&slot)?.address)))
+            .collect();
+        stubs.sort_unstable();
+        stubs.dedup_by_key(|row| row.0);
+        Self {
+            slots: slots.collect(),
+            stubs,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Builder {
     format: String,
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,
+    elf_i386_entries: Vec<u32>,
+    elf_i386_symbols_unavailable: bool,
+    plt_declarations: Vec<u64>,
+    plt_slots: Vec<(u64, u64)>,
+    /// Every decoded entry of an ELF x86-64 image's PLT sections and the
+    /// slot it jumps through (`CalleeNames::plt_stubs`).
+    plt_stubs: Vec<(u64, u64)>,
+    /// The same of another ELF image (`CalleeNames::own_exports`).
+    other_stubs: Vec<(u64, u64)>,
     slots: Vec<(u64, String, Option<String>)>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -3505,7 +6288,7 @@ impl Builder {
     /// Function names and selector references from Objective-C metadata.
     /// Symbol-table names keep precedence over these.
     #[allow(clippy::type_complexity)]
-    fn objc(&mut self, image: &Image) -> (HashMap<u64, Box<str>>, HashMap<u64, Box<str>>) {
+    fn objc(&mut self, image: &Image) -> (InputMap<u64, Box<str>>, InputMap<u64, Box<str>>) {
         if self.format != "macho" {
             return Default::default();
         }
@@ -3515,7 +6298,7 @@ impl Builder {
                     self.candidates
                         .push((address, NameSource::ObjcMetadata, name, None));
                 }
-                let mut classes: HashMap<u64, Box<str>> = md
+                let mut classes: InputMap<u64, Box<str>> = md
                     .objc
                     .classrefs
                     .iter()
@@ -3531,7 +6314,7 @@ impl Builder {
                 for (address, name) in objc_method_names(&md.objc) {
                     classes.entry(address).or_insert(name.into_boxed_str());
                 }
-                let mut selectors: HashMap<u64, Box<str>> = md
+                let mut selectors: InputMap<u64, Box<str>> = md
                     .objc
                     .selrefs
                     .iter()
@@ -3592,6 +6375,15 @@ impl Builder {
         }
     }
 
+    fn warn_partial_imports(&mut self, imports: &crate::pe_metadata::PeImportIndex) {
+        if let Some(reason) = imports.incomplete() {
+            self.warn(format!(
+                "{}{reason}",
+                crate::pe_metadata::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+    }
+
     fn go(&mut self, image: &Image) {
         let Some(go) = image.go_call_index() else {
             return;
@@ -3639,7 +6431,8 @@ impl Builder {
                 return;
             }
         };
-        for (&slot, target) in imports {
+        self.warn_partial_imports(imports);
+        for (slot, target) in imports.iter() {
             let name = match (&target.name, target.ordinal) {
                 (Some(name), _) if !name.text.is_empty() => name.text.clone(),
                 (_, Some(ordinal)) => {
@@ -3867,6 +6660,7 @@ impl Builder {
         let Ok(Some(imports)) = image.read_pe32_import_index() else {
             return;
         };
+        self.warn_partial_imports(&imports);
         let ranges: Vec<(u64, u64)> = image
             .info
             .segments
@@ -3917,6 +6711,77 @@ impl Builder {
                 },
             ));
         }
+    }
+
+    /// The import stubs of an ARM32, i386, RV32 or PowerPC ELF image
+    /// (`crate::arm32_plt`, `crate::i386_plt`, `riscv::plt_entry_slot`,
+    /// `Image::power_stubs`), found in its executable segments: only the
+    /// relocation of the slot a stub jumps through names it, not the section
+    /// it lies in. Kept apart from the names every profile reads, as the PE32
+    /// thunks are.
+    fn loader_stubs(&mut self, image: &Image) {
+        const MAX_BYTES: usize = crate::image::loader_slots::MAX_STUB_CODE as usize;
+        if let Some(reason) = image.import_stubs_unread() {
+            self.warn(format!(
+                "{}{reason}",
+                crate::image::loader_slots::PARTIAL_IMPORTS_WARNING_PREFIX
+            ));
+        }
+        let slots = image.loader_slots();
+        if slots.is_empty() {
+            return;
+        }
+        if crate::power::Variant::for_architecture(&image.info.architecture).is_some() {
+            self.name_loader_stubs(slots, image.power_stubs());
+            return;
+        }
+        let i386 = image.info.architecture == "i386";
+        let riscv = crate::riscv::Xlen::for_architecture(&image.info.architecture);
+        let alignment = if i386 { crate::i386_plt::ALIGNMENT } else { 4 };
+        let slot_of = |address: u64, bytes: &[u8]| {
+            if i386 {
+                crate::i386_plt::stub_slot(bytes, image.loader_got())
+            } else if let Some(xlen) = riscv {
+                crate::riscv::plt_entry_slot(xlen, address, bytes)
+            } else {
+                crate::arm32_plt::stub_slot(address, bytes)
+            }
+        };
+        let mut scanned = 0_usize;
+        let mut stubs: BTreeMap<u64, u64> = BTreeMap::new();
+        for segment in image.info.segments.iter().filter(|part| part.executable) {
+            let length = segment.file_size.min(segment.memory_size);
+            let start = segment.address;
+            let mut visit = |address: u64, bytes: &[u8]| {
+                let first = (address.wrapping_neg() % alignment) as usize;
+                for at in (first..bytes.len()).step_by(alignment as usize) {
+                    let here = address + at as u64;
+                    if let Some(slot) = slot_of(here, &bytes[at..])
+                        && slots.contains_key(&slot)
+                    {
+                        stubs.insert(here, slot);
+                    }
+                }
+            };
+            // The warning above tells of a larger image.
+            if !scan_windows_within(MAX_BYTES, image, start, length, &mut scanned, &mut visit) {
+                break;
+            }
+        }
+        self.name_loader_stubs(slots, &stubs);
+    }
+
+    /// Name each of `stubs`, a stub with its slot, by the symbol of its slot.
+    fn name_loader_stubs(&mut self, slots: &BTreeMap<u64, String>, stubs: &BTreeMap<u64, u64>) {
+        self.pe32_thunks.extend(stubs.iter().map(|(&stub, &slot)| {
+            let import = calls::Pe32ImportThunk {
+                slot,
+                library: String::new(),
+                name: Some(display_name(&slots[&slot], "elf")),
+                ordinal: None,
+            };
+            (stub, import)
+        }));
     }
 
     /// PE import thunks: `jmp [rip+disp32]` (FF 25), optionally with REX.W
@@ -4282,6 +7147,164 @@ impl Builder {
         }
     }
 
+    /// Keep the two observed sides of a PLT binding separate from its
+    /// inferred declaration. Reject aliases before the display-name pass
+    /// discards all but one name per address.
+    fn elf_declarations(&mut self, image: &Image, rows: &[crate::symbols::SymbolRow]) {
+        use crate::symbols::SymbolRole;
+        let mut exports = BTreeMap::new();
+        for row in rows {
+            if row.role == SymbolRole::Export
+                && row.kind == "function"
+                && row.binding == "global"
+                && row
+                    .section
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && !s.starts_with("SHN_"))
+                && protos::lookup_exact(Family::Posix, &row.name).is_some()
+                && let Some(address) = row
+                    .address
+                    .filter(|&a| a != 0 && image.is_executable_address(a))
+            {
+                if exports.insert(address, row).is_some()
+                    || exports.len() > Family::Posix.table().len()
+                {
+                    return;
+                }
+            }
+        }
+        if exports.len() < 2 {
+            return;
+        }
+        for row in rows {
+            if let Some(address) = row.address
+                && let Some(export) = exports.get(&address)
+                && !(row.name == export.name
+                    && row.kind == export.kind
+                    && row.binding == export.binding
+                    && row.section == export.section)
+            {
+                exports.remove(&address);
+            }
+        }
+        let Some(range) = image.checked_plt_slots() else {
+            return;
+        };
+        let by_row: BTreeMap<_, _> = exports
+            .iter()
+            .map(|(&address, row)| (row.entry_file_offset, (address, *row)))
+            .collect();
+        for (&slot, bound) in image.import_slots().range(range) {
+            if let Some(offset) = bound.symbol_file_offset
+                && let Some(&(address, row)) = by_row.get(&offset)
+                && let Some((name, offset)) = &bound.name
+                && name == &row.name
+                && Some(*offset) == row.name_file_offset
+            {
+                if self.plt_slots.len() == Family::Posix.table().len() {
+                    self.plt_slots.clear();
+                    return;
+                }
+                self.plt_slots.push((slot, address));
+            }
+        }
+        if !self.plt_slots.is_empty() {
+            self.plt_declarations.extend(exports.into_keys());
+        }
+    }
+
+    /// Check raw rows before choosing one name per address. A definition
+    /// may appear once in each of .symtab and .dynsym. Any other alias,
+    /// IFUNC, label inside the function or overlapping extent vetoes it.
+    /// The rendering pass separately requires that the graph's instructions
+    /// fit the declared extent (`BoundaryConfidence::Verified`).
+    fn elf_i386_entries(&mut self, image: &Image, rows: &[crate::symbols::SymbolRow]) {
+        // Match the row limit of Image::elf_function_symbols, which supplies
+        // the graph's declared extents. Only the staging indices are sorted.
+        if rows.len() > 250_000 {
+            return;
+        }
+        let Some(text) = image.elf_i386_stack_text() else {
+            return;
+        };
+        // A loader-written slot may begin up to three bytes before the
+        // code it overwrites. Unread slots leave the same uncertainty.
+        if rows.iter().any(|row| {
+            row.section.as_deref() == Some("SHN_XINDEX")
+                || row.name.starts_with("runtime.")
+                || row.name.starts_with("go:buildid")
+                || row.slots_truncated
+                || row.slots.iter().any(|slot| {
+                    slot.address < text.end && slot.address.saturating_add(4) > text.start
+                })
+        }) {
+            return;
+        }
+        let Ok(unwind) = image.unwind_function_starts() else {
+            return;
+        };
+        let mut ordered: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                !matches!(row.kind, "section" | "file")
+                    && row.address.is_some_and(|address| address < text.end)
+            })
+            .collect();
+        ordered.sort_unstable_by_key(|row| row.address);
+        let mut prior_end = 0;
+        let mut index = 0;
+        for group in ordered.chunk_by(|a, b| a.address == b.address) {
+            index += group.len();
+            let row = group[0];
+            let start = row.address.expect("only defined addresses were retained");
+            let end = group
+                .iter()
+                .map(|item| start.saturating_add(item.size.unwrap_or(0).max(1)))
+                .max()
+                .unwrap_or(start);
+            let overlap = start < prior_end
+                || unwind
+                    .get(unwind.partition_point(|&address| address <= start))
+                    .is_some_and(|&next| next < end)
+                || ordered
+                    .get(index)
+                    .is_some_and(|next| next.address < Some(end));
+            prior_end = prior_end.max(end);
+            if overlap
+                || start == 0
+                || start < text.start
+                || end > text.end
+                || image
+                    .info
+                    .entry
+                    .is_some_and(|entry| (start..end).contains(&entry))
+                || row.kind != "function"
+                || !matches!(row.binding, "local" | "global")
+                || row.section.as_deref() != Some(".text")
+                || row.size.unwrap_or(0) == 0
+                || row.demangled.is_some()
+                || !super::literals::identifier(&row.name)
+                || !row.name.as_bytes()[0].is_ascii_alphabetic()
+                || row.name == "start"
+            {
+                continue;
+            }
+            if group.len() == 1
+                || (group.len() == 2 && {
+                    let other = group[1];
+                    row.table != other.table
+                        && row.name == other.name
+                        && row.section == other.section
+                        && row.size == other.size
+                        && row.kind == other.kind
+                        && row.binding == other.binding
+                })
+            {
+                self.elf_i386_entries.push(start as u32);
+            }
+        }
+    }
+
     fn symbols(&mut self, image: &Image, tables: CalleeTables<'_>) {
         let macho = self.format == "macho";
         // The indirect table names a stub/slot but does not carry its dylib
@@ -4299,12 +7322,30 @@ impl Builder {
                 MAX_SYMBOL_TEXT,
             ),
         };
+        if self.format == "elf" && image.info.architecture == "i386" {
+            self.elf_i386_symbols_unavailable = symbol_source_lost(&collected);
+        }
         match collected {
             Ok(Some(collected)) => {
                 if collected.partial || collected.total > collected.rows.len() {
                     self.warn("symbol tables were read partially".to_owned());
                 }
                 let linked = collected.address_kind == "virtual_address";
+                if linked
+                    && !self.partial
+                    && self.format == "elf"
+                    && image.info.architecture == "x86_64"
+                {
+                    self.elf_declarations(image, &collected.rows);
+                }
+                if linked
+                    && !self.partial
+                    && self.format == "elf"
+                    && image.info.architecture == "i386"
+                    && collected.warnings.is_empty()
+                {
+                    self.elf_i386_entries(image, &collected.rows);
+                }
                 for row in collected.rows {
                     use crate::symbols::SymbolRole;
                     if row.name.is_empty()
@@ -4411,8 +7452,8 @@ impl Builder {
                         .push((slot, name.to_owned(), library.map(str::to_owned)));
                 }
             }
-        } else if let CalleeTables::Stored(root, snapshot) = tables {
-            self.elf_stubs(image, root, snapshot);
+        } else {
+            self.elf_stubs(image, tables);
             self.elf_main(image);
         }
     }
@@ -4529,7 +7570,7 @@ impl Builder {
 
     /// PLT entries: the first jump of an entry in `.plt`, `.plt.sec` or
     /// `.plt.got` goes through the slot its relocation names.
-    fn elf_stubs(&mut self, image: &Image, root: &Path, snapshot: &Path) {
+    fn elf_stubs(&mut self, image: &Image, tables: CalleeTables<'_>) {
         let named: HashMap<u64, String> = self
             .slots
             .iter()
@@ -4538,10 +7579,13 @@ impl Builder {
         if named.is_empty() {
             return;
         }
-        let Ok(crate::nav_format::Opened::Image(mut source, _)) =
-            crate::nav_format::open_analysis(root, snapshot)
-        else {
-            return;
+        let mut source = match tables {
+            CalleeTables::Stored(root, snapshot) => match nav_format::open_analysis(root, snapshot)
+            {
+                Ok(nav_format::Opened::Image(source, _)) => source,
+                _ => return,
+            },
+            CalleeTables::Compact(bytes) => Source::from_owned(Arc::clone(bytes)),
         };
         let Ok(Some(layout)) = crate::nav_format::parse(&mut source) else {
             return;
@@ -4573,8 +7617,12 @@ impl Builder {
                     } else if riscv {
                         found.extend((0..bytes.len()).step_by(4).filter_map(|offset| {
                             let here = base + offset as u64;
-                            crate::riscv::plt_entry_slot(here, &bytes[offset..])
-                                .map(|slot| (here, slot))
+                            crate::riscv::plt_entry_slot(
+                                crate::riscv::Xlen::Rv64,
+                                here,
+                                &bytes[offset..],
+                            )
+                            .map(|slot| (here, slot))
                         }));
                     }
                 },
@@ -4583,6 +7631,11 @@ impl Builder {
                 self.warn("PLT sections were scanned partially".to_owned());
                 break;
             }
+        }
+        if x86 && super::itanium_names::printed_for(&self.format, &image.info.architecture) {
+            self.plt_stubs.clone_from(&found);
+        } else if !x86 {
+            self.other_stubs.clone_from(&found);
         }
         for (entry, slot) in found {
             if let Some(name) = named.get(&slot) {
@@ -4670,6 +7723,9 @@ impl Builder {
         };
         let data_names = display(&self.data);
         let data_slot_names = display(&self.data_slots);
+        let itanium_data_changed = itanium_changed(&self.data, &data_names, &format);
+        let itanium_data_slots_changed =
+            itanium_changed(&self.data_slots, &data_slot_names, &format);
         let export_names = display(&self.export_data);
         let exact_starts = exact_function_starts_named(
             &format,
@@ -4718,7 +7774,8 @@ impl Builder {
         };
         // One entry per address, the row kept above with the name made for
         // it. The maps are sized for their rows, as collecting them was.
-        let mut functions = HashMap::with_capacity(self.candidates.len());
+        let mut functions =
+            InputMap::with_capacity_and_hasher(self.candidates.len(), Default::default());
         functions.extend(
             self.candidates
                 .into_iter()
@@ -4727,7 +7784,13 @@ impl Builder {
                     (address, entry(raw, name, library, source))
                 }),
         );
-        let mut slots = HashMap::with_capacity(self.slots.len());
+        for address in self.elf_i386_entries {
+            if let Some(entry) = functions.get_mut(&u64::from(address)) {
+                entry.elf_i386_entry =
+                    matches!(entry.source, NameSource::Symbol | NameSource::LocalSymbol);
+            }
+        }
+        let mut slots = InputMap::with_capacity_and_hasher(self.slots.len(), Default::default());
         slots.extend(
             self.slots
                 .into_iter()
@@ -4742,26 +7805,78 @@ impl Builder {
                 .map(|((address, _), name)| (address, name))
                 .collect()
         };
+        // Bit 98 only, and only where it is printed: a jump through such
+        // a slot is a jump to the symbol (`itanium_names`).
+        let mut export_slots: Vec<(u64, u64, Box<str>)> = Vec::new();
+        let mut plt_stubs = Vec::new();
+        if super::itanium_names::printed_for(&format, &image.info.architecture) {
+            export_slots.extend(
+                image
+                    .elf_slot_definitions()
+                    .iter()
+                    .map(|(&slot, definition)| {
+                        (slot, definition.address, (&*definition.name).into())
+                    }),
+            );
+            export_slots.shrink_to_fit();
+            // A stub is listed at each address a call can enter it
+            // (`x86_stub_entries`): the first is the stub, and the ones
+            // after an `endbr64` or a `bnd` prefix are inside it.
+            plt_stubs = self.plt_stubs;
+            plt_stubs.sort_unstable();
+            plt_stubs.dedup_by(|inner, stub| inner.1 == stub.1 && inner.0 - stub.0 <= 5);
+            plt_stubs.dedup_by_key(|stub| stub.0);
+            plt_stubs.shrink_to_fit();
+        }
+        let own_exports = OwnExports::new(image, &self.other_stubs);
+        let itanium_aliases = itanium_aliases(&functions, &export_slots, &format);
+        let arm32_vfp_arguments = image.arm32_vfp_arguments();
+        let arm32_output_layout = arm32_vfp_arguments
+            && image.info.architecture == "arm"
+            && image.info.format == "elf"
+            && super::return_uses::call_pointers::arm::supported(image)
+            && image.go_call_index().is_none()
+            && image.capture_failure().is_none();
         CalleeNames {
             format: image.info.format.clone(),
             architecture: image.info.architecture.clone(),
-            arm32_vfp_arguments: image.arm32_vfp_arguments(),
+            arm32_vfp_arguments,
+            arm32_core_numbers: image.arm32_float_abi() == Some(false),
+            arm32_output_layout,
+            vita: image.vita_layout().cloned(),
+            elf_i386_symbols_unavailable: self.elf_i386_symbols_unavailable,
             functions,
             exact_starts,
+            plt_declarations: self.plt_declarations,
+            plt_slots: self.plt_slots,
             slots,
-            objc_arc_registers: self.objc_arc_registers,
+            objc_arc_registers: self.objc_arc_registers.into_iter().collect(),
             darwin_stack_checks: self.darwin_stack_checks,
-            objc_selectors: HashMap::new(),
-            objc_classes: HashMap::new(),
+            objc_selectors: InputMap::default(),
+            objc_classes: InputMap::default(),
             partial: self.partial,
             warnings: self.warnings,
             reads: None,
             call_evidence: OnceLock::new(),
+            forwarded_evidence: OnceLock::new(),
+            arm_evidence: Default::default(),
             strings: StringSections::default(),
             log_strings: StringSections::default(),
             dyld: None,
             dyld_resolved: Mutex::default(),
+            import_rows: Mutex::default(),
             data: named(self.data, data_names),
+            itanium_data_changed,
+            itanium_data_slots_changed,
+            itanium_census: OnceLock::new(),
+            itanium_released: OnceLock::new(),
+            void_names: OnceLock::new(),
+            export_slots,
+            itanium_aliases,
+            plt_stubs,
+            own_stubs: OnceLock::new(),
+            own_exports,
+            census_store: None,
             identified: self.identified.into_iter().collect(),
             delay_merges: self.delay_merges.into_iter().collect(),
             delay_rows: self.delay_slots.into_keys().collect(),
@@ -4780,8 +7895,9 @@ impl Builder {
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
-            import_pointers: HashMap::new(),
+            import_pointers: InputMap::default(),
             constant_data: ConstantData::default(),
+            gba_rom: None,
         }
     }
 }
@@ -5006,6 +8122,67 @@ pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<Ca
     })
 }
 
+/// [`CalleeNames::itanium_names_note`] of the names this process holds
+/// for the binary. It builds and reads nothing: `None` where the process
+/// holds no names for it, or has not asked them for a C++ name.
+pub(crate) fn held_itanium_names_note(root: &Path, binary_id: &str) -> Option<&'static str> {
+    let key = binary_key(root, binary_id);
+    let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    let (_, slot) = cache.iter().find(|(id, _)| *id == key)?;
+    slot.get()?.itanium_names_note()
+}
+
+/// Whether this process holds the names [`for_binary`] gives, so that
+/// asking for them builds nothing.
+pub(crate) fn held_for_binary(root: &Path, binary_id: &str) -> bool {
+    let key = binary_key(root, binary_id);
+    let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache
+        .iter()
+        .any(|(id, slot)| *id == key && slot.get().is_some())
+}
+
+/// Whether the symbol reader, which reopens the path after the image has
+/// opened, lost access to it. Only an I/O failure is not an answer: it must
+/// not become a cached or durable negative. A table the reader does not
+/// support or finds malformed is an ordinary negative answer.
+fn symbol_source_lost<T>(collected: &anyhow::Result<Option<T>>) -> bool {
+    collected
+        .as_ref()
+        .is_err_and(|error| error.is::<std::io::Error>())
+}
+
+/// Names for a new one-function artifact, after looking up the pin.
+/// Do not turn a temporarily unavailable snapshot into a durable negative
+/// answer for an image-dependent argument layer. A readable image with
+/// insufficient evidence can still render without the inference.
+pub fn for_decompilation(
+    root: &Path,
+    binary_id: &str,
+    graph: &crate::analysis::FunctionGraph,
+) -> anyhow::Result<Arc<CalleeNames>> {
+    let names = for_binary(root, binary_id, None);
+    anyhow::ensure!(
+        graph.architecture != "i386"
+            || graph.format != "elf"
+            || names.has_elf_i386_image()
+            || !super::profile::elf_i386_stack_candidate(graph),
+        "ELF i386 stack evidence requires the snapshot of the pinned graph"
+    );
+    if graph.architecture == "arm" && graph.format == "elf" && !names.has_elf_arm_image() {
+        // The VFP convention is read before any tests of the lifted body.
+        // Only repeat profile selection on a missing image.
+        let selected = super::profile::for_graph(super::profile::current(), graph);
+        anyhow::ensure!(
+            !selected
+                .passes
+                .contains(super::profile::PassSet::ARM32_CALL_ARGUMENTS),
+            "ARM32 ELF argument evidence requires the snapshot of the pinned graph"
+        );
+    }
+    Ok(names)
+}
+
 /// The answers that choose the semantic profile of a Mach-O AArch64 graph
 /// from its image's callees (`profile::for_graph_with_callees`): the call
 /// targets that are verified libobjc ARC import stubs (`objc_arc_register`)
@@ -5221,7 +8398,7 @@ fn build_stored(
     let Ok(snapshot) = crate::store::open_snapshot(root, binary_id) else {
         return failed();
     };
-    let (mut names, opened) = match image {
+    let mut names = match image {
         Some(image) => {
             // Keep the store's normal identity and availability check above.
             // The parsed tables can use the worker's authenticated bytes when
@@ -5229,13 +8406,13 @@ fn build_stored(
             let tables = owned
                 .and_then(|owned| owned.thin_arm64_macho_bytes(&snapshot))
                 .map_or(CalleeTables::Stored(root, &snapshot), CalleeTables::Compact);
-            (CalleeNames::build_with_tables(image, Some(tables)), true)
+            CalleeNames::build_with_tables(image, Some(tables))
         }
         None => match crate::lookup::open_image(&snapshot, |path| {
             crate::native_view::ImageSource::resolve_in_store(root, path)
         }) {
             Ok(crate::lookup::OpenedImage::Image(image)) => {
-                (CalleeNames::build(&image, Some((root, &snapshot))), true)
+                CalleeNames::build(&image, Some((root, &snapshot)))
             }
             _ => return failed(),
         },
@@ -5247,6 +8424,8 @@ fn build_stored(
     if names.format == "pe" {
         names.resources = Some((root.to_path_buf(), binary_id.to_owned()));
     }
+    names.keep_census_in(root, binary_id);
+    let opened = !names.elf_i386_symbols_unavailable;
     (names, opened)
 }
 
@@ -5307,6 +8486,259 @@ pub(super) fn literal_fixture(symbols: &[(u64, &str)], data: &[(u64, u64)]) -> C
 #[cfg(test)]
 #[path = "callees_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn arm32_elf_arguments_retry_a_detached_pin_after_snapshot_restore() -> anyhow::Result<()> {
+    use crate::decompile::pipeline;
+    use crate::strings::{fixtures::Scratch, import_fixture};
+    use crate::{analysis, decomp_store, store};
+
+    // fmix receives its three single-precision inputs in D0 and D1.
+    let bytes = include_bytes!("../../tests/fixtures/arm32_gcc/m4-hard-O2.elf");
+    let binary = format!("{:x}", Sha256::digest(bytes));
+    let entry = 0x0800_0088;
+    let image = Image::open_snapshot_bytes(Path::new("m4-hard-O2.elf"), bytes.as_slice().into())?;
+    let graph = analysis::analyze_function(
+        &image,
+        entry,
+        analysis::Limits {
+            max_instructions: 128,
+            max_blocks: 16,
+        },
+    )?;
+    assert_eq!(graph.arm_mode, Some(crate::arm32::ArmMode::Thumb));
+    let scratch = Scratch::new("arm-pin");
+    let root = &scratch.0;
+    let pin = store::save_function(root, &binary, &graph)?.artifact_id;
+    let hit = || pipeline::cached_current_for_pin(root, &binary, entry, &pin);
+    assert!(hit()?.is_none());
+    let error = for_decompilation(root, &binary, &graph).unwrap_err();
+    assert!(error.to_string().contains("ARM32 ELF argument evidence"));
+    assert!(hit()?.is_none());
+
+    assert_eq!(import_fixture(root, bytes), binary);
+    let names = for_decompilation(root, &binary, &graph)?;
+    let output = pipeline::run_owned_with(graph.clone(), &pipeline::Context::current(), &*names);
+    assert!(output.side.as_ref().unwrap().arm32_vfp_arguments);
+    assert!(
+        output
+            .decompilation
+            .text()
+            .contains("uint64_t arm_d0, uint64_t arm_d1")
+    );
+    let saved = decomp_store::save_output(root, &binary, &pin, &output)?;
+    assert_eq!(hit()?.unwrap().artifact_id, saved.artifact_id);
+
+    // An already published answer in a store with no image is still usable.
+    let offline = Scratch::new("arm-hit");
+    assert_eq!(
+        store::save_function(&offline.0, &binary, &graph)?.artifact_id,
+        pin
+    );
+    decomp_store::save_output(&offline.0, &binary, &pin, &output)?;
+    assert!(store::open_snapshot(&offline.0, &binary).is_err());
+    let found = pipeline::cached_current_for_pin(&offline.0, &binary, entry, &pin)?.unwrap();
+    assert_eq!(found.artifact_id, saved.artifact_id);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn arm32_elf_arguments_accept_soft_float_and_leave_unrelated_graphs_detached() -> anyhow::Result<()>
+{
+    use crate::arm32::ArmMode;
+    use crate::strings::{fixtures::Scratch, import_fixture};
+
+    let scratch = Scratch::new("arm-abi");
+    let root = &scratch.0;
+    let bytes = include_bytes!("../../tests/fixtures/arm32_gcc/m4-softfp-O2.elf");
+    let binary = format!("{:x}", Sha256::digest(bytes));
+    let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x8000, 0x8000);
+    graph.architecture = "aarch64".into();
+    graph.format = "elf".into();
+    assert!(for_decompilation(root, &binary, &graph)?.partial);
+    graph.architecture = "arm".into();
+    graph.arm_mode = None;
+    assert!(for_decompilation(root, &binary, &graph)?.partial);
+    graph.arm_mode = Some(ArmMode::Arm);
+    graph.format = "raw_firmware".into();
+    assert!(for_decompilation(root, &binary, &graph)?.partial);
+    graph.format = "elf".into();
+    assert!(for_decompilation(root, &binary, &graph).is_err());
+    assert_eq!(import_fixture(root, bytes), binary);
+    let names = for_decompilation(root, &binary, &graph)?;
+    assert!(names.has_elf_arm_image());
+    assert!(!names.arm32_vfp_arguments());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn elf_i386_stack_entry_distinguishes_lost_access_from_malformed_symbols() {
+    use crate::strings::fixtures::{Scratch, elf32};
+
+    let root = Scratch::new("elf-i386-symbol-source");
+    let path = root.0.join("symbols.elf");
+    let mut bytes = elf32();
+    let image = Image::open_snapshot_bytes(&path, bytes.clone().into()).unwrap();
+    // The image is open, but the symbol reader must still open the file.
+    let lost = CalleeNames::build(&image, Some((&root.0, &path)));
+    assert!(lost.partial && lost.elf_i386_symbols_unavailable);
+    assert!(!lost.has_elf_i386_image());
+    std::fs::write(&path, &bytes).unwrap();
+    let restored = CalleeNames::build(&image, Some((&root.0, &path)));
+    assert!(restored.has_elf_i386_image() && !restored.partial);
+
+    bytes[0x200 + 3 * 40 + 36] = 15; // Wrong .symtab entry size.
+    std::fs::write(&path, &bytes).unwrap();
+    let malformed = Image::open_snapshot_bytes(&path, bytes.into()).unwrap();
+    let partial = CalleeNames::build(&malformed, Some((&root.0, &path)));
+    assert!(partial.has_elf_i386_image() && partial.partial);
+    assert!(!partial.elf_i386_stack_entry(0x0804_8100));
+}
+
+#[cfg(test)]
+#[test]
+fn only_lost_access_leaves_elf_i386_symbols_unavailable() {
+    use crate::strings::fixtures::{Scratch, elf32};
+
+    // The reader finds a file it does not support where the image opened:
+    // an answer like a malformed table, which the names keep.
+    let root = Scratch::new("elf-i386-unsupported-symbols");
+    let path = root.0.join("symbols.elf");
+    let image = Image::open_snapshot_bytes(&path, elf32().into()).unwrap();
+    std::fs::write(&path, b"no image").unwrap();
+    let unsupported = CalleeNames::build(&image, Some((&root.0, &path)));
+    assert!(!unsupported.elf_i386_symbols_unavailable);
+    assert!(unsupported.has_elf_i386_image());
+    assert!(!unsupported.elf_i386_stack_entry(0x0804_8100));
+
+    let io = |kind| Err(std::io::Error::from(kind).into());
+    assert!(symbol_source_lost::<()>(&io(std::io::ErrorKind::NotFound)));
+    assert!(!symbol_source_lost::<()>(&Err(anyhow::anyhow!(
+        "malformed"
+    ))));
+    assert!(!symbol_source_lost::<()>(&Ok(None)));
+    assert!(!symbol_source_lost(&Ok(Some(()))));
+}
+
+#[cfg(test)]
+#[test]
+fn elf_i386_stack_entry_needs_an_unambiguous_definition() {
+    const ENTRY: u32 = 0x0804_8108;
+    const TEXT: usize = 0x200 + 40;
+    let check = |bytes: Vec<u8>| {
+        let bytes: Arc<[u8]> = bytes.into();
+        let image = Image::open_snapshot_bytes(Path::new("probe.elf"), bytes.clone()).unwrap();
+        let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+        names.elf_i386_stack_entry(ENTRY.into())
+    };
+    let mut plain = crate::strings::fixtures::elf32();
+    plain[0x108..0x10d].copy_from_slice(&[0x8b, 0x44, 0x24, 4, 0xc3]);
+    plain[TEXT + 20] = 13;
+    plain[0x154..0x158].copy_from_slice(&ENTRY.to_le_bytes());
+    plain[0x158] = 5;
+    plain[0x161..0x166].copy_from_slice(b"probe");
+    assert!(check(plain.clone()));
+    for (at, byte) in [
+        (7, 9),          // Other OSABI
+        (16, 1),         // Relocatable
+        (24, 8),         // Process entry
+        (76, 7),         // Writable LOAD
+        (TEXT + 8, 7),   // Writable code
+        (TEXT + 16, 1),  // Section disagrees with LOAD
+        (TEXT + 20, 12), // Definition leaves .text
+        (0x158, 0),      // No size
+        (0x15c, 0x1a),   // GNU IFUNC
+        (0x15c, 0x22),   // Weak definition
+        (0x15e, 2),      // Not a .text symbol
+        (0x161, b'_'),   // Special spelling
+    ] {
+        let mut changed = plain.clone();
+        changed[at] = byte;
+        assert!(!check(changed), "offset {at:x}");
+    }
+    for slot in [ENTRY - 3, ENTRY, ENTRY + 1] {
+        let mut bound = plain.clone();
+        bound[0x1a0..0x1a4].copy_from_slice(&slot.to_le_bytes());
+        assert!(!check(bound));
+    }
+    // Allocated REL/RELA targeting no imported symbol, and RELR with
+    // a direct address or a bitmap that reaches .text from below.
+    const REL: usize = 0x200 + 7 * 40;
+    for (kind, stride) in [(9, 8), (4, 12), (19, 4)] {
+        let mut reloc = plain.clone();
+        reloc[REL + 4] = kind;
+        reloc[REL + 8] = 2;
+        reloc[REL + 20] = stride.max(8);
+        reloc[REL + 36] = stride;
+        reloc[0x1a4..0x1a8].copy_from_slice(&8u32.to_le_bytes()); // R_386_RELATIVE
+        if kind == 19 {
+            reloc[0x1a4] = 3;
+        }
+        assert!(check(reloc.clone()));
+        reloc[0x1a0..0x1a4].copy_from_slice(&ENTRY.to_le_bytes());
+        assert!(!check(reloc.clone()));
+        if kind == 19 {
+            reloc[0x1a0..0x1a4].copy_from_slice(&(ENTRY - 12).to_le_bytes());
+            assert!(!check(reloc));
+        }
+    }
+    let mut dynamic = plain.clone();
+    dynamic[44] = 2;
+    dynamic[84] = 2; // PT_DYNAMIC
+    dynamic[88] = 0xc0;
+    dynamic[92..96].copy_from_slice(&0x0804_80c0_u32.to_le_bytes());
+    dynamic[100] = 16;
+    dynamic[104] = 16;
+    dynamic[0xc0] = 30; // DT_FLAGS
+    assert!(check(dynamic.clone()));
+    dynamic[0xc4] = 4; // DF_TEXTREL
+    assert!(!check(dynamic.clone()));
+    dynamic[0xc0] = 22; // DT_TEXTREL
+    dynamic[0xc4] = 0;
+    assert!(!check(dynamic));
+
+    // A PT_GNU_EH_FRAME index with one row for this function, then a
+    // conflicting row for its interior, then an invalid row count.
+    let mut indexed = plain.clone();
+    indexed[44] = 2;
+    indexed[84..88].copy_from_slice(&0x6474_e550_u32.to_le_bytes());
+    indexed[88] = 0xc0;
+    indexed[92..96].copy_from_slice(&0x0804_80c0_u32.to_le_bytes());
+    indexed[100] = 20;
+    indexed[104] = 20;
+    indexed[0xc0..0xc4].copy_from_slice(&[1, 0x1b, 3, 0x3b]);
+    indexed[0xc4] = 0x1c;
+    indexed[0xc8] = 1;
+    indexed[0xcc] = 0x48;
+    indexed[0xd0] = 0x20;
+    assert!(check(indexed.clone()));
+    indexed[0xcc] += 1;
+    assert!(!check(indexed.clone()));
+    indexed[0xcc] -= 1;
+    indexed[0xc8] = 2;
+    assert!(!check(indexed));
+
+    let mut go = plain.clone();
+    let name = go.windows(9).position(|s| s == b".shstrtab").unwrap();
+    go[name..name + 9].copy_from_slice(b".gosymtab");
+    assert!(!check(go));
+    let mut dynamic = plain;
+    dynamic[7] = 3;
+    dynamic[16] = 3;
+    // A second, identical copy in .dynsym is common. A second
+    // spelling or overlapping function is ambiguous.
+    dynamic.copy_within(0x150..0x160, 0x180);
+    dynamic[0x191..0x196].copy_from_slice(b"probe");
+    assert!(check(dynamic.clone()));
+    dynamic[0x191..0x196].copy_from_slice(b"other");
+    for offset in [4, 8, 10] {
+        dynamic[0x184] = offset;
+        assert!(!check(dynamic.clone()));
+    }
+}
 
 #[cfg(test)]
 #[test]

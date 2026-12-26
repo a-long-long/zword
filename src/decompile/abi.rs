@@ -242,7 +242,7 @@ impl AbiId {
             ("macho", _) if arm64 => Some(Self::Aapcs64Darwin),
             // Raw Apple firmware views (iBoot, SEP) are built for the Apple ABI.
             ("raw_firmware", _) if arm64 => Some(Self::Aapcs64Darwin),
-            ("raw_firmware", _) if arm32 => Some(Self::Aapcs32),
+            ("raw_firmware" | crate::gba::FORMAT, _) if arm32 => Some(Self::Aapcs32),
             ("pe", _) if arm64 => Some(Self::Aapcs64Windows),
             ("elf" | "pe" | "macho", "x86" | "i386") => Some(Self::I386Cdecl),
             ("pe", _) if arm32 => Some(Self::Aapcs32Vfp),
@@ -251,7 +251,9 @@ impl AbiId {
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
             ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
             ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
-            ("elf", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
+            ("elf", crate::power::PPC32_ARCHITECTURE | crate::power::ESPRESSO_ARCHITECTURE) => {
+                Some(Self::Ppc32Sysv)
+            }
             ("elf", crate::sparc::SPARC32_ARCHITECTURE) => Some(Self::Sparc32),
             ("elf", crate::sparc::SPARC64_ARCHITECTURE) => Some(Self::Sparc64),
             ("elf", architecture) => {

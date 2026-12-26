@@ -1,0 +1,149 @@
+
+apcs-O2.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <add3>:
+   0:	e1a0c00d 	mov	ip, sp
+   4:	e92dd800 	push	{fp, ip, lr, pc}
+   8:	e24cb004 	sub	fp, ip, #4
+   c:	e0800081 	add	r0, r0, r1, lsl #1
+  10:	e0822082 	add	r2, r2, r2, lsl #1
+  14:	e0800002 	add	r0, r0, r2
+  18:	e89da800 	ldm	sp, {fp, sp, pc}
+
+0000001c <sum_list>:
+  1c:	e1a0c00d 	mov	ip, sp
+  20:	e92dd800 	push	{fp, ip, lr, pc}
+  24:	e24cb004 	sub	fp, ip, #4
+  28:	e2503000 	subs	r3, r0, #0
+  2c:	0a00000b 	beq	60 <sum_list+0x44>
+  30:	e3510000 	cmp	r1, #0
+  34:	e2412001 	sub	r2, r1, #1
+  38:	e3a00000 	mov	r0, #0
+  3c:	d89da800 	ldmle	sp, {fp, sp, pc}
+  40:	e993000a 	ldmib	r3, {r1, r3}
+  44:	e2422001 	sub	r2, r2, #1
+  48:	e3530000 	cmp	r3, #0
+  4c:	e0800001 	add	r0, r0, r1
+  50:	089da800 	ldmeq	sp, {fp, sp, pc}
+  54:	e3720001 	cmn	r2, #1
+  58:	1afffff8 	bne	40 <sum_list+0x24>
+  5c:	e89da800 	ldm	sp, {fp, sp, pc}
+  60:	e1a00003 	mov	r0, r3
+  64:	e89da800 	ldm	sp, {fp, sp, pc}
+
+00000068 <many_args>:
+  68:	e1a0c00d 	mov	ip, sp
+  6c:	e92dd830 	push	{r4, r5, fp, ip, lr, pc}
+  70:	e24cb004 	sub	fp, ip, #4
+  74:	e99b5000 	ldmib	fp, {ip, lr}
+  78:	e1a05002 	mov	r5, r2
+  7c:	e1a04003 	mov	r4, r3
+  80:	e081100e 	add	r1, r1, lr
+  84:	e080000c 	add	r0, r0, ip
+  88:	ebfffffe 	bl	0 <ext_sink>
+			88: R_ARM_CALL	ext_sink
+  8c:	e0800005 	add	r0, r0, r5
+  90:	e0400004 	sub	r0, r0, r4
+  94:	e89da830 	ldm	sp, {r4, r5, fp, sp, pc}
+
+00000098 <early_out>:
+  98:	e1a0c00d 	mov	ip, sp
+  9c:	e92dd800 	push	{fp, ip, lr, pc}
+  a0:	e24cb004 	sub	fp, ip, #4
+  a4:	e3500000 	cmp	r0, #0
+  a8:	0a00000c 	beq	e0 <early_out+0x48>
+  ac:	e3510000 	cmp	r1, #0
+  b0:	ba000008 	blt	d8 <early_out+0x40>
+  b4:	e3002000 	movw	r2, #0
+			b4: R_ARM_MOVW_ABS_NC	.LANCHOR0
+  b8:	e3402000 	movt	r2, #0
+			b8: R_ARM_MOVT_ABS	.LANCHOR0
+  bc:	e592c000 	ldr	ip, [r2]
+  c0:	e08c3001 	add	r3, ip, r1
+  c4:	e5823000 	str	r3, [r2]
+  c8:	e5900000 	ldr	r0, [r0]
+  cc:	e24bd00c 	sub	sp, fp, #12
+  d0:	e89d6800 	ldm	sp, {fp, sp, lr}
+  d4:	eafffffe 	b	0 <ext_sink>
+			d4: R_ARM_JUMP24	ext_sink
+  d8:	e3e00000 	mvn	r0, #0
+  dc:	e89da800 	ldm	sp, {fp, sp, pc}
+  e0:	e3e00015 	mvn	r0, #21
+  e4:	e89da800 	ldm	sp, {fp, sp, pc}
+
+000000e8 <fill>:
+  e8:	e1a0c00d 	mov	ip, sp
+  ec:	e92dd800 	push	{fp, ip, lr, pc}
+  f0:	e24cb004 	sub	fp, ip, #4
+  f4:	e3510000 	cmp	r1, #0
+  f8:	d89da800 	ldmle	sp, {fp, sp, pc}
+  fc:	e2400001 	sub	r0, r0, #1
+ 100:	e0801001 	add	r1, r0, r1
+ 104:	e5e02001 	strb	r2, [r0, #1]!
+ 108:	e1500001 	cmp	r0, r1
+ 10c:	1afffffc 	bne	104 <fill+0x1c>
+ 110:	e89da800 	ldm	sp, {fp, sp, pc}
+
+00000114 <locals>:
+ 114:	e1a0c00d 	mov	ip, sp
+ 118:	e92dd800 	push	{fp, ip, lr, pc}
+ 11c:	e24cb004 	sub	fp, ip, #4
+ 120:	e24dd010 	sub	sp, sp, #16
+ 124:	e1a03000 	mov	r3, r0
+ 128:	e0233001 	eor	r3, r3, r1
+ 12c:	e50b001c 	str	r0, [fp, #-28]	@ 0xffffffe4
+ 130:	e50b1018 	str	r1, [fp, #-24]	@ 0xffffffe8
+ 134:	e50b3014 	str	r3, [fp, #-20]	@ 0xffffffec
+ 138:	ebfffffe 	bl	0 <ext_sink>
+			138: R_ARM_CALL	ext_sink
+ 13c:	e50b0010 	str	r0, [fp, #-16]
+ 140:	e51b301c 	ldr	r3, [fp, #-28]	@ 0xffffffe4
+ 144:	e51b1018 	ldr	r1, [fp, #-24]	@ 0xffffffe8
+ 148:	e51b2014 	ldr	r2, [fp, #-20]	@ 0xffffffec
+ 14c:	e0833001 	add	r3, r3, r1
+ 150:	e51b0010 	ldr	r0, [fp, #-16]
+ 154:	e0833002 	add	r3, r3, r2
+ 158:	e0830000 	add	r0, r3, r0
+ 15c:	e24bd00c 	sub	sp, fp, #12
+ 160:	e89da800 	ldm	sp, {fp, sp, pc}
+
+00000164 <classify>:
+ 164:	e1a0c00d 	mov	ip, sp
+ 168:	e92dd800 	push	{fp, ip, lr, pc}
+ 16c:	e24cb004 	sub	fp, ip, #4
+ 170:	e3500004 	cmp	r0, #4
+ 174:	979ff100 	ldrls	pc, [pc, r0, lsl #2]
+ 178:	ea000014 	b	1d0 <classify+0x6c>
+ 17c:	00000198 	.word	0x00000198
+			17c: R_ARM_ABS32	.text
+ 180:	000001a0 	.word	0x000001a0
+			180: R_ARM_ABS32	.text
+ 184:	00000190 	.word	0x00000190
+			184: R_ARM_ABS32	.text
+ 188:	000001b4 	.word	0x000001b4
+			188: R_ARM_ABS32	.text
+ 18c:	000001c8 	.word	0x000001c8
+			18c: R_ARM_ABS32	.text
+ 190:	e3a0001e 	mov	r0, #30
+ 194:	e89da800 	ldm	sp, {fp, sp, pc}
+ 198:	e3a0000a 	mov	r0, #10
+ 19c:	e89da800 	ldm	sp, {fp, sp, pc}
+ 1a0:	e3a01001 	mov	r1, #1
+ 1a4:	e1a00001 	mov	r0, r1
+ 1a8:	e24bd00c 	sub	sp, fp, #12
+ 1ac:	e89d6800 	ldm	sp, {fp, sp, lr}
+ 1b0:	eafffffe 	b	0 <ext_sink>
+			1b0: R_ARM_JUMP24	ext_sink
+ 1b4:	e3a01003 	mov	r1, #3
+ 1b8:	e1a00001 	mov	r0, r1
+ 1bc:	e24bd00c 	sub	sp, fp, #12
+ 1c0:	e89d6800 	ldm	sp, {fp, sp, lr}
+ 1c4:	eafffffe 	b	0 <ext_sink>
+			1c4: R_ARM_JUMP24	ext_sink
+ 1c8:	e3a00032 	mov	r0, #50	@ 0x32
+ 1cc:	e89da800 	ldm	sp, {fp, sp, pc}
+ 1d0:	e3e00000 	mvn	r0, #0
+ 1d4:	e89da800 	ldm	sp, {fp, sp, pc}

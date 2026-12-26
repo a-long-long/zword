@@ -505,6 +505,14 @@ def identifiers(text):
 
 
 # -------------------------------------------------------------------- zword
+def zw_value(bits, call):
+    """`call`, a helper that returns `unsigned __int128`, as the value of the
+    width the intrinsic's name gives. The text computes on with C operators,
+    which must wrap where that width does: `__multiply_high_64(a, b) - c` is
+    a 64-bit difference."""
+    return f"((uint{bits}_t){call})" if int(bits) in (8, 16, 32, 64) else call
+
+
 ZW_FAMILIES = [
     # The variadic prologue's save of xmm0..xmm7 (source-expressions layer).
     (re.compile(r"__x86_save_vector_arguments$"),
@@ -512,16 +520,19 @@ ZW_FAMILIES = [
     (re.compile(r"__(add|subtract|multiply|xor|and|or|shift_left|shift_right|shift_arithmetic_right|rotate_right|"
                 r"rotate_left|x86_shift_left|x86_shift_right|x86_shift_arithmetic_right|x86_bit_field_extract|"
                 r"x86_zero_high_bits|bit_deposit|bit_extract)(\d+)$"),
-     lambda m: f"(a, b) zw_bin(ZW_OP_{m.group(1).upper()}, {m.group(2)}, (a), (b))"),
+     lambda m: "(a, b) " + zw_value(m.group(2), f"zw_bin(ZW_OP_{m.group(1).upper()}, {m.group(2)}, (a), (b))")),
     (re.compile(r"__(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)(\d+)$"),
      lambda m: f"(a, b) zw_cmp(ZW_PRED_{m.group(1).upper()}, {m.group(2)}, (a), (b))"),
-    (re.compile(r"__(not|neg)(\d+)$"), lambda m: f"(a) zw_{m.group(1)}({m.group(2)}, (a))"),
-    (re.compile(r"__(sext|zext)(\d+)_(\d+)$"), lambda m: f"(a) zw_{m.group(1)}({m.group(2)}, {m.group(3)}, (a))"),
+    (re.compile(r"__(not|neg)(\d+)$"),
+     lambda m: "(a) " + zw_value(m.group(2), f"zw_{m.group(1)}({m.group(2)}, (a))")),
+    (re.compile(r"__(sext|zext)(\d+)_(\d+)$"),
+     lambda m: "(a) " + zw_value(m.group(3), f"zw_{m.group(1)}({m.group(2)}, {m.group(3)}, (a))")),
     (re.compile(r"__extract(\d+)_(\d+)_at(\d+)$"),
-     lambda m: f"(a) zw_extract({m.group(1)}, {m.group(2)}, {m.group(3)}, (a))"),
+     lambda m: "(a) " + zw_value(m.group(2), f"zw_extract({m.group(1)}, {m.group(2)}, {m.group(3)}, (a))")),
     (re.compile(r"__insert(\d+)_into(\d+)_at(\d+)$"),
-     lambda m: f"(a, b) zw_insert({m.group(1)}, {m.group(2)}, {m.group(3)}, (a), (b))"),
-    (re.compile(r"__load(\d+)$"), lambda m: f"(a) zw_load({m.group(1)}, (a))"),
+     lambda m: "(a, b) " + zw_value(m.group(2),
+                                    f"zw_insert({m.group(1)}, {m.group(2)}, {m.group(3)}, (a), (b))")),
+    (re.compile(r"__load(\d+)$"), lambda m: "(a) " + zw_value(m.group(1), f"zw_load({m.group(1)}, (a))")),
     (re.compile(r"__store(\d+)$"), lambda m: f"(a, v) zw_store({m.group(1)}, (a), (v))"),
     (re.compile(r"__flags_(\w+?)_(add|subtract|multiply|xor|and|or|shift_left|shift_right|shift_arithmetic_right|"
                 r"rotate_right|rotate_left|x86_shift_left|x86_shift_right|x86_shift_arithmetic_right|"
@@ -534,13 +545,39 @@ ZW_FAMILIES = [
      lambda m: f"(f) zw_x86_cond(ZW_CC_{m.group(1).upper()}, (f))"),
     (re.compile(r"__(a64|arm)_cond_(eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)$"),
      lambda m: f"(f) zw_arm_cond(ZW_ACC_{m.group(2).upper()}, (f))"),
-    (re.compile(r"__byte_swap_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_bswap({m.group(1)}, {m.group(2)}, (a))"),
-    (re.compile(r"__count_leading_zeros_(\d+)$"), lambda m: f"(a) zw_clz({m.group(1)}, (a))"),
+    (re.compile(r"__byte_swap_lane_bits(\d+)_(\d+)$"),
+     lambda m: "(a) " + zw_value(m.group(2), f"zw_bswap({m.group(1)}, {m.group(2)}, (a))")),
+    (re.compile(r"__count_leading_zeros_(\d+)$"),
+     lambda m: "(a) " + zw_value(m.group(1), f"zw_clz({m.group(1)}, (a))")),
     (re.compile(r"__multiply_high(_signed)?_(\d+)$"),
-     lambda m: f"(a, b) zw_mulh({1 if m.group(1) else 0}, {m.group(2)}, (a), (b))"),
-    (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_repeat({m.group(1)}, {m.group(2)}, (a))"),
+     lambda m: "(a, b) " + zw_value(m.group(2),
+                                    f"zw_mulh({1 if m.group(1) else 0}, {m.group(2)}, (a), (b))")),
+    (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"),
+     lambda m: "(a) " + zw_value(m.group(2), f"zw_repeat({m.group(1)}, {m.group(2)}, (a))")),
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
+# AArch64 effects without an architecture prefix (src/aarch64_system_ir.rs).
+# Match the emitted register names and barrier options so unrelated symbols
+# beginning with __mrs_, __msr_, __dmb_, etc. still name callees.
+ZW_A64_REGISTER = (
+    r"(?:s[23]_[0-7]_c(?:[0-9]|1[0-5])_c(?:[0-9]|1[0-5])_[0-7]"
+    r"|spsel|currentel|pan|uao|allint|daif|ssbs|tco|tindex"
+    r"|(?:sp|ctr|dczid|pmcr|pmccntr|pmuserenr|tpidr|tpidrro|tpidr2|cntfrq|cnt[pv]ct(?:ss)?"
+    r"|cnt[pv]_(?:tval|ctl|cval))_el0"
+    r"|(?:midr|mpidr|revidr|id_aa64(?:pfr[01]|zfr0|smfr0|dfr[01]|afr[01]|isar[012]|mmfr[012])"
+    r"|sctlr|actlr|cpacr|rgsr|gcr|ttbr[01]|tcr|ap(?:ia|ib|da|db|ga)key(?:lo|hi)|spsr|elr|sp"
+    r"|icc_(?:pmr|iar1|eoir1|ctlr|sre|igrpen1|sgi1r)|afsr[01]|esr|tfsr|tfsre0|far|par|mair|amair"
+    r"|vbar|isr|contextidr|tpidr|cntkctl|ccsidr|clidr|gmid|aidr|csselr|mdscr|oslar|oslsr|osdlr)_el1"
+    r"|(?:hcr|spsr|elr|esr|far|vbar|tpidr|cntvoff|cnthctl)_el2)")
+ZW_A64_X = r"x(?:[12]?[0-9]|30)"
+ZW_A64_NO_INPUT = re.compile(
+    rf"__(?:mrs_{ZW_A64_REGISTER}(?:__{ZW_A64_X})?"
+    r"|msr_(?:(?:uao|pan|ssbs|tco|daifset|daifclr)_(?:[0-9]|1[0-5])|allint_[01])"
+    r"|clrex|ssbb|pssbb|isb|sb|dsb_(?:osh|nsh|ish|sy)nxs|dmb_option[04]"
+    r"|d[ms]b_(?:[oni]sh(?:ld|st)?|ld|st|sy|option8|option12))")
+ZW_A64_MSR = re.compile(rf"__msr_(?!spsel|sp_el0){ZW_A64_REGISTER}")
+# The x86 fences, which the text prints as lines of their own.
+ZW_X86_FENCES = {"__mfence", "__lfence", "__sfence"}
 ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__trap", "__no_fallthrough",
             "__function_end",
             "__switch", "__unrecovered_call", "__int2c", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
@@ -568,6 +605,28 @@ ZW_SELF_NAME = "zw_self_function"
 # which are no registers and did not compile).
 ZW_VALUE_OPS = re.compile(r"__(byte_swap|count_leading_zeros|multiply_high|repeat_lane|packed_shift_left|"
                           r"arm32_add8_ge|arm32_select8|packed_binary|load_lanes|store_memory_lanes)\w*$")
+
+
+def zword_a64_system_inputs(name, args):
+    """The inputs of an AArch64 register or barrier effect, or None for a call."""
+    if not args and ZW_A64_NO_INPUT.fullmatch(name):
+        return args
+    if not ZW_A64_MSR.fullmatch(name):
+        return None
+    if name == "__msr_tindex":
+        # TCHANGE gives a 7-bit immediate (including zero for XZR) or
+        # the low 7 bits of an X register.
+        if len(args) != 1:
+            return None
+        value = args[0].strip()
+        if re.fullmatch(r"[0-9]|0x(?:[a-f]|[1-7][0-9a-f])", value):
+            return ["src=" + value]
+        if not value.endswith(" & 0x7f"):
+            return None
+    # MSR from XZR has no register operand.
+    if not args or (len(args) == 1 and re.match(rf"\s*{ZW_A64_X}\s*=(?!=)", args[0])):
+        return args
+    return None
 
 
 def zword_is_effect(name):
@@ -897,6 +956,10 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     head = next((l for l in text.splitlines() if ZW_HEADER.match(l)), None)
     if not head:
         raise TranslationError("no function header")
+    # In the header `/*?*/` marks a register the function may not take. It
+    # is a parameter like the others: the recorder has every register.
+    if "/*?*/" in head:
+        text, head = text.replace(head, head.replace("/*?*/ ", ""), 1), head.replace("/*?*/ ", "")
     # `/*?*/` marks an argument zword is not sure the callee takes; it is
     # kept as a marker through comment removal.
     # A System V AMD64 call's XMM arguments (the floats-and-saves layer)
@@ -908,6 +971,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         text = VECTOR_ARGUMENT.sub(lambda m: f"{m.group(1)} {VECTOR} ", text)
     text = text.replace("/*?*/", f" {UNCERTAIN} ")
     rtype, function, plist = ZW_HEADER.match(head).groups()
+    printed_function = function
     rtype = rtype.strip()
     if not re.fullmatch(r"sub_[0-9a-f]+", function):
         # A named definition. Only the definition is renamed: a call the
@@ -985,6 +1049,16 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     def call(name, args):
         if name in C_KEYWORDS or name in TYPE_WORDS:
             return None  # `return (*p)(...)`, `sizeof (x)`: not a call
+        # An image symbol can have the same spelling as a barrier, e.g. __isb().
+        if name.startswith("__") and name != printed_function and name not in spelled:
+            if abi == L.ABI_A64:
+                inputs = zword_a64_system_inputs(name, args)
+            else:
+                inputs = [] if name in ZW_X86_FENCES and not args else None
+            if inputs is not None:
+                target = resolve(name)
+                if isinstance(target, str) and target.startswith("unresolved:"):
+                    return effect(name, inputs)
         if zword_is_effect(name):
             return effect(name, args)
         if zword_is_intrinsic(name):

@@ -672,8 +672,7 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
     assert!(direct.contains("return_to_caller(0)"), "{direct}");
     let pipeline = decompiled(&graph);
     assert!(
-        !pipeline.contains("far return pops CS")
-            && !pipeline.contains("d0 = live_in("),
+        !pipeline.contains("far return pops CS") && !pipeline.contains("d0 = live_in("),
         "{pipeline}"
     );
 }
@@ -893,7 +892,8 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
         "{:?}",
         build.function.issues
     );
-    let profile = crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    let profile =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
         crate::decompile::profile::X86_16_WIDE_FORMS_PROFILE
@@ -1013,9 +1013,18 @@ fn flag_control_lock_and_iret_are_lifted_in_ne_profile_86() {
     let pipeline = decompiled(&graph);
     assert!(pipeline.contains("__opaque(\"cli clears IF"), "{pipeline}");
     assert!(pipeline.contains("__opaque(\"sti sets IF"), "{pipeline}");
-    assert!(pipeline.contains("__opaque(\"pushf stores FLAGS"), "{pipeline}");
-    assert!(pipeline.contains("__opaque(\"popf loads FLAGS"), "{pipeline}");
-    assert!(pipeline.contains("__opaque(\"iret pops FLAGS"), "{pipeline}");
+    assert!(
+        pipeline.contains("__opaque(\"pushf stores FLAGS"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("__opaque(\"popf loads FLAGS"),
+        "{pipeline}"
+    );
+    assert!(
+        pipeline.contains("__opaque(\"iret pops FLAGS"),
+        "{pipeline}"
+    );
     assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
@@ -1039,10 +1048,7 @@ fn nested_enter_is_exact_in_ne_profile_86() {
     let pipeline = decompiled(&graph);
     assert!(pipeline.contains("__x86_enter_alloc8_level2"), "{pipeline}");
     assert!(!pipeline.contains("ConflictingWrites"), "{pipeline}");
-    assert!(
-        !pipeline.contains("pushes a display chain"),
-        "{pipeline}"
-    );
+    assert!(!pipeline.contains("pushes a display chain"), "{pipeline}");
     assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
@@ -1066,10 +1072,7 @@ fn indirect_far_transfers_are_modeled_in_ne_profile_86() {
     let pipeline = decompiled(&graph);
     assert!(pipeline.contains("__jump_indirect("), "{pipeline}");
     assert!(pipeline.contains("ds_base"), "{pipeline}");
-    assert!(
-        !pipeline.contains("indirect far transfer"),
-        "{pipeline}"
-    );
+    assert!(!pipeline.contains("indirect far transfer"), "{pipeline}");
     assert!(!pipeline.contains("d0 = live_in("), "{pipeline}");
 }
 
@@ -1227,9 +1230,9 @@ fn ordinal_only_entry_table_exports_get_inferred_names() {
         "missing ordinal-only name: {names:?}"
     );
     assert!(
-        index
-            .at_entry(0x1_0000)
-            .is_some_and(|function| function.has_evidence(crate::function_index::evidence::NE_ENTRY_TABLE)),
+        index.at_entry(0x1_0000).is_some_and(
+            |function| function.has_evidence(crate::function_index::evidence::NE_ENTRY_TABLE)
+        ),
         "ordinal-only export did not seed a function"
     );
 }
@@ -1247,13 +1250,11 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
         relocations.get(&0x2_0004),
         Some(&crate::ne::NeRelocation::Internal { address: 0x1_0010 })
     );
-    assert!(
-        matches!(
-            relocations.get(&0x2_0008),
-            Some(crate::ne::NeRelocation::Import { library, ordinal: Some(91), .. })
-                if library == "KERNEL"
-        )
-    );
+    assert!(matches!(
+        relocations.get(&0x2_0008),
+        Some(crate::ne::NeRelocation::Import { library, ordinal: Some(91), .. })
+            if library == "KERNEL"
+    ));
     let graph = crate::analysis::analyze_function(
         &image,
         0x1_0000,
@@ -1263,7 +1264,9 @@ fn indirect_far_calls_through_a_data_pointer_table_resolve_imports() {
         },
     )
     .unwrap();
-    let import = graph.blocks.iter()
+    let import = graph
+        .blocks
+        .iter()
         .flat_map(|block| &block.instructions)
         .find(|record| record.address == 0x1_0004)
         .expect("indirect far import call");
@@ -1344,7 +1347,11 @@ fn relocated_import_calls_infer_pascal_callee_pops_from_pushed_arguments() {
         "{:?}",
         call.effects
     );
-    assert!(call.effects.iter().any(crate::x86_16_abi::is_stack_adjustment));
+    assert!(
+        call.effects
+            .iter()
+            .any(crate::x86_16_abi::is_stack_adjustment)
+    );
     let listing = decompiled(&graph);
     assert!(
         listing.contains("// assumes: x86_16_pascal_far at 1 call with inferred arguments"),
@@ -1474,10 +1481,8 @@ fn ne_exports_seed_discovery_candidates() {
 fn indirect_far_calls_through_a_data_pointer_table_record_call_edges() {
     let file = data_far_table_module();
     let image = open(&file).unwrap();
-    let discovery = crate::discovery::discover(
-        &image,
-        crate::discovery::DiscoveryLimits::default(),
-    );
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     assert!(
         discovery.candidates.iter().any(|candidate| {
             candidate.address == 0x1_0010
@@ -1685,15 +1690,15 @@ fn split_offset_selector_relocations_reconstruct_callback_tables_and_fixup_count
     let callbacks = crate::ne_far_refs::callback_pointer_targets(&image);
     assert_eq!(callbacks, vec![(0x2_0004, 0x1_0010), (0x2_0008, 0x1_0018)]);
 
-    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     for address in [0x1_0010, 0x1_0018] {
         assert!(
             discovery.candidates.iter().any(|candidate| {
                 candidate.address == address
-                    && candidate.evidence.iter().any(|item| matches!(
-                        item,
-                        crate::discovery::CandidateEvidence::NeCallback { .. }
-                    ))
+                    && candidate.evidence.iter().any(|item| {
+                        matches!(item, crate::discovery::CandidateEvidence::NeCallback { .. })
+                    })
             }),
             "callback at {address:#x} was not seeded: {:?}",
             discovery.candidates
@@ -1706,9 +1711,9 @@ fn split_offset_selector_relocations_reconstruct_callback_tables_and_fixup_count
     let snapshot = crate::store::open_snapshot(&root, &binary_id).unwrap();
     let index = crate::function_index::build(&root, &binary_id, &snapshot, &image).unwrap();
     assert!(
-        index
-            .at_entry(0x1_0010)
-            .is_some_and(|function| function.has_evidence(crate::function_index::evidence::NE_CALLBACK)),
+        index.at_entry(0x1_0010).is_some_and(
+            |function| function.has_evidence(crate::function_index::evidence::NE_CALLBACK)
+        ),
         "callback evidence missing from the function index"
     );
     let names: Vec<_> = (0..index.name_count())
@@ -1731,26 +1736,26 @@ fn persistent_xref_index_records_ne_control_and_import_rows() {
     let binary = crate::store::snapshot_input(&path, &root, 4096)
         .unwrap()
         .binary_id;
-    let prepared = crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
-        .unwrap();
+    let prepared =
+        crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+            .unwrap();
     while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
         .unwrap()
         .pending
         != 0
     {}
     let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
-    let answer = crate::references::page(&root, &binary, &index.index_id, 0x2_0008, 0, 100)
-        .unwrap();
+    let answer =
+        crate::references::page(&root, &binary, &index.index_id, 0x2_0008, 0, 100).unwrap();
     assert!(
         answer.references.iter().any(|row| {
-            row.source == 0x1_0003
-                && row.kind == crate::references::ReferenceKind::ImportCall
+            row.source == 0x1_0003 && row.kind == crate::references::ReferenceKind::ImportCall
         }),
         "missing NE import call row: {:?}",
         answer.references
     );
-    let internal = crate::references::page(&root, &binary, &index.index_id, 0x1_0010, 0, 100)
-        .unwrap();
+    let internal =
+        crate::references::page(&root, &binary, &index.index_id, 0x1_0010, 0, 100).unwrap();
     assert!(
         internal.references.iter().any(|row| {
             row.source == 0x1_0009 && row.kind == crate::references::ReferenceKind::Jump
@@ -1766,16 +1771,17 @@ fn persistent_xref_index_records_ne_control_and_import_rows() {
     let binary = crate::store::snapshot_input(&path, &root, 4096)
         .unwrap()
         .binary_id;
-    let prepared = crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
-        .unwrap();
+    let prepared =
+        crate::sweep::prepare_sweep(&root, &binary, crate::discovery::DiscoveryLimits::default())
+            .unwrap();
     while crate::sweep::run_sweep_slice(&root, &binary, &prepared.sweep_id, 8)
         .unwrap()
         .pending
         != 0
     {}
     let index = crate::references::build(&root, &binary, &prepared.sweep_id).unwrap();
-    let direct = crate::references::page(&root, &binary, &index.index_id, 0x2_0000, 0, 100)
-        .unwrap();
+    let direct =
+        crate::references::page(&root, &binary, &index.index_id, 0x2_0000, 0, 100).unwrap();
     assert!(
         direct.references.iter().any(|row| {
             row.source == 0x1_000b && row.kind == crate::references::ReferenceKind::Call
@@ -1814,7 +1820,10 @@ fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
         assert_eq!(*status, crate::ir::LiftStatus::Partial);
         assert!(matches!(
             effects.as_slice(),
-            [crate::ir::Effect::Call { .. }, crate::ir::Effect::Opaque { .. }]
+            [
+                crate::ir::Effect::Call { .. },
+                crate::ir::Effect::Opaque { .. }
+            ]
         ));
     }
     let assumed = calls_at(crate::ir::X86_16_CALL_ABI_IR_SCHEMA_VERSION);
@@ -1881,9 +1890,18 @@ fn sixteen_bit_assumed_abi_preserves_callee_saved_registers_and_segment_bases() 
         crate::decompile::calls::stack_argument_slot_bytes(convention),
         2
     );
-    assert_eq!(crate::decompile::calls::stack_pointer(convention), Some("sp"));
-    assert_eq!(crate::decompile::calls::outgoing_stack_base(convention), Some(0));
-    assert_eq!(crate::decompile::calls::incoming_stack_base(convention), Some(2));
+    assert_eq!(
+        crate::decompile::calls::stack_pointer(convention),
+        Some("sp")
+    );
+    assert_eq!(
+        crate::decompile::calls::outgoing_stack_base(convention),
+        Some(0)
+    );
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(convention),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1910,8 +1928,14 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
-    assert!(listing.contains("// assumes: x86_16_cdecl_far"), "{listing}");
-    assert!(!listing.contains("16-bit call stack and ABI effects are not modeled"), "{listing}");
+    assert!(
+        listing.contains("// assumes: x86_16_cdecl_far"),
+        "{listing}"
+    );
+    assert!(
+        !listing.contains("16-bit call stack and ABI effects are not modeled"),
+        "{listing}"
+    );
 }
 
 #[test]
@@ -1937,10 +1961,8 @@ fn segment_base_writes_stay_in_the_native_pipeline() {
         },
     )
     .unwrap();
-    let profile = crate::decompile::profile::for_graph(
-        crate::decompile::profile::current(),
-        &graph,
-    );
+    let profile =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     let ir = crate::ir::lift_function(&graph);
     let build = crate::decompile::ssa_build::build(
         &ir,
@@ -1968,7 +1990,10 @@ fn pascal_module() -> Vec<u8> {
     ];
     two.resize(0x10, 0x90);
     module(
-        &[code(&one, vec![far(0, 0x04, 2, 0x0000)]), code(&two, Vec::new())],
+        &[
+            code(&one, vec![far(0, 0x04, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
         (1, 0),
         &[],
         &[0, 0],
@@ -2043,7 +2068,10 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
             basis: crate::ir::X86_16Basis::OwnReturns,
         })
     );
-    assert_eq!(crate::decompile::calls::incoming_stack_base(convention), Some(4));
+    assert_eq!(
+        crate::decompile::calls::incoming_stack_base(convention),
+        Some(4)
+    );
     assert_eq!(
         crate::decompile::calls::incoming_stack_base(crate::ir::CallConvention::X86_16Cdecl),
         Some(2)
@@ -2067,7 +2095,10 @@ fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
     let mut two = vec![0xb8, 0x01, 0x00, 0xca, 0x04, 0x00]; // mov ax,1; retf 4
     two.resize(0x10, 0x90);
     let file = module(
-        &[code(&one, vec![far(0, 0x04, 2, 0x0000)]), code(&two, Vec::new())],
+        &[
+            code(&one, vec![far(0, 0x04, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
         (1, 0),
         &[],
         &[0, 0],
@@ -2142,10 +2173,8 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         selected.ir_schema,
         crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
     );
-    let ir = crate::ir::lift_function_for_schema(
-        &graph,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
-    );
+    let ir =
+        crate::ir::lift_function_for_schema(&graph, crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION);
     assert_eq!(ir.partial_count, 0);
     assert_eq!(ir.opaque_count, 0);
     for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
@@ -2401,8 +2430,8 @@ fn import_cdecl_module(pushes: &[u8]) -> Vec<u8> {
 
 /// The text of the first call to `KERNEL_ordinal_91` in `listing`.
 fn first_import_call(listing: &str) -> &str {
-    let start = listing.find("KERNEL_ordinal_91(").expect("the import call")
-        + "KERNEL_ordinal_91(".len();
+    let start =
+        listing.find("KERNEL_ordinal_91(").expect("the import call") + "KERNEL_ordinal_91(".len();
     let mut depth = 0usize;
     for (offset, byte) in listing.as_bytes()[start..].iter().enumerate() {
         match byte {
@@ -2480,4 +2509,3 @@ fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
         "{listing}"
     );
 }
-

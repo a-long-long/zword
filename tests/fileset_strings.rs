@@ -12,6 +12,10 @@ use std::process::Command;
 use kernel_fixture::*;
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -35,7 +39,7 @@ impl Drop for Scratch {
 fn zword(args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

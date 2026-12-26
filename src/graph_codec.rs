@@ -44,7 +44,9 @@
 //! the encoding, and the reader checks the ID again.
 
 use anyhow::{Context, Result, bail, ensure};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, MasmFormatter, OpKind};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, MasmFormatter, OpKind,
+};
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand};
 
@@ -235,6 +237,46 @@ struct Model {
     spell: bool,
 }
 
+/// One x86 decoder over the consecutive instruction bytes of a block,
+/// moved from instruction to instruction instead of made for each: iced
+/// sets up a decoder at some cost, and a block's instructions share one.
+/// Decoding at a position reads at most an instruction's length of bytes
+/// from there, so it spells what decoding those bytes alone spells: the
+/// same window when that is all that is left, else wherever the bytes
+/// from there hold one whole valid instruction.
+struct Run<'a> {
+    decoder: Option<Decoder<'a>>,
+}
+
+impl<'a> Run<'a> {
+    /// A run for `model`; none for a model that is not x86.
+    fn new(model: Option<&Model>, bytes: &'a [u8]) -> Self {
+        Self {
+            decoder: model
+                .filter(|model| model.bitness != 0)
+                .map(|model| Decoder::with_ip(model.bitness, bytes, 0, DecoderOptions::NONE)),
+        }
+    }
+
+    /// The instruction the bytes from `position` start with: what
+    /// [`Model::predict`] decodes from them, up to the longest instruction.
+    #[inline]
+    fn at(&mut self, position: usize, address: u64) -> Option<Instruction> {
+        let decoder = self.decoder.as_mut()?;
+        decoder.set_position(position).ok()?;
+        decoder.set_ip(address);
+        Some(decoder.decode())
+    }
+
+    /// [`Self::at`] where it is a valid instruction of `len` bytes, which
+    /// is then also what decoding just those `len` bytes gives.
+    #[inline]
+    fn exact(&mut self, position: usize, address: u64, len: usize) -> Option<Instruction> {
+        self.at(position, address)
+            .filter(|instruction| !instruction.is_invalid() && instruction.len() == len)
+    }
+}
+
 impl Model {
     fn for_graph(format: &str, architecture: &str) -> u8 {
         match InstructionSet::for_format(format, architecture) {
@@ -264,16 +306,20 @@ impl Model {
     /// Decode the instruction at the start of `window`, at `address`. Its
     /// text is left in `self.text`.
     fn predict(&mut self, address: u64, window: &[u8]) -> Prediction {
-        use PredictedSuccessors::{None as NoSuccessors, One, Two};
-
         if self.bitness == 0 {
             return self.predict_a64(address, window);
         }
-        let mut decoder = Decoder::with_ip(self.bitness, window, address, DecoderOptions::NONE);
-        let instruction = decoder.decode();
+        let instruction = crate::analysis::decode_x86(self.bitness, window, address);
+        self.predict_x86(&instruction)
+    }
+
+    /// [`Self::predict`] of an x86 model, from the instruction it decodes.
+    fn predict_x86(&mut self, instruction: &Instruction) -> Prediction {
+        use PredictedSuccessors::{None as NoSuccessors, One, Two};
+
         self.text.clear();
         if let Some(formatter) = &mut self.formatter {
-            formatter.format(&instruction, &mut self.text);
+            formatter.format(instruction, &mut self.text);
         }
         // The analyzer's next address: 32-bit code wraps at 4 GiB.
         let next = if self.bitness == 32 {
@@ -562,6 +608,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         out.json(&cleanup.evidence)?;
     }
     let mut expected_block = graph.entry;
+    let mut run_bytes = Vec::new();
     for block in graph.all_blocks() {
         if let Some(index) = &mut index {
             index.blocks.push(BlockCheckpoint {
@@ -577,6 +624,14 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         out.varint(delta(block.start, expected_block));
         out.varint(block.instructions.len() as u64);
         let mut expected = block.start;
+        run_bytes.clear();
+        if model.as_ref().is_some_and(|model| model.bitness != 0) {
+            for record in &block.instructions {
+                run_bytes.extend_from_slice(record.bytes.as_slice());
+            }
+        }
+        let mut run = Run::new(model.as_ref(), &run_bytes);
+        let mut position = 0;
         for record in &block.instructions {
             // Record bytes are always the lowercase hexadecimal the
             // analyzer spells, so they are never stored as text.
@@ -585,7 +640,11 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
             // The model decodes exactly the bytes the record holds.
             let prediction = match (&mut model, bytes) {
                 (Some(model), Some(bytes)) => {
-                    let prediction = model.predict(record.address, bytes);
+                    let prediction = match run.exact(position, record.address, bytes.len()) {
+                        Some(instruction) => model.predict_x86(&instruction),
+                        None => model.predict(record.address, bytes),
+                    };
+                    position += bytes.len();
                     (prediction.len == bytes.len()).then_some((prediction, &model.text))
                 }
                 _ => None,
@@ -1198,7 +1257,10 @@ fn decode_block_from(
     let count = input.structure.count(max_instructions)?;
     let mut instructions = Vec::with_capacity(count);
     let mut expected = start;
+    let block_bytes = input.bytes.bytes;
+    let mut run = Run::new(model.as_ref(), block_bytes);
     for _ in 0..count {
+        let position = block_bytes.len() - input.bytes.bytes.len();
         let flags = input.structure.byte()?;
         ensure!(
             model.is_some() || flags & ALL_LITERAL == ALL_LITERAL,
@@ -1229,7 +1291,10 @@ fn decode_block_from(
             let raw = input.bytes.take(count)?;
             let prediction = match (model.as_mut(), needs_model) {
                 (Some(model), true) => {
-                    let prediction = model.predict(address, raw);
+                    let prediction = match run.exact(position, address, raw.len()) {
+                        Some(instruction) => model.predict_x86(&instruction),
+                        None => model.predict(address, raw),
+                    };
                     ensure!(
                         prediction.len == raw.len(),
                         "the stored bytes do not decode to one instruction"
@@ -1246,7 +1311,10 @@ fn decode_block_from(
             );
             let model = model.as_mut().context("a predicted size needs a model")?;
             let window = &input.bytes.bytes[..input.bytes.bytes.len().min(MAX_INSTRUCTION_BYTES)];
-            let prediction = model.predict(address, window);
+            let prediction = match run.at(position, address) {
+                Some(instruction) => model.predict_x86(&instruction),
+                None => model.predict(address, window),
+            };
             ensure!(
                 !prediction.invalid && prediction.len > 0,
                 "the stored bytes do not decode to an instruction"
@@ -1707,6 +1775,157 @@ mod tests {
         push_varint(&mut huge, 1 << 60);
         let error = decode(&huge, &[], &[], &[]).unwrap_err();
         assert!(format!("{error:#}").contains("too many"), "{error:#}");
+    }
+
+    /// The fields [`Model::predict`] gives, to compare two predictions.
+    fn prediction_fields(
+        model: &Model,
+        prediction: &Prediction,
+    ) -> (usize, bool, String, Vec<u64>, String) {
+        (
+            prediction.len,
+            prediction.invalid,
+            prediction.flow.to_owned(),
+            prediction.successors.as_slice().to_vec(),
+            model.text.clone(),
+        )
+    }
+
+    /// One decoder moved along a block's bytes ([`Run`]) predicts what
+    /// decoding each record's bytes alone predicts, where the writer and
+    /// the reader rely on it: an invalid instruction, a record longer than
+    /// any instruction, a moved address, an instruction at a block's end
+    /// with the next block's bytes after it in the column, a lone prefix
+    /// the next bytes would extend, and 32-bit code that wraps at 4 GiB.
+    #[test]
+    fn a_decoder_run_predicts_what_each_record_alone_predicts() {
+        let mut model = Model::new(MODEL_X86_32, true).unwrap().unwrap();
+        // Records whose text, flow and successors are the model's own, so
+        // the writer stores only their bytes.
+        let mut spelled = |address: u64, bytes: &str| {
+            let mut record = record(address, bytes, "", "", vec![]);
+            let prediction = model.predict(address, record.bytes.as_slice());
+            assert_eq!(prediction.len, record.size as usize, "{bytes}");
+            record.text = model.text.clone();
+            record.flow = prediction.flow.to_owned().into();
+            record.successors = prediction.successors.as_slice().to_vec().into();
+            record
+        };
+        let base = 0xffff_ff00_u64;
+        let mut first = vec![
+            spelled(base, "55"),
+            spelled(base + 1, "89e5"),
+            // FF /7 is undefined: the analyzer records it as invalid.
+            record(base + 3, "ffff", "(bad)", "invalid", vec![]),
+            spelled(base + 5, "90"),
+            // Fifteen operand-size prefixes and a NOP: 16 bytes, longer
+            // than any instruction, so iced rejects them.
+            record(
+                base + 6,
+                &format!("{}90", "66".repeat(15)),
+                "(bad)",
+                "invalid",
+                vec![],
+            ),
+            // A gap of three bytes before the next instruction.
+            spelled(base + 25, "31c0"),
+            // The block's last instruction; the next block's bytes follow
+            // it in the column.
+            spelled(base + 27, "50"),
+        ];
+        first[4].size = 16;
+        let second = vec![
+            spelled(base + 28, "e800000000"),
+            // A lone prefix: with the bytes after it in the column it would
+            // decode as a longer instruction.
+            record(base + 33, "66", "(bad)", "invalid", vec![]),
+        ];
+        // Across the 4 GiB line: the call's return and the jump's target
+        // wrap to low addresses, as the analyzer's 32-bit next address does.
+        let third = vec![
+            spelled(0xffff_fff9, "90"),
+            spelled(0xffff_fffa, "e801000000"),
+            spelled(0xffff_ffff, "eb10"),
+        ];
+        assert_eq!(third[1].successors.as_slice(), [0xffff_ffff]);
+        assert_eq!(third[2].successors.as_slice(), [0x11]);
+        let blocks = vec![
+            Block {
+                start: base,
+                instructions: first,
+                successors: smallvec::smallvec![base + 28],
+            },
+            Block {
+                start: base + 28,
+                instructions: second,
+                successors: smallvec::smallvec![],
+            },
+            Block {
+                start: 0xffff_fff9,
+                instructions: third,
+                successors: smallvec::smallvec![0x11],
+            },
+        ];
+        let graph = graph("pe", "i386", base, blocks);
+        let encoded = round_trip(&graph);
+        let column: Vec<u8> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .flat_map(|record| record.bytes.as_slice().to_vec())
+            .collect();
+        assert_eq!(encoded.bytes, column);
+
+        let mut reference = Model::new(MODEL_X86_32, true).unwrap().unwrap();
+        let mut written = 0;
+        let mut block_at = 0;
+        for block in &graph.blocks {
+            // The writer's run covers this block's bytes; the reader's
+            // covers the column from this block on.
+            let own: Vec<u8> = block
+                .instructions
+                .iter()
+                .flat_map(|record| record.bytes.as_slice().to_vec())
+                .collect();
+            let mut writer = Run::new(Some(&model), &own);
+            let mut reader = Run::new(Some(&model), &column[block_at..]);
+            let mut position = 0;
+            for record in &block.instructions {
+                let bytes = record.bytes.as_slice();
+                let alone = reference.predict(record.address, bytes);
+                let alone = prediction_fields(&reference, &alone);
+                if let Some(instruction) = writer.exact(position, record.address, bytes.len()) {
+                    let run = model.predict_x86(&instruction);
+                    assert_eq!(
+                        prediction_fields(&model, &run),
+                        alone,
+                        "{:#x}",
+                        record.address
+                    );
+                    written += 1;
+                } else {
+                    // The writer stores the size: the run is not used.
+                    assert!(alone.1 || alone.0 != bytes.len(), "{:#x}", record.address);
+                }
+                // The reader decodes the window that starts there.
+                let rest = &column[block_at + position..];
+                let window = &rest[..rest.len().min(MAX_INSTRUCTION_BYTES)];
+                let alone = reference.predict(record.address, window);
+                let alone = prediction_fields(&reference, &alone);
+                let instruction = reader.at(position, record.address).unwrap();
+                let run = model.predict_x86(&instruction);
+                assert_eq!(
+                    prediction_fields(&model, &run),
+                    alone,
+                    "{:#x}",
+                    record.address
+                );
+                position += bytes.len();
+            }
+            block_at += own.len();
+        }
+        // Every record but the invalid, the oversized and the lone prefix.
+        assert_eq!(written, 9);
     }
 
     #[test]

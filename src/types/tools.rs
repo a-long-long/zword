@@ -57,7 +57,24 @@ pub struct Target {
     pub architecture: String,
     pub abi: Abi,
     pub platform: Platform,
+    /// Whether 32-bit ARM code takes floating-point parameters in registers of
+    /// their own; None where the file does not say it.
+    pub hard_float: Option<bool>,
     pub path: std::path::PathBuf,
+    /// The laid-out image of the file at `path`, when zword made one.
+    pub layout: Option<std::path::PathBuf>,
+}
+
+impl Target {
+    /// What a set records of the binary its types are laid out for.
+    pub fn config(&self) -> Value {
+        let mut value =
+            store::config_value(&self.abi, self.platform, &self.format, &self.architecture);
+        if let Some(hard) = self.hard_float {
+            value[store::FLOAT_ABI] = json!(if hard { "hard" } else { "soft" });
+        }
+        value
+    }
 }
 
 /// Open the binary to learn its ABI. `Err(answer)` is an unsupported
@@ -90,21 +107,14 @@ pub fn target(session: &Session<'_>) -> Result<std::result::Result<Target, Value
         architecture,
         abi,
         platform,
+        hard_float: image.arm32_float_abi(),
         path,
+        layout: image.layout_path().map(std::path::Path::to_path_buf),
     }))
 }
 
 fn config_edit(target: &Target) -> Edit {
-    Edit::set(
-        store::CONFIG,
-        store::CONFIG_KEY,
-        store::config_value(
-            &target.abi,
-            target.platform,
-            &target.format,
-            &target.architecture,
-        ),
-    )
+    Edit::set(store::CONFIG, store::CONFIG_KEY, target.config())
 }
 
 fn layout_json(def: &TypeDef, abi: &Abi, resolver: &dyn Resolver, source: &str) -> Value {
@@ -270,7 +280,11 @@ pub fn define(session: &Session<'_>, request: &Define, writer: &Writer) -> Resul
             parsed
                 .prototypes
                 .iter()
-                .map(|(name, sig)| json!(c::render_signature(name, sig)))
+                .map(|(name, sig)| json!(c::render_signature_for(
+                    name,
+                    sig,
+                    target.abi.pointer_size
+                )))
                 .collect::<Vec<_>>()
         );
         answer["prototypes_note"] = json!(
@@ -422,7 +436,7 @@ fn row(
             }
         }
         out["decl"] = if value["decl"].is_null() {
-            json!(c::render_def(&def))
+            json!(c::render_def_for(&def, abi.pointer_size))
         } else {
             value["decl"].clone()
         };
@@ -436,9 +450,10 @@ fn row(
             out["address"] = json!(key);
             out["name"] = value["name"].clone();
             out["decl"] = match (&value["decl"], store::signature_from_json(value)) {
-                (Value::Null, Ok(signature)) => json!(c::render_signature(
+                (Value::Null, Ok(signature)) => json!(c::render_signature_for(
                     value["name"].as_str().unwrap_or("f"),
-                    &signature
+                    &signature,
+                    abi.pointer_size
                 )),
                 (decl, _) => decl.clone(),
             };
@@ -595,6 +610,7 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
         "rows": rows,
         "note": "Types are stated by a user or an agent (source declared) or read from a debug file (source debug_info); zword infers none of them. Built-ins are listed with builtin true.",
     });
+    set.note_left_out(&mut answer);
     if let Some(next) = next_offset {
         answer["next_offset"] = json!(next);
     }
@@ -726,39 +742,8 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The pseudocode and single-reply budgets of the calling interface: what
-/// one decompile answer can show.
-#[derive(Debug, Clone, Copy)]
-pub struct Budgets {
-    /// The `max_bytes` its decompile answers use by default.
-    pub decompile_bytes: usize,
-    /// The bytes one reply may hold.
-    pub reply_bytes: usize,
-}
-
-impl Budgets {
-    /// The CLI: its default decompile budget, and one answer is printed
-    /// whole (no reply cap).
-    pub fn cli() -> Self {
-        Self {
-            decompile_bytes: crate::onecall::DEFAULT_DECOMPILE_BYTES,
-            reply_bytes: usize::MAX,
-        }
-    }
-
-    /// The bytes the pseudocode of one answer may use on this interface.
-    pub fn answer_bytes(&self) -> usize {
-        self.decompile_bytes.min(self.reply_bytes)
-    }
-}
-
 /// Apply a signature, a variable type or a global type.
-pub fn apply(
-    session: &Session<'_>,
-    request: &Apply,
-    writer: &Writer,
-    budgets: Budgets,
-) -> Result<Value> {
+pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<Value> {
     let address = parse_address(&request.address)?;
     let chosen = usize::from(request.signature.is_some())
         + usize::from(request.variable.is_some())
@@ -815,14 +800,19 @@ pub fn apply(
             Err(answer) if answer["status"] == "preparing" => return Ok(answer),
             Err(_) => address,
         };
-        let mut value = store::signature_to_json(Some(&name), &signature, store::DECLARED);
+        let mut value = store::signature_to_json_for(
+            Some(&name),
+            &signature,
+            store::DECLARED,
+            target.abi.pointer_size,
+        );
         let used = used_types(&signature);
         value["abi"] = json!(target.abi.name);
         let shown = json!({
             "address": onecall::hex(entry),
-            "decl": c::render_signature(&name, &signature),
+            "decl": c::render_signature_for(&name, &signature, target.abi.pointer_size),
             "parameters": signature.params.iter().map(|(name, ty)| {
-                json!({"name": name, "type": c::render(ty, ""), "size": layout::size_align(ty, &target.abi, &resolvers).map(|s| s.0)})
+                json!({"name": name, "type": c::render_for(ty, "", target.abi.pointer_size), "size": layout::size_align(ty, &target.abi, &resolvers).map(|s| s.0)})
             }).collect::<Vec<_>>(),
             "types": used.iter().map(|(kind, name)| json!({
                 "name": format!("{} {name}", kind.keyword()),
@@ -878,8 +868,7 @@ pub fn apply(
             "size": layout::size_align(&ty, &target.abi, &resolvers).map(|s| s.0),
             "pin": pin,
         });
-        // A declaration is rewritten only when one decompile answer shows
-        // the whole function under this interface's budgets.
+        // A declaration is rewritten only when every use of it was read.
         variable_check = Some((
             code.entry,
             code.artifact.clone(),
@@ -934,15 +923,8 @@ pub fn apply(
     if matches!(status, "applied" | "unchanged") {
         let after = load(session.root, session.binary_id)?;
         if let Some((entry, artifact, lines, whole)) = signature_check {
-            let (shown_by_types, reason) = signature_shown(
-                &after,
-                session.binary_id,
-                entry,
-                &artifact,
-                &lines,
-                whole,
-                budgets,
-            );
+            let (shown_by_types, reason) =
+                signature_shown(&after, session, entry, &artifact, &lines, whole);
             if !shown_by_types {
                 hidden = Some((
                     format!("the signature of the function at {}", onecall::hex(entry)),
@@ -950,16 +932,8 @@ pub fn apply(
                 ));
             }
         } else if let Some((entry, artifact, lines, variable, whole)) = variable_check {
-            let (shown_by_types, reason) = variable_shown(
-                &after,
-                session.binary_id,
-                entry,
-                &artifact,
-                &lines,
-                &variable,
-                whole,
-                budgets,
-            );
+            let (shown_by_types, reason) =
+                variable_shown(&after, session, entry, &artifact, &lines, &variable, whole);
             if !shown_by_types {
                 hidden = Some((
                     format!(
@@ -970,7 +944,7 @@ pub fn apply(
                 ));
             }
         } else if let Some(address) = global_check {
-            let (shown_by_types, reason) = match global_shown(session, &after, address, budgets) {
+            let (shown_by_types, reason) = match global_shown(session, &after, address) {
                 Ok(shown) => shown,
                 Err(error) => (false, format!("the reference check failed: {error:#}")),
             };
@@ -1019,19 +993,21 @@ pub fn apply(
 /// have the prototype's parameter count, and the read-time layer must not
 /// have withheld it because the body's field accesses do not fit its types.
 #[allow(clippy::too_many_arguments)]
-fn signature_shown(
+pub(crate) fn signature_shown(
     set: &AnnotationSet,
-    binary_id: &str,
+    session: &Session<'_>,
     entry: u64,
     artifact: &str,
     lines: &[crate::decompile::SourceLine],
     all_lines: bool,
-    budgets: Budgets,
 ) -> (bool, String) {
     use crate::types::present;
-    let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
-    let whole = all_lines && stored <= budgets.decompile_bytes;
-    let applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
+    let pinned =
+        match present::PinnedTypes::stored(session.root, session.binary_id, set, entry, artifact) {
+            Ok(view) => view,
+            Err(reason) => return (false, reason.to_owned()),
+        };
+    let applied = pinned.apply(lines, all_lines);
     if let Some(reason) = applied.as_ref().and_then(|applied| {
         applied.summary["signature"]["withheld"]
             .as_str()
@@ -1066,15 +1042,6 @@ fn signature_shown(
             "the function's pseudocode is longer than the line limit this check reads".to_owned(),
         );
     }
-    if stored > budgets.decompile_bytes {
-        return (
-            false,
-            format!(
-                "the function's pseudocode is larger than the {}-byte budget of one decompile answer; a decompile with a larger max_bytes can show it",
-                budgets.decompile_bytes
-            ),
-        );
-    }
     if applied
         .as_ref()
         .is_some_and(|applied| applied.summary["signature"]["header_rewritten"] == json!(false))
@@ -1093,40 +1060,25 @@ fn signature_shown(
 #[allow(clippy::too_many_arguments)]
 fn variable_shown(
     set: &AnnotationSet,
-    binary_id: &str,
+    session: &Session<'_>,
     entry: u64,
     artifact: &str,
     lines: &[crate::decompile::SourceLine],
     variable: &str,
     all_lines: bool,
-    budgets: Budgets,
 ) -> (bool, String) {
     use crate::types::present;
-    let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
-    let answer_bytes = budgets.answer_bytes();
-    let whole = all_lines && stored <= budgets.decompile_bytes;
-    let mut applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
-    let mut budget = None;
-    if !all_lines {
-        budget = Some(format!(
+    let pinned =
+        match present::PinnedTypes::stored(session.root, session.binary_id, set, entry, artifact) {
+            Ok(view) => view,
+            Err(reason) => return (false, reason.to_owned()),
+        };
+    let applied = pinned.apply(lines, all_lines);
+    let limit = (!all_lines).then(|| {
+        format!(
             "the function's pseudocode is longer than the {MAX_CHECKED_LINES}-line limit this check reads"
-        ));
-    } else if stored > budgets.decompile_bytes {
-        budget = Some(format!(
-            "the function's pseudocode is larger than the {}-byte budget of one decompile answer; a decompile with a larger max_bytes can show it",
-            budgets.decompile_bytes
-        ));
-    } else if whole
-        && applied.as_ref().is_some_and(present::declaration_rewritten)
-        && !applied
-            .as_ref()
-            .is_some_and(|applied| present::fits_answer(applied, lines, answer_bytes))
-    {
-        budget = Some(format!(
-            "the whole rewritten function text does not fit the {answer_bytes}-byte answer budget of this interface; a decompile with a larger max_reply_bytes or max_bytes can show it"
-        ));
-        applied = present::apply(set, binary_id, entry, artifact, lines, &[], false);
-    }
+        )
+    });
     let unresolved = applied.as_ref().and_then(|applied| {
         applied.summary["variables_unresolved"]
             .as_array()
@@ -1174,7 +1126,7 @@ fn variable_shown(
         }
         return (true, String::new());
     }
-    let reason = budget.or(unresolved).unwrap_or_else(|| {
+    let reason = limit.or(unresolved).unwrap_or_else(|| {
         "no access of it is one the types layer rewrites. That layer rewrites *(T*)(p + N), p[k] and *p only where the byte offset is a declared member of exactly the access width, and rewrites the declaration of p only when every use of it is such an access (or one whose meaning does not depend on the element size)".to_owned()
     });
     (false, reason)
@@ -1191,7 +1143,6 @@ fn global_shown(
     session: &Session<'_>,
     set: &AnnotationSet,
     address: u64,
-    budgets: Budgets,
 ) -> Result<(bool, String)> {
     use crate::types::present;
     let refs = onecall::xrefs(session, &Subject::Address(address), 0, 16)?;
@@ -1239,27 +1190,32 @@ fn global_shown(
     }
     let key = address_key(address);
     let mut decompiled = 0usize;
-    let mut over_budget = 0usize;
+    let mut too_long = 0usize;
+    let mut unavailable = None;
     for &entry in &entries {
         let code = match pseudocode(session, entry)? {
             Ok(code) => code,
             Err(_) => continue,
         };
         decompiled += 1;
-        let stored: usize = code.lines.iter().map(|line| line.text.len() + 1).sum();
-        if !code.whole || stored > budgets.answer_bytes() {
-            over_budget += 1;
+        if !code.whole {
+            too_long += 1;
             continue;
         }
-        let Some(applied) = present::apply(
-            set,
+        let pinned = match present::PinnedTypes::stored(
+            session.root,
             session.binary_id,
+            set,
             code.entry,
             &code.artifact,
-            &code.lines,
-            &[],
-            false,
-        ) else {
+        ) {
+            Ok(view) => view,
+            Err(reason) => {
+                unavailable = Some(reason);
+                continue;
+            }
+        };
+        let Some(applied) = pinned.apply(&code.lines, true) else {
             continue;
         };
         if applied.summary["globals_used"]
@@ -1272,6 +1228,9 @@ fn global_shown(
             return Ok((true, String::new()));
         }
     }
+    if let Some(reason) = unavailable {
+        return Ok((false, reason.to_owned()));
+    }
     let mut reason = if entries.len() >= MAX_GLOBAL_FUNCTIONS {
         format!(
             "the first {MAX_GLOBAL_FUNCTIONS} functions that reference it were checked ({decompiled} decompiled) and none accesses {} in a form the types layer rewrites",
@@ -1283,10 +1242,9 @@ fn global_shown(
             onecall::hex(address)
         )
     };
-    if over_budget > 0 {
+    if too_long > 0 {
         reason.push_str(&format!(
-            "; {over_budget} had more text than the {}-byte answer budget, and a decompile with a larger budget may show the access",
-            budgets.answer_bytes()
+            "; {too_long} had more lines than the {MAX_CHECKED_LINES} this check reads"
         ));
     }
     Ok((false, reason))
@@ -1342,7 +1300,7 @@ pub struct Remove {
 const MAX_REMOVE: usize = 1_000_000;
 
 pub fn remove(session: &Session<'_>, request: &Remove, writer: &Writer) -> Result<Value> {
-    let set = load(session.root, session.binary_id)?;
+    let set = annotations::load_stored(session.root, session.binary_id)?;
     let mut edits = Vec::new();
     if request.all_debug_info || request.debug_file.is_some() {
         for kind in store::KINDS {
@@ -1418,29 +1376,4 @@ pub fn remove(session: &Session<'_>, request: &Remove, writer: &Writer) -> Resul
         answer["errors"] = applied_errors(&applied);
     }
     Ok(answer)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// One answer's pseudocode budget is the smaller of the interface's
-    /// decompile budget and its reply budget.
-    #[test]
-    fn an_interface_budget_bounds_one_answer() {
-        assert_eq!(
-            Budgets::cli().answer_bytes(),
-            crate::onecall::DEFAULT_DECOMPILE_BYTES
-        );
-        let mcp = Budgets {
-            decompile_bytes: crate::onecall::MCP_DECOMPILE_BYTES,
-            reply_bytes: 16 * 1024,
-        };
-        assert_eq!(mcp.answer_bytes(), 16 * 1024);
-        let small_reply = Budgets {
-            decompile_bytes: 256 * 1024,
-            reply_bytes: 4 * 1024,
-        };
-        assert_eq!(small_reply.answer_bytes(), 4 * 1024);
-    }
 }

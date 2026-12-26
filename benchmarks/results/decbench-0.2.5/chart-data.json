@@ -1,0 +1,48 @@
+{
+ "zword_label": "Zword 0.2.5 (C only)",
+ "sets": [
+  {
+   "name": "Sample set",
+   "detail": "250 functions",
+   "n": 250,
+   "scores": {
+    "Zword": 38.4,
+    "Kuna": 35.2,
+    "angr": 32.0,
+    "IDA Pro": 30.8,
+    "Binary Ninja": 28.0,
+    "Ghidra": 26.4
+   }
+  },
+  {
+   "name": "Unoptimized (-O0)",
+   "detail": "34,260 functions",
+   "n": 34260,
+   "scores": {
+    "Zword": 60.4,
+    "Kuna": 51.4,
+    "IDA Pro": 49.1,
+    "angr": 47.5,
+    "Binary Ninja": 37.9,
+    "Ghidra": 37.5
+   }
+  },
+  {
+   "name": "Optimized (-O2, no inlining)",
+   "detail": "35,173 functions",
+   "n": 35173,
+   "scores": {
+    "Zword": 41.4,
+    "Kuna": 37.3,
+    "IDA Pro": 37.0,
+    "angr": 36.9,
+    "Ghidra": 31.5,
+    "Binary Ninja": 30.7
+   }
+  }
+ ],
+ "left_out_highest": {
+  "the sample set": 62.4,
+  "optimized code": 72.1
+ }
+}

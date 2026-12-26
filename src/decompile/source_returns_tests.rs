@@ -386,8 +386,9 @@ fn call_f() -> (&'static str, Vec<Effect>) {
 
 /// `long g(long p) { long q; if (p == 0 || (q = f()) == 0) return -1;
 /// *(long *)0x2000 = q; return 0; }`: the second test of the condition first
-/// calls and stores its result, and falls into the return both tests reach.
-fn assigned_operand() -> FunctionIr {
+/// calls and stores its result, with the instruction `assign`, and falls into
+/// the return both tests reach.
+fn assigned_operand(assign: &'static str) -> FunctionIr {
     let mut entry = prologue();
     entry.extend(test_argument(0x1a, "e"));
     function(vec![
@@ -397,7 +398,7 @@ fn assigned_operand() -> FunctionIr {
             &[0x30, 0x1a],
             vec![
                 call_f(),
-                ("488945f0", vec![store(based("rbp", -0x10), read("rax"))]),
+                (assign, vec![store(based("rbp", -0x10), read("rax"))]),
                 (
                     "48837df0",
                     vec![compare(load(based("rbp", -0x10)), constant(0))],
@@ -427,9 +428,24 @@ fn assigned_operand() -> FunctionIr {
     ])
 }
 
+/// `mov [rbp-0x10], rax`.
+const ASSIGN: &str = "488945f0";
+
+/// Stored with `xchg [rbp-0x10], rax`, an access that orders the others, the
+/// value is assigned in front of the test and not inside it.
+#[test]
+fn a_store_that_orders_the_others_is_no_operand_of_a_test() {
+    let inside = "= sub_9000(/* unknown arguments */)) == 0";
+    let plain = layered(&assigned_operand(ASSIGN));
+    assert!(plain.contains(inside), "{plain}");
+    let exchanged = layered(&assigned_operand("488745f0"));
+    assert!(exchanged.contains("= sub_9000("), "{exchanged}");
+    assert!(!exchanged.contains(inside), "{exchanged}");
+}
+
 #[test]
 fn a_test_that_assigns_first_prints_in_one_condition() {
-    let ir = assigned_operand();
+    let ir = assigned_operand(ASSIGN);
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),

@@ -1158,11 +1158,13 @@ mod tests {
             table: PeImportTable::Ordinary,
         };
         let prove = |candidate, offset| {
+            let mut imports = PeImportIndex::default();
+            imports.insert(slot, candidate);
             direct_handler(
                 rva,
                 base,
                 read_code,
-                &BTreeMap::from([(slot, candidate)]),
+                &imports,
                 |rva| (rva == slot_rva).then_some(offset),
                 true,
             )

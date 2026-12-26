@@ -158,7 +158,6 @@ pub fn apply(session: &Session<'_>, args: &ApplyArgs) -> Result<Value> {
             name: args.name.clone(),
         },
         &writer(&args.writer)?,
-        tools::Budgets::cli(),
     )
 }
 
@@ -188,6 +187,7 @@ pub fn load(session: &Session<'_>, args: &LoadArgs) -> Result<Value> {
             force: args.force,
             replace: args.replace,
             dry_run: args.dry_run,
+            again: None,
         },
         &writer(&args.writer)?,
     )

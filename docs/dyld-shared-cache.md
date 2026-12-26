@@ -7,13 +7,31 @@ so memory follows the image being analyzed, never the cache size. Layouts
 follow Apple's [dyld_cache_format.h], [loader.h], and objc4's
 [objc-shared-cache.h] and [objc-runtime-new.h].
 
-A macOS 27 / iOS 27 arm64e.x1 cache (`dyld_shared_cache_arm64e_x1`,
-signature `dyld_v1arm64ex1`) is recognized and answered `unsupported`:
-"arm64e.x1 dyld cache (macOS 27 / iOS 27 pointer-authentication ABI): not
-supported yet". No sample of that cache type or published header for it
-was available, so its header, mapping and pointer formats have not been
-checked against arm64e, and nothing after the signature is read. Caches
-with the arm64e signature (`dyld_v1  arm64e`) are read as before.
+Zword recognizes the macOS 27 and iOS 27 arm64e.x1 cache by its exact
+`dyld_v1arm64ex1` signature followed by a NUL. The supported layout has a
+568-byte header, cache type 2, and CPU type and subtype `0x0100000c` and
+`0x8000000c` at offsets 552 and 556. The Mach-O header of a selected
+image must agree. A file name such as `dyld_shared_cache_arm64e_x1`
+does not establish its architecture.
+
+The reader accepts x1 slide info v5 with one start per 16 KiB page.
+Other x1 header and slide layouts are `unsupported`. Missing or rejected
+companions, unresolved TPRO ranges and unknown mapping flags leave the
+cache summary `partial`. The image inventory lives in the main file and
+can still be paged. Selecting an x1 image for a sweep uses v147, the v117
+profile with x1 decoding and semantic profile bit 63.
+
+When the main x1 header declares a TPRO table, full cache `info` reports
+`tpro_mappings`. The reader checks up to 64 regions. Each row gives the
+unslid virtual address and size. A unique match to an admitted mapping
+with the expected flags and protections supplies the source index, file
+offset and flags in `backing`. An unresolved row has `backing: null`.
+These checks describe the files on disk. They cannot establish runtime
+memory protections.
+
+An image selection can pin a subset of a complete family. In copy and
+in-place selections, `omitted_files` counts available files left out of
+that view. Missing source files produce separate warnings.
 
 ## Asking about a cache
 
@@ -76,7 +94,9 @@ are durable and resumable like every other native sweep.
   entry size 8, u32 count, entries whose low 16 bits are an image index and
   whose signed high 48 bits are the list offset) are followed; only
   implementations inside the image are named, since such lists also carry
-  categories from other images.
+  categories from other images. `metadata` with kind `class` counts those
+  lists in `method_lists_of_other_images`. A superclass in another image has
+  the kind `other_image`.
 - Delay-init stubs (`__delay_stubs`, 64 bytes: `adrp x16; add; ldar w16;
   cbnz w16, +48; <call the image's lazy helper>`, then an auth GOT load at
   +48) resolve through their tail like an `__auth_stubs` entry.
@@ -89,8 +109,21 @@ reported and cache-local names are absent.
 
 `select` has three storage modes. All three verify every byte they pin.
 
+The cache builder stores each selector, class name and method type once, in
+strings that all images share, and current caches keep them in a subcache
+where the image itself has nothing. Selection reads the image's Objective-C
+classes, categories, protocols and selector references once and also pins
+what they need there: the file in the first two modes, blocks of 64 KiB in the
+third. The classes that code only refers to do not count, since they lead to
+most of the frameworks an image uses; their names can be missing. If the names
+do not fit in `max_cache_bytes` or in the capture limit, or lie in a file of
+more than `max_input_bytes`, the image is selected without them and `warnings`
+says so. A view selected by an earlier release stays as it is: select the image
+again to get the names.
+
 - **In place (default)**, `src/dyld_inplace.rs`: the main cache, the
-  subcaches that back the image's segments and the `.symbols` file are
+  subcaches that back the image's segments or hold its Objective-C names, and
+  the `.symbols` file are
   stream-hashed from the admitted handles (up to four at once) and nothing is
   copied. `select` publishes the same `ZWDYV002` descriptor, so the same
   `binary_id`, that a copy selection publishes, plus one small record per
@@ -108,16 +141,24 @@ digest, the original file is served only after it is verified again: it must
 be a regular file (no link or reparse point) of the recorded size, and either
 its verification record still holds (Unix only: size, device, inode, mtime,
 ctime, a keyed 32-page sample, the racy-clean rule below) or a full SHA-256
-matches. Windows rehashes on every first open in a process because std
-exposes no change time or file ID there (the same policy as path records in
-`onecall::import_path`). A changed, replaced or missing file fails the call
-with the file's path and both digests; it is never analysed under the old
-`binary_id`. Selecting again pins the current bytes as a new view. Within one
-process a verified view is reused while every file keeps its size and mtime.
-Limits: the view is only as durable as the original files (use copy to keep
-them); on Unix an in-place edit of unsampled pages by a writer who can also
-restore ctime is not detected without `ZWORD_FULL_VERIFY=1`; a write between
-verification and a read in the same process is seen at the next open.
+matches. Windows rehashes on the first open in a process. A missing or
+changed file fails verification and the diagnostic identifies the expected
+digest. Selecting again pins the current bytes as a new view.
+
+Each time Zword resolves a view, it checks the descriptor and every backing
+file before reusing a previous verification. The checks include file
+identity, size and timestamps, including change time where available. On
+systems that report the new file identity, replacing a file invalidates the
+cached view even if its length and mtime stay the same. `ZWORD_FULL_VERIFY=1`
+bypasses both in-process view caches and requests a full hash on each
+resolution.
+
+Keep the source files stable throughout selection and analysis. In-place
+views provide no isolation from concurrent writes. Library callers should
+resolve the descriptor again after replacing a file. On Unix, an edit of
+unsampled pages by a writer who can also restore ctime can escape detection
+without full verification. Use copy mode to keep a snapshot independent of
+the originals.
 
 `select` replies carry `residency` (`in_place` or `store`), the hashed and
 stored bytes, per-source `verification` (`full_hash` or `identity_record`, the

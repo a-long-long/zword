@@ -37,7 +37,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -670,6 +670,8 @@ struct Worker {
     /// The worker agreed to exit (or did not answer in time): its end is
     /// not a failure.
     retired: AtomicBool,
+    /// Callers waiting for answers to `Status`, in the order asked.
+    status: Mutex<VecDeque<oneshot::Sender<bool>>>,
 }
 
 impl Worker {
@@ -999,6 +1001,42 @@ impl Pool {
         self.config.workers.max(1)
     }
 
+    /// Whether no worker runs a call or a background job (a sweep job, an
+    /// index preparation): each live worker is asked. A worker that does
+    /// not answer within `wait` counts as busy; one that is gone, as idle.
+    pub async fn quiescent(&self, wait: Duration) -> bool {
+        let workers: Vec<Arc<Worker>> = {
+            let sched = self.lock();
+            if sched.slots.iter().any(|slot| slot.busy.is_some()) {
+                return false;
+            }
+            sched
+                .slots
+                .iter()
+                .filter_map(|slot| slot.worker.clone())
+                .collect()
+        };
+        for worker in workers {
+            if !worker.usable() {
+                continue;
+            }
+            let (answer, answered) = oneshot::channel();
+            match worker.status.lock() {
+                Ok(mut waiters) => waiters.push_back(answer),
+                Err(_) => return false,
+            }
+            worker.send(&ToWorker::Status);
+            match tokio::time::timeout(wait, answered).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return false,
+                // The worker ended without answering: nothing runs there.
+                Ok(Err(_)) => {}
+                Err(_) => return !worker.usable(),
+            }
+        }
+        true
+    }
+
     fn lock(&self) -> MutexGuard<'_, Sched> {
         self.sched
             .lock()
@@ -1309,6 +1347,7 @@ impl Pool {
                 ready_at: Instant::now(),
                 retiring: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
+                status: Mutex::new(VecDeque::new()),
             }),
             stdout,
         ))
@@ -2389,6 +2428,18 @@ fn monitor(pool: Weak<Pool>, worker: Arc<Worker>, mut stdout: ChildStdout) {
                 if let Some(pool) = pool.upgrade() {
                     pool.retire_answered(&worker, accepted);
                 }
+            }
+            Ok(Some(FromWorker::Status { quiescent })) => {
+                let waiter = worker
+                    .status
+                    .lock()
+                    .ok()
+                    .and_then(|mut waiters| waiters.pop_front());
+                let Some(waiter) = waiter else {
+                    malformed("an unrequested status message".into());
+                    break;
+                };
+                let _ = waiter.send(quiescent);
             }
             Ok(Some(FromWorker::Ready { .. })) => {
                 malformed("a second ready message".into());

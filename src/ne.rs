@@ -778,10 +778,7 @@ pub fn read_ne_fixups(
 }
 
 /// [`read_ne_fixups`] over bytes already read from the file.
-pub fn read_ne_fixups_from_bytes(
-    file: &[u8],
-    module: &NeModule,
-) -> Result<BTreeMap<u64, NeFixup>> {
+pub fn read_ne_fixups_from_bytes(file: &[u8], module: &NeModule) -> Result<BTreeMap<u64, NeFixup>> {
     let header = &module.header;
     let ne = usize::try_from(module.ne_offset).context("NE offset too large")?;
     let entry_points = entry_table_points(file, ne, header);
@@ -834,7 +831,11 @@ pub fn read_ne_fixups_from_bytes(
             ) else {
                 continue;
             };
-            let fixup = NeFixup { source, target, size };
+            let fixup = NeFixup {
+                source,
+                target,
+                size,
+            };
             let mut place = place_offset;
             loop {
                 let address = segment.address() | u64::from(place);
@@ -854,9 +855,7 @@ pub fn read_ne_fixups_from_bytes(
                 let Some(link) = read_u16_at(file, data_at + usize::from(place)) else {
                     break;
                 };
-                if link == 0xFFFF
-                    || usize::from(link) + usize::from(size) > data_len
-                {
+                if link == 0xFFFF || usize::from(link) + usize::from(size) > data_len {
                     break;
                 }
                 place = link;
@@ -1080,13 +1079,21 @@ fn metadata_bytes_needed(module: &NeModule) -> u64 {
     let ne = module.ne_offset;
     let mut end = relocation_bytes_needed(module);
     if module.header.resident_name_table_offset >= 0x40 {
-        end = end.max(ne + u64::from(module.header.resident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
+        end = end.max(
+            ne + u64::from(module.header.resident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64,
+        );
     }
     if module.header.resource_table_offset >= 0x40 {
-        end = end.max(ne + u64::from(module.header.resource_table_offset) + 2 + 8 * MAX_RESOURCE_GROUPS as u64);
+        end = end.max(
+            ne + u64::from(module.header.resource_table_offset)
+                + 2
+                + 8 * MAX_RESOURCE_GROUPS as u64,
+        );
     }
     if module.header.nonresident_name_table_offset != 0 {
-        end = end.max(u64::from(module.header.nonresident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64);
+        end = end.max(
+            u64::from(module.header.nonresident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64,
+        );
     }
     end.min(MAX_METADATA_FILE_BYTES)
 }
@@ -1172,7 +1179,11 @@ pub fn read_ne_metadata_from_bytes(file: &[u8], module: &NeModule) -> NeMetadata
     let resource_table = read_resource_summary(file, ne, &module.header, &mut warnings);
 
     NeMetadata {
-        status: if warnings.is_empty() { "complete" } else { "partial" },
+        status: if warnings.is_empty() {
+            "complete"
+        } else {
+            "partial"
+        },
         module_name,
         library: module.header.module_flags & 0x8000 != 0,
         entry_table_offset: module.header.entry_table_offset,
@@ -1233,14 +1244,12 @@ pub fn export_bytes_needed(module: &NeModule) -> u64 {
     );
     if module.header.resident_name_table_offset >= 0x40 {
         end = end.max(
-            ne + u64::from(module.header.resident_name_table_offset)
-                + MAX_NAME_TABLE_BYTES as u64,
+            ne + u64::from(module.header.resident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64,
         );
     }
     if module.header.nonresident_name_table_offset != 0 {
         end = end.max(
-            u64::from(module.header.nonresident_name_table_offset)
-                + MAX_NAME_TABLE_BYTES as u64,
+            u64::from(module.header.nonresident_name_table_offset) + MAX_NAME_TABLE_BYTES as u64,
         );
     }
     end.min(MAX_METADATA_FILE_BYTES)
@@ -1330,7 +1339,9 @@ fn read_export_names(
                         module_name = Some(text);
                     }
                 } else if !text.is_empty() && names.len() < MAX_ENTRY_ORDINALS {
-                    names.entry(ordinal).or_insert((text, "resident_name_table"));
+                    names
+                        .entry(ordinal)
+                        .or_insert((text, "resident_name_table"));
                 }
                 match at.checked_add(1 + len + 2) {
                     Some(next) if next <= limit => at = next,
@@ -1374,7 +1385,12 @@ fn read_export_names(
 }
 
 /// One resident-table entry: a length-prefixed name then its ordinal.
-fn read_named_entry(file: &[u8], at: usize, len: usize, ordinal_first: bool) -> Option<(String, u16)> {
+fn read_named_entry(
+    file: &[u8],
+    at: usize,
+    len: usize,
+    ordinal_first: bool,
+) -> Option<(String, u16)> {
     if ordinal_first {
         let ordinal = read_u16_at(file, at)?;
         let len = *file.get(at.checked_add(2)?)?;
@@ -1421,7 +1437,10 @@ fn read_resource_summary(
         if file[row] == 0 {
             break;
         }
-        resources = resources.saturating_add(u64::from(u16::from_le_bytes([file[row + 2], file[row + 3]])));
+        resources = resources.saturating_add(u64::from(u16::from_le_bytes([
+            file[row + 2],
+            file[row + 3],
+        ])));
         groups += 1;
         if groups >= MAX_RESOURCE_GROUPS {
             status = "partial";

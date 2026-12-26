@@ -1,6 +1,4 @@
-use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
-};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{FunctionGraph, InstructionRecord};
@@ -9,7 +7,7 @@ use crate::image::Image;
 const MAX_ENTRIES: u32 = 128;
 const ENTRY_BYTES: usize = 4;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpTableEvidence {
     pub encoding: String,
     pub selector: String,
@@ -105,7 +103,7 @@ pub(crate) enum PeSwitchProfile {
     Bounds,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpTableEntry {
     pub index: u32,
     pub entry_address: u64,
@@ -114,6 +112,7 @@ pub struct JumpTableEntry {
     pub target_address: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Dispatch {
     pub jump_address: u64,
     pub protected_start: u64,
@@ -186,7 +185,15 @@ pub(crate) fn infer_all(
     pe_unwind: crate::image::PeUnwindRule,
     forms: DispatchForms,
 ) -> Vec<Dispatch> {
-    if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
+    let read = match image.info.format.as_str() {
+        "elf" | "pe" => true,
+        "macho" => forms.macho,
+        _ => false,
+    };
+    if !read || image.info.architecture != "x86_64" {
+        return Vec::new();
+    }
+    if !may_have_dispatch(graph) {
         return Vec::new();
     }
     let unoptimized = forms.unoptimized;
@@ -277,7 +284,7 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
-    if forms.unguarded && image.info.format == "elf" && !prospero {
+    if forms.unguarded && matches!(image.info.format.as_str(), "elf" | "macho") && !prospero {
         // Last, so that a jump any other form resolves keeps the rows it
         // proves.
         for block in &graph.blocks {
@@ -293,6 +300,28 @@ pub(crate) fn infer_all(
         }
     }
     found
+}
+
+/// Every form in `infer_all` requires a block ending in JMP r/m64 (FF /4).
+/// Check that necessary condition before computing register facts over the
+/// whole graph. Revisit this check if a new form can end any other way.
+/// Some readers use only the bytes, so a flow label cannot rule a jump out.
+/// Look anywhere in the record to admit every prefix and addressing mode.
+/// An incidental match in a displacement just leaves the readers to decide.
+fn may_have_dispatch(graph: &FunctionGraph) -> bool {
+    graph
+        .blocks
+        .iter()
+        .filter_map(|block| block.instructions.last())
+        .any(|record| {
+            let bytes = record.bytes.as_slice();
+            if !(1..=15).contains(&bytes.len()) || bytes.len() != record.size as usize {
+                return true;
+            }
+            bytes
+                .windows(2)
+                .any(|pair| pair[0] == 0xff && pair[1] & 0x38 == 0x20)
+        })
 }
 
 /// The dispatch forms that only some analysis profiles read, besides the
@@ -327,8 +356,12 @@ pub(crate) struct DispatchForms {
     /// wherever the base of the table is set, every row the mask admits
     /// leading to a case of the function (`unguarded::infer`, a Rust
     /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
-    /// (one-function commands, sweep v191).
+    /// (one-function commands, sweep v191), and Mach-O x86-64 from 0.2.5 on.
     pub unguarded: bool,
+    /// The tables of Mach-O x86-64 code, in every form an ELF image's are
+    /// read in: from 0.2.5 on (`analysis::reads_intel_macho_tables`). No
+    /// earlier plan reads one.
+    pub macho: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -345,9 +378,29 @@ mod remap;
 mod shifted;
 #[path = "jump_table_unguarded.rs"]
 mod unguarded;
+pub(crate) use general::{MAX_DISPATCH_INSTRUCTIONS, MAX_ENTRIES as MAX_GUARDED_ENTRIES};
 pub use reentry::ReentryGuardEvidence;
+pub(crate) use remap::rows as remapped_rows;
 #[cfg(test)]
 pub(crate) use unguarded::tests::elf_fixture as unguarded_elf_fixture;
+
+#[cfg(test)]
+#[path = "../tests/fixtures/macho_fixups/builder.rs"]
+mod macho_fixture_builder;
+#[cfg(test)]
+#[path = "jump_table_macho_tests.rs"]
+pub(crate) mod macho_tests;
+
+/// The bytes of a guarded table. Compilers put the tables of Mach-O code into
+/// the code section, behind the function. They are read like those of a PE
+/// file, from read-only bytes the decoded fixups show dyld leaves alone.
+fn guarded_table_bytes(image: &Image, address: u64, length: usize) -> Option<(u64, Vec<u8>)> {
+    if image.info.format == "macho" {
+        image.read_static_dispatch_table(address, length).ok()
+    } else {
+        image.read_static_jump_table(address, length).ok()
+    }
+}
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {
     general::replay_from_guard(graph, table).is_some()
@@ -517,9 +570,8 @@ fn infer_guarded(
     if image.info.format == "pe" && table_address % ENTRY_BYTES as u64 != 0 {
         return None;
     }
-    let (table_file_offset, bytes) = image
-        .read_static_jump_table(table_address, count as usize * ENTRY_BYTES)
-        .ok()?;
+    let (table_file_offset, bytes) =
+        guarded_table_bytes(image, table_address, count as usize * ENTRY_BYTES)?;
     let mut entries = Vec::with_capacity(count as usize);
     for index in 0..count {
         let offset = index as usize * ENTRY_BYTES;
@@ -591,7 +643,7 @@ fn plain_prefixes(bytes: &[u8]) -> bool {
 }
 
 fn decode_bytes(record: &InstructionRecord, bytes: &[u8]) -> Option<Instruction> {
-    let instruction = Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+    let instruction = crate::analysis::decode_x86(64, bytes, record.address);
     (!instruction.is_invalid()
         && instruction.len() == bytes.len()
         && record.address.checked_add(bytes.len() as u64).is_some())
@@ -618,4 +670,84 @@ fn decode_jump(record: &InstructionRecord) -> Option<Instruction> {
 fn decode_any(record: &InstructionRecord) -> Option<Instruction> {
     let (bytes, size) = record_bytes(record)?;
     decode_bytes(record, &bytes[..size])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Limits, RecordBytes, analyze_function, test_x64_graph};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    #[test]
+    fn dispatch_check_agrees_with_the_decoder_for_every_ff_modrm() {
+        // Keep the return's flow label to exercise readers that rely on bytes alone.
+        let mut graph = test_x64_graph(&[0xc3], 0x1000, 0x1000);
+        for prefix in [&[][..], &[0x41], &[0x3e], &[0x3e, 0x4f], &[0x67]] {
+            let mut jumps = 0;
+            for modrm in 0..=u8::MAX {
+                // Zero padding supplies any SIB and displacement the decoder consumes.
+                let mut bytes = [0u8; 15];
+                bytes[..prefix.len()].copy_from_slice(prefix);
+                bytes[prefix.len()..prefix.len() + 2].copy_from_slice(&[0xff, modrm]);
+                let record = &mut graph.blocks[0].instructions[0];
+                let instruction =
+                    Decoder::with_ip(64, &bytes, record.address, DecoderOptions::NONE).decode();
+                record.bytes = RecordBytes::new(&bytes[..instruction.len()]);
+                record.size = instruction.len() as u32;
+                let jump = decode_any(record).is_some_and(|op| op.code() == Code::Jmp_rm64);
+                assert_eq!(
+                    may_have_dispatch(&graph),
+                    jump,
+                    "{prefix:x?} ff {modrm:02x}"
+                );
+                jumps += usize::from(jump);
+            }
+            assert_eq!(jumps, 32);
+        }
+    }
+
+    #[test]
+    fn dispatch_check_keeps_a_masked_table_and_its_resolved_jump() -> anyhow::Result<()> {
+        let image =
+            Image::open_snapshot_bytes("switch.elf".as_ref(), unguarded_elf_fixture().into())?;
+        let graph = analyze_function(
+            &image,
+            0x40_1000,
+            Limits {
+                max_instructions: 256,
+                max_blocks: 64,
+            },
+        )?;
+        let jump = graph
+            .blocks
+            .iter()
+            .filter_map(|block| block.instructions.last())
+            .find(|record| record.address == 0x40_1013)
+            .expect("jump through the table");
+        assert_eq!(jump.jump_table.as_ref().unwrap().entries.len(), 4);
+        assert!(may_have_dispatch(&graph));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_check_uses_only_block_ends_and_defers_uncertain_records() {
+        // jz ret; mov eax, 0xe0ff; ret; ret. Only the interior mov contains FF /4.
+        let code = [0x74, 6, 0xb8, 0xff, 0xe0, 0, 0, 0xc3, 0xc3];
+        let mut graph = test_x64_graph(&code, 0x1000, 0x1000);
+        assert!(graph.blocks.len() > 1);
+        assert!(!may_have_dispatch(&graph));
+        for (bytes, size) in [(&code[2..7], 5), (&[0xc3], 2), (&[0; 16], 16), (&[], 0)] {
+            let last = graph
+                .blocks
+                .last_mut()
+                .unwrap()
+                .instructions
+                .last_mut()
+                .unwrap();
+            last.bytes = RecordBytes::new(bytes);
+            last.size = size;
+            assert!(decode_any(last).is_none_or(|op| op.code() != Code::Jmp_rm64));
+            assert!(may_have_dispatch(&graph));
+        }
+    }
 }

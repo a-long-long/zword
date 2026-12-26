@@ -286,6 +286,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     multiplier: read_bits("rax", 8),
                     bits: 8,
                     signed: false,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -293,6 +294,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -300,6 +302,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -523,28 +526,33 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     destination: memory(absolute(0x2000), 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 Effect::X86CompareExchange {
                     destination: location("rax", 0, 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::Count,
+                    ia32: false,
                     registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Scan,
                     element_bits: 8,
                     repeat: X86Repeat::WhileNotEqual,
+                    ia32: false,
                     registers: None,
                 },
                 Effect::X86String {
                     op: X86StringOp::Load,
                     element_bits: 32,
                     repeat: X86Repeat::None,
+                    ia32: false,
                     registers: None,
                 },
                 Effect::X86System {
@@ -566,7 +574,10 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     left: false,
                     bits: 64,
                 },
-                Effect::X86LoadAh { ah: None },
+                Effect::X86LoadAh {
+                    ia32: false,
+                    ah: None,
+                },
                 Effect::X86CountBranch {
                     target: 0,
                     counter: slice("rcx", 0, 64),
@@ -588,6 +599,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Store,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    ia32: false,
                     registers: None,
                 },
             ],
@@ -1670,6 +1682,61 @@ fn edges_follow_the_recorded_successors() {
 }
 
 #[test]
+fn register_slots_preserve_first_seen_ids_and_widths() {
+    let mut vars = Vars::default();
+    let budget = Budget::new(0);
+    let roots = [
+        "r15", "x30", "r9", "v0", "rax", "sp", "rdi", "rsi", "rbp", "rsp", "x0", "rbx", "rdx",
+        "rcx", "r8", "v31", "r10", "r11", "r12", "r13", "r14",
+    ];
+    let fallback = [
+        "eax", "esp", "RAX", "r8d", "r08", "r16", "r7", "r10b", "r15 ", "rax\0", "r", "rip",
+        "xmm0", "r5900_r1", "x31", "v32", "arm_r13", "",
+    ];
+    for (index, &root) in roots.iter().chain(&fallback).enumerate() {
+        assert_eq!(vars.lookup_register(root), None, "{root:?}");
+        assert_eq!(vars.intern_register(root, &budget), Ok(index as VarId));
+        let var = &vars.list[index];
+        assert_eq!(var.variable, register(root));
+        assert_eq!((var.bits, var.class), var_type(&var.variable));
+        assert_eq!(vars.registers.contains_key(root), index >= roots.len());
+    }
+    for (index, &root) in roots.iter().chain(&fallback).enumerate() {
+        let variable = register(root);
+        assert_eq!(vars.lookup(&variable), Some(index as VarId));
+        assert_eq!(vars.intern(&variable, &budget), Ok(index as VarId));
+    }
+    assert_eq!(vars.list.len(), roots.len() + fallback.len());
+}
+
+#[test]
+fn register_slots_obey_the_shared_variable_limit() {
+    let mut vars = Vars::default();
+    let mut budget = Budget::new(0);
+    budget.enter(Stage::Rename);
+    assert_eq!(vars.intern_register("r15", &budget), Ok(0));
+    let filler = Var {
+        variable: Variable::Memory,
+        bits: 0,
+        class: Class::Mem,
+    };
+    vars.list.resize(MAX_VARIABLES - 1, filler);
+    assert_eq!(
+        vars.intern_register("rax", &budget),
+        Ok((MAX_VARIABLES - 1) as VarId)
+    );
+    for root in ["r8", "v2", "r8w"] {
+        assert_eq!(
+            vars.intern_register(root, &budget),
+            Err(Stop::Limit(budget.limit()))
+        );
+        assert_eq!(vars.lookup_register(root), None);
+    }
+    assert_eq!(vars.intern_register("r15", &budget), Ok(0));
+    assert_eq!(vars.list.len(), MAX_VARIABLES);
+}
+
+#[test]
 fn rejected_inputs_and_exhausted_budgets_are_reported() {
     let good = function(vec![block(0, &[], vec![write("rax", constant(1))])]);
     let mut unsupported = good.clone();
@@ -2109,6 +2176,7 @@ impl Generator {
                         multiplier: self.value(bits, 1),
                         bits,
                         signed: self.rng.below(2) == 0,
+                        ia32: false,
                         accumulator: None,
                         product_high: None,
                     }],
@@ -2356,6 +2424,7 @@ mod compare_exchange {
                             location: Box::new(location("rcx", 0, bits as u8)),
                         },
                         bits,
+                        ia32: false,
                     },
                 ],
             ),
@@ -2404,6 +2473,7 @@ mod compare_exchange {
                     location: Box::new(location("rcx", 0, bits as u8)),
                 },
                 bits,
+                ia32: false,
             };
             let ir = straight_line(vec![
                 instruction(
@@ -2470,6 +2540,7 @@ mod compare_exchange {
                     destination: location("rbx", 0, 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 write("rdx", read("rbx")),
                 Effect::Return { stack_pop_bytes: 0 },
@@ -2651,6 +2722,7 @@ fn both_x86_64_conventions_return_with_the_direction_flag_clear() {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    ia32: false,
                     registers: None,
                 },
             ],

@@ -127,13 +127,13 @@ impl Scratch {
         let path = std::env::current_dir()?
             .join(std::env::temp_dir())
             .join(format!("zword-bench-{}-{nonce}", std::process::id()));
-        let mut directory = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
-        directory.create(&path)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }

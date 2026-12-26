@@ -105,6 +105,83 @@ fn a_callee_that_calls_keeps_only_what_the_inner_convention_preserves() {
 }
 
 #[test]
+fn what_the_blocks_and_calls_already_rule_out_is_told_without_the_values() {
+    let quick = |ir: &FunctionIr| {
+        let options = BuildOptions {
+            observe_all_exits: true,
+            ..BuildOptions::default()
+        };
+        let effects = ir.blocks.iter().flat_map(|block| &block.instructions);
+        let conventions: Vec<CallConvention> = effects
+            .flat_map(|instruction| &instruction.effects)
+            .filter_map(|effect| match effect {
+                Effect::AbiCall { convention, .. } => Some(*convention),
+                _ => None,
+            })
+            .collect();
+        let outline = ssa_build::Outline::of(ir, &options).unwrap();
+        let quick = says_nothing(&outline, MICROSOFT, &conventions, false);
+        // A quick no is what the values say, too.
+        let full = outline.build(&options).unwrap().function;
+        let full = summarize_returns(&full, MICROSOFT, &conventions, false, false);
+        assert!(!quick || full == Summary::default());
+        quick
+    };
+    let other = || call(CallConvention::MicrosoftX64, None);
+    // On both sides of a branch, one of which calls.
+    let split = |left: Vec<Effect>, right: Vec<Effect>| {
+        let start = vec![compare(read("rcx"), constant(0)), branch(8, Some("ne"))];
+        function(vec![
+            block(0, &[2, 8], start),
+            block(2, &[], left),
+            block(8, &[], right),
+        ])
+    };
+    // A call that every candidate may be lost in, on one path to a return.
+    assert!(quick(&program(vec![other(), ret()])));
+    assert!(quick(&split(vec![other(), ret()], vec![ret()])));
+    // A jump out of the function.
+    assert!(quick(&split(vec![branch(0x99, None)], vec![ret()])));
+    // Without a call there is what the function writes.
+    assert!(!quick(&program(vec![write("r10", constant(5)), ret()])));
+    assert!(!quick(&split(vec![ret()], vec![ret()])));
+    // The stack pointer and the flags behind the call are none of them.
+    let behind = |effect: Effect| program(vec![other(), effect, ret()]);
+    assert!(quick(&behind(write("rsp", read("rbp")))));
+    assert!(quick(&behind(compare(read("rax"), constant(0)))));
+    // The check of a signed return address changes no register.
+    assert!(quick(&behind(Effect::Aarch64PointerAuth {
+        op: crate::ir::Aarch64PacOp::Authenticate,
+        key: crate::ir::Aarch64PacKey::Ib,
+        pointer: read("x30"),
+        modifier: Some(Box::new(read("sp"))),
+        modifier2: None,
+        destination: None,
+    })));
+    // What brings something else, or an unknown effect, against a register
+    // that may have been put aside in another.
+    assert!(quick(&behind(write("r10", constant(5)))));
+    assert!(!quick(&behind(write("r10", read("rbx")))));
+    let aside = vec![
+        write("rbx", read("r10")),
+        other(),
+        write("r10", read("rbx")),
+        ret(),
+    ];
+    let aside = program(aside);
+    assert!(!quick(&aside));
+    assert_eq!(summarize_ir(&aside, MICROSOFT, false).kept, ["r10"]);
+    // A call that is known to hand R10 back, alone and behind another.
+    let mut keeping = program(vec![other(), other(), ret()]);
+    let calls = &mut keeping.blocks[0].instructions;
+    calls[1].effects.push(write("r10", read("r10")));
+    assert!(quick(&keeping));
+    keeping.blocks[0].instructions.remove(0);
+    assert!(!quick(&keeping));
+    assert_eq!(summarize_ir(&keeping, MICROSOFT, false).kept, ["r10"]);
+}
+
+#[test]
 fn a_callee_without_a_recovered_return_gives_no_summary() {
     // An instruction the lifter does not model.
     let callee = program(vec![

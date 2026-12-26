@@ -280,7 +280,9 @@ impl Writer {
                 last.1,
             );
             let destination = shared.join(name);
-            match io_stats::timed(Op::Link, || fs::hard_link(&self.path, &destination)) {
+            match io_stats::timed(Op::Link, || {
+                crate::store::publish_new(&self.path, &destination)
+            }) {
                 Ok(()) => Ok(true),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     let same = file_digest(&self.path)? == file_digest(&destination)?;

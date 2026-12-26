@@ -443,20 +443,21 @@ const MAX_STATUS_ROUNDS: usize = 4;
 /// simplification again when either changed something. `pending` asks for
 /// the simplification anyway: the caller made constants nothing has
 /// propagated yet (`run_darwin`, `sccp::fold_read_only`). `float_slices`
-/// is profile bit 66 (`condense_demand::run`).
+/// is profile bit 66 and `merges` bit 60 (`condense_demand::run`).
 pub fn run_and_simplify(
     function: &mut Function,
     options: &simplify::Options,
     mut stats: simplify::Stats,
     pending: bool,
     float_slices: bool,
+    merges: bool,
 ) -> simplify::Stats {
     if stats.limit.is_some() {
         return stats;
     }
     let canary = run(function);
-    let mut status =
-        super::condense_status::run(function) | super::condense_demand::run(function, float_slices);
+    let mut status = super::condense_status::run(function)
+        | super::condense_demand::run(function, float_slices, merges);
     if !(canary || status || pending) {
         return stats;
     }
@@ -466,7 +467,7 @@ pub fn run_and_simplify(
     for round in 0..MAX_STATUS_ROUNDS {
         if round > 0 {
             status = super::condense_status::run(function)
-                | super::condense_demand::run(function, float_slices);
+                | super::condense_demand::run(function, float_slices, merges);
             if !status {
                 break;
             }

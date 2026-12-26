@@ -17,6 +17,7 @@ mod insn;
 pub mod known;
 mod pattern;
 mod scan;
+mod stream_cache;
 
 use std::{
     cell::RefCell,
@@ -383,9 +384,17 @@ impl Input {
         }
     }
 
+    fn file_offset_base(&self) -> Option<&'static str> {
+        match self.origin {
+            ViewOrigin::LaidOut(base) => Some(base),
+            _ => None,
+        }
+    }
+
     fn origin_json(&self) -> Value {
         match self.origin {
             ViewOrigin::Binary => json!({"offsets": "file"}),
+            ViewOrigin::LaidOut(base) => json!({"offsets": base}),
             ViewOrigin::MachoSliceParent { index } => json!({
                 "offsets": "slice",
                 "slice_index": index,
@@ -761,6 +770,8 @@ struct Reply<'a> {
     query: Value,
     scope: Value,
     source: Value,
+    /// What offsets count in, when it is an image zword laid out.
+    file_offset_base: Option<&'static str>,
     functions: Value,
     note: &'static str,
     observed: &'static [&'static str],
@@ -793,6 +804,10 @@ impl Reply<'_> {
             answer["partial"] = json!(partial);
         }
         answer["inferred"] = json!(self.inferred);
+        // In a brief answer too: `scope.origin` is only in a full one.
+        if let Some(base) = self.file_offset_base {
+            answer["file_offset_base"] = json!(base);
+        }
         if self.detail == Detail::Full {
             answer["tool"] = json!(self.tool);
             answer["query"] = self.query;
@@ -908,6 +923,7 @@ pub fn search_bytes(session: &Session<'_>, search: &ByteSearch) -> Result<Value>
     let total_bytes: u64 = ranges.iter().map(|range| range.size).sum();
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_bytes",
         detail: search.paging.detail,
         fingerprint,
@@ -998,6 +1014,16 @@ enum Chosen {
         candidates: usize,
         pending: usize,
     },
+}
+
+/// Carry the original deadline through graph lookup, cursor seeks and
+/// cache publication. Linear search keeps its separate preparation budget.
+fn code_deadline(session: &Session<'_>, chosen: Option<&Chosen>) -> Option<Instant> {
+    if matches!(chosen, Some(Chosen::Graphs { .. })) {
+        session.budget.deadline()
+    } else {
+        deadline(session)
+    }
 }
 
 fn choose_source(
@@ -1254,7 +1280,7 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
         return Ok(index_preparing(session, "search_instructions", fraction));
     }
     let mut index_note = indexed.note();
-    let mut work = Work::new(deadline(session));
+    let mut work = Work::new(code_deadline(session, Some(&chosen)));
     let page = match &chosen {
         Chosen::Linear => {
             let plan = match &indexed {
@@ -1295,15 +1321,15 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
         Chosen::Graphs {
             sweep_id,
             candidates,
-            ..
+            pending,
         } => {
             let stream = GraphStream::new(
-                session.root,
-                session.binary_id,
+                session,
                 sweep_id,
                 *candidates,
+                *pending == 0,
                 arch,
-                0,
+                search.paging.index,
                 stats.clone(),
             );
             let mut source =
@@ -1326,6 +1352,7 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
     let partial = code_partial(&chosen, &stats);
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_instructions",
         detail: search.paging.detail,
         fingerprint,
@@ -1714,18 +1741,18 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
                 Chosen::Graphs {
                     sweep_id,
                     candidates,
-                    ..
+                    pending,
                 },
                 _,
                 _,
             ) => parts.push(Box::new(ConstSource::new(
                 GraphStream::new(
-                    session.root,
-                    session.binary_id,
+                    session,
                     sweep_id,
                     *candidates,
+                    *pending == 0,
                     arch,
-                    0,
+                    search.paging.index,
                     stats.clone(),
                 ),
                 values.clone(),
@@ -1742,7 +1769,7 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
             Some(index),
         )));
     }
-    let mut work = Work::new(deadline(session));
+    let mut work = Work::new(code_deadline(session, chosen.as_ref()));
     let page = {
         let mut source = Phases::new(parts);
         scan::page(&mut source, cursor, search.paging.limit, &mut work)?
@@ -1829,6 +1856,7 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
         .collect();
     Ok(Reply {
         session,
+        file_offset_base: input.file_offset_base(),
         tool: "search_constants",
         detail: search.paging.detail,
         fingerprint,

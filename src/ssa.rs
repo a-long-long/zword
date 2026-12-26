@@ -15,8 +15,8 @@ use crate::ir::{
     ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition, Aarch64FloatOp, Aarch64RoundingMode,
     Aarch64VectorFloatOp, Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect,
     EffectiveAddress, FlagRule, FunctionIr, LEGACY_IR_SCHEMA_VERSION, LiftStatus, Location,
-    RegisterSlice, SelectCondition, Value, X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Repeat,
-    X86StringOp, X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
+    RegisterSlice, SelectCondition, Value, X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Implicit,
+    X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
 };
 
 pub const SSA_SCHEMA_VERSION: u32 = 8;
@@ -679,6 +679,127 @@ pub(crate) fn effect_variables(
     Some((access.reads, writes))
 }
 
+/// The same for the ARM effects [`effect_variables`] answers `None` for,
+/// which only the native pipeline lowers, as [`simple_effect_variables`]
+/// passes them. `None` for any other effect, and for a call into another
+/// exception level, whose results are the callee's.
+pub(crate) fn native_arm_effect_variables<'a>(
+    effect: &'a Effect,
+    read: &mut impl FnMut(Read<'a>),
+    write: &mut impl FnMut(Read<'a>),
+) -> Option<()> {
+    use crate::ir::{Aarch64SystemOp, Arm32FloatOp, Arm32SystemOp};
+
+    // A 32-bit write of an AArch64 register clears the rest of it.
+    let mut written = |slice: &'a crate::ir::RegisterSlice| write(Read::Root(&slice.root));
+    let mut values = Vec::new();
+    let mut memory = false;
+    match effect {
+        Effect::Aarch64ConditionalCompare { left, right, .. } => {
+            values.extend([left, right]);
+            read(Read::Variable(Variable::Nzcv));
+            write(Read::Variable(Variable::Nzcv));
+        }
+        Effect::Aarch64Divide {
+            destination,
+            dividend,
+            divisor,
+            ..
+        } => {
+            values.extend([dividend, &**divisor]);
+            written(destination);
+        }
+        Effect::Aarch64ReverseBits {
+            destination,
+            source,
+            ..
+        } => {
+            values.push(source);
+            written(destination);
+        }
+        Effect::Aarch64PointerAuth {
+            pointer,
+            modifier,
+            modifier2,
+            destination,
+            ..
+        } => {
+            values.push(pointer);
+            values.extend(modifier.iter().chain(modifier2).map(|value| &**value));
+            destination.iter().for_each(&mut written);
+        }
+        Effect::Aarch64StoreExclusive {
+            status,
+            value,
+            address,
+            ..
+        } => {
+            memory = true;
+            values.push(value);
+            address_reads_each(address, read);
+            written(status);
+        }
+        Effect::Aarch64CompareAndSwap {
+            compare,
+            value,
+            address,
+            ..
+        } => {
+            memory = true;
+            values.push(value);
+            read(Read::Root(&compare.root));
+            address_reads_each(address, read);
+            written(compare);
+        }
+        Effect::Aarch64Trap { .. } => {}
+        Effect::Aarch64System {
+            op,
+            source,
+            destination,
+            ..
+        } if !matches!(
+            op,
+            Aarch64SystemOp::SupervisorCall
+                | Aarch64SystemOp::HypervisorCall
+                | Aarch64SystemOp::SecureMonitorCall
+        ) =>
+        {
+            memory = true;
+            values.extend(source);
+            destination.iter().for_each(&mut written);
+        }
+        Effect::Arm32System {
+            op,
+            source,
+            destination,
+            ..
+        } if *op != Arm32SystemOp::SupervisorCall => {
+            memory = true;
+            values.extend(source);
+            destination.iter().for_each(&mut written);
+        }
+        Effect::Arm32Float {
+            op,
+            operands,
+            destination,
+            ..
+        } => {
+            values.extend(operands);
+            destination.iter().for_each(&mut written);
+            if *op == Arm32FloatOp::TransferFlags {
+                write(Read::Variable(Variable::Nzcv));
+            }
+        }
+        _ => return None,
+    }
+    if memory {
+        read(Read::Variable(Variable::Memory));
+        write(Read::Variable(Variable::Memory));
+    }
+    let mut remaining_nodes = MAX_EXPRESSION_NODES;
+    value_reads_each(values, read, &mut remaining_nodes).ok()
+}
+
 /// What [`effect_variables`] gives for an `Effect::Write`, a flags effect
 /// or an `Effect::Branch`, passed one variable at a time without collecting
 /// them: `None` for any other effect, `Some(false)` where
@@ -949,6 +1070,7 @@ fn effect_access(
             bits,
             dividend_low,
             dividend_high,
+            ia32,
             ..
         } => {
             value_reads([divisor], &mut access.reads, remaining_nodes)?;
@@ -956,6 +1078,7 @@ fn effect_access(
                 *bits,
                 dividend_low.as_ref(),
                 dividend_high.as_ref(),
+                *ia32,
             )
             .ok_or(SsaIssue::SourceSchema)?;
             // Both outputs and the flags belong to one instruction. The
@@ -1032,6 +1155,7 @@ fn effect_access(
             bits,
             accumulator,
             product_high,
+            ia32,
             ..
         } => {
             value_reads([multiplier], &mut access.reads, remaining_nodes)?;
@@ -1039,6 +1163,7 @@ fn effect_access(
                 *bits,
                 accumulator.as_ref(),
                 product_high.as_ref(),
+                *ia32,
             )
             .ok_or(SsaIssue::SourceSchema)?;
             let low = register(&pair.low.root);
@@ -1353,6 +1478,7 @@ fn effect_access(
         }
         // IR schema 33 effects, which only the native pipeline lowers.
         Effect::Aarch64PointerAuth { .. }
+        | Effect::Aarch64LoadTag { .. }
         | Effect::Aarch64Trap { .. }
         | Effect::Aarch64Divide { .. }
         | Effect::Aarch64ConditionalCompare { .. }
@@ -1394,8 +1520,8 @@ fn x86_core_access(
             access.reads.insert(variable.clone());
             access.writes = Writes::One(variable);
         }
-        Effect::X86LoadAh { ah } => {
-            let root = crate::ir::x86_load_ah_slice(ah.as_ref()).root;
+        Effect::X86LoadAh { ah, ia32, .. } => {
+            let root = crate::ir::x86_load_ah_slice(ah.as_ref(), *ia32).root;
             let accumulator = register(root.as_str());
             access.reads.insert(Variable::Flags);
             access.reads.insert(accumulator.clone());
@@ -1436,13 +1562,14 @@ fn x86_core_access(
             destination,
             source,
             bits,
+            ia32,
         } => {
             if !matches!(bits, 8 | 16 | 32 | 64) || !width_matches(destination, *bits) {
                 return Err(SsaIssue::SourceSchema);
             }
             value_reads([source], &mut access.reads, remaining_nodes)?;
             let target = location_variable(destination, &mut access.reads);
-            let rax = register("rax");
+            let rax = register(X86Implicit::A.root(*ia32));
             access.reads.insert(target.clone());
             access.reads.insert(rax.clone());
             access.writes = if target == rax {
@@ -1467,6 +1594,8 @@ fn x86_core_access(
             element_bits,
             repeat,
             registers,
+            ia32,
+            ..
         } => {
             if !matches!(element_bits, 8 | 16 | 32 | 64)
                 || !repeat.valid_for(*op)
@@ -1476,7 +1605,7 @@ fn x86_core_access(
             {
                 return Err(SsaIssue::SourceSchema);
             }
-            let layout = crate::ir::x86_string_registers(registers);
+            let layout = crate::ir::x86_string_registers(registers, *ia32);
             for segment in layout
                 .source_segment
                 .map(crate::ir::X86Segment::as_str)
@@ -1535,11 +1664,7 @@ fn x86_core_access(
                 segment: "ss".to_owned(),
             });
             access.reads.insert(Variable::Memory);
-            access.writes = writes_from(vec![
-                register("bp"),
-                register("sp"),
-                Variable::Memory,
-            ]);
+            access.writes = writes_from(vec![register("bp"), register("sp"), Variable::Memory]);
         }
         Effect::X86StackAll { pop } => {
             let regs = ["ax", "cx", "dx", "bx", "bp", "si", "di"];
@@ -1934,7 +2059,7 @@ fn valid_vector_lanes(bits: u16, lane_bits: u16) -> bool {
     matches!(bits, 64 | 128) && matches!(lane_bits, 8 | 16 | 32 | 64)
 }
 
-fn direct_value_bits(value: &Value) -> Option<u16> {
+pub(crate) fn direct_value_bits(value: &Value) -> Option<u16> {
     match value {
         Value::Constant { bits, .. } => Some(*bits),
         Value::Read { location } => match location.as_ref() {
@@ -2156,6 +2281,7 @@ mod tests {
                     },
                     bits: 8,
                     signed: false,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -2163,6 +2289,7 @@ mod tests {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -2170,6 +2297,7 @@ mod tests {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    ia32: false,
                     accumulator: None,
                     product_high: None,
                 },
@@ -2223,6 +2351,7 @@ mod tests {
                     multiplier: constant(3),
                     bits: 16,
                     signed: false,
+                    ia32: false,
                     accumulator: Some(ax.clone()),
                     product_high: Some(dx.clone()),
                 },
@@ -2230,6 +2359,7 @@ mod tests {
                     divisor: constant(3),
                     bits: 16,
                     signed: false,
+                    ia32: false,
                     dividend_low: Some(ax),
                     dividend_high: Some(dx),
                 },
@@ -2855,28 +2985,33 @@ mod tests {
                 destination: memory.clone(),
                 source: read("rcx"),
                 bits: 64,
+                ia32: false,
             },
             Effect::X86CompareExchange {
                 destination: location("rax", 0, 64),
                 source: read("rcx"),
                 bits: 64,
+                ia32: false,
             },
             Effect::X86String {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::Count,
+                ia32: false,
                 registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
+                ia32: false,
                 registers: None,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
+                ia32: false,
                 registers: None,
             },
             Effect::X86System {
@@ -2898,7 +3033,10 @@ mod tests {
                 left: false,
                 bits: 64,
             },
-            Effect::X86LoadAh { ah: None },
+            Effect::X86LoadAh {
+                ia32: false,
+                ah: None,
+            },
             Effect::X86CountBranch {
                 target: 0,
                 counter: slice("rcx", 64),
@@ -2920,6 +3058,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                ia32: false,
                 registers: None,
             },
         ];
@@ -2983,6 +3122,7 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
+                ia32: false,
                 registers: None,
             }],
         )]));

@@ -10,6 +10,10 @@ use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::Value;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/arm32_gcc");
 
 fn scratch(name: &str) -> PathBuf {
@@ -22,7 +26,7 @@ fn scratch(name: &str) -> PathBuf {
 fn zword(args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(args)
-        .output()
+        .answer()
         .expect("running zword");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -55,6 +59,37 @@ fn decompile(test: &str, image: &str, address: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("no pseudocode: {reply}"))
         .to_owned()
+}
+
+/// A command whose budget ends first is run again, as its reply names it,
+/// until it prints the answer.
+#[test]
+fn a_command_is_run_until_it_has_answered() {
+    let root = scratch("ask-again");
+    let path = format!("{FIXTURES}/m4-hard-O2.elf");
+    let command = |store: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
+        command
+            .args([
+                "decompile",
+                &path,
+                "0x8000018",
+                "--budget-ms",
+                "0",
+                "--store",
+            ])
+            .arg(root.join(store));
+        command
+    };
+    let reply = |output: std::process::Output| -> Value {
+        serde_json::from_slice(&output.stdout).expect("a JSON reply")
+    };
+    let first = reply(command("once").output().unwrap());
+    assert_eq!(first["status"], "preparing", "{first}");
+    let answer = reply(command("answered").answer().unwrap());
+    let text = answer["pseudocode"].as_str().unwrap_or_default();
+    assert!(text.contains("sub_8000008("), "{answer}");
+    let _ = fs::remove_dir_all(&root);
 }
 
 fn has(text: &str, needle: &str) {
@@ -97,10 +132,15 @@ fn multiplies_and_divides_are_modeled() {
         ("0x8000038", "return arm_r2 - arm_r1 * arm_r0;"),
         // mul.w r1, r2, r1; mul.w r0, r1, r0
         ("0x8000040", "return arm_r2 * arm_r1 * arm_r0;"),
-        // umull r0, r1, r0, r1: the low word in r0
-        ("0x800004c", "return arm_r0 * arm_r1;"),
+        // umull r0, r1, r0, r1: both words are left, and no caller says that
+        // the second one is a result
+        ("0x800004c", "uint64_t v1 = arm_r0 * (uint64_t)arm_r1;"),
+        (
+            "0x800004c",
+            "return v1; /* arm_r1 = (uint32_t)(v1 >> 0x20):",
+        ),
         // smull r0, r1, r0, r1: the operands sign-extended
-        ("0x8000054", "return (uint64_t)arm_r0 * (uint64_t)arm_r1;"),
+        ("0x8000054", "= (uint64_t)arm_r0 * (uint64_t)arm_r1;"),
         // udiv r0, r0, r1 / sdiv r0, r0, r1
         ("0x800006c", "return zw_arm_udiv32(arm_r0, arm_r1);"),
         ("0x8000074", "return zw_arm_sdiv32(arm_r0, arm_r1);"),

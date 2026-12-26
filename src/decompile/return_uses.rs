@@ -15,7 +15,15 @@
 //! - every direct jump (`jmp`/`jcc` with an 8- or 32-bit displacement) to
 //!   the entry: control reaching the entry by a jump returns to whoever
 //!   called the jumping code, so each jump must be one of the function's own
-//!   instructions (a loop back to its entry or its own tail recursion);
+//!   instructions (a loop back to its entry or its own tail recursion).
+//!   The scan takes every byte pair for a possible jump, so a short one also
+//!   turns up inside longer instructions (`75 F0` in `mov [rbp-10h], rsi`).
+//!   From semantic profile bit 60 a jump strictly inside an instruction of
+//!   the function is none ([`inside_own_instruction`]). The scans for calls
+//!   and for addresses taken look for patterns of five and more bytes with a
+//!   32-bit distance or an address in them. In 36 builds of Lua, bzip2 and
+//!   zlib no function kept its result for such a chance address, and a
+//!   chance call only adds a site to check; both count as real;
 //! - every place that may take the entry's address: a RIP-relative `lea`, a
 //!   64-bit immediate (`movabs`), a 32-bit immediate when the image's code
 //!   lies below 4 GiB at a fixed address, any 64-bit value of the image's
@@ -33,6 +41,11 @@
 //! read of one of them before that is a use of the result; so is anything
 //! the walk cannot follow: a return (the caller hands the value on), an
 //! indirect jump, an undecodable byte, the end of the code, or the bound.
+//! From semantic profile bit 60 an indirect jump (a switch) reached with
+//! RAX overwritten is no use of the result in RAX: whatever runs at its
+//! targets can read only what is still there. RDX, XMM0 and ST0 may still
+//! hold what the function left, so they count as handed on
+//! ([`UnreadResult::past_switch`]). The targets are not followed.
 //! Only a function with at least one call site, no use at any of them and
 //! no other way in is answered: its result is unread.
 //!
@@ -80,10 +93,14 @@ use crate::image::input::CaptureReader;
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, RetLoc, Terminator};
+use super::id_hash::InputSet;
 use super::pair_results::{SecondResult, SecondResultView};
 use crate::ir::FunctionIr;
 
 pub(super) mod call_pointers;
+pub(crate) mod float_results;
+pub(super) mod second_half;
+mod written;
 
 /// Executable bytes one index reads.
 const MAX_CODE_BYTES: u64 = 256 << 20;
@@ -137,6 +154,71 @@ pub struct UnreadResult {
     /// earlier profile the answer without it.
     #[serde(default, skip_serializing_if = "ReachedCalls::is_empty")]
     pub reached_calls: ReachedCalls,
+    /// A jump from outside it leads to the entry of a function that hands
+    /// the result on, at any level: whoever called the function with the
+    /// jump gets the result too, and those callers were not looked at.
+    /// Read only from semantic profile bit 60 on ([`UnreadView::entries`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub entered_above: bool,
+    /// What the callers of the functions those jumps are in do, where every
+    /// one of these functions was asked about and none of their callers reads
+    /// RAX. Read only from semantic profile bit 60 on
+    /// ([`UnreadView::entries`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_from: Option<EnteredFrom>,
+    /// Some caller, at any level, reaches an indirect jump with RAX
+    /// overwritten; the code at its targets was not followed for the other
+    /// result registers, which count as handed on and as reaching a call. A
+    /// profile before bit 60 gets no answer then ([`UnreadView::entries`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past_switch: bool,
+    /// Every one of `jumps` lies in the entry's own row of the unwind table,
+    /// so no other function the table names holds those bytes. Read only
+    /// from semantic profile bit 60 on ([`UnreadView::entries`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jumps_in_own_row: bool,
+}
+
+/// The functions that jump to one that hands a result on
+/// ([`UnreadResult::entered_from`]), and what the answers about them hold
+/// beside that nobody reads RAX.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnteredFrom {
+    /// Their entries, ascending: at most [`MAX_JUMPS`].
+    pub functions: Vec<u64>,
+    /// [`UnreadResult::float_handed_on`] of some of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub float_handed_on: bool,
+    /// [`UnreadResult::past_switch`] of some of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past_switch: bool,
+    /// [`UnreadResult::reached_calls`] of all of them.
+    #[serde(default, skip_serializing_if = "ReachedCalls::is_empty")]
+    pub reached_calls: ReachedCalls,
+}
+
+impl EnteredFrom {
+    /// Adds what the answer about one of the functions holds.
+    fn add(&mut self, answer: &UnreadResult) {
+        self.float_handed_on |= answer.float_handed_on;
+        self.past_switch |= answer.past_switch;
+        self.reached_calls.merge(&answer.reached_calls);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.functions.extend(&other.functions);
+        self.float_handed_on |= other.float_handed_on;
+        self.past_switch |= other.past_switch;
+        self.reached_calls.merge(&other.reached_calls);
+    }
+
+    /// The answer's form, or `None` where there are too many functions.
+    fn finish(mut self) -> Option<Self> {
+        self.functions.sort_unstable();
+        self.functions.dedup();
+        self.reached_calls = self.reached_calls.finish();
+        (self.functions.len() <= MAX_JUMPS).then_some(self)
+    }
 }
 
 /// The result registers of a function that, after some call of it, reach a
@@ -167,6 +249,13 @@ pub struct ReachedCalls {
     /// (`SecondResult::RdxReachesCalls`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub second: bool,
+    /// The code after some call overwrites a result with an instruction
+    /// that names the register and does not depend on it (`or eax, -1`,
+    /// `and eax, 0`, `sbb eax, eax`). Before semantic profile bit 60 this
+    /// was a read of the result, so the profiles before it have no answer
+    /// here (`visible_unread_result`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_only: bool,
 }
 
 /// A callee that a result register reaches untouched: code of the image
@@ -201,6 +290,7 @@ impl ReachedCalls {
             visible.float_callees = self.float_callees.clone();
         }
         visible.second = self.second && view.second_calls;
+        visible.named_only = self.named_only;
         visible
     }
 
@@ -209,6 +299,7 @@ impl ReachedCalls {
         self.float |= outcome.float_reaches_call;
         self.float_read |= outcome.float_read;
         self.second |= outcome.second_reaches_call;
+        self.named_only |= outcome.named_only;
         self.add_callees(outcome.float_callees.as_slice());
     }
 
@@ -217,6 +308,7 @@ impl ReachedCalls {
         self.float |= above.float;
         self.float_read |= above.float_read;
         self.second |= above.second;
+        self.named_only |= above.named_only;
         self.add_callees(&above.float_callees);
     }
 
@@ -325,6 +417,15 @@ pub struct UnreadView {
     pub float_calls: bool,
     /// [`ReachedCalls::second`] (semantic profile bit 92).
     pub second_calls: bool,
+    /// [`UnreadResult::entered_above`], the same for RDX (`unsettled` of
+    /// [`SecondResult::Forwarded`]), the function's own jumps where it
+    /// leaves a floating-point value it did not write,
+    /// [`UnreadResult::past_switch`] and
+    /// [`UnreadResult::jumps_in_own_row`] (semantic profile bit 60).
+    pub entries: bool,
+    /// What the body of the function says about its result
+    /// ([`written::makes_a_result`], semantic profile bit 60).
+    pub body: bool,
 }
 
 impl UnreadView {
@@ -346,13 +447,30 @@ pub(crate) fn visible_unread_result(
     answer: Option<std::sync::Arc<UnreadResult>>,
     view: UnreadView,
 ) -> Option<std::sync::Arc<UnreadResult>> {
-    let answer = answer?;
+    let answer = answer.filter(|answer| view.entries || !answer.past_switch)?;
+    if answer.reached_calls.named_only && !view.entries {
+        return None;
+    }
     let reached_calls = answer.reached_calls.visible(view);
-    if reached_calls == answer.reached_calls {
+    let entered_above = answer.entered_above && view.entries;
+    let entered_from = answer.entered_from.as_ref().filter(|_| view.entries);
+    let entered_from = entered_from.map(|entered| EnteredFrom {
+        reached_calls: entered.reached_calls.visible(view),
+        ..entered.clone()
+    });
+    let jumps_in_own_row = answer.jumps_in_own_row && view.entries;
+    if reached_calls == answer.reached_calls
+        && entered_above == answer.entered_above
+        && entered_from == answer.entered_from
+        && jumps_in_own_row == answer.jumps_in_own_row
+    {
         return Some(answer);
     }
     Some(std::sync::Arc::new(UnreadResult {
         reached_calls,
+        entered_above,
+        entered_from,
+        jumps_in_own_row,
         ..UnreadResult::clone(&answer)
     }))
 }
@@ -398,15 +516,44 @@ impl UnreadResult {
         if self.handed_on.is_empty() {
             return String::new();
         }
-        let callers: Vec<String> = self
-            .handed_on
-            .iter()
-            .map(|entry| format!("0x{entry:x}"))
-            .collect();
-        format!(
+        let list = |entries: &[u64]| {
+            let entries: Vec<String> = entries.iter().map(|entry| format!("0x{entry:x}")).collect();
+            entries.join(", ")
+        };
+        let mut clause = format!(
             ", or returns them from a function whose callers do ({})",
-            callers.join(", ")
-        )
+            list(&self.handed_on)
+        );
+        if let Some(entered) = &self.entered_from {
+            clause.push_str(&format!(
+                ", as do those of the functions that jump there ({})",
+                list(&entered.functions)
+            ));
+        }
+        clause
+    }
+
+    /// The answer with that about the functions which jump to one that hands
+    /// the result on: from outside is then none that was not asked about. An
+    /// answer that has none about them stays as it is.
+    fn with_entered(self: std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        let Some(entered) = &self.entered_from else {
+            return self;
+        };
+        let mut whole = Self::clone(&self);
+        whole.entered_above = false;
+        whole.float_handed_on |= entered.float_handed_on;
+        whole.past_switch |= entered.past_switch;
+        whole.reached_calls.merge(&entered.reached_calls);
+        std::sync::Arc::new(whole)
+    }
+
+    /// The functions whose own callers get the result: those that return it
+    /// and those that jump to one of these.
+    fn above(&self) -> Vec<u64> {
+        let entered = self.entered_from.iter();
+        let entered = entered.flat_map(|entered| &entered.functions);
+        self.handed_on.iter().chain(entered).copied().collect()
     }
 }
 
@@ -430,6 +577,17 @@ pub struct CallerIndex {
     /// a live set (`callee_reads`), by `(entry, live set)`: at most
     /// [`MAX_KNOWN_READERS`] answers.
     readers: Mutex<HashMap<(u64, u8), Reader>>,
+    /// Which of these registers a callee of the image takes as arguments
+    /// (`float_results`), by `(entry, registers)`: at most
+    /// [`MAX_KNOWN_USES`] answers.
+    takers: Mutex<HashMap<(u64, u8), u8>>,
+    /// Which of them the code behind a call uses (`float_results`), by its
+    /// address, with the same bound; none where a path cannot be followed.
+    uses: Mutex<super::id_hash::InputMap<u64, Option<float_results::Use>>>,
+    /// What a function that another one calls last leaves in the result
+    /// registers (`float_results`), with the same bound; none where its code
+    /// was not followed.
+    left: Mutex<HashMap<u64, float_results::Beside>>,
     /// The Cortex-M exception handlers of a linked ARM32 ELF whose core
     /// runs Thumb only, when the image is one (`Arm32Handlers`).
     arm32: Option<Arm32Handlers>,
@@ -437,6 +595,9 @@ pub struct CallerIndex {
     /// sorted and without the parts a function runs in another's frame:
     /// where a caller that hands a result on starts.
     functions: Vec<(u64, u64)>,
+    /// The image holds no code of the Go compiler (`Image::holds_no_go`):
+    /// [`Self::float_result`] answers only then.
+    no_go: bool,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -491,6 +652,8 @@ const CODE_PAGE_BYTES: u64 = 4096;
 struct CodePages {
     pages: Vec<(u64, Box<[u8]>, bool)>,
     hand: usize,
+    /// Where the page read last is: the next instruction is mostly on it.
+    recent: usize,
     /// The most pages kept ([`code_pages`]).
     capacity: usize,
 }
@@ -514,7 +677,12 @@ impl CodePages {
         within: usize,
         out: &mut [u8],
     ) -> Option<usize> {
-        let slot = match self.pages.iter().position(|(index, ..)| *index == page) {
+        let recent = self.pages.get(self.recent);
+        let found = match recent.is_some_and(|(index, ..)| *index == page) {
+            true => Some(self.recent),
+            false => self.pages.iter().position(|(index, ..)| *index == page),
+        };
+        let slot = match found {
             Some(slot) => slot,
             None => {
                 let start = page.checked_mul(CODE_PAGE_BYTES)?;
@@ -539,6 +707,7 @@ impl CodePages {
                 }
             }
         };
+        self.recent = slot;
         let (_, bytes, used) = &mut self.pages[slot];
         *used = true;
         let take = bytes.len().checked_sub(within)?.min(out.len());
@@ -577,13 +746,18 @@ impl Code {
     /// its segment; `None` outside the code, or when the capture cannot be
     /// read (the capture is then marked as failed).
     fn window(&self, address: u64) -> Option<([u8; WINDOW], usize)> {
-        let mut window = [0u8; WINDOW];
+        self.bytes(address)
+    }
+
+    /// As [`Self::window`], for any number of bytes.
+    fn bytes<const N: usize>(&self, address: u64) -> Option<([u8; N], usize)> {
+        let mut window = [0u8; N];
         match self {
             Self::Held(code) => {
                 let at = code.partition_point(|(start, _)| *start <= address);
                 let (start, bytes) = code.get(at.checked_sub(1)?)?;
                 let bytes = bytes.get(usize::try_from(address - start).ok()?..)?;
-                let length = bytes.len().min(WINDOW);
+                let length = bytes.len().min(N);
                 window[..length].copy_from_slice(&bytes[..length]);
                 Some((window, length))
             }
@@ -593,7 +767,7 @@ impl Code {
                     .partition_point(|(start, ..)| *start <= address);
                 let &(start, length, file_offset) = paged.segments.get(at.checked_sub(1)?)?;
                 let offset = address - start;
-                let wanted = length.checked_sub(offset)?.min(WINDOW as u64) as usize;
+                let wanted = length.checked_sub(offset)?.min(N as u64) as usize;
                 let mut file = file_offset.checked_add(offset)?;
                 let mut pages = paged
                     .pages
@@ -744,9 +918,15 @@ fn arm32_handlers(image: &Image) -> Option<Arm32Handlers> {
 /// code spans less than 4 GiB a row is kept as two 32-bit offsets from its
 /// lowest address: an image holds about one jump row for every 13 to 20
 /// bytes of code, most of them bytes that only look like a short jump.
+/// Dense tables with 24-bit offsets can shrink further after sorting.
 #[derive(Debug)]
 enum Sites {
-    Narrow { base: u64, rows: Vec<(u32, u32)> },
+    Packed(PackedSites),
+    Narrow {
+        base: u64,
+        span: u32,
+        rows: Vec<[u32; 2]>,
+    },
     Wide(Vec<(u64, u64)>),
 }
 
@@ -759,12 +939,13 @@ impl Default for Sites {
 impl Sites {
     /// Empty rows for code from `lowest` up to `highest`.
     fn for_code(lowest: u64, highest: u64) -> Self {
-        if highest
+        if let Some(span) = highest
             .checked_sub(lowest)
-            .is_some_and(|span| span <= u64::from(u32::MAX))
+            .and_then(|span| u32::try_from(span).ok())
         {
             Self::Narrow {
                 base: lowest,
+                span,
                 rows: Vec::new(),
             }
         } else {
@@ -773,29 +954,28 @@ impl Sites {
     }
 
     fn push(&mut self, target: u64, address: u64) {
-        if let Self::Narrow { base, rows } = self {
+        if let Self::Narrow { base, rows, .. } = self {
             let offset = |value: u64| u32::try_from(value.checked_sub(*base)?).ok();
             if let (Some(target), Some(address)) = (offset(target), offset(address)) {
-                rows.push((target, address));
+                rows.push([target, address]);
                 return;
             }
-            // A row outside the code it was made for (a wrapped address):
-            // every row is kept whole from here on.
-            let base = *base;
-            *self = Self::Wide(
-                rows.iter()
-                    .map(|&(target, address)| (base + u64::from(target), base + u64::from(address)))
-                    .collect(),
-            );
-        }
-        if let Self::Wide(rows) = self {
+        } else if let Self::Wide(rows) = self {
             rows.push((target, address));
+            return;
         }
+        // A wrapped address can be outside the range of the offsets.
+        // Keep every row whole from here on.
+        let mut rows = Vec::with_capacity(self.all().len() + 1);
+        rows.extend(self.all().iter());
+        rows.push((target, address));
+        *self = Self::Wide(rows);
     }
 
     /// Sort the rows, and give back what their growth left unused.
     fn finish(&mut self) {
         match self {
+            Self::Packed(_) => {}
             Self::Narrow { rows, .. } => {
                 rows.sort_unstable();
                 rows.shrink_to_fit();
@@ -807,9 +987,50 @@ impl Sites {
         }
     }
 
+    /// Pack the sorted rows only if the directory costs less than the
+    /// word saved per row. Check the actual offsets too, including the
+    /// return address one past the last byte of a 16 MiB segment.
+    fn pack(&mut self) {
+        let Self::Narrow { base, span, rows } = self else {
+            return;
+        };
+        let Some(&[last, _]) = rows.last() else {
+            return;
+        };
+        let windows = (last >> 8) as usize + 1;
+        let len = rows.len();
+        if *span > 1 << 24
+            || windows + 1 >= len
+            || u32::try_from(len).is_err()
+            || last > SITE_MASK
+            || rows.iter().any(|&[_, site]| site > SITE_MASK)
+        {
+            return;
+        }
+        // Overwrite each pair with one word in the same allocation.
+        // Only the directory (at most 65,537 words) is new.
+        let mut words = std::mem::take(rows).into_flattened();
+        let mut starts = Vec::with_capacity(windows + 1);
+        for i in 0..len {
+            let target = words[2 * i];
+            while starts.len() <= (target >> 8) as usize {
+                starts.push(i as u32);
+            }
+            words[i] = (target << 24) | words[2 * i + 1];
+        }
+        starts.push(len as u32);
+        words.truncate(len);
+        *self = Self::Packed(PackedSites {
+            base: *base,
+            starts: starts.into_boxed_slice(),
+            rows: words.into_boxed_slice(),
+        });
+    }
+
     fn all(&self) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows } => Rows::Narrow(*base, rows),
+            Self::Packed(table) => Rows::Packed(table, 0, 0, table.rows.len()),
+            Self::Narrow { base, rows, .. } => Rows::Narrow(*base, rows),
             Self::Wide(rows) => Rows::Wide(rows),
         }
     }
@@ -817,15 +1038,24 @@ impl Sites {
     /// The rows whose target is `entry`.
     fn targeting(&self, entry: u64) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows } => {
+            Self::Packed(table) => {
+                let Some((window, range, key)) = table.window(entry) else {
+                    return Rows::Wide(&[]);
+                };
+                let rows = &table.rows[range.clone()];
+                let from = rows.partition_point(|&row| row < key);
+                let to = rows.partition_point(|&row| row <= (key | SITE_MASK));
+                Rows::Packed(table, window, range.start + from, range.start + to)
+            }
+            Self::Narrow { base, rows, .. } => {
                 let Some(entry) = entry
                     .checked_sub(*base)
                     .and_then(|offset| u32::try_from(offset).ok())
                 else {
                     return Rows::Narrow(*base, &[]);
                 };
-                let from = rows.partition_point(|&(target, _)| target < entry);
-                let to = rows.partition_point(|&(target, _)| target <= entry);
+                let from = rows.partition_point(|&[target, _]| target < entry);
+                let to = rows.partition_point(|&[target, _]| target <= entry);
                 Rows::Narrow(*base, &rows[from..to])
             }
             Self::Wide(rows) => Rows::Wide(targeted(rows, entry)),
@@ -845,9 +1075,23 @@ impl Sites {
             low + rows[low..rows.len().min(low + step)].partition_point(below)
         }
         match self {
-            Self::Narrow { base, rows } => {
+            Self::Packed(table) => {
+                assert!(from <= table.rows.len());
+                if target <= table.base {
+                    return from;
+                }
+                let Some((_, range, key)) = table.window(target) else {
+                    return table.rows.len();
+                };
+                if from >= range.end {
+                    return from;
+                }
+                let start = from.max(range.start);
+                start + gallop(&table.rows[start..range.end], |&row| row < key)
+            }
+            Self::Narrow { base, rows, .. } => {
                 let target = target.saturating_sub(*base);
-                from + gallop(&rows[from..], |row| u64::from(row.0) < target)
+                from + gallop(&rows[from..], |row| u64::from(row[0]) < target)
             }
             Self::Wide(rows) => from + gallop(&rows[from..], |row| row.0 < target),
         }
@@ -855,22 +1099,60 @@ impl Sites {
 
     fn slice(&self, rows: Range<usize>) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows: all } => Rows::Narrow(*base, &all[rows]),
+            Self::Packed(table) => {
+                assert!(rows.start <= rows.end && rows.end <= table.rows.len());
+                let window = table.window_of(rows.start);
+                Rows::Packed(table, window, rows.start, rows.end)
+            }
+            Self::Narrow {
+                base, rows: all, ..
+            } => Rows::Narrow(*base, &all[rows]),
             Self::Wide(all) => Rows::Wide(&all[rows]),
         }
+    }
+}
+
+/// One directory entry per 256-byte target window, then the row count.
+/// In a window the high byte of a row is the target's low byte and the
+/// remaining bits hold the site offset. Word order is still pair order.
+#[derive(Debug)]
+struct PackedSites {
+    base: u64,
+    starts: Box<[u32]>,
+    rows: Box<[u32]>,
+}
+
+const SITE_MASK: u32 = (1 << 24) - 1;
+
+impl PackedSites {
+    /// Window index, row bounds and the first possible word for a target.
+    fn window(&self, target: u64) -> Option<(usize, Range<usize>, u32)> {
+        let offset = u32::try_from(target.checked_sub(self.base)?).ok()?;
+        let window = (offset >> 8) as usize;
+        let end = *self.starts.get(window + 1)? as usize;
+        Some((window, self.starts[window] as usize..end, offset << 24))
+    }
+
+    /// At most 16 target bits index windows. A slice can start anywhere,
+    /// even across a long run of empty windows with identical starts.
+    fn window_of(&self, row: usize) -> usize {
+        self.starts.partition_point(|&start| start as usize <= row) - 1
     }
 }
 
 /// Some rows of [`Sites`].
 #[derive(Clone, Copy)]
 enum Rows<'a> {
-    Narrow(u64, &'a [(u32, u32)]),
+    /// Table, current window, first row and exclusive end.
+    Packed(&'a PackedSites, usize, usize, usize),
+    Narrow(u64, &'a [[u32; 2]]),
     Wide(&'a [(u64, u64)]),
 }
 
 impl<'a> Rows<'a> {
     fn len(self) -> usize {
         match self {
+            Self::Packed(_, _, from, end) => end - from,
             Self::Narrow(_, rows) => rows.len(),
             Self::Wide(rows) => rows.len(),
         }
@@ -883,8 +1165,9 @@ impl<'a> Rows<'a> {
     /// `f` of the `(target, address)` of each row, in order.
     fn each(self, mut f: impl FnMut(u64, u64)) {
         match self {
+            Self::Packed(..) => self.iter().for_each(|(target, address)| f(target, address)),
             Self::Narrow(base, rows) => {
-                for &(target, address) in rows {
+                for &[target, address] in rows {
                     f(base + u64::from(target), base + u64::from(address));
                 }
             }
@@ -895,21 +1178,34 @@ impl<'a> Rows<'a> {
     }
 
     /// `(target, address)` of each row, in order.
-    fn iter(self) -> impl Iterator<Item = (u64, u64)> + 'a {
-        let (narrow, wide) = match self {
-            Self::Narrow(base, rows) => (Some((base, rows)), None),
-            Self::Wide(rows) => (None, Some(rows)),
-        };
-        narrow
-            .into_iter()
-            .flat_map(|(base, rows)| {
-                rows.iter().map(move |&(target, address)| {
-                    (base + u64::from(target), base + u64::from(address))
-                })
-            })
-            .chain(wide.into_iter().flatten().copied())
+    fn iter(mut self) -> impl Iterator<Item = (u64, u64)> + 'a {
+        std::iter::from_fn(move || match &mut self {
+            Self::Packed(table, window, from, end) => {
+                if *from == *end {
+                    return None;
+                }
+                if *from == table.starts[*window + 1] as usize {
+                    *window += 1;
+                    if *from == table.starts[*window + 1] as usize {
+                        *window = table.window_of(*from);
+                    }
+                }
+                let row = table.rows[*from];
+                *from += 1;
+                let target = (*window as u64) << 8 | u64::from(row >> 24);
+                Some((table.base + target, table.base + u64::from(row & SITE_MASK)))
+            }
+            Self::Narrow(base, rows) => {
+                let &[target, address] = rows.split_off_first()?;
+                Some((*base + u64::from(target), *base + u64::from(address)))
+            }
+            Self::Wide(rows) => rows.split_off_first().copied(),
+        })
     }
 }
+
+#[cfg(test)]
+mod site_tests;
 
 /// What the direct calls and jumps of an image say of the order in which a
 /// sweep analyzes its candidates: a rank under which a function comes after
@@ -1231,6 +1527,12 @@ impl CallerIndex {
     /// or when a bound is reached or a read fails (no answer is then
     /// better than one that missed a caller).
     pub fn build(image: &Image) -> Option<Self> {
+        Self::build_within(image, MAX_RELOCATIONS)
+    }
+
+    /// [`CallerIndex::build`], reading at most `relocations` relative
+    /// relocations of an ELF image.
+    pub(crate) fn build_within(image: &Image, relocations: usize) -> Option<Self> {
         if image.info.architecture == "arm" && image.info.format == "elf" {
             return Some(Self {
                 arm32: Some(arm32_handlers(image)?),
@@ -1249,10 +1551,10 @@ impl CallerIndex {
             && let Some(built) = Self::build_paged(image, pe.as_ref(), reader)
         {
             let (index, taken) = built?;
-            return Self::finish_build(image, pe.as_ref(), index, taken);
+            return Self::finish_build(image, pe.as_ref(), index, taken, relocations);
         }
         let (index, taken) = Self::build_held(image, pe.as_ref())?;
-        Self::finish_build(image, pe.as_ref(), index, taken)
+        Self::finish_build(image, pe.as_ref(), index, taken, relocations)
     }
 
     /// The lowest mapped address of `image`.
@@ -1439,7 +1741,9 @@ impl CallerIndex {
         pe: Option<&PeLayout>,
         mut index: Self,
         mut taken: Vec<u64>,
+        relocations: usize,
     ) -> Option<Self> {
+        index.no_go = image.holds_no_go();
         index.taken.append(&mut taken);
         drop(taken);
         if let Some(entry) = image.info.entry {
@@ -1454,13 +1758,15 @@ impl CallerIndex {
                 .taken
                 .extend(rows.into_iter().map(|(address, _)| address));
         } else {
-            let (relocations, more) = image.elf_relative_relocations(MAX_RELOCATIONS).ok()?;
-            if more {
+            let relocations = image.elf_relative_relocations(relocations).ok()?;
+            // A relocation that was not read may hold the address of any
+            // function.
+            if relocations.incomplete.is_some() {
                 return None;
             }
             index
                 .taken
-                .extend(relocations.into_iter().map(|(_, addend)| addend));
+                .extend(relocations.rows.into_iter().map(|(_, addend)| addend));
         }
         index.taken.sort_unstable();
         index.taken.dedup();
@@ -1586,6 +1892,10 @@ impl CallerIndex {
                 vector: Some(arm32.handlers[at].1),
                 handed_on: Vec::new(),
                 reached_calls: ReachedCalls::default(),
+                entered_above: false,
+                entered_from: None,
+                past_switch: false,
+                jumps_in_own_row: false,
             });
         }
         if self.taken.binary_search(&entry).is_ok() {
@@ -1601,10 +1911,12 @@ impl CallerIndex {
         }
         let mut calls = Vec::with_capacity(sites.len());
         let mut float_handed_on = false;
+        let mut past_switch = false;
         let mut reached_calls = ReachedCalls::default();
         for (_, next) in sites.iter() {
             let outcome = self.after_call_with(next, floats)?;
             float_handed_on |= outcome.float_handed_on;
+            past_switch |= outcome.past_switch;
             reached_calls.add(&outcome);
             calls.push(next - 5);
         }
@@ -1615,11 +1927,15 @@ impl CallerIndex {
         jumps.dedup();
         Some(UnreadResult {
             calls,
+            jumps_in_own_row: self.in_own_row(entry, &jumps),
             jumps,
             float_handed_on,
             vector: None,
             handed_on: Vec::new(),
             reached_calls: reached_calls.finish(),
+            entered_above: false,
+            entered_from: None,
+            past_switch,
         })
     }
 
@@ -1629,7 +1945,11 @@ impl CallerIndex {
     /// `MAX_HANDED_ON_DEPTH` callers up and never through a caller already
     /// asked about. The caller is the function the unwind table says the
     /// call site and each such return lie in; without the table, or with a
-    /// return outside that function, the result counts as read.
+    /// return outside that function, the result counts as read. So it does
+    /// (from semantic profile bit 60, `UnreadResult::entered_above`) where a
+    /// jump from outside a caller leads to it: `h` that ends in `jmp caller`
+    /// returns the result to the callers of `h`. These are asked as well
+    /// (`UnreadResult::entered_from`).
     pub fn unread_result_handed_on(&self, entry: u64) -> Option<UnreadResult> {
         let mut asking = Vec::new();
         self.unread_handed_on(entry, &mut asking, true)
@@ -1641,6 +1961,67 @@ impl CallerIndex {
     pub fn unread_result_handed_on_without_float_calls(&self, entry: u64) -> Option<UnreadResult> {
         let mut asking = Vec::new();
         self.unread_handed_on(entry, &mut asking, false)
+    }
+
+    /// The functions a direct jump of the image's bytes leads to `entry`
+    /// from, other than the one the unwind table gives there: `None` for bytes
+    /// that lie in no row of the table.
+    fn jumping_to(&self, entry: u64) -> Vec<Option<u64>> {
+        self.jumps
+            .targeting(entry)
+            .iter()
+            .map(|(_, jump)| self.function_of(jump))
+            .filter(|from| *from != Some(entry))
+            .collect()
+    }
+
+    /// Whether nobody reads what the functions that jump to `caller` return,
+    /// nor what those return that jump to one of them. `caller` hands on the
+    /// result asked about, so what they return is that result.
+    fn unread_by_jumps(
+        &self,
+        caller: u64,
+        asking: &mut Vec<u64>,
+        floats: bool,
+        entered: &mut EnteredFrom,
+    ) -> bool {
+        asking.push(caller);
+        let unread = self.jumping_to(caller).into_iter().all(|from| {
+            let Some(from) = from else { return false };
+            if entered.functions.contains(&from) {
+                return true;
+            }
+            if entered.functions.len() >= MAX_JUMPS {
+                return false;
+            }
+            entered.functions.push(from);
+            let Some(answer) = self.unread_handed_on(from, asking, floats) else {
+                return false;
+            };
+            entered.add(&answer);
+            match (&answer.entered_from, answer.entered_above) {
+                (Some(above), _) => entered.merge(above),
+                (None, true) => return false,
+                (None, false) => {}
+            }
+            self.unread_by_jumps(from, asking, floats, entered)
+        });
+        asking.pop();
+        unread
+    }
+
+    /// Whether a direct jump of the image's bytes leads to `entry` from
+    /// outside the function the unwind table gives there.
+    fn entered_by_a_jump(&self, entry: u64) -> bool {
+        !self.jumping_to(entry).is_empty()
+    }
+
+    /// [`UnreadResult::jumps_in_own_row`].
+    fn in_own_row(&self, entry: u64, jumps: &[u64]) -> bool {
+        !jumps.is_empty()
+            && jumps
+                .iter()
+                .all(|&jump| self.function_of(jump) == Some(entry))
     }
 
     fn unread_handed_on(
@@ -1665,6 +2046,10 @@ impl CallerIndex {
         }
         let mut calls = Vec::with_capacity(sites.len());
         let mut handed_on = Vec::new();
+        let mut entered_above = false;
+        // `None` from the first of those functions that has no answer on.
+        let mut entered_from = Some(EnteredFrom::default());
+        let mut past_switch = false;
         let mut float_handed_on = false;
         let mut reached_calls = ReachedCalls::default();
         for (_, next) in sites.iter() {
@@ -1675,6 +2060,7 @@ impl CallerIndex {
             let outcome =
                 self.walk_handing_on(next, floats, &mut factory, &mut callees, &mut returns)?;
             float_handed_on |= outcome.float_handed_on;
+            past_switch |= outcome.past_switch;
             reached_calls.add(&outcome);
             if !returns.is_empty() {
                 let caller = self.function_of(call)?;
@@ -1689,6 +2075,23 @@ impl CallerIndex {
                 asking.pop();
                 let above = above?;
                 float_handed_on |= above.float_handed_on;
+                past_switch |= above.past_switch;
+                if above.entered_above {
+                    entered_above = true;
+                    entered_from = entered_from.zip(above.entered_from).map(|(mut all, more)| {
+                        all.merge(&more);
+                        all
+                    });
+                }
+                if self.entered_by_a_jump(caller) {
+                    entered_above = true;
+                    asking.push(entry);
+                    entered_from = entered_from.and_then(|mut all| {
+                        self.unread_by_jumps(caller, asking, floats, &mut all)
+                            .then_some(all)
+                    });
+                    asking.pop();
+                }
                 // What the caller returns reaches what its own callers
                 // call next.
                 reached_calls.merge(&above.reached_calls);
@@ -1705,11 +2108,17 @@ impl CallerIndex {
         jumps.dedup();
         Some(UnreadResult {
             calls,
+            jumps_in_own_row: self.in_own_row(entry, &jumps),
             jumps,
             float_handed_on,
             handed_on,
             vector: None,
             reached_calls: reached_calls.finish(),
+            entered_above,
+            entered_from: entered_from
+                .filter(|_| entered_above)
+                .and_then(EnteredFrom::finish),
+            past_switch,
         })
     }
 
@@ -1768,31 +2177,41 @@ impl CallerIndex {
 
     fn second_result_reaching(&self, entry: u64, reached: &mut Reached) -> Option<SecondResult> {
         let sites = self.calls.targeting(entry);
+        // Other callers than the direct calls of the image.
+        let entered = self.taken.binary_search(&entry).is_ok() || self.entered_by_a_jump(entry);
         if sites.is_empty() || sites.len() > MAX_CALL_SITES {
-            return None;
+            return (entered || !sites.is_empty()).then(|| SecondResult::Forwarded {
+                callers: Vec::new(),
+                unsettled: true,
+            });
         }
         let mut factory = InstructionInfoFactory::new();
         let mut callees = HashMap::new();
-        let mut overwritten = true;
-        let mut forwarded = Vec::new();
+        let mut forwarded = Forwarding::default();
         for (_, next) in sites.iter() {
             match self.rdx_after_call(next, &mut factory, &mut callees, &mut forwarded, reached) {
                 RdxUse::Read => return Some(SecondResult::Read { call: next - 5 }),
-                RdxUse::Overwritten => {}
-                RdxUse::Unknown => overwritten = false,
+                RdxUse::Overwritten | RdxUse::Unknown => {}
             }
         }
-        if !forwarded.is_empty() {
-            forwarded.sort_unstable();
-            forwarded.dedup();
-            return Some(SecondResult::Forwarded { callers: forwarded });
-        }
-        if !overwritten || self.taken.binary_search(&entry).is_ok() {
-            return None;
-        }
+        let Forwarding {
+            mut callers,
+            lost,
+            stray,
+        } = forwarded;
         let jumps = self.jumps.targeting(entry);
-        if jumps.len() > MAX_JUMPS {
-            return None;
+        if lost
+            || stray
+            || !callers.is_empty()
+            || self.taken.binary_search(&entry).is_ok()
+            || jumps.len() > MAX_JUMPS
+        {
+            callers.sort_unstable();
+            callers.dedup();
+            return Some(SecondResult::Forwarded {
+                callers,
+                unsettled: lost || stray || entered || jumps.len() > MAX_JUMPS,
+            });
         }
         let mut calls: Vec<u64> = sites.iter().map(|(_, next)| next - 5).collect();
         calls.sort_unstable();
@@ -1817,11 +2236,14 @@ impl CallerIndex {
         next: u64,
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, bool>,
-        forwarded: &mut Vec<u64>,
+        forwarded: &mut Forwarding,
         reached: &mut Reached,
     ) -> RdxUse {
+        // Some path cannot be followed; some path returns with RDX as the
+        // function left it.
         let mut unknown = false;
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut returned = false;
+        let mut seen: InputSet<u64> = InputSet::default();
         let mut work = vec![next];
         let mut steps = 0usize;
         // Until the first transfer of control after the call, every path
@@ -1834,6 +2256,7 @@ impl CallerIndex {
                 }
                 steps += 1;
                 if steps > MAX_SECOND_STEPS {
+                    forwarded.lost = true;
                     return RdxUse::Unknown;
                 }
                 let Some(instruction) = self.decode_at(address) else {
@@ -1899,13 +2322,15 @@ impl CallerIndex {
                         // A caller may replace RAX but return RDX. Use the
                         // same ownership evidence as the RAX walk, once
                         // per site even when several returns are reached.
-                        if let Some(caller) = self.function_of(address)
-                            && self.function_of(next - 5) == Some(caller)
-                            && forwarded.last() != Some(&caller)
-                        {
-                            forwarded.push(caller);
+                        match self.function_of(address) {
+                            Some(caller) if self.function_of(next - 5) == Some(caller) => {
+                                if forwarded.callers.last() != Some(&caller) {
+                                    forwarded.callers.push(caller);
+                                }
+                            }
+                            _ => forwarded.stray = true,
                         }
-                        unknown = true;
+                        returned = true;
                         break;
                     }
                     FlowControl::IndirectBranch
@@ -1917,7 +2342,8 @@ impl CallerIndex {
                 }
             }
         }
-        if unknown {
+        forwarded.lost |= unknown;
+        if unknown || returned {
             RdxUse::Unknown
         } else {
             RdxUse::Overwritten
@@ -2008,7 +2434,7 @@ impl CallerIndex {
         factory: &mut InstructionInfoFactory,
         known: &mut HashMap<u64, Option<bool>>,
     ) -> Option<bool> {
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut seen: InputSet<u64> = InputSet::default();
         let mut work = vec![start];
         let mut steps = 0usize;
         let mut keeps = HashMap::new();
@@ -2091,7 +2517,7 @@ impl CallerIndex {
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, bool>,
     ) -> bool {
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut seen: InputSet<u64> = InputSet::default();
         let mut work = vec![start];
         let mut steps = 0usize;
         while let Some(mut address) = work.pop() {
@@ -2255,7 +2681,7 @@ impl CallerIndex {
         depth: usize,
         factory: &mut InstructionInfoFactory,
     ) -> Reader {
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
+        let mut seen: InputSet<(u64, u8)> = InputSet::default();
         let mut work = vec![(start, live)];
         let mut steps = 0usize;
         // Some path could not be followed. The others are still walked: a
@@ -2319,7 +2745,8 @@ impl CallerIndex {
                     }
                     saving = saves_vector(&instruction);
                 }
-                live = match step(factory, &instruction, live) {
+                // The registers asked about here are no operands of `or`.
+                live = match step(factory, &instruction, live, &mut false) {
                     Some(live) => live,
                     // `syscall` and `int` count as a use of RAX, not as a
                     // read of these registers.
@@ -2417,8 +2844,7 @@ impl CallerIndex {
     /// The instruction at `address`, when its bytes decode.
     fn decode_at(&self, address: u64) -> Option<Instruction> {
         let (bytes, length) = self.code.window(address)?;
-        let mut decoder = Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
-        let instruction = decoder.decode();
+        let instruction = crate::analysis::decode_x86(64, &bytes[..length], address);
         (instruction.code() != iced_x86::Code::INVALID).then_some(instruction)
     }
 
@@ -2454,7 +2880,7 @@ impl CallerIndex {
         next: u64,
         floats: bool,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut HashMap<u64, Option<Kept>>,
         returns: &mut Vec<u64>,
     ) -> Option<Outcome> {
         self.walk(
@@ -2492,11 +2918,11 @@ impl CallerIndex {
         floats: bool,
         depth: usize,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut HashMap<u64, Option<Kept>>,
         mut handing_on: Option<&mut Vec<u64>>,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
+        let mut seen: InputSet<(u64, u8)> = InputSet::default();
         let mut work: Vec<(u64, u8)> = vec![(start, live)];
         let mut steps = 0usize;
         while let Some((mut address, mut live)) = work.pop() {
@@ -2516,13 +2942,11 @@ impl CallerIndex {
                     };
                 }
                 let (bytes, length) = self.code.window(address)?;
-                let mut decoder =
-                    Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
-                let instruction = decoder.decode();
+                let instruction = crate::analysis::decode_x86(64, &bytes[..length], address);
                 if instruction.code() == iced_x86::Code::INVALID {
                     return None;
                 }
-                live = step(factory, &instruction, live)?;
+                live = step(factory, &instruction, live, &mut outcome.named_only)?;
                 if floats && mode == Mode::Caller && live & (XMM0 | XMM1) != 0 {
                     live = al_after(&instruction, live);
                 }
@@ -2580,12 +3004,17 @@ impl CallerIndex {
                                                     callees,
                                                     None,
                                                 )
-                                                .map(|inner| inner.keeps);
+                                                .map(|inner| Kept {
+                                                    keeps: inner.keeps,
+                                                    named_only: inner.named_only,
+                                                });
                                             callees.insert(target, found);
                                             found
                                         }
                                     };
-                                    found?
+                                    let found = found?;
+                                    outcome.named_only |= found.named_only;
+                                    found.keeps
                                 }
                                 // Too deep to follow: it may keep RAX.
                                 Some(_) => true,
@@ -2622,6 +3051,14 @@ impl CallerIndex {
                         }
                         break;
                     }
+                    // Whatever runs next, RAX holds the caller's own value.
+                    // The other registers may still be read there.
+                    FlowControl::IndirectBranch if live & RAX == 0 => {
+                        outcome.past_switch = true;
+                        outcome.float_handed_on |= live & (XMM0 | XMM1 | ST0) != 0;
+                        outcome.second_reaches_call |= live & RDX != 0;
+                        break;
+                    }
                     FlowControl::IndirectBranch
                     | FlowControl::Interrupt
                     | FlowControl::XbeginXabortXend => return None,
@@ -2647,6 +3084,19 @@ enum Mode {
     Callee,
 }
 
+/// What the walks after the calls of a function found of callers that hand
+/// RDX on.
+#[derive(Debug, Default)]
+struct Forwarding {
+    /// The callers that return with RDX as the function left it.
+    callers: Vec<u64>,
+    /// Some path could not be followed.
+    lost: bool,
+    /// Some path returns from no function the unwind table names, or from
+    /// another than the call's.
+    stray: bool,
+}
+
 /// What a walk found, when it found no read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -2654,8 +3104,11 @@ pub struct Outcome {
     pub keeps: bool,
     /// A path of a caller returns, with RAX overwritten, while XMM0 or ST0
     /// may still hold what the function left there: a caller returning a
-    /// floating-point value would hand the function's on.
+    /// floating-point value would hand the function's on. Also a path that
+    /// ends at an indirect jump so (`past_switch`).
     pub float_handed_on: bool,
+    /// A path of a caller ends at an indirect jump, with RAX overwritten.
+    pub past_switch: bool,
     /// A path of a caller reaches a call while XMM0 or XMM1 may still hold
     /// what the function left there, and the callee may take it as an
     /// argument (`CallerIndex::float_taker`).
@@ -2668,6 +3121,18 @@ pub struct Outcome {
     /// A path of a caller reaches a call while RDX may still hold what the
     /// function left there.
     pub second_reaches_call: bool,
+    /// A path overwrites a result register with an instruction that names
+    /// it and does not depend on it ([`ReachedCalls::named_only`]).
+    pub named_only: bool,
+}
+
+/// What a walk of a callee's body says to the walk that reached its call.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    /// [`Outcome::keeps`]
+    keeps: bool,
+    /// [`Outcome::named_only`]
+    named_only: bool,
 }
 
 /// The imports one walk reaches with a result register untouched.
@@ -2723,6 +3188,11 @@ enum Reader {
 
 /// Answers kept in `CallerIndex::readers`.
 const MAX_KNOWN_READERS: usize = 4096;
+
+/// Answers about floating-point registers kept in each of
+/// `CallerIndex::takers`, `uses` and `left`: every function asks about the
+/// code behind each of its calls, and again for those above it.
+const MAX_KNOWN_USES: usize = 1 << 17;
 
 /// Bytes one instruction the code scan reads spans at most (`movabs`).
 const SCAN_SPAN: usize = 10;
@@ -2893,6 +3363,8 @@ impl CodeScan {
             }
         }
         drop(tail_jumps);
+        calls.pack();
+        jumps.pack();
         CallerIndex {
             code,
             calls,
@@ -2900,8 +3372,12 @@ impl CodeScan {
             tail_jumps: bits,
             taken,
             readers: Mutex::default(),
+            takers: Mutex::default(),
+            uses: Mutex::default(),
+            left: Mutex::default(),
             arm32: None,
             functions: Vec::new(),
+            no_go: false,
         }
     }
 }
@@ -3047,6 +3523,11 @@ const XMM0: u8 = 4;
 const XMM1: u8 = 8;
 const ST0: u8 = 16;
 const LIVE_ALL: u8 = RAX | RDX | XMM0 | XMM1 | ST0;
+/// `fnstsw ax` overwrites RAX: the x87 status word stands in its low half
+/// from then on, and what is above it is no value. Set at the start of a walk
+/// that wants it so (`float_results`); others take the later test of AH for a
+/// read of RAX.
+const STATUS_WORD: u8 = 32;
 /// Beside the live registers of a caller's walk: AL is zero, on the path
 /// the walk took.
 const AL_ZERO: u8 = 128;
@@ -3216,36 +3697,8 @@ fn rdx_access(factory: &mut InstructionInfoFactory, instruction: &Instruction) -
             _ => RdxAccess::None,
         };
     }
-    if matches!(mnemonic, Mnemonic::Or | Mnemonic::And)
-        && instruction.op_count() == 2
-        && instruction.op0_kind() == OpKind::Register
-        && instruction.op0_register().full_register() == Register::RDX
-        && matches!(
-            instruction.op1_kind(),
-            OpKind::Immediate8
-                | OpKind::Immediate16
-                | OpKind::Immediate32
-                | OpKind::Immediate64
-                | OpKind::Immediate8to16
-                | OpKind::Immediate8to32
-                | OpKind::Immediate8to64
-                | OpKind::Immediate32to64
-        )
-    {
-        let register = instruction.op0_register();
-        let ones = match register {
-            Register::RDX => u64::MAX,
-            Register::EDX => u64::from(u32::MAX),
-            _ => 0,
-        };
-        let immediate = instruction.immediate(1) & if ones == 0 { 0 } else { ones };
-        let constant = match mnemonic {
-            Mnemonic::Or => ones != 0 && immediate == ones,
-            _ => ones != 0 && immediate == 0,
-        };
-        if constant {
-            return RdxAccess::Write;
-        }
+    if masks_to_a_constant(instruction) && overwritten_bit(instruction.op0_register()) == RDX {
+        return RdxAccess::Write;
     }
     let info = factory.info(instruction);
     let (mut read, mut maybe, mut written, mut part) = (false, false, false, false);
@@ -3279,9 +3732,46 @@ fn rdx_access(factory: &mut InstructionInfoFactory, instruction: &Instruction) -
     }
 }
 
+/// Whether the instruction is `or r, -1` or `and r, 0` with a register of 32
+/// or 64 bits: it sets the whole register to a number.
+fn masks_to_a_constant(instruction: &Instruction) -> bool {
+    let mnemonic = instruction.mnemonic();
+    if !matches!(mnemonic, Mnemonic::Or | Mnemonic::And)
+        || instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Register
+        || !matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64
+        )
+    {
+        return false;
+    }
+    let register = instruction.op0_register();
+    let ones = match (register.is_gpr(), register.size()) {
+        (true, 8) => u64::MAX,
+        (true, 4) => u64::from(u32::MAX),
+        _ => return false,
+    };
+    let immediate = instruction.immediate(1) & ones;
+    immediate == if mnemonic == Mnemonic::Or { ones } else { 0 }
+}
+
 /// The result registers still live after one instruction; `None` when it
-/// reads one of them, or may.
-fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u8) -> Option<u8> {
+/// reads one of them, or may. `named_only` is set where it overwrites one it
+/// names and does not depend on (`or eax, -1`, `sbb eax, eax`).
+fn step(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    live: u8,
+    named_only: &mut bool,
+) -> Option<u8> {
     let mnemonic = instruction.mnemonic();
     // A `nop` with a memory operand accesses nothing.
     if matches!(mnemonic, Mnemonic::Nop) {
@@ -3294,6 +3784,24 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
         Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
     ) {
         return None;
+    }
+    // `sbb r, r` depends on the carry flag alone.
+    let borrow = mnemonic == Mnemonic::Sbb
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op0_register() == instruction.op1_register();
+    if borrow || masks_to_a_constant(instruction) {
+        let bit = overwritten_bit(instruction.op0_register());
+        if live & bit != 0 {
+            *named_only = true;
+            return Some(live & !bit & !if bit == RAX { AL_KNOWN } else { 0 });
+        }
+    }
+    if mnemonic == Mnemonic::Fnstsw
+        && live & STATUS_WORD != 0
+        && instruction.op0_register() == Register::AX
+    {
+        return Some(live & !RAX);
     }
     let info = factory.info(instruction);
     let mut after = live;
@@ -3341,6 +3849,11 @@ pub(crate) fn forget_unread_result(
     view: UnreadView,
     float_kept: Option<&[super::xmm_results::Hidden]>,
 ) -> Option<UnreadResult> {
+    // What it returns is known to be the floating-point result of the
+    // functions it ends in, which no reader of RAX says anything about.
+    if function.float_tail.is_some() {
+        return None;
+    }
     let mut shows = false;
     let mut shows_pair = false;
     for block in &function.blocks {
@@ -3374,6 +3887,7 @@ pub(crate) fn forget_unread_result(
     let answer = |view: UnreadView| {
         if handed_on {
             unread_result_handed_on_for(callees, function.entry, view)
+                .map(UnreadResult::with_entered)
                 .or_else(|| unread_result_for(callees, function.entry, view))
         } else {
             unread_result_for(callees, function.entry, view)
@@ -3384,8 +3898,8 @@ pub(crate) fn forget_unread_result(
     // caller that exports itself hands the result on to, has callers the
     // image does not show.
     if call_boundaries
-        && (called_outside(callees, function.entry, &unread.handed_on)
-            || (shows_pair && rdx_forwarded_outside(callees, function.entry)))
+        && (called_outside(callees, function.entry, &unread.above(), view)
+            || (shows_pair && rdx_forwarded_outside(callees, function.entry, view)))
     {
         return None;
     }
@@ -3447,9 +3961,26 @@ pub(crate) fn forget_unread_result(
     if unread.reached_calls.visible(view).second && shows_pair {
         return None;
     }
+    // A jump from outside leads to a caller above, and nobody could tell what
+    // the callers of the function it is in do.
+    if unread.entered_above {
+        return None;
+    }
     // A jump to the entry must be the function's own.
-    let own: HashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
-    if !unread.jumps.iter().all(|jump| own.contains(jump)) {
+    // Beside a second half the pair-results layer decides on the jumps as
+    // the bytes read, so nothing more is claimed here.
+    let jumps = UnreadView {
+        entries: view.entries && !shows_pair,
+        ..view
+    };
+    if foreign_jump(ir, function, &unread, jumps).is_some() {
+        return None;
+    }
+    // From semantic profile bit 60: an instruction that makes a value for a
+    // return and for nothing else says that the function has a result. The
+    // callers of this image drop it; the text shows what the code computes.
+    // (A handler's return restores R0 whatever the body wrote.)
+    if view.body && unread.vector.is_none() && written::makes_a_result(ir) {
         return None;
     }
     for block in &mut function.blocks {
@@ -3461,15 +3992,80 @@ pub(crate) fn forget_unread_result(
     Some(UnreadResult::clone(&unread))
 }
 
+/// The first of the jumps to the entry that is not the function's own: a
+/// jump to the entry from anywhere else returns to callers the call sites do
+/// not show. From semantic profile bit 60 bytes that only look like a jump
+/// ([`inside_own_instruction`]) are none.
+pub(crate) fn foreign_jump(
+    ir: &FunctionIr,
+    function: &Function,
+    unread: &UnreadResult,
+    view: UnreadView,
+) -> Option<u64> {
+    let own: HashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
+    let mut foreign = unread.jumps.iter().filter(|jump| !own.contains(jump));
+    if view.entries && unread.jumps_in_own_row && followed_to_the_end(ir, function) {
+        foreign
+            .find(|&&jump| !inside_own_instruction(function, jump))
+            .copied()
+    } else {
+        foreign.next().copied()
+    }
+}
+
+/// Whether the graph holds every instruction a path from the entry reaches:
+/// no exit is unrecovered and every instruction was decoded.
+fn followed_to_the_end(ir: &FunctionIr, function: &Function) -> bool {
+    function.fragment_exits.is_empty()
+        && ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .all(|instruction| !instruction.bytes.is_empty())
+        && function.blocks.iter().all(|block| match &block.term {
+            Terminator::Unrecovered { .. } => false,
+            Terminator::IndirectJump { targets, .. } => !targets.is_empty(),
+            _ => true,
+        })
+}
+
+/// Whether the byte at `address` lies in an instruction of the function but
+/// starts none: control that enters the function reaches that instruction by
+/// its first byte, so a jump read at `address` is a chance pattern in the
+/// instruction's own bytes.
+fn inside_own_instruction(function: &Function, address: u64) -> bool {
+    function
+        .insns
+        .iter()
+        .any(|insn| insn.address < address && address - insn.address < u64::from(insn.size))
+}
+
 /// The call-boundaries layer (`stack_arguments`): whether a table the
 /// loader reads exports the function at `entry`, or one of the functions
 /// that hand its result on to their own callers (`handed_on`), to other
 /// modules. Their callers outside the image may read the result, so the
 /// call sites the image shows are not evidence that it is unread.
-pub(crate) fn called_outside(callees: &dyn CalleeSource, entry: u64, handed_on: &[u64]) -> bool {
+pub(crate) fn called_outside(
+    callees: &dyn CalleeSource,
+    entry: u64,
+    handed_on: &[u64],
+    view: UnreadView,
+) -> bool {
+    // A profile before bit 60 asks the plain question, as it always did.
+    let view = if view.entries {
+        view.without_float_calls()
+    } else {
+        UnreadView::default()
+    };
     let mut remaining = MAX_EXPORT_CHECKS;
     callees.exported_entry(entry)
-        || exported_above(callees, handed_on, RAX, MAX_HANDED_ON_DEPTH, &mut remaining)
+        || exported_above(
+            callees,
+            handed_on,
+            view,
+            MAX_HANDED_ON_DEPTH,
+            &mut remaining,
+        )
 }
 
 const RDX_FORWARDING: SecondResultView = SecondResultView {
@@ -3478,17 +4074,59 @@ const RDX_FORWARDING: SecondResultView = SecondResultView {
     extensions: false,
     call_reads: false,
     rdx_calls: false,
+    entries: false,
 };
 
 /// The ordinary unread-result walk follows RAX. A caller can replace
 /// just that half and still hand RDX on to an export or another reader.
-pub(crate) fn rdx_forwarded_outside(callees: &dyn CalleeSource, entry: u64) -> bool {
+/// From semantic profile bit 60 (`view.entries`) also to callers that were
+/// not all looked at, at any level.
+pub(crate) fn rdx_forwarded_outside(
+    callees: &dyn CalleeSource,
+    entry: u64,
+    view: UnreadView,
+) -> bool {
     let mut remaining = MAX_EXPORT_CHECKS;
+    let view = SecondResultView {
+        entries: view.entries,
+        ..RDX_FORWARDING
+    };
     matches!(
-        callees.second_result(entry, RDX_FORWARDING).as_deref(),
-        Some(SecondResult::Forwarded { callers })
-            if exported_above(callees, callers, RDX, MAX_HANDED_ON_DEPTH, &mut remaining)
+        callees.second_result(entry, view).as_deref(),
+        Some(SecondResult::Forwarded { callers, unsettled })
+            if *unsettled || rdx_above(callees, callers, view, MAX_HANDED_ON_DEPTH, &mut remaining)
     )
+}
+
+/// Whether some of `callers`, which return with RDX as they got it, hand it
+/// on to an export or a reader. With `view.entries`, so may one whose own
+/// callers are not all known.
+fn rdx_above(
+    callees: &dyn CalleeSource,
+    callers: &[u64],
+    view: SecondResultView,
+    depth: usize,
+    remaining: &mut usize,
+) -> bool {
+    callers.iter().any(|&caller| {
+        if depth == 0 || *remaining == 0 || callees.exported_entry(caller) {
+            return true;
+        }
+        *remaining -= 1;
+        match callees.second_result(caller, view).as_deref() {
+            // A local read takes priority over any other callers
+            // forwarding RDX and itself rules out ignoring the value.
+            Some(SecondResult::Read { .. }) => true,
+            Some(SecondResult::Forwarded { callers, unsettled }) => {
+                *unsettled || rdx_above(callees, callers, view, depth - 1, remaining)
+            }
+            // Every call overwrites it. Whose the jumps to the caller are
+            // the answer does not say.
+            Some(SecondResult::Unread { jumps, .. }) => view.entries && !jumps.is_empty(),
+            // No call, jump or address of the image leads to the caller.
+            _ => false,
+        }
+    })
 }
 
 /// Bound the total fan-out as well as the length of a forwarding chain.
@@ -3500,7 +4138,7 @@ const MAX_EXPORT_CHECKS: usize = MAX_CALL_SITES * MAX_HANDED_ON_DEPTH;
 fn exported_above(
     callees: &dyn CalleeSource,
     callers: &[u64],
-    register: u8,
+    view: UnreadView,
     depth: usize,
     remaining: &mut usize,
 ) -> bool {
@@ -3509,21 +4147,9 @@ fn exported_above(
             return true;
         }
         *remaining -= 1;
-        let mut above =
-            |next: &[u64]| exported_above(callees, next, register, depth - 1, remaining);
-        if register == RDX {
-            match callees.second_result(caller, RDX_FORWARDING).as_deref() {
-                // A local read takes priority over any other callers
-                // forwarding RDX and itself rules out ignoring the value.
-                Some(SecondResult::Read { .. }) => true,
-                Some(SecondResult::Forwarded { callers }) => above(callers),
-                _ => false,
-            }
-        } else {
-            callees
-                .unread_result_handed_on(caller)
-                .is_none_or(|answer| above(&answer.handed_on))
-        }
+        unread_result_handed_on_for(callees, caller, view).is_none_or(|answer| {
+            exported_above(callees, &answer.handed_on, view, depth - 1, remaining)
+        })
     })
 }
 
@@ -3691,8 +4317,7 @@ fn cleared_before_returns(ir: &FunctionIr) -> ClearingRuns {
         .flat_map(|block| &block.instructions)
         .filter_map(|insn| {
             let bytes = crate::ir::decode_hex(insn.bytes.as_str())?;
-            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
-            let instruction = decoder.decode();
+            let instruction = crate::analysis::decode_x86(64, &bytes, insn.address);
             (instruction.code() != iced_x86::Code::INVALID).then_some((insn.address, instruction))
         })
         .collect();
@@ -3779,8 +4404,11 @@ struct ClearingRuns {
 }
 
 fn loads_block(address: u64, bytes: &[u8]) -> bool {
-    let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
-    let instruction = decoder.decode();
+    is_block_load(&Decoder::with_ip(64, bytes, address, DecoderOptions::NONE).decode())
+}
+
+/// A whole-register move from memory: sixteen bytes or more.
+fn is_block_load(instruction: &Instruction) -> bool {
     matches!(
         instruction.mnemonic(),
         Mnemonic::Movups
@@ -3823,8 +4451,7 @@ pub(crate) fn writes_float_result(ir: &FunctionIr) -> bool {
 /// YMM0, ZMM0) or an x87 register, or push or pop the x87 stack; bytes
 /// that do not decode count.
 pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
-    let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
-    let instruction = decoder.decode();
+    let instruction = crate::analysis::decode_x86(64, bytes, address);
     if instruction.code() == iced_x86::Code::INVALID {
         return true;
     }

@@ -37,6 +37,7 @@ pub mod flow;
 mod health;
 mod hex;
 pub mod interop;
+pub mod refine;
 pub(crate) mod sync;
 pub mod types;
 pub mod xrefs;
@@ -153,6 +154,20 @@ pub enum Event {
     DecompilePagingFailed {
         selection: u64,
         message: String,
+    },
+    /// A step of following a first-pass answer (`refinement`) to the
+    /// better one, for the function decompiled at `address`.
+    Refinement {
+        selection: u64,
+        address: u64,
+        update: refine::RefineUpdate,
+    },
+    /// Which functions the engine says a filter text names, as the file
+    /// spells it or as pseudocode prints it.
+    NameLookup {
+        generation: u64,
+        query: String,
+        result: Result<refine::NameAnswer, String>,
     },
     /// The open function read again after an annotation changed: same
     /// rows, current names.
@@ -792,16 +807,34 @@ impl Worker {
             if !current() {
                 return;
             }
-            let dec = Decompilation::parse(&reply);
+            #[cfg(feature = "qa")]
+            let reply = refine::qa_first_pass(&binary_id, address, false).unwrap_or(reply);
+            let mut dec = Decompilation::parse(&reply);
+            w.read_unknowns(&client, &mut dec, current);
+            if !current() {
+                return;
+            }
             let entry = dec.address.unwrap_or(address);
             let graph = dec.graph_artifact_id.clone();
             let mut next = dec.next_offset;
+            // A first-pass answer is shown at once and followed below.
+            let refinement = dec.refinement.clone().filter(|_| dec.status.has_answer());
             w.emit(Event::Decompiled {
                 selection,
                 address,
                 result: Box::new(dec),
                 elapsed: started.elapsed(),
             });
+            if refinement.as_ref().is_some_and(|r| r.retryable) {
+                w.emit(Event::Refinement {
+                    selection,
+                    address,
+                    update: refine::RefineUpdate::Retrying {
+                        attempt: 1,
+                        of: refine::MAX_REPEATS,
+                    },
+                });
+            }
             // Remaining pseudocode pages, if the text was cut.
             while let Some(offset) = next {
                 if !current() {
@@ -853,6 +886,9 @@ impl Worker {
                     w.load_pinned(&client, &binary_id, entry, &graph, size_hint, selection)
                 }
                 None => w.load_linear(&client, &binary_id, entry, size_hint, selection),
+            }
+            if let Some(refinement) = &refinement {
+                w.follow_refinement(&client, &request, address, selection, refinement);
             }
         });
         selection
@@ -1303,6 +1339,27 @@ impl Worker {
     ) -> Result<Value, String> {
         let client = self.client().ok_or("zword-mcp is not running")?;
         self.call_with_retry(&client, tool, arguments, None, current)
+    }
+
+    /// Read why a decompilation is partial: one diagnostics page of the
+    /// pinned answer, only when it counts unknowns. One call per opened
+    /// function, never per listed one.
+    pub(crate) fn read_unknowns(
+        &self,
+        client: &McpClient,
+        dec: &mut Decompilation,
+        current: impl Fn() -> bool,
+    ) {
+        if let Some(arguments) = dec.unknowns_request() {
+            let reply = self.call_with_retry(
+                client,
+                "read_decompilation_diagnostics",
+                arguments,
+                None,
+                current,
+            );
+            dec.set_unknowns(reply);
+        }
     }
 
     /// Call a tool, repeating it while the server answers `preparing` (index

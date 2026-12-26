@@ -154,17 +154,18 @@ impl Loader {
                 import: None,
             };
         }
-        if self.relr.binary_search(&slot).is_ok() {
-            return Loaded {
-                value: Some(raw),
-                relocation: Some(Relocation::ElfRelr),
-                import: None,
-            };
-        }
+        // A loader applies RELR first, so a symbol's value replaces it.
         if self.symbol.binary_search(&slot).is_ok() {
             return Loaded {
                 value: None,
                 relocation: Some(Relocation::ElfSymbol),
+                import: None,
+            };
+        }
+        if self.relr.binary_search(&slot).is_ok() {
+            return Loaded {
+                value: Some(raw),
+                relocation: Some(Relocation::ElfRelr),
                 import: None,
             };
         }
@@ -742,29 +743,66 @@ fn elf_loader(
         }
     };
     let mut tags: HashMap<u64, u64> = HashMap::new();
+    let mut packed = crate::elf_relr::Tags::default();
     for row in dynamic.chunks_exact(16) {
         let tag = u64::from_le_bytes(row[..8].try_into().expect("8 bytes"));
         if tag == 0 {
             break;
         }
-        tags.entry(tag)
-            .or_insert(u64::from_le_bytes(row[8..].try_into().expect("8 bytes")));
-    }
-    // DT_REL, DT_ANDROID_REL, DT_ANDROID_RELA, DT_ANDROID_RELR.
-    for (tag, name) in [
-        (17, "DT_REL"),
-        (0x6000_000f, "DT_ANDROID_REL"),
-        (0x6000_0011, "DT_ANDROID_RELA"),
-        (0x6fff_e000, "DT_ANDROID_RELR"),
-    ] {
-        if tags.contains_key(&tag) {
-            loader.notes.push(format!("{name} is not decoded"));
-            return loader;
-        }
+        let value = u64::from_le_bytes(row[8..].try_into().expect("8 bytes"));
+        packed.note(tag, value);
+        tags.entry(tag).or_insert(value);
     }
     let mut complete = true;
+    let (relr, incomplete) = crate::elf_relr::rows(image, &packed, MAX_RELR_SLOTS, stop);
+    // The values are the stored words, which every reader has at hand.
+    loader.relr = relr.into_iter().map(|(slot, _)| slot).collect();
+    if let Some(reason) = incomplete {
+        loader.notes.push(format!(
+            "the packed relative relocations are incomplete: {reason}"
+        ));
+        complete = false;
+    }
+    // DT_REL.
+    if tags.contains_key(&17) {
+        loader.notes.push("DT_REL is not decoded".into());
+        return loader;
+    }
+    // The rows are taken in the order a loader applies them: the last one
+    // that names a slot stands.
     let mut rows_left = MAX_RELA_ROWS;
     let mut symbol = Vec::new();
+    let incomplete = crate::elf_aps2::read(
+        image,
+        packed.older(),
+        &mut crate::elf_aps2::Reader {
+            emit: &mut |row| {
+                if rows_left == 0 {
+                    return false;
+                }
+                rows_left -= 1;
+                match row.info & 0xffff_ffff {
+                    0 => {}
+                    kind if kind == relative => {
+                        loader.relative.insert(row.offset, row.addend);
+                    }
+                    _ => {
+                        loader.relative.remove(&row.offset);
+                        symbol.push(row.offset);
+                    }
+                }
+                true
+            },
+            full: crate::elf_relr::LIMIT,
+            stop,
+        },
+    );
+    if let Some(reason) = incomplete {
+        loader.notes.push(format!(
+            "Android's packed relocations are incomplete: {reason}"
+        ));
+        complete = false;
+    }
     for (address, size, applies) in [
         (tags.get(&7), tags.get(&8), true),
         (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),
@@ -802,52 +840,29 @@ fn elf_loader(
                 kind if kind == relative => {
                     loader.relative.insert(slot, addend);
                 }
-                _ => symbol.push(slot),
-            }
-        }
-    }
-    // DT_RELR (36), DT_RELRSZ (35).
-    if let (Some(&address), Some(&size)) = (tags.get(&36), tags.get(&35)) {
-        match image
-            .pe_file_offset(address)
-            .and_then(|offset| read_at(source, offset, size - size % 8, stop))
-        {
-            Some(bytes) => {
-                let mut base = 0_u64;
-                'entries: for entry in bytes.chunks_exact(8) {
-                    let entry = u64::from_le_bytes(entry.try_into().expect("8 bytes"));
-                    if entry & 1 == 0 {
-                        loader.relr.push(entry);
-                        base = entry.wrapping_add(8);
-                    } else {
-                        let mut bits = entry >> 1;
-                        let mut slot = base;
-                        while bits != 0 {
-                            if bits & 1 != 0 {
-                                loader.relr.push(slot);
-                            }
-                            bits >>= 1;
-                            slot = slot.wrapping_add(8);
-                        }
-                        base = base.wrapping_add(63 * 8);
-                    }
-                    if loader.relr.len() >= MAX_RELR_SLOTS {
-                        complete = false;
-                        break 'entries;
-                    }
+                _ => {
+                    loader.relative.remove(&slot);
+                    symbol.push(slot);
                 }
-                loader.relr.sort_unstable();
-                loader.relr.dedup();
-            }
-            None => {
-                loader.notes.push("DT_RELR table is unreadable".into());
-                complete = false;
             }
         }
     }
     symbol.sort_unstable();
     symbol.dedup();
     loader.symbol = symbol;
+    // Where a packed table shares bytes with another row, not every slot has
+    // one known value: `elf_relative_relocations` says so.
+    if complete
+        && packed.declares()
+        && let Ok(found) = image.elf_relative_relocations(MAX_RELR_SLOTS + MAX_RELA_ROWS as usize)
+        && found.incomplete == Some(crate::elf_relr::OVERLAP)
+    {
+        loader.notes.push(format!(
+            "the packed relocations are incomplete: {}",
+            crate::elf_relr::OVERLAP
+        ));
+        complete = false;
+    }
     if complete {
         loader.filter = Filter::Required;
     } else if loader.notes.is_empty() {

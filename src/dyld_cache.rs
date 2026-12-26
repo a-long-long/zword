@@ -21,13 +21,21 @@ use serde::Serialize;
 
 use crate::image::input::ImageInput;
 
+mod tpro;
+pub(crate) use tpro::CONST_TPRO_DATA;
+pub use tpro::{DyldTproBacking, DyldTproMappings, DyldTproRegion};
+
 const MAPPING_WIDTH: u64 = 32;
 const SLIDE_MAPPING_WIDTH: u64 = 56;
 const IMAGE_WIDTH: u64 = 32;
 const MAX_HEADER_BYTES: usize = 552;
+// iOS 24C69 and macOS 26A428, both the main cache and the split files.
+// At 552 and 556 the extended header repeats the embedded Mach-O CPU pair.
+pub(crate) const X1_HEADER_BYTES: usize = 568;
+pub(crate) const X1_MAGIC: &[u8; 16] = b"dyld_v1arm64ex1\0";
 const MAX_MAPPINGS: u64 = 64;
 const MAX_SUBCACHES: u64 = 128;
-const MAX_IMAGES: u64 = 1_000_000;
+pub(crate) const MAX_IMAGES: u64 = 1_000_000;
 const MAX_IMAGE_PAGE: usize = 64;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_IMAGE_COMMAND_BYTES: usize = 256 * 1024;
@@ -44,8 +52,8 @@ const SUBCACHE_ARRAY_OFFSET: usize = 392;
 const SYMBOL_FILE_UUID_OFFSET: usize = 400;
 const MODERN_IMAGES_OFFSET: usize = 448;
 const CACHE_SUBTYPE_OFFSET: usize = 456;
-const TPRO_MAPPINGS_COUNT_OFFSET: usize = 516;
-const KNOWN_SLIDE_MAPPING_FLAGS: u64 = 0x7f;
+pub(crate) const TPRO_MAPPINGS_COUNT_OFFSET: usize = 516;
+pub(crate) const KNOWN_SLIDE_MAPPING_FLAGS: u64 = 0x7f;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +73,8 @@ pub struct DyldCacheInspection {
     pub header: Option<DyldCacheHeader>,
     pub mappings: Vec<DyldCacheMapping>,
     pub mappings_with_slide: Vec<DyldCacheMappingWithSlide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tpro_mappings: Option<Box<DyldTproMappings>>,
     pub subcaches: Vec<DyldCacheSubcache>,
     pub image_offset: u64,
     pub image_limit: usize,
@@ -240,22 +250,19 @@ pub fn has_magic(bytes: &[u8]) -> bool {
 /// the matching Mach-O slices (`CPU_SUBTYPE` 0x8000000c).
 pub const ARM64E_X1: &str = "arm64e.x1";
 
-/// Why an arm64e.x1 cache is not inspected. Thin and universal arm64e.x1
-/// Mach-O slices are analyzed with the arm64e rules, but no x1 cache has
-/// been seen: macOS 27.2.1 on an M5 Max ships only `dyld_v1  arm64e`
-/// caches (in the OS cryptex), whose sampled images are arm64e (subtype
-/// 0x80000002), so an x1 cache's header, mappings and slide info stay
-/// unverified and unread.
+/// Refusal for an x1 spelling or header layout we have not observed.
 pub const ARM64E_X1_UNSUPPORTED: &str = "arm64e.x1 dyld cache (macOS 27 / iOS 27 \
-     pointer-authentication ABI): not supported yet. Its signature is recognized, but its \
-     header, mapping and pointer formats have not been checked against the arm64e layout, so \
-     nothing in it is read";
+     pointer-authentication ABI): not supported yet for this signature or header layout";
+
+pub(crate) fn x1_cpu(cpu_type: u32, cpu_subtype: u32) -> bool {
+    cpu_type == macho::CPU_TYPE_ARM64.0 && cpu_subtype == 0x8000_000c
+}
 
 /// Whether the architecture field of a `dyld_v1` signature names the
 /// arm64e.x1 family. The 16-byte signature holds 15 characters and a NUL,
 /// right-aligned like `dyld_v1arm64_32`, so a nine-character name cannot
 /// fit: the observed signature is `dyld_v1arm64ex1`. The dotted and
-/// underscored spellings of the cache file names are accepted as well.
+/// underscored spellings are recognized for diagnostics only.
 pub fn is_arm64e_x1_architecture(architecture: &str) -> bool {
     matches!(architecture, "arm64ex1" | "arm64e.x1" | "arm64e_x1")
 }
@@ -381,6 +388,7 @@ fn inspect_reader<R: Read + Seek>(
         header: None,
         mappings: Vec::new(),
         mappings_with_slide: Vec::new(),
+        tpro_mappings: None,
         subcaches: Vec::new(),
         image_offset,
         image_limit: image_limit.min(MAX_IMAGE_PAGE),
@@ -389,7 +397,7 @@ fn inspect_reader<R: Read + Seek>(
         issues: Vec::new(),
     };
 
-    let mut header_bytes = [0; MAX_HEADER_BYTES];
+    let mut header_bytes = [0; X1_HEADER_BYTES];
     let prefix = file_size.min(32) as usize;
     read_at(source, file_size, 0, &mut header_bytes[..prefix])?;
     if !has_magic(&header_bytes[..prefix]) || prefix < 16 {
@@ -413,15 +421,14 @@ fn inspect_reader<R: Read + Seek>(
         );
         return Ok(inspection);
     }
-    if is_arm64e_x1_architecture(architecture) {
-        // Named, then refused: no header layout of this cache type has been
-        // checked against a sample or a published dyld header, so reading
-        // it with the arm64e rules would claim more than is verified.
+    let x1 = is_arm64e_x1_architecture(architecture);
+    if x1 {
         inspection.architecture = Some(ARM64E_X1.to_owned());
-        inspection.issue(DyldCacheStatus::Unsupported, ARM64E_X1_UNSUPPORTED);
-        return Ok(inspection);
-    }
-    if !matches!(
+        if magic != X1_MAGIC || prefix < 32 || u32_at(&header_bytes, 16) != X1_HEADER_BYTES as u32 {
+            inspection.issue(DyldCacheStatus::Unsupported, ARM64E_X1_UNSUPPORTED);
+            return Ok(inspection);
+        }
+    } else if !matches!(
         architecture,
         "arm64"
             | "arm64e"
@@ -441,8 +448,9 @@ fn inspect_reader<R: Read + Seek>(
             "unsupported dyld cache architecture",
         );
         return Ok(inspection);
+    } else {
+        inspection.architecture = Some(architecture.to_owned());
     }
-    inspection.architecture = Some(architecture.to_owned());
     if prefix < 32 {
         inspection.issue(DyldCacheStatus::Failed, "truncated dyld cache header");
         return Ok(inspection);
@@ -452,29 +460,78 @@ fn inspect_reader<R: Read + Seek>(
         inspection.issue(DyldCacheStatus::Failed, "invalid dyld cache header extent");
         return Ok(inspection);
     }
-    if mapping_offset as usize > MAX_HEADER_BYTES {
+    let supported = if x1 {
+        X1_HEADER_BYTES
+    } else {
+        MAX_HEADER_BYTES
+    };
+    if mapping_offset as usize > supported {
         inspection.issue(
             DyldCacheStatus::Partial,
             "header extends beyond the supported fields",
         );
     }
-    let header_len = (mapping_offset as usize).min(MAX_HEADER_BYTES);
+    let header_len = (mapping_offset as usize).min(supported);
     read_at(source, file_size, 32, &mut header_bytes[32..header_len])?;
     let header = parse_header(&header_bytes[..header_len], mapping_offset);
+    if x1
+        && (!x1_cpu(u32_at(&header_bytes, 552), u32_at(&header_bytes, 556))
+            || header.cache_type != Some(2)
+            || header.mapping_count == 0
+            || u64::from(header.mapping_count) > MAX_MAPPINGS
+            || header.mapping_with_slide_count != Some(header.mapping_count))
+    {
+        inspection.issue(DyldCacheStatus::Unsupported, ARM64E_X1_UNSUPPORTED);
+        return Ok(inspection);
+    }
     if header.cache_type.is_some_and(|cache_type| cache_type > 2) {
         inspection.issue(DyldCacheStatus::Partial, "unrecognized dyld cache type");
     }
-    if optional_u32(&header_bytes[..header_len], TPRO_MAPPINGS_COUNT_OFFSET)
-        .is_some_and(|count| count != 0)
-    {
+    let tpro_count =
+        optional_u32(&header_bytes[..header_len], TPRO_MAPPINGS_COUNT_OFFSET).unwrap_or(0);
+    if !x1 && tpro_count != 0 {
         inspection.issue(
             DyldCacheStatus::Partial,
             "TPRO mapping metadata is unsupported",
         );
     }
     inspection.read_mappings(source, &header)?;
+    if x1
+        && inspection.mappings_with_slide.iter().any(|mapping| {
+            mapping.slide_info_file_size != 0
+                && mapping
+                    .slide_info
+                    .as_ref()
+                    .is_none_or(|info| !info.supports_x1(mapping.mapping.size))
+        })
+    {
+        inspection.issue(
+            DyldCacheStatus::Unsupported,
+            "unsupported arm64e.x1 slide info layout",
+        );
+        return Ok(inspection);
+    }
     inspection.read_images(source, &header)?;
     inspection.read_subcaches(source, &header)?;
+    if x1 && tpro_count != 0 && inspection.status != DyldCacheStatus::Failed {
+        let mut table =
+            DyldTproMappings::read(source, &inspection, &header, &header_bytes, tpro_count);
+        if let Some(issue) = table.coverage_issue() {
+            inspection.issue(DyldCacheStatus::Partial, issue);
+        }
+        inspection.tpro_mappings = Some(Box::new(table));
+    } else if x1
+        && tpro_count == 0
+        && inspection
+            .mappings_with_slide
+            .iter()
+            .any(|m| m.flags & CONST_TPRO_DATA != 0)
+    {
+        inspection.issue(
+            DyldCacheStatus::Partial,
+            "TPRO mapping requires a main cache table",
+        );
+    }
     inspection.header = Some(header);
     Ok(inspection)
 }
@@ -1067,14 +1124,16 @@ fn inspect_image_reader<R: Read + Seek>(
     let command_bytes = header.command_bytes as usize;
     let alignment = if header_size == 32 { 8 } else { 4 };
     let expected_cpu = match cache.architecture.as_deref() {
-        Some("arm64" | "arm64e") => 0x0100_000c,
+        Some("arm64" | "arm64e" | ARM64E_X1) => 0x0100_000c,
         Some("arm64_32") => 0x0200_000c,
         Some("x86_64" | "x86_64h") => 0x0100_0007,
         Some("i386") => 7,
         _ => 12,
     };
-    let architecture_matches =
-        header.cpu_type == expected_cpu && (expected_cpu & 0x0100_0000 != 0) == (header_size == 32);
+    let architecture_matches = header.cpu_type == expected_cpu
+        && (expected_cpu & 0x0100_0000 != 0) == (header_size == 32)
+        && (cache.architecture.as_deref() != Some(ARM64E_X1)
+            || x1_cpu(header.cpu_type, header.cpu_subtype));
     report.header = Some(header);
     if !architecture_matches {
         report.issue(
@@ -1662,6 +1721,18 @@ pub struct DyldSlideInfo {
     pub authenticated_pointers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+}
+
+impl DyldSlideInfo {
+    /// Version 5 with one start per 16 KiB mapping page was observed in
+    /// every slide table of iOS 24C69's .25.dylddata. Do not interpret
+    /// unverified x1 layouts as another architecture's pointer format.
+    pub(crate) fn supports_x1(&self, mapping_size: u64) -> bool {
+        self.status == DyldCacheStatus::Complete
+            && self.version == 5
+            && self.page_size == 16384
+            && u64::from(self.page_starts_count) * u64::from(self.page_size) == mapping_size
+    }
 }
 
 /// Parse a slide info header from its first bytes (at least 8; 40 hold
@@ -2499,11 +2570,14 @@ mod tests {
         assert!(report.load_commands.is_empty());
     }
 
-    /// Issue #11: a macOS 27 arm64e.x1 cache is named and refused with its
-    /// own message, before any header field after the signature is read.
+    /// A legacy header relabeled as x1 or an unobserved spelling is refused.
     #[test]
-    fn arm64e_x1_cache_is_named_and_unsupported() {
-        for signature in [&b"dyld_v1arm64ex1\0"[..], b"dyld_v1arm64e.x1"] {
+    fn arm64e_x1_unverified_layout_is_named_and_unsupported() {
+        for signature in [
+            &b"dyld_v1arm64ex1\0"[..],
+            b"dyld_v1arm64e.x1",
+            b"dyld_v1arm64e_x1",
+        ] {
             // An otherwise valid arm64 cache: only the signature differs,
             // so nothing but the signature decides the answer.
             let mut bytes = fixture(112, true);
@@ -2530,10 +2604,10 @@ mod tests {
         assert_ne!(inspection.status, DyldCacheStatus::Unsupported);
     }
 
-    /// The reader the dyld-cache commands open refuses the x1 cache as an
+    /// The reader the dyld-cache commands open refuses a relabeled cache as an
     /// unsupported state (status unsupported in the CLI), not a failed read.
     #[test]
-    fn opening_an_arm64e_x1_cache_is_an_unsupported_error() {
+    fn opening_an_unverified_arm64e_x1_cache_is_an_unsupported_error() {
         let mut bytes = fixture(112, true);
         bytes[..16].copy_from_slice(b"dyld_v1arm64ex1\0");
         let path = std::env::temp_dir().join(format!(

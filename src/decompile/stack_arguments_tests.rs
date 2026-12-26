@@ -241,6 +241,27 @@ fn slots_are_followed_through_bounded_chains() {
     assert_eq!(resolve_slots(0, chain(4)), Some(0));
 }
 
+#[test]
+fn the_reads_of_a_function_end_if_all_it_jumps_on_to_read_nothing() {
+    // Function `n` jumps to `n + 1`, and the last one back to the first.
+    let chain = |length: u64, last: Option<u8>| {
+        resolve_end(0, |address| match address {
+            0 => Some((2, vec![1])),
+            _ if address < length => Some((0, vec![address + 1])),
+            _ => last.map(|last| (last, vec![0])),
+        })
+    };
+    assert_eq!(resolve_end(0, |_| Some((2, Vec::new()))), Some(2));
+    assert_eq!(resolve_end(0, |_| None), None);
+    for length in [1, 2, 9] {
+        assert_eq!(chain(length, Some(0)), Some(2));
+        // One of them reads a slot, or it is not known.
+        assert_eq!(chain(length, Some(1)), None);
+        assert_eq!(chain(length, None), None);
+    }
+    assert_eq!(chain(1000, Some(0)), None);
+}
+
 /// A source that answers for the callee at 0x9000 and the function at 0.
 #[derive(Default)]
 struct Answers {
@@ -282,6 +303,10 @@ impl CalleeSource for Answers {
                 reached_calls: Default::default(),
                 vector: None,
                 handed_on: Vec::new(),
+                entered_above: false,
+                entered_from: None,
+                past_switch: false,
+                jumps_in_own_row: false,
             })
         })
     }

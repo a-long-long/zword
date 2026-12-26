@@ -32,7 +32,7 @@ use crate::ir::{
     InstructionIr, LiftStatus, Location, MipsPredicate, RegisterSlice, SelectCondition, Value,
     opaque,
 };
-use crate::power::{Insn, Op, Variant, decode::decode as decode_words, record_words};
+use crate::power::{Insn, Op, Variant, decode_words, record_words};
 
 /// Condition-register bits, one 1-bit root each, by CR bit number (CR0 LT
 /// is bit 0): a compare writes four of them and a branch reads one, so a
@@ -156,7 +156,7 @@ pub(crate) fn names(variant: Variant) -> &'static Names {
 /// The calling convention of an image's code.
 pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {
-        Variant::Ppc32 => CallConvention::Ppc32Sysv,
+        Variant::Ppc32 | Variant::Espresso => CallConvention::Ppc32Sysv,
         Variant::Ppc64 => CallConvention::Ppc64ElfV1,
         Variant::Ppc64Le => CallConvention::Ppc64ElfV2,
     }
@@ -217,7 +217,7 @@ fn decode(record: &InstructionRecord, variant: Variant) -> Option<Insn> {
         return None;
     }
     let (word, next) = record_words(variant, &record.bytes.as_str())?;
-    let instruction = decode_words(word, next, record.address, variant.wide())?;
+    let instruction = decode_words(variant, word, next, record.address)?;
     (u32::from(instruction.len) == record.size).then_some(instruction)
 }
 
@@ -658,12 +658,10 @@ impl Lifter {
                     word & 1 != 0,
                     ControlTarget::Direct { address: target },
                     next,
+                    record,
                 );
             }
-            19 if (word >> 1) & 0x3ff == 16
-                && instruction.mnemonic != "blr"
-                && instruction.mnemonic != "blrl" =>
-            {
+            19 if matches!(instruction.mnemonic, "bclr" | "bclrl" | "bcctr" | "bcctrl") => {
                 return self.branch_conditional(word, pc, next, record);
             }
             19 => return self.op19(word, instruction, next, compared),
@@ -809,15 +807,24 @@ impl Lifter {
 
     /// `bl`, `b`: a call with the link (under the image's convention) or a
     /// branch.
-    fn transfer(&self, link: bool, target: ControlTarget, next: u64) -> Lifted {
+    fn transfer(
+        &self,
+        link: bool,
+        target: ControlTarget,
+        next: u64,
+        record: &InstructionRecord,
+    ) -> Lifted {
         if !link {
             return exact(vec![Effect::Branch {
                 target,
                 condition: None,
             }]);
         }
-        // `bl .+4` (or `bcl 20,31,.+4`) reads the PC into LR.
-        if matches!(target, ControlTarget::Direct { address } if address == next) {
+        // `bl .+4` (or `bcl 20,31,.+4`) reads the PC into LR. The graph has a
+        // `bl .+4` for a call where the image declares a function there.
+        if record.flow != "call"
+            && matches!(target, ControlTarget::Direct { address } if address == next)
+        {
             return exact(vec![
                 write_loc(reg(self.names.lr, 0, self.names.bits), self.c(next)),
                 Effect::Branch {
@@ -846,8 +853,11 @@ impl Lifter {
         let link = word & 1 != 0;
         let target = if word >> 26 == 19 {
             // A conditional `bclr`: the analysis gave its taken path the
-            // address of a `blr`, whose execution is the same return.
-            if link || (word >> 11) & 3 != 0 || crate::power::decode::bo_always(bo) {
+            // address of a `blr`, whose execution is the same return. A
+            // conditional `bcctr` likewise has that of a `bctr`, where the
+            // graph knows one; its BH field is a hint.
+            let returns = (word >> 1) & 0x3ff == 16;
+            if link || returns && (word >> 11) & 3 != 0 || crate::power::decode::bo_always(bo) {
                 return None;
             }
             record
@@ -859,7 +869,12 @@ impl Lifter {
             crate::power::decode::decode(word, None, pc, self.variant.wide())?.target?
         };
         if crate::power::decode::bo_always(bo) {
-            return self.transfer(link, ControlTarget::Direct { address: target }, next);
+            return self.transfer(
+                link,
+                ControlTarget::Direct { address: target },
+                next,
+                record,
+            );
         }
         if link {
             return None; // A conditional call is not modelled.
@@ -1992,6 +2007,58 @@ mod tests {
         let lifted = lift_words(Variant::Ppc32, &[(0x9421_fff0, "next")]);
         assert_eq!(lifted[0].effects.len(), 2);
         assert_eq!(lifted[0].status, LiftStatus::Exact);
+    }
+
+    /// A conditional jump through CTR has the condition of its BO and BI
+    /// fields and, for the taken path, the `bctr` the graph names. Its hints
+    /// (the last bits of BO, and BH) say nothing. Without such a site, or with
+    /// the link, it stays opaque.
+    #[test]
+    fn a_conditional_jump_through_ctr_goes_to_its_site() {
+        const SITE: u64 = 0x5000;
+        let lift = |variant: Variant, word: u32, successors: &[u64]| {
+            // cmpldi r2, 0
+            let mut jump = record(0x1004, word, variant, "conditional_branch");
+            jump.successors = successors.iter().copied().collect();
+            let block = Block {
+                start: 0x1000,
+                instructions: vec![record(0x1000, 0x2822_0000, variant, "next"), jump],
+                successors: successors.iter().copied().collect(),
+            };
+            lift_block(&block, variant, 0x1000).pop().unwrap()
+        };
+        for variant in [Variant::Ppc64, Variant::Ppc64Le] {
+            for (word, predicate) in [
+                // bnectr, with `-` and `+`, and with BH 1 and 3
+                (0x4c82_0420, MipsPredicate::Ne),
+                (0x4cc2_0420, MipsPredicate::Ne),
+                (0x4ce2_0420, MipsPredicate::Ne),
+                (0x4c82_0c20, MipsPredicate::Ne),
+                (0x4ce2_1c20, MipsPredicate::Ne),
+                // beqctr, beqctr+, bltctr
+                (0x4d82_0420, MipsPredicate::Eq),
+                (0x4de2_0420, MipsPredicate::Eq),
+                (0x4d80_0420, MipsPredicate::Ltu),
+            ] {
+                let lifted = lift(variant, word, &[SITE, 0x1008]);
+                assert_eq!(lifted.status, LiftStatus::Exact, "{word:x}");
+                assert_eq!(
+                    lifted.effects,
+                    [Effect::RiscvBranch {
+                        target: SITE,
+                        predicate,
+                        left: read_loc(reg("ppc_r2", 0, 64)),
+                        right: Box::new(constant(0, 64)),
+                    }],
+                    "{word:x}"
+                );
+                let lifted = lift(variant, word, &[0x1008]);
+                assert_ne!(lifted.status, LiftStatus::Exact, "{word:x}");
+            }
+            // bnectrl+
+            let lifted = lift(variant, 0x4ce2_0421, &[SITE, 0x1008]);
+            assert_ne!(lifted.status, LiftStatus::Exact);
+        }
     }
 
     #[test]

@@ -40,12 +40,11 @@
 //! It also accepts starts independently inferred by the ARM32 ELF
 //! discovery from a branch that leaves its function.
 
-use std::collections::HashMap;
-
 use crate::arm32::ArmMode;
 use crate::ir::{ControlTarget, Effect, FunctionIr, IrBlock, LiftStatus, decode_hex_into};
 
 use super::calls::{CalleeSource, Start};
+use super::id_hash::{InputMap, InputSet};
 
 /// Most blocks one function is trimmed over.
 const MAX_BLOCKS: usize = 1 << 16;
@@ -140,8 +139,7 @@ fn jumps_out(
     kept: &[u64],
     arm: Option<ArmStarts>,
 ) -> Vec<u64> {
-    let blocks: std::collections::HashSet<u64> =
-        ir.blocks.iter().map(|block| block.start).collect();
+    let blocks: InputSet<u64> = ir.blocks.iter().map(|block| block.start).collect();
     ir.blocks
         .iter()
         .filter_map(|block| jump_destination(&block.instructions.last()?.effects))
@@ -176,7 +174,7 @@ fn starts_in_graph(
     kept: &[u64],
     arm: Option<ArmStarts>,
 ) -> Vec<u64> {
-    let index: HashMap<u64, usize> = ir
+    let index: InputMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()
@@ -296,7 +294,7 @@ fn arm_frame_exit(block: &IrBlock, entry: bool, destination: u64, mode: ArmMode)
 fn callee_frame_entry(
     callees: &dyn CalleeSource,
     ir: &FunctionIr,
-    index: &HashMap<u64, usize>,
+    index: &InputMap<u64, usize>,
     entry: usize,
     candidate: usize,
     mode: Option<ArmMode>,
@@ -399,7 +397,7 @@ pub fn leave_out(ir: &mut FunctionIr, starts: &[u64]) {
     if starts.is_empty() {
         return;
     }
-    let index: HashMap<u64, usize> = ir
+    let index: InputMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()

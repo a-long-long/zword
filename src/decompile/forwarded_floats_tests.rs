@@ -93,8 +93,12 @@ fn a_thunk_that_reloads_its_spilled_vector_arguments_passes_them_on() {
     println!("{old_text}\n----\n{text}");
     assert_eq!(float_issues(&new), 0, "{text}");
     assert_eq!(new.decompilation.status, DecompilationStatus::Complete);
-    // The text is the same: the callee takes what the caller passed.
-    assert_eq!(text, old_text);
+    // The text is the same: the callee takes what the caller passed. But
+    // for the note that RAX, which the function hands to its first call, is
+    // no parameter: the stub that jumps here sets it.
+    let note = "rax is read as the function received it, and is not declared as a parameter; ";
+    assert!(text.contains(note), "{text}");
+    assert_eq!(text.replace(note, ""), old_text);
     assert!(
         text.contains("((uint64_t (*)())v1)(/* unknown arguments */)); /* tail call */"),
         "{text}"

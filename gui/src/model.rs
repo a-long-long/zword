@@ -5,15 +5,17 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::mcp::client::ServerInfo;
+use crate::mcp::states::IndexState;
 use crate::mcp::tools::{
     Decompilation, FunctionRow, Instruction, ListFunctions, PseudoLine, SourceSpan, Status,
 };
 use crate::theme::widgets::Sort;
+use crate::worker::refine::{NameAnswer, RefineUpdate};
 use crate::worker::{DisasmSource, Event, ExactInstructionReply, ExactInstructionRequest};
 
 /// Persisted user settings.
@@ -177,6 +179,11 @@ pub struct BinaryState {
     pub partial_reasons: Vec<String>,
     pub not_read: Vec<String>,
     pub unexplored_bytes: Option<u64>,
+    /// The index summary's own status, whole warnings and name details.
+    pub index: IndexState,
+    /// What the engine answered for a filter text looked up as a name
+    /// (`find_function`): the rows pseudocode prints under that spelling.
+    name_answers: HashMap<String, NameAnswer>,
     pub load_time: Option<Duration>,
     pub error: Option<String>,
     /// Decompilation status per function address, once decompiled.
@@ -202,6 +209,21 @@ impl BinaryState {
         self.decompiled
             .get(&address)
             .or_else(|| self.stored_status.get(&address))
+    }
+
+    /// The word for the index badge: the index's own status when the
+    /// engine reports one that is worse than the list's (an `unsupported`
+    /// index still lists the names it read, as a `partial` answer).
+    pub fn index_status(&self) -> &Status {
+        match (&self.index.status, &self.list_status) {
+            (Status::Missing | Status::Complete, list) => list,
+            (index, _) => index,
+        }
+    }
+
+    /// What the engine answered for `query` looked up as a name.
+    pub fn name_answer(&self, query: &str) -> Option<&NameAnswer> {
+        self.name_answers.get(query)
     }
 
     /// The shown name of `functions[index]` (see [`FunctionRow::display_name`]).
@@ -282,6 +304,7 @@ impl BinaryState {
             partial_reasons: std::mem::take(&mut self.partial_reasons),
             not_read: std::mem::take(&mut self.not_read),
             unexplored_bytes: self.unexplored_bytes,
+            index: std::mem::take(&mut self.index),
             decompiled: std::mem::take(&mut self.decompiled),
             stored_status: std::mem::take(&mut self.stored_status),
             kept: true,
@@ -310,6 +333,29 @@ impl BinaryState {
     }
 }
 
+/// Where following a first-pass `decompile` answer stands.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum RefineState {
+    /// The answer has no `refinement`: it lacks nothing.
+    #[default]
+    Final,
+    /// A first-pass answer nothing is repeating (yet).
+    FirstPass,
+    /// Waiting for, or making, repeat `attempt` of `of`.
+    Retrying { attempt: u32, of: u32 },
+    /// The better answer replaced the first pass after `attempts` repeats.
+    Refined { attempts: u32 },
+    /// No better answer came; the first pass stays.
+    Ended { attempts: u32, reason: String },
+}
+
+impl RefineState {
+    /// The shown pseudocode is a first pass (still, or for good).
+    pub fn is_first_pass(&self) -> bool {
+        !matches!(self, RefineState::Final | RefineState::Refined { .. })
+    }
+}
+
 /// The selected function's panes.
 #[derive(Debug, Default)]
 pub struct FunctionView {
@@ -320,6 +366,8 @@ pub struct FunctionView {
     /// The initial page was read, but a later page could not be retrieved.
     pub pseudocode_page_error: Option<String>,
     pub decompile_time: Option<Duration>,
+    /// Where following a first-pass answer (`refinement`) stands.
+    pub refine: RefineState,
     pub pseudocode_loading: bool,
     pub instructions: Vec<Instruction>,
     pub disasm_source: Option<DisasmSource>,
@@ -590,6 +638,10 @@ pub struct AppState {
     /// Indices into `binary.functions` matching `filter`, in `sort` order.
     pub filtered: Vec<usize>,
     filtered_for: Option<FilterKey>,
+    /// The filter text being looked up as a name the engine knows.
+    name_lookup: NameLookup,
+    /// The index badge was clicked: the tab opens Details.
+    pub open_details: bool,
     /// Why the filter matches nothing by itself (a bad regex).
     filter_error: Option<String>,
     /// The filter text as the list last saw it, to tell a restored filter
@@ -775,6 +827,56 @@ impl AppState {
         self.filtered_for = Some(key);
     }
 
+    /// The filter text to look up with the engine now, if any: a single
+    /// word in substring mode that names no listed function exactly,
+    /// unasked so far and unchanged for [`NAME_LOOKUP_DELAY`]. Pseudocode
+    /// prints some names in a spelling no row holds (`foo<int>::bar` as
+    /// `foo_int::bar`, or cut with an eight-digit tag), which only the
+    /// engine maps back. `Err(wait)` asks to be called again after `wait`.
+    pub fn name_lookup_due(&mut self, now: Instant) -> Option<Result<String, Duration>> {
+        let binary = self.binary.as_ref()?;
+        let query = self.filter.trim();
+        let looks_like_address = query.starts_with("0x")
+            || query.starts_with("0X")
+            || query.bytes().all(|b| b.is_ascii_digit());
+        if self.filter_mode != FilterMode::Substring
+            || binary.loading
+            || binary.binary_id.is_none()
+            || !(2..=512).contains(&query.len())
+            || query.contains(char::is_whitespace)
+            || looks_like_address
+            || binary.name_answers.contains_key(query)
+            || self.name_lookup.pending.is_some()
+        {
+            return None;
+        }
+        let lower = query.to_lowercase();
+        let named = self.filtered.iter().take(4096).any(|&index| {
+            binary.shown_name(index).to_lowercase() == lower
+                || binary.functions[index]
+                    .name
+                    .as_deref()
+                    .is_some_and(|raw| raw.to_lowercase() == lower)
+        });
+        if named {
+            return None;
+        }
+        match &self.name_lookup.typed {
+            Some((typed, since)) if typed == query => {
+                let waited = now.saturating_duration_since(*since);
+                if waited < NAME_LOOKUP_DELAY {
+                    return Some(Err(NAME_LOOKUP_DELAY - waited));
+                }
+                self.name_lookup.pending = Some(query.to_owned());
+                Some(Ok(query.to_owned()))
+            }
+            _ => {
+                self.name_lookup.typed = Some((query.to_owned(), now));
+                Some(Err(NAME_LOOKUP_DELAY))
+            }
+        }
+    }
+
     /// Show every function again: no text, substring mode.
     pub fn clear_filter(&mut self) {
         self.filter.clear();
@@ -931,6 +1033,9 @@ impl AppState {
                     binary.not_read = page.not_read.clone();
                 }
                 binary.unexplored_bytes = page.unexplored_bytes.or(binary.unexplored_bytes);
+                if page.index != IndexState::default() {
+                    binary.index = page.index.clone();
+                }
                 for row in page.rows {
                     binary.push_row(row);
                 }
@@ -1000,8 +1105,17 @@ impl AppState {
                 };
                 view.pseudocode_loading = result.next_offset.is_some();
                 view.decompile_time = Some(elapsed);
+                let first_pass = result.refinement.is_some() && result.status.has_answer();
+                view.refine = if first_pass {
+                    RefineState::FirstPass
+                } else {
+                    RefineState::Final
+                };
                 view.decompilation = Some(*result);
-                if let Some(binary) = self.binary.as_mut()
+                // A first pass is not the function's recorded result: the
+                // list takes the status once the repeats end.
+                if !first_pass
+                    && let Some(binary) = self.binary.as_mut()
                     && binary.decompiled.insert(address, status.clone()) != Some(status)
                 {
                     binary.revision += 1;
@@ -1059,6 +1173,91 @@ impl AppState {
                 }
                 self.activity.task = None;
                 self.activity.error(message);
+            }
+            Event::Refinement {
+                selection,
+                address,
+                update,
+            } => {
+                let Some(view) = self.view_for(selection) else {
+                    return;
+                };
+                let mut annotation = None;
+                let log = match update {
+                    RefineUpdate::Retrying { attempt, of } => {
+                        if view.refine.is_first_pass() {
+                            view.refine = RefineState::Retrying { attempt, of };
+                        }
+                        return;
+                    }
+                    RefineUpdate::Refined { result, attempts } => {
+                        if result.status.has_answer() && !result.annotations_unavailable {
+                            annotation = Some((
+                                result.address.unwrap_or(address),
+                                result.annotated_name.clone(),
+                            ));
+                        }
+                        // The same decompilation with its detail: a
+                        // selected line stays where it still exists.
+                        if view
+                            .selected_line
+                            .is_some_and(|line| line >= result.lines.len())
+                        {
+                            view.selected_line = None;
+                        }
+                        view.pseudocode_loading = false;
+                        view.decompilation = Some(*result);
+                        view.refine = RefineState::Refined { attempts };
+                        format!(
+                            "The refined answer for 0x{address:x} arrived after {}",
+                            crate::theme::text::counted(attempts as usize, "repeat", "repeats")
+                        )
+                    }
+                    RefineUpdate::Ended { attempts, reason } => {
+                        let line = format!(
+                            "0x{address:x} stays a first-pass answer after {}: {reason}",
+                            crate::theme::text::counted(attempts as usize, "repeat", "repeats")
+                        );
+                        view.refine = RefineState::Ended { attempts, reason };
+                        line
+                    }
+                };
+                let status = view
+                    .decompilation
+                    .as_ref()
+                    .map(|d| d.coverage_status.clone());
+                self.activity.log(log);
+                if let (Some(status), Some(binary)) = (status, self.binary.as_mut())
+                    && binary.decompiled.insert(address, status.clone()) != Some(status)
+                {
+                    binary.revision += 1;
+                }
+                if let Some((entry, name)) = annotation {
+                    self.update_function_annotation(entry, name);
+                }
+            }
+            Event::NameLookup {
+                generation,
+                query,
+                result,
+            } => {
+                if self.name_lookup.pending.as_deref() == Some(query.as_str()) {
+                    self.name_lookup.pending = None;
+                }
+                let Some(binary) = self.binary.as_mut().filter(|b| b.generation == generation)
+                else {
+                    return;
+                };
+                let answer = result.unwrap_or_else(|message| {
+                    self.activity
+                        .log(format!("find_function for the filter failed ({message})"));
+                    NameAnswer::default()
+                });
+                if binary.name_answers.len() >= NAME_ANSWERS {
+                    binary.name_answers.clear();
+                }
+                binary.name_answers.insert(query, answer);
+                binary.revision += 1;
             }
             Event::DecompilePagingFailed { selection, message } => {
                 let Some(view) = self.view_for(selection) else {
@@ -1203,8 +1402,9 @@ impl NameSource {
 
 impl FunctionRow {
     /// The name the GUI shows, by precedence: annotation, engine symbol,
-    /// import-thunk name, then `sub_<address>`. The worker caches Itanium
-    /// C++ and Rust demanglings, falling back to the engine's `demangled`. A
+    /// import-thunk name, then `sub_<address>`. A symbol shows as the
+    /// engine's `demangled`; the Itanium C++ and Rust demanglings the
+    /// worker caches stand in only when the engine gives none. A
     /// Mach-O symbol loses the one leading underscore its C linkage adds,
     /// and a version or `@plt` suffix is kept. The raw name stays in
     /// [`FunctionRow::name`] for tooltips and the filter.
@@ -1287,11 +1487,14 @@ pub(crate) fn symbol_display(
         Some(stripped) if macho && !stripped.is_empty() => stripped,
         _ => base,
     };
-    // A C identifier with the same prefix must still follow the image's
-    // linkage convention. Only a normalized _Z or _R is a local match.
-    let text = local
-        .filter(|_| base.starts_with("_Z") || base.starts_with("_R"))
-        .or_else(|| engine.filter(|text| !text.is_empty()))
+    // The engine's demangling first, so every pane shows one name for a
+    // symbol (the Overview, References and the pseudocode header take the
+    // engine's). Ours stands in only where the engine gives none. A C
+    // identifier with the same prefix must still follow the image's
+    // linkage convention: only a normalized _Z or _R is a local match.
+    let text = engine
+        .filter(|text| !text.is_empty())
+        .or_else(|| local.filter(|_| base.starts_with("_Z") || base.starts_with("_R")))
         .unwrap_or(base);
     if suffix.is_empty() {
         crate::theme::text::display_label(text)
@@ -1469,6 +1672,18 @@ impl ListColumn {
     }
 }
 
+/// The filter text last seen and since when, and the lookup in flight.
+#[derive(Debug, Default)]
+struct NameLookup {
+    typed: Option<(String, Instant)>,
+    pending: Option<String>,
+}
+
+/// How long a filter text rests before the engine is asked about it.
+pub const NAME_LOOKUP_DELAY: Duration = Duration::from_millis(350);
+/// Most name answers kept per binary.
+const NAME_ANSWERS: usize = 128;
+
 /// What `filtered` was computed for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FilterKey {
@@ -1480,11 +1695,19 @@ struct FilterKey {
     revision: u64,
 }
 
+/// The filter text of a row: its shown name, its address bare and padded
+/// to 16 digits, and its symbol spellings. The padded form lets an address
+/// typed as the Address column shows it (`00003290`, 8 or 16 digits) find
+/// its row, as `3290` and `0x3290` do.
 fn search_key(row: &FunctionRow, shown: &str) -> String {
-    let mut key = format!("{shown} {:x}", row.address);
-    for name in [row.name.as_deref(), row.demangled.as_deref()]
-        .into_iter()
-        .flatten()
+    let mut key = format!("{shown} {:x} {:016x}", row.address, row.address);
+    for name in [
+        row.name.as_deref(),
+        row.demangled.as_deref(),
+        row.local_demangled.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         key.push(' ');
         key.push_str(name);
@@ -1525,6 +1748,20 @@ fn matching(binary: &BinaryState, filter: &str, mode: FilterMode) -> Result<Vec<
             .collect());
     }
     let mut rows = filter_indices(&binary.search_keys, filter);
+    // Rows the engine says the text names (a spelling pseudocode prints).
+    if let Some(answer) = binary.name_answers.get(filter.trim()) {
+        let before = rows.len();
+        rows.extend(answer.addresses.iter().filter_map(|address| {
+            binary
+                .functions
+                .binary_search_by_key(address, |row| row.address)
+                .ok()
+        }));
+        if rows.len() > before {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+    }
     rows.retain(|&index| keep(index));
     Ok(rows)
 }
@@ -1988,6 +2225,52 @@ mod tests {
             state.refresh_filter();
             assert_eq!(state.filtered, vec![0], "{filter}");
         }
+    }
+
+    #[test]
+    fn an_address_typed_as_the_column_shows_it_finds_its_row() {
+        let mut state = AppState::default();
+        state.begin_open("x".into(), 1);
+        state.apply(Event::FunctionsPage {
+            generation: 1,
+            page: FunctionPage {
+                rows: vec![
+                    row(0x3290, Some("run_all")),
+                    row(0x13290, Some("other")),
+                    row(0x1_4000_3290, None),
+                ],
+                ..page(&[])
+            },
+        });
+        // The 8- and 16-digit column spellings, with or without 0x, find
+        // the same row as the bare hex; leading zeros keep 0x13290 out.
+        for filter in [
+            "00003290",
+            "0x00003290",
+            "0X00003290",
+            "0000000000003290",
+            "3290",
+            "0x3290",
+        ] {
+            state.filter = filter.into();
+            state.refresh_filter();
+            let expected = if filter.contains("00003290") {
+                vec![0]
+            } else {
+                vec![0, 1, 2]
+            };
+            assert_eq!(state.filtered, expected, "{filter}");
+        }
+        state.filter = "0000000140003290".into();
+        state.refresh_filter();
+        assert_eq!(state.filtered, vec![2]);
+        state.filter = "00013290".into();
+        state.refresh_filter();
+        assert_eq!(state.filtered, vec![1]);
+        // A name term is unchanged.
+        state.filter = "run_all 00003290".into();
+        state.refresh_filter();
+        assert_eq!(state.filtered, vec![0]);
     }
 
     fn mixed() -> AppState {

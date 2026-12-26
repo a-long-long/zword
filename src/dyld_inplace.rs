@@ -24,7 +24,7 @@
 //!   file is never analysed under the old `binary_id`.
 //!
 //! Within one process a verified view is reused while each file keeps its
-//! size and modification time (see `dyld_view::resolved`). A selection with
+//! identity and timestamps (see `dyld_view::resolved`). A selection with
 //! `copy` stores the files; the store's objects then take precedence and the
 //! view no longer depends on the originals.
 
@@ -514,7 +514,7 @@ pub(crate) fn open_cache_image_in_place(
     max_input_bytes: u64,
 ) -> Result<OpenedInPlaceImage> {
     let image = files.select_image(selector)?;
-    let (companions, full_family_fallback) = dyld_view::v2_pinned_companions(files, image.index)?;
+    let pinned = dyld_view::v2_pinned_companions(files, image.index, max_input_bytes, None)?;
     let infos = files.files();
     let role_of = |source_index: u32| {
         infos
@@ -524,7 +524,7 @@ pub(crate) fn open_cache_image_in_place(
             .context("dyld cache source index was not opened")
     };
     let mut work = vec![(0_u32, files.main_path().to_owned())];
-    work.extend(companions.iter().cloned());
+    work.extend(pinned.files.iter().cloned());
     if let Some(symbols) = files.symbols_path() {
         work.push((u32::MAX, symbols.to_owned()));
     }
@@ -604,20 +604,9 @@ pub(crate) fn open_cache_image_in_place(
             "dyld cache source {source_index} changed during in-place selection"
         );
     }
-    warnings.extend(files.issues.iter().cloned());
-    if full_family_fallback {
-        warnings.push(
-            "selected image backing metadata was incomplete; pinned the full available cache family"
-                .to_owned(),
-        );
-    }
     let family = files.selection_footprint()?;
     let omitted_files = family.files.saturating_sub(sources.len());
-    if omitted_files != 0 {
-        warnings.push(format!(
-            "{omitted_files} cache family files are not pinned: cache-wide names, cross-image targets, or pointers into them may be unavailable"
-        ));
-    }
+    dyld_view::v2_selection_warnings(&mut warnings, files, &pinned, omitted_files);
     let cache_bytes = sources.iter().map(|source| source.size).sum();
     Ok(OpenedInPlaceImage {
         binary_id: snapshot.binary_id,

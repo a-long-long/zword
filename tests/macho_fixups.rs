@@ -1448,6 +1448,155 @@ fn lld_built_arm64_image_matches_llvm_objdump() {
 /// `DYLD_CHAINED_PTR_START_MULTI`.
 const START_MULTI_INDEX: u16 = 0x8000;
 
+fn fileset_with_starts(cpu: u32, format: u16, words: Vec<u16>) -> Vec<u8> {
+    let mut starts = data_starts(format, words, 2);
+    if cpu == builder::CPU_TYPE_X86_64 {
+        starts.page_size = 0x1000;
+    }
+    let second = DATA + u64::from(starts.page_size);
+    let blob = chained(&only_data(starts), 1, &[], 0, b"\0");
+    let mut bytes = image(
+        cpu,
+        0,
+        BASE,
+        Fixups::Chained(blob),
+        &[
+            slot64(DATA, CODE),
+            slot64(DATA + 8, CODE + 4),
+            slot64(second, CODE + 8),
+        ],
+    );
+    bytes[12..16].copy_from_slice(&zword::kernelcache::MH_FILESET.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn arm_fileset_multi_starts_are_validated_before_the_first_slot() {
+    for format in [format::ARM64E_KERNEL, format::PTR_64_KERNEL_CACHE] {
+        let fixture = |first, last| {
+            decode_bytes(&fileset_with_starts(
+                CPU_TYPE_ARM64,
+                format,
+                vec![first, 0, 0, last],
+            ))
+        };
+        let good = fixture(0x8002, 0x8008);
+        assert_eq!(good.status, FixupStatus::Complete, "{:?}", good.warnings);
+        assert_eq!(good.fixups.len(), 3);
+        for (offset, target) in [(0, CODE), (8, CODE + 4), (0x4000, CODE + 8)] {
+            assert_eq!(
+                good.at(BASE + DATA + offset).unwrap().static_value(),
+                Some(BASE + target)
+            );
+        }
+        for (first, last) in [
+            (0x8001, 0x8008), // points into page_start
+            (0x8004, 0x8008), // index outside the record
+            (0x8002, 8),      // unterminated list
+            (0x8002, 0xbffc), // terminal slot crosses the page
+        ] {
+            let table = fixture(first, last);
+            assert_eq!(table.status, FixupStatus::Partial);
+            assert!(table.warnings.iter().any(|w| w.contains("multi-start")));
+            assert_eq!(table.fixups, good.fixups[2..]);
+        }
+    }
+}
+
+#[test]
+fn fileset_slots_reject_overlapping_mappings_without_losing_disjoint_slots() {
+    let mut bytes = fileset_with_starts(CPU_TYPE_ARM64, format::PTR_64_KERNEL_CACHE, vec![0, 0]);
+    // Extend __TEXT by four bytes so even the low half of the first
+    // __DATA_CONST slot has two mappings. The second page remains unique.
+    for at in [32 + 32, 32 + 48] {
+        bytes[at..at + 8].copy_from_slice(&(DATA + 4).to_le_bytes());
+    }
+    let table = decode_bytes(&bytes);
+    assert_eq!(table.status, FixupStatus::Partial);
+    assert!(
+        table
+            .warnings
+            .iter()
+            .any(|w| w.contains("ambiguous fileset slot"))
+    );
+    assert_eq!(table.fixups.len(), 1);
+    assert_eq!(table.fixups[0].location, BASE + DATA + 0x4000);
+}
+
+#[test]
+fn intel_fileset_empty_pages_still_require_a_declared_segment_extent() {
+    let mut bytes = fileset_with_starts(
+        builder::CPU_TYPE_X86_64,
+        format::X86_64_KERNEL_CACHE,
+        vec![0, 0xffff],
+    );
+    let vmsize = 32 + 72 + 2 * 80 + 32;
+    bytes[vmsize..vmsize + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+    let table = decode_bytes(&bytes);
+    assert_eq!(table.status, FixupStatus::Partial);
+    assert!(table.warnings.iter().any(|w| w.contains("page count")));
+    assert!(table.fixups.is_empty());
+}
+
+#[test]
+fn fileset_starts_require_a_complete_descriptor_and_disjoint_directory() {
+    for (cpu, format) in [
+        (CPU_TYPE_ARM64, format::PTR_64_KERNEL_CACHE),
+        (builder::CPU_TYPE_X86_64, format::X86_64_KERNEL_CACHE),
+    ] {
+        let fixture = fileset_with_starts(cpu, format, vec![0, 0]);
+        assert_eq!(decode_bytes(&fixture).fixups.len(), 2);
+        let mut unnamed = fixture.clone();
+        unnamed[32 + 3 * 80 + 2 * 72 + 8] = b'X'; // rename __LINKEDIT
+        let table = decode_bytes(&unnamed);
+        if cpu == builder::CPU_TYPE_X86_64 {
+            assert_eq!(table.status, FixupStatus::Failed);
+            assert!(table.fixups.is_empty());
+        } else {
+            assert_eq!(table.status, FixupStatus::Complete);
+            assert_eq!(table.fixups.len(), 2);
+        }
+        let header = builder::LINKEDIT as usize;
+        let directory = header + 32;
+        let record = directory + 4 + 3 * 4;
+        for (at, word, reason) in [
+            (header + 4, 0u32, "overlap the header"),
+            (directory, 4, "segment count"),
+            (directory + 8, 8, "segment directory"),
+            (record, 27, "page-start word"), // odd but still inside the payload
+            (32 + 3 * 80 + 2 * 72 + 48, 0, "__LINKEDIT"), // zero linkedit file size
+        ] {
+            let mut bytes = fixture.clone();
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            let table = decode_bytes(&bytes);
+            assert!(!table.is_exhaustive());
+            assert!(table.fixups.is_empty());
+            assert!(
+                table.warnings.iter().any(|w| w.contains(reason)),
+                "{:?}",
+                table.warnings
+            );
+        }
+        let mut bytes = fixture;
+        let size = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let command = 32 + size as usize - 16;
+        bytes[20..24].copy_from_slice(&(size + 8).to_le_bytes());
+        assert_eq!(decode_bytes(&bytes).status, FixupStatus::Failed);
+        bytes[command + 4..command + 8].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(decode_bytes(&bytes).status, FixupStatus::Failed);
+    }
+    let wrong_cpu = fileset_with_starts(CPU_TYPE_ARM64, format::X86_64_KERNEL_CACHE, vec![0, 0]);
+    let table = decode_bytes(&wrong_cpu);
+    assert_eq!(table.status, FixupStatus::Partial);
+    assert!(table.fixups.is_empty());
+    assert!(
+        table
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported ARM64"))
+    );
+}
+
 #[test]
 fn multi_start_lists_longer_than_the_page_are_refused() {
     // Every page points at one overflow list (index 2000) of 4000 entries

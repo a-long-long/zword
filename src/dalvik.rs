@@ -87,6 +87,14 @@ pub enum DexPayload {
     ArrayData { element_width: u16, size: u32 },
 }
 
+/// Profiles v1 through v4 checked every array payload. Version 5 and the
+/// current structural decoder check the width at each fill-array-data use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrayWidthCheck {
+    Payload,
+    Reference,
+}
+
 /// Start a method at unit zero and continue using the returned unit offset.
 /// A later offset is checked by scanning the prefix without retaining its rows.
 pub fn method_instructions(
@@ -96,8 +104,11 @@ pub fn method_instructions(
     unit_start: usize,
     row_count: usize,
 ) -> DexInstructionPage {
-    let (mut result, code) =
-        open_method(bytes, method_code(bytes, class_index, method_index, 0, 0));
+    let (mut result, code) = open_method(
+        bytes,
+        method_code(bytes, class_index, method_index, 0, 0),
+        ArrayWidthCheck::Reference,
+    );
     if let Some(code) = code {
         let (rows, issue) = code.page(unit_start, row_count);
         result.instructions = rows;
@@ -115,12 +126,14 @@ pub(crate) fn visit_method<E>(
     bytes: &[u8],
     class_index: usize,
     method_index: u32,
+    width_check: ArrayWidthCheck,
     max_rows: usize,
     visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
     visit_code(
         bytes,
         method_code(bytes, class_index, method_index, 0, 0),
+        width_check,
         max_rows,
         visit,
     )
@@ -129,19 +142,27 @@ pub(crate) fn visit_method<E>(
 pub(crate) fn visit_located_method<E>(
     bytes: &[u8],
     locator: &DexMethodLocator,
+    width_check: ArrayWidthCheck,
     max_rows: usize,
     visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
-    visit_code(bytes, located_method_code(bytes, locator), max_rows, visit)
+    visit_code(
+        bytes,
+        located_method_code(bytes, locator),
+        width_check,
+        max_rows,
+        visit,
+    )
 }
 
 fn visit_code<E>(
     bytes: &[u8],
     raw: DexCodePage,
+    width_check: ArrayWidthCheck,
     max_rows: usize,
     mut visit: impl FnMut(DexInstruction) -> Result<(), E>,
 ) -> Result<(DexInstructionPage, usize), E> {
-    let (mut result, code) = open_method(bytes, raw);
+    let (mut result, code) = open_method(bytes, raw, width_check);
     let Some(code) = code else {
         if let Some(method) = &result.method
             && result.issue.is_none()
@@ -179,7 +200,11 @@ fn visit_code<E>(
     Ok((result, cursor))
 }
 
-fn open_method(bytes: &[u8], raw: DexCodePage) -> (DexInstructionPage, Option<Code<'_>>) {
+fn open_method(
+    bytes: &[u8],
+    raw: DexCodePage,
+    width_check: ArrayWidthCheck,
+) -> (DexInstructionPage, Option<Code<'_>>) {
     let result = DexInstructionPage {
         status: raw.status,
         issue: raw.issue,
@@ -194,6 +219,7 @@ fn open_method(bytes: &[u8], raw: DexCodePage) -> (DexInstructionPage, Option<Co
             ..item.instruction_bytes_offset + item.instruction_code_units * 2],
         file_offset: item.instruction_bytes_offset,
         version: &bytes[4..7],
+        width_check,
     });
     (result, code)
 }
@@ -201,7 +227,8 @@ fn open_method(bytes: &[u8], raw: DexCodePage) -> (DexInstructionPage, Option<Co
 /// Instruction starts already proven for one recently paged method, so a
 /// client continuing at `next_unit_start` does not re-decode the prefix on
 /// every page. Branch and payload checks read the whole array, so an entry is
-/// matched by its full instruction bytes and DEX version; a hit then gives
+/// matched by its full instruction bytes and DEX version. Only the current
+/// structural decoder uses this cache. A hit gives
 /// the same answer as a decode from unit zero. Small methods are cheap to
 /// rescan and are not cached; four entries of at most 16 MiB bound memory.
 struct Boundaries {
@@ -279,6 +306,7 @@ struct Code<'a> {
     bytes: &'a [u8],
     file_offset: usize,
     version: &'a [u8],
+    width_check: ArrayWidthCheck,
 }
 
 impl Code<'_> {
@@ -490,6 +518,16 @@ impl Code<'_> {
                     "Dalvik payload target has the wrong alignment or identifier",
                 ));
             }
+            if opcode == 0x26
+                && self.width_check == ArrayWidthCheck::Reference
+                && unit_offset + 1 < self.units()
+                && !matches!(self.word(unit_offset + 1), 1 | 2 | 4 | 8)
+            {
+                return Err(failure(
+                    file_offset,
+                    "fill-array-data targets an invalid Dalvik array element width",
+                ));
+            }
         }
         Ok(Some(DexTarget {
             kind,
@@ -531,8 +569,13 @@ impl Code<'_> {
                 u64::from(size_or_width) * 4,
             ),
             0x0300 => {
+                // ART sizes this payload without checking the width, so an
+                // unreferenced payload may carry any width (issue #86). A
+                // referenced payload is checked in `target`.
                 let element_width = size_or_width;
-                if !matches!(element_width, 1 | 2 | 4 | 8) {
+                if self.width_check == ArrayWidthCheck::Payload
+                    && !matches!(element_width, 1 | 2 | 4 | 8)
+                {
                     return Err(failure(offset, "invalid Dalvik array element width"));
                 }
                 let size = self.dword(at + 2);
@@ -847,6 +890,7 @@ mod tests {
             bytes: &bytes,
             file_offset: 0x100,
             version: b"039",
+            width_check: ArrayWidthCheck::Reference,
         });
     }
 
@@ -938,6 +982,89 @@ mod tests {
                 assert_eq!(show(&code.page(at, 2)), show(&code.page_with(at, 2, None)));
             }
         });
+    }
+
+    #[test]
+    fn fill_array_data_accepts_every_legal_width_odd_size_and_padding() {
+        for width in [1u16, 2, 4, 8] {
+            let size = 3u32;
+            // const/4 v0, #0; fill-array-data v0, +5; return-void; nop pad;
+            // then the payload at unit 6.
+            let mut units = vec![0x0012, 0x0026, 5, 0, 0x000e, 0x0000, 0x0300, width, 3, 0];
+            let data_units = (size as usize * usize::from(width)).div_ceil(2);
+            units.extend(std::iter::repeat_n(0x5aa5, data_units));
+            with_code(&units, |code| {
+                let (page, issue) = code.page(0, 64);
+                assert!(issue.is_none(), "width {width}: {issue:?}");
+                let page = page.unwrap();
+                assert_eq!(page.items.len(), 5);
+                assert_eq!(page.items[1].target.as_ref().unwrap().unit_offset, 6);
+                assert_eq!(page.items[4].code_units, 4 + data_units);
+                assert!(page.next_unit_start.is_none());
+            });
+        }
+    }
+
+    // Issue #86: ART sizes an array payload as 4 + (width * size + 1) / 2
+    // units without checking the width, so a payload no fill-array-data
+    // references may carry any width (a known anti-disassembly pattern).
+    // Only a referenced payload needs a width of 1, 2, 4 or 8.
+    #[test]
+    fn unreferenced_array_payload_with_nonstandard_width_is_data() {
+        for (width, size, data_units) in [(3u16, 1u16, 2usize), (0, 5, 0), (0x7fff, 1, 0x4000)] {
+            // goto/16 +N; payload; return-void.
+            let after = 2 + 4 + data_units;
+            let mut units = vec![0x0029, after as u16, 0x0300, width, size, 0];
+            units.extend(std::iter::repeat_n(0x1111, data_units));
+            units.push(0x000e);
+            with_code(&units, |code| {
+                let (page, issue) = code.page(0, 64);
+                assert!(issue.is_none(), "width {width}: {issue:?}");
+                let page = page.unwrap();
+                assert_eq!(page.items.len(), 3);
+                assert!(matches!(
+                    page.items[1].payload,
+                    Some(DexPayload::ArrayData { element_width, .. }) if element_width == width
+                ));
+                assert_eq!(page.items[2].unit_offset, after);
+                assert_eq!(page.items[2].mnemonic, "return-void");
+            });
+        }
+        // A fill-array-data that targets such a payload is still malformed.
+        with_code(
+            &[0x0026, 4, 0, 0x000e, 0x0300, 3, 1, 0, 0x0201, 0x0003],
+            |code| {
+                let (page, issue) = code.page(0, 64);
+                let (status, issue) = issue.unwrap();
+                assert_eq!(status, DexStatus::Failed);
+                assert_eq!(issue.offset, Some(0x100));
+                assert!(page.unwrap().items.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn backward_fill_array_data_rejects_a_nonstandard_width_at_the_use() {
+        // goto/16 +8, width-3 payload, fill-array-data v0, -6, return-void.
+        with_code(
+            &[
+                0x29, 8, 0x0300, 3, 1, 0, 0x0201, 3, 0x26, 0xfffa, 0xffff, 0x0e,
+            ],
+            |code| {
+                let (page, issue) = code.page(0, 2);
+                assert!(issue.is_none());
+                assert_eq!(page.unwrap().next_unit_start, Some(8));
+                let (page, issue) = code.page(8, 1);
+                assert!(page.unwrap().items.is_empty());
+                assert_eq!(
+                    issue,
+                    Some(failure(
+                        0x110,
+                        "fill-array-data targets an invalid Dalvik array element width"
+                    ))
+                );
+            },
+        );
     }
 
     #[test]

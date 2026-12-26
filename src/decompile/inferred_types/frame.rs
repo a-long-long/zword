@@ -120,6 +120,10 @@ pub struct FrameInputs<'a> {
     /// one-operand multiply or SSE scalar operation at a constant frame
     /// offset is a read of that frame slot (`EffectRead`).
     pub effect_operands: bool,
+    /// Semantic bit 60: a slot reused at several widths is named at all of
+    /// them or at none. Where one width stays memory, an access of it reads
+    /// or writes the bytes the others would hold.
+    pub whole_places: bool,
 }
 
 /// Semantic bit 126: the frame bytes an x86 effect reads through its one
@@ -1195,6 +1199,16 @@ impl Pass<'_> {
                         && overlaps(bytes, other.bytes())
                 })
         });
+        let whole_places = frame.is_some_and(|frame| frame.whole_places);
+        if whole_places && named.len() < all.len() && all.iter().any(|slot| slot.split) {
+            let widths = |slots: &[Named], place: Place| {
+                slots.iter().filter(|slot| slot.place == place).count()
+            };
+            let kept = named.clone();
+            named.retain(|slot| {
+                !slot.split || widths(&kept, slot.place) == widths(&all, slot.place)
+            });
+        }
         drop(all);
         // Every load of a slot whose address is not taken is preceded on
         // every path by a store to it.
@@ -1237,9 +1251,24 @@ impl Pass<'_> {
             }
             let written =
                 |from: i64, to: i64| memory.iter().any(|&(start, end)| from < end && start < to);
-            named.retain(|slot| match slot.place {
-                Place::Frame(offset) => !written(offset, offset + i64::from(slot.bits / 8)),
-                Place::Global(_) => true,
+            let widest: Vec<u16> = named
+                .iter()
+                .map(|slot| {
+                    if !whole_places || !slot.split {
+                        return slot.bits;
+                    }
+                    let same = |other: &&Named| other.place == slot.place;
+                    let widths = named.iter().filter(same).map(|other| other.bits);
+                    widths.fold(slot.bits, u16::max)
+                })
+                .collect();
+            let mut widest = widest.into_iter();
+            named.retain(|slot| {
+                let bits = widest.next().unwrap_or(slot.bits);
+                match slot.place {
+                    Place::Frame(offset) => !written(offset, offset + i64::from(bits / 8)),
+                    Place::Global(_) => true,
+                }
             });
             objects.retain(|object| !written(object.offset, object.end));
         }
@@ -1524,7 +1553,12 @@ impl Pass<'_> {
                 }
                 match value.op {
                     Op::Load { .. } => loads.push(id),
-                    Op::Store { v, .. } if store.is_none() => store = Some((id, v)),
+                    // One that orders the accesses around it stays printed.
+                    Op::Store { v, .. }
+                        if store.is_none() && function.memory_order(id).is_none() =>
+                    {
+                        store = Some((id, v));
+                    }
                     Op::Store { v, .. }
                         if named.bits == 64
                             && frame.infer_cursor.is_some()

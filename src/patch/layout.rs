@@ -251,7 +251,8 @@ fn elf(bytes: &[u8]) -> Result<Layout, String> {
                 u64::from(r.u32(at + 16)?),
             )
         };
-        if offset.checked_add(filesz).is_none_or(|end| end > file_size) {
+        // The offset of a segment without file bytes may lie behind the end.
+        if filesz != 0 && offset.checked_add(filesz).is_none_or(|end| end > file_size) {
             return Err(format!(
                 "load segment {index} lies past the end of the file"
             ));

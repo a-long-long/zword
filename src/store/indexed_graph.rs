@@ -110,6 +110,11 @@ impl Layout {
     }
 }
 
+/// Whether `header` is one of this layout and states `stored` payload bytes.
+pub(super) fn readable(header: &[u8], stored: u64) -> bool {
+    Layout::parse(header, stored).is_ok()
+}
+
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().expect("four-byte field"))
 }

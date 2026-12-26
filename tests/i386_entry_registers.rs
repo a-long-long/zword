@@ -9,6 +9,10 @@
 
 use std::process::Command;
 
+#[path = "common/ask_again.rs"]
+mod ask_again;
+use ask_again::Answer as _;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -91,7 +95,7 @@ fn decompile(scratch: &fixtures::Scratch, code: &[u8]) -> serde_json::Value {
         .arg(&path)
         .arg("--store")
         .arg(scratch.0.join("store"))
-        .output()
+        .answer()
         .expect("running zword decompile --entry");
     assert!(
         output.status.success(),

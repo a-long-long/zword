@@ -1,0 +1,12 @@
+binary	kind	what	rows
+macho-arm64-gofmt	status_change	complete to partial	52
+macho-arm64-gofmt	status_change	partial to complete	1
+macho-arm64-gofmt	complete_to_partial_with_floating_point_reason	any floating-point reason	52
+macho-arm64-gofmt	complete_to_partial_reason	floating-point return value is not rendered	36
+macho-arm64-gofmt	complete_to_partial_reason	the order between integer and floating-point parameters is not determined by the registers the body reads	19
+macho-arm64-BootabilityBrain	status_change	complete to partial	770
+macho-arm64-BootabilityBrain	status_change	partial to complete	20
+macho-arm64-BootabilityBrain	complete_to_partial_with_floating_point_reason	any floating-point reason	770
+macho-arm64-BootabilityBrain	complete_to_partial_reason	floating-point call argument is not rendered	547
+macho-arm64-BootabilityBrain	complete_to_partial_reason	floating-point return value is not rendered	222
+macho-arm64-BootabilityBrain	complete_to_partial_reason	the order between integer and floating-point parameters is not determined by the registers the body reads	23

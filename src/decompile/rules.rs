@@ -20,7 +20,7 @@ use crate::ir::{BinaryOp, Effect, FlagRule, Location, Value as IrValue, X86BitUp
 use crate::ssa::Variable;
 
 use super::conditions::{self, Form};
-use super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, VarId, X86Cc};
+use super::hir::{Class, CondCode, FloatPred, IntrinsicDef, Op, Pred, ValueId, VarId, X86Cc};
 use super::origin::RuleId;
 use super::simplify::{Action, Cx};
 
@@ -120,6 +120,7 @@ pub const FOLD_INSERT: RuleId = 60;
 pub const INSERT_SAME_BITS: RuleId = 61;
 pub const INSERT_INSERT: RuleId = 62;
 pub const INSERT_WHOLE: RuleId = 63;
+pub const INSERT_LOW_OPERATION: RuleId = 64;
 pub const FOLD_COMPARE: RuleId = 70;
 pub const COMPARE_SELF: RuleId = 71;
 pub const COMPARE_CONSTANT_LEFT: RuleId = 72;
@@ -134,6 +135,7 @@ pub const SELECT_BOOL: RuleId = 82;
 pub const SELECT_REPEATED_INTEGER_COMPARE: RuleId = 83;
 pub const SELECT_EQUAL_ZERO: RuleId = 84;
 pub const SELECT_EQUAL_SUBTRACT_ZERO: RuleId = 85;
+pub const SELECT_OPPOSITE_CONDITION: RuleId = 86;
 pub const FLAGS_ZERO_COUNT: RuleId = 90;
 pub const FLAG_BIT_RECIPE: RuleId = 91;
 pub const FLAG_BIT_OVER_SELECT: RuleId = 92;
@@ -212,6 +214,7 @@ pub static RULES: &[Rule] = &[
     rule!(INSERT_WHOLE, Insert, insert_whole),
     rule!(INSERT_SAME_BITS, Insert, insert_same_bits),
     rule!(INSERT_INSERT, Insert, insert_insert),
+    rule!(INSERT_LOW_OPERATION, Insert, insert_low_operation),
     rule!(FOLD_COMPARE, Cmp, fold_compare_constants),
     rule!(COMPARE_SELF, Cmp, compare_self),
     rule!(COMPARE_CONSTANT_LEFT, Cmp, compare_constant_left),
@@ -234,6 +237,7 @@ pub static RULES: &[Rule] = &[
         Select,
         select_equal_subtract_zero
     ),
+    rule!(SELECT_OPPOSITE_CONDITION, Select, select_opposite_condition),
     rule!(FLAGS_ZERO_COUNT, Flags, flags_zero_count),
     rule!(FLAG_BIT_RECIPE, FlagBit, flag_bit_recipe, condition),
     rule!(
@@ -977,6 +981,48 @@ fn insert_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }))
 }
 
+/// A bitwise operation with a constant on the low bits of a value, written
+/// back over them (`xor al, 1`, `not al`): the same operation on the value,
+/// whose constant leaves the bits above alone.
+fn insert_low_operation(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Insert {
+        lo: 0,
+        into,
+        v: field,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let (bits, low) = (cx.bits(v), cx.bits(field));
+    if cx.class(v) != Class::Int || bits > 64 || low >= bits || cx.bits(into) != bits {
+        return None;
+    }
+    let (op, part, constant) = match cx.op(field) {
+        Op::Not(part) => (BinaryOp::Xor, part, low_mask(low)),
+        Op::Bin(op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor), part, right) => {
+            let constant = cx.constant(right)? & low_mask(low);
+            cx.consume(right);
+            (op, part, constant)
+        }
+        _ => return None,
+    };
+    let Op::Extract { lo: 0, v: whole } = cx.op(part) else {
+        return None;
+    };
+    if !cx.same(whole, into) {
+        return None;
+    }
+    cx.consume(field);
+    cx.consume(part);
+    let constant = if op == BinaryOp::And {
+        constant | (low_mask(bits) & !low_mask(low))
+    } else {
+        constant
+    };
+    let constant = cx.make_const(constant, bits)?;
+    Some(Action::Rewrite(Op::Bin(op, into, constant)))
+}
+
 // Comparisons and selections.
 
 fn fold_compare_constants(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
@@ -1249,6 +1295,156 @@ fn select_repeated_integer_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action
     None
 }
 
+/// Two writes of one register under opposite conditions (`vmovle d4, d7;
+/// vmovgt d4, d5`) set it on every path, but each leaves a select whose
+/// other arm is the value before it: `gt ? d5 : (le ? d7 : old)`. Under the
+/// outer arm the inner condition is settled, so what the register held
+/// before is not read, and is no parameter of the function. Of two opposite
+/// relations between floating-point values the one that is false for a NaN
+/// is kept: `a < b ? 1 : 2`, not `!(a < b) ? 2 : 1`.
+fn select_opposite_condition(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Select { c, t, f } = cx.op(v) else {
+        return None;
+    };
+    (cx.class(v) == Class::Int).then_some(())?;
+    for (outer_truth, inner) in [(true, t), (false, f)] {
+        let Op::Select {
+            c: inner_condition,
+            t: inner_true,
+            f: inner_false,
+        } = cx.op(inner)
+        else {
+            continue;
+        };
+        let Some(same) = same_or_opposite(cx, c, inner_condition) else {
+            continue;
+        };
+        let (chosen, discarded) = if outer_truth == same {
+            (inner_true, inner_false)
+        } else {
+            (inner_false, inner_true)
+        };
+        if !reads_no_memory(cx, discarded) {
+            continue;
+        }
+        cx.consume(inner);
+        let (t, f) = if outer_truth {
+            (chosen, f)
+        } else {
+            (t, chosen)
+        };
+        let unordered = |op: &Op| {
+            matches!(op, Op::FloatCmp { pred, .. } if matches!(
+                pred,
+                FloatPred::Ult | FloatPred::Ule | FloatPred::Ugt | FloatPred::Uge
+            ))
+        };
+        return Some(Action::Rewrite(if !same && unordered(&cx.op(c)) {
+            cx.consume(c);
+            Op::Select {
+                c: inner_condition,
+                t: f,
+                f: t,
+            }
+        } else {
+            cx.consume(inner_condition);
+            Op::Select { c, t, f }
+        }));
+    }
+    None
+}
+
+/// Whether two conditions always agree (`true`) or never do (`false`), as
+/// their operands and relations show; `None` where they do not.
+fn same_or_opposite(cx: &mut Cx<'_>, a: ValueId, b: ValueId) -> Option<bool> {
+    if cx.same(a, b) {
+        return Some(true);
+    }
+    match (cx.op(a), cx.op(b)) {
+        (Op::Cmp { .. }, Op::Cmp { .. }) => {
+            let (outer, left, right) = integer_compare(cx, a)?;
+            let (inner, x, y) = integer_compare(cx, b)?;
+            let inner = if cx.same(left, x) && cx.same(right, y) {
+                inner
+            } else if cx.same(left, y) && cx.same(right, x) {
+                swap(inner)
+            } else {
+                return None;
+            };
+            (inner == outer || inner == negate(outer)).then_some(inner == outer)
+        }
+        (
+            Op::FloatCmp {
+                pred: outer,
+                compare: a,
+            },
+            Op::FloatCmp {
+                pred: inner,
+                compare: b,
+            },
+        ) => (cx.same(a, b) && (inner == outer || inner == outer.negated()))
+            .then_some(inner == outer),
+        // An A32 or A64 condition and the one with its low bit inverted;
+        // 14 and 15 both always hold.
+        (
+            Op::Cond {
+                cc: CondCode::Arm32(outer),
+                flags: a,
+            },
+            Op::Cond {
+                cc: CondCode::Arm32(inner),
+                flags: b,
+            },
+        )
+        | (
+            Op::Cond {
+                cc: CondCode::Aarch64(outer),
+                flags: a,
+            },
+            Op::Cond {
+                cc: CondCode::Aarch64(inner),
+                flags: b,
+            },
+        ) => (outer < 14 && outer ^ inner <= 1 && cx.same(a, b)).then_some(inner == outer),
+        _ => None,
+    }
+}
+
+/// Whether a value can lose a reader without a read of memory losing its
+/// last one: a read the code makes stays in the text.
+fn reads_no_memory(cx: &mut Cx<'_>, value: ValueId) -> bool {
+    let mut work: smallvec::SmallVec<[ValueId; 16]> = smallvec::smallvec![value];
+    let mut next = 0;
+    while let Some(&value) = work.get(next) {
+        next += 1;
+        if let Some(inputs) = cx.phi_inputs(value) {
+            for input in inputs {
+                if !work.contains(&input) {
+                    work.push(input);
+                }
+            }
+        } else {
+            match cx.op(value) {
+                op if op.is_leaf() => {}
+                // The call itself stays.
+                Op::CallResult { .. } => {}
+                Op::Load { .. } | Op::Intrinsic { .. } | Op::Result { .. } | Op::Call(_) => {
+                    return false;
+                }
+                op => op.for_each_operand(|operand| {
+                    if !work.contains(&operand) {
+                        work.push(operand);
+                    }
+                }),
+            }
+        }
+        if work.len() > 16 {
+            return false;
+        }
+    }
+    true
+}
+
 /// On the equality arm of `x == 0`, the value of `x` and its
 /// integer extensions or extracts is zero.
 fn select_equal_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
@@ -1435,6 +1631,30 @@ fn build_form(
                 b: zero,
             }))
         }
+        Form::LeftZero(pred) => {
+            if !operands_fit {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred,
+                a: def.a,
+                b: zero,
+            }))
+        }
+        Form::RightSet(set) => {
+            if !operands_fit || cx.bits(def.b) != def.bits {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred: if set { Pred::Ne } else { Pred::Eq },
+                a: def.b,
+                b: zero,
+            }))
+        }
         Form::SumCarry { set } => {
             if !operands_fit || cx.bits(def.b) != def.bits {
                 return None;
@@ -1609,7 +1829,7 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
                     .get(usize::from(index))
                     .is_some_and(|&var| cx.is_variable(var, &Variable::Nzcv))
         }
-        IntrinsicDef::Value { .. } => false,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Fence { .. } => false,
     };
     compares.then_some(())?;
     let pred = conditions::float_recipe(code)?;
@@ -1647,7 +1867,7 @@ fn cond_arm32_float_compare(cx: &mut Cx<'_>, code: u8, flags: ValueId) -> Option
                 .get(usize::from(index))
                 .is_some_and(|&var| cx.is_variable(var, &Variable::Nzcv))
         }
-        IntrinsicDef::Value { .. } => false,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Fence { .. } => false,
     };
     transfers.then_some(())?;
     let [nzcv] = cx.intrinsic_args(transfer)?[..] else {
@@ -1692,7 +1912,7 @@ fn effect_of(
             writes,
             ..
         } => Some((effect.as_ref().clone(), reads.clone(), writes.clone(), args)),
-        IntrinsicDef::Value { .. } => None,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Fence { .. } => None,
     }
 }
 
@@ -1807,7 +2027,7 @@ fn cond_x86_bit_test(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
             ),
             _ => return None,
         },
-        IntrinsicDef::Value { .. } => return None,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Fence { .. } => return None,
     };
     if !matches!(bits, 16 | 32 | 64) || usize::from(slice.bits) != usize::from(bits) {
         return None;

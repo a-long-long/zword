@@ -571,14 +571,23 @@ pub fn query(root: &Path, path: &Path, view: View, options: &QueryOptions) -> Re
             let analysis = kernel_symbols::analyze_cached(root, cache)
                 .ok()
                 .map(|(a, _)| a);
-            json!({
+            let mut answer = json!({
                 "pointer": read,
                 "auth_key": read.auth.map(|auth| auth.key_name()),
                 "target_name": read.target.and_then(|target| analysis.as_ref()
                     .and_then(|analysis| analysis.name_at(target).map(name_json))),
                 "target_image": read.target.and_then(|target| cache.image_for(target))
                     .map(|image| &image.bundle_id),
-            })
+            });
+            if read.provenance == crate::kernelcache::PointerProvenance::ChainedFixup
+                && let crate::kernelcache::FixupSummary::Chained {
+                    inferred_local_level: Some(level),
+                    ..
+                } = &cache.fixup_summary
+            {
+                answer["pointer"]["inferred_local_level"] = json!(level);
+            }
+            answer
         }
         View::Callers => {
             let analysis = analysis.as_ref().unwrap();
@@ -688,8 +697,12 @@ fn kext_binary_id_inner(
             json!({
                 "collection_binary_id": binary_id,
                 "kext": image.bundle_id,
-                "note": "a prelinked kernelcache is analyzed as one image; addresses of every \
-                         kext are valid",
+                "note": if opened.cache.reserved_prelink {
+                    "the standalone kernel is analyzed as one image"
+                } else {
+                    "a prelinked kernelcache is analyzed as one image; addresses of every \
+                     kext are valid"
+                },
             }),
         )),
     }

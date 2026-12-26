@@ -513,6 +513,97 @@ fn a_long_string_is_cut_and_says_how_long_it_is() {
 }
 
 #[test]
+fn pe_string_probes_charge_the_preceding_byte_at_the_function_limit() {
+    let body = |count: u32| {
+        let mut code = Vec::new();
+        for i in 1..=count {
+            // mov qword ptr [rcx + 8*(i-1)], i*0x2000
+            code.extend([0x48, 0xc7, 0x81]);
+            code.extend(((i - 1) * 8).to_le_bytes());
+            code.extend((i * 0x2000).to_le_bytes());
+        }
+        code.push(0xc3);
+        let mut graph = crate::analysis::test_x64_graph(&code, 0x1000, 0x1000);
+        graph.format = "pe".to_owned();
+        graph
+    };
+    let last = body(32);
+    let graph = body(33);
+
+    // Each failed wide probe costs 257 plus the retry length plus one.
+    // After 29 full retries and one of 3000 bytes, 1490 bytes remain.
+    // The 31st leaves exactly 'left' for the string at 0x40000.
+    for left in [256, 255, 257, 514, 515, 0, 1, 258, 392] {
+        let sections = (1_u64..=32)
+            .map(|i| {
+                let len = match i {
+                    1..=29 => 4098,
+                    30 => 3000,
+                    31 => 1490 - 257 - 1 - left,
+                    _ => 257,
+                };
+                let mut bytes = vec![0; len + 2];
+                if i == 32 {
+                    bytes[2..258].fill(b'x');
+                }
+                Section {
+                    start: i * 0x2000 - 2,
+                    bytes,
+                    pure: false,
+                }
+            })
+            .collect();
+        let image = Image {
+            sections,
+            wide: true,
+            data: vec![],
+            functions: vec![],
+        };
+        let output = run(&graph, &image);
+        let stats = output.emitted.as_ref().unwrap().calls.constants.stats;
+        // Only 257 + 258 pays for both probes through the terminator.
+        if left == 0 {
+            assert_eq!(stats.examined, 31);
+        } else {
+            assert_eq!(stats.examined, 32, "{left}");
+        }
+        assert_eq!(stats.bytes_read as usize, MAX_BYTES, "{left}");
+        assert!(stats.limited, "{left}");
+        assert_eq!(stats.strings, u32::from(left == 515), "{left}");
+        assert_eq!(text(&output).contains("truncated, 256 bytes"), left == 515);
+
+        // Reaching the bound also counts when no later constant is skipped.
+        let ending = run(&last, &image);
+        assert_eq!(
+            ending.emitted.as_ref().unwrap().calls.constants.stats,
+            stats
+        );
+
+        // The unnamed path still receives the selected profile, even when
+        // it looks up plain windows instead of readable-structure windows.
+        let unnamed = profile::without_names(profile::current());
+        for request in [unnamed, profile::without_readable_structure(unnamed)] {
+            let plain = pipeline::run_with(&graph, &Context::for_profile(request), &image);
+            assert!(plain.profile.has_ssa_provenance() && !plain.profile.has_names());
+            assert_eq!(plain.emitted.as_ref().unwrap().calls.constants.stats, stats);
+        }
+
+        if left == 256 {
+            // Released plans retried after spending 257 of the last 256.
+            let old = pipeline::run_with(
+                &graph,
+                &Context::for_profile(profile::before_ssa_provenance()),
+                &image,
+            );
+            let stats = old.emitted.as_ref().unwrap().calls.constants.stats;
+            assert_eq!(stats.bytes_read as usize, MAX_BYTES + 259);
+            assert_eq!(stats.strings, 1);
+            assert!(text(&old).contains("truncated, 256 bytes"));
+        }
+    }
+}
+
+#[test]
 fn mixed_sections_take_only_text_that_starts_after_a_terminator() {
     let mixed = |bytes: &[u8], previous| {
         string_literal(&window(bytes, previous, false), 0x1000).map(|literal| literal.text)

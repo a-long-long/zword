@@ -1330,6 +1330,20 @@ pub fn layout_for_target(tag: &str, target: AbiLayouts) -> Option<&'static Layou
     table.iter().copied().find(|layout| layout.tag == tag)
 }
 
+/// The layout of any table here with `tag` and `size`, whatever its
+/// target: how a callee log names a layout it records (the wrapper-pointer
+/// layer). The targets' `stat` layouts share a tag and differ in size.
+pub fn layout_by_tag_and_size(tag: &str, size: u32) -> Option<&'static Layout> {
+    [
+        AbiLayouts::LinuxX64,
+        AbiLayouts::LinuxArm64,
+        AbiLayouts::Windows64,
+    ]
+    .into_iter()
+    .filter_map(|target| layout_for_target(tag, target))
+    .find(|layout| layout.size == size)
+}
+
 /// The documented size, in bytes, of a Windows structure whose fields
 /// these tables do not hold, by its tag, for PE32+ images (LLP64, 8-byte
 /// pointers). Used only to bound a frame object whose address a prototype

@@ -188,16 +188,43 @@ pub fn inspect(path: &Path, offset: usize, limit: usize) -> Result<MachFilesetIn
 }
 
 pub fn inspect_image(path: &Path, ordinal: usize) -> Result<MachFilesetImageInspection> {
-    Source::open(path)?.inspect_image(ordinal)
+    Ok(Source::open(path)?.inspect_image(ordinal)?.0)
 }
 
 pub(crate) fn open_image(
     path: &Path,
     ordinal: usize,
 ) -> Result<(File, MachFilesetImageInspection)> {
-    let mut source = Source::open(path)?;
-    let image = source.inspect_image(ordinal)?;
-    Ok((source.file, image))
+    let opened = open_image_with_context(path, ordinal)?;
+    Ok((opened.file, opened.inspection))
+}
+
+pub(crate) struct OpenedImage {
+    pub(crate) file: File,
+    pub(crate) inspection: MachFilesetImageInspection,
+    pub(crate) container: Option<MachFilesetHeader>,
+    pub(crate) size: u64,
+    pub(crate) stamp: crate::snapshot_verify::Stamp,
+}
+
+/// The outer header, when present, was parsed on the same handle as the
+/// complete selected image. Keep it separate from the member inspection.
+pub(crate) fn open_image_with_context(path: &Path, ordinal: usize) -> Result<OpenedImage> {
+    let file = File::open(path)?;
+    let stamp = crate::snapshot_verify::stamp(&file)?;
+    let mut source = Source::from_file(file)?;
+    let (inspection, container) = source.inspect_image(ordinal)?;
+    anyhow::ensure!(
+        stamp == crate::snapshot_verify::stamp(&source.file)?,
+        "fileset parent changed"
+    );
+    Ok(OpenedImage {
+        file: source.file,
+        inspection,
+        container,
+        size: source.len,
+        stamp,
+    })
 }
 
 pub fn read_image_bytes(
@@ -208,7 +235,7 @@ pub fn read_image_bytes(
     limit: usize,
 ) -> Result<MachFilesetBytes> {
     let mut source = Source::open(path)?;
-    let image = source.inspect_image(ordinal)?;
+    let (image, _) = source.inspect_image(ordinal)?;
     let mut result = MachFilesetBytes {
         status: image.status,
         warnings: image.warnings,
@@ -261,7 +288,10 @@ struct Source {
 
 impl Source {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    fn from_file(file: File) -> io::Result<Self> {
         let len = file.metadata()?.len();
         Ok(Self { file, len })
     }
@@ -367,7 +397,10 @@ impl Source {
         ))
     }
 
-    fn inspect_image(&mut self, ordinal: usize) -> Result<MachFilesetImageInspection> {
+    fn inspect_image(
+        &mut self,
+        ordinal: usize,
+    ) -> Result<(MachFilesetImageInspection, Option<MachFilesetHeader>)> {
         let mut result = MachFilesetImageInspection {
             status: MachFilesetStatus::Complete,
             warnings: Vec::new(),
@@ -375,18 +408,22 @@ impl Source {
             header: None,
             segments: Vec::new(),
         };
-        if let Err(Problem(status, detail)) = self.populate_image(ordinal, &mut result)? {
-            result.status = status;
-            result.warnings.push(detail.into());
-        }
-        Ok(result)
+        let container = match self.populate_image(ordinal, &mut result)? {
+            Ok(header) => Some(header),
+            Err(Problem(status, detail)) => {
+                result.status = status;
+                result.warnings.push(detail.into());
+                None
+            }
+        };
+        Ok((result, container))
     }
 
     fn populate_image(
         &mut self,
         ordinal: usize,
         result: &mut MachFilesetImageInspection,
-    ) -> io::Result<ParseResult<()>> {
+    ) -> io::Result<ParseResult<MachFilesetHeader>> {
         let mut container = None;
         let entries = match self.inventory(&mut container)? {
             Ok(entries) => entries,
@@ -411,14 +448,15 @@ impl Source {
                 Err(problem) => return Ok(Err(problem)),
             };
         let header = result.header.as_ref().unwrap();
-        if header.cpu_type != container.as_ref().unwrap().cpu_type {
+        let container = container.unwrap();
+        if header.cpu_type != container.cpu_type {
             return Ok(Err(malformed(
                 "selected image CPU type differs from the fileset CPU type",
             )));
         }
         match parse_segments(layout, &commands, header, entry, self.len) {
             Ok(segments) => {
-                let outer_metadata_size = container.as_ref().unwrap().header_and_commands_size;
+                let outer_metadata_size = container.header_and_commands_size;
                 if segments.iter().any(|segment| {
                     segment.file_size > 0 && segment.file_offset < outer_metadata_size
                 }) {
@@ -444,7 +482,7 @@ impl Source {
                     )));
                 }
                 result.segments = segments;
-                Ok(Ok(()))
+                Ok(Ok(container))
             }
             Err(problem) => Ok(Err(problem)),
         }

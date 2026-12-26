@@ -39,11 +39,12 @@
 //! left-out or folded statement on the line that holds its place, in tree
 //! order: a folded call runs before the line that reads it.
 
-use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
+use super::calls::{CallTable, CarriedAs, Frame, entry_stack_offset, stack_pointer};
 use super::emit::{Kind, Node, Stmt, Tree, VarIx, printed_operands, terminator_operands};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, VarId,
 };
+use super::overwritten::{Escapes, is_stack_pointer};
 use std::collections::HashMap;
 
 use crate::ir::{BinaryOp, CallConvention};
@@ -86,6 +87,9 @@ pub struct Plan {
     pub quiet_probes: Vec<u64>,
     /// Stores of the stack canary left out of the text.
     pub quiet_canary_stores: usize,
+    /// Whether one stays in the text, for the accesses it orders. The checks
+    /// of the canary are left out all the same.
+    pub shown_canary_store: bool,
     /// Whether one of them copies Darwin's guard (`___stack_chk_guard`),
     /// not the one at `fs:0x28`.
     pub quiet_darwin_canary: bool,
@@ -197,6 +201,7 @@ pub fn plan(
     convention: Option<CallConvention>,
     use_types: bool,
     lane_loads: bool,
+    shown_stores: bool,
 ) -> Plan {
     let count = function.values.len();
     let mut planner = Planner {
@@ -225,11 +230,17 @@ pub fn plan(
     planner.quiet_probes();
     planner.quiet_canary();
     planner.quiet_argument_stores(convention, use_types);
-    planner.quiet_overwritten_stores(convention);
+    planner.quiet_overwritten_stores(convention, shown_stores);
     planner.tally_nodes(&tree.nodes, 0);
     planner.folds(&tree.nodes, 0);
     for value in std::mem::take(&mut planner.twice) {
         planner.plan.fold[value as usize] = false;
+    }
+    // A read of a device stays the statement it is.
+    if function.device_memory {
+        for (id, fold) in planner.plan.fold.iter_mut().enumerate() {
+            *fold = *fold && !function.device_load(id as ValueId);
+        }
     }
     planner.keep_one_named_call();
     // After the folds: none of them reads past a statement this leaves
@@ -348,8 +359,13 @@ impl Planner<'_> {
                         self.tally(operand, 0);
                     }
                     self.give_back(operands);
-                    // A tail call also shows the register it carries.
-                    if let Some(carried) = self.calls.of_block(*block).and_then(|call| call.carried)
+                    // A tail call also shows the register it carries. One
+                    // that the callee reads is among the operands.
+                    if let Some(carried) = self
+                        .calls
+                        .of_block(*block)
+                        .filter(|call| call.carried_as == CarriedAs::ReturnRegister)
+                        .and_then(|call| call.carried)
                     {
                         self.tally(carried.value, 0);
                     }
@@ -558,7 +574,9 @@ impl Planner<'_> {
             Node::If { cond, .. } => self.scan(cond.value, var, 0),
             Node::Exit { block } => {
                 let call = self.calls.of_block(*block);
-                if call.is_some_and(|call| call.carried.is_some() || call.selector.is_some()) {
+                if call.is_some_and(|call| {
+                    call.carried.is_some() || !call.inputs.is_empty() || call.selector.is_some()
+                }) {
                     return false;
                 }
                 match &self.function.blocks[*block as usize].term {
@@ -591,11 +609,9 @@ impl Planner<'_> {
                     unordered |= bad;
                 }
                 self.give_back(operands);
-                if self
-                    .calls
-                    .of_block(*block)
-                    .is_some_and(|call| call.carried.is_some() || call.selector.is_some())
-                {
+                if self.calls.of_block(*block).is_some_and(|call| {
+                    call.carried.is_some() || !call.inputs.is_empty() || call.selector.is_some()
+                }) {
                     return false;
                 }
                 (reads, unordered)
@@ -627,6 +643,36 @@ impl Planner<'_> {
         (!further).then_some(var)
     }
 
+    /// The variable of a call's floating-point result, when that is all of the
+    /// call something reads and the return of `block` hands it on as the
+    /// callee returned it: in the callee's width, or the register as a whole.
+    /// The return prints nothing else, so the call has nothing beside it.
+    fn handed_float(&mut self, call: ValueId, binds: &[ValueId], block: BlockId) -> Option<VarIx> {
+        let mut read = binds
+            .iter()
+            .filter_map(|&bind| self.tree.var(bind).map(|var| (bind, var)));
+        let (bind, var) = read.next()?;
+        if read.next().is_some() {
+            return None;
+        }
+        let function = self.function;
+        let Terminator::Return { values, .. } = &function.blocks[block as usize].term else {
+            return None;
+        };
+        let mut operands = self.scratch.pop().unwrap_or_default();
+        terminator_operands(function, self.calls, block, &mut operands);
+        let alone = operands.len() == 1;
+        self.give_back(operands);
+        if !alone {
+            return None;
+        }
+        let shown = super::emit::float_returned(function, values)?;
+        let whole = shown == bind;
+        let narrowed = function.float_handed.contains(&call);
+        (super::emit::handed_float(function, shown) == Some(bind) && (whole || narrowed))
+            .then_some(var)
+    }
+
     /// The variable of a call's single result that the return right after
     /// it reads once. Whatever else assigns or reads the variable, nothing
     /// reads it after that return.
@@ -649,7 +695,9 @@ impl Planner<'_> {
         {
             return None;
         }
-        let var = self.single_value_var(binds)?;
+        let Some(var) = self.single_value_var(binds) else {
+            return self.handed_float(value, binds, *block);
+        };
         // The returned expression reads the result once, with nothing the
         // call could change beside it.
         self.reader(next, var).then_some(var)
@@ -967,12 +1015,24 @@ impl Planner<'_> {
     /// load at all, no call and no other effect that reads or writes
     /// memory, and the later store writes at least the same bytes, at the
     /// same frame offset or through the same address value.
-    fn quiet_overwritten_stores(&mut self, convention: Option<CallConvention>) {
+    ///
+    /// With `shown_stores` (`PassSet::SHOWN_STORES`) only a store to a
+    /// proven slot of the frame whose address has not left the function
+    /// before the later store is marked: a write to any other address may
+    /// be seen by a device, a handler or another thread (`overwritten`).
+    ///
+    /// A store that orders the accesses around it is never marked, here or
+    /// by the passes below (`memory_order`); a fence between two stores to a
+    /// slot only this function can reach does not keep the first.
+    fn quiet_overwritten_stores(&mut self, convention: Option<CallConvention>, shown_stores: bool) {
         let function = self.function;
-        let sp = convention.and_then(stack_pointer).and_then(|root| {
-            function.vars.iter().position(
-                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
-            )
+        let root = convention.and_then(stack_pointer);
+        let sp = function.vars.iter().position(|var| match &var.variable {
+            Variable::Register { root: name } => match root {
+                Some(root) => name == root,
+                None => shown_stores && is_stack_pointer(name),
+            },
+            _ => false,
         });
         let place = |addr: ValueId| -> (Option<i64>, ValueId) {
             (
@@ -980,12 +1040,16 @@ impl Planner<'_> {
                 addr,
             )
         };
-        for block in &function.blocks {
+        // Made for the first pair of the function: few have one.
+        let mut escapes = None;
+        for (index, block) in function.blocks.iter().enumerate() {
             for (position, &id) in block.body.iter().enumerate() {
                 let Op::Store { addr, v, .. } = function.value(id).op else {
                     continue;
                 };
-                if self.tree.kind.get(id as usize) != Some(&Kind::Effect) || self.plan.is_quiet(id)
+                if self.tree.kind.get(id as usize) != Some(&Kind::Effect)
+                    || self.plan.is_quiet(id)
+                    || function.memory_order(id).is_some()
                 {
                     continue;
                 }
@@ -994,10 +1058,15 @@ impl Planner<'_> {
                 // A MIPS executable can perform device I/O through an
                 // address outside its stack. A later write to that address
                 // does not establish that the first write had no observer.
-                if convention == Some(CallConvention::MipsO32) && frame.is_none() {
+                if (shown_stores || convention == Some(CallConvention::MipsO32)) && frame.is_none()
+                {
                     continue;
                 }
-                for &later in block.body[position + 1..].iter().take(MAX_OVERWRITE_SCAN) {
+                if frame.is_none() && function.observed_store(addr) {
+                    continue;
+                }
+                let scanned = block.body[position + 1..].iter().take(MAX_OVERWRITE_SCAN);
+                for (ahead, &later) in scanned.enumerate() {
                     let value = function.value(later);
                     match value.op {
                         Op::Store {
@@ -1014,6 +1083,18 @@ impl Planner<'_> {
                                 _ => other == addr && width >= bytes,
                             };
                             if covers {
+                                if shown_stores
+                                    && let (Some(start), Some(sp)) = (frame, sp)
+                                    && escapes
+                                        .get_or_insert_with(|| Escapes::new(function, sp as VarId))
+                                        .reaches(
+                                            index,
+                                            position + 1 + ahead,
+                                            start.saturating_add(bytes),
+                                        )
+                                {
+                                    break;
+                                }
                                 self.plan.quiet[id as usize] = true;
                                 self.plan.quiet_overwritten_stores += 1;
                                 break;
@@ -1133,7 +1214,9 @@ impl Planner<'_> {
                 let Op::Store { addr, v, .. } = function.value(id).op else {
                     continue;
                 };
-                if self.tree.kind.get(id as usize) != Some(&Kind::Effect) || self.plan.is_quiet(id)
+                if self.tree.kind.get(id as usize) != Some(&Kind::Effect)
+                    || self.plan.is_quiet(id)
+                    || function.memory_order(id).is_some()
                 {
                     continue;
                 }
@@ -1172,10 +1255,19 @@ impl Planner<'_> {
                             .iter()
                             .any(|arg| match arg.place {
                                 super::calls::ArgPlace::Stack { offset: place } => {
-                                    // 68000 family: the store writes the
+                                    // Big-endian memory: the store writes the
                                     // swap of the argument the call shows.
+                                    // 32-bit x86: the store writes the
+                                    // register the call shows the low
+                                    // bits of.
                                     (arg.value == v
-                                        || (convention == Some(CallConvention::M68kGcc)
+                                        || (matches!(function.value(v).op,
+                                            Op::Insert { lo: 0, v: low, .. } if low == arg.value)
+                                            && recovered
+                                                .narrowed
+                                                .iter()
+                                                .any(|(narrowed, _)| *narrowed == arg.place))
+                                        || (super::emit::big_endian_memory(convention)
                                             && super::emit::whole_byte_swap(function, v)
                                                 == Some(arg.value)))
                                         && sp_at_call.checked_add(i64::from(place)) == Some(offset)
@@ -1251,7 +1343,7 @@ impl Planner<'_> {
                         if let Target::Indirect { value: target } = site.target {
                             refuse(target, &mut bad);
                         }
-                        for arg in &call.args {
+                        for arg in call.args.iter().copied().chain(call.register_inputs()) {
                             refuse(arg.value, &mut bad);
                         }
                     }
@@ -1306,6 +1398,15 @@ impl Planner<'_> {
             if self.tree.kind.get(store as usize) != Some(&Kind::Effect) {
                 continue;
             }
+            let darwin_guard = |function: &Function| match function.value(store).op {
+                Op::Store { v, .. } => !super::condense_canary::is_guard_load(function, v),
+                _ => false,
+            };
+            if function.memory_order(store).is_some() {
+                self.plan.shown_canary_store = true;
+                self.plan.quiet_darwin_canary |= darwin_guard(function);
+                continue;
+            }
             let lanes = self.lane_loads;
             let read = function.values.iter().enumerate().any(|(id, _)| {
                 let Some((addr, bytes)) = function.memory_read(id as ValueId, lanes) else {
@@ -1322,10 +1423,7 @@ impl Planner<'_> {
             if !read {
                 self.plan.quiet[store as usize] = true;
                 self.plan.quiet_canary_stores += 1;
-                if let Op::Store { v, .. } = function.value(store).op {
-                    self.plan.quiet_darwin_canary |=
-                        !super::condense_canary::is_guard_load(function, v);
-                }
+                self.plan.quiet_darwin_canary |= darwin_guard(function);
             }
         }
     }
@@ -1489,7 +1587,7 @@ impl Planner<'_> {
                                 .is_none_or(|kind| *kind == Kind::Skip)
                     })
                 });
-                if only_checks && value.class == Class::Mem {
+                if only_checks && value.class == Class::Mem && function.memory_order(id).is_none() {
                     self.plan.quiet[id as usize] = true;
                     self.plan.quiet_cookie_stores += 1;
                 }

@@ -75,6 +75,30 @@ pub struct RawFirmwareView {
     /// graphs and plans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abi: Option<String>,
+    /// The console whose memory map and rules the image follows (`gba`,
+    /// see `crate::gba_view`); absent from every other view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+}
+
+impl RawFirmwareView {
+    /// The length of the file at `parent`, which holds every segment.
+    pub(crate) fn parent_size(&self, parent: &Path) -> Result<u64> {
+        let length = std::fs::metadata(parent)?.len();
+        ensure!(
+            self.segments.iter().all(|segment| segment
+                .file_offset
+                .checked_add(segment.file_size)
+                .is_some_and(|end| end <= length)),
+            "a raw firmware segment extends beyond its parent"
+        );
+        Ok(length)
+    }
+
+    /// Whether this is a view of a Game Boy Advance ROM.
+    pub(crate) fn is_gba(&self) -> bool {
+        self.platform.as_deref() == Some(crate::gba::FORMAT)
+    }
 }
 
 /// An entry point of a view besides its `entry`.
@@ -83,6 +107,9 @@ pub struct ViewEntry {
     pub address: u64,
     /// The vector's name (`autovector_level_6`), or `user_entry`.
     pub name: String,
+    /// The instruction set there; only in a GBA view, which has two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ArmMode>,
     /// File offset of the four vector bytes that hold the address; absent
     /// for an address the user gave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,8 +150,18 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
         "raw firmware view architecture must be aarch64, arm, m68k or m68020"
     );
     ensure!(
-        view.entries.is_empty() || m68k,
+        view.entries.is_empty() || m68k || view.is_gba(),
         "raw firmware view entries need a 68000-family architecture"
+    );
+    ensure!(
+        view.platform.is_none() || view.is_gba() && view.architecture == "arm",
+        "raw firmware view platform must be gba with the arm architecture"
+    );
+    ensure!(
+        view.entries
+            .iter()
+            .all(|entry| entry.mode.is_some() == view.is_gba()),
+        "raw firmware view entry modes belong to GBA views, which need them"
     );
     ensure!(
         view.abi.as_deref()
@@ -747,6 +784,7 @@ pub fn select(
                     base: child.vm_address,
                     entries: Vec::new(),
                     abi: None,
+                    platform: None,
                     base_state: if declared { "declared" } else { "app_table" }.to_owned(),
                     base_confidence: if declared { "declared" } else { "table" }.to_owned(),
                     layout_state: "declared".to_owned(),
@@ -769,7 +807,7 @@ pub fn select(
     publish_view(root, view, report)
 }
 
-fn publish_view(
+pub(crate) fn publish_view(
     root: &Path,
     view: RawFirmwareView,
     mut report: Value,
@@ -830,6 +868,7 @@ fn raw_view(
         base: Some(base),
         entries: Vec::new(),
         abi: None,
+        platform: None,
         base_state: inspection.base.state.to_owned(),
         base_confidence: inspection.base.confidence.to_owned(),
         layout_state: layout.state.to_owned(),
@@ -913,6 +952,7 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
         segments,
         entries: Vec::new(),
         abi: None,
+        platform: None,
     };
     Ok(publish_view(root, view, report)?.2)
 }
@@ -1034,6 +1074,7 @@ pub(crate) fn m68k(
                     address: vector.address,
                     name: name.clone(),
                     slot: Some(slot),
+                    mode: None,
                 });
             }
             // Vectors that name no code of the image are counted, not listed.
@@ -1059,6 +1100,7 @@ pub(crate) fn m68k(
                 address,
                 name: "user_entry".to_owned(),
                 slot: None,
+                mode: None,
             });
         }
     }
@@ -1152,12 +1194,16 @@ pub(crate) fn m68k(
         segments,
         entries,
         abi: (abi != crate::m68k::Abi::None).then(|| abi.name().to_owned()),
+        platform: None,
     };
     Ok(publish_view(root, view, report)?.2)
 }
 
 /// Warnings an analysis of a view must carry: what was inferred.
 pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
+    if view.is_gba() {
+        return crate::gba_view::warnings(view);
+    }
     let mut warnings = Vec::new();
     if view.base_state != "declared" {
         warnings.push(format!(
@@ -1204,6 +1250,7 @@ mod tests {
             base: Some(0x1000),
             entries: Vec::new(),
             abi: None,
+            platform: None,
             base_state: "inferred".into(),
             base_confidence: "high".into(),
             layout_state: "inferred_layout".into(),

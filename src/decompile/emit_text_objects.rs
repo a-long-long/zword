@@ -108,7 +108,9 @@ impl Printer<'_> {
         offset: u32,
         bits: u16,
     ) -> Vec<(&'static Member, u32)> {
-        let zero = matches!(self.function.value(store).op, Op::Store { v, .. }
+        // One store that orders the others is not shown as several.
+        let zero = self.function.memory_order(store).is_none()
+            && matches!(self.function.value(store).op, Op::Store { v, .. }
             if self.tree.var(v).is_none()
                 && matches!(self.function.value(v).op, Op::Const(c) if c.get() == 0));
         let mut members = Vec::new();

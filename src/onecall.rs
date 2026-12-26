@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -40,6 +40,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    analysis::{InstructionSet, observed_arm_mode_with},
+    arm32::ArmMode,
     decomp_store,
     decompile::{SourceLine, SourceSpan, provenance::Provenance, tokens::TokenKind},
     discovery::DiscoveryStatus,
@@ -48,8 +50,9 @@ use crate::{
         NameQuery,
     },
     image::Image,
+    image::loader_slots::PARTIAL_IMPORTS_WARNING_PREFIX as MISSING_IMPORTS_WARNING_PREFIX,
     lookup::{self, OpenedImage, QuickOutcome},
-    pe_metadata::PeImportTable,
+    pe_metadata::{PARTIAL_IMPORTS_WARNING_PREFIX, PeImportTable},
     quick_refs::{self, BuildOutcome, PartialRows, QuickRefs, RefKind, ReferenceSource, Row},
     store, strings,
 };
@@ -597,6 +600,26 @@ fn import_open_file_inner(
     })
 }
 
+/// The CLI's universal-image check for a stored ID. Only a verified
+/// snapshot of that ID can supply the ordinary Mach-O classification.
+#[doc(hidden)]
+pub fn is_universal_id(root: &Path, binary_id: &str) -> bool {
+    let Ok(snapshot) = store::open_snapshot(root, binary_id) else {
+        return false;
+    };
+    if !matches!(
+        crate::artifact::kind(&snapshot),
+        Ok(crate::artifact::ArtifactKind::MachO)
+    ) {
+        return false;
+    }
+    if crate::artifact::is_universal_macho(&snapshot).unwrap_or(false) {
+        return true;
+    }
+    function_index::remember_verified_macho(binary_id, snapshot);
+    false
+}
+
 /// Resolve a CLI target: a binary ID as given, or a local file path.
 pub fn resolve_cli_target(root: &Path, text: &str, max_input_bytes: u64) -> Result<Target> {
     if is_binary_id(text) {
@@ -977,7 +1000,7 @@ impl Budget {
         }
     }
 
-    fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.ms.map(|ms| self.started + Duration::from_millis(ms))
     }
 
@@ -1037,6 +1060,10 @@ pub struct Session<'a> {
     /// at most once, and only when an index must be built or code analyzed.
     pub open: &'a dyn Fn() -> Result<(PathBuf, OpenedImage)>,
     pub cache: Option<&'a IndexCache>,
+    /// Set when an answer used a function index that must be checked
+    /// again on the next call. Shared with any second pass of this call.
+    #[doc(hidden)]
+    pub unchecked_index: Option<&'a AtomicBool>,
     pub budget: Budget,
     /// The call to repeat, echoed in a `preparing` result.
     pub retry: Value,
@@ -1127,6 +1154,57 @@ pub fn answer_lines(
     Ok(AnswerLines::Read(lines))
 }
 
+/// What [`Session::answer_again`] does after a first answer.
+enum Again<'a> {
+    /// No second pass applies: the first answer is what a later call
+    /// answers too.
+    Nothing,
+    /// A second pass applies and the call's budget is spent. `indexed`
+    /// says whether a function index exists for it to answer from.
+    Spent { indexed: bool },
+    /// The session of the second pass.
+    Pass(Session<'a>),
+}
+
+/// The call a `refinement` names for the repeat, from the call that was
+/// made: a budget the caller set under the default is left out, so the
+/// repeat runs with the default. That budget has just ended once, and a
+/// repeat under it would tend to end the same way. A budget at or above
+/// the default is the caller's choice to wait longer and is kept. Both
+/// shapes of a retry are covered: `arguments.budget_ms` of a tool call, and
+/// `--budget-ms N` (or `--budget-ms=N`) in a `command`.
+fn retry_with_default_budget(mut retry: Value) -> Value {
+    let low = |text: &str| text.parse::<u64>().is_ok_and(|ms| ms < DEFAULT_BUDGET_MS);
+    if let Some(arguments) = retry.get_mut("arguments").and_then(Value::as_object_mut)
+        && arguments
+            .get("budget_ms")
+            .and_then(Value::as_u64)
+            .is_some_and(|ms| ms < DEFAULT_BUDGET_MS)
+    {
+        arguments.remove("budget_ms");
+    }
+    if let Some(command) = retry.get_mut("command").and_then(Value::as_array_mut) {
+        let mut kept = Vec::with_capacity(command.len());
+        let mut words = std::mem::take(command).into_iter().peekable();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                Some("--budget-ms") if words.peek().and_then(Value::as_str).is_some_and(low) => {
+                    words.next();
+                }
+                Some(flag) if flag.strip_prefix("--budget-ms=").is_some_and(low) => {}
+                _ => kept.push(word),
+            }
+        }
+        *command = kept;
+    }
+    retry
+}
+
+/// What an answer marked by [`Session::unrefined`] lacks: the `function`
+/// row and the `index` summary of the function index, and the types a
+/// declaration takes from the function's own symbol through that row.
+pub const REFINEMENT_PENDING: [&str; 3] = ["function", "index", "declaration_types"];
+
 impl<'a> Session<'a> {
     /// The stored lines the last [`decompile`] of this session returned,
     /// when they are the `count` lines from `offset` of decompilation
@@ -1157,6 +1235,7 @@ impl<'a> Session<'a> {
             binary_id,
             open,
             cache: None,
+            unchecked_index: None,
             budget: Budget::new(None),
             retry: Value::Null,
             reply_bytes: None,
@@ -1186,14 +1265,24 @@ impl<'a> Session<'a> {
     /// when the store cannot give it the index. The call never spends more
     /// than its budget on the second pass, and never answers worse than the
     /// first answer.
+    ///
+    /// A first answer returned in place of the second pass says so: it
+    /// carries `refinement` ([`Session::unrefined`]), because its status
+    /// describes the decompilation it holds and cannot tell a client that
+    /// a repeat of the call has more. Only a call with no second pass to
+    /// make (no index exists, so a later call answers as this one) returns
+    /// the first answer unmarked.
     pub fn answer_again(
         &self,
         first: Value,
         task: impl FnOnce(&Session<'a>) -> Result<Value>,
         present: impl FnOnce(&Session<'a>, Value) -> Value,
     ) -> Value {
-        let Ok(Some(again)) = self.again() else {
-            return first;
+        let again = match self.again() {
+            Ok(Again::Pass(again)) => again,
+            Ok(Again::Nothing) => return first,
+            Ok(Again::Spent { indexed }) => return self.unrefined(first, Some(indexed)),
+            Err(_) => return self.unrefined(first, None),
         };
         let answer = match task(&again) {
             Ok(answer)
@@ -1202,13 +1291,94 @@ impl<'a> Session<'a> {
             {
                 answer
             }
-            _ => return first,
+            Ok(answer) if answer["status"] == "preparing" => {
+                return self.unrefined(first, Some(true));
+            }
+            _ => return self.unrefined(first, again.budget.spent().then_some(true)),
         };
         if again.budget.spent() {
-            return first;
+            return self.unrefined(first, Some(true));
         }
         let shown = present(&again, answer);
-        if again.budget.spent() { first } else { shown }
+        if again.budget.spent() {
+            self.unrefined(first, Some(true))
+        } else {
+            shown
+        }
+    }
+
+    /// `first`, the answer of a decompile from a declared start, marked as
+    /// lacking what [`Session::answer_again`]'s second pass adds, when it
+    /// is an answer (`complete` or `partial`). Its `status` stays: that is
+    /// the state of the decompilation it holds, as `analysis_status` is the
+    /// state of the analysis behind it. `refinement` is the state of the
+    /// second pass:
+    ///
+    /// - `state`: `pending` when the call's budget ended before the second
+    ///   pass could start or finish (`spent` is `Some`; `bounded_by` is
+    ///   then `budget_ms`, as in a `preparing` answer), `failed` when it
+    ///   ran within the budget and did not produce an answer.
+    /// - `index_stored` (pending only): whether a function index existed
+    ///   when the budget ended (`spent` holds it). With one, a repeat
+    ///   answers from it and adds everything in `pending`. Without one,
+    ///   the call did not get as far as learning whether its layers would
+    ///   build it: `pending` is then what was not attempted, and a repeat
+    ///   adds it only if an index exists by then.
+    /// - `pending`: what an answer from the function index has and this
+    ///   one lacks.
+    /// - `budget_ms`, `elapsed_ms`: the budget of the session and the time
+    ///   since it began, exactly as in the `preparing` block of a
+    ///   `preparing` answer. In the MCP server the session begins after
+    ///   any wait for another call's index build, with what that wait left
+    ///   of the call's budget, so both exclude the wait.
+    /// - `retryable`, `retry` (when the caller set one) and `message`: a
+    ///   repeat of the same call. `retry` leaves out a budget the caller
+    ///   set under the default ([`retry_with_default_budget`]).
+    fn unrefined(&self, mut first: Value, spent: Option<bool>) -> Value {
+        if !matches!(first["status"].as_str(), Some("complete" | "partial")) {
+            return first;
+        }
+        const FIRST_PASS: &str = "The pseudocode is the decompilation from the function start a \
+                                  table of the image declares. It has no function row, and its \
+                                  declaration is not typed from the function's own symbol.";
+        let mut refinement = json!({
+            "state": if spent.is_some() { "pending" } else { "failed" },
+            "pending": REFINEMENT_PENDING,
+            "budget_ms": self.budget.ms,
+            "elapsed_ms": self.budget.elapsed_ms(),
+            "retryable": true,
+            "message": match spent {
+                Some(true) => format!(
+                    "This call's budget ended before it could answer from the function index. \
+                     {FIRST_PASS} Repeat the same call for the answer with them. retry is that \
+                     call; a budget_ms set under the default ({DEFAULT_BUDGET_MS}) is left out \
+                     of it, so the default applies, and a larger one (at most {MAX_BUDGET_MS}) \
+                     is kept."
+                ),
+                Some(false) => format!(
+                    "This call's budget ended before a function index existed, so answering \
+                     from one was not attempted and pending lists what was not attempted, not \
+                     what a repeat is known to add. {FIRST_PASS} Repeat the same call: it \
+                     answers with them if a function index exists by then, and an answer \
+                     without refinement lacks nothing. retry is that call; a budget_ms set \
+                     under the default ({DEFAULT_BUDGET_MS}) is left out of it, so the default \
+                     applies, and a larger one (at most {MAX_BUDGET_MS}) is kept."
+                ),
+                None => format!(
+                    "The second pass, which answers from the function index, failed. \
+                     {FIRST_PASS} A repeat of the same call may answer with them."
+                ),
+            },
+        });
+        if let Some(indexed) = spent {
+            refinement["bounded_by"] = json!("budget_ms");
+            refinement["index_stored"] = json!(indexed);
+        }
+        if !self.retry.is_null() {
+            refinement["retry"] = retry_with_default_budget(self.retry.clone());
+        }
+        first["refinement"] = refinement;
+        first
     }
 
     /// The session of [`Session::answer_again`]'s second pass, when it
@@ -1216,15 +1386,22 @@ impl<'a> Session<'a> {
     /// call's does, with nothing built or opened yet and the index this
     /// session found, but keeps this call's deadline, and its stages stop
     /// at that deadline as this call's later stages do.
-    fn again(&self) -> Result<Option<Session<'a>>> {
-        if !self.from_tables.get() || self.budget.spent() {
-            return Ok(None);
+    fn again(&self) -> Result<Again<'a>> {
+        if !self.from_tables.get() {
+            return Ok(Again::Nothing);
+        }
+        if self.budget.spent() {
+            // Only whether an index exists is read here: nothing is built
+            // or answered after the deadline.
+            let indexed = matches!(self.stored_functions(), Ok(Some(_)));
+            return Ok(Again::Spent { indexed });
         }
         let Some(index) = self.stored_functions()? else {
-            return Ok(None);
+            return Ok(Again::Nothing);
         };
         let again = Session {
             cache: self.cache,
+            unchecked_index: self.unchecked_index,
             budget: Budget {
                 ms: self.budget.ms,
                 started: self.budget.started,
@@ -1236,7 +1413,7 @@ impl<'a> Session<'a> {
         };
         again.worked.set(self.worked.get());
         let _ = again.loaded.set(index);
-        Ok(Some(again))
+        Ok(Again::Pass(again))
     }
 
     /// What this call prepared before answering: `None` when every index it
@@ -1359,6 +1536,25 @@ impl<'a> Session<'a> {
         self.worked.get() && self.budget.spent()
     }
 
+    /// An unavailable backing can return an index for this call, but
+    /// neither the index nor an answer based on it can be kept.
+    fn note_function_index(&self, index: &FunctionIndex) {
+        if index.unchecked_backing
+            && let Some(unchecked) = self.unchecked_index
+        {
+            unchecked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn keep_functions(&self, index: &Arc<FunctionIndex>) {
+        self.note_function_index(index);
+        if !index.unchecked_backing
+            && let Some(cache) = self.cache
+        {
+            IndexCache::put(&cache.functions, self.binary_id, index.clone());
+        }
+    }
+
     /// The function index: cached, loaded, or built from the image.
     pub(crate) fn functions(&self, done: usize, total: usize) -> Stage<Arc<FunctionIndex>> {
         if let Some(index) = self.loaded.get() {
@@ -1433,9 +1629,7 @@ impl<'a> Session<'a> {
                 built
             }
         };
-        if let Some(cache) = self.cache {
-            IndexCache::put(&cache.functions, self.binary_id, index.clone());
-        }
+        self.keep_functions(&index);
         Ok(Ok(index))
     }
 
@@ -1452,7 +1646,10 @@ impl<'a> Session<'a> {
             return Ok(Some(index));
         }
         Ok(match function_index::load(self.root, self.binary_id)? {
-            function_index::Stored::Ready(index) => Some(Arc::new(index)),
+            function_index::Stored::Ready(index) => {
+                self.note_function_index(&index);
+                Some(Arc::new(index))
+            }
             function_index::Stored::Absent | function_index::Stored::Damaged(_) => None,
         })
     }
@@ -1506,9 +1703,7 @@ impl<'a> Session<'a> {
             function_index::load(self.root, self.binary_id)?
         {
             let index = Arc::new(index);
-            if let Some(cache) = self.cache {
-                IndexCache::put(&cache.functions, self.binary_id, index.clone());
-            }
+            self.keep_functions(&index);
             let _ = self.loaded.set(index);
             return Ok(None);
         }
@@ -1719,7 +1914,7 @@ impl<'a> Session<'a> {
 }
 
 fn index_summary(index: &FunctionIndex) -> Value {
-    json!({
+    let mut summary = json!({
         "index_id": index.index_id(),
         "status": index.header.status,
         "functions": index.len(),
@@ -1731,7 +1926,22 @@ fn index_summary(index: &FunctionIndex) -> Value {
         "symbol_tables": index.header.symbol_tables,
         "not_read": index.header.not_read,
         "completeness": function_index_completeness(&index.header),
-    })
+    });
+    // The functions of an index can be complete while the decoding of its
+    // C++ names was stopped by the bound on that work: said here, where
+    // `completeness` (which is about functions) would not show it.
+    if index
+        .header
+        .warnings
+        .iter()
+        .any(|warning| warning == function_index::NAME_DETAILS_BOUNDED)
+    {
+        summary["name_details"] = json!({
+            "state": "bounded",
+            "warning": function_index::NAME_DETAILS_BOUNDED,
+        });
+    }
+    summary
 }
 
 /// The discovery warnings that name a resource bound, and the bound. The
@@ -1861,6 +2071,30 @@ pub fn explain_partial(session: &Session<'_>, answer: &mut Value) {
     }
     if full {
         answer["reference_index"]["function_index_completeness"] = completeness;
+    }
+}
+
+/// Say in an answer about a Game Boy Advance image that it looks linked for
+/// another address than the one it is mapped at (`gba::multiboot_evidence`):
+/// everything the answer holds is affected. Reads small images only.
+pub fn note_load_address(session: &Session<'_>, answer: &mut Value) {
+    if !answer.is_object() {
+        return;
+    }
+    let warning = store::open_snapshot_with_max_bytes(
+        session.root,
+        session.binary_id,
+        Some(crate::gba::MAX_MULTIBOOT_BYTES),
+    )
+    .ok()
+    .and_then(|snapshot| std::fs::File::open(snapshot).ok())
+    .and_then(|mut file| {
+        let length = file.metadata().ok()?.len();
+        crate::gba::probe(&mut file, length).ok()??;
+        crate::gba::multiboot_evidence(&mut file, length).ok()?
+    });
+    if let Some(warning) = warning {
+        answer["load_address_warning"] = json!(warning);
     }
 }
 
@@ -1996,6 +2230,61 @@ fn refs_summary(refs: &QuickRefs) -> Value {
     })
 }
 
+/// Why the code of the image can use an address that the quick reference index
+/// does not see, also where the index covers all of the code.
+fn unread_addresses(session: &Session<'_>, index: &FunctionIndex) -> Option<Value> {
+    let (format, architecture) = (&index.header.format, &index.header.architecture);
+    let is_position_independent = || matches!(session.image(), Ok(Ok((_, image))) if image.is_position_independent_i386_elf());
+    let (reason, why) = unread_reason(format, architecture, is_position_independent)?;
+    Some(json!({ "reason": reason, "why": why }))
+}
+
+/// [`unread_addresses`] by the image's format and architecture, and whether
+/// its code is position-independent.
+fn unread_reason(
+    format: &str,
+    architecture: &str,
+    is_position_independent: impl FnOnce() -> bool,
+) -> Option<(&'static str, &'static str)> {
+    match (format, architecture) {
+        ("elf", "i386") if is_position_independent() => Some((
+            "register_relative_addresses",
+            "position-independent 32-bit x86 code adds a distance to a register (mostly ebx) to \
+             address a string or a variable, and the index does not read such addresses",
+        )),
+        (crate::gba::FORMAT, _) => None,
+        (_, "arm") => Some((
+            "data_references_not_read",
+            "the index reads branches and pointers in data for ARM32 images, not the addresses \
+             that instructions compute",
+        )),
+        (_, crate::ne::ARCHITECTURE) => Some((
+            "data_references_not_read",
+            "the index reads branches and far pointers of 16-bit modules, not the offsets into a \
+             segment that instructions hold",
+        )),
+        _ => None,
+    }
+}
+
+/// [`refs_summary`] for an answer about uses of data: what
+/// [`unread_addresses`] says makes the index incomplete for it.
+fn data_refs_summary(refs: &QuickRefs, unread: Option<&Value>) -> Value {
+    let mut summary = refs_summary(refs);
+    if let Some(unread) = unread {
+        let completeness = &mut summary["completeness"];
+        match completeness["reasons"].as_array_mut() {
+            Some(reasons) => reasons.push(unread.clone()),
+            None => completeness["reasons"] = json!([unread]),
+        }
+        if refs_complete(refs) {
+            completeness["state"] = json!("incomplete");
+            summary["status"] = json!("partial");
+        }
+    }
+    summary
+}
+
 /// The string index an answer searched, with how completely it covers the
 /// image.
 fn string_index_summary(index: &strings::StringIndex) -> Value {
@@ -2087,6 +2376,21 @@ fn functions_complete(index: &FunctionIndex) -> bool {
 fn refs_complete(refs: &QuickRefs) -> bool {
     refs.header.status == quick_refs::RefStatus::Complete
 }
+
+/// What the reference index says of a string: `none` only where it is
+/// complete, since code it does not cover may use the string too.
+fn reference_state(count: usize, is_complete: bool) -> &'static str {
+    match (count, is_complete) {
+        (0, true) => "none",
+        (0, false) => "partial",
+        _ => "found",
+    }
+}
+
+/// Said once in an answer about strings whose reference index is partial. Why
+/// it is stands in its `completeness`.
+const PARTIAL_REFERENCES_NOTE: &str = "The reference index is partial: more references may exist, and references_total 0 does not \
+     say that no code uses a string.";
 
 const PARTIAL_NOTE: &str = "The index is partial: discovery did not decode every executable \
                             byte or a bound was reached. Rows are valid, but a missing row is \
@@ -2367,6 +2671,9 @@ fn name_json(index: &FunctionIndex, name: &Name<'_>) -> Value {
 /// copied from pseudocode differs from the name the tables hold. Only text
 /// that is itself such an identifier is looked up; the scan reads every
 /// name once and is used when no name matches as written.
+///
+/// An Itanium C++ name the printer decodes is found by
+/// [`itanium_names_spelled`].
 fn names_spelled(index: &FunctionIndex, text: &str) -> Vec<usize> {
     use crate::decompile::callees::{c_identifier, go_identifier};
     if !text
@@ -2387,6 +2694,215 @@ fn names_spelled(index: &FunctionIndex, text: &str) -> Vec<usize> {
                         .is_some_and(|stripped| !stripped.is_empty() && spelled(stripped)))
         })
         .collect()
+}
+
+/// What an answer says when a search by a decoded C++ spelling could not
+/// look at every name.
+const DECODED_NAMES_BOUNDED: &str = "Pseudocode prints some Itanium C++ names decoded \
+     (foo<int>::bar as foo_int::bar). Decoding this image's names reached its bound on work, \
+     so names past the bound keep their mangled spelling in pseudocode and were not searched \
+     by a decoded spelling: a name missing here is not evidence that no symbol prints this \
+     text. Search by the mangled name, or by a part of it with contains.";
+
+/// Names pseudocode prints as `text` by decoding their Itanium C++ name
+/// (`foo<int>::bar` printed as `foo_int::bar`,
+/// `decompile::itanium_names`), and whether names may be missing because
+/// a bound on decoding work was reached.
+///
+/// The answer is the callee table's: every symbol whose calls and
+/// definitions print as `text`, which is at most one table spelling (a
+/// spelling that names of two table spellings share is printed for
+/// neither) and so the versions of one symbol or local symbols of one
+/// name. The table decodes
+/// an image's names once a process, within a bound on that work; a search
+/// then reads the few names whose spelling has the text's hash, within
+/// `symbols::NameWork::SEARCH`. No name is decoded for a text that cannot
+/// be such a spelling, or for an image whose pseudocode prints none (any
+/// but ELF x86-64, and one without a `_Z` name).
+fn itanium_names_spelled(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    text: &str,
+) -> (Vec<usize>, bool) {
+    use crate::decompile::{callees, itanium_names};
+    if !itanium_names::printed_for(&index.header.format, &index.header.architecture)
+        || !itanium_names::may_be_spelling(text)
+    {
+        return (Vec::new(), false);
+    }
+    // A PLT stub by the name its own text prints (`run_all_plt`): the
+    // table says which stubs print it, the index names them.
+    if text.ends_with("_plt") {
+        let names = callees::for_binary(session.root, session.binary_id, None);
+        let matched: Vec<usize> = names
+            .itanium_stubs_named(text)
+            .into_iter()
+            .filter_map(|stub| index.at_entry(stub))
+            .filter_map(|function| Some(index.function_name(&function)?.ordinal))
+            .collect();
+        if !matched.is_empty() {
+            return (matched, false);
+        }
+    }
+    if !index.has_itanium_names() {
+        return (Vec::new(), false);
+    }
+    // The table and its decision cost a process tens of milliseconds for
+    // an image of a few thousand C++ names: where it is not built yet, a
+    // text no name of the index can be spelled as is answered from the
+    // index alone.
+    if !callees::held_for_binary(session.root, session.binary_id)
+        && !some_name_may_be_spelled(index, text)
+    {
+        return (Vec::new(), false);
+    }
+    let names = callees::for_binary(session.root, session.binary_id, None);
+    let mut work = crate::classes::demangle::Work::new(crate::symbols::NameWork::SEARCH);
+    let (symbols, limited) = names.itanium_spelled(text, &mut work);
+    let mut matched: Vec<usize> = symbols
+        .iter()
+        .flat_map(|symbol| {
+            // The index keeps a symbol's version (`name@@VERSION`); the
+            // table's spelling is without it.
+            index
+                .names_exact(symbol)
+                .chain(index.names_with_prefix(&format!("{symbol}@")))
+        })
+        .collect();
+    matched.sort_unstable();
+    matched.dedup();
+    (matched, limited)
+}
+
+/// The first run of ASCII letters and digits of `text`, at most
+/// [`FIRST_WORD_BYTES`] of it.
+fn first_word(text: &str) -> &[u8] {
+    let bytes = text.as_bytes();
+    let start = bytes
+        .iter()
+        .position(u8::is_ascii_alphanumeric)
+        .unwrap_or(bytes.len());
+    let length = bytes[start..]
+        .iter()
+        .take(FIRST_WORD_BYTES)
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    &bytes[start..start + length]
+}
+
+/// Well within what a spelling keeps of its start when it is cut at the
+/// printed bound (`itanium_names::tagged`).
+const FIRST_WORD_BYTES: usize = 64;
+
+/// The first words the `_Z` names of one loaded index can be spelled
+/// with ([`some_name_may_be_spelled`]), read from its names once.
+pub(crate) struct SpellingWords {
+    words: std::collections::HashSet<Box<[u8]>>,
+    /// The bound on spelling work was reached: the names past it may be
+    /// spelled with any word.
+    cut_short: bool,
+}
+
+/// The most first words kept for an index, each at most
+/// [`FIRST_WORD_BYTES`]: a few megabytes. The names of an index with more
+/// are read for every text, as they were before the words were kept.
+const SPELLING_WORDS_KEPT: usize = 1 << 15;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read an index's `_Z` names to tell whether
+    /// one may be spelled as a text.
+    static SPELLING_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether a `_Z` name of the index may be printed as `text` by its
+/// decoded spelling, read from the index: no table is built for it.
+///
+/// A name's detail is the text its spelling is written from
+/// (`symbols::demangle`, the decoder's shown name and the clone
+/// suffixes), and the spelling keeps the letters and digits of that text
+/// in their order: it writes other bytes as `_`, operators and type marks
+/// as words in their place, and a tag at its end. So the first word of a
+/// spelling is the first word of its detail, and a text with another
+/// first word is no name's spelling.
+///
+/// A name without such a detail (an import, whose detail is its library;
+/// a PLT stub; a name the index did not decode) is covered by a name of
+/// the same symbol that has one, the definition a stub stands for.
+/// Otherwise it is spelled here, within a bound on that work for the
+/// call; names the bound does not cover, and the table is asked.
+///
+/// The names are read until one may be spelled as `text`. A reading that
+/// reaches their end, or the bound, has seen every first word the answer
+/// can depend on, and keeps them with the loaded index
+/// (`FunctionIndex::spelling_words`): a later text is answered from them,
+/// so misses read the names once for an index and not once each. An index
+/// that is loaded or built again reads its own names.
+fn some_name_may_be_spelled(index: &FunctionIndex, text: &str) -> bool {
+    use crate::decompile::itanium_names::{NAME_WORK, spell};
+    let word = first_word(text);
+    let kept = index.spelling_words.get();
+    if let Some(Some(kept)) = kept {
+        return kept.cut_short || kept.words.contains(word);
+    }
+    #[cfg(test)]
+    SPELLING_SCANS.with(|scans| scans.set(scans.get() + 1));
+    fn detail<'a>(name: &Name<'a>) -> Option<&'a str> {
+        name.detail.filter(|_| name.kind != NameKind::Import)
+    }
+    // `None` once the index is known to have more words than are kept.
+    let mut words = kept
+        .is_none()
+        .then(std::collections::HashSet::<Box<[u8]>>::new);
+    let mut seen = |seen: &[u8]| match &mut words {
+        Some(kept) if kept.contains(seen) => {}
+        Some(kept) if kept.len() < SPELLING_WORDS_KEPT => {
+            kept.insert(seen.into());
+        }
+        Some(_) => {
+            words = None;
+            let _ = index.spelling_words.set(None);
+        }
+        None => {}
+    };
+    // What a few thousand names compilers emit cost; far below the table.
+    let mut work = crate::classes::demangle::Work::new(8 * NAME_WORK);
+    let mut cut_short = false;
+    for ordinal in index.names_with_prefix("_Z") {
+        let name = index.name(ordinal);
+        if let Some(detail) = detail(&name) {
+            let first = first_word(detail);
+            if first == word {
+                return true;
+            }
+            seen(first);
+            continue;
+        }
+        let symbol = name.name.split('@').next().unwrap_or(name.name);
+        // The index keeps a definition's version (`name@@VERSION`).
+        if index
+            .names_exact(symbol)
+            .chain(index.names_with_prefix(&format!("{symbol}@")))
+            .any(|other| detail(&index.name(other)).is_some())
+        {
+            continue;
+        }
+        match spell(symbol, &mut work) {
+            Some(spelling) if first_word(&spelling) == word => return true,
+            Some(spelling) => seen(first_word(&spelling)),
+            None if work.cut_short() => {
+                cut_short = true;
+                break;
+            }
+            None => {}
+        }
+    }
+    if let Some(words) = words {
+        let _ = index
+            .spelling_words
+            .set(Some(SpellingWords { words, cut_short }));
+    }
+    cut_short
 }
 
 fn page_bounds(offset: usize, limit: usize, total: usize, max: usize) -> Result<usize> {
@@ -2662,7 +3178,7 @@ fn mark_pe_delay_load(session: &Session<'_>, index: &FunctionIndex, row: &mut Va
         return;
     };
     let Some(target) = imports.get(&slot) else {
-        if import || thunk {
+        if import || thunk || jump.is_some() && imports.unread(slot) {
             row["delay_load_status"] = json!("unverified");
         }
         return;
@@ -2795,8 +3311,12 @@ pub fn find_function(
     }
     // A name copied from pseudocode, where it is spelled as a C identifier.
     let mut spelled = false;
+    let mut decoded_names_bounded = false;
     if matched.is_empty() && !query.contains {
         matched = names_spelled(&index, &query.text);
+        if matched.is_empty() {
+            (matched, decoded_names_bounded) = itanium_names_spelled(session, &index, &query.text);
+        }
         spelled = !matched.is_empty();
     }
     if matched.is_empty() && !query.contains {
@@ -2857,7 +3377,17 @@ pub fn find_function(
     if let Some(note) = fallback {
         result["note"] = json!(note);
     } else if total == 0 {
-        result["note"] = json!(if complete {
+        // An index can be complete without the names of a damaged import
+        // table.
+        let imports_unread = index
+            .header
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("PE imports were not read: "));
+        result["note"] = json!(if complete && imports_unread {
+            "No indexed name matches. The image's import table could not be read, so this is \
+             not evidence that no import has this name."
+        } else if complete {
             "No function, import, or named address has this name."
         } else {
             "No indexed name matches. The index is partial or the image is stripped, so this \
@@ -2865,6 +3395,12 @@ pub fn find_function(
         });
     } else if !complete {
         result["note"] = json!(PARTIAL_NOTE);
+    }
+    if decoded_names_bounded {
+        // The names were not all looked at: the answer is partial even
+        // when the index is complete.
+        result["status"] = json!("partial");
+        result["decoded_names"] = json!({"state": "bounded", "note": DECODED_NAMES_BOUNDED});
     }
     Ok(result)
 }
@@ -3020,9 +3556,12 @@ pub fn preview_function_inventory(
         root,
         max_input_bytes.min(crate::native_preview::MAX_INPUT_BYTES),
     )?;
-    let opened = lookup::open_image(&input.path, |path| {
-        crate::native_view::ImageSource::resolve_in_store(root, path)
-    })?;
+    let opened = match crate::image::lay_out_transient(&input.path, &input.binary_id) {
+        Ok(()) => lookup::open_image(&input.path, |path| {
+            crate::native_view::ImageSource::resolve_in_store(root, path)
+        })?,
+        Err(error) => OpenedImage::Unsupported(format!("{error:#}")),
+    };
     let result = match opened {
         OpenedImage::Image(image) => {
             let index =
@@ -3136,12 +3675,18 @@ fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Resul
             session.binary_id,
             function.address,
             address,
+            function.arm_mode(),
             image,
         );
     };
     // The graph the probe reads: a saved one, else one analyzed from the
     // image. Coverage kept from another graph is not reused.
-    let source = lookup::probe_graph_source(session.root, session.binary_id, function.address)?;
+    let source = lookup::probe_graph_source(
+        session.root,
+        session.binary_id,
+        function.address,
+        function.arm_mode(),
+    )?;
     let key = (session.binary_id.to_owned(), function.address);
     let kept = cache
         .bodies
@@ -3292,6 +3837,7 @@ fn name_data_symbol(
     };
     let name = symbol["name"].as_str().unwrap_or_default().to_owned();
     let inferred = symbol["extent"] == "next_name" && symbol["offset_in_symbol"] != 0;
+    let imported = symbol["pointee"]["kind"] == data_symbols::IMPORTED;
     result["data_symbol"] = symbol;
     result["note"] = json!(format!(
         "No function holds the address. It lies in data symbol {name} (kind data, not code){}: \
@@ -3302,10 +3848,13 @@ fn name_data_symbol(
             ""
         }
     ));
-    result["next"] = json!(
-        "data_symbol.pointee shows what it holds; resolve_data reads it in full; xrefs with the \
-         address lists the code that uses it."
-    );
+    result["next"] = json!(if imported {
+        "It is an imported variable: its contents are not known before the module is loaded. \
+             xrefs with the address lists the code that uses it."
+    } else {
+        "data_symbol.pointee shows what it holds; resolve_data reads it in full; xrefs with \
+             the address lists the code that uses it."
+    });
 }
 
 /// What a subject denotes in the function index.
@@ -3383,9 +3932,13 @@ fn resolve(session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> R
     {
         return Resolution::Found(by_address(address, Some(name.clone())));
     }
+    let mut decoded_names_bounded = false;
     if matched.is_empty() {
         // The spelling pseudocode gives a name (`main_gofmtMain`).
         matched = names_spelled(index, name);
+    }
+    if matched.is_empty() {
+        (matched, decoded_names_bounded) = itanium_names_spelled(session, index, name);
     }
     if matched.is_empty() {
         // Text such as `add`, `dead`, or `face` is also a hexadecimal
@@ -3419,6 +3972,9 @@ fn resolve(session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> R
                  listed in similar. Use find-function to search, or pass an address."
             },
         });
+        if decoded_names_bounded {
+            response["decoded_names"] = json!({"state": "bounded", "note": DECODED_NAMES_BOUNDED});
+        }
         if let Some(address) = as_address {
             response["if_address"] = json!({
                 "address": hex(address),
@@ -3449,6 +4005,10 @@ fn resolve(session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> R
         .collect();
     exact_functions.sort_unstable();
     exact_functions.dedup();
+    let twins = import_stub_twins(session, index, &exact_functions);
+    if twins {
+        exact_functions.truncate(1);
+    }
     let chosen = match (exact_functions.as_slice(), functions.as_slice()) {
         ([one], _) => Some(*one),
         ([], [one]) => Some(*one),
@@ -3471,7 +4031,7 @@ fn resolve(session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> R
     };
     let mut targets: Vec<(u64, NameKind)> = names
         .iter()
-        .filter(|name| name.function.is_none() || name.function == chosen)
+        .filter(|name| name.function.is_none() || name.function == chosen || twins)
         .map(|name| (name.address, name.kind))
         .collect();
     targets.sort_unstable_by_key(|(address, kind)| (*address, *kind as u8));
@@ -3482,6 +4042,26 @@ fn resolve(session: &Session<'_>, index: &FunctionIndex, subject: &Subject) -> R
         address_match: None,
         label: Some(names[0].name.to_owned()),
     })
+}
+
+/// Whether `functions` are the stubs of one import in a laid-out Wii U
+/// RPX/RPL whose code is too far apart for one table of stubs: the same row
+/// of each table. They are one function to a question about its name.
+fn import_stub_twins(session: &Session<'_>, index: &FunctionIndex, functions: &[usize]) -> bool {
+    if functions.len() < 2 || index.header.architecture != crate::power::ESPRESSO_ARCHITECTURE {
+        return false;
+    }
+    let Ok(Ok((_, image))) = session.image() else {
+        return false;
+    };
+    let row = |ordinal: usize| {
+        let address = index.function(ordinal).address;
+        let tables = &image.wiiu_layout()?.stubs;
+        let table = tables.iter().find(|table| table.contains(&address))?;
+        Some(address - table.start)
+    };
+    let first = row(functions[0]);
+    first.is_some() && functions[1..].iter().all(|&ordinal| row(ordinal) == first)
 }
 
 /// Exact reference targets remain usable when a proposed function owner is unverified.
@@ -3560,7 +4140,9 @@ struct OwnPltStub {
     interposable: bool,
 }
 
-/// Longest function, in bytes, that is decoded as a possible PLT stub.
+/// Longest function, in bytes, that is decoded as a possible PLT stub. The
+/// index gives one longer that has something behind it that nothing calls, as
+/// the last stub of a table can: such a stub counts by its evidence.
 const MAX_PLT_STUB_BYTES: u64 = 64;
 
 /// The PLT stubs of the image's own exports, in stub order: the indexed
@@ -3581,7 +4163,9 @@ fn own_plt_stubs(session: &Session<'_>, index: &FunctionIndex) -> Vec<OwnPltStub
     let mut stubs = Vec::new();
     for ordinal in 0..index.len() {
         let function = index.function(ordinal);
-        if function.end.saturating_sub(function.address) > MAX_PLT_STUB_BYTES {
+        if function.end.saturating_sub(function.address) > MAX_PLT_STUB_BYTES
+            && !function.has_evidence(function_index::evidence::IMPORT_THUNK)
+        {
             continue;
         }
         let Some(slot) = crate::analysis::import_stub_slot(image, function.address) else {
@@ -3780,6 +4364,7 @@ pub fn xrefs(
         })
     };
     let refs = stage!(session.references(&index, 1, 2, &known));
+    let unread = unread_addresses(session, &index);
     let rows = rows_to(refs.as_ref(), &resolved.targets);
     // Objective-C message sends of the selector of a method IMP subject,
     // listed after the encoded references (see `objc_callers`).
@@ -3802,9 +4387,10 @@ pub fn xrefs(
     for row in &rows {
         *by_kind.entry(row.kind).or_default() += 1;
     }
+    // Complete only for a complete function index.
+    let is_indexed = refs_complete(&refs) && unread.is_none();
     let complete = resolved.address_match != Some("unresolved")
-        && functions_complete(&index)
-        && refs_complete(&refs)
+        && is_indexed
         && objc.as_ref().is_none_or(|objc| objc.complete);
     let mut result = json!({
         "status": status_of(complete),
@@ -3839,7 +4425,7 @@ pub fn xrefs(
                 value
             })
             .collect::<Vec<_>>(),
-        "reference_index": refs_summary(&refs),
+        "reference_index": data_refs_summary(&refs, unread.as_ref()),
         "next": "source is the instruction or data slot that encodes the target. Pass a \
                  references[].function.address to decompile, or use callers for one row per \
                  calling function.",
@@ -3847,9 +4433,14 @@ pub fn xrefs(
     if !through_plt.is_empty() {
         result["plt"] = plt_json(&through_plt);
     }
-    result["note"] = json!(if total == 0 {
+    result["note"] = json!(if total == 0 && is_indexed {
         "No statically encoded reference to this target was found. Register calls, jump \
          tables, and pointer arithmetic are not covered, so this is not evidence that nothing \
+         uses it."
+    } else if total == 0 {
+        "The reference index is partial, and has no statically encoded reference to this \
+         target so far: code it does not cover may hold one. Register calls, jump tables, \
+         and pointer arithmetic are not covered either, so this is not evidence that nothing \
          uses it."
     } else if complete {
         "Rows are inferred from a linear decode of each indexed function."
@@ -3884,10 +4475,14 @@ pub fn xrefs(
                         result["next"].as_str().unwrap_or_default()
                     ));
                     if total == 0 {
-                        result["note"] = json!(
+                        result["note"] = json!(if is_indexed {
                             "No instruction encodes this address; data_references lists the \
                              data words that hold it."
-                        );
+                        } else {
+                            "The reference index is partial, and has no instruction that \
+                             encodes this address so far; data_references lists the data \
+                             words that hold it."
+                        });
                     }
                 }
                 result["data_references"] = json!(listed);
@@ -4024,6 +4619,10 @@ pub fn call_graph(
             return Ok(result);
         };
         let slots = index.import_slots();
+        let imports_partial = index.header.warnings.iter().any(|warning| {
+            warning.starts_with(PARTIAL_IMPORTS_WARNING_PREFIX)
+                || warning.starts_with(MISSING_IMPORTS_WARNING_PREFIX)
+        });
         for row in refs.references_from(function.ordinal as u32) {
             match row.kind {
                 // A conditional branch that leaves the function enters a
@@ -4096,6 +4695,12 @@ pub fn call_graph(
                                         value["library"] = json!(library);
                                     }
                                 }
+                                None if imports_partial => {
+                                    value["note"] = json!(
+                                        "a pointer slot that is not in the readable part of the \
+                                         import table: it may be an import without a name here"
+                                    );
+                                }
                                 None => {
                                     value["note"] = json!(
                                         "a pointer slot with no import name: the destination is \
@@ -4140,10 +4745,12 @@ pub fn call_graph(
             };
             let caller = row.function.map(|ordinal| index.function(ordinal as usize));
             // A thunk that jumps through the import slot is the import
-            // itself under another address, not a caller of it.
-            if caller
-                .is_some_and(|caller| Some(caller.ordinal) == resolved.function.map(|f| f.ordinal))
-                && row.kind != RefKind::Call
+            // itself under another address, not a caller of it. So is the PLT
+            // stub whose callers are listed here.
+            if caller.is_some_and(|caller| {
+                Some(caller.ordinal) == resolved.function.map(|f| f.ordinal)
+                    || through_plt.iter().any(|stub| stub.stub == caller.address)
+            }) && row.kind != RefKind::Call
             {
                 continue;
             }
@@ -4715,7 +5322,9 @@ fn find_string_impl(
     };
     let refs = stage!(session.references(&index, 2, 3, &known));
     let navigation_index_complete = functions_complete(&index) && refs_complete(&refs);
-    let complete = navigation_index_complete
+    let unread = unread_addresses(session, &index);
+    let is_indexed = navigation_index_complete && unread.is_none();
+    let complete = is_indexed
         && string_status == strings::StringStatus::Complete
         && !refs.header.coverage.anchored_string_limit_reached
         && exact_stopped.is_none();
@@ -4734,6 +5343,13 @@ fn find_string_impl(
     let mut room = limit - page.strings.len().min(limit);
     let mut anchored = anchored_string_matches(&refs, search, offset.saturating_sub(total), room);
     let scope = string_scope(session);
+    // Said only for an image zword laid out, whose offsets are not the file's.
+    let laid_out_base = [
+        crate::vita::layout::OFFSET_BASE,
+        crate::wiiu_rpx::OFFSET_BASE,
+    ]
+    .into_iter()
+    .find(|base| page.index.metadata.file_offset_base == *base);
     let empty = |complete, note: &str| {
         let mut answer = json!({
             "status": status_of(complete),
@@ -4745,11 +5361,14 @@ fn find_string_impl(
             "strings": [],
             "string_index_id": string_index_id,
             "string_index": string_summary,
-            "reference_index": refs_summary(&refs),
+            "reference_index": data_refs_summary(&refs, unread.as_ref()),
             "note": format!("{note}{partial_strings_note}"),
         });
         if let Some(scope) = &scope {
             answer["string_scope"] = scope.clone();
+        }
+        if let Some(base) = laid_out_base {
+            answer["file_offset_base"] = json!(base);
         }
         if let Some(scan) = &string_scan {
             answer["string_scan"] = scan.clone();
@@ -4978,7 +5597,7 @@ fn find_string_impl(
                 }
             }
         }
-        row["references_state"] = json!(if count == 0 { "none" } else { "found" });
+        row["references_state"] = json!(reference_state(count, is_indexed));
         row["references_total"] = json!(count);
         row["references_truncated"] = json!(count > found.len());
         row["functions"] = json!(
@@ -5002,7 +5621,9 @@ fn find_string_impl(
     let unreferenced: Vec<(usize, u64)> = rows[..first_inside]
         .iter()
         .enumerate()
-        .filter(|(_, (row, _, _))| row["references_state"] == "none")
+        .filter(|(_, (row, _, _))| {
+            matches!(row["references_state"].as_str(), Some("none" | "partial"))
+        })
         .filter_map(|(at, (_, address, _))| Some((at, (*address)?)))
         .collect();
     let mut data_scan = None;
@@ -5076,11 +5697,13 @@ fn find_string_impl(
         "strings": rows.into_iter().map(|(row, _, _)| row).collect::<Vec<_>>(),
         "string_index_id": string_index_id,
         "string_index": string_summary,
-        "reference_index": refs_summary(&refs),
+        "reference_index": data_refs_summary(&refs, unread.as_ref()),
         "note": "String bytes and offsets are observed. That an instruction addressing a \
                  string uses it is inferred from the instruction's encoded operand. \
                  references_state none means no instruction encodes an address inside the \
-                 string: a pointer table or computed address may still reach it. Rows with \
+                 string: a pointer table or computed address may still reach it. partial \
+                 means the same for a reference index that is not complete, so code it does \
+                 not cover may use the string. Rows with \
                  evidence reference_anchored are text read at an address a reference \
                  computes, ended at the next referenced address or a terminator (extent): \
                  the start is observed in the instruction, the end is inferred. Rows with \
@@ -5099,6 +5722,9 @@ fn find_string_impl(
                  Pass the string address to xrefs for reference sites. Caller and callee links \
                  are inferred from decoded direct transfers and omit indirect calls.",
     });
+    if !is_indexed {
+        answer["references_note"] = json!(PARTIAL_REFERENCES_NOTE);
+    }
     if answer["strings"].as_array().is_some_and(|strings| {
         strings.iter().any(|string| {
             string["functions"]
@@ -5113,6 +5739,9 @@ fn find_string_impl(
     }
     if let Some(scope) = scope {
         answer["string_scope"] = scope;
+    }
+    if let Some(base) = laid_out_base {
+        answer["file_offset_base"] = json!(base);
     }
     if let Some(scan) = string_scan {
         answer["string_scan"] = scan;
@@ -5676,7 +6305,8 @@ impl InsideRuns {
 fn string_scope(session: &Session<'_>) -> Option<Value> {
     let snapshot = crate::store::open_snapshot(session.root, session.binary_id).ok()?;
     match crate::native_view::ImageSource::resolve_in_store(session.root, &snapshot).ok()? {
-        crate::native_view::ImageSource::Fileset { ordinal, .. } => Some(json!({
+        crate::native_view::ImageSource::Fileset { ordinal, .. }
+        | crate::native_view::ImageSource::FilesetX1 { ordinal, .. } => Some(json!({
             "scope": "kernel_collection",
             "fileset_ordinal": ordinal,
             "note": "This binary is one member of a kernel collection. Its string index holds \
@@ -5758,6 +6388,7 @@ fn attached(decompiled: Value) -> Value {
         "complete_text",
         "message",
         "preparing",
+        "partial_reasons",
     ] {
         if let Some(value) = decompiled.get(key)
             && !value.is_null()
@@ -5767,7 +6398,7 @@ fn attached(decompiled: Value) -> Value {
     }
     if matches!(
         decompiled["address_match"].as_str(),
-        Some("unresolved" | "not_in_an_indexed_function")
+        Some("unresolved" | "not_in_an_indexed_function" | "elf_symbol")
     ) {
         row["address_match"] = decompiled["address_match"].clone();
     }
@@ -6104,7 +6735,42 @@ pub fn decompile(
     {
         result["entry_warning"] = json!(warning);
     }
+    if result["graph"]["status"] == "partial" {
+        let undecided = undecided_calls(session, &result);
+        if !undecided.is_empty() {
+            result["undecided_calls"] = json!(undecided);
+        }
+    }
     Ok(result)
+}
+
+/// Of a function of a Game Boy Advance ROM, the calls that may be jumps
+/// within it (`gba_flow::undecided_warning`), as its graph records them. The
+/// last text says how many are not listed.
+fn undecided_calls(session: &Session<'_>, result: &Value) -> Vec<String> {
+    let Ok(Some(index)) = session.stored_functions() else {
+        return Vec::new();
+    };
+    if index.header.format != crate::gba::FORMAT {
+        return Vec::new();
+    }
+    let (Some(Ok(entry)), Some(graph)) = (
+        result["address"].as_str().map(debugger::parse_hex),
+        result["graph"]["artifact_id"].as_str(),
+    ) else {
+        return Vec::new();
+    };
+    let warnings = store::load_function_graph(
+        session.root,
+        session.binary_id,
+        entry,
+        Some(graph),
+        65_536,
+        4_096,
+    )
+    .map(|(graph, _)| graph.warnings)
+    .unwrap_or_default();
+    crate::gba_flow::list_undecided(&warnings, MAX_OUTSIDE_CALLS_LISTED)
 }
 
 /// Most call targets outside the program that an entry warning names.
@@ -6197,6 +6863,143 @@ fn assumed_entry_warning(
     }))
 }
 
+/// A start the linked ELF itself declares. The caller may give either
+/// the instruction address or the exact bit-0-tagged value of a Thumb
+/// function symbol. Other odd addresses keep their byte-address meaning.
+struct ElfStart {
+    address: u64,
+    mode: Option<ArmMode>,
+}
+
+impl ElfStart {
+    fn from_index_miss(
+        session: &Session<'_>,
+        index: &FunctionIndex,
+        address: u64,
+    ) -> Option<(Self, Option<Function>)> {
+        let Ok(Ok((_, image))) = session.kept_image() else {
+            // An existing graph can still answer while the snapshot is
+            // detached. Check the declaration again after a reimport.
+            if let Some(unchecked) = session.unchecked_index {
+                unchecked.store(true, Ordering::Relaxed);
+            }
+            return None;
+        };
+        let start = Self::at(image, address)?;
+        // A tagged value can have a canonical indexed row. Keep the row
+        // and its mode together, including a mode selected by the user.
+        let row = index.at_entry(start.address);
+        row.is_none_or(|f| f.arm_mode() == start.mode)
+            .then_some((start, row))
+    }
+
+    fn at(image: &Image, requested: u64) -> Option<Self> {
+        if image.info.format != "elf" {
+            return None;
+        }
+        let mut isa = InstructionSet::for_image(image)?;
+        let mut address = requested;
+        if image.is_arm32_elf() {
+            address &= !1;
+            // The mode index checks all declarations at this address for
+            // agreement. A mapping symbol can still identify data or code
+            // in the other mode, in which case the symbol is insufficient.
+            let mode = image.arm32_symbol_mode(address)?;
+            if (requested != address && mode != ArmMode::Thumb)
+                || observed_arm_mode_with(image, address, true) != Some(mode)
+                || (image.info.entry == Some(address)
+                    && image.arm32_entry_mode().is_some_and(|entry| entry != mode))
+            {
+                return None;
+            }
+            isa = InstructionSet::Arm32(mode);
+        }
+        (address < isa.address_space_end()
+            && isa.is_aligned(address)
+            && image.is_executable_address(address)
+            && image.has_elf_function_symbol(address))
+        .then_some(Self {
+            address,
+            mode: isa.arm_mode(),
+        })
+    }
+}
+
+/// The fewest indexed starts of one ARM32 mode that let an assumed entry
+/// take that mode from the index alone ([`uniform_index_arm_mode`]).
+const MIN_UNIFORM_ARM_STARTS: usize = 16;
+
+const UNIFORM_ARM_MODE: &str = "No symbol, mapping symbol, pointer or index row gives this start an \
+     ARM32 mode. Every function start the index found with a mode has this one, and the image's \
+     build attributes and symbols name no code of the other, so the start is decoded in it. The \
+     mode is inferred: code of the other mode reached only through a pointer would read as \
+     invalid or unlikely instructions here.";
+
+/// For an assumed entry of a linked ARM ELF that has no mode evidence of
+/// its own (no mapping or function symbol, no interworking pointer, no
+/// declared Thumb-only core): the one mode of every function start the
+/// index found with a mode, when there are at least
+/// [`MIN_UNIFORM_ARM_STARTS`] of them and
+/// [`Image::arm32_admits_uniform_mode`] holds, with their number.
+/// A stripped image whose code is all A32 reaches functions it calls only
+/// through pointers stored in code this way. Without it they have no
+/// verified mode, and the analysis refuses them. `None` leaves the
+/// analysis as it was: it then refuses the start or finds its mode itself.
+fn uniform_index_arm_mode(session: &Session<'_>, address: u64) -> Result<Option<(ArmMode, usize)>> {
+    let Ok((_, image)) = session.image()? else {
+        return Ok(None);
+    };
+    if image.info.format != "elf"
+        || !image.is_arm32_elf()
+        || image.arm32_location(address).is_some()
+        || observed_arm_mode_with(image, address, true).is_some()
+        || image.arm32_relocated_pointer_mode(address).is_some()
+    {
+        return Ok(None);
+    }
+    let image = Arc::clone(image);
+    let Ok(index) = session.functions(0, 2)? else {
+        return Ok(None);
+    };
+    let (mut arm, mut thumb) = (0_usize, 0_usize);
+    for ordinal in 0..index.len() {
+        match index.function(ordinal).arm_mode() {
+            Some(ArmMode::Arm) => arm += 1,
+            Some(ArmMode::Thumb) => thumb += 1,
+            None => {}
+        }
+    }
+    let (mode, starts) = match (arm, thumb) {
+        (starts, 0) if starts >= MIN_UNIFORM_ARM_STARTS => (ArmMode::Arm, starts),
+        (0, starts) if starts >= MIN_UNIFORM_ARM_STARTS => (ArmMode::Thumb, starts),
+        _ => return Ok(None),
+    };
+    Ok(image
+        .arm32_admits_uniform_mode(mode, address)
+        .then_some((mode, starts)))
+}
+
+/// Where an assumed entry of a Game Boy Advance ROM starts, and in which
+/// state: bit 0 of the address says Thumb, as in the pointers the program
+/// itself holds. An even address says nothing (it may be written for Thumb
+/// code as well), so its state is that of the function found there, or none.
+fn gba_assumed_mode(session: &Session<'_>, address: u64) -> Result<Option<(u64, ArmMode)>> {
+    match session.image()? {
+        Ok((_, image)) if image.info.format == crate::gba::FORMAT => {}
+        _ => return Ok(None),
+    }
+    if address & 1 != 0 {
+        return Ok(Some((address & !1, ArmMode::Thumb)));
+    }
+    let Ok(index) = session.functions(0, 2)? else {
+        return Ok(None);
+    };
+    Ok((0..index.len())
+        .map(|ordinal| index.function(ordinal))
+        .find(|function| function.address == address)
+        .and_then(|function| Some((address, function.arm_mode()?))))
+}
+
 fn decompile_function(
     session: &Session<'_>,
     subject: &Subject,
@@ -6224,10 +7027,24 @@ fn decompile_function(
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
         _ => None,
     };
+    // The ARM32 mode an assumed entry is given from the function index
+    // alone, with the number of indexed starts it rests on, reported in
+    // the answer as inferred.
+    let mut uniform_mode = None;
+    let mut assumed_mode = false;
     let entry = match (subject, options.assume_entry) {
         (Subject::Address(address), true) => {
             address_match = Some("assumed_entry");
-            *address
+            uniform_mode = uniform_index_arm_mode(session, *address)?;
+            index_arm_mode = uniform_mode.map(|(mode, _)| mode);
+            match gba_assumed_mode(session, *address)? {
+                Some((address, mode)) => {
+                    index_arm_mode = Some(mode);
+                    assumed_mode = true;
+                    address
+                }
+                None => *address,
+            }
         }
         (Subject::Address(address), false) if declared.is_some() => {
             address_match = Some("entry");
@@ -6286,8 +7103,30 @@ fn decompile_function(
                 }
             };
             index_row = index_summary(&index);
-            match resolved.function {
-                Some(mut function) => {
+            // An index can be partial. Check the image's declaration before
+            // treating a non-entry address as a byte of the proposed owner.
+            // Exact indexed entries (including user definitions) keep their
+            // existing resolution and do not open the image for this check.
+            let symbol = match subject {
+                Subject::Address(address)
+                    if index.header.format == "elf"
+                        && resolved.address_match != Some("entry")
+                        && !session.out_of_budget() =>
+                {
+                    ElfStart::from_index_miss(session, &index, *address)
+                }
+                _ => None,
+            };
+            match (resolved.function, symbol) {
+                (_, Some((start, row))) => {
+                    address_match = Some("elf_symbol");
+                    index_arm_mode = start.mode;
+                    if let Some(function) = row {
+                        function_row = function_json(&index, &function);
+                    }
+                    start.address
+                }
+                (Some(mut function), None) => {
                     address_match = resolved.address_match;
                     // Inside a fragment that MSVC split from a function
                     // (UNW_FLAG_CHAININFO), the address belongs to the
@@ -6314,7 +7153,7 @@ fn decompile_function(
                     }
                     function.address
                 }
-                None => match (subject, resolved.targets.first()) {
+                (None, None) => match (subject, resolved.targets.first()) {
                     (Subject::Name(name), Some((address, kind))) => {
                         return Ok(json!({
                             "status": "not_found",
@@ -6355,6 +7194,10 @@ fn decompile_function(
             entry,
             decomp_store::MAX_DECOMPILATION_PAGE_LINES,
             index_arm_mode,
+            // A mode from the index alone is saved apart, so a request
+            // without it never reuses that graph (answers do not depend on
+            // which request came first).
+            uniform_mode.is_some() || assumed_mode,
             move || {
                 if let Some(image) = declared.take() {
                     return Ok(Ok(Arc::from(image)));
@@ -6595,6 +7438,22 @@ fn decompile_function(
         "next_offset": next_offset,
         "complete_text": next_offset.is_none() && options.offset == 0,
     });
+    // Relocation sites of this function that the layout of a relocatable
+    // object did not apply: the reply names the reason the graph is partial.
+    if let Some(reason) = &quick.graph.unapplied_relocations {
+        result["graph"]["unapplied_relocations"] = json!(reason);
+    }
+    if let Some(reason) = &quick.graph.unread_imports {
+        result["graph"]["unread_imports"] = json!(reason);
+    }
+    if let Some((mode, starts)) = uniform_mode {
+        result["arm_mode"] = json!({
+            "mode": mode,
+            "confidence": "inferred",
+            "indexed_starts": starts,
+            "note": UNIFORM_ARM_MODE,
+        });
+    }
     if let Some(confidence) = &artifact.confidence {
         result["decompilation"]["confidence"] = json!(confidence);
         if confidence.abi_assumed_calls > 0 || confidence.heuristic_arity_calls > 0 {
@@ -6681,6 +7540,15 @@ fn decompile_function(
         result["decompilation"]["unmodeled_instructions"] = json!(listed);
         result["decompilation"]["unmodeled_instruction_count"] = json!(total);
     }
+    if artifact.status == crate::decompile::DecompilationStatus::Partial {
+        result["partial_reasons"] = partial_reasons::of(
+            session,
+            entry,
+            &result["decompilation"],
+            &artifact.artifact_id,
+            &quick.graph.artifact_id,
+        );
+    }
     if let Some(offset) = next_offset {
         // The exact call that returns the next lines.
         let mut arguments = json!({
@@ -6710,6 +7578,13 @@ fn decompile_function(
     }
     if !index_row.is_null() {
         result["index"] = index_row;
+    }
+    // A bound left C++ names of the image mangled: a remark on the image,
+    // beside the function and no part of its status.
+    if let Some(note) =
+        crate::decompile::callees::held_itanium_names_note(session.root, session.binary_id)
+    {
+        result["decoded_names"] = json!({"state": "bounded", "note": note});
     }
     if with_evidence {
         result["lines"] = json!(evidence);
@@ -7088,6 +7963,8 @@ mod brief {
                 "retry",
                 "main_inference",
                 "entry_warning",
+                "undecided_calls",
+                "arm_mode",
                 "image_entry",
                 "pe_export",
                 "complete_text",
@@ -7162,9 +8039,26 @@ mod brief {
             );
         }
         if let Some(status) = full["graph"].get("status") {
-            out.insert("graph".into(), json!({ "status": status }));
+            let mut graph = json!({ "status": status });
+            if let Some(reason) = full["graph"].get("unapplied_relocations") {
+                graph["unapplied_relocations"] = reason.clone();
+            }
+            if let Some(reason) = full["graph"].get("unread_imports") {
+                graph["unread_imports"] = reason.clone();
+            }
+            out.insert("graph".into(), graph);
         }
         Value::Object(out)
+    }
+
+    /// A decompilation attached to another answer, which has no `partial` of
+    /// its own to say why.
+    fn attached(full: &Value) -> Value {
+        let mut out = decompiled(full);
+        if let Some(reasons) = full.get("partial_reasons") {
+            out["partial_reasons"] = reasons.clone();
+        }
+        out
     }
 
     fn rows(full: &Value, key: &str, row: impl Fn(&Value) -> Value) -> Value {
@@ -7524,46 +8418,7 @@ mod brief {
                 }
             }
             if partial.contains(&"decompilation") {
-                let mut listed = Vec::new();
-                if let Some(ends) = full["decompilation"].get("function_end") {
-                    listed.push(json!({
-                        "reason": "function_end",
-                        "paths": ends["paths"],
-                        "why": ends["note"],
-                    }));
-                }
-                if let Some(pads) = full["decompilation"].get("landing_pads")
-                    && pads["not_shown"] != 0
-                {
-                    listed.push(json!({
-                        "reason": "landing_pads",
-                        "not_shown": pads["not_shown"],
-                        "why": pads["note"],
-                    }));
-                }
-                if let Some(result) = full["decompilation"].get("x87_result") {
-                    listed.push(json!({
-                        "reason": "x87_result",
-                        "return": result["return"],
-                        "why": result["note"],
-                    }));
-                }
-                if let Some(part) = full["decompilation"].get("unwind_part") {
-                    listed.push(json!({
-                        "reason": "unwind_part",
-                        "part_of": part["part_of"],
-                        "why": part["note"],
-                    }));
-                }
-                if !listed.is_empty() {
-                    reasons.insert(
-                        "decompilation".into(),
-                        json!({
-                            "state": "incomplete",
-                            "reasons": listed,
-                        }),
-                    );
-                }
+                reasons.extend(pick(&full["partial_reasons"], &["decompilation"]));
             }
             if !reasons.is_empty() {
                 out.insert("partial_reasons".into(), Value::Object(reasons));
@@ -7690,7 +8545,15 @@ mod brief {
             }
             Tool::FindString => {
                 paging(&mut out);
-                out.extend(pick(&full, &["string_scope", "use_excerpts"]));
+                out.extend(pick(
+                    &full,
+                    &[
+                        "references_note",
+                        "string_scope",
+                        "file_offset_base",
+                        "use_excerpts",
+                    ],
+                ));
                 out.insert("strings".into(), rows(&full, "strings", string_row));
                 let any_function = |test: &dyn Fn(&Value) -> bool| {
                     out.get("strings")
@@ -7742,10 +8605,10 @@ mod brief {
         }
         // Decompilations attached to a listing.
         if let Some(target) = full.get("target_decompilation") {
-            out.insert("target_decompilation".into(), decompiled(target));
+            out.insert("target_decompilation".into(), attached(target));
         }
         if full.get("decompiled").is_some() {
-            out.insert("decompiled".into(), rows(&full, "decompiled", decompiled));
+            out.insert("decompiled".into(), rows(&full, "decompiled", attached));
             if let Some(Value::Array(inferred)) = out.get_mut("inferred") {
                 inferred.push(json!("decompiled"));
             }
@@ -7772,6 +8635,9 @@ pub mod debugger;
 /// Excerpts of saved pseudocode around listed uses.
 pub mod excerpt;
 
+/// Why a decompilation is partial, for the answer of `decompile`.
+pub(crate) mod partial_reasons;
+
 /// Data symbols: section, decompilability, and the simple pointee, for
 /// `find_function`, `function_at` and `resolve_data`.
 mod data_symbols;
@@ -7782,9 +8648,31 @@ pub use data_symbols::resolve_data;
 #[path = "../tests/common/onecall_fixtures.rs"]
 mod navigation_fixtures;
 
+/// For tests about an answer, not about the time it takes.
+#[cfg(test)]
+#[path = "../tests/common/ask_again.rs"]
+mod ask_again;
+
+/// The answer to `ask`, asked of `session` first. A session of a test has
+/// no `retry` to name, so a reply that is still preparing is asked again as
+/// the next call would: of a new session of the same store, with the
+/// default budget.
+#[cfg(test)]
+pub(crate) fn answered(session: &Session, ask: impl Fn(&Session) -> Result<Value>) -> Value {
+    let asking = ask_again::Asking::new();
+    let mut reply = ask(session).unwrap();
+    while asking.again(&reply).is_some() {
+        let mut next = Session::new(session.root, session.binary_id, session.open);
+        next.cache = session.cache;
+        reply = ask(&next).unwrap();
+    }
+    reply
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::strings::{fixtures, import_fixture};
 
     #[cfg(unix)]
@@ -7899,7 +8787,7 @@ mod tests {
                 "attributed_percent": 56.25,
             })
         );
-        let entry = function_at(&session, 0x1000).unwrap();
+        let entry = answered(&session, |session| function_at(session, 0x1000));
         assert_eq!(entry["function"]["extent"], "next_start");
         assert_eq!(
             entry["function"]["extent_boundary"],
@@ -7915,12 +8803,12 @@ mod tests {
             brief["function"]["extent_boundary"],
             json!({"basis": "next_indexed_start", "end_exclusive": "0x1020"})
         );
-        let last = function_at(&session, 0x1060).unwrap();
+        let last = answered(&session, |session| function_at(session, 0x1060));
         assert_eq!(
             last["function"]["extent_boundary"],
             json!({"basis": "executable_region_end", "end_exclusive": "0x1080"})
         );
-        let gap = function_at(&session, 0x1080).unwrap();
+        let gap = answered(&session, |session| function_at(session, 0x1080));
         assert_eq!(gap["match"], "gap");
         assert!(gap["note"].as_str().unwrap().contains("inferred end"));
     }
@@ -8272,7 +9160,9 @@ mod tests {
             text: text.to_owned(),
             ..NameQuery::default()
         };
-        let found = find_function(&session, &query("Ordinal_270"), 0, 8).unwrap();
+        let found = answered(&session, |session| {
+            find_function(session, &query("Ordinal_270"), 0, 8)
+        });
         assert_eq!(found["match"], "ordinal", "{found}");
         assert_eq!(found["matches"][0]["address"], "0x140001000");
         assert_eq!(found["matches"][0]["ordinal"], 270);
@@ -8284,7 +9174,9 @@ mod tests {
             "pe_export_ordinal"
         );
         // Another ordinal is not exported: no answer is made up.
-        let missing = find_function(&session, &query("Ordinal_271"), 0, 8).unwrap();
+        let missing = answered(&session, |session| {
+            find_function(session, &query("Ordinal_271"), 0, 8)
+        });
         assert_eq!(missing["total"], 0, "{missing}");
         // The image's own name (its export directory says `test.dll`) may
         // come first; another image's name is how zword prints a call to an
@@ -8294,7 +9186,9 @@ mod tests {
             "TEST.dll!Ordinal_270",
             "test.ordinal270",
         ] {
-            let found = find_function(&session, &query(own), 0, 8).unwrap();
+            let found = answered(&session, |session| {
+                find_function(session, &query(own), 0, 8)
+            });
             assert_eq!(
                 found["matches"][0]["address"], "0x140001000",
                 "{own}: {found}"
@@ -8305,7 +9199,9 @@ mod tests {
             "kernel32!Ordinal_270",
             "testx_ordinal_270",
         ] {
-            let found = find_function(&session, &query(other), 0, 8).unwrap();
+            let found = answered(&session, |session| {
+                find_function(session, &query(other), 0, 8)
+            });
             assert_eq!(found["total"], 0, "{other}: {found}");
         }
         // A subject spelled as an ordinal resolves to the export too.
@@ -8704,22 +9600,27 @@ mod tests {
         };
         let subject = Subject::Address(0x1000);
         for result in [
-            find_function(&session(), &name, 0, 8).unwrap(),
-            function_at(&session(), 0x1000).unwrap(),
-            xrefs(&session(), &subject, 0, 8).unwrap(),
-            call_graph(&session(), &subject, false, 0, 8).unwrap(),
-            decompile(&session(), &subject, DecompileOptions::default()).unwrap(),
-            find_string(
-                &session(),
-                &StringSearch {
-                    text: "text".to_owned(),
-                    ..StringSearch::default()
-                },
-                0,
-                8,
-                8,
-            )
-            .unwrap(),
+            answered(&session(), |session| find_function(session, &name, 0, 8)),
+            answered(&session(), |session| function_at(session, 0x1000)),
+            answered(&session(), |session| xrefs(session, &subject, 0, 8)),
+            answered(&session(), |session| {
+                call_graph(session, &subject, false, 0, 8)
+            }),
+            answered(&session(), |session| {
+                decompile(session, &subject, DecompileOptions::default())
+            }),
+            answered(&session(), |session| {
+                find_string(
+                    session,
+                    &StringSearch {
+                        text: "text".to_owned(),
+                        ..StringSearch::default()
+                    },
+                    0,
+                    8,
+                    8,
+                )
+            }),
         ] {
             assert_eq!(result["status"], "unsupported", "{result}");
             assert!(
@@ -8730,6 +9631,66 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn stored_indexes_follow_definitions_edited_through_a_different_cache() -> Result<()> {
+        use crate::{
+            annotations::{Source, tools::Writer},
+            function_definitions::{self, Requested},
+        };
+        let scratch = fixtures::Scratch::new("onecall-external-edit");
+        let root = &scratch.0;
+        let binary = import_fixture(
+            root,
+            include_bytes!("../tests/fixtures/function_definitions/hidden.elf"),
+        );
+        let open = opener(root, &binary);
+        let reader = IndexCache::default();
+        let editor = IndexCache::default();
+        let session = || {
+            let mut session = Session::new(root, &binary, &open);
+            session.cache = Some(&reader);
+            session
+        };
+        let edit = |remove| -> Result<Value> {
+            let mut other = Session::new(root, &binary, &open);
+            other.cache = Some(&editor);
+            function_definitions::define(
+                &other,
+                &[Requested {
+                    address: "0x200110".into(),
+                    name: None,
+                }],
+                remove,
+                &Writer {
+                    by: Source::User,
+                    ..Default::default()
+                },
+            )
+        };
+        let before = session().function_index()?.unwrap();
+        assert!(before.at_entry(0x200110).is_none());
+        assert!(reader.is_warm(&binary, false, false));
+        assert_eq!(edit(false)?["defined"], 1);
+        // A status request must not build a fresh index or use stale references.
+        for removed in [false, true] {
+            if removed {
+                assert_eq!(edit(true)?["removed"], 1);
+            }
+            let state = session().preparation_state()?;
+            assert!(state["function_index"].is_null(), "{state}");
+            assert!(state["reference_index"].is_null(), "{state}");
+            assert!(session().stored_function_index()?.is_none());
+            let current = session().function_index()?.unwrap();
+            assert_eq!(current.at_entry(0x200110).is_some(), !removed);
+            assert_eq!(current.index_id() == before.index_id(), removed);
+            assert_eq!(
+                session().stored_function_index()?.unwrap().index_id(),
+                current.index_id()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_process_cache_gives_the_same_answers_as_reading_the_store() {
         let scratch = fixtures::Scratch::new("onecall-cache");
@@ -8742,18 +9703,19 @@ mod tests {
             text: "Hello, zword!".to_owned(),
             ..StringSearch::default()
         };
-        let uncached =
-            find_string(&Session::new(root, &binary_id, &open), &search, 0, 8, 8).unwrap();
+        let uncached = answered(&Session::new(root, &binary_id, &open), |session| {
+            find_string(session, &search, 0, 8, 8)
+        });
         let mut session = Session::new(root, &binary_id, &open);
         session.cache = Some(&cache);
-        let first = find_string(&session, &search, 0, 8, 8).unwrap();
+        let first = answered(&session, |session| find_string(session, &search, 0, 8, 8));
         assert!(cache.is_warm(&binary_id, true, true));
         // The second call must not open the image or build anything.
         let closed =
             || -> Result<(PathBuf, OpenedImage)> { bail!("a warm call must not open the image") };
         let mut warm = Session::new(root, &binary_id, &closed);
         warm.cache = Some(&cache);
-        let second = find_string(&warm, &search, 0, 8, 8).unwrap();
+        let second = answered(&warm, |session| find_string(session, &search, 0, 8, 8));
         assert_eq!(first, uncached);
         assert_eq!(second, uncached);
         // `main` is `lea rax, [rip+0x2000f9]` at 0x400100, which addresses
@@ -8777,22 +9739,26 @@ mod tests {
             ignore_case: true,
             exact: false,
         };
-        let from_memory = find_string(&warm, &folded, 0, 1, 8).unwrap();
-        let from_file =
-            find_string(&Session::new(root, &binary_id, &open), &folded, 0, 1, 8).unwrap();
+        let from_memory = answered(&warm, |session| find_string(session, &folded, 0, 1, 8));
+        let from_file = answered(&Session::new(root, &binary_id, &open), |session| {
+            find_string(session, &folded, 0, 1, 8)
+        });
         assert_eq!(from_memory, from_file);
         assert_eq!(from_memory["total"], 2);
         assert_eq!(from_memory["next_offset"], 1);
         // Interior ownership can be checked without input once the graph is saved.
-        decompile(
-            &Session::new(root, &binary_id, &open),
-            &Subject::Address(0x400100),
-            DecompileOptions::default(),
-        )
-        .unwrap();
-        let at = function_at(&warm, 0x400107).unwrap();
+        answered(&Session::new(root, &binary_id, &open), |session| {
+            decompile(
+                session,
+                &Subject::Address(0x400100),
+                DecompileOptions::default(),
+            )
+        });
+        let at = answered(&warm, |session| function_at(session, 0x400107));
         assert_eq!(at["function"]["address"], "0x400100");
-        let callers = call_graph(&warm, &Subject::Name("main".to_owned()), false, 0, 8).unwrap();
+        let callers = answered(&warm, |session| {
+            call_graph(session, &Subject::Name("main".to_owned()), false, 0, 8)
+        });
         assert_eq!(callers["total"], 0);
     }
 
@@ -8872,12 +9838,13 @@ mod tests {
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
         let session = decompile_session(root, &binary_id, &open);
-        let full = decompile(
-            &session,
-            &Subject::Name("main".to_owned()),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let full = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Name("main".to_owned()),
+                DecompileOptions::default(),
+            )
+        });
         let metadata = &full["decompilation"];
         assert_eq!(full["status"], "complete", "{full}");
         assert_eq!(full["analysis_status"], "partial", "{full}");
@@ -8902,12 +9869,13 @@ mod tests {
             assert_eq!(brief["decompilation"][field], metadata[field]);
         }
 
-        let helper = decompile(
-            &session,
-            &Subject::Address(0x400110),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let helper = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x400110),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(
             helper["decompilation"]["confidence"]["abi_assumed_calls"],
             0
@@ -8963,6 +9931,89 @@ mod tests {
     }
 
     #[test]
+    fn only_a_defined_elf_function_in_executable_section_bytes_declares_a_start() -> Result<()> {
+        let scratch = fixtures::Scratch::new("onecall-elf-symbol-kinds");
+        let root = &scratch.0;
+        for (kind, section, size) in [
+            (1, 1, 4),     // STT_OBJECT
+            (0, 1, 4),     // STT_NOTYPE
+            (2, 0, 4),     // undefined
+            (2, 2, 4),     // .rodata
+            (2, 1, 0x100), // past the end of .text
+        ] {
+            let mut bytes = fixtures::elf64();
+            bytes[0x318..0x330]
+                .copy_from_slice(&fixtures::elf64_symbol(1, kind, section, 0x40010a, size));
+            let binary_id = import_fixture(root, &bytes);
+            let image = Image::open(&store::open_snapshot(root, &binary_id)?)?;
+            assert!(ElfStart::at(&image, 0x40010a).is_none());
+            assert!(ElfStart::at(&image, 0x400100).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_symbol_omitted_from_a_partial_index_still_declares_a_start() -> Result<()> {
+        let scratch = fixtures::Scratch::new("onecall-elf-symbol-start");
+        let root = &scratch.0;
+        let mut bytes = fixtures::elf64();
+        // main's declared size includes the pad and a second routine after
+        // its return. Only the unnamed local STT_FUNC declares that start.
+        bytes[0x340..0x348].copy_from_slice(&16_u64.to_le_bytes());
+        bytes[0x108..0x10a].fill(0x90);
+        bytes[0x10a..0x110].copy_from_slice(&[0xb8, 41, 0, 0, 0, 0xc3]);
+        bytes[0x318..0x330].copy_from_slice(&fixtures::elf64_symbol(0, 2, 1, 0x40010a, 6));
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let snapshot = store::open_snapshot(root, &binary_id)?;
+        let image = Image::open(&snapshot)?;
+        let mut discovery = crate::discovery::discover(&image, function_index::DISCOVERY_LIMITS);
+        discovery.status = DiscoveryStatus::Partial;
+        discovery.candidates.retain(|row| row.address != 0x40010a);
+        let index =
+            function_index::build_from_discovery(root, &binary_id, &snapshot, &image, discovery)?;
+        assert!(
+            matches!(index.containing(0x40010a), Containing::Inside(f) if f.address == 0x400100)
+        );
+
+        let query = |address| {
+            decompile(
+                &decompile_session(root, &binary_id, &open),
+                &Subject::Address(address),
+                DecompileOptions::default(),
+            )
+        };
+        assert_eq!(query(0x400108)?["address_match"], "unresolved");
+        // Without the snapshot the cached owner's graph still answers,
+        // but the result must not be kept once the snapshot returns.
+        let detached = || bail!("detached snapshot");
+        let unchecked = AtomicBool::new(false);
+        let mut session = decompile_session(root, &binary_id, &detached);
+        session.unchecked_index = Some(&unchecked);
+        let old = decompile(
+            &session,
+            &Subject::Address(0x40010a),
+            DecompileOptions::default(),
+        )?;
+        assert_eq!(old["address_match"], "unresolved");
+        assert!(unchecked.load(Ordering::Relaxed));
+
+        let first = query(0x40010a)?;
+        assert_eq!(first["address_match"], "elf_symbol", "{first}");
+        assert_eq!(first["address"], "0x40010a");
+        assert!(first["function"].is_null());
+        assert!(first["pseudocode"].as_str().unwrap().contains("0x29"));
+        let later = query(0x40010a)?;
+        assert_eq!(later["graph"]["cached"], true);
+        assert_eq!(
+            later["decompilation"]["artifact_id"],
+            first["decompilation"]["artifact_id"]
+        );
+        assert_eq!(later["address_match"], "elf_symbol");
+        Ok(())
+    }
+
+    #[test]
     fn declared_extent_requires_instruction_coverage_for_body_ownership() {
         let scratch = fixtures::Scratch::new("onecall-declared-extent");
         let root = &scratch.0;
@@ -8976,48 +10027,54 @@ mod tests {
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
         let session = decompile_session(root, &binary_id, &open);
-        let interior = function_at(&session, 0x400107).unwrap();
+        let interior = answered(&session, |session| function_at(session, 0x400107));
         assert_eq!(interior["match"], "body", "{interior}");
         assert_eq!(interior["function"]["extent"], "declared");
 
-        let callee = decompile(
-            &session,
-            &Subject::Address(0x400107),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let callee = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x400107),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(callee["address"], "0x400100", "{callee}");
         assert_eq!(callee["address_match"], "body");
 
         for address in [0x400108, 0x40010a] {
-            let at = function_at(&session, address).unwrap();
+            let at = answered(&session, |session| function_at(session, address));
             assert_eq!(at["match"], "unresolved", "{at}");
             assert_eq!(at["candidate_function"]["address"], "0x400100");
             let subject = Subject::Address(address);
-            let result = decompile(&session, &subject, DecompileOptions::default()).unwrap();
+            let result = answered(&session, |session| {
+                decompile(session, &subject, DecompileOptions::default())
+            });
             assert_eq!(result["address_match"], "unresolved", "{result}");
             assert_eq!(result["address"], hex(address));
             assert!(result.get("pseudocode").is_none());
-            let refs = xrefs(&session, &subject, 0, 8).unwrap();
+            let refs = answered(&session, |session| xrefs(session, &subject, 0, 8));
             assert_eq!(refs["subject"]["address_match"], "unresolved", "{refs}");
             assert_eq!(
                 refs["subject"]["targets"],
                 json!([{"address": hex(address), "kind": "address"}])
             );
-            let callees = call_graph(&session, &subject, true, 0, 8).unwrap();
+            let callees = answered(&session, |session| {
+                call_graph(session, &subject, true, 0, 8)
+            });
             assert_eq!(callees["status"], "partial", "{callees}");
             assert_eq!(callees["callees"], json!([]));
         }
 
-        let explicit = decompile(
-            &session,
-            &Subject::Address(0x40010a),
-            DecompileOptions {
-                assume_entry: true,
-                ..DecompileOptions::default()
-            },
-        )
-        .unwrap();
+        let explicit = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x40010a),
+                DecompileOptions {
+                    assume_entry: true,
+                    ..DecompileOptions::default()
+                },
+            )
+        });
         assert_eq!(explicit["address"], "0x40010a", "{explicit}");
         assert_eq!(explicit["address_match"], "assumed_entry");
         assert!(explicit["pseudocode"].as_str().unwrap().contains("0x29"));
@@ -9045,7 +10102,9 @@ mod tests {
             "evidence": ["image_entry", "symbol"], "sites": ["0x400100"],
         }]);
         // "Hello": the indexed run first, then the anchored five bytes.
-        let first = find_string(&session(), &search("Hello", false), 0, 1, 8).unwrap();
+        let first = answered(&session(), |session| {
+            find_string(session, &search("Hello", false), 0, 1, 8)
+        });
         assert_eq!(first["total"], 2, "{first}");
         assert_eq!(
             (
@@ -9057,7 +10116,9 @@ mod tests {
         assert_eq!(first["next_offset"], 1);
         assert_eq!(first["strings"][0]["text"], "Hello, zword!");
         assert_eq!(first["strings"][0]["functions"], main);
-        let second = find_string(&session(), &search("Hello", false), 1, 1, 8).unwrap();
+        let second = answered(&session(), |session| {
+            find_string(session, &search("Hello", false), 1, 1, 8)
+        });
         assert_eq!(second["total"], 2, "{second}");
         assert_eq!(second["next_offset"], Value::Null);
         let anchored = &second["strings"][0];
@@ -9068,11 +10129,15 @@ mod tests {
         assert_eq!(anchored["extent"], "length_operand");
         assert_eq!(anchored["functions"], main);
         // Both on one page.
-        let both = find_string(&session(), &search("Hello", false), 0, 8, 8).unwrap();
+        let both = answered(&session(), |session| {
+            find_string(session, &search("Hello", false), 0, 8, 8)
+        });
         assert_eq!(both["strings"].as_array().unwrap().len(), 2);
         assert_eq!(both["strings"][1], *anchored);
         // Exact: only the anchored text equals "Hello".
-        let exact = find_string(&session(), &search("Hello", true), 0, 8, 8).unwrap();
+        let exact = answered(&session(), |session| {
+            find_string(session, &search("Hello", true), 0, 8, 8)
+        });
         assert_eq!(exact["total"], 1, "{exact}");
         assert_eq!(exact["strings"][0]["evidence"], "reference_anchored");
         let mcp_exact =
@@ -9103,11 +10168,15 @@ mod tests {
         assert!(find_string_with_substrings(&session(), &search("Hello", true), 2, 8, 8).is_err());
         // The length bounds the text: "zword" past the fifth byte is not
         // attributed to the anchored string.
-        let past = find_string(&session(), &search("zword!", false), 0, 8, 8).unwrap();
+        let past = answered(&session(), |session| {
+            find_string(session, &search("zword!", false), 0, 8, 8)
+        });
         assert_eq!(past["anchored_total"], 0, "{past}");
         // Past the end is an error, at the end an empty page.
         assert!(find_string(&session(), &search("Hello", false), 3, 1, 8).is_err());
-        let end = find_string(&session(), &search("Hello", false), 2, 1, 8).unwrap();
+        let end = answered(&session(), |session| {
+            find_string(session, &search("Hello", false), 2, 1, 8)
+        });
         assert_eq!(end["strings"], json!([]));
     }
 
@@ -9155,7 +10224,7 @@ mod tests {
             ignore_case: false,
             exact: false,
         };
-        let answer = find_string(&session, &search, 0, 8, 8).unwrap();
+        let answer = answered(&session, |session| find_string(session, &search, 0, 8, 8));
         assert_eq!(answer["status"], "partial", "{answer}");
         assert_eq!(answer["total"], 0);
         assert_eq!(answer["string_index_id"], index.index_id);
@@ -9222,7 +10291,7 @@ mod tests {
             text: "first-data-run".to_owned(),
             ..search
         };
-        let answer = find_string(&session, &found, 0, 8, 8).unwrap();
+        let answer = answered(&session, |session| find_string(session, &found, 0, 8, 8));
         assert_eq!(answer["total"], 1, "{answer}");
         assert_eq!(answer["string_index"]["status"], "partial");
         let brief = shaped(Tool::FindString, Detail::Brief, answer, false);
@@ -9242,18 +10311,19 @@ mod tests {
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let answer = find_string(
-            &session,
-            &StringSearch {
-                text: "/".to_owned(),
-                ignore_case: false,
-                exact: true,
-            },
-            0,
-            8,
-            8,
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            find_string(
+                session,
+                &StringSearch {
+                    text: "/".to_owned(),
+                    ignore_case: false,
+                    exact: true,
+                },
+                0,
+                8,
+                8,
+            )
+        });
         assert_eq!(answer["total"], 1, "{answer}");
         assert_eq!(answer["indexed_total"], 0);
         assert_eq!(answer["anchored_total"], 1);
@@ -9290,18 +10360,19 @@ mod tests {
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let answer = find_string(
-            &session,
-            &StringSearch {
-                text: "Hello, zword!".to_owned(),
-                ignore_case: false,
-                exact: true,
-            },
-            0,
-            8,
-            8,
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            find_string(
+                session,
+                &StringSearch {
+                    text: "Hello, zword!".to_owned(),
+                    ignore_case: false,
+                    exact: true,
+                },
+                0,
+                8,
+                8,
+            )
+        });
         assert_eq!(answer["total"], 1, "{answer}");
         let holder = &answer["strings"][0]["functions"][0];
         assert_eq!(holder["address"], "0x400100");
@@ -9359,18 +10430,19 @@ mod tests {
         assert!(brief["next"].as_str().unwrap().contains("direct_callers"));
 
         // A broad string search keeps its established bounded row shape.
-        let broad = find_string(
-            &session,
-            &StringSearch {
-                text: "Hello".to_owned(),
-                ignore_case: false,
-                exact: false,
-            },
-            0,
-            8,
-            8,
-        )
-        .unwrap();
+        let broad = answered(&session, |session| {
+            find_string(
+                session,
+                &StringSearch {
+                    text: "Hello".to_owned(),
+                    ignore_case: false,
+                    exact: false,
+                },
+                0,
+                8,
+                8,
+            )
+        });
         assert!(
             broad["strings"][0]["functions"][0]
                 .get("direct_callers")
@@ -9516,18 +10588,19 @@ mod tests {
         let answer = {
             let open = opener(root, &binary_id);
             let session = Session::new(root, &binary_id, &open);
-            find_string(
-                &session,
-                &StringSearch {
-                    text: "selector message two".to_owned(),
-                    ignore_case: false,
-                    exact: true,
-                },
-                0,
-                8,
-                8,
-            )
-            .unwrap()
+            answered(&session, |session| {
+                find_string(
+                    session,
+                    &StringSearch {
+                        text: "selector message two".to_owned(),
+                        ignore_case: false,
+                        exact: true,
+                    },
+                    0,
+                    8,
+                    8,
+                )
+            })
         };
         (binary_id, answer)
     }
@@ -9748,18 +10821,19 @@ mod tests {
         let binary_id = import_fixture(root, bytes);
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let answer = find_string(
-            &session,
-            &StringSearch {
-                text: text.to_owned(),
-                ignore_case: false,
-                exact: true,
-            },
-            0,
-            8,
-            8,
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            find_string(
+                session,
+                &StringSearch {
+                    text: text.to_owned(),
+                    ignore_case: false,
+                    exact: true,
+                },
+                0,
+                8,
+                8,
+            )
+        });
         drop(session);
         drop(open);
         (answer, binary_id)
@@ -9785,7 +10859,7 @@ mod tests {
         );
         let string = &answer["strings"][0];
         assert_eq!(string["address"], "0x600240", "{answer}");
-        assert_eq!(string["references_state"], "none");
+        assert_eq!(string["references_state"], "partial");
         // The record word only: the unaligned copy in .rodata and the copy
         // in the unloaded .comment are not pointers.
         assert_eq!(string["data_references_state"], "found", "{answer}");
@@ -9835,7 +10909,9 @@ mod tests {
         // xrefs of the string address lists the same word.
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let refs = xrefs(&session, &Subject::Address(0x600240), 0, 16).unwrap();
+        let refs = answered(&session, |session| {
+            xrefs(session, &Subject::Address(0x600240), 0, 16)
+        });
         assert_eq!(refs["data_references_state"], "found", "{refs}");
         assert_eq!(refs["data_references"][0]["address"], "0x7002a0");
         let brief = shaped(Tool::Xrefs, Detail::Brief, refs, false);
@@ -9855,6 +10931,168 @@ mod tests {
         assert!(hello.get("data_reference_scan").is_none());
     }
 
+    /// The same string without a user, once with bytes in the code segment that
+    /// no path reaches (the file header among them) and once with every byte
+    /// decoded.
+    #[test]
+    fn a_string_has_no_user_only_where_the_index_covers_all_code() {
+        for covered in [false, true] {
+            let scratch = fixtures::Scratch::new("onecall-reference-state");
+            let mut bytes = crate::data_refs::fixtures::elf_record();
+            if covered {
+                bytes[0x107..0x140].fill(0x90);
+                bytes[0x13f] = 0xc3;
+                // The first program header: only the code section is loaded.
+                for (at, value) in [
+                    (0x48, 0x100_u64),
+                    (0x50, 0x40_0100),
+                    (0x58, 0x40_0100),
+                    (0x60, 0x40),
+                    (0x68, 0x40),
+                ] {
+                    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            let (answer, binary_id) = data_record_answer(&scratch.0, &bytes, "table_entry");
+            let row = &answer["strings"][0];
+            assert_eq!(row["references_total"], 0, "{answer}");
+            // The words in data are looked for either way.
+            assert_eq!(row["data_references_total"], 1, "{answer}");
+            let open = opener(&scratch.0, &binary_id);
+            let session = Session::new(&scratch.0, &binary_id, &open);
+            let refs = answered(&session, |session| {
+                xrefs(session, &Subject::Address(0x600240), 0, 16)
+            });
+            assert_eq!(refs["total"], 0, "{refs}");
+            let note = refs["note"].as_str().unwrap();
+            let brief = shaped(Tool::FindString, Detail::Brief, answer.clone(), false);
+            let (status, state) = if covered {
+                ("complete", "none")
+            } else {
+                ("partial", "partial")
+            };
+            assert_eq!(answer["reference_index"]["status"], status, "{answer}");
+            assert_eq!(row["references_state"], state, "{answer}");
+            assert_eq!(note.contains("The reference index is partial"), !covered);
+            for answer in [&answer, &brief] {
+                let said = answer.get("references_note").and_then(Value::as_str);
+                assert_eq!(said, (!covered).then_some(PARTIAL_REFERENCES_NOTE));
+            }
+            // Said once, not for each string.
+            assert!(brief["strings"][0].get("references_state").is_none());
+            assert_eq!(brief["strings"][0]["references_total"], 0);
+        }
+        assert_eq!(reference_state(1, true), "found");
+        assert_eq!(reference_state(1, false), "found");
+    }
+
+    #[test]
+    fn the_images_whose_addresses_the_index_does_not_read_are_named() {
+        let reason = |format, architecture, shared| {
+            unread_reason(format, architecture, || shared).map(|(reason, _)| reason)
+        };
+        for (format, architecture, shared, expected) in [
+            ("elf", "i386", true, Some("register_relative_addresses")),
+            ("elf", "i386", false, None),
+            ("pe", "i386", true, None),
+            ("elf", "arm", false, Some("data_references_not_read")),
+            (
+                "raw_firmware",
+                "arm",
+                false,
+                Some("data_references_not_read"),
+            ),
+            (crate::gba::FORMAT, "arm", false, None),
+            (
+                crate::ne::FORMAT,
+                "x86_16",
+                false,
+                Some("data_references_not_read"),
+            ),
+            ("elf", "x86_64", true, None),
+            ("macho", "aarch64", true, None),
+            ("elf", "mips32", true, None),
+            ("elf", "ppc", true, None),
+        ] {
+            assert_eq!(
+                reason(format, architecture, shared),
+                expected,
+                "{architecture}"
+            );
+        }
+    }
+
+    /// An index of all code of an i386 ELF image: complete where the code is
+    /// linked for one address, not where it is position-independent. Beside
+    /// code that no path reaches, both reasons are given.
+    #[test]
+    fn the_index_of_position_independent_i386_code_says_what_it_does_not_read() {
+        for (shared, covered) in [(false, true), (true, true), (true, false)] {
+            let scratch = fixtures::Scratch::new("onecall-reference-i386");
+            let mut bytes = fixtures::elf32();
+            bytes[16] = if shared { 3 } else { 2 }; // ET_DYN, ET_EXEC
+            bytes[44] = 2; // e_phnum
+            // The one byte of code, with or without 31 more (`clc`, no text)
+            // that nothing reaches, and the string.
+            let code = if covered { 1 } else { 0x20 };
+            bytes[0x101..0x100 + code as usize].fill(0xf8);
+            for (at, header) in [
+                (
+                    52,
+                    [
+                        1_u32,
+                        0x100,
+                        0x0804_8100,
+                        0x0804_8100,
+                        code,
+                        code,
+                        5,
+                        0x1000,
+                    ],
+                ),
+                (
+                    84,
+                    [1, 0x120, 0x0804_9120, 0x0804_9120, 0x20, 0x20, 4, 0x1000],
+                ),
+            ] {
+                for (index, word) in header.into_iter().enumerate() {
+                    bytes[at + index * 4..][..4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            bytes[0x200 + 2 * 40 + 12..][..4].copy_from_slice(&0x0804_9120_u32.to_le_bytes());
+            let (answer, binary_id) = data_record_answer(&scratch.0, &bytes, "Hello, elf32!");
+            let open = opener(&scratch.0, &binary_id);
+            let session = Session::new(&scratch.0, &binary_id, &open);
+            let refs = answered(&session, |session| {
+                xrefs(session, &Subject::Address(0x0804_9120), 0, 16)
+            });
+            let state = if shared { "partial" } else { "none" };
+            assert_eq!(answer["strings"][0]["references_state"], state, "{answer}");
+            for (tool, answer) in [(Tool::FindString, &answer), (Tool::Xrefs, &refs)] {
+                let summary = &answer["reference_index"];
+                let reasons = summary["completeness"].get("reasons");
+                let status = if shared { "partial" } else { "complete" };
+                assert_eq!(answer["status"], status, "{answer}");
+                assert_eq!(summary["status"], status, "{answer}");
+                assert_eq!(reasons.is_some(), shared, "{answer}");
+                let brief = shaped(tool, Detail::Brief, answer.clone(), false);
+                let reasons = &brief["partial_reasons"]["reference_index"]["reasons"];
+                if !shared {
+                    assert!(brief.get("partial_reasons").is_none(), "{brief}");
+                    continue;
+                }
+                let mut reasons: Vec<&Value> = reasons
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|reason| &reason["reason"])
+                    .collect();
+                assert_eq!(reasons.pop().unwrap(), "register_relative_addresses");
+                assert_eq!(reasons.is_empty(), covered, "{brief}");
+            }
+        }
+    }
+
     #[test]
     fn find_string_requires_pe_base_relocations_and_bounds_the_listed_words() {
         let scratch = fixtures::Scratch::new("onecall-data-record-pe");
@@ -9862,7 +11100,7 @@ mod tests {
         let bytes = crate::data_refs::fixtures::pe_record();
         let (answer, _) = data_record_answer(root, &bytes, "Hello from PE");
         let string = &answer["strings"][0];
-        assert_eq!(string["references_state"], "none", "{answer}");
+        assert_eq!(string["references_state"], "partial", "{answer}");
         assert_eq!(string["data_references_total"], 1, "{answer}");
         let row = &string["data_references"][0];
         assert_eq!(row["address"], "0x140002080");
@@ -9960,18 +11198,19 @@ mod tests {
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let answer = find_string(
-            &session,
-            &StringSearch {
-                text: "Hello, zword!".to_owned(),
-                ignore_case: false,
-                exact: true,
-            },
-            0,
-            8,
-            8,
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            find_string(
+                session,
+                &StringSearch {
+                    text: "Hello, zword!".to_owned(),
+                    ignore_case: false,
+                    exact: true,
+                },
+                0,
+                8,
+                8,
+            )
+        });
         let holder = &answer["strings"][0]["functions"][0];
         assert_eq!(holder["address"], "0x400100", "{answer}");
         assert_eq!(holder["selector"]["status"], "not_detected");
@@ -10043,8 +11282,9 @@ mod tests {
             ignore_case,
             exact,
         };
-        let answer =
-            find_string(&session(), &search("allowmultiple", false, false), 0, 8, 8).unwrap();
+        let answer = answered(&session(), |session| {
+            find_string(session, &search("allowmultiple", false, false), 0, 8, 8)
+        });
         assert_eq!(
             (
                 answer["total"].clone(),
@@ -10067,7 +11307,7 @@ mod tests {
         assert_eq!(row["run"]["referenced_addresses"], 1);
         assert_eq!(row["run"]["concatenated_blob"], false);
         assert_eq!(row["piece"]["start"], "0x700800");
-        assert_eq!(row["references_state"], "none");
+        assert_eq!(row["references_state"], "partial");
         assert_eq!(
             row["pointer_slots"],
             json!([
@@ -10109,12 +11349,14 @@ mod tests {
         );
 
         // Letters compare without ASCII case on request.
-        let folded =
-            find_string(&session(), &search("ALLOWMULTIPLE", true, false), 0, 8, 8).unwrap();
+        let folded = answered(&session(), |session| {
+            find_string(session, &search("ALLOWMULTIPLE", true, false), 0, 8, 8)
+        });
         assert_eq!(folded["strings"][0]["address"], hex(found), "{folded}");
         // An exact match is a whole string, never a piece of a run.
-        let exact =
-            find_string(&session(), &search("allowmultiple", false, true), 0, 8, 8).unwrap();
+        let exact = answered(&session(), |session| {
+            find_string(session, &search("allowmultiple", false, true), 0, 8, 8)
+        });
         assert_eq!(exact["total"], 0, "{exact}");
         assert!(exact.get("substring_candidates").is_none());
         let mcp =
@@ -10125,7 +11367,7 @@ mod tests {
         assert_eq!(mcp["total"], 0);
         assert_eq!(mcp["status"], exact["status"]);
         let preview = &mcp["substring_candidates"];
-        assert_eq!(preview["match"], "substring");
+        assert_eq!(preview["match"], "substring", "{mcp}");
         assert_eq!(preview["strings"], answer["strings"]);
         assert_eq!(preview["inside_runs"], answer["inside_runs"]);
         let compact = shaped(Tool::FindString, Detail::Brief, mcp, true);
@@ -10133,20 +11375,27 @@ mod tests {
         assert_eq!(preview["match"], "substring");
         assert_eq!(&preview["strings"][0], compact_row);
         // Text inside the stored prefix is the index row's own: no second row.
-        let prefix = find_string(&session(), &search("GODEBUG", false, false), 0, 8, 8).unwrap();
+        let prefix = answered(&session(), |session| {
+            find_string(session, &search("GODEBUG", false, false), 0, 8, 8)
+        });
         assert_eq!(prefix["inside_run_total"], 0, "{prefix}");
         assert_eq!(prefix["indexed_total"], 1);
         // A repeated letter counts once per query length, from the prefix on:
         // `y` runs over bytes 16..316, the prefix ends at 256.
-        let ys = find_string(&session(), &search("yyyyyyyyyy", false, false), 0, 2, 8).unwrap();
+        let ys = answered(&session(), |session| {
+            find_string(session, &search("yyyyyyyyyy", false, false), 0, 2, 8)
+        });
         assert_eq!(ys["inside_run_total"], 6, "{ys}");
         assert_eq!(ys["strings"][1]["match"]["offset_in_run"], 256);
         assert_eq!(ys["next_offset"], 2);
         let preview =
             find_string_with_substrings(&session(), &search("yyyyyyyyyy", false, true), 0, 2, 8)
                 .unwrap();
-        assert_eq!(preview["next_offset"], Value::Null);
-        assert_eq!(preview["substring_candidates"]["strings"], ys["strings"]);
+        assert_eq!(preview["next_offset"], Value::Null, "{preview}");
+        assert_eq!(
+            preview["substring_candidates"]["strings"], ys["strings"],
+            "{preview}"
+        );
         assert_eq!(preview["substring_candidates"]["next_offset"], 2);
         assert_eq!(preview["substring_candidates"]["total"], 7);
         let capped =
@@ -10160,7 +11409,9 @@ mod tests {
             3
         );
         assert_eq!(capped["substring_candidates"]["next_offset"], 3);
-        let last = find_string(&session(), &search("yyyyyyyyyy", false, false), 6, 2, 8).unwrap();
+        let last = answered(&session(), |session| {
+            find_string(session, &search("yyyyyyyyyy", false, false), 6, 2, 8)
+        });
         assert_eq!(last["strings"].as_array().unwrap().len(), 1, "{last}");
         assert_eq!(last["next_offset"], Value::Null);
         assert!(find_string(&session(), &search("yyyyyyyyyy", false, false), 8, 2, 8).is_err());
@@ -10186,10 +11437,16 @@ mod tests {
             assert!(matches!(&subject, Subject::Name(name) if name == text));
             let address = format!("0x{text}");
             for result in [
-                decompile(&session(), &subject, DecompileOptions::default()).unwrap(),
-                xrefs(&session(), &subject, 0, 8).unwrap(),
-                call_graph(&session(), &subject, false, 0, 8).unwrap(),
-                call_graph(&session(), &subject, true, 0, 8).unwrap(),
+                answered(&session(), |session| {
+                    decompile(session, &subject, DecompileOptions::default())
+                }),
+                answered(&session(), |session| xrefs(session, &subject, 0, 8)),
+                answered(&session(), |session| {
+                    call_graph(session, &subject, false, 0, 8)
+                }),
+                answered(&session(), |session| {
+                    call_graph(session, &subject, true, 0, 8)
+                }),
             ] {
                 assert_eq!(result["status"], "not_found", "{text}: {result}");
                 assert_eq!(result["name"], text);
@@ -10199,16 +11456,19 @@ mod tests {
             }
         }
         // Text that is not a number carries no address reading.
-        let other = xrefs(&session(), &Subject::Name("ghost".to_owned()), 0, 8).unwrap();
+        let other = answered(&session(), |session| {
+            xrefs(session, &Subject::Name("ghost".to_owned()), 0, 8)
+        });
         assert_eq!(other["status"], "not_found");
         assert!(other.get("if_address").is_none());
         // Written with 0x, the same digits are an address inside the entry.
-        let inside = decompile(
-            &session(),
-            &parse_subject("0x1005").unwrap(),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let inside = answered(&session(), |session| {
+            decompile(
+                session,
+                &parse_subject("0x1005").unwrap(),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(inside["address"], "0x1000");
         assert_eq!(inside["address_match"], "body");
     }
@@ -10259,12 +11519,13 @@ mod tests {
         let open = opener(root, &binary_id);
         let session = || decompile_session(root, &binary_id, &open);
         let decompiled = |address| {
-            decompile(
-                &session(),
-                &Subject::Address(address),
-                DecompileOptions::default(),
-            )
-            .unwrap()
+            answered(&session(), |session| {
+                decompile(
+                    session,
+                    &Subject::Address(address),
+                    DecompileOptions::default(),
+                )
+            })
         };
         let inside = decompiled(0x1_4000_1008);
         assert_eq!(inside["address"], "0x140001000", "{inside}");
@@ -10330,12 +11591,13 @@ mod tests {
         let open = opener(root, &binary_id);
         let session = || decompile_session(root, &binary_id, &open);
         let decompiled = |address| {
-            decompile(
-                &session(),
-                &Subject::Address(address),
-                DecompileOptions::default(),
-            )
-            .unwrap()
+            answered(&session(), |session| {
+                decompile(
+                    session,
+                    &Subject::Address(address),
+                    DecompileOptions::default(),
+                )
+            })
         };
         // The landing pad is shown after the body, as a routine of its own.
         let guarded = decompiled(parts::GUARDED);
@@ -10725,12 +11987,9 @@ mod tests {
             max_bytes: MAX_DECOMPILE_BYTES,
             ..DecompileOptions::default()
         };
-        let answer = decompile(
-            &Session::new(root, &binary_id, &open),
-            &Subject::Address(0x1000),
-            options,
-        )
-        .unwrap();
+        let answer = answered(&Session::new(root, &binary_id, &open), |session| {
+            decompile(session, &Subject::Address(0x1000), options)
+        });
         let line = answer["lines"]
             .as_array()
             .unwrap()
@@ -10762,16 +12021,17 @@ mod tests {
             }
         }
 
-        let compact = decompile(
-            &Session::new(root, &binary_id, &open),
-            &Subject::Address(0x1000),
-            DecompileOptions {
-                compact_evidence: true,
-                with_evidence: false,
-                ..options
-            },
-        )
-        .unwrap();
+        let compact = answered(&Session::new(root, &binary_id, &open), |session| {
+            decompile(
+                session,
+                &Subject::Address(0x1000),
+                DecompileOptions {
+                    compact_evidence: true,
+                    with_evidence: false,
+                    ..options
+                },
+            )
+        });
         let branch = compact["lines"]
             .as_array()
             .unwrap()
@@ -10807,12 +12067,9 @@ mod tests {
                 .iter()
                 .any(|line| line.text == answer["lines"][0]["text"])
         );
-        let reopened = decompile(
-            &Session::new(root, &binary_id, &open),
-            &Subject::Address(0x1000),
-            options,
-        )
-        .unwrap();
+        let reopened = answered(&Session::new(root, &binary_id, &open), |session| {
+            decompile(session, &Subject::Address(0x1000), options)
+        });
         assert_eq!(reopened["decompilation"]["artifact_id"], pin);
         assert_eq!(reopened["lines"], answer["lines"]);
     }
@@ -10875,7 +12132,9 @@ mod tests {
         let root = &scratch.0;
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let answer = call_graph(&session, &Subject::Address(0x1000), true, 0, 32).unwrap();
+        let answer = answered(&session, |session| {
+            call_graph(session, &Subject::Address(0x1000), true, 0, 32)
+        });
         let [row] = answer["callees"].as_array().unwrap().as_slice() else {
             panic!("{answer}")
         };
@@ -10932,7 +12191,9 @@ mod tests {
             |address: &str, via: &str, sites: Value| (address.to_owned(), via.to_owned(), sites);
 
         // The cold block: nothing calls it, and its function branches into it.
-        let cold = call_graph(&session, &Subject::Address(0x1020), false, 0, 32).unwrap();
+        let cold = answered(&session, |session| {
+            call_graph(session, &Subject::Address(0x1020), false, 0, 32)
+        });
         assert_eq!(cold["total"], 1, "{cold}");
         assert_eq!(
             rows(&cold, "callers"),
@@ -10953,7 +12214,9 @@ mod tests {
 
         // A called function: a call, a tail jump, and one caller that does
         // both, whose row counts each kind.
-        let callee = call_graph(&session, &Subject::Name("callee".into()), false, 0, 32).unwrap();
+        let callee = answered(&session, |session| {
+            call_graph(session, &Subject::Name("callee".into()), false, 0, 32)
+        });
         assert_eq!(
             rows(&callee, "callers"),
             [
@@ -10976,7 +12239,9 @@ mod tests {
         );
 
         // The mirror: the branch into the cold block and the call.
-        let parent = call_graph(&session, &Subject::Address(0x1000), true, 0, 32).unwrap();
+        let parent = answered(&session, |session| {
+            call_graph(session, &Subject::Address(0x1000), true, 0, 32)
+        });
         assert_eq!(
             rows(&parent, "callees"),
             [
@@ -10985,7 +12250,9 @@ mod tests {
             ],
             "{parent}"
         );
-        let jumper = call_graph(&session, &Subject::Name("jumper".into()), true, 0, 32).unwrap();
+        let jumper = answered(&session, |session| {
+            call_graph(session, &Subject::Name("jumper".into()), true, 0, 32)
+        });
         assert_eq!(
             rows(&jumper, "callees"),
             [own("0x1030", "tail_jump", json!(["0x1010"]))]
@@ -10993,13 +12260,436 @@ mod tests {
 
         // Nothing transfers to the entry of `both`: the note says what an
         // empty list covers.
-        let none = call_graph(&session, &Subject::Name("both".into()), false, 0, 32).unwrap();
+        let none = answered(&session, |session| {
+            call_graph(session, &Subject::Name("both".into()), false, 0, 32)
+        });
         assert_eq!(none["total"], 0);
         let note = none["note"].as_str().unwrap();
         assert!(
             note.contains("call, jump, or conditional branch") && note.contains("not evidence"),
             "{note}"
         );
+    }
+
+    /// A C++ name pseudocode prints decoded is found by that spelling, and
+    /// the answer is the symbols with the table spelling that prints it.
+    #[test]
+    fn a_decoded_c_name_is_found_by_the_spelling_pseudocode_prints() {
+        let names: Vec<String> = [
+            "_Z1fIiEvv",
+            "_Z1fIPiEvv",
+            "f_int",
+            "_ZN3fooIiE3barEv",
+            "_ZNK3fooIiE3barEv",
+            "_ZN7foo_int3barEv",
+            "_ZN3fooIiE3bazEi",
+            "_ZN3fooIiE3bazEd",
+            "_ZN3fooIcE3barEv.cold",
+            "copy_to_user",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        let scratch = fixtures::Scratch::new("onecall-decoded-names");
+        let binary_id = import_fixture(&scratch.0, &crate::symbols::tests::elf_of_names(&names));
+        let open = opener(&scratch.0, &binary_id);
+        let session = Session::new(&scratch.0, &binary_id, &open);
+        let find = |text: &str| {
+            let query = NameQuery {
+                text: text.to_owned(),
+                ..NameQuery::default()
+            };
+            let answer = answered(&session, |session| find_function(session, &query, 0, 8));
+            let mut found: Vec<String> = answer["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned())
+                .collect();
+            found.sort();
+            (answer["match"].as_str().unwrap().to_owned(), found)
+        };
+        let spelled = |names: &[&str]| {
+            (
+                "pseudocode_spelling".to_owned(),
+                names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let exact = |names: &[&str]| ("exact".to_owned(), spelled(names).1);
+        // The table prints these decoded: each is one symbol's name.
+        assert_eq!(find("f_int_ptr"), spelled(&["_Z1fIPiEvv"]));
+        assert_eq!(find("foo_int::bar_const"), spelled(&["_ZNK3fooIiE3barEv"]));
+        assert_eq!(
+            find("foo_char::bar_cold"),
+            spelled(&["_ZN3fooIcE3barEv.cold"])
+        );
+        // `f_int` is the C function; `f<int>`, which would be spelled the
+        // same, is printed with its tag and is not an answer.
+        assert_eq!(find("f_int"), exact(&["f_int"]));
+        // `foo_int::bar` is what `foo_int::bar()` prints (and is its
+        // detail); `foo<int>::bar()` is printed with its tag.
+        assert_eq!(find("foo_int::bar"), exact(&["_ZN7foo_int3barEv"]));
+        // Two overloads share `foo_int::baz`: pseudocode prints it for
+        // neither, so it is no symbol's spelling. Each is found by the
+        // tagged spelling it prints.
+        let (kind, found) = find("foo_int::baz");
+        assert_ne!(kind, "pseudocode_spelling", "{found:?}");
+        use crate::decompile::itanium_names::tagged;
+        for (spelling, symbol) in [
+            ("foo_int::baz", "_ZN3fooIiE3bazEi"),
+            ("foo_int::baz", "_ZN3fooIiE3bazEd"),
+            ("foo_int::bar", "_ZN3fooIiE3barEv"),
+            ("f_int", "_Z1fIiEvv"),
+        ] {
+            assert_eq!(find(&tagged(spelling, symbol)), spelled(&[symbol]));
+        }
+        // A C name that could be a decoded spelling's text is the C name.
+        assert_eq!(find("copy_to_user"), exact(&["copy_to_user"]));
+        // The mangled names answer as written.
+        assert_eq!(find("_Z1fIiEvv"), exact(&["_Z1fIiEvv"]));
+        // The search is the table's lookup: a text is looked for only
+        // where pseudocode prints decoded names and only when it can be a
+        // spelling.
+        let index = match function_index::load(&scratch.0, &binary_id).unwrap() {
+            function_index::Stored::Ready(index) => index,
+            _ => panic!("the index is stored"),
+        };
+        assert_eq!(
+            (
+                index.header.format.as_str(),
+                index.header.architecture.as_str()
+            ),
+            ("elf", "x86_64")
+        );
+        assert!(index.has_itanium_names());
+        for text in ["foo<int>::bar", "sub_401000", "no such name", ""] {
+            assert_eq!(
+                itanium_names_spelled(&session, &index, text),
+                (Vec::new(), false),
+                "{text}"
+            );
+        }
+        let (found, limited) = itanium_names_spelled(&session, &index, "f_int_ptr");
+        assert_eq!((found.len(), limited), (1, false));
+    }
+
+    /// Every name the pseudocode of the C++ names fixture prints finds the
+    /// function that prints it: an overload by its tagged spelling, a PLT
+    /// stub by the name of its own header.
+    #[test]
+    fn a_tagged_name_and_a_stub_s_own_name_find_the_function_that_prints_them() {
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/itanium_names/names-gcc-O2.so"),
+        )
+        .unwrap();
+        let scratch = fixtures::Scratch::new("onecall-printed-names");
+        let binary_id = import_fixture(&scratch.0, &bytes);
+        let open = opener(&scratch.0, &binary_id);
+        let session = Session::new(&scratch.0, &binary_id, &open);
+        let find = |text: &str| {
+            let query = NameQuery {
+                text: text.to_owned(),
+                ..NameQuery::default()
+            };
+            let answer = answered(&session, |session| find_function(session, &query, 0, 8));
+            let found: Vec<(String, String)> = answer["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["address"].as_str().unwrap().to_owned(),
+                        row["name"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            (answer["match"].as_str().unwrap().to_owned(), found)
+        };
+        let spelled = |rows: &[(&str, &str)]| {
+            (
+                "pseudocode_spelling".to_owned(),
+                rows.iter()
+                    .map(|(address, name)| ((*address).to_owned(), (*name).to_owned()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // The overloads, and the member function with and without `const`:
+        // each name finds its definition, and the PLT stub the index
+        // lists under the definition's symbol too (`<symbol>@plt`).
+        for (text, symbol, definition, stub) in [
+            (
+                "shop::scale_686ef555",
+                "_ZN4shop5scaleEi",
+                "0x1310",
+                "0x11d0",
+            ),
+            (
+                "shop::scale_80b9ed63",
+                "_ZN4shop5scaleEl",
+                "0x1320",
+                "0x1220",
+            ),
+            (
+                "shop::Counter::get_const",
+                "_ZNK4shop7Counter3getEv",
+                "0x1340",
+                "0x1290",
+            ),
+            (
+                "shop::Counter::get_b778c129",
+                "_ZN4shop7Counter3getEv",
+                "0x1350",
+                "0x11b0",
+            ),
+        ] {
+            let (how, found) = find(text);
+            assert_eq!(how, "pseudocode_spelling", "{text}");
+            let row = |address: &str, name: &str| (address.to_owned(), name.to_owned());
+            assert!(
+                found.contains(&row(definition, symbol)),
+                "{text}: {found:?}"
+            );
+            for (address, name) in &found {
+                assert!(
+                    address == definition || address == stub,
+                    "{text}: {found:?}"
+                );
+                assert!(
+                    name == symbol || *name == format!("{symbol}@plt"),
+                    "{text}: {found:?}"
+                );
+            }
+            // A stub is another function than what it jumps to, under
+            // another name: that name finds the stub alone.
+            let (how, found) = find(&format!("{text}_plt"));
+            assert_eq!(how, "pseudocode_spelling", "{text}");
+            assert_eq!(found, [row(stub, &format!("{symbol}@plt"))], "{text}");
+        }
+        assert_eq!(
+            find("ext::lookup_plt"),
+            spelled(&[("0x11e0", "_ZN3ext6lookupEi@plt")])
+        );
+        // The stubs of the complete and the base constructor would both
+        // print this, so neither does.
+        assert_eq!(find("shop::Crate::Crate_plt").1, []);
+        assert_eq!(find("shop::scale_plt").1, []);
+    }
+
+    /// A text that no name of the index can be spelled as is answered
+    /// from the index: the callee table is not built for it. Every
+    /// spelling a name does have, bare or tagged, passes that reading.
+    #[test]
+    fn a_text_no_name_is_spelled_as_is_answered_from_the_index() {
+        use crate::decompile::callees::displayed_names;
+        use crate::decompile::itanium_names::{identifier, may_be_spelling, tagged};
+        let mut names: Vec<String> = crate::symbols::ITANIUM_TABLE
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        names.extend(
+            [
+                "copy_to_user",
+                "_ZN3fooIiE3barEv.cold",
+                "_ZN3fooIiE3bazEv@@V_1",
+            ]
+            .map(str::to_owned),
+        );
+        names.sort_unstable();
+        names.dedup();
+        let scratch = fixtures::Scratch::new("onecall-decoded-index-first");
+        let binary_id = import_fixture(&scratch.0, &crate::symbols::tests::elf_of_names(&names));
+        let open = opener(&scratch.0, &binary_id);
+        let session = Session::new(&scratch.0, &binary_id, &open);
+        let query = NameQuery {
+            text: "copy_to_user".to_owned(),
+            ..NameQuery::default()
+        };
+        assert_eq!(
+            answered(&session, |session| find_function(session, &query, 0, 8))["match"],
+            "exact"
+        );
+        let index = match function_index::load(&scratch.0, &binary_id).unwrap() {
+            function_index::Stored::Ready(index) => index,
+            _ => panic!("the index is stored"),
+        };
+        // Misses that could be spellings: no table is built.
+        let before = displayed_names();
+        for text in ["no_such_name_xyz", "qqqq::rrrr", "zzzzzz_int::bar_const"] {
+            assert!(may_be_spelling(text), "{text}");
+            assert!(!some_name_may_be_spelled(&index, text), "{text}");
+            assert_eq!(
+                itanium_names_spelled(&session, &index, text),
+                (Vec::new(), false),
+                "{text}"
+            );
+        }
+        assert_eq!(displayed_names(), before);
+        // Every spelling of a name of the index is one the index admits.
+        let mut spelled = 0;
+        for ordinal in index.names_with_prefix("_Z") {
+            let name = index.name(ordinal).name;
+            let symbol = name.split('@').next().unwrap();
+            let Some(spelling) = identifier(symbol) else {
+                continue;
+            };
+            spelled += 1;
+            for text in [tagged(&spelling, symbol), spelling] {
+                assert!(some_name_may_be_spelled(&index, &text), "{name}: {text}");
+            }
+        }
+        assert!(spelled >= 180, "{spelled}");
+        // And a spelling is found as before, by the table.
+        let (found, limited) = itanium_names_spelled(&session, &index, "foo_int::bar_cold");
+        assert_eq!((found.len(), limited), (1, false));
+        assert_ne!(displayed_names(), before);
+    }
+
+    /// Misses by name read the `_Z` names of a loaded index once: the
+    /// second miss, and every later text, is answered from what the first
+    /// kept. An index loaded again reads its own names.
+    #[test]
+    fn a_second_miss_does_not_read_the_names_of_the_index_again() {
+        use crate::decompile::itanium_names::{identifier, tagged};
+        let mut names: Vec<String> = crate::symbols::ITANIUM_TABLE
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        names.extend(["copy_to_user", "_ZN3fooIiE3barEv.cold"].map(str::to_owned));
+        names.sort_unstable();
+        names.dedup();
+        let scratch = fixtures::Scratch::new("onecall-decoded-index-first-once");
+        let binary_id = import_fixture(&scratch.0, &crate::symbols::tests::elf_of_names(&names));
+        let open = opener(&scratch.0, &binary_id);
+        let session = Session::new(&scratch.0, &binary_id, &open);
+        let query = NameQuery {
+            text: "copy_to_user".to_owned(),
+            ..NameQuery::default()
+        };
+        assert_eq!(
+            answered(&session, |session| find_function(session, &query, 0, 8))["match"],
+            "exact"
+        );
+        let load = || match function_index::load(&scratch.0, &binary_id).unwrap() {
+            function_index::Stored::Ready(index) => index,
+            _ => panic!("the index is stored"),
+        };
+        let scans = || SPELLING_SCANS.with(Cell::get);
+        let index = load();
+        assert!(index.spelling_words.get().is_none());
+        let before = scans();
+        assert!(!some_name_may_be_spelled(&index, "no_such_name_xyz"));
+        assert_eq!(scans(), before + 1);
+        assert!(matches!(index.spelling_words.get(), Some(Some(_))));
+        // Other misses, and the same one again: no reading.
+        for text in ["qqqq::rrrr", "zzzzzz_int::bar_const", "no_such_name_xyz"] {
+            assert!(!some_name_may_be_spelled(&index, text), "{text}");
+        }
+        assert_eq!(scans(), before + 1);
+        // Every answer from the kept words is the answer of a reading, here
+        // that of an index loaded for each text.
+        let mut texts: Vec<String> = ["no_such_name_xyz", "qqqq::rrrr", "foo", "foo_int", ""]
+            .map(str::to_owned)
+            .to_vec();
+        for ordinal in index.names_with_prefix("_Z") {
+            let symbol = index.name(ordinal).name.split('@').next().unwrap();
+            if let Some(spelling) = identifier(symbol) {
+                texts.extend([tagged(&spelling, symbol), spelling]);
+            }
+        }
+        assert!(texts.len() >= 360, "{}", texts.len());
+        let mut admitted = 0;
+        for text in &texts {
+            let kept = some_name_may_be_spelled(&index, text);
+            let read = scans();
+            assert_eq!(some_name_may_be_spelled(&load(), text), kept, "{text}");
+            assert_eq!(scans(), read + 1, "{text}");
+            admitted += usize::from(kept);
+        }
+        assert_eq!(scans(), before + 1 + texts.len());
+        assert!(admitted >= 360, "{admitted}");
+        // A text a name is spelled as, asked first, ends the reading at
+        // that name and keeps nothing; the next miss reads to the end.
+        let index = load();
+        let before = scans();
+        assert!(some_name_may_be_spelled(&index, "foo_int::bar_cold"));
+        assert!(index.spelling_words.get().is_none());
+        assert!(!some_name_may_be_spelled(&index, "no_such_name_xyz"));
+        assert!(!some_name_may_be_spelled(&index, "qqqq::rrrr"));
+        assert!(some_name_may_be_spelled(&index, "foo_int::bar_cold"));
+        assert_eq!(scans(), before + 2);
+    }
+
+    /// An image of costly names: the search by a decoded spelling is
+    /// bounded, and says that names were not all looked at.
+    #[test]
+    fn a_search_by_a_decoded_name_is_bounded_and_says_so() {
+        use crate::classes::demangle::units_done;
+        // 6,000 names whose template arguments double ten times, each
+        // several times a name's allowance to decode, then one more.
+        let arguments = crate::classes::demangle::doubling_arguments(1, 10);
+        let mut names: Vec<String> = (0..6_000)
+            .map(|index| format!("_Z6c{index:05}I{arguments}Evv"))
+            .collect();
+        names.push("_ZN3zzzIiE3barEv".to_owned());
+        let scratch = fixtures::Scratch::new("onecall-decoded-bound");
+        let binary_id = import_fixture(&scratch.0, &crate::symbols::tests::elf_of_names(&names));
+        let open = opener(&scratch.0, &binary_id);
+        let session = Session::new(&scratch.0, &binary_id, &open);
+        let query = |text: &str| NameQuery {
+            text: text.to_owned(),
+            ..NameQuery::default()
+        };
+        // Build the index first: its own decoding is not this search's.
+        let first = answered(&session, |session| {
+            find_function(session, &query("_ZN3zzzIiE3barEv"), 0, 8)
+        });
+        assert_eq!(first["match"], "exact", "{first}");
+        // The index says its details were bounded, whatever its status.
+        assert_eq!(
+            first["index"]["name_details"]["state"], "bounded",
+            "{first}"
+        );
+        assert_eq!(
+            first["index"]["name_details"]["warning"],
+            function_index::NAME_DETAILS_BOUNDED
+        );
+        for text in ["zzz_int::bar", "copy_to_user", "copy_to_user"] {
+            let before = units_done();
+            let started = std::time::Instant::now();
+            let answer = answered(&session, |session| {
+                find_function(session, &query(text), 0, 8)
+            });
+            // A call decodes at most the image's names, within the image's
+            // bound (4,000,000 units and 1,000 a name), when the process
+            // does not hold the image's table, and then the names that
+            // share the text's hash, within the search's bound.
+            assert!(
+                units_done() - before <= 4_000_000 + 1_000 * names.len() as u64,
+                "{text}: {}",
+                units_done() - before
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            assert_ne!(answer["match"], "pseudocode_spelling", "{answer}");
+            assert_eq!(answer["status"], "partial", "{answer}");
+            assert_eq!(answer["decoded_names"]["state"], "bounded", "{answer}");
+        }
+        // The table a process holds has read the image's names once: fifty
+        // more searches decode nothing.
+        let table = crate::decompile::callees::for_binary(&scratch.0, &binary_id, None);
+        let search = || {
+            let mut work = crate::classes::demangle::Work::new(crate::symbols::NameWork::SEARCH);
+            table.itanium_spelled("copy_to_user", &mut work)
+        };
+        assert_eq!(search(), (Vec::new(), true));
+        let before = units_done();
+        for _ in 0..50 {
+            search();
+        }
+        assert_eq!(units_done() - before, 0);
     }
 
     /// A row of `find_function` says which table of the file names it, and
@@ -11015,7 +12705,7 @@ mod tests {
                 text: text.to_owned(),
                 ..NameQuery::default()
             };
-            find_function(&session, &query, 0, 8).unwrap()
+            answered(&session, |session| find_function(session, &query, 0, 8))
         };
         let exact = find("callee");
         assert_eq!(exact["match"], "exact");
@@ -11211,12 +12901,13 @@ mod tests {
         let root = &scratch.0;
         let open = opener(root, &binary_id);
         let session = Session::new(root, &binary_id, &open);
-        let whole = decompile(
-            &session,
-            &Subject::Address(0x1000),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let whole = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x1000),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(whole["complete_text"], true, "{whole}");
         assert!(whole.get("next_call").is_none());
         assert_eq!(whole["function"]["named_by"], json!(["symbol"]));
@@ -11231,7 +12922,9 @@ mod tests {
             ..DecompileOptions::default()
         };
         loop {
-            let page = decompile(&session, &Subject::Address(0x1000), options).unwrap();
+            let page = answered(&session, |session| {
+                decompile(session, &Subject::Address(0x1000), options)
+            });
             paged.push_str(page["pseudocode"].as_str().unwrap());
             let Some(next) = page["next_offset"].as_u64() else {
                 assert!(page.get("next_call").is_none(), "{page}");
@@ -11312,12 +13005,13 @@ mod tests {
         let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
         let open = opener(root, &binary_id);
         let session = decompile_session(root, &binary_id, &open);
-        let answer = decompile(
-            &session,
-            &Subject::Address(0x1000),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x1000),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(answer["status"], "partial", "{answer}");
         assert!(
             answer["pseudocode"].as_str().unwrap().contains("__opaque("),
@@ -11334,20 +13028,52 @@ mod tests {
             "{answer}"
         );
         assert_eq!(answer["decompilation"]["unmodeled_instruction_count"], 6);
+        // The status has its reasons, in full and in brief.
+        let reasons = &answer["partial_reasons"]["decompilation"]["reasons"];
+        assert_eq!(
+            reasons[0],
+            json!({
+                "reason": "instruction is not modeled; its results are unknown",
+                "count": 6,
+                "at": "0x1000",
+            }),
+            "{answer}"
+        );
+        let brief = shaped(Tool::Decompile, Detail::Brief, answer.clone(), false);
+        assert_eq!(brief["partial"], json!(["decompilation"]));
+        assert_eq!(brief["partial_reasons"], answer["partial_reasons"]);
+        // So has a decompilation attached to a listing.
+        let listing = json!({
+            "status": "complete",
+            "strings": [],
+            "decompiled": [attached(answer.clone())],
+        });
+        let brief = shaped(Tool::FindString, Detail::Brief, listing, false);
+        assert_eq!(
+            brief["decompiled"][0]["partial_reasons"],
+            answer["partial_reasons"]
+        );
         // A function with every instruction modeled has neither key.
         let (scratch, binary_id) = transfer_fixture("onecall-modeled");
         let open = opener(&scratch.0, &binary_id);
         let session = Session::new(&scratch.0, &binary_id, &open);
-        let answer = decompile(
-            &session,
-            &Subject::Address(0x1030),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x1030),
+                DecompileOptions::default(),
+            )
+        });
         assert!(
             answer["decompilation"]
                 .get("unmodeled_instructions")
                 .is_none(),
+            "{answer}"
+        );
+        // It is partial for another reason, and says which.
+        assert_eq!(
+            answer["partial_reasons"]["decompilation"]["reasons"][0]["reason"],
+            "floating-point return value is not rendered",
             "{answer}"
         );
     }
@@ -11362,12 +13088,13 @@ mod tests {
         let binary_id = import_fixture(root, &fixtures::elf64_code(&[0x0f, 0x01, 0xd1, 0xc3]));
         let open = opener(root, &binary_id);
         let session = decompile_session(root, &binary_id, &open);
-        let answer = decompile(
-            &session,
-            &Subject::Address(0x1000),
-            DecompileOptions::default(),
-        )
-        .unwrap();
+        let answer = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Address(0x1000),
+                DecompileOptions::default(),
+            )
+        });
         assert_eq!(
             answer["decompilation"]["unmodeled_instructions"],
             json!([{"address": "0x1000", "text": "xsetbv"}]),
@@ -11440,7 +13167,7 @@ mod tests {
             addresses.dedup();
             let expected: Vec<Value> = addresses
                 .iter()
-                .map(|&address| function_at(&fresh(), address).unwrap())
+                .map(|&address| answered(&fresh(), |session| function_at(session, address)))
                 .collect();
             let count = |kind: &str| expected.iter().filter(|row| row["match"] == kind).count();
             let (bodies, unresolved) = (count("body"), count("unresolved"));
@@ -11450,7 +13177,7 @@ mod tests {
             }
             for round in 0..2 {
                 for (&address, expected) in addresses.iter().zip(&expected) {
-                    let answer = function_at(&kept(), address).unwrap();
+                    let answer = answered(&kept(), |session| function_at(session, address));
                     assert_eq!(&answer, expected, "{name} {address:#x} round {round}");
                 }
                 // The image is opened once for every probe and PE import
@@ -11471,17 +13198,18 @@ mod tests {
             else {
                 continue;
             };
-            decompile(
-                &fresh(),
-                &Subject::Address(owner),
-                DecompileOptions::default(),
-            )
-            .unwrap();
+            answered(&fresh(), |session| {
+                decompile(
+                    session,
+                    &Subject::Address(owner),
+                    DecompileOptions::default(),
+                )
+            });
             let function = index.at_entry(owner).unwrap();
             for address in function.address..function.end.min(function.address + 64) {
                 assert_eq!(
-                    function_at(&kept(), address).unwrap(),
-                    function_at(&fresh(), address).unwrap(),
+                    answered(&kept(), |session| function_at(session, address)),
+                    answered(&fresh(), |session| function_at(session, address)),
                     "{name} {address:#x} after a saved graph"
                 );
             }
@@ -11493,6 +13221,36 @@ mod tests {
                 opens.get()
             );
         }
+    }
+
+    /// A test's question whose first call has no budget is asked again until
+    /// there is an answer, the one a call without a bound gives.
+    #[test]
+    fn a_question_of_a_test_is_asked_until_it_is_answered() {
+        let scratch = fixtures::Scratch::new("onecall-ask-again");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &navigation_fixtures::elf(fixtures::elf64()));
+        let open = opener(root, &binary_id);
+        let subject = Subject::Name("helper".to_owned());
+        let calls = Cell::new(0);
+        let mut session = Session::new(root, &binary_id, &open);
+        session.budget = Budget::new(Some(0));
+        let reply = answered(&session, |session| {
+            calls.set(calls.get() + 1);
+            let reply = call_graph(session, &subject, false, 0, 8)?;
+            assert!(calls.get() > 1 || reply["status"] == "preparing", "{reply}");
+            Ok(reply)
+        });
+        assert!(calls.get() > 1);
+        assert_eq!(reply["callers"][0]["name"], "main", "{reply}");
+    }
+
+    /// Past its limit a question fails the test with the last reply.
+    #[test]
+    #[should_panic(expected = r#""progress":0.5"#)]
+    fn a_question_past_its_limit_shows_the_last_reply() {
+        let asking = ask_again::Asking::within(Duration::ZERO);
+        asking.again(&json!({"status": "preparing", "preparing": {"progress": 0.5}}));
     }
 
     /// A function row of a string answer states the end, extent and start
@@ -11525,7 +13283,7 @@ mod tests {
                 text: text.to_owned(),
                 ..StringSearch::default()
             };
-            let answer = find_string(&session(), &search, 0, 8, 8).unwrap();
+            let answer = answered(&session(), |session| find_string(session, &search, 0, 8, 8));
             let next = answer["next"].as_str().unwrap();
             assert!(next.starts_with("Pass a functions[].address to decompile for pseudocode"));
             assert!(
@@ -11549,7 +13307,7 @@ mod tests {
                     let address = row["address"].as_str().unwrap();
                     let address =
                         u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap();
-                    let at = function_at(&session(), address).unwrap();
+                    let at = answered(&session(), |session| function_at(session, address));
                     assert_eq!(at["match"], "entry", "{name} {at}");
                     for key in ["end", "extent", "confidence", "evidence"] {
                         assert!(!row[key].is_null(), "{name} {key} {row}");
@@ -11576,6 +13334,104 @@ mod tests {
             assert!(rows > 0, "{name}: {answer}");
         }
     }
+    /// A first decompile answer returned without its second pass says what
+    /// is known about a repeat: with a stored index the pending detail will
+    /// come, without one it was not attempted, and after a failed pass
+    /// there is no budget bound to name. Replies that are not answers are
+    /// left as they are.
+    #[test]
+    fn an_unrefined_answer_says_whether_a_repeat_has_an_index_to_answer_from() {
+        let no_open = || panic!("marking an answer reads no image");
+        let mut session = Session::new(Path::new("unused"), "unused", &no_open);
+        session.budget = Budget::new(Some(0));
+        session.retry = json!({"tool": "decompile"});
+        let answer = || json!({"status": "complete", "pseudocode": "f() {}\n"});
+
+        let indexed = session.unrefined(answer(), Some(true));
+        assert_eq!(indexed["status"], "complete");
+        assert_eq!(indexed["pseudocode"], "f() {}\n");
+        let refinement = &indexed["refinement"];
+        assert_eq!(refinement["state"], "pending");
+        assert_eq!(refinement["bounded_by"], "budget_ms");
+        assert_eq!(refinement["index_stored"], true);
+        assert_eq!(refinement["pending"], json!(REFINEMENT_PENDING));
+        assert_eq!(refinement["budget_ms"], 0);
+        assert!(refinement["elapsed_ms"].is_u64());
+        assert_eq!(refinement["retry"], json!({"tool": "decompile"}));
+        let message = refinement["message"].as_str().unwrap();
+        assert!(message.contains("Repeat the same call for the answer with them"));
+        assert!(!message.contains("not attempted"));
+
+        let absent = session.unrefined(answer(), Some(false));
+        let refinement = &absent["refinement"];
+        assert_eq!(refinement["state"], "pending");
+        assert_eq!(refinement["bounded_by"], "budget_ms");
+        assert_eq!(refinement["index_stored"], false);
+        let message = refinement["message"].as_str().unwrap();
+        assert!(
+            message.contains("pending lists what was not attempted")
+                && message.contains("if a function index exists by then"),
+            "{message}"
+        );
+
+        let failed = session.unrefined(answer(), None);
+        let refinement = &failed["refinement"];
+        assert_eq!(refinement["state"], "failed");
+        assert!(refinement.get("bounded_by").is_none());
+        assert!(refinement.get("index_stored").is_none());
+        assert!(refinement["message"].as_str().unwrap().contains("failed"));
+
+        for status in ["preparing", "failed", "not_found", "unsupported"] {
+            let reply = json!({"status": status});
+            assert_eq!(session.unrefined(reply.clone(), Some(true)), reply);
+        }
+        let partial = session.unrefined(json!({"status": "partial"}), Some(true));
+        assert_eq!(partial["refinement"]["state"], "pending");
+
+        // The retry leaves out a budget under the default and keeps one at
+        // or above it, as a tool call and as a command line.
+        let retry_of = |retry: Value| {
+            let mut session = Session::new(Path::new("unused"), "unused", &no_open);
+            session.retry = retry;
+            session.unrefined(answer(), Some(true))["refinement"]["retry"].clone()
+        };
+        for (budget, kept) in [
+            (0, false),
+            (1, false),
+            (DEFAULT_BUDGET_MS - 1, false),
+            (DEFAULT_BUDGET_MS, true),
+            (DEFAULT_BUDGET_MS + 1, true),
+            (MAX_BUDGET_MS, true),
+        ] {
+            let call =
+                json!({"tool": "decompile", "arguments": {"address": "0x10", "budget_ms": budget}});
+            let expected = if kept {
+                call.clone()
+            } else {
+                json!({"tool": "decompile", "arguments": {"address": "0x10"}})
+            };
+            assert_eq!(retry_of(call), expected, "{budget}");
+            let text = budget.to_string();
+            let flag = format!("--budget-ms={budget}");
+            let spaced = json!({"command": ["zword", "decompile", "f", "--budget-ms", text, "--store", "s"], "note": "n"});
+            let joined =
+                json!({"command": ["zword", "decompile", "f", flag, "--store", "s"], "note": "n"});
+            let without =
+                json!({"command": ["zword", "decompile", "f", "--store", "s"], "note": "n"});
+            assert_eq!(
+                retry_of(spaced.clone()),
+                if kept { spaced } else { without.clone() },
+                "{budget}"
+            );
+            assert_eq!(
+                retry_of(joined.clone()),
+                if kept { joined } else { without },
+                "{budget}"
+            );
+        }
+        let plain = json!({"tool": "decompile", "arguments": {"address": "0x10"}});
+        assert_eq!(retry_of(plain.clone()), plain);
+    }
 }
 
 /// Function index access for tools in other modules (code search).
@@ -11587,15 +13443,14 @@ impl Session<'_> {
         }
         if let Some(cache) = self.cache
             && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && function_index::definitions_current(self.root, self.binary_id, &index.header)?
         {
             return Ok(Some(index));
         }
         match function_index::load(self.root, self.binary_id)? {
             function_index::Stored::Ready(index) => {
                 let index = Arc::new(index);
-                if let Some(cache) = self.cache {
-                    IndexCache::put(&cache.functions, self.binary_id, index.clone());
-                }
+                self.keep_functions(&index);
                 Ok(Some(index))
             }
             function_index::Stored::Absent | function_index::Stored::Damaged(_) => Ok(None),

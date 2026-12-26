@@ -52,6 +52,105 @@ fn a_binary_without_annotations_has_revision_zero_and_no_directory() {
 }
 
 #[test]
+fn the_log_says_what_was_removed_since_a_revision() {
+    let (scratch, binary_id) = store("annot-removed-since");
+    let root = &scratch.0;
+    let write = |edits: &[Edit]| {
+        applied_revision(apply(root, &binary_id, edits, &WriteOptions::default()).unwrap())
+    };
+    let notes = ["early", "gone", "back", "kept"];
+    write(&notes.map(|key| Edit::set(NOTE, key, "text")));
+    let since = write(&[Edit::remove(NOTE, "early")]);
+    write(&[Edit::remove(NOTE, "gone"), Edit::remove(NOTE, "back")]);
+    write(&[Edit::set(NOTE, "back", "again")]);
+    let set = load(root, &binary_id).unwrap();
+    let removed = removed_since(root, &binary_id, &set, since, None).unwrap();
+    let gone = (NOTE.to_owned(), "gone".to_owned());
+    assert_eq!(removed.into_iter().collect::<Vec<_>>(), [gone]);
+    let none = removed_since(root, &binary_id, &set, set.revision(), None).unwrap();
+    assert!(none.is_empty());
+    let was = |key: &str| {
+        was_removed(root, &binary_id, set.revision(), NOTE, |it| Ok(it == key)).unwrap()
+    };
+    assert_eq!(["early", "gone", "never"].map(was), [true, true, false]);
+    // What is costly to compare is not asked for without a candidate.
+    let asked = |_: &str| -> Result<bool> { panic!("the log has no tag") };
+    assert!(!was_removed(root, &binary_id, set.revision(), TAG, asked).unwrap());
+    // A batch that is missing is an error, not an answer without its edits.
+    let directory = set_directory(root, &binary_id, false).unwrap().unwrap();
+    fs::remove_file(log_path(&directory, since + 1)).unwrap();
+    assert!(removed_since(root, &binary_id, &set, since, None).is_err());
+}
+
+#[test]
+fn what_an_import_removed_itself_nobody_else_removed() {
+    let (scratch, binary_id) = store("annot-removed-by");
+    let root = &scratch.0;
+    let write = |edits: &[Edit], options: &WriteOptions<'_>| {
+        applied_revision(apply(root, &binary_id, edits, options).unwrap())
+    };
+    let notes = ["own", "theirs", "unsigned"];
+    let since = write(
+        &notes.map(|key| Edit::set(NOTE, key, "text")),
+        &options("import"),
+    );
+    write(&[Edit::remove(NOTE, "own")], &options("import"));
+    write(&[Edit::remove(NOTE, "theirs")], &options("user"));
+    write(&[Edit::remove(NOTE, "unsigned")], &WriteOptions::default());
+    let set = load(root, &binary_id).unwrap();
+    let removed = |except| {
+        let removed = removed_since(root, &binary_id, &set, since, except).unwrap();
+        let mut keys: Vec<String> = removed.into_iter().map(|(_, key)| key).collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(removed(Some("import")), ["theirs", "unsigned"]);
+    assert_eq!(removed(None), notes);
+}
+
+/// What pages of a few functions need is kept, in a bound of bytes; the last
+/// one asked for is kept whatever it takes.
+#[test]
+fn the_last_values_asked_for_are_kept_within_a_bound() {
+    let set = AnnotationSet::default();
+    let builds = std::cell::Cell::new(0);
+    let ask = |key: &str, bytes: usize| {
+        let value = set
+            .recent(
+                key,
+                |_| bytes,
+                || {
+                    builds.set(builds.get() + 1);
+                    Ok(key.to_owned())
+                },
+            )
+            .unwrap();
+        assert_eq!(*value, key);
+        builds.get()
+    };
+    let half = MAX_RECENT_BYTES / 2;
+    assert_eq!(ask("a", half), 1);
+    assert_eq!(ask("b", half), 2);
+    assert_eq!((ask("a", half), ask("b", half)), (2, 2));
+    // One byte too many: the one asked longest ago goes.
+    assert_eq!(ask("c", 1), 3);
+    assert_eq!((ask("b", half), ask("c", 1)), (3, 3));
+    assert_eq!(ask("a", half + 1), 4);
+    assert_eq!((ask("c", 1), ask("b", half)), (4, 5));
+    assert_eq!(ask("large", usize::MAX), 6);
+    assert_eq!((ask("large", usize::MAX), ask("c", 1)), (6, 7));
+    assert_eq!(set.recent.0.lock().unwrap().len(), 1);
+    assert!(
+        set.recent("fails", |_: &()| 0, || bail!("no text"))
+            .is_err()
+    );
+    assert_eq!(
+        (ask("c", 1), set.clone().recent.0.lock().unwrap().len()),
+        (7, 0)
+    );
+}
+
+#[test]
 fn edits_are_applied_as_revisions_and_read_back_from_disk() {
     let (scratch, binary_id) = store("annot-basic");
     let root = &scratch.0;
@@ -366,6 +465,89 @@ fn a_damaged_snapshot_falls_back_to_the_log_and_a_damaged_log_fails() {
     fs::remove_file(&snapshot).unwrap();
     let error = load_from_disk(&directory, &binary_id).unwrap_err();
     assert!(format!("{error:#}").contains("revision 5"), "{error:#}");
+}
+
+/// A batch of more than 64 MiB, the limit before 0.2.5, is one revision:
+/// saved whole, and refused whole when its file was cut. The document of
+/// such a set can be imported too.
+#[test]
+fn a_batch_of_more_than_64_mib_is_saved_as_one_revision() {
+    const ROWS: usize = 4_200;
+    let (scratch, binary_id) = store("annot-large-batch");
+    let root = &scratch.0;
+    let text = "n".repeat(MAX_NOTE_BYTES);
+    let edits: Vec<Edit> = (0..ROWS)
+        .map(|row| Edit::set(NOTE, format!("n{row}"), text.as_str()))
+        .collect();
+    let applied = apply(root, &binary_id, &edits, &WriteOptions::default()).unwrap();
+    assert_eq!(applied_revision(applied), 1);
+    drop(edits);
+    let directory = set_directory(root, &binary_id, false).unwrap().unwrap();
+    let log = log_path(&directory, 1);
+    let length = fs::metadata(&log).unwrap().len();
+    assert!(length > 64 * 1024 * 1024, "{length}");
+    let set = fresh(root, &binary_id);
+    assert_eq!((set.revision(), set.len()), (1, ROWS));
+    let last = set.get(NOTE, &format!("n{}", ROWS - 1)).unwrap();
+    assert_eq!(last.value, json!(text));
+    drop(set);
+    // The first half of the file is no smaller set.
+    let file = OpenOptions::new().write(true).open(&log).unwrap();
+    file.set_len(length / 2).unwrap();
+    drop(file);
+    let error = load_from_disk(&directory, &binary_id).unwrap_err();
+    assert!(format!("{error:#}").contains("revision 1"), "{error:#}");
+
+    let (scratch, binary_id) = store("annot-large-document");
+    let root = &scratch.0;
+    let document = root.join("document.json");
+    let write = |format: &str| {
+        let mut out = std::io::BufWriter::new(fs::File::create(&document).unwrap());
+        write!(
+            out,
+            r#"{{"format":"{format}","version":1,"binary_id":"{binary_id}","entries":["#
+        )
+        .unwrap();
+        for row in 0..ROWS {
+            let comma = if row == 0 { "" } else { "," };
+            write!(
+                out,
+                r#"{comma}{{"kind":"note","key":"n{row}","value":"{text}"}}"#
+            )
+            .unwrap();
+        }
+        out.write_all(b"]}").unwrap();
+    };
+    let import = || {
+        let open = || unreachable!();
+        cli::import(
+            &crate::onecall::Session::new(root, &binary_id, &open),
+            &cli::ImportArgs {
+                file: document.clone(),
+                replace: false,
+                allow_other_binary: false,
+                writer: cli::WriterArgs {
+                    by: "user".into(),
+                    author: None,
+                    expected_revision: None,
+                },
+            },
+        )
+    };
+    write("another-format");
+    let refused = import().unwrap();
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    // Nothing was written, not even the set's directory.
+    let directory = set_directory(root, &binary_id, false).unwrap();
+    assert!(directory.is_none(), "{directory:?}");
+    write("zword-annotations");
+    let imported = import().unwrap();
+    assert_ne!(imported["status"], "rejected", "{imported}");
+    assert_eq!(fresh(root, &binary_id).len(), ROWS);
+    // A file as large that is no document at all is not read as a tree.
+    fs::write(&document, vec![b' '; 65 * 1024 * 1024]).unwrap();
+    let error = format!("{:#}", import().unwrap_err());
+    assert!(error.contains("not an annotation document"), "{error}");
 }
 
 #[test]

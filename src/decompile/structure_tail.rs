@@ -22,8 +22,8 @@ use crate::ssa::Variable;
 
 use super::calls::stack_pointer;
 use super::hir::{
-    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Function, Issue, IssueKind, Op, RetLoc,
-    Target, Terminator, ValueId, VarId,
+    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Declared, Function, Issue, IssueKind, Op,
+    RetLoc, Target, Terminator, ValueId, VarId,
 };
 use super::origin::AssumptionId;
 use super::pipeline::GraphSideInfo;
@@ -105,9 +105,19 @@ pub(super) fn entry_offset(
 /// [`entry_offset_with`]): every path to the value brings the entry value
 /// of `sp` plus the same constant.
 pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
+    joined_offset(function, id, sp, 64)
+}
+
+/// [`joined_entry_offset`] for a 32-bit stack pointer.
+pub(crate) fn joined_entry_offset_32(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
+    joined_offset(function, id, sp, 32)
+}
+
+fn joined_offset(function: &Function, id: ValueId, sp: VarId, width: u16) -> Option<i128> {
     let mut joins = Joins {
         assumed: Vec::new(),
         budget: MAX_STACK_JOINS,
+        width,
     };
     entry_offset_with(function, id, sp, 0, Some(&mut joins))
 }
@@ -118,6 +128,8 @@ pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -
 struct Joins {
     assumed: Vec<(ValueId, i128)>,
     budget: u32,
+    /// The width of the stack pointer; 64 where no joins are read.
+    width: u16,
 }
 
 /// Most joins one reading of the stack pointer at a jump reads.
@@ -141,10 +153,14 @@ fn entry_offset_with(
         return None;
     }
     let value = function.values.get(id as usize)?;
-    if value.bits != 64 {
+    let width = joins.as_ref().map_or(64, |joins| joins.width);
+    if value.bits != width {
         return None;
     }
-    let signed = |constant: u128| constant as u64 as i64 as i128;
+    let signed = |constant: u128| match width {
+        32 => i128::from(constant as u32 as i32),
+        _ => i128::from(constant as u64 as i64),
+    };
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => {
@@ -828,10 +844,12 @@ fn resolver_arguments(
             spilled_entry_value(function, value, var, sp)?
         };
         args.push(Arg {
+            declared: Declared::No,
             loc: ArgLoc::Register(var),
             value,
             written: false,
             spare,
+            pointer: false,
         });
     }
     Some(args)
@@ -986,6 +1004,7 @@ pub fn indirect_tail_calls_after(
             let mut joins = Joins {
                 assumed: Vec::new(),
                 budget: MAX_STACK_JOINS,
+                width: 64,
             };
             if entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins)) != Some(0)
             {
@@ -999,15 +1018,18 @@ pub fn indirect_tail_calls_after(
         // value nothing else shows (semantic row 74, `xmm_results`), and
         // those of them an instruction read after writing.
         let mut float: Vec<(VarId, bool)> = Vec::new();
-        if convention == CallConvention::MicrosoftX64
+        if let Some(registers) = super::ssa_build::float_argument_registers(convention)
             && let Some(sites) = side.map(|side| &side.float_sites)
+            // Under System V only for a declaration, or for the registers the
+            // callee is seen to read: what else is listed there is asked of
+            // the callee (`calls::sysv_float_arguments`).
+            && (convention == CallConvention::MicrosoftX64
+                || sites.declared(address) != 0
+                || sites.needed(address) != 0)
         {
-            let mask = sites.shown(address);
+            let mask = sites.listed(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
-            for (position, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-                .iter()
-                .enumerate()
-            {
+            for (position, root) in registers.iter().enumerate() {
                 if mask & (1 << position) != 0
                     && let Some(var) = register(function, root)
                 {
@@ -1024,6 +1046,7 @@ pub fn indirect_tail_calls_after(
                 None => continue,
             }
         } else {
+            let through = side.and_then(|side| side.float_sites.through.get(&address));
             inputs
                 .iter()
                 .map(|&var| (var, false))
@@ -1033,10 +1056,15 @@ pub fn indirect_tail_calls_after(
                     let written =
                         !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
                     Some(Arg {
+                        declared: side.map_or(Declared::No, |side| {
+                            side.float_sites
+                                .declared_as(address, &function.var_name(var))
+                        }),
                         loc: ArgLoc::Register(var),
                         value,
                         written,
                         spare,
+                        pointer: through.is_some_and(|root| function.var_is(var, root)),
                     })
                 })
                 .collect()
@@ -1075,6 +1103,7 @@ pub fn indirect_tail_calls_after(
                 assumption: Some(assumption),
             }),
             values: kept,
+            words: Box::default(),
         };
         function.issues.retain(|issue| {
             !(issue.kind == IssueKind::UnresolvedContinuation && issue.address == Some(address))

@@ -4,8 +4,9 @@
 //! run by the mechanised check (`structure_check::check`), and the text is
 //! compared with the form written out by hand from the fixture.
 
-use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
+use crate::decompile::emit::tests::{check_citations, check_traces, run, run_profile, side, text};
 use crate::decompile::pipeline::Output;
+use crate::decompile::profile;
 use crate::decompile::ssa_build::tests::{
     absolute, based, block, branch, call, compare, constant, function, load, read, store, write,
 };
@@ -18,7 +19,25 @@ fn ret() -> Effect {
 
 /// Run a fixture as a PE x86-64 function and check its tree and its text.
 fn checked(name: &str, ir: &FunctionIr, format: &str) -> (Output, String) {
-    let output = run(ir, Some(side(format, "x86_64")));
+    checked_output(name, ir, run(ir, Some(side(format, "x86_64"))))
+}
+
+/// The same under the current profile, and under the one 0.2.4 served.
+fn checked_now(name: &str, ir: &FunctionIr, format: &str) -> (Output, String) {
+    let side = Some(side(format, "x86_64"));
+    checked_output(name, ir, run_profile(ir, side, profile::current()))
+}
+
+fn checked_before(name: &str, ir: &FunctionIr, format: &str) -> (Output, String) {
+    let side = Some(side(format, "x86_64"));
+    checked_output(
+        name,
+        ir,
+        run_profile(ir, side, profile::before_outputs_025()),
+    )
+}
+
+fn checked_output(name: &str, ir: &FunctionIr, output: Output) -> (Output, String) {
     check_citations(name, &output);
     assert!(
         check_traces(name, ir, &output) > 0,
@@ -297,6 +316,157 @@ fn a_store_overwritten_before_any_read_is_left_out_and_counted() {
     )]);
     let (_, printed) = checked("store read between", &ir, "pe");
     assert!(printed.contains("*(uint64_t*)rcx = 1;"), "{printed}");
+}
+
+const OVERWRITTEN: &str = "1 store overwritten before any read not shown";
+
+/// `slot = 1; slot = 2; return slot;` with `before` ahead of the pair and
+/// `after` behind it, for the slot at entry offset -0x18.
+fn slot_pair(before: Vec<Effect>, between: Vec<Effect>, after: Vec<Effect>) -> FunctionIr {
+    let mut effects = before;
+    effects.push(store(based("rsp", -0x18), constant(1)));
+    effects.extend(between);
+    effects.push(store(based("rsp", -0x18), constant(2)));
+    effects.extend(after);
+    effects.push(write("rax", load(based("rsp", -0x18))));
+    effects.push(ret());
+    function(vec![block(0, &[], effects)])
+}
+
+fn frame_address(root: &str, offset: i64) -> Effect {
+    write(
+        root,
+        crate::ir::Value::Address {
+            address: based("rsp", offset),
+            bits: 64,
+        },
+    )
+}
+
+#[test]
+fn an_overwritten_store_to_another_address_prints() {
+    // The fixture of the test above under the current profile: the address
+    // is no slot of the frame, so both writes print, in their order.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rcx", 0), constant(1)),
+            store(based("rdx", 0), constant(3)),
+            store(based("rcx", 0), constant(2)),
+            write("rax", constant(1)),
+            ret(),
+        ],
+    )]);
+    let (_, printed) = checked_now("both writes", &ir, "pe");
+    let at = |line: &str| {
+        printed
+            .find(line)
+            .unwrap_or_else(|| panic!("no {line}: {printed}"))
+    };
+    assert!(at("*rcx = 1;") < at("*rdx = 3;") && at("*rdx = 3;") < at("*rcx = 2;"));
+    assert!(!printed.contains("overwritten"), "{printed}");
+    let (_, printed) = checked_before("one write", &ir, "pe");
+    assert!(printed.contains(OVERWRITTEN), "{printed}");
+}
+
+#[test]
+fn an_overwritten_slot_is_left_out_only_while_nothing_else_can_reach_it() {
+    let pass = |offset| {
+        vec![
+            frame_address("rcx", offset),
+            call(CallConvention::MicrosoftX64, None),
+        ]
+    };
+    let publish = || {
+        vec![
+            frame_address("rax", -0x18),
+            store(based("rcx", 0), read("rax")),
+        ]
+    };
+    for (name, ir, left_out) in [
+        ("no address", slot_pair(vec![], vec![], vec![]), true),
+        (
+            "a write elsewhere between",
+            slot_pair(vec![], vec![store(based("rcx", 0), constant(3))], vec![]),
+            true,
+        ),
+        (
+            "passed before",
+            slot_pair(pass(-0x18), vec![], vec![]),
+            false,
+        ),
+        (
+            "an address below passed before",
+            slot_pair(pass(-0x20), vec![], vec![]),
+            false,
+        ),
+        (
+            "an address above passed before",
+            slot_pair(pass(-0x10), vec![], vec![]),
+            true,
+        ),
+        ("passed after", slot_pair(vec![], vec![], pass(-0x18)), true),
+        ("stored before", slot_pair(publish(), vec![], vec![]), false),
+        (
+            "stored between",
+            slot_pair(vec![], publish(), vec![]),
+            false,
+        ),
+    ] {
+        let (_, printed) = checked_now(name, &ir, "pe");
+        assert_eq!(printed.contains(OVERWRITTEN), left_out, "{name}: {printed}");
+        let (_, before) = checked_before(name, &ir, "pe");
+        assert!(before.contains(OVERWRITTEN), "{name}: {before}");
+        if left_out {
+            assert_eq!(printed, before, "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_address_that_leaves_on_a_path_to_the_pair_keeps_both_writes() {
+    // `if (rdx != 0) f(&slot); slot = 1; slot = 2; return slot;` and the
+    // same with the call in a loop behind the pair.
+    let pair = |tail: Vec<Effect>| {
+        let mut effects = vec![
+            store(based("rsp", -0x18), constant(1)),
+            store(based("rsp", -0x18), constant(2)),
+        ];
+        effects.extend(tail);
+        effects
+    };
+    let pass = || {
+        vec![
+            frame_address("rcx", -0x18),
+            call(CallConvention::MicrosoftX64, None),
+        ]
+    };
+    let arm = function(vec![
+        block(
+            0,
+            &[0x10, 3],
+            vec![compare(read("rdx"), constant(0)), branch(0x10, Some("e"))],
+        ),
+        block(3, &[0x10], pass()),
+        block(
+            0x10,
+            &[],
+            pair(vec![write("rax", load(based("rsp", -0x18))), ret()]),
+        ),
+    ]);
+    let (_, printed) = checked_now("one arm", &arm, "pe");
+    assert!(!printed.contains(OVERWRITTEN), "{printed}");
+
+    let mut around = pass();
+    around.extend([compare(read("rax"), constant(0)), branch(0x10, Some("ne"))]);
+    let turn = function(vec![
+        block(0, &[0x10], vec![write("rbx", constant(0))]),
+        block(0x10, &[0x10, 0x20], pair(around)),
+        block(0x20, &[], vec![write("rax", constant(1)), ret()]),
+    ]);
+    let (_, printed) = checked_now("around a loop", &turn, "pe");
+    assert!(!printed.contains(OVERWRITTEN), "{printed}");
 }
 
 #[test]

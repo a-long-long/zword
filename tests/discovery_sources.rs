@@ -239,7 +239,9 @@ fn one_call_delay_load_marks_the_observed_slot_even_with_duplicate_import_names(
         })?;
         Ok((snapshot.path.clone(), image))
     };
-    let one = Session::new(&store, &snapshot.binary_id, &open);
+    // The answers are the subject here, not the budget of a call.
+    let mut one = Session::new(&store, &snapshot.binary_id, &open);
+    one.budget = onecall::Budget::unbounded();
     let query = |text: &str| NameQuery {
         text: text.to_owned(),
         ..Default::default()
@@ -318,7 +320,9 @@ fn one_call_delay_load_marks_the_observed_slot_even_with_duplicate_import_names(
         })?;
         Ok((incomplete.path.clone(), image))
     };
-    let one = Session::new(&store, &incomplete.binary_id, &open);
+    // As above: the answer is the subject.
+    let mut one = Session::new(&store, &incomplete.binary_id, &open);
+    one.budget = onecall::Budget::unbounded();
     let incomplete = brief(
         Tool::FindFunction,
         onecall::find_function(&one, &query("entry"), 0, 8)?,

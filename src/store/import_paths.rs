@@ -882,6 +882,12 @@ fn ensure_not_excluded(
         !excluded.excludes_directory(directory)?,
         "source import cannot access the snapshot store or private state"
     );
+    #[cfg(unix)]
+    if let Some(device) = excluded.pseudo
+        && let Some(reason) = crate::store::pseudo_fs::refused_directory(directory, device)
+    {
+        bail!("a path open does not cross {reason}");
+    }
     Ok(())
 }
 

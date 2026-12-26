@@ -22,17 +22,14 @@ use crate::ir::{
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
     X86_16_CALL_ABI_IR_SCHEMA_VERSION, X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION,
     X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION, X86_16_SCALAR_EXTENSIONS_IR_SCHEMA_VERSION,
-    X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION,
-    X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
-    X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION,
-    X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
-    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION,
-    X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
-    X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
-    X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into, graph_has_aarch64_aes,
-    graph_has_aarch64_pe_gaps, graph_has_aarch64_system, graph_has_aarch64_vector_compare_add,
-    graph_has_mips_hi_lo, graph_has_modeled_dit, graph_has_x86_packed_convert,
-    graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write, supports_schema,
+    X86_16_SEGMENT_BASE_SSA_IR_SCHEMA_VERSION, X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
+    X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION, X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+    X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION, X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION,
+    X86_PACKED_CONVERT_IR_SCHEMA_VERSION, X86_VEX_EXTRACT_IR_SCHEMA_VERSION, decode_hex_into,
+    graph_has_aarch64_aes, graph_has_aarch64_pe_gaps, graph_has_aarch64_system,
+    graph_has_aarch64_vector_compare_add, graph_has_mips_hi_lo, graph_has_modeled_dit,
+    graph_has_x86_packed_convert, graph_has_x86_vex_extract, graph_has_x86_xmm_argument_write,
+    supports_schema,
 };
 use crate::ssa::SSA_SCHEMA_VERSION;
 
@@ -532,6 +529,104 @@ impl PassSet {
     /// Bit 112. `uint8_t *` for a slot or parameter every access through
     /// which reads or writes one byte.
     pub const BYTE_ACCESS: Self = Self(1 << 121);
+    /// Bit 116. What the functions an ARM32 parameter is handed to do with
+    /// it types the parameter, as bits 123 and 124 do on x86-64.
+    pub const ARM32_CALL_ARGUMENTS: Self = Self(1 << 122);
+    /// Bit 117. The same of AArch64 parameters.
+    pub const AARCH64_CALL_ARGUMENTS: Self = Self(1 << 123);
+    /// Bit 118. Scalar XMM arguments and arithmetic in an x86-64 leaf.
+    pub const SCALAR_FLOATS: Self = Self(1 << 124);
+    /// Bit 119. Exclude self-zeroed PE x64 registers from closed callee reads.
+    pub const PE_ZEROED_ARGUMENTS: Self = Self(1 << 125);
+    /// Semantic bit 113. An argument that holds a byte-string pointer.
+    pub const STRING_SLOTS: Self = Self(1 << 126);
+    /// Bit 103. Agreed arguments of an ELF export jumping to the PLT.
+    pub const PLT_ARGUMENTS: Self = Self(1 << 127);
+    /// Bit 104. Incoming words read from the entry stack of an ELF i386 leaf.
+    pub const ELF_I386_STACK_WORDS: Self = Self(1 << 96);
+    /// Bit 105. Propagate uncertain parameter order to SSA provenance and
+    /// retain literal answers on selected ELF, PE and Mach-O profiles.
+    pub const SSA_PROVENANCE: Self = Self(1 << 97);
+    /// Bit 106. Declare each inferred ELF x86-64 scalar frame slot on its own line.
+    pub const INDIVIDUAL_FRAME_DECLARATIONS: Self = Self(1 << 98);
+    /// AArch64 allocation-tag reads in a Mach-O graph, semantic bit 109.
+    pub const AARCH64_LDG: Self = Self(1 << 101);
+    /// Bit 107. A callee's own signature keeps a parameter or result typed
+    /// as a pointer to a built-in structure layout (`struct timespec *`),
+    /// so the callers of an ELF x86-64 wrapper receive it as they receive
+    /// an opaque `FILE *` (`library_types::SharedType`).
+    pub const WRAPPER_STRUCT_POINTERS: Self = Self(1 << 99);
+    /// Bit 108. Type an ELF x86-64 register parameter as a pointer to the
+    /// structure its uses or all of its callers agree on.
+    pub const CALLER_STRUCTS: Self = Self(1 << 100);
+    /// Bit 93. Name the counters of ELF x86-64 counting loops `i`, `j`, `k`.
+    pub const LOOP_COUNTER_NAMES: Self = Self(1 << 103);
+    /// Bit 94. Pointer types an ELF x86-64 value takes from a comparison
+    /// with a typed pointer and from the `%s` conversions of a format
+    /// string handed to a call no prototype types (PassSet bit 104).
+    pub const POINTER_EVIDENCE: Self = Self(1 << 104);
+    /// Bit 95. Type an ARM32 Thumb parameter as the byte or halfword every
+    /// direct caller of an executable's function extends to a word.
+    pub const ARM32_CALLER_WIDTHS: Self = Self(1 << 105);
+    /// Bit 96. Type an ELF x86-64 register parameter as the pointer the
+    /// prototypes it is handed on to take it as, through any number of local
+    /// functions, or as every possible caller hands it.
+    pub const FORWARDED_POINTERS: Self = Self(1 << 108);
+    /// Bit 97. Lift the frame words of the ARM Procedure Call Standard in
+    /// A32 code (a `PUSH` with the PC, the frame return `LDM sp, {..., fp,
+    /// sp, pc}` and its `LDMDB fp` form, the frame restore before a tail
+    /// call) and the profiling call of `-pg` (`arm32_apcs_ir`). Selected by
+    /// an ARM32 ELF graph with such a word or call.
+    pub const ARM32_APCS_FRAMES: Self = Self(1 << 109);
+    /// Bit 98. Print the Itanium C++ names the name-only decoder leaves
+    /// mangled (templates, operators, substitutions, ABI tags, special
+    /// names) as identifiers of their decoded qualified names (PassSet bit
+    /// 110).
+    pub const ITANIUM_NAMES: Self = Self(1 << 110);
+    /// Bit 99. Every return of a function declared with a result states
+    /// what the integer return register holds: the parameter it still
+    /// holds, the entry register, or the unknown (`explicit_returns`).
+    /// Selected, over bit 105, by a graph with two return instructions.
+    pub const EXPLICIT_RETURNS: Self = Self(1 << 111);
+    /// Bit 60, the 0.2.5 output generation. Lift the A32 forms of
+    /// `arm32_predicated_ir`: memory accesses, calls and flag writes under
+    /// a condition, `BX` through a register and `STRD`. For ARM32 ELF and
+    /// raw graphs in A32 code.
+    pub const ARM32_PREDICATED_EFFECTS: Self = Self(1 << 80);
+    /// Bit 60. Return the value a function leaves in R0 or X0 where it meets
+    /// the incoming register before the return, and say where a result is
+    /// not decided (`shared_results`). For ARM32 and AArch64 functions.
+    pub const SHARED_RESULTS: Self = Self(1 << 87);
+    /// Bit 60. A Microsoft x64 call of a library function the image binds
+    /// passes what the fixed declaration of the function says, position by
+    /// position: `float` and `double` in XMM0-3, everything else in the
+    /// integer registers (`calls::win64`).
+    pub const WIN64_DECLARED_FLOATS: Self = Self(1 << 81);
+    /// Bit 60. Keep a join of what several Microsoft x64 calls left in
+    /// XMM0 as a join (`ssa_build::BuildOptions::win64_xmm0_joins`).
+    pub const WIN64_XMM0_JOINS: Self = Self(1 << 85);
+    /// Bit 60. Leave out an overwritten store only when it is to a slot of
+    /// the function's own frame whose address has not left the function
+    /// (`overwritten`).
+    pub const SHOWN_STORES: Self = Self(1 << 86);
+    /// Bit 60. Name the import stub of an ARM32 ELF image that a direct call
+    /// or jump goes to, and take the import's prototype (`pe32_thunks`).
+    /// Selected by an ARM32 ELF graph with a direct call or jump.
+    pub const ARM32_IMPORT_STUBS: Self = Self(1 << 90);
+    /// Bit 60 as well. Take the documented declaration of a Mach-O import
+    /// for a jump through its slot, as an import stub makes, from the
+    /// symbol as the image spells it and the macOS or iOS path of its
+    /// library (`library_types::declared::import_row`). For Mach-O arm64
+    /// code.
+    pub const FRAMEWORK_IMPORTS: Self = Self(1 << 89);
+    /// Bit 60. The later output changes of 0.2.5, which are always on
+    /// together. A caller that hands a result on to its own callers counts
+    /// as one whose callers are known only where no jump from outside
+    /// enters it (`return_uses::UnreadView::entries`). A variable gets no
+    /// name the text prints for a register, a function or a global
+    /// (`emit_text`). AArch64: the address of a large result in X8 is shown
+    /// on both sides of a call (`result_addresses`).
+    pub const OUTPUTS_025_LATER: Self = Self(1 << 95);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1137,6 +1232,8 @@ impl SemanticProfile {
         super::return_uses::UnreadView {
             float_calls: self.has_float_result_calls(),
             second_calls: self.has_pair_result_calls(),
+            entries: self.has_outputs_025_later(),
+            body: self.has_outputs_025_later(),
         }
     }
 
@@ -1196,16 +1293,153 @@ impl SemanticProfile {
         self.passes.contains(PassSet::ARGUMENT_SLOTS)
     }
 
+    pub(crate) const fn has_pe_zeroed_arguments(&self) -> bool {
+        self.passes.contains(PassSet::PE_ZEROED_ARGUMENTS)
+    }
+
+    pub(crate) const fn has_string_slots(&self) -> bool {
+        self.passes.contains(PassSet::STRING_SLOTS)
+    }
+
+    pub(crate) const fn has_plt_arguments(&self) -> bool {
+        self.passes.contains(PassSet::PLT_ARGUMENTS)
+    }
+
+    pub(crate) const fn has_elf_i386_stack_words(&self) -> bool {
+        self.passes.contains(PassSet::ELF_I386_STACK_WORDS)
+    }
+
+    pub(crate) const fn has_ssa_provenance(&self) -> bool {
+        self.passes.contains(PassSet::SSA_PROVENANCE)
+    }
+
+    pub(crate) const fn has_individual_frame_declarations(&self) -> bool {
+        self.passes.contains(PassSet::INDIVIDUAL_FRAME_DECLARATIONS)
+    }
+
+    pub(crate) const fn has_aarch64_ldg(&self) -> bool {
+        self.passes.contains(PassSet::AARCH64_LDG)
+    }
+
+    /// A supplied LDG request must agree with its registered row, even if
+    /// its document happens to use the same schema as the supplied lift.
+    pub(crate) fn valid_ldg_profile(&self) -> bool {
+        (self.id & AARCH64_LDG_PROFILE_OFFSET == 0 && !self.has_aarch64_ldg())
+            || profile(self.id) == Some(self)
+    }
+
+    fn rendering_request(&self) -> ProfileId {
+        if self.valid_ldg_profile() {
+            self.id
+        } else {
+            self.id & !AARCH64_LDG_PROFILE_OFFSET
+        }
+    }
+
+    /// The profile's original IR schema is still the instruction selection
+    /// rule. Only the new V2 tag overlay needs a newer document to carry
+    /// its additional effect. Reject a mismatched or synthetic row.
+    pub(crate) fn document_ir_schema(&self) -> u32 {
+        if fileset_ldg_overlay(self.id) && profile(self.id) == Some(self) {
+            AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        } else {
+            self.ir_schema
+        }
+    }
+
+    pub(crate) const fn has_wrapper_struct_pointers(&self) -> bool {
+        self.passes.contains(PassSet::WRAPPER_STRUCT_POINTERS)
+    }
+
+    pub(crate) const fn has_arm32_caller_widths(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_CALLER_WIDTHS)
+    }
+
+    pub(crate) const fn has_caller_structs(&self) -> bool {
+        self.passes.contains(PassSet::CALLER_STRUCTS)
+    }
+
+    pub(crate) const fn has_loop_counter_names(&self) -> bool {
+        self.passes.contains(PassSet::LOOP_COUNTER_NAMES)
+    }
+
+    pub(crate) const fn has_pointer_evidence(&self) -> bool {
+        self.passes.contains(PassSet::POINTER_EVIDENCE)
+    }
+
+    pub(crate) const fn has_forwarded_pointers(&self) -> bool {
+        self.passes.contains(PassSet::FORWARDED_POINTERS)
+    }
+
+    pub(crate) const fn has_arm32_apcs_frames(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_APCS_FRAMES)
+    }
+
+    pub(crate) const fn has_itanium_names(&self) -> bool {
+        self.passes.contains(PassSet::ITANIUM_NAMES)
+    }
+
+    pub(crate) const fn has_explicit_returns(&self) -> bool {
+        self.passes.contains(PassSet::EXPLICIT_RETURNS)
+    }
+
+    pub(crate) const fn has_arm32_predicated_effects(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_PREDICATED_EFFECTS)
+    }
+
+    pub(crate) const fn has_shared_results(&self) -> bool {
+        self.passes.contains(PassSet::SHARED_RESULTS)
+    }
+
+    /// The pass is of a row that shows XMM values; the ARM32 rows with bit
+    /// 60 show none and ask nothing of a declaration.
+    pub(crate) const fn has_win64_declared_floats(&self) -> bool {
+        self.passes.contains(PassSet::WIN64_DECLARED_FLOATS) && self.renders_xmm_values()
+    }
+
+    pub(crate) const fn has_win64_xmm0_joins(&self) -> bool {
+        self.passes.contains(PassSet::WIN64_XMM0_JOINS)
+    }
+
+    pub(crate) const fn has_outputs_025_later(&self) -> bool {
+        self.passes.contains(PassSet::OUTPUTS_025_LATER)
+    }
+
+    pub(crate) const fn has_shown_stores(&self) -> bool {
+        self.passes.contains(PassSet::SHOWN_STORES)
+    }
+
+    /// The pass, under a row with the evidence of ARM32 calls: the rows of
+    /// other images have the bit too, and no such stub.
+    pub(crate) const fn names_arm32_import_stubs(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_IMPORT_STUBS)
+            && self.passes.contains(PassSet::ARM32_CALL_ARGUMENTS)
+    }
+
+    pub(crate) const fn has_framework_imports(&self) -> bool {
+        self.passes.contains(PassSet::FRAMEWORK_IMPORTS)
+    }
+
+    pub(crate) const fn has_scalar_floats(&self) -> bool {
+        self.passes.contains(PassSet::SCALAR_FLOATS)
+    }
+
     pub(crate) const fn has_named_objects(&self) -> bool {
         self.passes.contains(PassSet::NAMED_OBJECTS)
     }
 
     pub(crate) const fn has_call_pointers(&self) -> bool {
-        self.passes.contains(PassSet::CALL_POINTERS)
+        self.passes.contains(PassSet::CALL_POINTERS) || self.has_arm_call_arguments()
     }
 
     pub(crate) const fn has_call_widths(&self) -> bool {
-        self.passes.contains(PassSet::CALL_WIDTHS)
+        self.passes.contains(PassSet::CALL_WIDTHS) || self.has_arm_call_arguments()
+    }
+
+    /// Both answers of the calls, made from ARM32 or AArch64 code.
+    pub(crate) const fn has_arm_call_arguments(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_CALL_ARGUMENTS)
+            || self.passes.contains(PassSet::AARCH64_CALL_ARGUMENTS)
     }
 
     pub(crate) const fn has_frame_local_names(&self) -> bool {
@@ -1665,7 +1899,68 @@ const POINTER_SLOT_OFFSETS: ProfileId = SLOT_TYPES_PROFILE_OFFSET | BYTE_ACCESS_
 /// Bits 114 and 115 stand over the layers above, whatever their numbers.
 const ARGUMENT_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 114;
 const NAMED_OBJECTS_PROFILE_OFFSET: ProfileId = 1 << 115;
+/// Rendering only. Scalar arithmetic uses the same HIR and callee answers.
+pub(crate) const SCALAR_FLOATS_PROFILE_OFFSET: ProfileId = 1 << 118;
+/// PE x64 callee reads under the low-register zeroing rule.
+pub(crate) const PE_ZEROED_ARGUMENTS_PROFILE_OFFSET: ProfileId = 1 << 119;
+/// The inferred pointer stored in a SysV x86-64 register argument's slot.
+pub(crate) const STRING_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 113;
+pub(crate) const PLT_ARGUMENTS_PROFILE_OFFSET: ProfileId = 1 << 103;
+const ELF_I386_STACK_WORDS_PROFILE_OFFSET: ProfileId = 1 << 104;
+pub(crate) const SSA_PROVENANCE_PROFILE_OFFSET: ProfileId = 1 << 105;
+pub(crate) const INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET: ProfileId = 1 << 106;
+pub(crate) const AARCH64_LDG_PROFILE_OFFSET: ProfileId = 1 << 109;
+/// Bit 107: callee signatures that keep built-in structure pointers.
+pub(crate) const WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET: ProfileId = 1 << 107;
+/// Bit 108: parameter structures that uses or callers agree on.
+pub(crate) const CALLER_STRUCTS_PROFILE_OFFSET: ProfileId = 1 << 108;
+/// Bit 93: names of the counters of ELF x86-64 counting loops.
+pub(crate) const LOOP_COUNTER_NAMES_PROFILE_OFFSET: ProfileId = 1 << 93;
+/// Bit 94: pointer types from comparisons and wrapped format strings.
+pub(crate) const POINTER_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 94;
+/// Bit 95: the widths the direct callers of ARM32 ELF functions give their
+/// arguments. It stands over bit 116, whose answers it adds to.
+pub(crate) const ARM32_CALLER_WIDTHS_PROFILE_OFFSET: ProfileId = 1 << 95;
+/// Bit 96: the pointer types ELF x86-64 parameters take across forwarding
+/// calls. It stands over bits 123 and 108, whose index it reads.
+pub(crate) const FORWARDED_POINTERS_PROFILE_OFFSET: ProfileId = 1 << 96;
+/// Bit 97: the APCS frames and profiling calls of ARM32 ELF code. It
+/// changes the lift of a graph that has them, which only the APCS analyzer
+/// (`store::ARM32_ELF_APCS_ANALYZER`) makes whole.
+pub(crate) const ARM32_APCS_FRAMES_PROFILE_OFFSET: ProfileId = 1 << 97;
+/// Bit 98: Itanium C++ callee and data names decoded in full. It applies to
+/// ELF x86-64 graphs and asks the callee source one new question,
+/// `CalleeSource::itanium_name`, whose answers the callee log records. Each
+/// decoded name belongs to one distinct table spelling (`itanium_names`).
+pub(crate) const ITANIUM_NAMES_PROFILE_OFFSET: ProfileId = 1 << 98;
+/// Bit 99: no `return;` in a function declared with a result. It stands
+/// over bit 105 on the rows that take it, and changes only the text of a
+/// function some of whose returns show a value and some none.
+pub(crate) const EXPLICIT_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 99;
+/// Bit 60: every output change of 0.2.5, over every other layer whatever
+/// its number. The id has almost no free bits, so the changes of one
+/// release share this one: a new 0.2.5 layer adds its own pass to
+/// [`OUTPUTS_025_PASSES`]. Every native graph takes the bit
+/// ([`with_later_outputs`]). No released plan or saved text carries it, and
+/// once 0.2.5 is released its passes are frozen.
+pub(crate) const OUTPUTS_025_PROFILE_OFFSET: ProfileId = 1 << 60;
+/// The passes bit 60 stands for.
+const OUTPUTS_025_PASSES: PassSet = PassSet::ARM32_PREDICATED_EFFECTS
+    .union(PassSet::SHARED_RESULTS)
+    .union(PassSet::WIN64_DECLARED_FLOATS)
+    .union(PassSet::WIN64_XMM0_JOINS)
+    .union(PassSet::SHOWN_STORES)
+    .union(PassSet::FRAMEWORK_IMPORTS)
+    .union(PassSet::ARM32_IMPORT_STUBS)
+    .union(PassSet::OUTPUTS_025_LATER);
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
+/// Bit 116: argument evidence across ARM32 calls, over every layer of an
+/// ARM32 graph.
+pub(crate) const ARM32_CALL_ARGUMENTS_PROFILE_OFFSET: ProfileId = 1 << 116;
+/// Bit 117: the same across AArch64 calls, of ELF and Mach-O images.
+pub(crate) const AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET: ProfileId = 1 << 117;
+pub(crate) const ARM_CALL_ARGUMENT_OFFSETS: ProfileId =
+    ARM32_CALL_ARGUMENTS_PROFILE_OFFSET | AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET;
 /// The x86-64 type layers above the ARM32 byte runs. A sweep takes them as
 /// one key.
 pub(crate) const X64_LOCAL_TYPE_OFFSETS: ProfileId = FRAME_LOCAL_NAMES_PROFILE_OFFSET
@@ -1721,7 +2016,25 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | X64_ARGUMENT_OFFSETS
     | BYTE_RUNS_PROFILE_OFFSET
     | X64_LOCAL_TYPE_OFFSETS
-    | SLOT_TYPE_OFFSETS;
+    | SLOT_TYPE_OFFSETS
+    | ARM_CALL_ARGUMENT_OFFSETS
+    | SCALAR_FLOATS_PROFILE_OFFSET
+    | PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
+    | STRING_SLOTS_PROFILE_OFFSET
+    | PLT_ARGUMENTS_PROFILE_OFFSET
+    | ELF_I386_STACK_WORDS_PROFILE_OFFSET
+    | SSA_PROVENANCE_PROFILE_OFFSET
+    | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+    | AARCH64_LDG_PROFILE_OFFSET
+    | WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+    | CALLER_STRUCTS_PROFILE_OFFSET
+    | LOOP_COUNTER_NAMES_PROFILE_OFFSET
+    | POINTER_EVIDENCE_PROFILE_OFFSET
+    | ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+    | FORWARDED_POINTERS_PROFILE_OFFSET
+    | ARM32_APCS_FRAMES_PROFILE_OFFSET
+    | ITANIUM_NAMES_PROFILE_OFFSET
+    | EXPLICIT_RETURNS_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -1768,6 +2081,7 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | SIMD_CONVERSIONS_PROFILE_OFFSET
     | STACK_STORE_COVERAGE_PROFILE_OFFSET
     | X64_CALL_EVIDENCE_PROFILE_OFFSET
+    | OUTPUTS_025_PROFILE_OFFSET
     | RENDERING_OFFSETS;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
@@ -1996,10 +2310,8 @@ static X86_16_SEGMENT_BASES: SemanticProfile = native_row(
     X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION,
 );
 
-static X86_16_CALL_ABI: SemanticProfile = native_row(
-    X86_16_CALL_ABI_PROFILE,
-    X86_16_CALL_ABI_IR_SCHEMA_VERSION,
-);
+static X86_16_CALL_ABI: SemanticProfile =
+    native_row(X86_16_CALL_ABI_PROFILE, X86_16_CALL_ABI_IR_SCHEMA_VERSION);
 
 static X86_16_CALL_CONVENTION: SemanticProfile = native_row(
     X86_16_CALL_CONVENTION_PROFILE,
@@ -2193,12 +2505,30 @@ fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
 }
 
 fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
+    // Selecting the profile of one function asks for a hundred twins, and
+    // nearly every function for the same ones. Each thread keeps the last
+    // twin of every place here. There is one twin of an id, so one that has
+    // the id is the answer.
+    const PLACES: usize = 2048;
+    type Place = std::cell::Cell<Option<&'static SemanticProfile>>;
+    thread_local! {
+        static LAST: [Place; PLACES] = const { [const { Place::new(None) }; PLACES] };
+    }
+    let mixed = (id as u64 ^ (id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let place = (mixed >> (64 - PLACES.ilog2())) as usize;
+    if let Some(twin) = LAST.with(|last| last[place].get())
+        && twin.id == id
+    {
+        return Some(twin);
+    }
     let (combination, index) = twin_indices(id)?;
     let row = &twins(combination)[index];
-    match id & LAZY_OFFSETS {
-        0 => Some(row),
-        lazy => Some(lazy_twin(row, lazy)),
-    }
+    let twin = match id & LAZY_OFFSETS {
+        0 => row,
+        lazy => lazy_twin(row, lazy),
+    };
+    LAST.with(|last| last[place].set(Some(twin)));
+    Some(twin)
 }
 
 /// The twin of the table row `row` with the lazy offsets `lazy` added (a
@@ -2492,8 +2822,68 @@ fn lazy_twin_shared(
         if lazy & ARGUMENT_SLOTS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::ARGUMENT_SLOTS);
         }
+        if lazy & PE_ZEROED_ARGUMENTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::PE_ZEROED_ARGUMENTS);
+        }
+        if lazy & STRING_SLOTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::STRING_SLOTS);
+        }
+        if lazy & PLT_ARGUMENTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::PLT_ARGUMENTS);
+        }
+        if lazy & ELF_I386_STACK_WORDS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ELF_I386_STACK_WORDS);
+        }
+        if lazy & SSA_PROVENANCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SSA_PROVENANCE);
+        }
+        if lazy & INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::INDIVIDUAL_FRAME_DECLARATIONS);
+        }
+        if lazy & AARCH64_LDG_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::AARCH64_LDG);
+        }
+        if lazy & WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::WRAPPER_STRUCT_POINTERS);
+        }
+        if lazy & CALLER_STRUCTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALLER_STRUCTS);
+        }
+        if lazy & LOOP_COUNTER_NAMES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LOOP_COUNTER_NAMES);
+        }
+        if lazy & POINTER_EVIDENCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::POINTER_EVIDENCE);
+        }
+        if lazy & ARM32_CALLER_WIDTHS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM32_CALLER_WIDTHS);
+        }
+        if lazy & FORWARDED_POINTERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FORWARDED_POINTERS);
+        }
+        if lazy & ARM32_APCS_FRAMES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM32_APCS_FRAMES);
+        }
+        if lazy & ITANIUM_NAMES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ITANIUM_NAMES);
+        }
+        if lazy & EXPLICIT_RETURNS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::EXPLICIT_RETURNS);
+        }
+        if lazy & OUTPUTS_025_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(OUTPUTS_025_PASSES);
+        }
+        if lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SCALAR_FLOATS);
+        }
         if lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::NAMED_OBJECTS);
+        }
+        if lazy & ARM32_CALL_ARGUMENTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM32_CALL_ARGUMENTS);
+        }
+        if lazy & AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::AARCH64_CALL_ARGUMENTS);
         }
         if lazy & CODE_ADDRESSES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::CODE_ADDRESSES);
@@ -2518,10 +2908,11 @@ fn with_offsets(
     add: ProfileId,
     remove: ProfileId,
 ) -> &'static SemanticProfile {
-    if twin_indices(profile_.id).is_none() {
+    let id = (profile_.id | add) & !remove;
+    if id == profile_.id || twin_indices(profile_.id).is_none() {
         return profile_;
     }
-    twin_slot((profile_.id | add) & !remove).unwrap_or(profile_)
+    twin_slot(id).unwrap_or(profile_)
 }
 
 /// The id with every twin offset removed: the native row whose lift and
@@ -2631,6 +3022,7 @@ pub(crate) fn with_constant_literals(base: &'static SemanticProfile) -> &'static
 }
 
 /// The profile a constant-literal twin was made from.
+#[cfg(test)]
 pub(crate) fn without_constant_literals(
     profile_: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2642,6 +3034,7 @@ pub(crate) fn with_library_types(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, LIBRARY_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_library_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, LIBRARY_TYPES_PROFILE_OFFSET)
 }
@@ -2651,6 +3044,7 @@ pub(crate) fn with_readable_text(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, READABLE_TEXT_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_text(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, READABLE_TEXT_PROFILE_OFFSET)
 }
@@ -2661,6 +3055,7 @@ pub(crate) fn with_inferred_types(base: &'static SemanticProfile) -> &'static Se
     with_offsets(base, INFERRED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_inferred_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, INFERRED_TYPES_PROFILE_OFFSET)
 }
@@ -2671,6 +3066,7 @@ pub(crate) fn with_readable_structure(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, READABLE_STRUCTURE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_structure(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2685,6 +3081,7 @@ pub(crate) fn with_readable_declarations(
     with_offsets(base, READABLE_DECLARATIONS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_declarations(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2696,6 +3093,7 @@ pub(crate) fn with_named_types(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, NAMED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_named_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, NAMED_TYPES_PROFILE_OFFSET)
 }
@@ -2705,6 +3103,7 @@ pub(crate) fn with_exact_casts(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, EXACT_CASTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_exact_casts(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, EXACT_CASTS_PROFILE_OFFSET)
 }
@@ -2714,6 +3113,7 @@ pub(crate) fn with_struct_types(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, STRUCT_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_struct_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, STRUCT_TYPES_PROFILE_OFFSET)
 }
@@ -2724,6 +3124,7 @@ pub(crate) fn with_propagated_types(base: &'static SemanticProfile) -> &'static 
     with_offsets(base, PROPAGATED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_propagated_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, PROPAGATED_TYPES_PROFILE_OFFSET)
 }
@@ -2733,8 +3134,40 @@ pub(crate) fn with_callee_types(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, CALLEE_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_callee_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CALLEE_TYPES_PROFILE_OFFSET)
+}
+
+/// `base` without the explicit-returns layer (bit 99): the profile of the
+/// same function before the layer.
+#[cfg(test)]
+pub(crate) fn without_explicit_returns(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+}
+
+/// The profile a function's callees are read under by the callee-types
+/// layer: `base` without that layer and without the explicit-returns
+/// layer (bit 99). A read of a signature does not apply bit 99
+/// (`explicit_returns`), and a function takes the bit by its own graph,
+/// so two callers of one callee may differ in it: without the bit both
+/// ask the same question and share one read. A profile without bit 99
+/// gives [`without_callee_types`].
+///
+/// The 0.2.5 outputs (bit 60) stay. They lift more of the callees of an ARM32
+/// function, they change the parameters of one that calls through a register
+/// (`calls::called_through`), and what an AArch64 one says of itself: one that
+/// writes its result through X8 can be `void` (`result_addresses`). In a sweep
+/// the run that prints the callee answers for it (`pipeline::SignatureFork`),
+/// and has the bit; a caller that is decompiled alone reads the callee itself
+/// and must find the same. Every AArch64 graph takes the bit, so such
+/// callers ask one question as well.
+pub(crate) fn callee_reader(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(
+        base,
+        0,
+        CALLEE_TYPES_PROFILE_OFFSET | EXPLICIT_RETURNS_PROFILE_OFFSET,
+    )
 }
 
 /// The array-types twin of a native profile; any other profile as it is.
@@ -2742,6 +3175,7 @@ pub(crate) fn with_array_types(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, ARRAY_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_array_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, ARRAY_TYPES_PROFILE_OFFSET)
 }
@@ -2751,6 +3185,7 @@ pub(crate) fn with_cast_types(base: &'static SemanticProfile) -> &'static Semant
     with_offsets(base, CAST_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_cast_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CAST_TYPES_PROFILE_OFFSET)
 }
@@ -2760,6 +3195,7 @@ pub(crate) fn with_names(base: &'static SemanticProfile) -> &'static SemanticPro
     with_offsets(base, NAMES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_names(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, NAMES_PROFILE_OFFSET)
 }
@@ -2769,6 +3205,7 @@ pub(crate) fn with_return_types(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, RETURN_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_return_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RETURN_TYPES_PROFILE_OFFSET)
 }
@@ -2778,6 +3215,7 @@ pub(crate) fn with_use_types(base: &'static SemanticProfile) -> &'static Semanti
     with_offsets(base, USE_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_use_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, USE_TYPES_PROFILE_OFFSET)
 }
@@ -2788,6 +3226,7 @@ pub(crate) fn with_mba_add(base: &'static SemanticProfile) -> &'static SemanticP
     with_offsets(base, MBA_ADD_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, MBA_ADD_PROFILE_OFFSET)
 }
@@ -2797,6 +3236,7 @@ pub(crate) fn with_pair_results(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, PAIR_RESULTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_pair_results(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, PAIR_RESULTS_PROFILE_OFFSET)
 }
@@ -2806,6 +3246,7 @@ pub(crate) fn with_valid_c(base: &'static SemanticProfile) -> &'static SemanticP
     with_offsets(base, VALID_C_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_valid_c(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, VALID_C_PROFILE_OFFSET)
 }
@@ -2816,6 +3257,7 @@ pub(crate) fn with_source_structure(base: &'static SemanticProfile) -> &'static 
     with_offsets(base, SOURCE_STRUCTURE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_source_structure(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, SOURCE_STRUCTURE_PROFILE_OFFSET)
 }
@@ -2825,6 +3267,7 @@ pub(crate) fn with_source_returns(base: &'static SemanticProfile) -> &'static Se
     with_offsets(base, SOURCE_RETURNS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_source_returns(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, SOURCE_RETURNS_PROFILE_OFFSET)
 }
@@ -2837,6 +3280,7 @@ pub(crate) fn with_unoptimized_switches(
     with_offsets(base, UNOPTIMIZED_SWITCHES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_unoptimized_switches(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2849,6 +3293,7 @@ pub(crate) fn with_mba_carry_add(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, MBA_CARRY_ADD_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_mba_carry_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, MBA_CARRY_ADD_PROFILE_OFFSET)
 }
@@ -2859,6 +3304,7 @@ pub(crate) fn with_loads_read_once(base: &'static SemanticProfile) -> &'static S
     with_offsets(base, LOADS_READ_ONCE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_loads_read_once(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, LOADS_READ_ONCE_PROFILE_OFFSET)
 }
@@ -2869,6 +3315,7 @@ pub(crate) fn with_explicit_operands(base: &'static SemanticProfile) -> &'static
     with_offsets(base, EXPLICIT_OPERANDS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_explicit_operands(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2880,6 +3327,7 @@ pub(crate) fn with_called_starts(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, CALLED_STARTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_called_starts(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CALLED_STARTS_PROFILE_OFFSET)
 }
@@ -2890,6 +3338,7 @@ pub(crate) fn with_entry_spill_types(base: &'static SemanticProfile) -> &'static
     with_offsets(base, ENTRY_SPILL_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_entry_spill_types(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2902,6 +3351,7 @@ pub(crate) fn with_source_expressions(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, SOURCE_EXPRESSIONS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_source_expressions(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2913,6 +3363,7 @@ pub(crate) fn with_unwind_parts(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, UNWIND_PARTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_unwind_parts(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, UNWIND_PARTS_PROFILE_OFFSET)
 }
@@ -2923,6 +3374,7 @@ pub(crate) fn with_call_boundaries(base: &'static SemanticProfile) -> &'static S
     with_offsets(base, CALL_BOUNDARIES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_call_boundaries(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CALL_BOUNDARIES_PROFILE_OFFSET)
 }
@@ -2935,6 +3387,7 @@ pub(crate) fn with_current_signature_reads(
     with_offsets(base, CURRENT_SIGNATURE_READS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_current_signature_reads(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2947,6 +3400,7 @@ pub(crate) fn with_floats_and_saves(base: &'static SemanticProfile) -> &'static 
     with_offsets(base, FLOATS_AND_SAVES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_floats_and_saves(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, FLOATS_AND_SAVES_PROFILE_OFFSET)
 }
@@ -2957,6 +3411,7 @@ pub(crate) fn with_source_conditions(base: &'static SemanticProfile) -> &'static
     with_offsets(base, SOURCE_CONDITIONS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_source_conditions(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2968,6 +3423,7 @@ pub(crate) fn with_same_callee_answers(base: &'static SemanticProfile) -> &'stat
     with_offsets(base, SAME_CALLEE_ANSWERS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_same_callee_answers(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2978,6 +3434,7 @@ pub(crate) fn with_arm32_tail_entries(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, ARM32_TAIL_ENTRIES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_arm32_tail_entries(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -3417,10 +3874,12 @@ fn is_ne_graph(graph: &crate::analysis::FunctionGraph) -> bool {
 fn is_arm32_graph(graph: &crate::analysis::FunctionGraph) -> bool {
     graph.architecture == "arm"
         && graph.arm_mode.is_some()
-        && (matches!(graph.format.as_str(), "elf" | "raw_firmware")
-            || graph.format == "macho"
-                && graph.schema_version == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
-                && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
+        && (matches!(
+            graph.format.as_str(),
+            "elf" | "raw_firmware" | crate::gba::FORMAT
+        ) || graph.format == "macho"
+            && graph.schema_version == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
+            && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
 }
 
 /// Row 95 for an NE graph, row 85 for an ARM32 graph whose earlier selection
@@ -3802,7 +4261,15 @@ pub(crate) fn with_slot_calls_for_graph(
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
-    CURRENT.get_or_init(|| with_offsets(before_code_addresses(), RENDERING_OFFSETS, 0))
+    // Only v200 fileset sweep keys request bit 109. Targeted requests keep
+    // their text and profile IDs.
+    CURRENT.get_or_init(|| {
+        with_offsets(
+            before_code_addresses(),
+            (RENDERING_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET) | OUTPUTS_025_PROFILE_OFFSET,
+            0,
+        )
+    })
 }
 
 pub(crate) fn before_code_addresses() -> &'static SemanticProfile {
@@ -3924,7 +4391,16 @@ pub(crate) fn with_x64_reach(base: &'static SemanticProfile) -> &'static Semanti
 pub(crate) fn before_repeated_tail_jumps() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (REPEATED_TAIL_JUMPS_PROFILE_OFFSET - 1),
+        // Bits 93 to 99 are later layers below these bits.
+        RENDERING_OFFSETS
+            & (REPEATED_TAIL_JUMPS_PROFILE_OFFSET - 1)
+            & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+            & !POINTER_EVIDENCE_PROFILE_OFFSET
+            & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+            & !FORWARDED_POINTERS_PROFILE_OFFSET
+            & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+            & !ITANIUM_NAMES_PROFILE_OFFSET
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3933,7 +4409,16 @@ pub(crate) fn before_repeated_tail_jumps() -> &'static SemanticProfile {
 pub(crate) fn before_mixed_tail_jumps() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (MIXED_TAIL_JUMPS_PROFILE_OFFSET - 1),
+        // Bits 93 to 99 are later layers below these bits.
+        RENDERING_OFFSETS
+            & (MIXED_TAIL_JUMPS_PROFILE_OFFSET - 1)
+            & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+            & !POINTER_EVIDENCE_PROFILE_OFFSET
+            & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+            & !FORWARDED_POINTERS_PROFILE_OFFSET
+            & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+            & !ITANIUM_NAMES_PROFILE_OFFSET
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3942,7 +4427,16 @@ pub(crate) fn before_mixed_tail_jumps() -> &'static SemanticProfile {
 pub(crate) fn before_forwarded_floats() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (FORWARDED_FLOATS_PROFILE_OFFSET - 1),
+        // Bits 93 to 99 are later layers below these bits.
+        RENDERING_OFFSETS
+            & (FORWARDED_FLOATS_PROFILE_OFFSET - 1)
+            & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+            & !POINTER_EVIDENCE_PROFILE_OFFSET
+            & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+            & !FORWARDED_POINTERS_PROFILE_OFFSET
+            & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+            & !ITANIUM_NAMES_PROFILE_OFFSET
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3980,7 +4474,22 @@ pub(crate) fn with_tail_jumps(base: &'static SemanticProfile) -> &'static Semant
 pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (UNWIND_OWNERS_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS
+            & (UNWIND_OWNERS_PROFILE_OFFSET - 1)
+            & !PLT_ARGUMENTS_PROFILE_OFFSET
+            & !ELF_I386_STACK_WORDS_PROFILE_OFFSET
+            & !SSA_PROVENANCE_PROFILE_OFFSET
+            & !INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+            & !AARCH64_LDG_PROFILE_OFFSET
+            & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+            & !CALLER_STRUCTS_PROFILE_OFFSET
+            & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+            & !POINTER_EVIDENCE_PROFILE_OFFSET
+            & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+            & !FORWARDED_POINTERS_PROFILE_OFFSET
+            & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+            & !ITANIUM_NAMES_PROFILE_OFFSET
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3989,11 +4498,29 @@ pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
 pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        // Bits 111, 112, 114 and 115 stand over the bits from 120 on.
+        // Bits 111 to 119 stand over the bits from 120 on.
         RENDERING_OFFSETS
             & (FRAME_CURSORS_PROFILE_OFFSET - 1)
             & !POINTER_SLOT_OFFSETS
-            & !SLOT_TYPE_OFFSETS,
+            & !SLOT_TYPE_OFFSETS
+            & !STRING_SLOTS_PROFILE_OFFSET
+            & !ARM_CALL_ARGUMENT_OFFSETS
+            & !SCALAR_FLOATS_PROFILE_OFFSET
+            & !PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
+            & !PLT_ARGUMENTS_PROFILE_OFFSET
+            & !ELF_I386_STACK_WORDS_PROFILE_OFFSET
+            & !SSA_PROVENANCE_PROFILE_OFFSET
+            & !INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+            & !AARCH64_LDG_PROFILE_OFFSET
+            & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+            & !CALLER_STRUCTS_PROFILE_OFFSET
+            & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+            & !POINTER_EVIDENCE_PROFILE_OFFSET
+            & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+            & !FORWARDED_POINTERS_PROFILE_OFFSET
+            & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+            & !ITANIUM_NAMES_PROFILE_OFFSET
+            & !EXPLICIT_RETURNS_PROFILE_OFFSET,
         0,
     )
 }
@@ -4121,6 +4648,217 @@ pub(crate) fn with_named_objects(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, NAMED_OBJECTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
+pub(crate) fn before_arm32_call_arguments() -> &'static SemanticProfile {
+    with_named_objects(before_named_objects())
+}
+
+pub(crate) fn with_arm32_call_arguments(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, ARM32_CALL_ARGUMENTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_aarch64_call_arguments() -> &'static SemanticProfile {
+    with_arm32_call_arguments(before_arm32_call_arguments())
+}
+
+pub(crate) fn with_aarch64_call_arguments(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn with_scalar_floats(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SCALAR_FLOATS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_scalar_floats() -> &'static SemanticProfile {
+    with_offsets(
+        before_pe_zeroed_arguments(),
+        0,
+        SCALAR_FLOATS_PROFILE_OFFSET,
+    )
+}
+
+pub(crate) fn with_pe_zeroed_arguments(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, PE_ZEROED_ARGUMENTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_pe_zeroed_arguments() -> &'static SemanticProfile {
+    with_offsets(before_string_slots(), 0, PE_ZEROED_ARGUMENTS_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_string_slots(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, STRING_SLOTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_string_slots() -> &'static SemanticProfile {
+    with_offsets(before_plt_arguments(), 0, STRING_SLOTS_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_plt_arguments(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, PLT_ARGUMENTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_plt_arguments() -> &'static SemanticProfile {
+    with_offsets(
+        before_elf_i386_stack_words(),
+        0,
+        PLT_ARGUMENTS_PROFILE_OFFSET,
+    )
+}
+
+pub(crate) fn with_elf_i386_stack_words(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, ELF_I386_STACK_WORDS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_elf_i386_stack_words() -> &'static SemanticProfile {
+    with_offsets(
+        before_ssa_provenance(),
+        0,
+        ELF_I386_STACK_WORDS_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_ssa_provenance() -> &'static SemanticProfile {
+    with_offsets(
+        before_individual_frame_declarations(),
+        0,
+        SSA_PROVENANCE_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_individual_frame_declarations() -> &'static SemanticProfile {
+    with_offsets(
+        before_wrapper_struct_pointers(),
+        0,
+        INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_wrapper_struct_pointers() -> &'static SemanticProfile {
+    with_offsets(
+        before_caller_structs(),
+        0,
+        WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_caller_structs() -> &'static SemanticProfile {
+    with_offsets(
+        before_loop_counter_names(),
+        0,
+        CALLER_STRUCTS_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_loop_counter_names() -> &'static SemanticProfile {
+    with_offsets(
+        before_pointer_evidence(),
+        0,
+        LOOP_COUNTER_NAMES_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_pointer_evidence() -> &'static SemanticProfile {
+    with_offsets(
+        before_arm32_caller_widths(),
+        0,
+        POINTER_EVIDENCE_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_arm32_caller_widths() -> &'static SemanticProfile {
+    with_offsets(
+        before_forwarded_pointers(),
+        0,
+        ARM32_CALLER_WIDTHS_PROFILE_OFFSET,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_forwarded_pointers() -> &'static SemanticProfile {
+    with_offsets(
+        before_arm32_apcs_frames(),
+        0,
+        FORWARDED_POINTERS_PROFILE_OFFSET,
+    )
+}
+
+/// The dispatcher before bit 97, which also lacks bit 98 above it.
+#[cfg(test)]
+pub(crate) fn before_arm32_apcs_frames() -> &'static SemanticProfile {
+    with_offsets(before_itanium_names(), 0, ARM32_APCS_FRAMES_PROFILE_OFFSET)
+}
+
+/// The dispatcher before bit 98: callee names as the name-only decoder
+/// gives them. It also lacks bit 99 above it.
+#[cfg(test)]
+pub(crate) fn before_itanium_names() -> &'static SemanticProfile {
+    with_offsets(before_explicit_returns(), 0, ITANIUM_NAMES_PROFILE_OFFSET)
+}
+
+/// The dispatcher before bit 60, the one 0.2.4 served.
+#[cfg(test)]
+pub(crate) fn before_outputs_025() -> &'static SemanticProfile {
+    with_offsets(current(), 0, OUTPUTS_025_PROFILE_OFFSET)
+}
+
+/// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other
+/// profile as it is. Every graph takes it, whatever its code: each pass of the
+/// bit looks for its own case and leaves a function without one as it was.
+fn with_later_outputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, OUTPUTS_025_PROFILE_OFFSET, 0)
+}
+
+fn without_later_outputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, OUTPUTS_025_PROFILE_OFFSET)
+}
+
+/// The dispatcher before bit 99: a function with a result may print
+/// `return;`.
+#[cfg(test)]
+pub(crate) fn before_explicit_returns() -> &'static SemanticProfile {
+    with_offsets(before_outputs_025(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+}
+
+/// `prior` with bit 60 and the passes it stands for.
+#[cfg(test)]
+pub(crate) fn with_outputs_025(prior: &SemanticProfile) -> SemanticProfile {
+    assert_eq!(prior.id & OUTPUTS_025_PROFILE_OFFSET, 0);
+    let mut fresh = *prior;
+    fresh.id |= OUTPUTS_025_PROFILE_OFFSET;
+    fresh.passes = fresh.passes.union(OUTPUTS_025_PASSES);
+    fresh
+}
+
+#[cfg(test)]
+pub(crate) fn assert_status_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+    assert_eq!(prior.id & (1 << 105), 0);
+    assert_eq!(prior.passes.0 & (1 << 97), 0);
+    let mut expected = *prior;
+    expected.id |= 1 << 105;
+    expected.passes = expected.passes.union(PassSet(1 << 97));
+    assert_eq!(*fresh, expected);
+    assert!(fresh.has_ssa_provenance());
+}
+
 fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RENDERING_OFFSETS)
 }
@@ -4130,20 +4868,175 @@ fn is_arm_architecture(architecture: &str) -> bool {
     architecture == "arm" || crate::aarch64::is_aarch64(architecture)
 }
 
+/// Operand forms that can read a word in the leaf proof. CMP can take
+/// memory on either side. The other forms must write a scratch register.
+fn elf_i386_word_source(ins: &iced_x86::Instruction) -> bool {
+    use iced_x86::{Mnemonic, OpKind, Register};
+
+    let scratch = |reg| matches!(reg, Register::EAX | Register::ECX | Register::EDX);
+    match ins.mnemonic() {
+        Mnemonic::Cmp if ins.op0_kind() == OpKind::Memory => match ins.op1_kind() {
+            OpKind::Register => scratch(ins.op1_register()),
+            OpKind::Immediate32 | OpKind::Immediate8to32 => true,
+            _ => false,
+        },
+        Mnemonic::Cmp
+        | Mnemonic::Mov
+        | Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::Imul
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor => {
+            ins.op0_kind() == OpKind::Register
+                && scratch(ins.op0_register())
+                && ins.op1_kind() == OpKind::Memory
+        }
+        _ => false,
+    }
+}
+
+/// Both selectors must choose the same key before consulting the image.
+/// Require a straight-line leaf and a possible first word at entry ESP+4.
+/// The image and the lifted uses still have to establish the entry and
+/// the actual reads before anything is printed.
+pub(crate) fn elf_i386_stack_candidate(graph: &crate::analysis::FunctionGraph) -> bool {
+    use crate::analysis::{AnalysisStatus, BoundaryConfidence};
+
+    let [block] = graph.blocks.as_slice() else {
+        return false;
+    };
+    if graph.architecture != "i386"
+        || graph.format != "elf"
+        || graph.instruction_count > super::origin::MAX_ORIGIN_MEMBERS
+        || graph.status != AnalysisStatus::Complete
+        || graph.boundary_confidence != BoundaryConfidence::Verified
+        || graph.arm_mode.is_some()
+        || graph.exception_cleanup.is_some()
+        || !graph.call_targets.is_empty()
+        || !graph.warnings.is_empty()
+        || block.start != graph.entry
+        || !block.successors.is_empty()
+        || block.instructions.len() != graph.instruction_count
+    {
+        return false;
+    }
+    let Ok(mut address) = u32::try_from(graph.entry) else {
+        return false;
+    };
+    let mut first_word = false;
+    for (index, record) in block.instructions.iter().enumerate() {
+        let bytes = record.bytes.as_slice();
+        if record.address != u64::from(address)
+            || !(1..=15).contains(&record.size)
+            || bytes.len() != record.size as usize
+            || record.go_call.is_some()
+            || record.jump_table.is_some()
+            || record.pe_import.is_some()
+            || record.xbe_kernel_import.is_some()
+            || record.thumb_it.is_some()
+        {
+            return false;
+        }
+        let Some(next) = address.checked_add(record.size) else {
+            return false;
+        };
+        if index + 1 == graph.instruction_count {
+            return first_word
+                && record.flow == "return"
+                && bytes == [0xc3]
+                && record.successors.is_empty();
+        }
+        if record.flow != "next" || record.successors.as_slice() != [u64::from(next)] {
+            return false;
+        }
+        // The word proof excludes legacy prefixes, including explicit
+        // segment overrides that the lift can drop.
+        if matches!(
+            bytes[0],
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+        ) {
+            return false;
+        }
+        // A direct ESP+4 operand needs a SIB byte with no index and ESP
+        // base followed by 04 (either displacement width). Decode only
+        // potential matches, since the same bytes can occur in immediates.
+        if bytes
+            .windows(2)
+            .any(|pair| pair[0] & 0x3f == 0x24 && pair[1] == 4)
+        {
+            use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+            let ins = Decoder::new(32, bytes, DecoderOptions::NONE).decode();
+            if ins.mnemonic() != Mnemonic::Nop
+                && ins.memory_base() == Register::ESP
+                && ins.memory_displacement32() == 4
+            {
+                // A store or an address calculation cannot establish a read.
+                if ins.len() != bytes.len()
+                    || ins.memory_index() != Register::None
+                    || ins.memory_size().size() != 4
+                    || !elf_i386_word_source(&ins)
+                {
+                    return false;
+                }
+                first_word = true;
+            }
+        }
+        address = next;
+    }
+    false
+}
+
+/// Rows selected by the PE x64 dispatcher that can read literal answers.
+/// A leaf can need those answers even when it has no callee evidence.
+pub(crate) const fn pe_x64_literal_row(id: ProfileId) -> bool {
+    id & CONSTANT_LITERALS_PROFILE_OFFSET != 0
+        && matches!(
+            base_profile_id(id),
+            MIPS_O32_PROFILE
+                | X86_VEX_EXTRACT_PROFILE
+                | PE_CATCH_CONTINUATION_PROFILE
+                | X86_FLOAT_VALUES_PROFILE
+                | X86_GUARD_DISPATCH_PROFILE
+                | PE_RESOURCE_CALLS_PROFILE
+        )
+}
+
+// Row 83 also records literal answers on ELF x86-64 and AArch64,
+// and on Mach-O x86-64 when the scalar dispatcher selects bit 118.
+// Only row 83 can mix integer and floating-point formals under these
+// conventions. Row 85 can do so on ARM ELF when the image supplies VFP
+// argument evidence. The pipeline resolves the function's own convention.
+fn ssa_provenance_candidate(
+    base: &SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> bool {
+    use crate::ir::CallConvention;
+
+    match base_profile_id(base.id) {
+        SYSTEM_FLOAT_VALUES_PROFILE => matches!(
+            super::calls::convention_for_image(&graph.format, &graph.architecture),
+            Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+        ),
+        ARM32_INDIRECT_PROFILE => graph.format == "elf" && is_arm32_graph(graph),
+        _ => graph.format == "pe" && graph.architecture == "x86_64" && pe_x64_literal_row(base.id),
+    }
+}
+
 // Resolve the underlying graph once. Replay bits 77 to 79 and tail jump
 // bits 100 to 102 apply to every graph. Only x86-64 retains the requested
 // frame, spill and argument bits and bits 90 to 92. Only AArch64 and
 // ARM32 keep the ARM operand bits 82 to 87, only PE i386 and ARM32 the
 // argument-slots bit, and only x86-64 and PE i386 the named-objects bit.
 // Only ELF x86-64 keeps the unwind-owners bit, whose rules read ELF unwind
-// rows. The profile of a PE or Mach-O graph under `current()` stays the one
-// its sweep plans carry.
+// rows. Bit 105 depends on the selected row, including when a sweep uses
+// an earlier dispatcher than a single-function request.
 fn select_rendering(
     base: &'static SemanticProfile,
     requested: ProfileId,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    let allowed = if graph.architecture == "x86_64" {
+    let mut allowed = if graph.architecture == "x86_64" {
         let x64 = EXPRESSION_OFFSETS
             | X64_TYPE_OFFSETS
             | X64_REACH_OFFSETS
@@ -4151,31 +5044,207 @@ fn select_rendering(
             | X64_ARGUMENT_OFFSETS
             | X64_LOCAL_TYPE_OFFSETS
             | NAMED_OBJECTS_PROFILE_OFFSET;
+        // A cheap candidate check keeps unrelated functions on their existing
+        // artifact keys. Only the lifted effects and their uses can prove a lane.
+        let x64 = if requested & SCALAR_FLOATS_PROFILE_OFFSET != 0
+            && super::emit_text::scalar_float::candidate(graph)
+        {
+            x64 | SCALAR_FLOATS_PROFILE_OFFSET
+        } else {
+            x64
+        };
         if graph.format == "elf" {
-            x64 | UNWIND_OWNERS_PROFILE_OFFSET
+            let x64 = x64 | UNWIND_OWNERS_PROFILE_OFFSET | STRING_SLOTS_PROFILE_OFFSET;
+            if requested & PLT_ARGUMENTS_PROFILE_OFFSET != 0
+                && super::elf_plt_exports::tail_export(graph).is_some()
+            {
+                // A verified tail export has only jumps and optional landing pads.
+                x64 | PLT_ARGUMENTS_PROFILE_OFFSET
+            } else {
+                let x64 = if requested & FRAME_LOCAL_NAMES_PROFILE_OFFSET != 0
+                    && base.has_inferred_types()
+                {
+                    // Bit 108 also reads the image's call evidence (bit 123),
+                    // and so does bit 96, over bit 108.
+                    let structs = if requested & CALL_POINTERS_PROFILE_OFFSET != 0 {
+                        CALLER_STRUCTS_PROFILE_OFFSET | FORWARDED_POINTERS_PROFILE_OFFSET
+                    } else {
+                        0
+                    };
+                    // Bits 93 and 94 stand over bit 106: they name the
+                    // same frames' loop counters and type their
+                    // parameters and slots.
+                    x64 | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                        | LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                        | POINTER_EVIDENCE_PROFILE_OFFSET
+                        | structs
+                } else {
+                    x64
+                };
+                // Callee signatures are read only under the propagated
+                // layers (`library_types::Pass::collect_bodies`).
+                if base.has_propagated_types() {
+                    x64 | WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+                } else {
+                    x64
+                }
+            }
+        } else if requested & PE_ZEROED_ARGUMENTS_PROFILE_OFFSET != 0
+            && graph_has_pe_x64_call(graph)
+        {
+            x64 | PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
         } else {
             x64
         }
-    } else if is_arm32_graph(graph) && matches!(graph.format.as_str(), "elf" | "raw_firmware") {
+    } else if is_arm32_graph(graph)
+        && matches!(
+            graph.format.as_str(),
+            "elf" | "raw_firmware" | crate::gba::FORMAT
+        )
+    {
+        // The index of direct calls that the argument layer reads is one of
+        // ELF images.
+        // Bit 95 adds to the answers of bit 116 and needs them.
+        let calls = if graph.format != "elf" {
+            0
+        } else if requested & ARM32_CALL_ARGUMENTS_PROFILE_OFFSET != 0 {
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET | ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+        } else {
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+        };
+        // Bit 97 where it changes the lift: a graph with a frame word of
+        // the ARM Procedure Call Standard or a named profiling call.
+        let frames = if requested & ARM32_APCS_FRAMES_PROFILE_OFFSET != 0
+            && crate::ir::graph_has_arm32_apcs_frames(graph, base.ir_schema)
+        {
+            ARM32_APCS_FRAMES_PROFILE_OFFSET
+        } else {
+            0
+        };
         EXPRESSION_OFFSETS
             | ARM_OPERAND_OFFSETS
             | TAIL_JUMP_OFFSETS
             | BYTE_RUNS_PROFILE_OFFSET
             | ARGUMENT_SLOTS_PROFILE_OFFSET
             | POINTER_SLOT_OFFSETS
+            | calls
+            | frames
     } else if is_arm_architecture(&graph.architecture) {
-        EXPRESSION_OFFSETS | ARM_OPERAND_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS
-    } else if graph.architecture == "i386" {
-        let pe = if graph.format == "pe" {
-            SLOT_TYPE_OFFSETS
+        let calls = if crate::aarch64::is_aarch64(&graph.architecture)
+            && matches!(graph.format.as_str(), "elf" | "macho")
+        {
+            AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET
         } else {
             0
         };
-        EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | pe
+        EXPRESSION_OFFSETS | ARM_OPERAND_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | calls
+    } else if graph.architecture == "i386" {
+        let slots = if graph.format == "pe" {
+            SLOT_TYPE_OFFSETS
+        } else if requested & ELF_I386_STACK_WORDS_PROFILE_OFFSET != 0
+            && elf_i386_stack_candidate(graph)
+        {
+            ELF_I386_STACK_WORDS_PROFILE_OFFSET
+        } else {
+            0
+        };
+        EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | slots
     } else {
         EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS
     };
-    with_offsets(base, requested & allowed, 0)
+    if requested & SSA_PROVENANCE_PROFILE_OFFSET != 0 && ssa_provenance_candidate(base, graph) {
+        allowed |= SSA_PROVENANCE_PROFILE_OFFSET;
+        // Bit 99 stands over bit 105 where it can change the text: a
+        // graph of an ARM32 or AArch64 ELF image (the return register is
+        // the first argument register there) with two return instructions.
+        // No other graph is asked: it keeps its profile at no cost. Nor
+        // is the graph of an image whose sweep plans a key without the
+        // bit (a big-endian image, an ELF32 AArch64 one), which the
+        // analysis marks: a one-function request selects what the sweep
+        // of its image does.
+        if requested & EXPLICIT_RETURNS_PROFILE_OFFSET != 0
+            && graph.format == "elf"
+            && is_arm_architecture(&graph.architecture)
+            && super::explicit_returns::candidate(graph)
+            && !super::explicit_returns::sweep_keeps_bare_returns(graph)
+        {
+            allowed |= EXPLICIT_RETURNS_PROFILE_OFFSET;
+        }
+    }
+    // A Game Boy Advance graph takes bit 99 without bit 105, which records
+    // answers for a replay its images do not have. Their first key carries
+    // it, so no plan without it exists.
+    if requested & EXPLICIT_RETURNS_PROFILE_OFFSET != 0
+        && graph.format == crate::gba::FORMAT
+        && super::explicit_returns::candidate(graph)
+    {
+        allowed |= EXPLICIT_RETURNS_PROFILE_OFFSET;
+    }
+    // Bit 98 respells the names of an ELF x86-64 image's tables. A graph
+    // takes it where its base and request give the frame-declaration
+    // layers their condition (bit 106 above), with or without a tail
+    // export: those are the graphs of the sweep key that carries bit 96,
+    // so a one-function request selects the bit exactly where that key's
+    // sweep does. The graph of an image on another ELF x86-64 key (Orbis,
+    // an earlier pin) keeps its profile.
+    if graph.architecture == "x86_64"
+        && graph.format == "elf"
+        && requested & FRAME_LOCAL_NAMES_PROFILE_OFFSET != 0
+        && base.has_inferred_types()
+    {
+        allowed |= ITANIUM_NAMES_PROFILE_OFFSET;
+    }
+    let selected = with_offsets(base, requested & allowed, 0);
+    if requested & AARCH64_LDG_PROFILE_OFFSET != 0
+        && graph.format == "macho"
+        && crate::aarch64::is_aarch64(&graph.architecture)
+    {
+        // A V2 request starts at v117 with the extended decoder. Replay
+        // starts at its concrete row, which need not have kept bit 63.
+        // Earlier selection never kept bit 109 on these rows (IR < 60).
+        let request = base_profile_id(requested) == AARCH64_SYSTEM_DISPATCH_PROFILE
+            && requested & ARM64E_X1_PROFILE_OFFSET != 0;
+        let overlay = (request || fileset_ldg_overlay(requested))
+            && graph.exception_cleanup.is_none()
+            && fileset_ldg_overlay(selected.id | AARCH64_LDG_PROFILE_OFFSET);
+        let schema = if overlay {
+            AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        } else {
+            base.ir_schema
+        };
+        if crate::ir::graph_has_aarch64_ldg(graph, schema)
+            && (!overlay || crate::ir::fileset_ldg_survives_trim(graph, selected))
+        {
+            return with_aarch64_ldg(selected);
+        }
+    }
+    selected
+}
+
+/// V2 requests AArch64 argument evidence (117). Add only the tag bit
+/// (109) to an eligible concrete row, including its system twin. The old
+/// V2 keys lack 109. Neither the v117 dispatcher nor row 83 is an overlay.
+/// Detached recovery, ARC, stack-check and cleanup rows stay unchanged.
+pub(crate) const fn fileset_ldg_overlay(id: ProfileId) -> bool {
+    id & AARCH64_LDG_PROFILE_OFFSET != 0
+        && id & AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET != 0
+        && matches!(
+            base_profile_id(id),
+            MIPS_O32_PROFILE
+                | AARCH64_DIT_PROFILE
+                | MACHO_VECTOR_COMPARE_ADD_PROFILE
+                | MACHO_AARCH64_AES_PROFILE
+        )
+}
+
+#[cfg(test)]
+pub(crate) fn before_aarch64_ldg() -> &'static SemanticProfile {
+    with_offsets(current(), 0, AARCH64_LDG_PROFILE_OFFSET)
+}
+
+/// Request the tag read only where the old lift left LDG unknown.
+pub(crate) fn with_aarch64_ldg(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, AARCH64_LDG_PROFILE_OFFSET, 0)
 }
 
 pub(crate) fn before_x64_call_evidence() -> &'static SemanticProfile {
@@ -4961,14 +6030,75 @@ fn with_darwin_stack_check(
     }
 }
 
+/// The offsets of the layers that any graph takes as they are requested:
+/// neighbors in the order in which a selection peels them, so that they come
+/// off and on again in one step (`for_graph`, `for_graph_with_callees`).
+const PLAIN_LAYERS: ProfileId = ARM32_TAIL_ENTRIES_PROFILE_OFFSET
+    | SAME_CALLEE_ANSWERS_PROFILE_OFFSET
+    | SOURCE_CONDITIONS_PROFILE_OFFSET
+    | FLOATS_AND_SAVES_PROFILE_OFFSET
+    | CURRENT_SIGNATURE_READS_PROFILE_OFFSET
+    | CALL_BOUNDARIES_PROFILE_OFFSET
+    | UNWIND_PARTS_PROFILE_OFFSET
+    | SOURCE_EXPRESSIONS_PROFILE_OFFSET
+    | ENTRY_SPILL_TYPES_PROFILE_OFFSET
+    | CALLED_STARTS_PROFILE_OFFSET
+    | EXPLICIT_OPERANDS_PROFILE_OFFSET
+    | LOADS_READ_ONCE_PROFILE_OFFSET
+    | MBA_CARRY_ADD_PROFILE_OFFSET
+    | UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
+    | SOURCE_RETURNS_PROFILE_OFFSET
+    | SOURCE_STRUCTURE_PROFILE_OFFSET
+    | VALID_C_PROFILE_OFFSET
+    | PAIR_RESULTS_PROFILE_OFFSET
+    | MBA_ADD_PROFILE_OFFSET
+    | USE_TYPES_PROFILE_OFFSET
+    | RETURN_TYPES_PROFILE_OFFSET
+    | NAMES_PROFILE_OFFSET
+    | CAST_TYPES_PROFILE_OFFSET
+    | ARRAY_TYPES_PROFILE_OFFSET
+    | CALLEE_TYPES_PROFILE_OFFSET
+    | PROPAGATED_TYPES_PROFILE_OFFSET
+    | STRUCT_TYPES_PROFILE_OFFSET
+    | EXACT_CASTS_PROFILE_OFFSET
+    | NAMED_TYPES_PROFILE_OFFSET
+    | READABLE_DECLARATIONS_PROFILE_OFFSET
+    | READABLE_STRUCTURE_PROFILE_OFFSET
+    | INFERRED_TYPES_PROFILE_OFFSET
+    | READABLE_TEXT_PROFILE_OFFSET
+    | LIBRARY_TYPES_PROFILE_OFFSET
+    | CONSTANT_LITERALS_PROFILE_OFFSET;
+
+/// The profile `graph` selects from `requested`, with `callees` answering
+/// what the image's other functions are. A selection made for a graph
+/// whose answers the thread holds (`graph_facts::GraphFacts`) is made
+/// once for each profile it peels to, and the next selection from the same
+/// graph and source that reaches one of them takes its answer.
 pub(crate) fn for_graph_with_callees(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    super::graph_facts::selected_once(graph, callees, requested, || {
+        select_with_callees(requested, graph, callees)
+    })
+}
+
+fn select_with_callees(
+    requested: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+    callees: &dyn super::calls::CalleeSource,
+) -> &'static SemanticProfile {
+    if requested.id & OUTPUTS_025_PROFILE_OFFSET != 0 {
+        return with_later_outputs(for_graph_with_callees(
+            without_later_outputs(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.id & RENDERING_OFFSETS != 0 {
         let base = for_graph_with_callees(without_rendering(requested), graph, callees);
-        return select_rendering(base, requested.id, graph);
+        return select_rendering(base, requested.rendering_request(), graph);
     }
     if requested.has_x64_call_evidence() {
         let base = for_graph_with_callees(without_x64_call_evidence(requested), graph, callees);
@@ -5042,250 +6172,10 @@ pub(crate) fn for_graph_with_callees(
         let base = for_graph_with_callees(without_arm_shared_void_exit(requested), graph, callees);
         return with_arm_shared_void_exit_for_graph(base, graph);
     }
-    if requested.has_arm32_tail_entries() {
-        return with_arm32_tail_entries(for_graph_with_callees(
-            without_arm32_tail_entries(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_same_callee_answers() {
-        return with_same_callee_answers(for_graph_with_callees(
-            without_same_callee_answers(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_source_conditions() {
-        return with_source_conditions(for_graph_with_callees(
-            without_source_conditions(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_floats_and_saves() {
-        return with_floats_and_saves(for_graph_with_callees(
-            without_floats_and_saves(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_current_signature_reads() {
-        return with_current_signature_reads(for_graph_with_callees(
-            without_current_signature_reads(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_call_boundaries() {
-        return with_call_boundaries(for_graph_with_callees(
-            without_call_boundaries(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_unwind_parts() {
-        return with_unwind_parts(for_graph_with_callees(
-            without_unwind_parts(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_source_expressions() {
-        return with_source_expressions(for_graph_with_callees(
-            without_source_expressions(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_entry_spill_types() {
-        return with_entry_spill_types(for_graph_with_callees(
-            without_entry_spill_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_called_starts() {
-        return with_called_starts(for_graph_with_callees(
-            without_called_starts(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_explicit_operands() {
-        return with_explicit_operands(for_graph_with_callees(
-            without_explicit_operands(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_loads_read_once() {
-        return with_loads_read_once(for_graph_with_callees(
-            without_loads_read_once(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_mba_carry_add() {
-        return with_mba_carry_add(for_graph_with_callees(
-            without_mba_carry_add(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_unoptimized_switches() {
-        return with_unoptimized_switches(for_graph_with_callees(
-            without_unoptimized_switches(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_source_returns() {
-        return with_source_returns(for_graph_with_callees(
-            without_source_returns(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_source_structure() {
-        return with_source_structure(for_graph_with_callees(
-            without_source_structure(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_valid_c() {
-        return with_valid_c(for_graph_with_callees(
-            without_valid_c(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_pair_results() {
-        return with_pair_results(for_graph_with_callees(
-            without_pair_results(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_mba_add() {
-        return with_mba_add(for_graph_with_callees(
-            without_mba_add(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_use_types() {
-        return with_use_types(for_graph_with_callees(
-            without_use_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_return_types() {
-        return with_return_types(for_graph_with_callees(
-            without_return_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_names() {
-        return with_names(for_graph_with_callees(
-            without_names(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_cast_types() {
-        return with_cast_types(for_graph_with_callees(
-            without_cast_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_array_types() {
-        return with_array_types(for_graph_with_callees(
-            without_array_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_callee_types() {
-        return with_callee_types(for_graph_with_callees(
-            without_callee_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_propagated_types() {
-        return with_propagated_types(for_graph_with_callees(
-            without_propagated_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_struct_types() {
-        return with_struct_types(for_graph_with_callees(
-            without_struct_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_exact_casts() {
-        return with_exact_casts(for_graph_with_callees(
-            without_exact_casts(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_named_types() {
-        return with_named_types(for_graph_with_callees(
-            without_named_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_declarations() {
-        return with_readable_declarations(for_graph_with_callees(
-            without_readable_declarations(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_structure() {
-        return with_readable_structure(for_graph_with_callees(
-            without_readable_structure(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_inferred_types() {
-        return with_inferred_types(for_graph_with_callees(
-            without_inferred_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_text() {
-        return with_readable_text(for_graph_with_callees(
-            without_readable_text(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_library_types() {
-        return with_library_types(for_graph_with_callees(
-            without_library_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.renders_constant_literals() {
-        return with_constant_literals(for_graph_with_callees(
-            without_constant_literals(requested),
-            graph,
-            callees,
-        ));
+    // The layers that ask nothing of the graph come off, and on again, at once.
+    if requested.id & PLAIN_LAYERS != 0 {
+        let base = for_graph_with_callees(with_offsets(requested, 0, PLAIN_LAYERS), graph, callees);
+        return with_offsets(base, requested.id & PLAIN_LAYERS, 0);
     }
     if requested.renders_objc_messages() {
         let base = for_graph_with_callees(without_objc_messages(requested), graph, callees);
@@ -5608,9 +6498,12 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & OUTPUTS_025_PROFILE_OFFSET != 0 {
+        return with_later_outputs(for_graph(without_later_outputs(requested), graph));
+    }
     if requested.id & RENDERING_OFFSETS != 0 {
         let base = for_graph(without_rendering(requested), graph);
-        return select_rendering(base, requested.id, graph);
+        return select_rendering(base, requested.rendering_request(), graph);
     }
     if requested.has_x64_call_evidence() {
         let base = for_graph(without_x64_call_evidence(requested), graph);
@@ -5682,119 +6575,10 @@ pub(crate) fn for_graph(
         let base = for_graph(without_arm_shared_void_exit(requested), graph);
         return with_arm_shared_void_exit_for_graph(base, graph);
     }
-    if requested.has_arm32_tail_entries() {
-        return with_arm32_tail_entries(for_graph(without_arm32_tail_entries(requested), graph));
-    }
-    if requested.has_same_callee_answers() {
-        return with_same_callee_answers(for_graph(without_same_callee_answers(requested), graph));
-    }
-    if requested.has_source_conditions() {
-        return with_source_conditions(for_graph(without_source_conditions(requested), graph));
-    }
-    if requested.has_floats_and_saves() {
-        return with_floats_and_saves(for_graph(without_floats_and_saves(requested), graph));
-    }
-    if requested.has_current_signature_reads() {
-        return with_current_signature_reads(for_graph(
-            without_current_signature_reads(requested),
-            graph,
-        ));
-    }
-    if requested.has_call_boundaries() {
-        return with_call_boundaries(for_graph(without_call_boundaries(requested), graph));
-    }
-    if requested.has_unwind_parts() {
-        return with_unwind_parts(for_graph(without_unwind_parts(requested), graph));
-    }
-    if requested.has_source_expressions() {
-        return with_source_expressions(for_graph(without_source_expressions(requested), graph));
-    }
-    if requested.has_entry_spill_types() {
-        return with_entry_spill_types(for_graph(without_entry_spill_types(requested), graph));
-    }
-    if requested.has_called_starts() {
-        return with_called_starts(for_graph(without_called_starts(requested), graph));
-    }
-    if requested.has_explicit_operands() {
-        return with_explicit_operands(for_graph(without_explicit_operands(requested), graph));
-    }
-    if requested.has_loads_read_once() {
-        return with_loads_read_once(for_graph(without_loads_read_once(requested), graph));
-    }
-    if requested.has_mba_carry_add() {
-        return with_mba_carry_add(for_graph(without_mba_carry_add(requested), graph));
-    }
-    if requested.has_unoptimized_switches() {
-        return with_unoptimized_switches(for_graph(
-            without_unoptimized_switches(requested),
-            graph,
-        ));
-    }
-    if requested.has_source_returns() {
-        return with_source_returns(for_graph(without_source_returns(requested), graph));
-    }
-    if requested.has_source_structure() {
-        return with_source_structure(for_graph(without_source_structure(requested), graph));
-    }
-    if requested.has_valid_c() {
-        return with_valid_c(for_graph(without_valid_c(requested), graph));
-    }
-    if requested.has_pair_results() {
-        return with_pair_results(for_graph(without_pair_results(requested), graph));
-    }
-    if requested.has_mba_add() {
-        return with_mba_add(for_graph(without_mba_add(requested), graph));
-    }
-    if requested.has_use_types() {
-        return with_use_types(for_graph(without_use_types(requested), graph));
-    }
-    if requested.has_return_types() {
-        return with_return_types(for_graph(without_return_types(requested), graph));
-    }
-    if requested.has_names() {
-        return with_names(for_graph(without_names(requested), graph));
-    }
-    if requested.has_cast_types() {
-        return with_cast_types(for_graph(without_cast_types(requested), graph));
-    }
-    if requested.has_array_types() {
-        return with_array_types(for_graph(without_array_types(requested), graph));
-    }
-    if requested.has_callee_types() {
-        return with_callee_types(for_graph(without_callee_types(requested), graph));
-    }
-    if requested.has_propagated_types() {
-        return with_propagated_types(for_graph(without_propagated_types(requested), graph));
-    }
-    if requested.has_struct_types() {
-        return with_struct_types(for_graph(without_struct_types(requested), graph));
-    }
-    if requested.has_exact_casts() {
-        return with_exact_casts(for_graph(without_exact_casts(requested), graph));
-    }
-    if requested.has_named_types() {
-        return with_named_types(for_graph(without_named_types(requested), graph));
-    }
-    if requested.has_readable_declarations() {
-        return with_readable_declarations(for_graph(
-            without_readable_declarations(requested),
-            graph,
-        ));
-    }
-    if requested.has_readable_structure() {
-        return with_readable_structure(for_graph(without_readable_structure(requested), graph));
-    }
-    if requested.has_inferred_types() {
-        return with_inferred_types(for_graph(without_inferred_types(requested), graph));
-    }
-    if requested.has_readable_text() {
-        return with_readable_text(for_graph(without_readable_text(requested), graph));
-    }
-    if requested.has_library_types() {
-        return with_library_types(for_graph(without_library_types(requested), graph));
-    }
-    if requested.renders_constant_literals() {
-        return with_constant_literals(for_graph(without_constant_literals(requested), graph));
+    // The layers that ask nothing of the graph come off, and on again, at once.
+    if requested.id & PLAIN_LAYERS != 0 {
+        let base = for_graph(with_offsets(requested, 0, PLAIN_LAYERS), graph);
+        return with_offsets(base, requested.id & PLAIN_LAYERS, 0);
     }
     if requested.renders_objc_messages() {
         let base = for_graph(without_objc_messages(requested), graph);
@@ -5986,35 +6770,1324 @@ pub(crate) fn for_graph(
 mod tests {
     use super::*;
 
-    // Inspect the declarations so a newly added pass is covered before it
-    // has been wired into any particular dispatcher or semantic profile.
     #[test]
-    fn pass_set_bits_are_unique() {
+    fn fileset_ldg_overlay_requires_a_tag_that_survives_tail_trimming() {
+        use crate::decompile::calls::CalleeSource;
+        use crate::ir::arm64e_x1_tests::graph;
+        use crate::ir::{aarch64_ldg_partial, lift_function_for_profile};
+
+        struct Starts(u64);
+        impl CalleeSource for Starts {
+            fn name(&self, address: u64) -> Option<String> {
+                (address == self.0).then(|| "callee".to_owned())
+            }
+        }
+
+        let prior = with_aarch64_call_arguments(with_arm64e_x1(aarch64_system_dispatch()));
+        let request = with_aarch64_ldg(prior);
+        for (word, flow, target, kept) in [
+            (0x1400_0002, "branch", 0x1008, false), // B to a named start
+            (0xd503_201f, "next", 0x1004, true),    // ordinary fall-through
+        ] {
+            let mut body = graph(word, 0x1000, flow);
+            body.blocks[0].instructions[0].successors[0] = target;
+            body.blocks[0].successors.push(target);
+            body.blocks
+                .push(graph(0xd960_0129, target, "next").blocks.remove(0));
+            body.instruction_count = 2;
+            let starts = Starts(target);
+            let old = for_graph_with_callees(prior, &body, &starts);
+            let candidate = with_aarch64_ldg(old);
+            let mut unguarded = lift_function_for_profile(&body, candidate);
+            assert!(aarch64_ldg_partial(&unguarded.blocks[1].instructions[0]));
+            let removed = super::super::tailcall::trim(&mut unguarded, &starts);
+            assert_eq!(removed.is_empty(), kept);
+            assert_eq!(unguarded.blocks.len(), if kept { 2 } else { 1 });
+            let selected = for_graph_with_callees(request, &body, &starts);
+            assert_eq!(selected, if kept { candidate } else { old });
+            assert_eq!(for_graph(request, &body), selected);
+        }
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_retains_the_old_lifts_and_row_policies() {
+        use crate::decompile::calls::NoCallees;
+        use crate::ir::arm64e_x1_tests::graph;
+        use crate::ir::{LiftStatus, lift_function_for_profile};
+
+        let prior = with_aarch64_call_arguments(with_arm64e_x1(aarch64_system_dispatch()));
+        let request = with_aarch64_ldg(prior);
+        assert!(!fileset_ldg_overlay(request.id));
+        let mut body = graph(0xd960_0129, 0x1000, "next"); // ldg x9, [x9]
+        for (word, row) in [
+            (0x0c40_8000, MIPS_O32_PROFILE), // ld2, only lifted by schema 60
+            (0x9aca_612a, MIPS_O32_PROFILE), // smax, bit 63
+            (0x6e20_8c23, MACHO_VECTOR_COMPARE_ADD_PROFILE),
+            (0x4e28_4840, MACHO_AARCH64_AES_PROFILE),
+        ] {
+            let pc = body.entry + body.instruction_count as u64 * 4;
+            body.blocks[0]
+                .instructions
+                .extend(graph(word, pc, "next").blocks.remove(0).instructions);
+            body.instruction_count += 1;
+            let old = for_graph(prior, &body);
+            let new = for_graph(request, &body);
+            assert_eq!(base_profile_id(old.id), row);
+            assert_eq!(new.id, old.id | AARCH64_LDG_PROFILE_OFFSET);
+            assert!(fileset_ldg_overlay(new.id));
+            assert_eq!(profile(new.id), Some(new));
+            assert_eq!(for_graph(new, &body), new);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), new);
+            assert_eq!(for_graph_with_callees(new, &body, &NoCallees), new);
+            let mut expected = *old;
+            expected.id |= AARCH64_LDG_PROFILE_OFFSET;
+            expected.passes = old.passes.union(PassSet::AARCH64_LDG);
+            assert_eq!(*new, expected);
+            assert_eq!(
+                new.scales_typed_pointer_steps(),
+                old.scales_typed_pointer_steps()
+            );
+            assert_eq!(
+                new.renders_float_parameters(),
+                old.renders_float_parameters()
+            );
+            assert_eq!(new.renders_float_returns(), old.renders_float_returns());
+            assert_eq!(old.document_ir_schema(), old.ir_schema);
+            assert_eq!(new.document_ir_schema(), AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+            let before = lift_function_for_profile(&body, old);
+            let after = lift_function_for_profile(&body, new);
+            let was = &before.blocks[0].instructions;
+            let now = &after.blocks[0].instructions;
+            assert_eq!(before.schema_version, old.ir_schema);
+            assert_eq!(after.schema_version, new.document_ir_schema());
+            assert_eq!(was[0].status, LiftStatus::Opaque);
+            assert!(crate::ir::aarch64_ldg_partial(&now[0]));
+            assert_eq!(was[1].status, LiftStatus::Opaque);
+            assert_eq!(
+                serde_json::to_vec(&was[1..]).unwrap(),
+                serde_json::to_vec(&now[1..]).unwrap()
+            );
+            assert!(!for_graph(before_itanium_names(), &body).has_aarch64_ldg());
+            let mut forged = *new;
+            forged.ir_schema = AARCH64_PE_GAPS_IR_SCHEMA_VERSION - 1;
+            assert_eq!(forged.document_ir_schema(), forged.ir_schema);
+            let invalid = lift_function_for_profile(&body, &forged);
+            assert_eq!(invalid.blocks[0].instructions[0].status, LiftStatus::Opaque);
+        }
+        for (format, arch) in [
+            ("macho", "aarch64_ilp32"),
+            ("macho", "x86_64"),
+            ("elf", "aarch64"),
+            ("pe", "aarch64"),
+        ] {
+            let mut other = body.clone();
+            other.format = format.into();
+            other.architecture = arch.into();
+            assert_eq!(for_graph(request, &other), for_graph(prior, &other));
+        }
+        for special in [
+            go_recovery(),
+            profile(MACHO_ARC_PROFILE).unwrap(),
+            profile(MACHO_CLEANUP_PROFILE).unwrap(),
+            profile(MACHO_DARWIN_STACK_CHECK_PROFILE).unwrap(),
+        ] {
+            assert_eq!(
+                select_rendering(special, request.id, &body),
+                select_rendering(special, prior.id, &body)
+            );
+        }
+        let system = with_offsets(native(), SYSTEM_PROFILE_OFFSET, 0);
+        let old = select_rendering(system, prior.id, &body);
+        let new = select_rendering(system, request.id, &body);
+        assert!(is_system_twin(new.id) && new.has_aarch64_ldg());
+        assert_eq!(new.ir_schema, AARCH64_SYSTEM_IR_SCHEMA_VERSION);
+        assert_eq!(new.id ^ old.id, AARCH64_LDG_PROFILE_OFFSET);
+        body.blocks[0].instructions.remove(0);
+        body.instruction_count -= 1;
+        body.entry += 4;
+        body.blocks[0].start = body.entry;
+        assert_eq!(for_graph(request, &body), for_graph(prior, &body));
+    }
+
+    #[test]
+    fn fileset_ldg_overlay_rejects_a_forged_lift_schema_of_60() {
+        use crate::ir::arm64e_x1_tests::graph;
+        use crate::ir::{LiftStatus, lift_function_for_profile};
+
+        let prior = with_aarch64_call_arguments(with_arm64e_x1(aarch64_system_dispatch()));
+        let mut body = graph(0xd960_0129, 0x1000, "next");
+        body.blocks[0].instructions.extend(
+            graph(0x0c40_8000, 0x1004, "next")
+                .blocks
+                .remove(0)
+                .instructions,
+        );
+        body.instruction_count += 1;
+        let selected = for_graph(with_aarch64_ldg(prior), &body);
+        assert!(fileset_ldg_overlay(selected.id));
+        let valid = lift_function_for_profile(&body, selected);
+        let schema = AARCH64_PE_GAPS_IR_SCHEMA_VERSION;
+        assert_eq!(valid.schema_version, schema);
+        assert!(crate::ir::aarch64_ldg_partial(
+            &valid.blocks[0].instructions[0]
+        ));
+        assert_eq!(valid.blocks[0].instructions[1].status, LiftStatus::Opaque);
+
+        // Using the document schema as the instruction-selection rule
+        // must not authorize an overlay under the same profile ID.
+        let mut forged = *selected;
+        forged.ir_schema = schema;
+        assert_ne!(profile(forged.id), Some(&forged));
+        let invalid = lift_function_for_profile(&body, &forged);
+        assert_eq!(invalid.blocks[0].instructions[0].status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn allocation_tag_reads_select_their_own_layer_only_on_matching_graphs() {
+        use crate::decompile::calls::NoCallees;
+        use crate::ir::arm64e_x1_tests::graph;
+        let prior = before_aarch64_ldg();
+        let request = with_aarch64_ldg(prior);
+        assert_eq!(prior.id ^ request.id, 1 << 109);
+        assert_eq!(prior.passes.0 ^ request.passes.0, 1 << 101);
+        assert_eq!(profile(request.id), Some(request));
+        assert!(!prior.has_aarch64_ldg());
+        assert_eq!(profile(prior.id), Some(prior));
+        for word in [0xd960_0129, 0xd960_01ce, 0xd960_02f7, 0xd960_0024] {
+            let body = graph(word, 0x1000, "next");
+            let old = for_graph(prior, &body);
+            let fresh = for_graph(request, &body);
+            assert_eq!(fresh, with_aarch64_ldg(old));
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), fresh);
+            assert!(fresh.has_aarch64_ldg());
+            assert_eq!(for_graph(fresh, &body), fresh);
+            assert_eq!(for_graph(prior, &body), old);
+            let mut other = body.clone();
+            other.format = "elf".to_owned();
+            assert_eq!(for_graph(request, &other), for_graph(prior, &other));
+            other = body.clone();
+            other.architecture = "x86_64".to_owned();
+            assert_eq!(for_graph(request, &other), for_graph(prior, &other));
+        }
+        for body in [
+            graph(0xd960_0129, 0x1000, "return"),
+            graph(0xd960_0929, 0x1000, "next"),
+            graph(0x9aca_612a, 0x1000, "next"),
+            graph(0x8b08_0020, 0x1000, "next"),
+        ] {
+            assert_eq!(for_graph(request, &body), for_graph(prior, &body));
+        }
+    }
+
+    fn assert_wrapper_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 107), 0);
+        assert_eq!(prior.passes.0 & (1 << 99), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 107;
+        expected.passes = expected.passes.union(PassSet(1 << 99));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_wrapper_struct_pointers());
+    }
+
+    #[test]
+    fn wrapper_struct_pointers_need_the_propagated_layers_on_elf_x64_outside_tail_exports() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        assert_eq!(WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET, 1 << 107);
+        assert_eq!(PassSet::WRAPPER_STRUCT_POINTERS, PassSet(1 << 99));
+        let prior = before_wrapper_struct_pointers();
+        assert_wrapper_layer(prior, before_caller_structs());
+        let body = |format| {
+            block(
+                format,
+                &[
+                    &[0x48, 0x89, 0xfe],             // mov rsi, rdi
+                    &[0xbf, 0x01, 0x00, 0x00, 0x00], // mov edi, 1
+                    &[0xc3],
+                ],
+            )
+        };
+        let elf = body("elf");
+        for remove in [0, PROPAGATED_TYPES_PROFILE_OFFSET] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_caller_structs(), 0, remove);
+            let previous = for_graph(old, &elf);
+            let selected = for_graph(request, &elf);
+            assert_eq!(for_graph_with_callees(old, &elf, &NoCallees), previous);
+            assert_eq!(for_graph_with_callees(request, &elf, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &elf), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            if remove == 0 {
+                assert_wrapper_layer(previous, selected);
+            } else {
+                assert_eq!(selected, previous);
+            }
+        }
+        // The callee-types layer reads a callee under the profile without
+        // it: the read keeps the layer.
+        let read = for_graph(without_callee_types(before_itanium_names()), &elf);
+        assert!(read.has_wrapper_struct_pointers());
+        assert!(!for_graph(without_callee_types(prior), &elf).has_wrapper_struct_pointers());
+        // Other formats keep their keys.
+        for format in ["pe", "macho"] {
+            let graph = body(format);
+            assert_eq!(
+                for_graph(before_itanium_names(), &graph),
+                for_graph(prior, &graph)
+            );
+        }
+        assert_eq!(profile(prior.id | 1 << 107), Some(before_caller_structs()));
+    }
+
+    fn assert_frame_declaration_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 106), 0);
+        assert_eq!(prior.passes.0 & (1 << 98), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 106;
+        expected.passes = expected.passes.union(PassSet(1 << 98));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_individual_frame_declarations());
+    }
+
+    /// Bit 95 over `prior`, where `selected`, and nothing new elsewhere.
+    fn assert_caller_width_layer(prior: &SemanticProfile, fresh: &SemanticProfile, selected: bool) {
+        if !selected {
+            assert_eq!(prior, fresh);
+            return;
+        }
+        assert_eq!(prior.id & (1 << 95), 0);
+        assert_eq!(prior.passes.0 & (1 << 105), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 95;
+        expected.passes = expected.passes.union(PassSet(1 << 105));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_arm32_caller_widths() && fresh.has_arm_call_arguments());
+    }
+
+    /// Bit 96 over `prior`, where `selected`, and nothing new elsewhere.
+    fn assert_forwarded_pointer_layer(
+        prior: &SemanticProfile,
+        fresh: &SemanticProfile,
+        selected: bool,
+    ) {
+        if !selected {
+            assert_eq!(prior, fresh);
+            return;
+        }
+        assert_eq!(prior.id & (1 << 96), 0);
+        assert_eq!(prior.passes.0 & (1 << 108), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 96;
+        expected.passes = expected.passes.union(PassSet(1 << 108));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_forwarded_pointers() && fresh.has_caller_structs());
+    }
+
+    /// Bit 97 over `prior`, where `selected`, and nothing new elsewhere.
+    fn assert_apcs_frame_layer(prior: &SemanticProfile, fresh: &SemanticProfile, selected: bool) {
+        if !selected {
+            assert_eq!(prior, fresh);
+            return;
+        }
+        assert_eq!(prior.id & (1 << 97), 0);
+        assert_eq!(prior.passes.0 & (1 << 109), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 97;
+        expected.passes = expected.passes.union(PassSet(1 << 109));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_arm32_apcs_frames());
+    }
+
+    /// Bit 99 over `prior`, where `selected`, and nothing new elsewhere.
+    fn assert_explicit_return_layer(
+        prior: &SemanticProfile,
+        fresh: &SemanticProfile,
+        selected: bool,
+    ) {
+        if !selected {
+            assert_eq!(prior, fresh);
+            return;
+        }
+        assert_eq!(prior.id & (1 << 99), 0);
+        assert_eq!(prior.passes.0 & (1 << 111), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 99;
+        expected.passes = expected.passes.union(PassSet(1 << 111));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_explicit_returns() && fresh.has_ssa_provenance());
+    }
+
+    /// Bit 60 over `prior`, and nothing new elsewhere.
+    fn assert_outputs_025_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 60), 0);
+        let passes = PassSet(
+            (1 << 80)
+                | (1 << 81)
+                | (1 << 85)
+                | (1 << 86)
+                | (1 << 87)
+                | (1 << 89)
+                | (1 << 90)
+                | (1 << 95),
+        );
+        assert_eq!(prior.passes.0 & passes.0, 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 60;
+        expected.passes = expected.passes.union(passes);
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_arm32_predicated_effects() && fresh.has_win64_xmm0_joins());
+        assert!(fresh.has_shown_stores());
+        assert!(fresh.has_framework_imports());
+        // Only a row that shows XMM values asks for a declaration, and only
+        // an ARM32 row for an import stub; the callee answers of both have
+        // an identity of their own.
+        let asks = fresh.renders_xmm_values();
+        assert_eq!(fresh.has_win64_declared_floats(), asks);
+        assert!(!prior.has_win64_declared_floats());
+        let digest = |profile: &SemanticProfile| {
+            super::super::callees::source_digest_for_profile(profile.id)
+        };
+        assert_eq!(
+            digest(fresh) != digest(prior),
+            asks || fresh.names_arm32_import_stubs()
+        );
+    }
+
+    /// Bit 99 is chosen, over bit 105, for a graph with two return
+    /// instructions: the only graphs whose text it can change. Every other
+    /// graph keeps the profile it had, and so does every row without bit
+    /// 105.
+    #[test]
+    fn explicit_returns_stand_over_apcs_frames_on_graphs_with_two_returns() {
+        use super::super::{calls::NoCallees, system_float_values_tests::graph};
+
+        let bit = EXPLICIT_RETURNS_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 99);
+        assert_eq!(PassSet::EXPLICIT_RETURNS, PassSet(1 << 111));
+        let prior = before_explicit_returns();
+        assert_eq!(before_outputs_025().id, prior.id | bit);
+        assert_explicit_return_layer(prior, before_outputs_025(), true);
+        // A caller that took the bit and one that did not read their
+        // callees under one profile, the one the profile before read
+        // them under.
+        assert_eq!(
+            callee_reader(before_outputs_025()),
+            without_callee_types(prior)
+        );
+        assert_eq!(callee_reader(prior), without_callee_types(prior));
+        assert_ne!(
+            without_callee_types(before_outputs_025()),
+            without_callee_types(prior)
+        );
+        assert!(!callee_reader(before_outputs_025()).has_explicit_returns());
+        assert!(!callee_reader(before_outputs_025()).has_callee_types());
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(profile(prior.id | 1 << 88), None);
+        // Bit 98 stands below it.
+        assert_eq!(
+            prior.id,
+            before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
+        );
+        assert_eq!(
+            before_arm32_apcs_frames().id | ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            before_itanium_names().id
+        );
+        // The layer asks the callee source nothing.
+        assert_eq!(
+            super::super::callees::source_digest_for_profile(before_outputs_025().id),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        let check = |body: &crate::analysis::FunctionGraph, selected: bool| {
+            let old = for_graph(prior, body);
+            let chosen = for_graph(before_outputs_025(), body);
+            assert_explicit_return_layer(old, chosen, selected);
+            // Bit 60 stands over it.
+            assert_outputs_025_layer(chosen, for_graph(current(), body));
+            assert_eq!(chosen.has_explicit_returns(), selected);
+            assert_eq!(profile(chosen.id), Some(chosen));
+            assert_eq!(for_graph(chosen, body), chosen);
+            assert_eq!(for_graph(old, body), old);
+            assert_eq!(
+                for_graph_with_callees(before_outputs_025(), body, &NoCallees),
+                chosen
+            );
+            assert_eq!(for_graph_with_callees(prior, body, &NoCallees), old);
+        };
+        // test rdi, rdi; je +1; ret; ret.
+        let x64: [&[u8]; 4] = [&[0x48, 0x85, 0xff], &[0x74, 0x01], &[0xc3], &[0xc3]];
+        // cbz x0, +8; ret; ret.
+        let a64: [&[u8]; 3] = [
+            &[0x40, 0x00, 0x00, 0xb4],
+            &[0xc0, 0x03, 0x5f, 0xd6],
+            &[0xc0, 0x03, 0x5f, 0xd6],
+        ];
+        // cmp r0, #0; bxeq lr; bx lr.
+        let a32: [&[u8]; 3] = [
+            &[0x00, 0x00, 0x50, 0xe3],
+            &[0x1e, 0xff, 0x2f, 0x01],
+            &[0x1e, 0xff, 0x2f, 0xe1],
+        ];
+        for (format, architecture, words, status, taken) in [
+            ("elf", "aarch64", &a64[..], true, true),
+            ("elf", "arm", &a32[..], true, true),
+            // Rows with bit 105 whose return register is no argument
+            // register, or that are not ELF, keep their profiles.
+            ("elf", "x86_64", &x64[..], true, false),
+            ("macho", "x86_64", &x64[..], true, false),
+            ("pe", "x86_64", &x64[..], true, false),
+            ("macho", "aarch64", &a64[..], true, false),
+            // So do rows without bit 105.
+            ("raw_firmware", "arm", &a32[..], false, false),
+            ("elf", "i386", &x64[1..], false, false),
+            ("elf", "mips", &a32[..], false, false),
+        ] {
+            let mut body = graph(format, architecture, 0x8000, &[(words, &[])]);
+            if architecture == "arm" {
+                body.arm_mode = Some(crate::arm32::ArmMode::Arm);
+            }
+            for record in &mut body.blocks[0].instructions {
+                record.flow = "next".into();
+            }
+            // No return, then one: nothing for the layer to change.
+            check(&body, false);
+            let last = words.len() - 1;
+            body.blocks[0].instructions[last].flow = "return".into();
+            check(&body, false);
+            assert!(!super::super::explicit_returns::candidate(&body));
+            // Two returns.
+            body.blocks[0].instructions[last - 1].flow = "return".into();
+            assert!(super::super::explicit_returns::candidate(&body));
+            assert_eq!(
+                for_graph(prior, &body).has_ssa_provenance(),
+                status,
+                "{format} {architecture}"
+            );
+            check(&body, taken);
+        }
+    }
+
+    /// Bit 60, the one bit of the 0.2.5 outputs, stands over every other layer
+    /// of every native graph, whatever its code. A profile without the bit
+    /// selects what it did before.
+    #[test]
+    fn outputs_025_stand_over_every_layer_on_every_graph() {
+        use super::super::framework_imports_tests::{IOS, stub};
+        use super::super::{calls::NoCallees, system_float_values_tests::graph};
+        use crate::arm32::ArmMode::{Arm, Thumb};
+
+        assert_eq!(OUTPUTS_025_PROFILE_OFFSET, 1 << 60);
+        assert_eq!(PassSet::FRAMEWORK_IMPORTS, PassSet(1 << 89));
+        assert_eq!(PassSet::OUTPUTS_025_LATER, PassSet(1 << 95));
+        assert_eq!(PassSet::ARM32_PREDICATED_EFFECTS, PassSet(1 << 80));
+        assert_eq!(PassSet::SHOWN_STORES, PassSet(1 << 86));
+        assert_eq!(PassSet::WIN64_DECLARED_FLOATS, PassSet(1 << 81));
+        assert_eq!(PassSet::WIN64_XMM0_JOINS, PassSet(1 << 85));
+        let prior = before_outputs_025();
+        assert_outputs_025_layer(prior, current());
+        assert_eq!(profile(prior.id), Some(prior));
+        let check = |body: &crate::analysis::FunctionGraph| {
+            let at = format!("{} {} {:?}", body.format, body.architecture, body.arm_mode);
+            let old = for_graph(prior, body);
+            let chosen = for_graph(current(), body);
+            assert_outputs_025_layer(old, chosen);
+            assert_eq!(profile(chosen.id), Some(chosen), "{at}");
+            assert_eq!(for_graph(chosen, body), chosen, "{at}");
+            assert_eq!(for_graph(old, body), old, "{at}");
+            let with_callees = |request| for_graph_with_callees(request, body, &NoCallees);
+            assert_eq!(with_callees(current()), chosen, "{at}");
+            assert_eq!(with_callees(prior), old, "{at}");
+        };
+        // call +0; ret, then the same without a call.
+        for (first, flow) in [
+            (&[0xe8, 0x00, 0x00, 0x00, 0x00][..], "call"),
+            (&[0x0f, 0x1f, 0x44, 0x00, 0x00], "next"),
+        ] {
+            for (format, architecture) in [
+                ("pe", "x86_64"),
+                ("elf", "x86_64"),
+                ("macho", "x86_64"),
+                ("raw_firmware", "x86_64"),
+                ("pe", "i386"),
+                ("elf", "i386"),
+            ] {
+                let words: [&[u8]; 2] = [first, &[0xc3]];
+                let mut body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
+                let records = &mut body.blocks[0].instructions;
+                records[0].flow = flow.into();
+                records[1].flow = "return".into();
+                check(&body);
+            }
+        }
+        check(&stub("macho", IOS, "_CFRelease"));
+        // ldrne r0, [r0]; bx lr, which the bit lifts, and words that are other
+        // code, or none, on the other CPUs.
+        let words: [&[u8]; 2] = [&[0x00, 0x00, 0x90, 0x15], &[0x1e, 0xff, 0x2f, 0xe1]];
+        for (format, architecture, mode) in [
+            ("elf", "arm", Some(Arm)),
+            ("raw_firmware", "arm", Some(Arm)),
+            ("macho", "arm", Some(Arm)),
+            ("elf", "arm", Some(Thumb)),
+            ("raw_firmware", "arm", Some(Thumb)),
+            ("elf", "aarch64", None),
+            ("pe", "aarch64", None),
+            ("macho", "aarch64", None),
+            ("elf", crate::riscv::RV64_ARCHITECTURE, None),
+            ("elf", "mips", None),
+            ("elf", "mipsel", None),
+            ("elf", crate::mips::R5900_ARCHITECTURE, None),
+            ("elf", "sparc", None),
+            ("elf", "avr", None),
+            ("elf", "xtensa", None),
+            ("elf", "m68k", None),
+            ("elf", "cell_ppu", None),
+            ("elf", "cell_spu", None),
+            ("elf", crate::power::PPC32_ARCHITECTURE, None),
+        ] {
+            let mut body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
+            body.arm_mode = mode;
+            let records = &mut body.blocks[0].instructions;
+            records[0].flow = "next".into();
+            records[1].flow = "return".into();
+            check(&body);
+        }
+    }
+
+    /// Bit 97 is chosen for an ARM32 ELF graph whose lift it changes: A32
+    /// code with a frame word of the ARM Procedure Call Standard, or a call
+    /// the graph names a profiling call. Every other graph keeps the
+    /// profile it had.
+    #[test]
+    fn apcs_frames_stand_over_forwarded_pointers_on_arm32_elf_graphs_that_have_them() {
+        use super::super::{calls::NoCallees, system_float_values_tests::graph};
+        use crate::arm32::ArmMode::{Arm, Thumb};
+
+        let bit = ARM32_APCS_FRAMES_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 97);
+        assert_eq!(PassSet::ARM32_APCS_FRAMES, PassSet(1 << 109));
+        let prior = before_arm32_apcs_frames();
+        assert_eq!(before_itanium_names().id, prior.id | bit);
+        assert_apcs_frame_layer(prior, before_itanium_names(), true);
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(profile(prior.id | 1 << 88), None);
+        assert_eq!(
+            before_forwarded_pointers().id | FORWARDED_POINTERS_PROFILE_OFFSET,
+            prior.id
+        );
+        // The callee answers are those of the analysis before the layer.
+        assert_eq!(
+            super::super::callees::source_digest_for_profile(before_itanium_names().id),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        // mov ip, sp; push {fp, ip, lr, pc}; sub fp, ip, #4;
+        // ldm sp, {fp, sp, pc}.
+        let framed: [&[u8]; 4] = [
+            &[0x0d, 0xc0, 0xa0, 0xe1],
+            &[0x00, 0xd8, 0x2d, 0xe9],
+            &[0x04, 0xb0, 0x4c, 0xe2],
+            &[0x00, 0xa8, 0x9d, 0xe8],
+        ];
+        // push {fp, lr}; pop {fp, pc}.
+        let plain: [&[u8]; 2] = [&[0x00, 0x48, 0x2d, 0xe9], &[0x00, 0x88, 0xbd, 0xe8]];
+        // bl +8; bx lr.
+        let calls: [&[u8]; 2] = [&[0x00, 0x00, 0x00, 0xeb], &[0x1e, 0xff, 0x2f, 0xe1]];
+        let named = "profiling call: call at 0x8000 to 0x8008 is a call to __gnu_mcount_nc, \
+                     the profiling entry of code compiled with -pg";
+        let check = |body: &crate::analysis::FunctionGraph, selected: bool| {
+            let old = for_graph(prior, body);
+            // None of these graphs has two returns: bit 99 adds nothing.
+            // Bit 98 adds nothing to an ARM32 graph.
+            let chosen = for_graph(before_itanium_names(), body);
+            assert_eq!(
+                for_graph(before_outputs_025(), body),
+                for_graph(before_explicit_returns(), body)
+            );
+            // Bit 60 stands over both.
+            assert_outputs_025_layer(
+                for_graph(before_outputs_025(), body),
+                for_graph(current(), body),
+            );
+            if body.architecture == "arm" {
+                assert_eq!(chosen, for_graph(before_outputs_025(), body));
+            }
+            assert_apcs_frame_layer(old, chosen, selected);
+            assert_eq!(chosen.has_arm32_apcs_frames(), selected);
+            assert_eq!(profile(chosen.id), Some(chosen));
+            assert_eq!(for_graph(chosen, body), chosen);
+            assert_eq!(for_graph(old, body), old);
+            assert_eq!(
+                for_graph_with_callees(before_itanium_names(), body, &NoCallees),
+                chosen
+            );
+            assert_eq!(for_graph_with_callees(prior, body, &NoCallees), old);
+        };
+        for (format, mode, words, selected) in [
+            ("elf", Arm, &framed[..], true),
+            // The same bytes are no A32 frame words in Thumb code.
+            ("elf", Thumb, &framed[..], false),
+            ("elf", Arm, &plain[..], false),
+            // The APCS analyzer is the one of ELF images.
+            ("raw_firmware", Arm, &framed[..], false),
+            ("macho", Arm, &framed[..], false),
+        ] {
+            let mut body = graph(format, "arm", 0x8000, &[(words, &[])]);
+            body.arm_mode = Some(mode);
+            check(&body, selected);
+        }
+        // A named profiling call selects the layer in either instruction
+        // set; the same call without the name does not.
+        for mode in [Arm, Thumb] {
+            let mut body = graph("elf", "arm", 0x8000, &[(&calls[..], &[])]);
+            body.arm_mode = Some(mode);
+            body.blocks[0].instructions[0].flow = "call".into();
+            if mode == Thumb {
+                body.blocks[0].instructions[1].bytes = thumb_return();
+            }
+            check(&body, false);
+            body.warnings.push(named.to_owned());
+            check(&body, true);
+            // The warning of another call site names no call of the graph.
+            body.warnings[0] = named.replace("0x8000", "0x9000");
+            check(&body, false);
+        }
+        // Other CPUs keep their profiles.
+        for architecture in ["x86_64", "aarch64"] {
+            let body = graph("elf", architecture, 0x8000, &[(&framed[..], &[])]);
+            check(&body, false);
+        }
+    }
+
+    /// `bx lr; nop`. The bytes of the A32 return are an Advanced SIMD word in
+    /// Thumb code.
+    fn thumb_return() -> crate::analysis::RecordBytes {
+        crate::analysis::RecordBytes::new(&[0x70, 0x47, 0x00, 0xbf])
+    }
+
+    fn assert_caller_struct_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 108), 0);
+        assert_eq!(prior.passes.0 & (1 << 100), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 108;
+        expected.passes = expected.passes.union(PassSet(1 << 100));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_caller_structs());
+    }
+
+    #[test]
+    fn caller_structs_follow_frame_declarations_and_call_pointers_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = CALLER_STRUCTS_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 108);
+        assert_eq!(PassSet::CALLER_STRUCTS, PassSet(1 << 100));
+        let prior = before_caller_structs();
+        assert_eq!(prior.id, 0xffff_cff0_1cff_ffff_efff_ffff_ffff_b055);
+        assert_caller_struct_layer(prior, before_loop_counter_names());
+        assert_eq!(before_wrapper_struct_pointers().id | 1 << 107, prior.id);
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0x89, 0x74, 0x24, 0xfc], // mov [rsp-4], esi
+                &[0xc3],
+            ],
+        );
+        for remove in [
+            0,
+            CALL_POINTERS_PROFILE_OFFSET,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+            INFERRED_TYPES_PROFILE_OFFSET,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET | CALL_POINTERS_PROFILE_OFFSET,
+        ] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_loop_counter_names(), 0, remove);
+            let previous = for_graph(old, &body);
+            let selected = for_graph(request, &body);
+            assert_eq!(for_graph_with_callees(old, &body, &NoCallees), previous);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &body), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            if remove == 0 {
+                assert_caller_struct_layer(previous, selected);
+            } else {
+                assert_eq!(selected, previous);
+            }
+        }
+        // Only ELF x86-64 graphs take the layer.
+        for (format, code) in [("pe", &[0xc3][..]), ("macho", &[0xc3][..])] {
+            let other = block(format, &[code]);
+            assert_eq!(
+                for_graph(before_itanium_names(), &other),
+                for_graph(prior, &other)
+            );
+        }
+        assert_eq!(profile(bit | 35), None);
+        assert_eq!(profile(before_itanium_names().id | 1 << 88), None);
+    }
+
+    #[test]
+    fn individual_frame_declarations_require_both_name_and_type_layers_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 106);
+        assert_eq!(PassSet::INDIVIDUAL_FRAME_DECLARATIONS, PassSet(1 << 98));
+        let prior = before_individual_frame_declarations();
+        assert_eq!(prior.id, 0xffff_c3f0_1cff_ffff_efff_ffff_ffff_b055);
+        assert_frame_declaration_layer(prior, before_wrapper_struct_pointers());
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0x89, 0x74, 0x24, 0xfc], // mov [rsp-4], esi
+                &[0xc3],
+            ],
+        );
+        for remove in [
+            0,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+            INFERRED_TYPES_PROFILE_OFFSET,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET | INFERRED_TYPES_PROFILE_OFFSET,
+        ] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_wrapper_struct_pointers(), 0, remove);
+            let previous = for_graph(old, &body);
+            let selected = for_graph(request, &body);
+            assert_eq!(for_graph_with_callees(old, &body, &NoCallees), previous);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &body), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            if remove == 0 {
+                assert_frame_declaration_layer(previous, selected);
+            } else {
+                assert_eq!(selected, previous);
+            }
+        }
+        assert_eq!(profile(bit | 35), None);
+        assert_eq!(profile(before_wrapper_struct_pointers().id | 1 << 88), None);
+    }
+
+    fn assert_loop_counter_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 93), 0);
+        assert_eq!(prior.passes.0 & (1 << 103), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 93;
+        expected.passes = expected.passes.union(PassSet(1 << 103));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_loop_counter_names());
+    }
+
+    #[test]
+    fn loop_counter_names_stand_over_the_frame_declaration_layer_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = LOOP_COUNTER_NAMES_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 93);
+        assert_eq!(PassSet::LOOP_COUNTER_NAMES, PassSet(1 << 103));
+        let prior = before_loop_counter_names();
+        assert_eq!(
+            prior.id,
+            0xffff_c3f0_1cff_ffff_efff_ffff_ffff_b055 | 1 << 106 | 1 << 107 | 1 << 108
+        );
+        assert_loop_counter_layer(prior, before_pointer_evidence());
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0xc3],
+            ],
+        );
+        for remove in [
+            0,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+            INFERRED_TYPES_PROFILE_OFFSET,
+        ] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_pointer_evidence(), 0, remove);
+            let previous = for_graph(old, &body);
+            let selected = for_graph(request, &body);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &body), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            if remove == 0 {
+                assert!(previous.has_individual_frame_declarations());
+                assert_loop_counter_layer(previous, selected);
+            } else {
+                assert_eq!(selected, previous);
+            }
+        }
+        // Other images and CPUs keep their profiles.
+        let mut pe = body.clone();
+        pe.format = "pe".to_owned();
+        assert_eq!(
+            for_graph(before_itanium_names(), &pe),
+            for_graph(prior, &pe)
+        );
+        assert!(!for_graph(before_itanium_names(), &pe).has_loop_counter_names());
+        assert_eq!(profile(bit | 35), None);
+    }
+
+    fn assert_pointer_evidence_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 94), 0);
+        assert_eq!(prior.passes.0 & (1 << 104), 0);
+        let mut expected = *prior;
+        expected.id |= 1 << 94;
+        expected.passes = expected.passes.union(PassSet(1 << 104));
+        assert_eq!(*fresh, expected);
+        assert!(fresh.has_pointer_evidence());
+    }
+
+    #[test]
+    fn pointer_evidence_stands_over_the_frame_declaration_layer_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = POINTER_EVIDENCE_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 94);
+        assert_eq!(PassSet::POINTER_EVIDENCE, PassSet(1 << 104));
+        let prior = before_pointer_evidence();
+        assert_eq!(
+            prior.id,
+            0xffff_c3f0_1cff_ffff_efff_ffff_ffff_b055 | 1 << 93 | 1 << 106 | 1 << 107 | 1 << 108
+        );
+        assert_pointer_evidence_layer(prior, before_arm32_caller_widths());
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0xc3],
+            ],
+        );
+        for remove in [
+            0,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+            INFERRED_TYPES_PROFILE_OFFSET,
+        ] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_forwarded_pointers(), 0, remove);
+            let previous = for_graph(old, &body);
+            let selected = for_graph(request, &body);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &body), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            if remove == 0 {
+                assert!(previous.has_individual_frame_declarations());
+                assert_pointer_evidence_layer(previous, selected);
+            } else {
+                assert_eq!(selected, previous);
+            }
+        }
+        // Other images and CPUs keep their profiles.
+        let mut pe = body.clone();
+        pe.format = "pe".to_owned();
+        assert_eq!(
+            for_graph(before_itanium_names(), &pe),
+            for_graph(prior, &pe)
+        );
+        assert!(!for_graph(before_itanium_names(), &pe).has_pointer_evidence());
+        assert_eq!(profile(bit | 35), None);
+    }
+
+    #[test]
+    fn itanium_names_stand_over_every_rendering_layer_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = ITANIUM_NAMES_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 98);
+        assert_eq!(PassSet::ITANIUM_NAMES, PassSet(1 << 110));
+        let prior = before_itanium_names();
+        // The layer adds its bit and its pass to the dispatcher, and
+        // nothing else: every other flag of the dispatcher over it (the
+        // one before bit 99, which stands over this layer) is `prior`'s.
+        let named = before_explicit_returns();
+        let mut expected = *prior;
+        expected.id |= bit;
+        expected.passes = expected.passes.union(PassSet::ITANIUM_NAMES);
+        assert_eq!(*named, expected);
+        assert!(named.has_itanium_names() && !prior.has_itanium_names());
+        assert!(current().has_itanium_names());
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(profile(named.id), Some(named));
+        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(prior.id, before_arm32_apcs_frames().id | (1 << 97));
+        // The layer asks the callee source a question of its own.
+        assert_ne!(
+            super::super::callees::source_digest_for_profile(named.id),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        // Bit 99 over it asks nothing more. The profile before bit
+        // 60, the one every graph without its forms is given, has one
+        // identity for a callee whichever of its callers took bit 99.
+        assert_eq!(
+            super::super::callees::source_digest_for_profile(before_outputs_025().id),
+            super::super::callees::source_digest_for_profile(named.id)
+        );
+        assert_eq!(
+            callee_reader(before_outputs_025()),
+            without_callee_types(named)
+        );
+        assert!(callee_reader(current()).has_itanium_names());
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0xc3],
+            ],
+        );
+        // The selection of an ELF x86-64 graph is the prior one with the
+        // bit, where the request and its base give the frame-declaration
+        // layers (bit 106) their condition: a one-function request then
+        // selects the bit where the sweep key that carries it does. Other
+        // requests, images and CPUs keep their profiles.
+        for format in ["elf", "pe", "macho"] {
+            for architecture in ["x86_64", "aarch64", "arm", "i386", "mips"] {
+                let mut graph = body.clone();
+                graph.format = format.to_owned();
+                graph.architecture = architecture.to_owned();
+                for remove in [
+                    0,
+                    FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+                    INFERRED_TYPES_PROFILE_OFFSET,
+                    CALL_POINTERS_PROFILE_OFFSET,
+                    FORWARDED_POINTERS_PROFILE_OFFSET,
+                ] {
+                    let old = with_offsets(prior, 0, remove);
+                    let request = with_offsets(before_outputs_025(), 0, remove);
+                    let previous = for_graph(old, &graph);
+                    let selected = for_graph(request, &graph);
+                    let context = format!("{format} {architecture} {remove:#x}");
+                    // Bit 60 stands over the selection.
+                    let latest = for_graph(with_offsets(current(), 0, remove), &graph);
+                    assert_outputs_025_layer(selected, latest);
+                    assert_eq!(
+                        for_graph_with_callees(request, &graph, &NoCallees),
+                        selected,
+                        "{context}"
+                    );
+                    assert_eq!(for_graph(selected, &graph), selected, "{context}");
+                    assert_eq!(profile(selected.id), Some(selected), "{context}");
+                    let framed = remove
+                        & (FRAME_LOCAL_NAMES_PROFILE_OFFSET | INFERRED_TYPES_PROFILE_OFFSET)
+                        == 0;
+                    if previous.is_legacy()
+                        || format != "elf"
+                        || architecture != "x86_64"
+                        || !framed
+                    {
+                        assert_eq!(selected, previous, "{context}");
+                        assert!(!selected.has_itanium_names(), "{context}");
+                        continue;
+                    }
+                    assert!(previous.has_individual_frame_declarations(), "{context}");
+                    let mut expected = *previous;
+                    expected.id |= bit;
+                    expected.passes = expected.passes.union(PassSet::ITANIUM_NAMES);
+                    assert_eq!(*selected, expected, "{context}");
+                }
+            }
+        }
+        assert_eq!(profile(bit | 35), None);
+    }
+
+    #[test]
+    fn forwarded_pointers_stand_over_the_caller_structure_layer_on_elf_x64() {
+        use super::super::{calls::NoCallees, frame_stack_tests::block};
+
+        let bit = FORWARDED_POINTERS_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 96);
+        assert_eq!(PassSet::FORWARDED_POINTERS, PassSet(1 << 108));
+        let prior = before_forwarded_pointers();
+        assert_eq!(before_arm32_apcs_frames().id, prior.id | bit);
+        assert_forwarded_pointer_layer(prior, before_arm32_apcs_frames(), true);
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(profile(prior.id | 1 << 88), None);
+        assert_ne!(
+            super::super::callees::source_digest_for_profile(before_itanium_names().id),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        let body = block(
+            "elf",
+            &[
+                &[0x89, 0x7c, 0x24, 0xf8], // mov [rsp-8], edi
+                &[0xc3],
+            ],
+        );
+        // It reads the call evidence (bit 123) and stands over bit 108.
+        for remove in [
+            0,
+            FRAME_LOCAL_NAMES_PROFILE_OFFSET,
+            INFERRED_TYPES_PROFILE_OFFSET,
+            CALL_POINTERS_PROFILE_OFFSET,
+        ] {
+            let old = with_offsets(prior, 0, remove);
+            let request = with_offsets(before_itanium_names(), 0, remove);
+            let previous = for_graph(old, &body);
+            let selected = for_graph(request, &body);
+            assert_eq!(for_graph_with_callees(request, &body, &NoCallees), selected);
+            assert_eq!(for_graph(selected, &body), selected);
+            assert_eq!(profile(selected.id), Some(selected));
+            assert_forwarded_pointer_layer(previous, selected, remove == 0);
+            assert_eq!(selected.has_caller_structs(), remove == 0);
+        }
+        // Other images and CPUs keep their profiles.
+        for format in ["pe", "macho"] {
+            let mut other = body.clone();
+            other.format = format.to_owned();
+            assert_eq!(
+                for_graph(before_itanium_names(), &other),
+                for_graph(prior, &other)
+            );
+            assert!(!for_graph(before_itanium_names(), &other).has_forwarded_pointers());
+        }
+        assert_eq!(profile(bit | 35), None);
+    }
+
+    #[test]
+    fn ssa_provenance_depends_on_the_selected_row_and_image_convention() {
+        use super::super::{calls::NoCallees, system_float_values_tests::graph};
+        use crate::arm32::ArmMode::{Arm, Thumb};
+
+        assert_eq!(SSA_PROVENANCE_PROFILE_OFFSET, 1 << 105);
+        assert_eq!(PassSet::SSA_PROVENANCE, PassSet(1 << 97));
+        let prior = before_ssa_provenance();
+        assert_eq!(
+            prior,
+            with_elf_i386_stack_words(before_elf_i386_stack_words())
+        );
+        let status = before_individual_frame_declarations();
+        assert_eq!(status.id ^ prior.id, 1 << 105);
+        let check = |body: &crate::analysis::FunctionGraph, enabled: bool| {
+            let old = for_graph(prior, body);
+            assert!(!old.has_ssa_provenance());
+            assert_eq!(for_graph_with_callees(prior, body, &NoCallees), old);
+            let mut expected = *old;
+            if enabled {
+                expected.id |= 1 << 105;
+                expected.passes = expected.passes.union(PassSet::SSA_PROVENANCE);
+            }
+            let chosen = for_graph(status, body);
+            assert_eq!(*chosen, expected, "{} {}", body.format, body.architecture);
+            assert_eq!(profile(chosen.id), Some(chosen));
+            assert_eq!(chosen.has_ssa_provenance(), enabled);
+            assert_eq!(for_graph(chosen, body), chosen);
+            for request in [status, chosen] {
+                assert_eq!(for_graph_with_callees(request, body, &NoCallees), chosen);
+            }
+            let fresh = for_graph(before_wrapper_struct_pointers(), body);
+            let wrapped = for_graph(before_caller_structs(), body);
+            let counted = for_graph(before_loop_counter_names(), body);
+            let evidenced = for_graph(before_pointer_evidence(), body);
+            let extended = for_graph(before_arm32_caller_widths(), body);
+            let forwarded = for_graph(before_forwarded_pointers(), body);
+            let latest = for_graph(before_itanium_names(), body);
+            if body.architecture == "x86_64" && body.format == "elf" {
+                assert_frame_declaration_layer(chosen, fresh);
+                assert_wrapper_layer(fresh, wrapped);
+                assert_caller_struct_layer(wrapped, counted);
+                assert_loop_counter_layer(counted, evidenced);
+                assert_pointer_evidence_layer(evidenced, extended);
+            } else {
+                assert_eq!(chosen, fresh);
+                assert_eq!(fresh, wrapped);
+                assert_eq!(fresh, counted);
+                assert_eq!(fresh, evidenced);
+                assert_eq!(fresh, extended);
+            }
+            assert_caller_width_layer(
+                extended,
+                forwarded,
+                is_arm32_graph(body) && body.format == "elf",
+            );
+            assert_forwarded_pointer_layer(
+                forwarded,
+                latest,
+                body.architecture == "x86_64" && body.format == "elf",
+            );
+            assert_eq!(
+                for_graph_with_callees(before_wrapper_struct_pointers(), body, &NoCallees),
+                fresh
+            );
+            assert_eq!(
+                for_graph_with_callees(before_caller_structs(), body, &NoCallees),
+                wrapped
+            );
+            assert_eq!(
+                for_graph_with_callees(before_loop_counter_names(), body, &NoCallees),
+                counted
+            );
+            assert_eq!(
+                for_graph_with_callees(before_pointer_evidence(), body, &NoCallees),
+                evidenced
+            );
+            assert_eq!(
+                for_graph_with_callees(before_itanium_names(), body, &NoCallees),
+                latest
+            );
+            // The cache fallback may drop site evidence alone.
+            let without = profile(evidence_base_id(chosen.id)).unwrap();
+            assert_eq!(without.has_ssa_provenance(), enabled);
+            assert_eq!(without.id ^ evidence_base_id(old.id), chosen.id ^ old.id);
+            assert_eq!(for_graph(without, body), without);
+        };
+
+        for (format, isa, enabled) in [
+            ("elf", "x86_64", true),
+            ("macho", "x86_64", true),
+            ("pe", "x86_64", true),
+            ("raw_firmware", "x86_64", false),
+            ("elf", "i386", false),
+            ("elf", "aarch64", true),
+            ("elf", "aarch64_ilp32", true),
+            ("macho", "aarch64", true),
+            ("pe", "aarch64", true),
+            ("raw_firmware", "aarch64", false),
+        ] {
+            let ret: &[u8] = if crate::aarch64::is_aarch64(isa) {
+                &[0xc0, 0x03, 0x5f, 0xd6]
+            } else {
+                &[0xc3]
+            };
+            let body = graph(format, isa, 0x1000, &[(&[ret], &[])]);
+            check(&body, enabled);
+            // The bare PE dispatcher has neither row 83 nor literal rendering.
+            let earlier = with_offsets(pe_resource_calls(), 1 << 105, 0);
+            assert_eq!(
+                for_graph(earlier, &body),
+                for_graph(pe_resource_calls(), &body)
+            );
+        }
+        let mut arm = graph("elf", "arm", 0x1000, &[(&[&[0x1e, 0xff, 0x2f, 0xe1]], &[])]);
+        check(&arm, false);
+        arm.arm_mode = Some(Arm);
+        check(&arm, true);
+        let mut arm = graph("elf", "arm", 0x1000, &[(&[&[0x70, 0x47]], &[])]);
+        arm.arm_mode = Some(Thumb);
+        check(&arm, true);
+        arm.format = "raw_firmware".to_owned();
+        check(&arm, false);
+        arm.format = "macho".to_owned();
+        arm.schema_version = crate::analysis::MACHO_ARMV7_THUMB_SCHEMA;
+        check(&arm, false);
+        check(&super::super::go_recovery::tests::fixture(), false);
+        check(&super::super::macho_cleanup::tests::fixture(), false);
+    }
+
+    #[test]
+    fn pe_x64_literal_answers_require_the_literal_pass_and_a_current_row() {
+        for row in NATIVE_HIR_PROFILE..=LAST_TWIN_ROW {
+            let expected = matches!(row, 39 | 69 | 73 | 74 | 81 | 82);
+            assert!(!pe_x64_literal_row(row | SSA_PROVENANCE_PROFILE_OFFSET));
+            let literal = row | CONSTANT_LITERALS_PROFILE_OFFSET;
+            assert_eq!(pe_x64_literal_row(literal), expected, "row {row}");
+            assert_eq!(
+                pe_x64_literal_row(literal | SSA_PROVENANCE_PROFILE_OFFSET),
+                expected,
+                "row {row}"
+            );
+        }
+    }
+
+    /// The bit of every pass constant in the source `text`, read from the
+    /// declarations so a newly added pass is covered before it has been
+    /// wired into any particular dispatcher or semantic profile. An error
+    /// for a bit declared twice and for a declaration of any other form
+    /// than `Self(1)` and `Self(1 << n)`.
+    fn declared_pass_bits(text: &str) -> Result<std::collections::BTreeMap<u32, String>, String> {
         let mut seen = std::collections::BTreeMap::new();
-        let source = include_str!("profile.rs");
-        let (_, implementation) = source.split_once("impl PassSet {").unwrap();
-        let (implementation, _) = implementation.split_once("\n}").unwrap();
-        for declaration in implementation.split("pub const ").skip(1) {
+        let (_, implementation) = text.split_once("impl PassSet {").ok_or("no impl PassSet")?;
+        let (implementation, _) = implementation.split_once("\n}").ok_or("no end")?;
+        let code: String = implementation
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        for declaration in words.split("const ").skip(1) {
             if declaration.starts_with("fn ") {
                 continue;
             }
-            let (name, expression) = declaration.split_once(':').unwrap();
-            let value = expression.split_once(';').unwrap().0;
-            let value = value.split_whitespace().collect::<String>();
-            let bit = if value == "Self=Self(1)" {
+            let (declaration, _) = declaration.split_once(';').ok_or("no semicolon")?;
+            let unreadable = || format!("unreadable pass: {declaration}");
+            let (name, value) = declaration.split_once(": Self = ").ok_or_else(unreadable)?;
+            let bit = if value == "Self(1)" {
                 0
             } else {
                 value
-                    .strip_prefix("Self=Self(1<<")
+                    .strip_prefix("Self(1 << ")
                     .and_then(|rest| rest.strip_suffix(')'))
                     .and_then(|number| number.parse::<u32>().ok())
-                    .unwrap_or_else(|| panic!("expected a single bit for PassSet::{name}"))
+                    .filter(|bit| *bit < u128::BITS)
+                    .ok_or_else(unreadable)?
             };
-            if let Some(first) = seen.insert(bit, name) {
-                panic!("PassSet bit {bit} is declared by both {first} and {name}");
+            if let Some(first) = seen.insert(bit, name.to_owned()) {
+                return Err(format!("bit {bit} is both {first} and {name}"));
             }
         }
+        Ok(seen)
+    }
+
+    #[test]
+    fn pass_set_bits_are_unique() {
+        let source = include_str!("profile.rs");
+        let seen = declared_pass_bits(source).unwrap();
         assert!(seen.len() >= 68, "PassSet declarations were missed");
+
+        // The reader refuses a bit used twice, however the constant is
+        // declared, and a form it does not know.
+        let with = |line: &str| {
+            declared_pass_bits(&source.replacen(
+                "impl PassSet {",
+                &format!("impl PassSet {{\n    {line}"),
+                1,
+            ))
+        };
+        for line in [
+            "pub const NEW: Self = Self(1 << 92);",
+            "pub(crate) const NEW: Self = Self(1 << 92);",
+            "const NEW: Self =\n        Self(1 << 92);",
+            "pub const NEW: Self = Self(1);",
+        ] {
+            assert!(with(line).unwrap_err().contains("both"), "{line}");
+        }
+        for line in [
+            "pub const NEW: Self = Self(0x1000);",
+            "pub const NEW: Self = Self(1 << BIT);",
+            "pub const NEW: Self = Self(3 << 88);",
+            "pub const NEW: Self = Self(1 << 128);",
+            "pub const NEW: PassSet = PassSet(1 << 95);",
+            "pub const NEW: Self = Self::EMIT.union(Self::READABLE);",
+        ] {
+            assert!(with(line).unwrap_err().contains("unreadable"), "{line}");
+        }
+
+        // The passes of bit 60 are declared ones, and no profile without
+        // the bit has one: such a pass would change the text of old plans.
+        let declared = seen.keys().fold(0, |bits, bit| bits | 1_u128 << bit);
+        assert_eq!(OUTPUTS_025_PASSES.0 & !declared, 0);
+        let single = |bits: ProfileId| {
+            (0..ProfileId::BITS)
+                .map(|bit| 1 << bit)
+                .filter(move |bit| bits & bit != 0)
+        };
+        let mut older = PassSet(before_outputs_025().passes.0);
+        let mut layers = 0;
+        for row in &BASE_ROWS {
+            older = older.union(row.passes);
+        }
+        for flag in single(TABLE_OFFSETS) {
+            for row in twins((flag >> 12) as usize) {
+                older = older.union(row.passes);
+            }
+        }
+        for offset in single(LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET) {
+            older = older.union(lazy_twin(&BASE_ROWS[0], offset).passes);
+            layers += 1;
+        }
+        assert!(layers > 60, "{layers}");
+        let shared: Vec<&String> = seen
+            .iter()
+            .filter(|(bit, _)| OUTPUTS_025_PASSES.0 & older.0 & 1 << **bit != 0)
+            .map(|(_, name)| name)
+            .collect();
+        assert!(shared.is_empty(), "older profiles have {shared:?}");
     }
 
     /// Bit 59 is the Linux `exit` layer over the ARM32 integer select
@@ -6051,15 +8124,15 @@ mod tests {
     /// 0x80000000.
     const U32_LAZY_OFFSETS: ProfileId = 0xffe0_0000;
 
-    /// The id `current()` served when the id was a `u32`. Saved pins, sweep
+    /// The id `before_itanium_names()` served when the id was a `u32`. Saved pins, sweep
     /// keys and cache names carry it; widening the id must not move it.
     const CURRENT_U32_ID: ProfileId = 0xffff_b052;
 
     #[test]
     fn every_u32_id_keeps_its_profile_and_its_persisted_digits() {
         assert_eq!(LAZY_OFFSETS & 0xffff_ffff, U32_LAZY_OFFSETS);
-        // The id current() served when the id was a u32 still names the
-        // same row and the same lazy layers; the row current() serves has
+        // The id before_itanium_names() served when the id was a u32 still names the
+        // same row and the same lazy layers; the row before_itanium_names() serves has
         // since moved to the next dispatcher.
         assert_eq!(
             profile(CURRENT_U32_ID).map(|row| row.id),
@@ -6175,7 +8248,7 @@ mod tests {
     /// of each id is read.
     #[test]
     fn ids_above_64_bits_have_one_string_form_that_u64_readers_refuse() {
-        let wide = current().id;
+        let wide = before_itanium_names().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
         assert_eq!(before_code_addresses().id >> 64, 8191);
         assert_eq!(before_frame_pointer_loads().id >> 64, 16383);
@@ -6232,9 +8305,54 @@ mod tests {
             before_slot_types().id | SLOT_TYPES_PROFILE_OFFSET
         );
         assert_eq!(
-            wide >> 64,
-            481053114367 | (7 << 26) | (7 << 46) | (3 << 50) | (31 << 56) | (7 << 61)
+            before_elf_i386_stack_words().id >> 64,
+            481053114367 | (7 << 26) | (1 << 39) | (15 << 46) | (63 << 50) | (31 << 56) | (7 << 61)
         );
+        let prior = before_ssa_provenance().id;
+        assert_eq!(prior, before_elf_i386_stack_words().id | (1 << 104));
+        let status = before_individual_frame_declarations().id;
+        assert_eq!(status, prior | (1 << 105));
+        let frames = before_wrapper_struct_pointers().id;
+        let wrapped = before_caller_structs().id;
+        assert_eq!(frames, status | (1 << 106));
+        assert_eq!(wrapped, frames | (1 << 107));
+        let counted = before_loop_counter_names().id;
+        assert_eq!(counted, wrapped | (1 << 108));
+        let evidenced = before_pointer_evidence().id;
+        assert_eq!(evidenced, counted | (1 << 93));
+        let extended = before_arm32_caller_widths().id;
+        assert_eq!(extended, evidenced | (1 << 94));
+        let forwarded = before_forwarded_pointers().id;
+        assert_eq!(forwarded, extended | (1 << 95));
+        let framed = before_arm32_apcs_frames().id;
+        assert_eq!(framed, forwarded | (1 << 96));
+        assert_eq!(wide, framed | (1 << 97));
+        let returned = before_explicit_returns().id;
+        assert_eq!(returned, wide | (1 << 98));
+        let outputs = before_outputs_025().id;
+        assert_eq!(outputs, returned | (1 << 99));
+        assert_eq!(current().id, outputs | (1 << 60));
+        assert_eq!(profile(outputs), Some(before_outputs_025()));
+        assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
+        assert_eq!(profile(forwarded | 1 << 88), None);
+        assert_eq!(id_json(forwarded), format!("\"{forwarded}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(forwarded)).is_err());
+        assert_eq!(profile(extended), Some(before_arm32_caller_widths()));
+        assert_eq!(profile(extended | 1 << 88), None);
+        assert_eq!(id_json(extended), format!("\"{extended}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(extended)).is_err());
+        assert_eq!(id_json(evidenced), format!("\"{evidenced}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(evidenced)).is_err());
+        assert_eq!(id_json(counted), format!("\"{counted}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(counted)).is_err());
+        assert_eq!(id_json(wrapped), format!("\"{wrapped}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(wrapped)).is_err());
+        assert_eq!(id_json(frames), format!("\"{frames}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(frames)).is_err());
+        assert_eq!(id_json(status), format!("\"{status}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(status)).is_err());
+        assert_eq!(id_json(prior), format!("\"{prior}\""));
+        assert!(serde_json::from_str::<u64>(&id_json(prior)).is_err());
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -6261,6 +8379,10 @@ mod tests {
             assert_eq!(read(refused), Err(()), "{refused}");
         }
         assert_eq!(read("36"), Ok(36));
+        assert_eq!(read(&id_json(prior)), Ok(prior));
+        assert_eq!(read(&id_json(status)), Ok(status));
+        assert_eq!(read(&id_json(frames)), Ok(frames));
+        assert_eq!(read(&id_json(wrapped)), Ok(wrapped));
         assert_eq!(read(&id_json(wide)), Ok(wide));
         // Bit 64 is the Darwin `exit` layer, bit 65 the TCHANGE layer, bit
         // 66 the floating-point slice layer, bit 67 the layer of X1 reads
@@ -6280,7 +8402,17 @@ mod tests {
         // Bit 85 lifts Thumb coprocessor words as what they are.
         // Bit 86 shows the registers an ARM32 supervisor call may read.
         // Bit 87 shows a return through another value as an indirect jump.
-        // Bits 88, 89 and 93 to 99 are unassigned.
+        // Bit 88 is never defined (the tests probe it as an id without a
+        // profile), and bit 89 is reserved and unused.
+        // Bits 97, 98 and 99 are assigned: bit 97 lifts the APCS frames and
+        // profiling calls of ARM32 ELF code, bit 98 prints Itanium C++ names
+        // decoded in full on ELF x86-64, and bit 99 states the return
+        // register at every return of a function declared with a result, on
+        // ARM32 ELF and ELF AArch64.
+        // Bit 60 is the one bit of every 0.2.5 output change, over all of
+        // them.
+        // Bit 95 types ARM32 parameters from their callers' extensions.
+        // Bit 96 types ELF x86-64 parameters across forwarding calls.
         // Bit 90: A frame address plus an index may reach any byte of the frame.
         // Bit 91: A result register that reaches a later call may be its argument.
         // Bit 92: RDX that reaches a later call may be its third argument.
@@ -6288,6 +8420,14 @@ mod tests {
         // tail jumps, bit 101 its indirect tail jumps beside a direct one
         // and bit 102 the floating-point argument registers a tail call
         // passes on. Bit 120 follows byte cursors in x86-64 frames.
+        // Bit 103 forwards fixed ELF arguments to a named PLT target.
+        // Bit 104 names incoming i386 stack words in ELF leaves.
+        // Bit 105 records uncertainty about mixed parameters and literal answers for replay.
+        // Bit 106 declares ELF x86-64 frame slots individually.
+        // Bit 107 keeps built-in structure pointers in callee signatures.
+        // Bit 108 types ELF x86-64 parameters from structure call evidence.
+        // Bit 93 names the counters of ELF x86-64 counting loops.
+        // Bit 94 types pointers from comparisons and wrapped formats.
         // Bit 121 reads argument widths from fixed x86-64 prototypes.
         // Bit 122 recovers ARM32 pointers to consecutive bytes.
         // Bit 123 follows pointer arguments across x86-64 calls.
@@ -6295,10 +8435,27 @@ mod tests {
         // Bit 127 reads x86-64 argument widths from entry spills.
         // Bit 111 gives a frame slot the prototype type of its values and
         // bit 112 a byte pointer the type of its accesses.
+        // Bit 113 infers a pointer to a byte-string slot.
         // Bit 114 declares and names the stack arguments of PE i386 and
         // ARM32 functions. Bit 115 names x86-64 and PE i386 frame objects
         // after the structure known prototypes take.
-        assert_eq!(profile(wide), Some(current()));
+        // Bit 118 renders scalar floats and bit 119 excludes self-zeroed PE arguments.
+        assert_eq!(profile(prior), Some(before_ssa_provenance()));
+        assert_eq!(profile(prior | 1 << 88), None);
+        assert_eq!(
+            profile(status),
+            Some(before_individual_frame_declarations())
+        );
+        assert_eq!(profile(status | 1 << 88), None);
+        assert_eq!(profile(frames), Some(before_wrapper_struct_pointers()));
+        assert_eq!(profile(wrapped), Some(before_caller_structs()));
+        assert_eq!(profile(wrapped | 1 << 88), None);
+        assert_eq!(profile(frames | 1 << 88), None);
+        assert_eq!(profile(counted), Some(before_loop_counter_names()));
+        assert_eq!(profile(counted | 1 << 88), None);
+        assert_eq!(profile(evidenced), Some(before_pointer_evidence()));
+        assert_eq!(profile(evidenced | 1 << 88), None);
+        assert_eq!(profile(wide), Some(before_itanium_names()));
         assert_eq!(profile(wide | 1 << 88), None);
         assert_eq!(profile(1 << 88 | NATIVE_HIR_PROFILE), None);
     }
@@ -6331,17 +8488,22 @@ mod tests {
         assert!(!for_graph(now, &elf).has_darwin_exit());
         // The TCHANGE layer above it selects neither graph.
         assert_eq!(
-            for_graph(current(), &exit),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                selected
+            for_graph(before_ssa_provenance(), &exit),
+            with_aarch64_call_arguments(with_slot_layers(with_tail_jumps(with_arm_operands(
+                with_expressions(selected)
             ))))
         );
         assert_eq!(
-            for_graph(current(), &unmarked),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                for_graph(before, &unmarked)
+            for_graph(before_ssa_provenance(), &unmarked),
+            with_aarch64_call_arguments(with_slot_layers(with_tail_jumps(with_arm_operands(
+                with_expressions(for_graph(before, &unmarked))
             ))))
         );
+        for graph in [&exit, &unmarked] {
+            let prior = for_graph(before_ssa_provenance(), graph);
+            assert_eq!(base_profile_id(prior.id), SYSTEM_FLOAT_VALUES_PROFILE);
+            assert_status_layer(prior, for_graph(before_itanium_names(), graph));
+        }
     }
 
     /// Bit 65 is the TCHANGE layer over the Darwin `exit` layer. A graph
@@ -6387,7 +8549,7 @@ mod tests {
 
     #[test]
     fn x1_selection_matches_individual_layers_in_every_combination() {
-        let base = with_offsets(current(), 0, X1_LAYERS);
+        let base = with_offsets(before_itanium_names(), 0, X1_LAYERS);
         let callees = crate::decompile::calls::NoCallees;
         // mov x1, #7, a floating conditional compare, and nop.
         for word in [0xd280_00e1, 0x1e62_7408, 0xd503_201f] {
@@ -6868,8 +9030,13 @@ mod tests {
             base_profile_id(before_readable().id),
             X86_VEX_EXTRACT_PROFILE
         );
-        assert_eq!(base_profile_id(current().id), ARM32_INDIRECT_PROFILE);
-        assert!(current().is_readable() && current().has_call_site_evidence());
+        assert_eq!(
+            base_profile_id(before_itanium_names().id),
+            ARM32_INDIRECT_PROFILE
+        );
+        assert!(
+            before_itanium_names().is_readable() && before_itanium_names().has_call_site_evidence()
+        );
         assert_eq!(profile(74), Some(x86_float_values()));
         let arc = arc_variant(native).unwrap();
         let old_stack_arc = darwin_stack_check_variant(macho_darwin_stack_check_dispatch(), arc)
@@ -6902,7 +9069,10 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        assert_eq!(current().ir_schema, ARM32_INDIRECT_IR_SCHEMA_VERSION);
+        assert_eq!(
+            before_itanium_names().ir_schema,
+            ARM32_INDIRECT_IR_SCHEMA_VERSION
+        );
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
         assert_eq!(
@@ -6987,8 +9157,14 @@ mod tests {
         // The published dispatcher before the lazy twins keeps its id.
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
-            current().id,
-            NAMED_OBJECTS_PROFILE_OFFSET
+            before_ssa_provenance().id,
+            ELF_I386_STACK_WORDS_PROFILE_OFFSET
+                + PLT_ARGUMENTS_PROFILE_OFFSET
+                + STRING_SLOTS_PROFILE_OFFSET
+                + PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
+                + SCALAR_FLOATS_PROFILE_OFFSET
+                + ARM_CALL_ARGUMENT_OFFSETS
+                + NAMED_OBJECTS_PROFILE_OFFSET
                 + ARGUMENT_SLOTS_PROFILE_OFFSET
                 + CALL_WIDTHS_PROFILE_OFFSET
                 + POINTER_USES_PROFILE_OFFSET
@@ -7079,6 +9255,39 @@ mod tests {
                 + PRECISE_NORETURN_PROFILE_OFFSET
                 + previous.id
         );
+        let status = before_individual_frame_declarations();
+        assert_status_layer(before_ssa_provenance(), status);
+        assert_frame_declaration_layer(status, before_wrapper_struct_pointers());
+        assert_wrapper_layer(before_wrapper_struct_pointers(), before_caller_structs());
+        assert_caller_struct_layer(before_caller_structs(), before_loop_counter_names());
+        assert_loop_counter_layer(before_loop_counter_names(), before_pointer_evidence());
+        assert_pointer_evidence_layer(before_pointer_evidence(), before_arm32_caller_widths());
+        assert_caller_width_layer(
+            before_arm32_caller_widths(),
+            before_forwarded_pointers(),
+            true,
+        );
+        assert_forwarded_pointer_layer(
+            before_forwarded_pointers(),
+            before_arm32_apcs_frames(),
+            true,
+        );
+        assert_apcs_frame_layer(before_arm32_apcs_frames(), before_itanium_names(), true);
+        assert_eq!(
+            before_explicit_returns().id,
+            before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
+        );
+        assert_eq!(
+            before_explicit_returns().passes,
+            before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
+        );
+        assert_explicit_return_layer(before_explicit_returns(), before_outputs_025(), true);
+        assert_outputs_025_layer(before_outputs_025(), current());
+        assert!(before_itanium_names().has_qualified_abi_header());
+        assert!(before_itanium_names().has_objc_arc_contracts());
+        assert!(before_itanium_names().has_terminal_noreturn_abi());
+        assert!(before_itanium_names().has_explicit_call_arguments());
+        assert!(before_itanium_names().has_precise_noreturn());
         assert!(current().has_qualified_abi_header());
         assert!(current().has_objc_arc_contracts());
         assert!(current().has_terminal_noreturn_abi());
@@ -7142,7 +9351,7 @@ mod tests {
         cond.bytes = crate::analysis::RecordBytes::from_hex("20b18a9a").unwrap(); // csel x0, x9, x10, lt
 
         for request in [
-            current(),
+            before_itanium_names(),
             with_aarch64_signed_add(macho_aarch64_system_dispatch()),
         ] {
             let prior = signed_add_dispatch_base(request).unwrap();
@@ -7178,7 +9387,7 @@ mod tests {
             graph.blocks[0].instructions.pop();
             // A twin whose base is a dispatcher is re-evaluated from the
             // graph: without the original condition bytes the signed-add
-            // pass is dropped (row 83's selection, which current() names).
+            // pass is dropped (row 83's selection, which before_itanium_names() names).
             // A twin of an already-selected native row is returned as it
             // is; its base is outside the dispatchers this pass revisits.
             let expected = if signed_add_dispatch_base(selected).is_some() {
@@ -7259,7 +9468,15 @@ mod tests {
         assert!(row.reports_unrendered_xmm_results());
         assert_eq!(profile(75), Some(row));
         assert!(graph_has_pe_x64_call(&graph));
-        let selected = for_graph(current(), &graph);
+        let prior = for_graph(before_ssa_provenance(), &graph);
+        assert!(prior.has_pe_zeroed_arguments());
+        assert_eq!(
+            prior,
+            with_pe_zeroed_arguments(for_graph(before_pe_zeroed_arguments(), &graph))
+        );
+        let selected = for_graph(before_itanium_names(), &graph);
+        assert_status_layer(prior, selected);
+        assert!(selected.has_pe_zeroed_arguments());
         // Today's dispatcher gives row 81, which keeps row 75's rendering.
         assert_eq!(base_profile_id(selected.id), X86_GUARD_DISPATCH_PROFILE);
         assert!(selected.carries_registers_through_loads() && selected.dispatches_guard_targets());
@@ -7270,7 +9487,7 @@ mod tests {
         assert_eq!(for_graph(selected, &graph), selected);
         let callees = super::super::calls::NoCallees;
         assert_eq!(
-            base_profile_id(for_graph_with_callees(current(), &graph, &callees).id),
+            base_profile_id(for_graph_with_callees(before_itanium_names(), &graph, &callees).id),
             X86_GUARD_DISPATCH_PROFILE
         );
         assert_eq!(
@@ -7292,10 +9509,15 @@ mod tests {
         let mut leaf = graph.clone();
         leaf.blocks[0].instructions[0].flow = "next".into();
         assert!(!graph_has_pe_x64_call(&leaf));
+        let selected = for_graph(before_itanium_names(), &leaf);
+        assert_eq!(base_profile_id(selected.id), MIPS_O32_PROFILE);
+        assert!(!selected.has_pe_zeroed_arguments());
+        assert_status_layer(for_graph(before_ssa_provenance(), &leaf), selected);
         assert_eq!(for_graph(x86_carried_load(), &leaf), native());
         let mut elf = graph.clone();
         elf.format = "elf".to_owned();
         assert!(!graph_has_pe_x64_call(&elf));
+        assert!(!for_graph(before_itanium_names(), &elf).has_pe_zeroed_arguments());
         assert_eq!(for_graph(x86_carried_load(), &elf), native());
     }
 
@@ -7369,7 +9591,7 @@ mod tests {
                 "{bytes}"
             );
             // Without a call, row 75 (today's dispatcher) selects row 74.
-            let chosen = for_graph(current(), &graph);
+            let chosen = for_graph(before_itanium_names(), &graph);
             assert_eq!(chosen.renders_xmm_values(), selected, "{bytes}");
             assert_eq!(base_profile_id(chosen.id) == 74, selected, "{bytes}");
             assert_eq!(profile(chosen.id), Some(chosen));
@@ -7387,7 +9609,104 @@ mod tests {
             crate::analysis::RecordBytes::from_hex("f20f2ac1").unwrap();
         graph.format = "elf".to_owned();
         assert_eq!(for_graph(row, &graph), native());
-        assert!(!for_graph(current(), &graph).renders_xmm_values());
+        assert!(!for_graph(before_itanium_names(), &graph).renders_xmm_values());
+    }
+
+    /// `PLAIN_LAYERS` come off and on at once. One after another, as each has
+    /// its own functions, they give the same profile.
+    #[test]
+    fn the_plain_layers_come_off_and_on_at_once() {
+        use crate::decompile::calls::NoCallees;
+        type Twin = fn(&'static SemanticProfile) -> &'static SemanticProfile;
+        macro_rules! layers {
+            ($($has:ident $without:ident $with:ident,)*) => {
+                [$((SemanticProfile::$has, $without, $with),)*]
+            };
+        }
+        const LAYERS: [(fn(&SemanticProfile) -> bool, Twin, Twin); 35] = layers! {
+            has_arm32_tail_entries without_arm32_tail_entries with_arm32_tail_entries,
+            has_same_callee_answers without_same_callee_answers with_same_callee_answers,
+            has_source_conditions without_source_conditions with_source_conditions,
+            has_floats_and_saves without_floats_and_saves with_floats_and_saves,
+            has_current_signature_reads without_current_signature_reads with_current_signature_reads,
+            has_call_boundaries without_call_boundaries with_call_boundaries,
+            has_unwind_parts without_unwind_parts with_unwind_parts,
+            has_source_expressions without_source_expressions with_source_expressions,
+            has_entry_spill_types without_entry_spill_types with_entry_spill_types,
+            has_called_starts without_called_starts with_called_starts,
+            has_explicit_operands without_explicit_operands with_explicit_operands,
+            has_loads_read_once without_loads_read_once with_loads_read_once,
+            has_mba_carry_add without_mba_carry_add with_mba_carry_add,
+            has_unoptimized_switches without_unoptimized_switches with_unoptimized_switches,
+            has_source_returns without_source_returns with_source_returns,
+            has_source_structure without_source_structure with_source_structure,
+            has_valid_c without_valid_c with_valid_c,
+            has_pair_results without_pair_results with_pair_results,
+            has_mba_add without_mba_add with_mba_add,
+            has_use_types without_use_types with_use_types,
+            has_return_types without_return_types with_return_types,
+            has_names without_names with_names,
+            has_cast_types without_cast_types with_cast_types,
+            has_array_types without_array_types with_array_types,
+            has_callee_types without_callee_types with_callee_types,
+            has_propagated_types without_propagated_types with_propagated_types,
+            has_struct_types without_struct_types with_struct_types,
+            has_exact_casts without_exact_casts with_exact_casts,
+            has_named_types without_named_types with_named_types,
+            has_readable_declarations without_readable_declarations with_readable_declarations,
+            has_readable_structure without_readable_structure with_readable_structure,
+            has_inferred_types without_inferred_types with_inferred_types,
+            has_readable_text without_readable_text with_readable_text,
+            has_library_types without_library_types with_library_types,
+            renders_constant_literals without_constant_literals with_constant_literals,
+        };
+        fn one_by_one(
+            requested: &'static SemanticProfile,
+            graph: &crate::analysis::FunctionGraph,
+        ) -> &'static SemanticProfile {
+            match LAYERS.iter().find(|(has, _, _)| has(requested)) {
+                Some((_, without, with)) => with(one_by_one(without(requested), graph)),
+                None => for_graph(requested, graph),
+            }
+        }
+        assert_eq!(PLAIN_LAYERS.count_ones() as usize, LAYERS.len());
+        let bits = |keep: fn(usize) -> bool| {
+            (0..ProfileId::BITS)
+                .map(|bit| 1 << bit)
+                .filter(|bit| PLAIN_LAYERS & bit != 0)
+                .enumerate()
+                .filter(|(index, _)| keep(*index))
+                .fold(0, |all: ProfileId, (_, bit)| all | bit)
+        };
+        let asked = [
+            bits(|_| true),
+            bits(|at| at % 2 == 0),
+            bits(|at| at % 3 == 1),
+        ];
+        let mut graph = super::super::macho_cleanup::tests::fixture();
+        graph.exception_cleanup = None;
+        for (format, architecture) in [("elf", "x86_64"), ("pe", "x86"), ("macho", "aarch64")] {
+            graph.format = format.to_owned();
+            graph.architecture = architecture.to_owned();
+            // Every row, with none, with each and with all of the other flags:
+            // a twin stays for the process once it is made.
+            let few = |flags: &usize| flags.count_ones() < 2 || flags + 1 == TWIN_COMBINATIONS;
+            for combination in (0..TWIN_COMBINATIONS).filter(few) {
+                for row in twins(combination)
+                    .iter()
+                    .filter(|row| twin_indices(row.id).is_some())
+                {
+                    for layers in asked {
+                        let requested = with_offsets(row, layers, 0);
+                        assert_eq!(requested.id, row.id | layers);
+                        assert_eq!(for_graph(requested, &graph), one_by_one(requested, &graph));
+                        let selected = for_graph_with_callees(requested, &graph, &NoCallees);
+                        let below = for_graph_with_callees(row, &graph, &NoCallees);
+                        assert_eq!(selected, with_offsets(below, layers, 0));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -7395,7 +9714,10 @@ mod tests {
         let earlier = before_constant_literals();
         let literal = before_library_types();
         assert!(!earlier.renders_constant_literals());
-        assert!(literal.renders_constant_literals() && current().renders_constant_literals());
+        assert!(
+            literal.renders_constant_literals()
+                && before_itanium_names().renders_constant_literals()
+        );
         assert_eq!(literal.id, earlier.id | CONSTANT_LITERALS_PROFILE_OFFSET);
         assert_eq!(without_constant_literals(literal), earlier);
         assert_eq!(profile(literal.id), Some(literal));
@@ -7611,17 +9933,66 @@ mod tests {
                 with_expressions(with_x64_call_evidence_for_graph(now, &graph))
             );
             assert!(!replay.has_frame_types() && !replay.has_spill_pointers());
-            let latest = for_graph(current(), &graph);
+            let prior = for_graph(before_ssa_provenance(), &graph);
+            let latest = for_graph(before_itanium_names(), &graph);
+            if format == "pe" {
+                assert_eq!(base_profile_id(prior.id), MIPS_O32_PROFILE);
+            } else {
+                assert_eq!(base_profile_id(prior.id), SYSTEM_FLOAT_VALUES_PROFILE);
+            }
+            let status = for_graph(before_individual_frame_declarations(), &graph);
+            assert_status_layer(prior, status);
+            let frames = for_graph(before_wrapper_struct_pointers(), &graph);
+            let wrapped = for_graph(before_caller_structs(), &graph);
+            let counted = for_graph(before_loop_counter_names(), &graph);
+            let evidenced = for_graph(before_pointer_evidence(), &graph);
+            let extended = for_graph(before_arm32_caller_widths(), &graph);
+            let forwarded = for_graph(before_forwarded_pointers(), &graph);
+            if architecture == "x86_64" && format == "elf" {
+                assert_frame_declaration_layer(status, frames);
+                assert_wrapper_layer(frames, wrapped);
+                assert_caller_struct_layer(wrapped, counted);
+                assert_loop_counter_layer(counted, evidenced);
+                assert_pointer_evidence_layer(evidenced, extended);
+            } else {
+                assert_eq!(frames, status);
+                assert_eq!(wrapped, frames);
+                assert_eq!(counted, frames);
+                assert_eq!(evidenced, frames);
+                assert_eq!(extended, frames);
+            }
+            assert_caller_width_layer(
+                extended,
+                forwarded,
+                is_arm32_graph(&graph) && graph.format == "elf",
+            );
+            assert_forwarded_pointer_layer(
+                forwarded,
+                latest,
+                architecture == "x86_64" && format == "elf",
+            );
             assert_eq!(latest.has_x64_call_evidence(), architecture == "x86_64");
             assert_eq!(latest.has_frame_types(), architecture == "x86_64");
             assert_eq!(latest.has_spill_pointers(), architecture == "x86_64");
             assert_eq!(latest.infers_frame_cursors(), architecture == "x86_64");
             assert_eq!(latest.has_prototype_widths(), architecture == "x86_64");
-            assert_eq!(latest.has_call_pointers(), architecture == "x86_64");
-            assert_eq!(latest.has_call_widths(), architecture == "x86_64");
+            // Bits 123 and 124 on x86-64, bit 116 on a linked ARM32 image.
+            // Bit 117 on an AArch64 one, or in a Mach-O image.
+            let arm32_calls = is_arm32_graph(&graph) && graph.format == "elf";
+            let aarch64_calls = crate::aarch64::is_aarch64(architecture)
+                && matches!(graph.format.as_str(), "elf" | "macho");
+            let arm_calls = arm32_calls || aarch64_calls;
+            assert_eq!(latest.has_arm_call_arguments(), arm_calls);
+            let calls = architecture == "x86_64" || arm_calls;
+            assert_eq!(latest.has_call_pointers(), calls);
+            assert_eq!(latest.has_call_widths(), calls);
             assert_eq!(latest.has_frame_local_names(), architecture == "x86_64");
             assert_eq!(latest.has_frame_effect_operands(), architecture == "x86_64");
             assert_eq!(latest.has_spill_widths(), architecture == "x86_64");
+            assert_eq!(
+                latest.has_string_slots(),
+                architecture == "x86_64" && graph.format == "elf"
+            );
             // The slot layers, bits 111 and 112: the architectures whose
             // frames and conventions the library types read.
             let arm = is_arm_architecture(architecture);
@@ -7643,7 +10014,16 @@ mod tests {
                     (previous, previous)
                 };
                 assert_eq!(for_graph(before_slot_types(), &graph), runs);
-                assert_eq!(latest, with_byte_access(with_slot_types(stacked)));
+                let slotted = with_byte_access(with_slot_types(stacked));
+                assert_eq!(for_graph(before_arm32_call_arguments(), &graph), slotted);
+                let called = if arm32_calls {
+                    with_arm32_call_arguments(slotted)
+                } else if aarch64_calls {
+                    with_aarch64_call_arguments(slotted)
+                } else {
+                    slotted
+                };
+                assert_eq!(prior, called);
             }
             assert_eq!(latest.has_byte_runs(), byte_runs);
             let argument_slots =
@@ -7821,6 +10201,26 @@ mod tests {
             BYTE_ACCESS_PROFILE_OFFSET,
             ARGUMENT_SLOTS_PROFILE_OFFSET,
             NAMED_OBJECTS_PROFILE_OFFSET,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+            SCALAR_FLOATS_PROFILE_OFFSET,
+            PE_ZEROED_ARGUMENTS_PROFILE_OFFSET,
+            STRING_SLOTS_PROFILE_OFFSET,
+            PLT_ARGUMENTS_PROFILE_OFFSET,
+            ELF_I386_STACK_WORDS_PROFILE_OFFSET,
+            SSA_PROVENANCE_PROFILE_OFFSET,
+            INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET,
+            AARCH64_LDG_PROFILE_OFFSET,
+            WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            CALLER_STRUCTS_PROFILE_OFFSET,
+            LOOP_COUNTER_NAMES_PROFILE_OFFSET,
+            POINTER_EVIDENCE_PROFILE_OFFSET,
+            ARM32_CALLER_WIDTHS_PROFILE_OFFSET,
+            FORWARDED_POINTERS_PROFILE_OFFSET,
+            ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            ITANIUM_NAMES_PROFILE_OFFSET,
+            EXPLICIT_RETURNS_PROFILE_OFFSET,
+            OUTPUTS_025_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -7873,7 +10273,14 @@ mod tests {
             | SIMD_CONVERSIONS_PROFILE_OFFSET
             | STACK_STORE_COVERAGE_PROFILE_OFFSET
             | X64_CALL_EVIDENCE_PROFILE_OFFSET;
-        let high = LAZY_OFFSETS & !special & !0xffff_ffff & !newest & !RENDERING_OFFSETS;
+        // Bit 60 is numbered among the high layers and stands over every
+        // layer: it takes the masks at the end only.
+        let high = LAZY_OFFSETS
+            & !special
+            & !0xffff_ffff
+            & !newest
+            & !RENDERING_OFFSETS
+            & !OUTPUTS_025_PROFILE_OFFSET;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
             let mut subset = mask;
@@ -7940,6 +10347,27 @@ mod tests {
             LAZY_OFFSETS & !X64_REACH_OFFSETS,
             LAZY_OFFSETS & !X64_REACH_OFFSETS & !UNWIND_OWNERS_PROFILE_OFFSET,
         ]);
+        // The ARM32 argument bit alone, over the other bits of an ARM32
+        // graph, and left out of everything.
+        combinations.extend([
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+                | EXPRESSION_OFFSETS
+                | ARM_OPERAND_OFFSETS
+                | TAIL_JUMP_OFFSETS
+                | BYTE_RUNS_PROFILE_OFFSET
+                | ARGUMENT_SLOTS_PROFILE_OFFSET
+                | POINTER_SLOT_OFFSETS,
+            LAZY_OFFSETS & !ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            // And the AArch64 one.
+            AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+            AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET
+                | EXPRESSION_OFFSETS
+                | ARM_OPERAND_OFFSETS
+                | TAIL_JUMP_OFFSETS
+                | POINTER_SLOT_OFFSETS,
+            LAZY_OFFSETS & !AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+        ]);
         // Retain the fully composed replay profile in every row too.
         combinations.push(LAZY_OFFSETS & !CALL_POINTERS_PROFILE_OFFSET);
         combinations.push(LAZY_OFFSETS & !CALL_WIDTHS_PROFILE_OFFSET);
@@ -7952,7 +10380,35 @@ mod tests {
             & !X64_ARGUMENT_OFFSETS
             & !BYTE_RUNS_PROFILE_OFFSET
             & !X64_LOCAL_TYPE_OFFSETS
-            & !SLOT_TYPE_OFFSETS;
+            & !SLOT_TYPE_OFFSETS
+            & !STRING_SLOTS_PROFILE_OFFSET
+            & !ARM_CALL_ARGUMENT_OFFSETS
+            & !SCALAR_FLOATS_PROFILE_OFFSET
+            & !PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
+            & !PLT_ARGUMENTS_PROFILE_OFFSET
+            & !ELF_I386_STACK_WORDS_PROFILE_OFFSET
+            & !SSA_PROVENANCE_PROFILE_OFFSET;
+        combinations.extend([
+            PE_ZEROED_ARGUMENTS_PROFILE_OFFSET,
+            PE_ZEROED_ARGUMENTS_PROFILE_OFFSET | X64_ARGUMENT_OFFSETS,
+            LAZY_OFFSETS & !PE_ZEROED_ARGUMENTS_PROFILE_OFFSET,
+            SCALAR_FLOATS_PROFILE_OFFSET,
+            SCALAR_FLOATS_PROFILE_OFFSET | X64_ARGUMENT_OFFSETS,
+            LAZY_OFFSETS & !SCALAR_FLOATS_PROFILE_OFFSET,
+            STRING_SLOTS_PROFILE_OFFSET,
+            STRING_SLOTS_PROFILE_OFFSET | X64_ARGUMENT_OFFSETS,
+            LAZY_OFFSETS & !STRING_SLOTS_PROFILE_OFFSET,
+            PLT_ARGUMENTS_PROFILE_OFFSET,
+            PLT_ARGUMENTS_PROFILE_OFFSET | X64_ARGUMENT_OFFSETS,
+            LAZY_OFFSETS & !PLT_ARGUMENTS_PROFILE_OFFSET,
+            ELF_I386_STACK_WORDS_PROFILE_OFFSET,
+            ELF_I386_STACK_WORDS_PROFILE_OFFSET | POINTER_SLOT_OFFSETS,
+            LAZY_OFFSETS & !ELF_I386_STACK_WORDS_PROFILE_OFFSET,
+            SSA_PROVENANCE_PROFILE_OFFSET,
+            SSA_PROVENANCE_PROFILE_OFFSET | ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            SSA_PROVENANCE_PROFILE_OFFSET | AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+            SSA_PROVENANCE_PROFILE_OFFSET | X64_ARGUMENT_OFFSETS,
+        ]);
         let slots = ARGUMENT_SLOTS_PROFILE_OFFSET;
         let objects = NAMED_OBJECTS_PROFILE_OFFSET;
         // The named-objects bit alone, over the bits of a PE i386 graph and
@@ -8051,6 +10507,110 @@ mod tests {
             }
         }
         combinations.push(LAZY_OFFSETS);
+        // Preserve all earlier rendering masks, with and without SSA
+        // provenance. Cover bits 93 to 95 and 106 to 108 separately so this adds
+        // only a few masks.
+        for index in rendering_start..combinations.len() {
+            combinations[index] &= !(INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+                | CALLER_STRUCTS_PROFILE_OFFSET
+                | LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                | POINTER_EVIDENCE_PROFILE_OFFSET
+                | ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+                | FORWARDED_POINTERS_PROFILE_OFFSET
+                | ARM32_APCS_FRAMES_PROFILE_OFFSET
+                | ITANIUM_NAMES_PROFILE_OFFSET
+                | EXPLICIT_RETURNS_PROFILE_OFFSET);
+            let layers = combinations[index];
+            if layers & SSA_PROVENANCE_PROFILE_OFFSET != 0 {
+                combinations.push(layers & !SSA_PROVENANCE_PROFILE_OFFSET);
+            }
+        }
+        combinations.extend([
+            INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET,
+            INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | FRAME_LOCAL_NAMES_PROFILE_OFFSET
+                | INFERRED_TYPES_PROFILE_OFFSET,
+            WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            CALLER_STRUCTS_PROFILE_OFFSET,
+            CALLER_STRUCTS_PROFILE_OFFSET
+                | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | CALL_POINTERS_PROFILE_OFFSET
+                | FRAME_LOCAL_NAMES_PROFILE_OFFSET
+                | INFERRED_TYPES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !CALLER_STRUCTS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !CALLER_STRUCTS_PROFILE_OFFSET & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            LOOP_COUNTER_NAMES_PROFILE_OFFSET,
+            LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | FRAME_LOCAL_NAMES_PROFILE_OFFSET
+                | INFERRED_TYPES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !LOOP_COUNTER_NAMES_PROFILE_OFFSET,
+            POINTER_EVIDENCE_PROFILE_OFFSET,
+            POINTER_EVIDENCE_PROFILE_OFFSET
+                | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | FRAME_LOCAL_NAMES_PROFILE_OFFSET
+                | INFERRED_TYPES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !POINTER_EVIDENCE_PROFILE_OFFSET,
+            ARM32_CALLER_WIDTHS_PROFILE_OFFSET,
+            ARM32_CALLER_WIDTHS_PROFILE_OFFSET | ARM32_CALL_ARGUMENTS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET,
+            LAZY_OFFSETS
+                & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+                & !POINTER_EVIDENCE_PROFILE_OFFSET
+                & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                & !CALLER_STRUCTS_PROFILE_OFFSET
+                & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            FORWARDED_POINTERS_PROFILE_OFFSET,
+            FORWARDED_POINTERS_PROFILE_OFFSET
+                | CALLER_STRUCTS_PROFILE_OFFSET
+                | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+                | CALL_POINTERS_PROFILE_OFFSET
+                | FRAME_LOCAL_NAMES_PROFILE_OFFSET
+                | INFERRED_TYPES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !FORWARDED_POINTERS_PROFILE_OFFSET,
+            ITANIUM_NAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !ITANIUM_NAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !ITANIUM_NAMES_PROFILE_OFFSET & !FORWARDED_POINTERS_PROFILE_OFFSET,
+            LAZY_OFFSETS
+                & !FORWARDED_POINTERS_PROFILE_OFFSET
+                & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+                & !POINTER_EVIDENCE_PROFILE_OFFSET
+                & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                & !CALLER_STRUCTS_PROFILE_OFFSET
+                & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !ARM32_APCS_FRAMES_PROFILE_OFFSET & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            LAZY_OFFSETS
+                & !EXPLICIT_RETURNS_PROFILE_OFFSET
+                & !ARM32_APCS_FRAMES_PROFILE_OFFSET
+                & !FORWARDED_POINTERS_PROFILE_OFFSET
+                & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+                & !POINTER_EVIDENCE_PROFILE_OFFSET
+                & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
+                & !CALLER_STRUCTS_PROFILE_OFFSET
+                & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET,
+            EXPLICIT_RETURNS_PROFILE_OFFSET,
+            EXPLICIT_RETURNS_PROFILE_OFFSET | SSA_PROVENANCE_PROFILE_OFFSET,
+            LAZY_OFFSETS & !EXPLICIT_RETURNS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS,
+        ]);
+        // Keep every pre-LDG combination, including the exact old all-bits row.
+        for i in rendering_start..combinations.len() {
+            combinations[i] &= !(AARCH64_LDG_PROFILE_OFFSET | OUTPUTS_025_PROFILE_OFFSET);
+        }
+        combinations.extend([
+            OUTPUTS_025_PROFILE_OFFSET,
+            OUTPUTS_025_PROFILE_OFFSET | ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET,
+            LAZY_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET,
+            AARCH64_LDG_PROFILE_OFFSET,
+            ARM64E_X1_PROFILE_OFFSET | AARCH64_LDG_PROFILE_OFFSET,
+            LAZY_OFFSETS,
+        ]);
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
         combinations.dedup();
@@ -8399,13 +10959,15 @@ mod tests {
                     lazy & PROTOTYPE_WIDTHS_PROFILE_OFFSET != 0
                 );
                 assert_eq!(twin.has_byte_runs(), lazy & BYTE_RUNS_PROFILE_OFFSET != 0);
+                let arm_calls = lazy & ARM_CALL_ARGUMENT_OFFSETS != 0;
+                assert_eq!(twin.has_arm_call_arguments(), arm_calls);
                 assert_eq!(
                     twin.has_call_pointers(),
-                    lazy & POINTER_USES_PROFILE_OFFSET != 0
+                    lazy & POINTER_USES_PROFILE_OFFSET != 0 || arm_calls
                 );
                 assert_eq!(
                     twin.has_call_widths(),
-                    lazy & CALL_WIDTHS_PROFILE_OFFSET != 0
+                    lazy & CALL_WIDTHS_PROFILE_OFFSET != 0 || arm_calls
                 );
                 assert_eq!(
                     twin.has_frame_local_names(),
@@ -8427,6 +10989,74 @@ mod tests {
                 assert_eq!(
                     twin.has_argument_slots(),
                     lazy & ARGUMENT_SLOTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_pe_zeroed_arguments(),
+                    lazy & PE_ZEROED_ARGUMENTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_string_slots(),
+                    lazy & STRING_SLOTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_plt_arguments(),
+                    lazy & PLT_ARGUMENTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_elf_i386_stack_words(),
+                    lazy & ELF_I386_STACK_WORDS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_ssa_provenance(),
+                    lazy & SSA_PROVENANCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_individual_frame_declarations(),
+                    lazy & INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_aarch64_ldg(),
+                    lazy & AARCH64_LDG_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_wrapper_struct_pointers(),
+                    lazy & WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_caller_structs(),
+                    lazy & CALLER_STRUCTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_loop_counter_names(),
+                    lazy & LOOP_COUNTER_NAMES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_pointer_evidence(),
+                    lazy & POINTER_EVIDENCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm32_caller_widths(),
+                    lazy & ARM32_CALLER_WIDTHS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_forwarded_pointers(),
+                    lazy & FORWARDED_POINTERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm32_apcs_frames(),
+                    lazy & ARM32_APCS_FRAMES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_itanium_names(),
+                    lazy & ITANIUM_NAMES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_explicit_returns(),
+                    lazy & EXPLICIT_RETURNS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_scalar_floats(),
+                    lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0
                 );
                 assert_eq!(
                     twin.has_named_objects(),
@@ -8459,6 +11089,30 @@ mod tests {
         } else {
             let rows: Vec<_> = lazy_twin_rows().collect();
             assert!(!rows.is_empty());
+            let declarations = LAZY_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[declarations]), rows.len());
+            let returned = declarations & !EXPLICIT_RETURNS_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[returned]), rows.len());
+            let named = returned & !ITANIUM_NAMES_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[named]), rows.len());
+            let framed = named & !ARM32_APCS_FRAMES_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[framed]), rows.len());
+            let forwarded = framed & !FORWARDED_POINTERS_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[forwarded]), rows.len());
+            let extended = forwarded & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[extended]), rows.len());
+            let evidenced = extended & !POINTER_EVIDENCE_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[evidenced]), rows.len());
+            let counted = evidenced & !LOOP_COUNTER_NAMES_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[counted]), rows.len());
+            let wrapped = counted & !CALLER_STRUCTS_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[wrapped]), rows.len());
+            let frames = wrapped & !WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET;
+            let status = frames & !INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET;
+            let prior = status & !SSA_PROVENANCE_PROFILE_OFFSET;
+            assert_eq!(check_lazy_twin_rows(&rows, &[prior]), rows.len());
+            assert_eq!(check_lazy_twin_rows(&rows, &[status]), rows.len());
+            assert_eq!(check_lazy_twin_rows(&rows, &[frames]), rows.len());
             assert_eq!(check_lazy_twin_rows(&rows, &[LAZY_OFFSETS]), rows.len());
         }
     }
@@ -8506,7 +11160,7 @@ mod tests {
                 scope.spawn(check);
             }
         });
-        // Fixed order in current(): source expressions over entry spill
+        // Fixed order in before_itanium_names(): source expressions over entry spill
         // types over called starts over explicit operands over loads read
         // once over XOR-and-carry addition over unoptimized
         // switches over source returns over source structure over valid C over pair results over mixed
@@ -9097,10 +11751,84 @@ mod tests {
         let stack_slots = before_named_objects();
         assert_eq!(stack_slots.id, called.id | ARGUMENT_SLOTS_PROFILE_OFFSET);
         assert_eq!(profile(stack_slots.id), Some(stack_slots));
-        assert_eq!(current().id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        let objects = before_arm32_call_arguments();
+        assert_eq!(objects.id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        assert_eq!(profile(objects.id), Some(objects));
+        let arm32 = before_aarch64_call_arguments();
+        assert_eq!(arm32.id, objects.id | ARM32_CALL_ARGUMENTS_PROFILE_OFFSET);
+        assert_eq!(profile(arm32.id), Some(arm32));
+        let aarch64 = before_scalar_floats();
+        assert_eq!(aarch64.id, arm32.id | AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET);
+        assert_eq!(profile(aarch64.id), Some(aarch64));
+        let scalar = before_pe_zeroed_arguments();
+        assert_eq!(scalar.id, aarch64.id | SCALAR_FLOATS_PROFILE_OFFSET);
+        assert_eq!(profile(scalar.id), Some(scalar));
+        let pe = before_string_slots();
+        assert_eq!(pe.id, scalar.id | PE_ZEROED_ARGUMENTS_PROFILE_OFFSET);
+        assert_eq!(profile(pe.id), Some(pe));
+        let strings = before_plt_arguments();
+        assert_eq!(strings.id, pe.id | STRING_SLOTS_PROFILE_OFFSET);
+        assert_eq!(profile(strings.id), Some(strings));
+        let plt = before_elf_i386_stack_words();
+        assert_eq!(plt.id, strings.id | PLT_ARGUMENTS_PROFILE_OFFSET);
+        assert_eq!(profile(plt.id), Some(plt));
+        let words = before_ssa_provenance();
+        assert_eq!(words.id, plt.id | ELF_I386_STACK_WORDS_PROFILE_OFFSET);
+        assert_eq!(profile(words.id), Some(words));
+        let status = before_individual_frame_declarations();
+        assert_eq!(status.id, words.id | SSA_PROVENANCE_PROFILE_OFFSET);
+        assert_eq!(profile(status.id), Some(status));
+        let frames = before_wrapper_struct_pointers();
+        assert_eq!(
+            frames.id,
+            status.id | INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET
+        );
+        assert_eq!(profile(frames.id), Some(frames));
+        let wrapped = before_caller_structs();
+        assert_eq!(
+            wrapped.id,
+            frames.id | WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET
+        );
+        assert_eq!(profile(wrapped.id), Some(wrapped));
+        let counted = before_loop_counter_names();
+        assert_eq!(counted.id, wrapped.id | CALLER_STRUCTS_PROFILE_OFFSET);
+        assert_eq!(profile(counted.id), Some(counted));
+        let evidenced = before_pointer_evidence();
+        assert_eq!(evidenced.id, counted.id | LOOP_COUNTER_NAMES_PROFILE_OFFSET);
+        assert_eq!(profile(evidenced.id), Some(evidenced));
+        let extended = before_arm32_caller_widths();
+        assert_eq!(extended.id, evidenced.id | POINTER_EVIDENCE_PROFILE_OFFSET);
+        assert_eq!(profile(extended.id), Some(extended));
+        let forwarded = before_forwarded_pointers();
+        assert_eq!(
+            forwarded.id,
+            extended.id | ARM32_CALLER_WIDTHS_PROFILE_OFFSET
+        );
+        assert_eq!(profile(forwarded.id), Some(forwarded));
+        let framed = before_arm32_apcs_frames();
+        assert_eq!(framed.id, forwarded.id | FORWARDED_POINTERS_PROFILE_OFFSET);
+        assert_eq!(profile(framed.id), Some(framed));
+        assert_eq!(
+            before_itanium_names().id,
+            framed.id | ARM32_APCS_FRAMES_PROFILE_OFFSET
+        );
+        assert_eq!(
+            profile(before_itanium_names().id),
+            Some(before_itanium_names())
+        );
+        let returned = before_explicit_returns();
+        assert_eq!(
+            returned.id,
+            before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
+        );
+        assert_eq!(profile(returned.id), Some(returned));
+        let outputs = before_outputs_025();
+        assert_eq!(outputs.id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
+        assert_eq!(profile(outputs.id), Some(outputs));
+        assert_eq!(current().id, outputs.id | OUTPUTS_025_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
-            current().passes,
+            words.passes,
             pointers_layer
                 .passes
                 .union(PassSet::UNWIND_OWNERS)
@@ -9116,6 +11844,13 @@ mod tests {
                 .union(PassSet::BYTE_ACCESS)
                 .union(PassSet::ARGUMENT_SLOTS)
                 .union(PassSet::NAMED_OBJECTS)
+                .union(PassSet::ARM32_CALL_ARGUMENTS)
+                .union(PassSet::AARCH64_CALL_ARGUMENTS)
+                .union(PassSet::SCALAR_FLOATS)
+                .union(PassSet::PE_ZEROED_ARGUMENTS)
+                .union(PassSet::STRING_SLOTS)
+                .union(PassSet::PLT_ARGUMENTS)
+                .union(PassSet::ELF_I386_STACK_WORDS)
         );
         assert_eq!(
             shared.passes,
@@ -9152,8 +11887,10 @@ mod tests {
             coverage.passes,
             simd.passes.union(PassSet::STACK_STORE_COVERAGE)
         );
-        assert!(current().has_stack_store_coverage());
-        assert!(!coverage.has_x64_call_evidence() && current().has_x64_call_evidence());
+        assert!(before_itanium_names().has_stack_store_coverage());
+        assert!(
+            !coverage.has_x64_call_evidence() && before_itanium_names().has_x64_call_evidence()
+        );
         assert_eq!(
             evidence.passes,
             coverage.passes.union(PassSet::X64_CALL_EVIDENCE)
@@ -9254,33 +11991,131 @@ mod tests {
         );
         assert_eq!(stack_slots, with_argument_slots(called));
         assert_eq!(
-            current().passes,
+            objects.passes,
             stack_slots.passes.union(PassSet::NAMED_OBJECTS)
         );
-        assert_eq!(current(), with_named_objects(stack_slots));
+        assert_eq!(objects, with_named_objects(stack_slots));
+        assert_eq!(
+            arm32.passes,
+            objects.passes.union(PassSet::ARM32_CALL_ARGUMENTS)
+        );
+        assert_eq!(arm32, with_arm32_call_arguments(objects));
+        assert_eq!(
+            aarch64.passes,
+            arm32.passes.union(PassSet::AARCH64_CALL_ARGUMENTS)
+        );
+        assert_eq!(aarch64, with_aarch64_call_arguments(arm32));
+        assert_eq!(scalar.passes, aarch64.passes.union(PassSet::SCALAR_FLOATS));
+        assert_eq!(scalar, with_scalar_floats(aarch64));
+        assert_eq!(pe.passes, scalar.passes.union(PassSet::PE_ZEROED_ARGUMENTS));
+        assert_eq!(pe, with_pe_zeroed_arguments(scalar));
+        assert_eq!(strings.passes, pe.passes.union(PassSet::STRING_SLOTS));
+        assert_eq!(strings, with_string_slots(pe));
+        assert_eq!(plt.passes, strings.passes.union(PassSet::PLT_ARGUMENTS));
+        assert_eq!(plt, with_plt_arguments(strings));
+        assert_eq!(
+            words.passes,
+            plt.passes.union(PassSet::ELF_I386_STACK_WORDS)
+        );
+        assert_eq!(words, with_elf_i386_stack_words(plt));
+        assert_status_layer(words, status);
+        assert_eq!(status.passes, words.passes.union(PassSet::SSA_PROVENANCE));
+        assert_frame_declaration_layer(status, frames);
+        assert_eq!(
+            frames.passes,
+            status.passes.union(PassSet::INDIVIDUAL_FRAME_DECLARATIONS)
+        );
+        assert_wrapper_layer(frames, wrapped);
+        assert_eq!(
+            wrapped.passes,
+            frames.passes.union(PassSet::WRAPPER_STRUCT_POINTERS)
+        );
+        assert_caller_struct_layer(wrapped, counted);
+        assert_eq!(
+            counted.passes,
+            wrapped.passes.union(PassSet::CALLER_STRUCTS)
+        );
+        assert_loop_counter_layer(counted, evidenced);
+        assert_eq!(
+            evidenced.passes,
+            counted.passes.union(PassSet::LOOP_COUNTER_NAMES)
+        );
+        assert_pointer_evidence_layer(evidenced, extended);
+        assert_eq!(
+            extended.passes,
+            evidenced.passes.union(PassSet::POINTER_EVIDENCE)
+        );
+        let forwarded = before_forwarded_pointers();
+        assert_caller_width_layer(extended, forwarded, true);
+        assert_eq!(
+            forwarded.passes,
+            extended.passes.union(PassSet::ARM32_CALLER_WIDTHS)
+        );
+        let framed = before_arm32_apcs_frames();
+        assert_forwarded_pointer_layer(forwarded, framed, true);
+        assert_eq!(
+            framed.passes,
+            forwarded.passes.union(PassSet::FORWARDED_POINTERS)
+        );
+        assert_apcs_frame_layer(framed, before_itanium_names(), true);
+        assert_eq!(
+            before_itanium_names().passes,
+            framed.passes.union(PassSet::ARM32_APCS_FRAMES)
+        );
+        let returned = before_explicit_returns();
+        assert_eq!(
+            returned.id,
+            before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
+        );
+        assert_eq!(
+            returned.passes,
+            before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
+        );
+        let outputs = before_outputs_025();
+        assert_explicit_return_layer(returned, outputs, true);
+        assert_eq!(
+            outputs.passes,
+            returned.passes.union(PassSet::EXPLICIT_RETURNS)
+        );
+        assert_outputs_025_layer(outputs, current());
+        assert_eq!(current().passes, outputs.passes.union(OUTPUTS_025_PASSES));
+        let only = with_string_slots(before_code_addresses());
+        assert!(
+            only.has_string_slots()
+                && !only.has_frame_effect_operands()
+                && !only.has_prototype_widths()
+        );
+        assert_eq!(only.id ^ before_code_addresses().id, 1 << 113);
+        assert!(!with_frame_effect_operands(before_code_addresses()).has_string_slots());
+        assert!(!with_prototype_widths(before_code_addresses()).has_string_slots());
         let narrow = before_call_widths();
         assert_eq!(current().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
         assert_eq!(current().passes, narrow.passes.union(PassSet::CALL_WIDTHS));
         assert!(!linux.has_simd_conversions());
-        assert!(current().has_simd_conversions());
-        assert!(current().has_arm_subtract_zero_selects());
+        assert!(before_itanium_names().has_simd_conversions());
+        assert!(before_itanium_names().has_arm_subtract_zero_selects());
         assert!(!clamps.has_arm_subtract_zero_selects());
-        assert!(current().has_arm_shared_void_exit() && !tail.has_arm_shared_void_exit());
-        assert!(current().has_source_conditions());
-        assert!(current().has_floats_and_saves());
-        assert!(current().has_current_signature_reads());
-        assert!(current().has_call_boundaries());
-        assert!(current().has_unwind_parts());
-        assert!(current().has_source_expressions());
-        assert!(current().has_entry_spill_types());
-        assert!(current().has_called_starts());
-        assert!(current().has_explicit_operands());
-        assert!(current().has_loads_read_once());
-        assert!(current().has_mba_carry_add());
-        assert!(current().has_unoptimized_switches());
-        assert!(current().has_source_returns() && current().has_source_structure());
-        assert!(current().has_valid_c());
-        assert!(current().has_pair_results() && current().has_mba_add());
+        assert!(
+            before_itanium_names().has_arm_shared_void_exit() && !tail.has_arm_shared_void_exit()
+        );
+        assert!(before_itanium_names().has_source_conditions());
+        assert!(before_itanium_names().has_floats_and_saves());
+        assert!(before_itanium_names().has_current_signature_reads());
+        assert!(before_itanium_names().has_call_boundaries());
+        assert!(before_itanium_names().has_unwind_parts());
+        assert!(before_itanium_names().has_source_expressions());
+        assert!(before_itanium_names().has_entry_spill_types());
+        assert!(before_itanium_names().has_called_starts());
+        assert!(before_itanium_names().has_explicit_operands());
+        assert!(before_itanium_names().has_loads_read_once());
+        assert!(before_itanium_names().has_mba_carry_add());
+        assert!(before_itanium_names().has_unoptimized_switches());
+        assert!(
+            before_itanium_names().has_source_returns()
+                && before_itanium_names().has_source_structure()
+        );
+        assert!(before_itanium_names().has_valid_c());
+        assert!(before_itanium_names().has_pair_results() && before_itanium_names().has_mba_add());
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -9403,7 +12238,7 @@ mod tests {
             before_arm_shared_void_exit()
         );
         assert_eq!(
-            without_x64_call_evidence(without_rendering(current())),
+            without_x64_call_evidence(without_rendering(before_itanium_names())),
             before_x64_call_evidence()
         );
         assert_eq!(
@@ -9467,6 +12302,173 @@ mod tests {
         );
     }
 
+    fn elf_i386_leaf(start: u64, code: &[u8]) -> crate::analysis::FunctionGraph {
+        use crate::x86_32_abi::tests::{block, graph};
+
+        let mut block = block(start, code, &[]);
+        // The PE test helper only records explicit branch destinations.
+        for record in &mut block.instructions {
+            if record.flow == "next" {
+                record
+                    .successors
+                    .push(record.address + u64::from(record.size));
+            }
+        }
+        let mut body = graph(vec![block]);
+        body.format = "elf".to_owned();
+        body
+    }
+
+    #[test]
+    fn elf_i386_stack_words_bound_the_scan_to_the_origin_limit() {
+        use super::super::origin::MAX_ORIGIN_MEMBERS;
+
+        // A word read and a plain return count toward the same limit.
+        let mut code = vec![0x90; MAX_ORIGIN_MEMBERS - 2];
+        code.extend([0x8b, 0x44, 0x24, 4, 0xc3]);
+        let at_limit = elf_i386_leaf(0x401000, &code);
+        assert!(for_graph(before_itanium_names(), &at_limit).has_elf_i386_stack_words());
+        code.insert(0, 0x90);
+        let over = elf_i386_leaf(0x401000, &code);
+        assert_eq!(over.instruction_count, MAX_ORIGIN_MEMBERS + 1);
+        let old = for_graph(before_elf_i386_stack_words(), &over);
+        assert_eq!(for_graph(before_itanium_names(), &over), old);
+        assert_eq!(
+            for_graph_with_callees(
+                before_itanium_names(),
+                &over,
+                &super::super::calls::NoCallees
+            ),
+            old
+        );
+    }
+
+    #[test]
+    fn elf_i386_stack_words_require_a_word_source() {
+        let check = |bytes: &[u8], selected| {
+            let body = elf_i386_leaf(0x401000, bytes);
+            assert_eq!(
+                for_graph(before_itanium_names(), &body).has_elf_i386_stack_words(),
+                selected
+            );
+            assert_eq!(elf_i386_stack_candidate(&body), selected);
+        };
+        // Register destination with a word source, including an ALU read
+        // after loading the second word, and a three-operand multiply.
+        check(&[0x8b, 0x44, 0x24, 4, 0xc3], true);
+        check(&[0x8b, 0x44, 0x24, 8, 0x03, 0x44, 0x24, 4, 0xc3], true);
+        check(&[0x6b, 0x44, 0x24, 4, 7, 0xc3], true);
+        check(&[0x0f, 0x1f, 0x44, 0x24, 4, 0xc3], false); // nop
+        check(&[0x89, 0x44, 0x24, 4, 0xc3], false); // store eax
+        check(&[0x8d, 0x44, 0x24, 4, 0xc3], false); // lea
+        check(&[0x01, 0x44, 0x24, 4, 0xc3], false); // add to memory
+        check(&[0x8b, 0x64, 0x24, 4, 0xc3], false); // write esp
+        check(&[0x8b, 0x44, 0x24, 4, 0x89, 0x44, 0x24, 4, 0xc3], false);
+
+        // The comparison can read either operand from the stack. A later
+        // proof must establish the use of its result.
+        check(&[0x3b, 0x44, 0x24, 4, 0xc3], true); // cmp eax,[esp+4]
+        check(&[0x39, 0x44, 0x24, 4, 0xc3], true); // cmp [esp+4],eax
+        check(&[0x81, 0x7c, 0x24, 4, 7, 0, 0, 0, 0xc3], true);
+        check(&[0x83, 0x7c, 0x24, 4, 7, 0xc3], true);
+        check(&[0x38, 0x44, 0x24, 4, 0xc3], false); // cmp byte
+        check(&[0x66, 0x3b, 0x44, 0x24, 4, 0xc3], false); // cmp word
+        check(&[0x39, 0x44, 0x04, 4, 0xc3], false); // indexed
+        check(&[0x39, 0x64, 0x24, 4, 0xc3], false); // cmp [esp+4],esp
+        check(&[0x85, 0x44, 0x24, 4, 0xc3], false); // test
+        check(&[0x0f, 0x45, 0x44, 0x24, 4, 0xc3], false); // cmovne
+    }
+
+    #[test]
+    fn elf_i386_stack_words_require_a_verified_straight_line_candidate() {
+        use crate::analysis::{AnalysisStatus, BoundaryConfidence, FunctionGraph, GoCallEvidence};
+
+        let leaf = elf_i386_leaf;
+        let check = |body: &FunctionGraph, candidate: bool| {
+            assert_eq!(elf_i386_stack_candidate(body), candidate);
+            let callees = super::super::calls::NoCallees;
+            for old in [before_elf_i386_stack_words(), before_code_addresses()] {
+                let request = with_elf_i386_stack_words(old);
+                let earlier = for_graph(old, body);
+                assert!(!earlier.has_elf_i386_stack_words());
+                let chosen = for_graph(request, body);
+                let expected = earlier.id | if candidate { 1 << 104 } else { 0 };
+                assert_eq!(chosen.id, expected, "{body:?}");
+                assert_eq!(chosen.has_elf_i386_stack_words(), candidate);
+                assert_eq!(profile(expected), Some(chosen));
+                assert_eq!(for_graph(chosen, body), chosen);
+                assert_eq!(for_graph_with_callees(request, body, &callees), chosen);
+                assert_eq!(for_graph_with_callees(chosen, body, &callees), chosen);
+            }
+        };
+        let start = 0x401000;
+        let read = [0x8b, 0x44, 0x24, 4, 0xc3];
+        let good = leaf(start, &read);
+        check(&good, true);
+        // disp32 and a redundant SIB scale with no index.
+        check(&leaf(start, &[0x8b, 0x84, 0xe4, 4, 0, 0, 0, 0xc3]), true);
+        check(&leaf(0xffff_fffc, &read), false);
+        for bytes in [
+            &[0xc3][..],
+            &[0x8b, 0x44, 0x24, 8, 0xc3],
+            &[0x8b, 0x44, 0x04, 4, 0xc3],
+            &[0xb8, 0x44, 0x24, 4, 0, 0xc3],
+            &[0x66, 0x8b, 0x44, 0x24, 4, 0xc3],
+            &[0x8b, 0x44, 0x24, 4, 0xc2, 0, 0],
+            &[0x8b, 0x44, 0x24, 4, 0xcb],
+            &[0x8b, 0x44, 0x24, 4, 0xff, 0xd0, 0xc3],
+            &[0x8b, 0x44, 0x24, 4, 0xeb, 0],
+        ] {
+            check(&leaf(start, bytes), false);
+        }
+        for segment in [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65] {
+            check(&leaf(start, &[segment, 0x8b, 0x44, 0x24, 4, 0xc3]), false);
+        }
+        let reject = |change: fn(&mut FunctionGraph)| {
+            let mut body = good.clone();
+            change(&mut body);
+            check(&body, false);
+        };
+        reject(|body| body.format = "pe".to_owned());
+        reject(|body| body.format = "macho".to_owned());
+        reject(|body| body.format = "xbe".to_owned());
+        reject(|body| body.architecture = "x86_64".to_owned());
+        reject(|body| body.architecture = "arm".to_owned());
+        reject(|body| body.status = AnalysisStatus::Partial);
+        reject(|body| body.boundary_confidence = BoundaryConfidence::Inferred);
+        reject(|body| body.call_targets.push(body.entry));
+        reject(|body| body.warnings.push("unresolved".to_owned()));
+        reject(|body| {
+            body.exception_cleanup = super::super::macho_cleanup::tests::fixture().exception_cleanup
+        });
+        reject(|body| body.blocks.push(body.blocks[0].clone()));
+        reject(|body| body.instruction_count += 1);
+        reject(|body| body.entry += 1);
+        reject(|body| body.blocks[0].successors.push(0));
+        reject(|body| body.blocks[0].instructions[0].successors.clear());
+        reject(|body| body.blocks[0].instructions[0].size += 1);
+        reject(|body| body.blocks[0].instructions[1].address += 1);
+        reject(|body| body.blocks[0].instructions[1].successors.push(0));
+        reject(|body| {
+            body.blocks[0].instructions[0].go_call = Some(Box::new(GoCallEvidence {
+                layout: crate::go_pclntab::GoPclnLayout::Go120,
+                caller_entry: body.entry,
+                caller_table_entry_file_offset: 8,
+                callee: None,
+                stack_callee: None,
+                abi: None,
+            }));
+        });
+        // Even an already selected profile must lose the bit on a partial graph.
+        let chosen = for_graph(before_itanium_names(), &good);
+        let mut partial = good.clone();
+        partial.status = AnalysisStatus::Partial;
+        assert_eq!(
+            for_graph(chosen, &partial),
+            for_graph(before_elf_i386_stack_words(), &partial)
+        );
+    }
+
     #[test]
     fn i386_dispatch_selects_row_79_for_pe_i386_graphs_only() {
         let mut graph = crate::x86_32_abi::tests::graph(vec![crate::x86_32_abi::tests::block(
@@ -9479,7 +12481,7 @@ mod tests {
         assert_eq!(row.ir_schema, 49);
         assert_eq!(profile(I386_ABI_PROFILE), Some(row));
         assert_eq!(for_graph(row, &graph), row);
-        let selected = for_graph(current(), &graph);
+        let selected = for_graph(before_itanium_names(), &graph);
         assert_eq!(base_profile_id(selected.id), I386_ABI_PROFILE);
         assert_eq!(profile(selected.id), Some(selected));
         assert_eq!(for_graph(selected, &graph), selected);
@@ -9518,7 +12520,7 @@ mod tests {
         assert!(row.names_pe32_import_thunks());
         assert!(with_readable(with_call_site_evidence(row)).names_pe32_import_thunks());
         // The dispatcher after it (row 85) selects it for such a graph.
-        assert!(!current().names_pe32_import_thunks());
+        assert!(!before_itanium_names().names_pe32_import_thunks());
         for earlier in [
             system_float_values(),
             pe_resource_calls(),
@@ -9529,7 +12531,7 @@ mod tests {
         }
         // call 0x401010; ret
         let mut calls = graph(vec![block(0x401000, &[0xe8, 0x0b, 0, 0, 0, 0xc3], &[])]);
-        let selected = for_graph(current(), &calls);
+        let selected = for_graph(before_itanium_names(), &calls);
         assert_eq!(base_profile_id(selected.id), PE_I386_IMPORT_THUNKS_PROFILE);
         assert_eq!(profile(selected.id), Some(selected));
         assert_eq!(for_graph(selected, &calls), selected);
@@ -9567,7 +12569,7 @@ mod tests {
         assert_eq!(profile(ARM32_INDIRECT_PROFILE), Some(row));
         assert!(row.names_arm32_frame());
         assert!(with_readable(with_call_site_evidence(row)).names_arm32_frame());
-        assert!(current().names_arm32_frame());
+        assert!(before_itanium_names().names_arm32_frame());
         for earlier in [
             pe_i386_import_thunks(),
             system_float_values(),
@@ -9588,12 +12590,12 @@ mod tests {
         let callees = super::super::calls::NoCallees;
         for format in ["elf", "raw_firmware"] {
             graph.format = format.to_owned();
-            let selected = for_graph(current(), &graph);
+            let selected = for_graph(before_itanium_names(), &graph);
             assert_eq!(base_profile_id(selected.id), ARM32_INDIRECT_PROFILE);
             assert_eq!(profile(selected.id), Some(selected));
             assert_eq!(for_graph(selected, &graph), selected);
             assert_eq!(
-                for_graph_with_callees(current(), &graph, &callees),
+                for_graph_with_callees(before_itanium_names(), &graph, &callees),
                 selected
             );
             assert_eq!(for_graph(row, &graph), row);
@@ -9620,7 +12622,7 @@ mod tests {
             for_graph_with_callees(before_byte_runs(), &graph, &callees)
         );
         assert_eq!(
-            for_graph(current(), &graph),
+            for_graph(before_itanium_names(), &graph),
             with_slot_layers(for_graph(before_byte_runs(), &graph))
         );
         graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
@@ -9635,8 +12637,10 @@ mod tests {
         );
         graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
         assert_eq!(for_graph(row, &graph), row);
-        let previous =
-            profile(current().id - ARM32_INDIRECT_PROFILE + PE_I386_IMPORT_THUNKS_PROFILE).unwrap();
+        let previous = profile(
+            before_itanium_names().id - ARM32_INDIRECT_PROFILE + PE_I386_IMPORT_THUNKS_PROFILE,
+        )
+        .unwrap();
         assert_eq!(base_profile_id(previous.id), PE_I386_IMPORT_THUNKS_PROFILE);
         assert!(!previous.names_arm32_frame());
         for architecture in ["aarch64", "x86_64", "i386", "mipsel"] {
@@ -9647,10 +12651,10 @@ mod tests {
                 for_graph(pe_i386_import_thunks(), &graph),
                 "{architecture}"
             );
-            // current() selects for it what the same twin of row 84
+            // before_itanium_names() selects for it what the same twin of row 84
             // selects: the published dispatcher before row 85.
             assert_eq!(
-                for_graph(current(), &graph),
+                for_graph(before_itanium_names(), &graph),
                 for_graph(previous, &graph),
                 "{architecture}"
             );
@@ -9701,7 +12705,7 @@ mod tests {
                 for_graph_with_callees(row, &graph, &callees),
                 for_graph_with_callees(x86_carried_load(), &graph, &callees),
             );
-            let chosen = for_graph(current(), &graph);
+            let chosen = for_graph(before_itanium_names(), &graph);
             assert_eq!(profile(chosen.id), Some(chosen));
             assert_ne!(base_profile_id(chosen.id), AARCH64_PE_GAPS_PROFILE);
         }
@@ -9779,7 +12783,7 @@ mod tests {
         assert_eq!(row.ir_schema, 48);
         assert_eq!(profile(72), Some(row));
         assert_eq!(for_graph(row, &graph), row);
-        let selected = for_graph(current(), &graph);
+        let selected = for_graph(before_itanium_names(), &graph);
         assert_eq!(base_profile_id(selected.id), X86_FLOAT_VALUES_PROFILE);
         assert_eq!(selected.ir_schema, 48);
         assert!(selected.is_readable() && selected.has_call_site_evidence());
@@ -9888,7 +12892,7 @@ mod tests {
             let expected = if selected { row } else { native() };
             assert_eq!(for_graph(row, &graph), expected, "{bytes}");
             assert_eq!(for_graph(aarch64_system_dispatch(), &graph), native());
-            let chosen = for_graph(current(), &graph);
+            let chosen = for_graph(before_itanium_names(), &graph);
             assert_eq!(chosen.reports_unrendered_xmm_results(), selected, "{bytes}");
         }
         assert!(!native().reports_unrendered_xmm_results());
@@ -10016,13 +13020,17 @@ mod tests {
         let instruction = &mut graph.blocks[0].instructions[0];
         instruction.bytes = crate::analysis::RecordBytes::from_hex("238c206e").unwrap(); // register CMEQ
         instruction.flow = "next".into();
-        // The dispatcher `current()` used before IR schema 47; `current()`
+        // The dispatcher `before_itanium_names()` used before IR schema 47; `before_itanium_names()`
         // selects the same profile, or its system twin when schema 47 lifts
         // an instruction the selected profile's schema leaves opaque.
         let selected = |graph: &crate::analysis::FunctionGraph| {
             let earlier = for_graph_with_callees(before_readable(), graph, &ArcImport);
-            let now = without_readable(for_graph_with_callees(current(), graph, &ArcImport));
-            // current() selects row 83 over a plain AArch64 selection (the
+            let now = without_readable(for_graph_with_callees(
+                before_itanium_names(),
+                graph,
+                &ArcImport,
+            ));
+            // before_itanium_names() selects row 83 over a plain AArch64 selection (the
             // native row, the DIT row, the vector compare-add row); its
             // schema 60 includes the earlier lift. Every other selection,
             // such as an ARC or cleanup row, is kept.
@@ -10085,10 +13093,14 @@ mod tests {
         graph.call_targets.clear();
         graph.exception_cleanup = None;
         assert_eq!(archived(&graph), aarch64_dit());
-        // current() selects row 83 over the plain AArch64 DIT row (its
+        // before_itanium_names() selects row 83 over the plain AArch64 DIT row (its
         // schema 60 lifts the DIT read), so the system twin of the earlier
         // selection is not what it keeps.
-        let now = without_readable(for_graph_with_callees(current(), &graph, &ArcImport));
+        let now = without_readable(for_graph_with_callees(
+            before_itanium_names(),
+            &graph,
+            &ArcImport,
+        ));
         assert_eq!(base_profile_id(now.id), SYSTEM_FLOAT_VALUES_PROFILE);
         assert_eq!(now.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
         assert!(now.has_call_site_evidence());

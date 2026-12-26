@@ -362,7 +362,7 @@ impl<'a> PackedWriter<'a> {
 
         let directory = &self.snapshot.directory;
         let destination = artifact_path(directory, index, &artifact_id, semantic_format);
-        match fs::hard_link(&temporary, &destination) {
+        match crate::store::publish_new(&temporary, &destination) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 open_artifact(

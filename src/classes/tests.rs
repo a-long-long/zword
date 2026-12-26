@@ -187,8 +187,8 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         functions,
     };
     SCAN_WORK.with(|work| work.set(0));
-    itanium::symbol_members(&symbols, &mut model);
-    itanium::symbol_members(&symbols, &mut model);
+    itanium::symbol_members(&symbols, &mut model, &itanium::Names::new());
+    itanium::symbol_members(&symbols, &mut model, &itanium::Names::new());
     let work = SCAN_WORK.with(std::cell::Cell::get);
     let base = &model.classes[0];
     assert_eq!(base.constructors.len(), COUNT);
@@ -197,6 +197,123 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
     assert_eq!(base.constructors[0], (0x1000, Source::Symbol));
     assert_eq!(base.methods[1].0, 0x20_0001);
     assert!(work <= 64 * COUNT as u64, "{work} steps linking members");
+}
+
+/// The names of one class model are decoded within one bound on work:
+/// the symbols of an image are the image's, and before the bound each
+/// costly one was decoded in full whatever the others had cost.
+#[test]
+fn the_symbols_of_a_class_model_are_decoded_within_a_bound_on_work() {
+    use crate::classes::demangle::units_done;
+    use crate::symbols::NameWork;
+    let model = || {
+        let mut model = ClassModel {
+            format: "elf".into(),
+            architecture: "x86_64".into(),
+            abi: Abi::Itanium,
+            classes: vec![class("Base", &[])],
+            vtables: Vec::new(),
+            slot_functions: HashMap::new(),
+            by_address: BTreeMap::new(),
+            by_name: HashMap::new(),
+            partial_reasons: Vec::new(),
+            stores_read: false,
+            base_only: 0,
+            unsupported: None,
+        };
+        model.finish();
+        model
+    };
+    // A member function whose template arguments double seven times: a
+    // name of 100 bytes, well formed, and more than a name's allowance to
+    // decode.
+    let costly = |index: u64| {
+        format!(
+            "_ZN4Base6f{index:05}I{}EEvv",
+            demangle::doubling_arguments(2, 7)
+        )
+    };
+    assert_eq!(
+        demangle::itanium_symbol(&format!(
+            "_ZN4Base6f00000I{}EEvv",
+            demangle::doubling_arguments(2, 2)
+        ))
+        .map(|symbol| symbol.text),
+        Some(
+            "void Base::f00000<B<A>, C<B<A>, B<A> >, D<C<B<A>, B<A> >, C<B<A>, B<A> > > >()".into()
+        )
+    );
+    let alone = {
+        let before = units_done();
+        assert!(demangle::itanium_symbol(&costly(0)).is_some());
+        units_done() - before
+    };
+    const COUNT: u64 = 20_000;
+    // More than the model's work covers for that many names.
+    assert!(
+        COUNT * alone.saturating_sub(NameWork::CLASS_NAME) > 2 * NameWork::INDEX,
+        "{alone}"
+    );
+    let mut functions: Vec<(u64, String)> = (0..COUNT)
+        .map(|index| (0x1000 + 16 * index, costly(index)))
+        .collect();
+    functions.push((0x90_0000, "_ZN4Base3runEv".to_owned()));
+    let symbols = Symbols {
+        data: HashMap::new(),
+        imports: HashMap::new(),
+        functions,
+    };
+    let mut bounded = model();
+    let names = itanium::Names::new();
+    let before = units_done();
+    let started = std::time::Instant::now();
+    itanium::symbol_members(&symbols, &mut bounded, &names);
+    let done = units_done() - before;
+    assert!(
+        done <= NameWork::INDEX + COUNT * NameWork::CLASS_NAME,
+        "{done} units"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    // The result is partial and says so: the methods read before the
+    // bound are there, the one after it is not.
+    assert!(names.limited());
+    let methods = bounded.classes[0].methods.len() as u64;
+    assert!(methods > 0 && methods < COUNT, "{methods}");
+    assert!(
+        !bounded.classes[0]
+            .methods
+            .iter()
+            .any(|(address, _)| *address == 0x90_0000)
+    );
+    assert!(itanium::Names::LIMITED.contains("bound on decoding work"));
+    // A smaller bound, to the unit: nothing is decoded past it.
+    let mut small = model();
+    let names = itanium::Names::within(NameWork::of(3 * alone));
+    let before = units_done();
+    itanium::symbol_members(&symbols, &mut small, &names);
+    assert!(units_done() - before <= 3 * alone);
+    assert!(names.limited());
+    assert!(small.classes[0].methods.len() <= 2);
+    // The names compilers emit are all read within the model's work.
+    let plain = Symbols {
+        data: HashMap::new(),
+        imports: HashMap::new(),
+        functions: (0..COUNT)
+            .map(|index| (0x1000 + 16 * index, format!("_ZN4Base6m{index:05}Ei")))
+            .collect(),
+    };
+    let mut whole = model();
+    let names = itanium::Names::new();
+    itanium::symbol_members(&plain, &mut whole, &names);
+    assert!(!names.limited());
+    // Every one was read (the model keeps the first 4,096 of a class).
+    assert_eq!(whole.classes[0].methods.len(), 4096);
+    assert!(
+        whole
+            .partial_reasons
+            .iter()
+            .all(|reason| reason != itanium::Names::LIMITED)
+    );
 }
 
 /// H4: a MinGW PE whose C++ runtime is linked statically states its typeinfo
@@ -313,6 +430,7 @@ fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
         merged: Vec::new(),
         code: vec![(base + 0x1000, base + 0x1020)],
         complete: true,
+        unread: None,
     };
     let (found, truncated) = itanium::defined_typeinfos(&data);
     assert!(!truncated);
@@ -337,10 +455,10 @@ fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
     // A base word that resolves is the object it points at; a zero word is
     // unreadable, not a class at address zero.
     assert!(matches!(
-        itanium::base_ref(&data, base + 0x2070),
+        itanium::base_ref(&data, base + 0x2070, &itanium::Names::new()),
         Some(itanium::BaseRef::Local(address)) if address == base + 0x20e8
     ));
-    assert!(itanium::base_ref(&data, base + 0x2098).is_none());
+    assert!(itanium::base_ref(&data, base + 0x2098, &itanium::Names::new()).is_none());
     // Without the names, no typeinfo is claimed.
     let unnamed = Data {
         blocks: Vec::new(),
@@ -371,6 +489,7 @@ fn static_mingw_typeinfos_report_a_name_scan_bound() {
         merged: Vec::new(),
         code: Vec::new(),
         complete: true,
+        unread: None,
     };
     let (found, truncated) = itanium::defined_typeinfos(&data);
     assert!(found.is_empty());
@@ -403,7 +522,7 @@ fn read_pe32(bytes: Vec<u8>) -> ClassModel {
     msvc::read(&image, &data, u64::from(pe32::IMAGE_BASE), &mut model);
     if model.classes.is_empty() {
         model.vtables.clear();
-        itanium::read(&image, &data, &symbols, &mut model);
+        itanium::read(&image, &data, &symbols, &mut model, &itanium::Names::new());
     }
     model.finish();
     model
@@ -702,6 +821,7 @@ fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
         merged: Vec::new(),
         code: vec![(start, start + 15)],
         complete: true,
+        unread: None,
     };
     let symbols = Symbols {
         data: HashMap::new(),
@@ -710,7 +830,7 @@ fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
     };
     let mut model = ClassModel::empty(&image);
     msvc::read(&image, &data, 0xffff_ffff_ffff_0000, &mut model);
-    itanium::read(&image, &data, &symbols, &mut model);
+    itanium::read(&image, &data, &symbols, &mut model, &itanium::Names::new());
     model.finish();
     assert!(model.classes.is_empty());
     assert!(model.vtables.is_empty());
@@ -735,5 +855,40 @@ fn pe32_exception_type_tables_are_not_vtables() {
             .collect();
         assert_eq!(tables, [0x40_2108]);
         assert!(!model.by_address.contains_key(&0x40_2408));
+    }
+}
+
+/// A slot of Android's older packed table that `DT_RELA` names as well holds
+/// what `DT_RELA` says, a symbol or a value.
+#[test]
+fn a_rela_row_decides_a_class_slot_of_the_older_packing() {
+    use crate::elf_relr::tests::{CODE, DATA, Elf, SYMBOL};
+    let (symbols, strings) = (DATA + 0x200, DATA + 0x300);
+    // Symbol 1 is `old`, symbol 2 is `new`; both are imports.
+    let base = Elf::unpacked(&[])
+        .tag(6, symbols)
+        .tag(5, strings)
+        .tag(10, 9)
+        .word(symbols + 24, 1)
+        .word(symbols + 48, 5)
+        .word(strings, u64::from_le_bytes(*b"\0old\0new"));
+    let new = 2 << 32 | 6;
+    let scratch = crate::strings::fixtures::Scratch::new("class-aps2-slots");
+    for (older, rela, name, pointer) in [
+        ((DATA, SYMBOL, 0), None, Some("old"), None),
+        ((DATA, SYMBOL, 0), Some((new, 0)), Some("new"), None),
+        ((DATA, SYMBOL, 0), Some((8, CODE)), None, Some(CODE)),
+        ((DATA, 8, CODE + 16), Some((new, 0)), Some("new"), None),
+        ((DATA, 8, CODE + 16), Some((8, CODE)), None, Some(CODE)),
+    ] {
+        let mut elf = base.clone().older_rows(&[older]);
+        if let Some((info, addend)) = rela {
+            elf = elf.rela(DATA, info, addend);
+        }
+        let path = crate::strings::fixtures::write(&scratch.0, &elf.bytes());
+        let data = Data::read(&crate::image::Image::open(&path).unwrap());
+        assert_eq!(data.bound(DATA), name, "{older:x?} {rela:x?}");
+        assert_eq!(data.pointer(DATA), pointer, "{older:x?} {rela:x?}");
+        assert_eq!(data.unread, None);
     }
 }

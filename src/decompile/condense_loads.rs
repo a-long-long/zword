@@ -47,7 +47,8 @@
 //! addresses one base plus constants whose ranges do not overlap, or one
 //! of them in the function's own unescaped frame and the other not relative
 //! to the stack pointer. A call, any other memory effect and either half of
-//! a read-modify-write instruction still stop it.
+//! a read-modify-write instruction still stop it, and so does an instruction
+//! that orders the accesses around it (`memory_order`).
 //!
 //! Under the loads-read-once layer (`read_once`, issue #46) a load with
 //! more than one reader is not read again at each of them when one reader
@@ -59,7 +60,7 @@
 //! `mov eax, [r8+4]`). The load keeps its variable and every reader reads
 //! it (`uint32_t v1 = r8->field_4; rdx[1] = v1; return v1;`).
 
-use std::collections::HashSet;
+use super::id_hash::{InputMap, InputSet};
 
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
@@ -96,8 +97,8 @@ pub(crate) fn rematerialize(
     let count = function.values.len();
     // Each store's address with each instruction it cites: a load that
     // shares both is the read half of a read-modify-write instruction.
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    let mut stored: HashSet<(ValueId, u32)> = HashSet::new();
+    // Pairs the input chooses: a randomly seeded keyed hasher (`id_hash`).
+    let mut stored: InputSet<(ValueId, u32)> = InputSet::default();
     for block in &function.blocks {
         budget.spend(1 + block.body.len() as u64)?;
         for &id in &block.body {
@@ -129,6 +130,7 @@ pub(crate) fn rematerialize(
                 continue;
             };
             if kind[slot] != Kind::Var
+                || function.maybe_device_load(id)
                 || !matches!(value.bits, 8 | 16 | 32 | 64)
                 || value.class != Class::Int
                 || function
@@ -161,8 +163,7 @@ pub(crate) fn rematerialize(
     let mut state_at = vec![0u64; count];
     // The writer that made each state from the one before it (states a
     // block with several predecessors starts have none).
-    let mut made_by: std::collections::HashMap<u64, (ValueId, u64)> =
-        std::collections::HashMap::new();
+    let mut made_by: InputMap<u64, (ValueId, u64)> = InputMap::default();
     let mut fresh = 1u64;
     for (index, block) in function.blocks.iter().enumerate() {
         budget.spend(1 + block.body.len() as u64)?;
@@ -314,8 +315,16 @@ pub(crate) fn rematerialize(
             ),
             _ => (None, false),
         };
+        // A comment behind the statement names these, and reads nothing.
+        let left = |operand: ValueId| match &block.term {
+            Terminator::Return { values, .. } | Terminator::TailCall { values, .. } => {
+                super::left_registers::shown(function, values).any(|value| value == operand)
+            }
+            _ => false,
+        };
         for &operand in &operands {
             let access = match block.term {
+                _ if left(operand) => Access::Denied,
                 Terminator::IndirectJump { .. } => Access::Denied,
                 Terminator::TailCall { .. } if hides_arguments || pointer == Some(operand) => {
                     Access::Denied
@@ -462,7 +471,7 @@ impl ReadOnce {
         kind: &[Kind],
         state_at: &[u64],
         state_out: &[u64],
-        made_by: &std::collections::HashMap<u64, (ValueId, u64)>,
+        made_by: &InputMap<u64, (ValueId, u64)>,
         aliasing: Option<&Aliasing>,
         reader: ValueId,
         load: ValueId,
@@ -502,7 +511,9 @@ impl ReadOnce {
             let clobbers = match kind[writer as usize] {
                 Kind::HiddenSave => !misses(),
                 Kind::Effect if writes_memory(function, writer) => {
-                    !matches!(function.value(writer).op, Op::Store { .. }) || !misses()
+                    (!matches!(function.value(writer).op, Op::Store { .. })
+                        && function.fence(writer).is_none())
+                        || !misses()
                 }
                 _ => false,
             };

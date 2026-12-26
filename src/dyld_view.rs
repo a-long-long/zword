@@ -26,7 +26,7 @@ use crate::{
     dyld_reader::{self, DyldFiles, FileRole, ImportRoot},
     dyld_sparse::{self, RangeRecord, SourceRole, SparseManifest, SparseSource},
     image::Image,
-    native_view, onecall, store,
+    native_view, onecall, snapshot_verify, store,
 };
 
 const MAGIC: &[u8; 8] = b"ZWDYV001";
@@ -462,67 +462,88 @@ pub fn select_cache_aware(
     ))
 }
 
-type ResolvedKey = (PathBuf, PathBuf, u64, Option<std::time::SystemTime>);
-/// Size and modification time of a pinned file when it was verified.
-type FileStamp = (u64, Option<std::time::SystemTime>);
-type ResolvedView = (
-    PathBuf,
-    u64,
-    Vec<PathBuf>,
-    DyldOpenOptions,
-    Vec<Option<FileStamp>>,
-);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    (metadata.is_file() && !metadata.file_type().is_symlink())
-        .then(|| (metadata.len(), metadata.modified().ok()))
+struct ResolvedView {
+    root: PathBuf,
+    descriptor: PathBuf,
+    descriptor_stamp: snapshot_verify::Stamp,
+    parent: PathBuf,
+    image_index: u64,
+    companions: Vec<PathBuf>,
+    options: DyldOpenOptions,
+    stamps: Vec<snapshot_verify::Stamp>,
 }
 
-fn pinned_files<'a>(
-    parent: &'a PathBuf,
+/// A replacement can preserve the file size, UUID and modification time.
+/// Include the file object and change time in both the resolution and
+/// decoded view caches.
+fn file_stamp(path: &Path) -> Option<snapshot_verify::Stamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || store::is_redirect(&metadata) {
+        return None;
+    }
+    snapshot_verify::stamp_path(path).ok()
+}
+
+/// The files in the order DyldFiles::open_explicit opens them.
+pub(crate) fn full_sources<'a>(
+    parent: &'a Path,
     companions: &'a [PathBuf],
-    options: &'a DyldOpenOptions,
-) -> impl Iterator<Item = &'a PathBuf> {
-    std::iter::once(parent)
-        .chain(companions)
-        .chain(options.symbols.as_ref())
+    symbols: Option<&'a Path>,
+) -> impl Iterator<Item = (FileRole, &'a Path)> {
+    std::iter::once((FileRole::Main, parent))
+        .chain(
+            companions
+                .iter()
+                .map(|path| (FileRole::Subcache, path.as_path())),
+        )
+        .chain(symbols.map(|path| (FileRole::Symbols, path)))
+}
+
+pub(crate) fn source_stamps(
+    parent: &Path,
+    companions: &[PathBuf],
+    symbols: Option<&Path>,
+) -> Option<Vec<snapshot_verify::Stamp>> {
+    // Both lookups and insertions require these stamps. Full verification
+    // must bypass even a memo populated before it was requested.
+    if std::env::var_os("ZWORD_FULL_VERIFY").is_some_and(|value| value == "1") {
+        return None;
+    }
+    full_sources(parent, companions, symbols)
+        .map(|(_, path)| file_stamp(path))
+        .collect()
 }
 
 /// Store-verified dyld views of this process, by descriptor.
-fn resolved_views() -> &'static std::sync::Mutex<Vec<(ResolvedKey, ResolvedView)>> {
-    static VIEWS: std::sync::OnceLock<std::sync::Mutex<Vec<(ResolvedKey, ResolvedView)>>> =
+fn resolved_views() -> &'static std::sync::Mutex<Vec<Arc<ResolvedView>>> {
+    static VIEWS: std::sync::OnceLock<std::sync::Mutex<Vec<Arc<ResolvedView>>>> =
         std::sync::OnceLock::new();
     VIEWS.get_or_init(Default::default)
 }
 
-fn resolved_key(root: &Path, descriptor: &Path) -> Option<ResolvedKey> {
-    let metadata = std::fs::metadata(descriptor).ok()?;
-    Some((
-        root.to_owned(),
-        descriptor.to_owned(),
-        metadata.len(),
-        metadata.modified().ok(),
-    ))
-}
-
 /// A dyld view this process already resolved and verified in `root`.
 pub(crate) fn resolved(root: &Path, descriptor: &Path) -> Option<native_view::ImageSource> {
-    let key = resolved_key(root, descriptor)?;
-    let views = resolved_views().lock().ok()?;
-    let (_, (parent, image_index, companions, options, stamps)) =
-        views.iter().find(|(cached, _)| *cached == key)?;
-    // Each pinned file must still be the file verification hashed: same
-    // size and modification time. A rewritten or replaced store object
-    // falls back to full verification, so a long-lived server notices it.
-    let unchanged = pinned_files(parent, companions, options)
-        .zip(stamps)
-        .all(|(path, stamp)| stamp.is_some() && file_stamp(path) == *stamp);
-    unchanged.then(|| native_view::ImageSource::Dyld {
-        parent: parent.clone(),
-        image_index: *image_index,
-        companions: companions.clone(),
-        options: options.clone(),
+    // A native input misses without opening any files. Release the lock
+    // before checking the descriptor and each of its verified dependencies.
+    let view = resolved_views()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|view| view.root == root && view.descriptor == descriptor)
+        .cloned()?;
+    if file_stamp(descriptor)? != view.descriptor_stamp {
+        return None;
+    }
+    let current = source_stamps(
+        &view.parent,
+        &view.companions,
+        view.options.symbols.as_deref(),
+    )?;
+    (current == view.stamps).then(|| native_view::ImageSource::Dyld {
+        parent: view.parent.clone(),
+        image_index: view.image_index,
+        companions: view.companions.clone(),
+        options: view.options.clone(),
     })
 }
 
@@ -537,27 +558,27 @@ pub(crate) fn remember_resolved(root: &Path, descriptor: &Path, source: &native_
     else {
         return;
     };
-    let Some(key) = resolved_key(root, descriptor) else {
+    let Some(descriptor_stamp) = file_stamp(descriptor) else {
         return;
     };
-    let stamps = pinned_files(parent, companions, options)
-        .map(|path| file_stamp(path))
-        .collect();
+    let Some(stamps) = source_stamps(parent, companions, options.symbols.as_deref()) else {
+        return;
+    };
     if let Ok(mut views) = resolved_views().lock() {
-        views.retain(|(cached, _)| *cached != key);
+        views.retain(|view| view.root != root || view.descriptor != descriptor);
         if views.len() >= 16 {
             views.remove(0);
         }
-        views.push((
-            key,
-            (
-                parent.clone(),
-                *image_index,
-                companions.clone(),
-                options.clone(),
-                stamps,
-            ),
-        ));
+        views.push(Arc::new(ResolvedView {
+            root: root.to_owned(),
+            descriptor: descriptor.to_owned(),
+            descriptor_stamp,
+            parent: parent.clone(),
+            image_index: *image_index,
+            companions: companions.clone(),
+            options: options.clone(),
+            stamps,
+        }));
     }
 }
 
@@ -583,8 +604,9 @@ pub struct OpenedCacheImage {
     /// The complete validated family from which the image was selected.
     pub family_files: usize,
     pub family_bytes: u64,
-    /// Family files omitted from this view because the selected image has
-    /// no file-backed segment in them. Cache-wide inference may be partial.
+    /// Family files omitted from this view because they hold neither a
+    /// segment nor an Objective-C name of the selected image. Cache-wide
+    /// inference may be partial.
     pub omitted_files: usize,
     pub warnings: Vec<String>,
 }
@@ -616,6 +638,65 @@ fn selected_sources(files: &DyldFiles, image_index: u64) -> Result<Option<BTreeS
         }
     }
     Ok(Some(sources))
+}
+
+/// What a view of an image holds besides the files of its segments.
+#[derive(Debug, Default)]
+struct NameSources {
+    /// Companion files with names or class records of the image.
+    files: BTreeSet<u32>,
+    /// Where they lie: addresses and lengths.
+    blocks: Vec<(u64, u64)>,
+    warnings: Vec<String>,
+}
+
+/// The files outside of the image's own (`selected`) that hold the strings and
+/// records its Objective-C classes need. The names are an addition to the
+/// image: what stands in their way is a warning, never a failed selection. A
+/// file of more than `max_input_bytes`, which no selection reads, is left out.
+fn objc_name_sources(
+    files: &DyldFiles,
+    image_index: u64,
+    selected: &BTreeSet<u32>,
+    max_input_bytes: u64,
+) -> NameSources {
+    let mut names = NameSources::default();
+    let found = files.layout(image_index).and_then(|layout| {
+        let mut found = Vec::new();
+        for block in crate::dyld_meta::outside_blocks(files, &layout)? {
+            let (_, mapping) = files.mapping(block.0).context("name block is not mapped")?;
+            found.push((mapping.file, block));
+        }
+        Ok(found)
+    });
+    let blocks = match found {
+        Ok(blocks) => blocks,
+        Err(error) => {
+            names.warnings.push(format!(
+                "Objective-C names outside of the image are not pinned: {error:#}"
+            ));
+            return names;
+        }
+    };
+    let infos = files.files();
+    let mut too_large = BTreeMap::new();
+    for (file, block) in blocks {
+        let info = &infos[file];
+        if info.size > max_input_bytes && !selected.contains(&info.source_index) {
+            too_large.insert(info.source_index, info.size);
+        } else {
+            names.files.insert(info.source_index);
+            names.blocks.push(block);
+        }
+    }
+    if !too_large.is_empty() {
+        names.warnings.push(format!(
+            "{} cache files ({} bytes) with Objective-C names of the image are not pinned: each has more than max_input_bytes ({max_input_bytes})",
+            too_large.len(),
+            too_large.values().sum::<u64>()
+        ));
+    }
+    names
 }
 
 type PlannedRanges = BTreeMap<u32, Vec<(u64, u64)>>;
@@ -777,15 +858,61 @@ fn normalize_planned_ranges(ranges: &mut Vec<(u64, u64)>, source_size: u64) -> R
     Ok(bytes)
 }
 
-/// Conservative first V3 plan. The selected image's file-backed non-linkedit
-/// segments are complete; shared linkedit tables and only the string blocks
-/// referenced by its nlist entries are captured. Cache-wide global tables
-/// remain absent and must be reported as partial by readers.
+struct SparsePlan {
+    ranges: PlannedRanges,
+    omitted_foreign_targets: usize,
+    foreign_scan_complete: bool,
+    omitted_objc_ro_bytes: u64,
+    names_warnings: Vec<String>,
+}
+
+impl SparsePlan {
+    fn captured_bytes(&self) -> u64 {
+        let ranges = self.ranges.values().flatten();
+        ranges.map(|(_, length)| length).sum()
+    }
+}
+
+/// The V3 plan of an image with its Objective-C names, or without those that
+/// lie outside of the image when they do not fit in the capture limits or in
+/// `max_cache_bytes`.
 fn plan_sparse_image(
     files: &DyldFiles,
     image_index: u64,
+    max_input_bytes: u64,
+    max_cache_bytes: Option<u64>,
+) -> Result<SparsePlan> {
+    let selected = selected_sources(files, image_index)?
+        .context("selected image backing is incomplete for sparse selection")?;
+    let mut names = objc_name_sources(files, image_index, &selected, max_input_bytes);
+    if !names.blocks.is_empty() {
+        let all = &selected | &names.files;
+        if let Ok(mut plan) = plan_sparse_ranges(files, image_index, &all, &names.blocks)
+            && max_cache_bytes.is_none_or(|limit| plan.captured_bytes() <= limit)
+        {
+            plan.names_warnings = names.warnings;
+            return Ok(plan);
+        }
+        names.warnings.push(format!(
+            "{} blocks with Objective-C names outside of the image are not pinned: they do not fit in the V3 capture budget or in max_cache_bytes",
+            names.blocks.len()
+        ));
+    }
+    let mut plan = plan_sparse_ranges(files, image_index, &selected, &[])?;
+    plan.names_warnings = names.warnings;
+    Ok(plan)
+}
+
+/// Conservative first V3 plan. The selected image's file-backed non-linkedit
+/// segments are complete; shared linkedit tables, only the string blocks
+/// referenced by its nlist entries, and `names` are captured. Cache-wide
+/// global tables remain absent and must be reported as partial by readers.
+fn plan_sparse_ranges(
+    files: &DyldFiles,
+    image_index: u64,
     selected: &BTreeSet<u32>,
-) -> Result<(PlannedRanges, usize, bool, u64)> {
+    names: &[(u64, u64)],
+) -> Result<SparsePlan> {
     let infos = files.files();
     let mut plan = PlannedRanges::new();
     let main = &infos[0];
@@ -912,6 +1039,9 @@ fn plan_sparse_image(
             }
         }
     }
+    for &(address, length) in names {
+        plan_vm_range(files, &mut plan, address, length)?;
+    }
     let (omitted_foreign_targets, foreign_scan_complete) =
         plan_foreign_dependencies(files, &layout, &mut plan)?;
     // Foreign branches may land in unrelated cache files. V3 deliberately
@@ -931,21 +1061,26 @@ fn plan_sparse_image(
         total <= MAX_V3_CAPTURE_BYTES,
         "selected V3 ranges exceed capture limit"
     );
-    Ok((
-        plan,
+    Ok(SparsePlan {
+        ranges: plan,
         omitted_foreign_targets,
         foreign_scan_complete,
         omitted_objc_ro_bytes,
-    ))
+        names_warnings: Vec::new(),
+    })
 }
 
 fn sparse_coverage_warnings(
     files: &DyldFiles,
     omitted_files: usize,
-    omitted_foreign_targets: usize,
-    foreign_scan_complete: bool,
-    omitted_objc_ro_bytes: u64,
+    plan: &SparsePlan,
 ) -> Vec<String> {
+    let &SparsePlan {
+        omitted_foreign_targets,
+        foreign_scan_complete,
+        omitted_objc_ro_bytes,
+        ..
+    } = plan;
     let mut warnings = files.issues.clone();
     warnings.push("V3 pins selected ranges only; cache-wide tables and unplanned source offsets are unavailable and queries may be partial".to_owned());
     if omitted_foreign_targets != 0 {
@@ -968,6 +1103,7 @@ fn sparse_coverage_warnings(
             "{omitted_objc_ro_bytes} bytes of the selected image's __OBJC_RO segment exceed the V3 capture budget and are not pinned"
         ));
     }
+    warnings.extend(plan.names_warnings.iter().cloned());
     if omitted_files != 0 {
         warnings.push(format!("{omitted_files} cache family files are not pinned"));
     }
@@ -982,18 +1118,18 @@ pub(crate) fn current_sparse_coverage_warnings(
     image_index: u64,
     omitted_files: usize,
     sources: &[Arc<SparseSource>],
+    max_input_bytes: u64,
+    max_cache_bytes: Option<u64>,
 ) -> Result<Vec<String>> {
-    let selected = selected_sources(files, image_index)?
-        .context("selected image backing is incomplete for sparse coverage replay")?;
-    let (plan, omitted_foreign_targets, foreign_scan_complete, omitted_objc_ro_bytes) =
-        plan_sparse_image(files, image_index, &selected)?;
+    let plan = plan_sparse_image(files, image_index, max_input_bytes, max_cache_bytes)?;
     ensure!(
-        plan.len() == sources.len(),
+        plan.ranges.len() == sources.len(),
         "warm sparse source count differs from current range plan"
     );
     for source in sources {
         let manifest = source.manifest();
         let expected = plan
+            .ranges
             .get(&manifest.source_index)
             .context("warm sparse source is absent from current range plan")?;
         let mut captured = manifest
@@ -1007,13 +1143,7 @@ pub(crate) fn current_sparse_coverage_warnings(
             "warm sparse ranges differ from current range plan"
         );
     }
-    Ok(sparse_coverage_warnings(
-        files,
-        omitted_files,
-        omitted_foreign_targets,
-        foreign_scan_complete,
-        omitted_objc_ro_bytes,
-    ))
+    Ok(sparse_coverage_warnings(files, omitted_files, &plan))
 }
 
 struct PreparedSparseSource {
@@ -1246,16 +1376,13 @@ pub(crate) fn open_sparse_cache_image_from_files(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let image = files.select_image(selector)?;
-    let selected = selected_sources(files, image.index)?
-        .context("selected image backing is incomplete for sparse selection")?;
-    let (plan, omitted_foreign_targets, foreign_scan_complete, omitted_objc_ro_bytes) =
-        plan_sparse_image(files, image.index, &selected)?;
+    let plan = plan_sparse_image(files, image.index, max_input_bytes, max_cache_bytes)?;
     let infos = files.files();
     let family = files.selection_footprint()?;
     let mut source_logical_bytes = 0_u64;
     let mut captured_bytes = 0_u64;
     for info in &infos {
-        if let Some(ranges) = plan.get(&info.source_index) {
+        if let Some(ranges) = plan.ranges.get(&info.source_index) {
             ensure!(
                 info.size <= max_input_bytes,
                 "sparse source exceeds max_input_bytes"
@@ -1280,7 +1407,7 @@ pub(crate) fn open_sparse_cache_image_from_files(
     }
     let mut work = Vec::new();
     for info in &infos {
-        if let Some(ranges) = plan.get(&info.source_index) {
+        if let Some(ranges) = plan.ranges.get(&info.source_index) {
             work.push((
                 files.clone_source_file(info.source_index)?,
                 info,
@@ -1327,13 +1454,7 @@ pub(crate) fn open_sparse_cache_image_from_files(
     native_view::ImageSource::resolve_in_store(root, &snapshot.path)?.open()?;
     let source_files = view.sparse_sources.len();
     let omitted_files = family.files.saturating_sub(source_files);
-    let warnings = sparse_coverage_warnings(
-        files,
-        omitted_files,
-        omitted_foreign_targets,
-        foreign_scan_complete,
-        omitted_objc_ro_bytes,
-    );
+    let warnings = sparse_coverage_warnings(files, omitted_files, &plan);
     let opened = OpenedSparseCacheImage {
         binary_id: snapshot.binary_id,
         descriptor_version: "ZWDYV003",
@@ -1606,6 +1727,56 @@ fn sparse_selection_reopens_synthetic_split_cache_without_original_paths() {
 
 #[cfg(test)]
 #[test]
+fn sparse_selection_captures_the_shared_objective_c_strings() {
+    use test_builder::{Arch, META_METHOD, METHOD, Slide, Spec, build};
+
+    let scratch = std::env::temp_dir().join(format!(
+        "zword-dyld-v3-names-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let imports = scratch.join("imports");
+    let store_root = scratch.join("store");
+    create_test_directory(&imports);
+    let main = build(&Spec::new(Arch::Arm64e, Slide::V5).shared_names())
+        .write(&imports, "dyld_shared_cache_test");
+    let opened =
+        open_cache_image_sparse_with_limit(&store_root, &main, "1", u64::MAX, None, None).unwrap();
+    // The main file, .01, .02 and .04 of five.
+    assert_eq!((opened.source_files, opened.omitted_files), (4, 1));
+    let snapshot = store::open_snapshot(&store_root, &opened.binary_id).unwrap();
+    let image = native_view::ImageSource::resolve_in_store(&store_root, &snapshot)
+        .unwrap()
+        .open()
+        .unwrap();
+    let read = crate::dyld_meta::read_image(&image)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let class = &read.objc.classes[0];
+    assert_eq!(
+        class.name.as_deref(),
+        Some("FooClass"),
+        "{:?}",
+        class.problems
+    );
+    let view = image.dyld_cache_view().unwrap();
+    let (names, partial) = crate::dyld_objc::method_names(&view.files, &view.layout, 100).unwrap();
+    assert_eq!(
+        names,
+        [
+            (METHOD, "-[FooClass doThing]".to_owned()),
+            (META_METHOD, "+[FooClass init]".to_owned())
+        ]
+    );
+    assert_eq!(partial, None);
+    drop(image);
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn sparse_cli_selection_is_explicit_and_leaves_v2_default() {
     use test_builder::{Arch, Slide, Spec, build};
 
@@ -1728,16 +1899,49 @@ pub(crate) fn open_cache_family(
     }
 }
 
-/// The companions a V2 view of `image_index` pins (besides the main cache
-/// and any `.symbols` file), and whether uncertain backing metadata made
-/// that the whole available family. Copy and in-place selection share it,
-/// so both publish the same descriptor for the same image.
+/// The companions a V2 view of an image pins, besides the main cache and any
+/// `.symbols` file.
+pub(crate) struct PinnedCompanions {
+    pub files: Vec<(u32, PathBuf)>,
+    /// Uncertain backing metadata made that the whole available family.
+    pub full_family: bool,
+    pub names_warnings: Vec<String>,
+}
+
+/// The companions a V2 view of `image_index` pins: the files of its segments
+/// and those with the names of its Objective-C classes. The latter stay out
+/// when one has more than `max_input_bytes` or they do not fit in
+/// `max_cache_bytes`, which only a copy has. A copy and a selection in place
+/// that pin the same files publish the same descriptor.
 pub(crate) fn v2_pinned_companions(
     files: &DyldFiles,
     image_index: u64,
-) -> Result<(Vec<(u32, PathBuf)>, bool)> {
-    let selected = selected_sources(files, image_index)?;
-    let full_family_fallback = selected.is_none();
+    max_input_bytes: u64,
+    max_cache_bytes: Option<u64>,
+) -> Result<PinnedCompanions> {
+    let mut selected = selected_sources(files, image_index)?;
+    let mut names_warnings = Vec::new();
+    if let Some(selected) = &mut selected {
+        let names = objc_name_sources(files, image_index, selected, max_input_bytes);
+        names_warnings = names.warnings;
+        let all = &*selected | &names.files;
+        let bytes = |sources: &BTreeSet<u32>| {
+            let infos = files.files();
+            let pinned = infos.iter().filter(|info| {
+                info.role == FileRole::Symbols || sources.contains(&info.source_index)
+            });
+            pinned.map(|info| info.size).sum::<u64>()
+        };
+        if max_cache_bytes.is_none_or(|limit| bytes(&all) <= limit) {
+            *selected = all;
+        } else if all.len() != selected.len() {
+            names_warnings.push(format!(
+                "{} cache files ({} bytes) with Objective-C names of the image are not pinned: they do not fit in max_cache_bytes",
+                all.len() - selected.len(),
+                bytes(&all) - bytes(selected)
+            ));
+        }
+    }
     let companions = files
         .subcache_paths()
         .into_iter()
@@ -1747,7 +1951,48 @@ pub(crate) fn v2_pinned_companions(
                 .is_none_or(|sources| sources.contains(source_index))
         })
         .collect();
-    Ok((companions, full_family_fallback))
+    Ok(PinnedCompanions {
+        files: companions,
+        full_family: selected.is_none(),
+        names_warnings,
+    })
+}
+
+pub(crate) fn v2_selection_warnings(
+    warnings: &mut Vec<String>,
+    files: &DyldFiles,
+    pinned: &PinnedCompanions,
+    omitted_files: usize,
+) {
+    if files.architecture == dyld_cache::ARM64E_X1 {
+        // The descriptor reopens only pinned sources. For x1, report
+        // intentional omissions separately from actual family issues.
+        if omitted_files != 0 {
+            warnings.retain(|issue| issue != dyld_reader::INCOMPLETE_COMPANIONS);
+        }
+        let view: BTreeSet<_> = warnings.iter().map(String::as_str).collect();
+        let additional: Vec<_> = files
+            .issues
+            .iter()
+            .filter(|issue| !view.contains(issue.as_str()))
+            .cloned()
+            .collect();
+        warnings.extend(additional);
+    } else {
+        warnings.extend(files.issues.iter().cloned());
+    }
+    warnings.extend(pinned.names_warnings.iter().cloned());
+    if pinned.full_family {
+        warnings.push(
+            "selected image backing metadata was incomplete; pinned the full available cache family"
+                .to_owned(),
+        );
+    }
+    if omitted_files != 0 {
+        warnings.push(format!(
+            "{omitted_files} cache family files are not pinned: cache-wide names, cross-image targets, or pointers into them may be unavailable"
+        ));
+    }
 }
 
 pub(crate) fn open_cache_image_from_files(
@@ -1759,10 +2004,10 @@ pub(crate) fn open_cache_image_from_files(
 ) -> Result<OpenedCacheImage> {
     let canonical = files.main_path();
     let image = files.select_image(selector)?;
-    let (selected_companions, full_family_fallback) = v2_pinned_companions(files, image.index)?;
+    let pinned = v2_pinned_companions(files, image.index, max_input_bytes, max_cache_bytes)?;
     let family = files.selection_footprint()?;
     let mut footprint_bytes = files.clone_source_file(0)?.metadata()?.len();
-    for (source_index, _) in &selected_companions {
+    for (source_index, _) in &pinned.files {
         footprint_bytes = footprint_bytes
             .checked_add(files.clone_source_file(*source_index)?.metadata()?.len())
             .context("selected dyld cache bytes exceed u64")?;
@@ -1772,8 +2017,7 @@ pub(crate) fn open_cache_image_from_files(
             .checked_add(files.clone_source_file(u32::MAX)?.metadata()?.len())
             .context("selected dyld cache bytes exceed u64")?;
     }
-    let footprint_files =
-        1 + selected_companions.len() + usize::from(files.symbols_path().is_some());
+    let footprint_files = 1 + pinned.files.len() + usize::from(files.symbols_path().is_some());
     if let Some(limit) = max_cache_bytes {
         ensure!(
             footprint_bytes <= limit,
@@ -1814,8 +2058,8 @@ pub(crate) fn open_cache_image_from_files(
     };
     let (cache_id, cache_snapshot) = import(0, canonical)?;
     let mut companions = Vec::new();
-    for (source_index, path) in selected_companions {
-        companions.push(import(source_index, &path)?);
+    for (source_index, path) in &pinned.files {
+        companions.push(import(*source_index, path)?);
     }
     let symbols = match files.symbols_path() {
         Some(path) => Some(import(u32::MAX, path)?),
@@ -1829,19 +2073,8 @@ pub(crate) fn open_cache_image_from_files(
         &companions,
         symbols,
     )?;
-    warnings.extend(files.issues.iter().cloned());
-    if full_family_fallback {
-        warnings.push(
-            "selected image backing metadata was incomplete; pinned the full available cache family"
-                .to_owned(),
-        );
-    }
     let omitted_files = family.files.saturating_sub(cache_files);
-    if omitted_files != 0 {
-        warnings.push(format!(
-            "{omitted_files} cache family files are not pinned: cache-wide names, cross-image targets, or pointers into them may be unavailable"
-        ));
-    }
+    v2_selection_warnings(&mut warnings, files, &pinned, omitted_files);
     Ok(OpenedCacheImage {
         binary_id: snapshot.binary_id,
         snapshot: snapshot.path,

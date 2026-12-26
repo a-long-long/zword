@@ -207,10 +207,11 @@ pub(crate) fn reconstructed_far_pointers(image: &Image) -> BTreeMap<u64, NeReloc
             continue;
         }
         let target = match (&fixup.target, &high.target) {
-            (
-                NeFixupTarget::Internal { address },
-                NeFixupTarget::Segment { segment },
-            ) if (address >> 16) as u8 == *segment => NeRelocation::Internal { address: *address },
+            (NeFixupTarget::Internal { address }, NeFixupTarget::Segment { segment })
+                if (address >> 16) as u8 == *segment =>
+            {
+                NeRelocation::Internal { address: *address }
+            }
             (
                 NeFixupTarget::Import {
                     library,

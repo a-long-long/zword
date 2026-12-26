@@ -546,6 +546,14 @@ pub struct QuickGraph {
     pub block_count: usize,
     /// False when this call disassembled the function.
     pub cached: bool,
+    /// Why the graph is partial when the layout of a relocatable object
+    /// left relocation sites of this function unapplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unapplied_relocations: Option<String>,
+    /// The transfers of a PE graph through slots that its image's import table
+    /// may name in a part that was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_imports: Option<String>,
 }
 
 /// What a one-call decompilation returns when the image cannot be analyzed.
@@ -580,7 +588,10 @@ pub fn open_image(
         | ArtifactKind::Pe
         | ArtifactKind::Ne
         | ArtifactKind::PsxExe
+        | ArtifactKind::Gba
         | ArtifactKind::Xbe
+        // A Vita SELF is analyzed through its derived image (vita).
+        | ArtifactKind::VitaSelf
         // A COFF object is analyzed through its laid-out image (coff_obj).
         | ArtifactKind::CoffObject
         | ArtifactKind::MachOSliceView
@@ -731,16 +742,26 @@ fn stopped_at_a_limit(
             .any(|warning| warning.contains("limit")))
 }
 
+/// A saved graph of `entry` this lookup can reuse: of `arm_mode` when set.
+/// A graph whose mode the function index alone gave an assumed entry
+/// (`uniform_index_mode`) is reused only by a lookup that asks for that
+/// inference, so a lookup without it answers the same whether or not such
+/// a graph was saved first.
 fn reusable_graph(
     root: &Path,
     binary_id: &str,
     entry: u64,
+    arm_mode: Option<crate::arm32::ArmMode>,
+    uniform_index_mode: bool,
 ) -> Result<Option<store::SavedFunction>> {
-    if let Some(saved) = store::cached_function(root, binary_id, entry, GRAPH_LOAD_LIMITS)? {
+    let cached = |limits| {
+        store::cached_function_in_mode(root, binary_id, entry, limits, arm_mode, uniform_index_mode)
+    };
+    if let Some(saved) = cached(GRAPH_LOAD_LIMITS)? {
         return Ok(Some(saved));
     }
     // A partial sweep graph is reusable unless a smaller traversal limit cut it short.
-    match store::cached_function(root, binary_id, entry, SWEEP_GRAPH_LIMITS)? {
+    match cached(SWEEP_GRAPH_LIMITS)? {
         Some(saved) if !stopped_at_a_limit(root, binary_id, entry, &saved, SWEEP_GRAPH_LIMITS)? => {
             Ok(Some(saved))
         }
@@ -754,30 +775,51 @@ pub(crate) fn probe_function_body<'a>(
     binary_id: &str,
     entry: u64,
     address: u64,
+    arm_mode: Option<crate::arm32::ArmMode>,
     image: impl FnOnce() -> Result<Option<&'a Image>>,
 ) -> Result<bool> {
-    if let Some(saved) = reusable_graph(root, binary_id, entry)? {
+    if let Some(saved) = reusable_graph(root, binary_id, entry, arm_mode, false)? {
         return Ok(body_hit(root, binary_id, entry, &saved.artifact_id, address)?.is_some());
     }
     let Some(image) = image()?.filter(|image| analysis::supports(image)) else {
         return Ok(false);
     };
-    let graph = analysis::analyze_function(image, entry, GRAPH_LOAD_LIMITS)?;
+    let graph = analyze_probe(image, entry, arm_mode)?;
     Ok(body_instruction(&graph, address).is_some())
+}
+
+fn analyze_probe(
+    image: &Image,
+    entry: u64,
+    arm_mode: Option<crate::arm32::ArmMode>,
+) -> Result<analysis::FunctionGraph> {
+    analysis::analyze_function_with_profile(
+        image,
+        entry,
+        GRAPH_LOAD_LIMITS,
+        analysis::AnalysisProfile::Current,
+        arm_mode,
+    )
+}
+
+/// A saved graph identifies its mode. For an unsaved graph the caller's
+/// indexed mode can change between probes of the same address.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ProbeSource {
+    Saved(String),
+    Image(Option<crate::arm32::ArmMode>),
 }
 
 /// The address ranges the recovered instructions of one proposed owner
 /// cover, sorted and merged, with the saved graph they were read from.
 pub(crate) struct BodySpans {
-    /// The artifact ID of the saved graph, or `None` for a graph analyzed
-    /// from the image for this probe and not saved.
-    pub source: Option<String>,
+    pub source: ProbeSource,
     /// Half-open `(start, end)` ranges.
     pub spans: Vec<(u64, u64)>,
 }
 
 impl BodySpans {
-    fn of(source: Option<String>, graph: &analysis::FunctionGraph) -> Self {
+    fn of(source: ProbeSource, graph: &analysis::FunctionGraph) -> Self {
         let mut spans: Vec<(u64, u64)> = graph
             .blocks
             .iter()
@@ -813,14 +855,19 @@ impl BodySpans {
     }
 }
 
-/// The artifact ID of the saved graph [`probe_function_body`] would read
-/// for `entry`, or `None` when it would analyze the image.
+/// The graph or image mode a body probe would use for this entry.
 pub(crate) fn probe_graph_source(
     root: &Path,
     binary_id: &str,
     entry: u64,
-) -> Result<Option<String>> {
-    Ok(reusable_graph(root, binary_id, entry)?.map(|saved| saved.artifact_id))
+    arm_mode: Option<crate::arm32::ArmMode>,
+) -> Result<ProbeSource> {
+    Ok(
+        match reusable_graph(root, binary_id, entry, arm_mode, false)? {
+            Some(saved) => ProbeSource::Saved(saved.artifact_id),
+            None => ProbeSource::Image(arm_mode),
+        },
+    )
 }
 
 /// The instruction coverage [`probe_function_body`] decides from, so one
@@ -831,25 +878,29 @@ pub(crate) fn function_body_spans<'a>(
     root: &Path,
     binary_id: &str,
     entry: u64,
-    source: Option<String>,
+    source: ProbeSource,
     image: impl FnOnce() -> Result<Option<&'a Image>>,
 ) -> Result<Option<BodySpans>> {
-    if let Some(artifact_id) = source {
-        let (graph, _) = store::load_function_graph(
-            root,
-            binary_id,
-            entry,
-            Some(&artifact_id),
-            GRAPH_LOAD_LIMITS.max_instructions,
-            GRAPH_LOAD_LIMITS.max_blocks,
-        )?;
-        return Ok(Some(BodySpans::of(Some(artifact_id), &graph)));
-    }
-    let Some(image) = image()?.filter(|image| analysis::supports(image)) else {
-        return Ok(None);
+    let graph = match &source {
+        ProbeSource::Saved(artifact_id) => {
+            store::load_function_graph(
+                root,
+                binary_id,
+                entry,
+                Some(artifact_id),
+                GRAPH_LOAD_LIMITS.max_instructions,
+                GRAPH_LOAD_LIMITS.max_blocks,
+            )?
+            .0
+        }
+        ProbeSource::Image(mode) => {
+            let Some(image) = image()?.filter(|image| analysis::supports(image)) else {
+                return Ok(None);
+            };
+            analyze_probe(image, entry, *mode)?
+        }
     };
-    let graph = analysis::analyze_function(image, entry, GRAPH_LOAD_LIMITS)?;
-    Ok(Some(BodySpans::of(None, &graph)))
+    Ok(Some(BodySpans::of(source, &graph)))
 }
 
 /// Analyze, decompile, and read the first pseudocode page for the function
@@ -874,7 +925,7 @@ pub fn decompile_at(
 /// Save an image entry and confirm that the saved artifacts can be reached
 /// through durable directory entries. Every acknowledgement rechecks names a
 /// previous attempt might have published before a directory sync failed.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn decompile_entry_at_keeping(
     root: &Path,
     binary_id: &str,
@@ -882,7 +933,7 @@ pub(crate) fn decompile_entry_at_keeping(
     limit: usize,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
-    decompile_entry_at_keeping_in_mode(root, binary_id, address, limit, None, open_image)
+    decompile_entry_at_keeping_in_mode(root, binary_id, address, limit, None, false, open_image)
 }
 
 /// [`decompile_entry_at_keeping`] with the ARM32 mode the function index
@@ -893,6 +944,7 @@ pub(crate) fn decompile_entry_at_keeping_in_mode(
     address: u64,
     limit: usize,
     inferred_arm_mode: Option<crate::arm32::ArmMode>,
+    uniform_index_mode: bool,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
     let (outcome, output) = decompile_at_keeping_with_entry_sync(
@@ -903,6 +955,7 @@ pub(crate) fn decompile_entry_at_keeping_in_mode(
         open_image,
         true,
         inferred_arm_mode,
+        uniform_index_mode,
     )?;
     if cfg!(unix)
         && let QuickOutcome::Decompiled(saved) = &outcome
@@ -996,7 +1049,9 @@ pub fn decompile_at_keeping(
     limit: usize,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
-    decompile_at_keeping_with_entry_sync(root, binary_id, address, limit, open_image, false, None)
+    decompile_at_keeping_with_entry_sync(
+        root, binary_id, address, limit, open_image, false, None, false,
+    )
 }
 
 /// [`decompile_at_keeping`] for an ARM32 function start whose mode the
@@ -1004,12 +1059,18 @@ pub fn decompile_at_keeping(
 /// mode, as a sweep passes its candidate's mode). The analysis still
 /// refuses the start if observed evidence names the other mode, and the
 /// graph records the mode as inferred, not observed.
+///
+/// `uniform_index_mode` says the mode came from the function index alone,
+/// for an assumed entry with no mode evidence of its own: the graph is
+/// then saved as a distinct artifact that only such a request reuses (see
+/// [`reusable_graph`]).
 pub(crate) fn decompile_at_keeping_in_mode(
     root: &Path,
     binary_id: &str,
     address: u64,
     limit: usize,
     inferred_arm_mode: Option<crate::arm32::ArmMode>,
+    uniform_index_mode: bool,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
     decompile_at_keeping_with_entry_sync(
@@ -1020,6 +1081,7 @@ pub(crate) fn decompile_at_keeping_in_mode(
         open_image,
         false,
         inferred_arm_mode,
+        uniform_index_mode,
     )
 }
 
@@ -1031,7 +1093,12 @@ fn decompile_at_keeping_with_entry_sync(
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
     sync_entry: bool,
     inferred_arm_mode: Option<crate::arm32::ArmMode>,
+    uniform_index_mode: bool,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
+    ensure!(
+        !uniform_index_mode || inferred_arm_mode.is_some(),
+        "a mode from the function index needs the mode"
+    );
     ensure!(
         (1..=decomp_store::MAX_DECOMPILATION_PAGE_LINES).contains(&limit),
         "limit must be 1..={}",
@@ -1039,7 +1106,13 @@ fn decompile_at_keeping_with_entry_sync(
     );
     let limits = GRAPH_LOAD_LIMITS;
     let mut address = address;
-    let mut reusable = reusable_graph(root, binary_id, address)?;
+    let mut reusable = reusable_graph(
+        root,
+        binary_id,
+        address,
+        inferred_arm_mode,
+        uniform_index_mode,
+    )?;
     let mut selected_image = None;
     let unsupported = |message: String| {
         Ok((
@@ -1071,7 +1144,13 @@ fn decompile_at_keeping_with_entry_sync(
         }
         if canonical != address {
             address = canonical;
-            reusable = reusable_graph(root, binary_id, address)?;
+            reusable = reusable_graph(
+                root,
+                binary_id,
+                address,
+                inferred_arm_mode,
+                uniform_index_mode,
+            )?;
         }
         selected_image = Some(image);
     }
@@ -1116,8 +1195,13 @@ fn decompile_at_keeping_with_entry_sync(
                 inferred_arm_mode,
             )?;
             drop(image);
-            let (saved, decompiled, cached, output) =
-                publish_graph_and_decompilation(root, binary_id, graph, sync_entry)?;
+            let (saved, decompiled, cached, output) = publish_graph_and_decompilation(
+                root,
+                binary_id,
+                graph,
+                sync_entry,
+                uniform_index_mode,
+            )?;
             kept = output;
             (saved, decompiled, cached)
         }
@@ -1140,6 +1224,8 @@ fn decompile_at_keeping_with_entry_sync(
             instruction_count: saved.instruction_count,
             block_count: saved.block_count,
             cached: graph_cached,
+            unapplied_relocations: saved.unapplied_relocations,
+            unread_imports: saved.unread_imports,
         },
         decompilation: page,
         decompilation_cached,
@@ -1158,7 +1244,7 @@ fn render_graph(
     graph: analysis::FunctionGraph,
 ) -> Result<decompile::pipeline::Output> {
     let context = decompile::pipeline::Context::current();
-    let callees = decompile::callees::for_binary(root, binary_id, None);
+    let callees = decompile::callees::for_decompilation(root, binary_id, &graph)?;
     let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
     // A cancelled run skipped stages, so its output cannot be saved.
     ensure!(
@@ -1173,6 +1259,7 @@ fn publish_graph_and_decompilation(
     binary_id: &str,
     graph: analysis::FunctionGraph,
     sync_entry: bool,
+    uniform_index_mode: bool,
 ) -> Result<(
     store::SavedFunction,
     decomp_store::SavedDecompilation,
@@ -1181,11 +1268,12 @@ fn publish_graph_and_decompilation(
 )> {
     let address = graph.entry;
     let profile = decompile::pipeline::current_profile_for_graph(root, binary_id, &graph);
-    let staged = store::stage_function_unflushed(
+    let staged = store::stage_function_unflushed_with(
         root,
         binary_id,
         &graph,
         analysis::AnalysisProfile::Current,
+        uniform_index_mode,
     )?;
     let graph_id = staged.artifact_id().to_owned();
     drop(graph);
@@ -1833,6 +1921,221 @@ mod tests {
             .remove(0)
     }
 
+    // A stripped Cortex-A image. Return immediately at _start, leaving
+    // the next word unreferenced. At that word A32 sees MOV and BX LR,
+    // T32 sees BX LR (0x4770) or an unresolved BX R0 (0x4700).
+    const ARM_SLOT: u64 = 0x100ac;
+
+    fn arm32_slot(root: &Path, thumb: u16) -> String {
+        let mut bytes = include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf").to_vec();
+        let ret = 0xe12fff1e_u32.to_le_bytes();
+        bytes[0xa8..0xac].copy_from_slice(&ret);
+        bytes[0xac..0xb0].copy_from_slice(&(0xe3a00000 | u32::from(thumb)).to_le_bytes());
+        bytes[0xb0..0xb4].copy_from_slice(&ret);
+        import_fixture(root, &bytes)
+    }
+
+    #[test]
+    fn arm32_mode_edit_preserves_the_old_sweep_and_selects_the_current_definition() -> Result<()> {
+        use crate::{
+            annotations::{Source, tools::Writer},
+            arm32::ArmMode::{Arm, Thumb},
+            function_definitions::{self, Requested},
+            onecall::{self, Session, Subject},
+        };
+
+        for (original, current, thumb) in [
+            (Thumb, Arm, 0x4770),
+            (Arm, Thumb, 0x4770),
+            (Thumb, Arm, 0x4700),
+        ] {
+            let scratch = fixtures::Scratch::new("lookup-arm-mode");
+            let root = &scratch.0;
+            let binary = arm32_slot(root, thumb);
+            let open = |root: &Path| {
+                Ok((
+                    store::open_snapshot(root, &binary)?,
+                    open_image_in_store(root, &binary)?,
+                ))
+            };
+            let cache = onecall::IndexCache::default();
+            let define = |root: &Path, mode| -> Result<()> {
+                let opener = || open(root);
+                let mut session = Session::new(root, &binary, &opener);
+                session.cache = (root == scratch.0.as_path()).then_some(&cache);
+                let edit = function_definitions::define(
+                    &session,
+                    &[Requested {
+                        address: onecall::hex(ARM_SLOT | u64::from(mode == Thumb)),
+                        name: None,
+                    }],
+                    false,
+                    &Writer {
+                        by: Source::User,
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(edit["defined"], 1, "{edit}");
+                Ok(())
+            };
+            let decompile = |root: &Path| {
+                let opener = || open(root);
+                let mut session = Session::new(root, &binary, &opener);
+                // Asked again, a cold decompile would find the graph it saved.
+                session.budget = onecall::Budget::unbounded();
+                onecall::decompile(&session, &Subject::Address(ARM_SLOT), Default::default())
+            };
+            let mode_of = |pin: &str| -> Result<_> {
+                Ok(
+                    store::read_function_page_artifact(root, &binary, ARM_SLOT, 0, 1, Some(pin))?
+                        .arm_mode,
+                )
+            };
+
+            let probe = |mode| -> Result<()> {
+                let opener = || open(root);
+                for kept in [None, Some(&cache)] {
+                    let mut session = Session::new(root, &binary, &opener);
+                    session.cache = kept;
+                    // A32 owns the return at +4. T32 returns at the first halfword.
+                    let at = onecall::answered(&session, |session| {
+                        onecall::function_at(session, ARM_SLOT + 4)
+                    });
+                    assert_eq!(
+                        at["match"],
+                        if mode == Arm { "body" } else { "unresolved" },
+                        "{at}"
+                    );
+                }
+                Ok(())
+            };
+
+            define(root, original)?;
+            probe(original)?;
+            let plan = sweep::prepare_sweep(root, &binary, DiscoveryLimits::default())?;
+            define(root, current)?;
+            // Neither mode has a saved graph yet. The source must change.
+            probe(current)?;
+            let id = &plan.sweep_id;
+            let mut pending = plan.pending;
+            while pending > 0 {
+                let slice = sweep::run_sweep_slice(root, &binary, id, 8)?;
+                assert!(slice.pending < pending);
+                pending = slice.pending;
+            }
+            let old = swept_at(root, &binary, id, ARM_SLOT);
+            let old_graph = old.graph_artifact_id.as_deref().unwrap();
+            assert_eq!(mode_of(old_graph)?, Some(original));
+            if thumb == 0x4700 {
+                // Only the smaller sweep budget accepts this partial graph.
+                assert_eq!(old.graph_status, Some(AnalysisStatus::Partial));
+            }
+            let read_old = || {
+                decomp_store::read_decompilation_page(
+                    root,
+                    &binary,
+                    ARM_SLOT,
+                    old.decompilation_artifact_id.as_deref().unwrap(),
+                    0,
+                    128,
+                )
+            };
+            let page = read_old()?;
+            assert_eq!(page.artifact.graph_artifact_id, old_graph);
+            assert!(page.next_offset.is_none());
+
+            let cold = decompile(root)?;
+            let graph = cold["graph"]["artifact_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no graph in {cold}"));
+            assert_eq!(mode_of(graph)?, Some(current));
+            assert_eq!(cold["graph"]["cached"], false, "{cold}");
+            let reference = fixtures::Scratch::new("lookup-arm-mode-reference");
+            assert_eq!(arm32_slot(&reference.0, thumb), binary);
+            define(&reference.0, current)?;
+            let fresh = decompile(&reference.0)?;
+            assert_eq!(graph, fresh["graph"]["artifact_id"].as_str().unwrap());
+            assert_eq!(
+                cold["decompilation"]["artifact_id"],
+                fresh["decompilation"]["artifact_id"]
+            );
+
+            for (mode, pin) in [(current, graph), (original, old_graph)] {
+                if mode == original {
+                    define(root, original)?;
+                }
+                probe(mode)?;
+                let warm = decompile(root)?;
+                assert_eq!(warm["graph"]["cached"], true, "{warm}");
+                assert_eq!(warm["graph"]["artifact_id"], pin);
+                assert_eq!(warm["decompilation"]["graph_artifact_id"], pin);
+                assert_eq!(warm["decompilation"]["cached"], true);
+            }
+            let pinned = swept_at(root, &binary, id, ARM_SLOT);
+            assert_eq!(pinned.graph_artifact_id, old.graph_artifact_id);
+            assert_eq!(
+                pinned.decompilation_artifact_id,
+                old.decompilation_artifact_id
+            );
+            assert_eq!(
+                serde_json::to_value(read_old()?.lines)?,
+                serde_json::to_value(page.lines)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arm32_mode_filters_hints_and_both_graph_stores_before_ranking() -> Result<()> {
+        use crate::{
+            analysis::AnalysisProfile::Current,
+            arm32::ArmMode::{Arm, Thumb},
+        };
+
+        for batch in [false, true] {
+            let scratch = fixtures::Scratch::new("lookup-arm-mode-hints");
+            let root = &scratch.0;
+            let binary = arm32_slot(root, 0x4770);
+            let OpenedImage::Image(image) = open_image_in_store(root, &binary)? else {
+                panic!("expected an ARM image");
+            };
+            let save = |mode| -> Result<String> {
+                let graph = analysis::analyze_function_with_profile(
+                    &image,
+                    ARM_SLOT,
+                    GRAPH_LOAD_LIMITS,
+                    Current,
+                    Some(mode),
+                )?;
+                if batch {
+                    let (pin, staged) =
+                        store::stage_function_batch(root, &binary, &graph, Current)?;
+                    let mut writer = crate::batch_pack::BatchWriter::new(root, &binary)?;
+                    writer.append(staged.unwrap())?;
+                    writer.commit()?;
+                    Ok(pin)
+                } else {
+                    Ok(store::save_function(root, &binary, &graph)?.artifact_id)
+                }
+            };
+            let arm = save(Arm)?;
+            let thumb = save(Thumb)?;
+            let lookup = |mode| -> Result<String> {
+                Ok(reusable_graph(root, &binary, ARM_SLOT, mode, false)?
+                    .unwrap()
+                    .artifact_id)
+            };
+            // The one-instruction Thumb result cannot seed the unrestricted
+            // budget hint. That hint, once populated, cannot override Thumb.
+            assert_eq!(lookup(Some(Thumb))?, thumb);
+            assert_eq!(lookup(None)?, arm);
+            assert_eq!(lookup(Some(Thumb))?, thumb);
+            assert_eq!(lookup(Some(Arm))?, arm);
+            assert_eq!(lookup(None)?, arm);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_sweep_graph_cut_by_the_block_limit_is_not_reused() {
         let scratch = fixtures::Scratch::new("lookup-block-limit");
@@ -1934,7 +2237,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-elf-unguarded-tables-v1")
+                .ends_with("+reachable-disassembly-call-cycles-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")
@@ -2044,7 +2347,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-pe-signed-dispatch-v1")
+                .ends_with("+reachable-disassembly-call-cycles-v1")
         );
         let text: Vec<&str> = direct
             .decompilation

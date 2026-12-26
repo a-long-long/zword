@@ -47,6 +47,16 @@ builds with the `qa` feature: `cargo build --release --features qa`, and
 `cargo test --features qa` for its tests. A default build ignores the
 variable and says so in the log.
 
+The engine answers with `refinement` only while a binary has no function
+index, and the desktop lists functions before it decompiles one, so a
+scripted session cannot get that state from a real server. In a `qa` build
+`ZWORD_GUI_QA_FIRST_PASS=FILE` shows the first `decompile` of one function
+as the recorded first-pass reply in FILE (same binary ID and address; see
+`tests/fixtures/states/refine-pending.json`) and repeats its `retry`
+against the real server. With `ZWORD_GUI_QA_FIRST_PASS_KEEP=1` the repeats
+are shown as the recorded reply too, so the session ends in the "not
+refined" state.
+
 ### Where zword-mcp comes from
 
 Settings (File > Settings) holds an explicit path. When it is empty the GUI
@@ -167,6 +177,22 @@ Rules the code follows:
   `retry_after_ms`, and a `reply_budget_too_small` error retries the same row
   once at `retry_offset` with `required_bytes`. The GUI displays errors from
   the affected view.
+- A `decompile` answer with `refinement` is a first pass: it is shown at
+  once as "First-pass answer, refining…", and the worker repeats
+  `refinement.retry` (the engine's documented procedure) after 0.25, 1, 2
+  and 4 seconds, at most four times. The better answer replaces the first
+  pass; if none arrives the header says so and Details gives the reason.
+  The repeats stop when another function is selected.
+- Engine states are read from structured fields, each optional: the index
+  summary's `status`, `completeness.reasons` and `name_details`,
+  `graph.unapplied_relocations`, `decoded_names`, `coverage.limit_hit` and a
+  symbol's `demangle_scheme` (`mcp/states.rs`). Details lists every index
+  warning whole; the badge's tooltip stays short.
+- A symbol shows under the engine's `demangled` name in every pane, the raw
+  symbol in the tooltip and in Details. A filter text that names no listed
+  row is looked up with `find_function`, so a name copied from pseudocode
+  (mangled, decoded as `foo_int::bar`, or cut with an eight-digit tag) finds
+  its row.
 - Views read `AppState` and return actions; only `app.rs` turns actions into
   worker calls.
 
@@ -179,6 +205,7 @@ Rules the code follows:
 | `decompile` (`compact_evidence: true`, `detail: full`) | pseudocode lines with their source instruction address, size and bytes, call sites, statuses, pins; continued by `offset` when `next_offset` is set |
 | `read_pinned_function` | the instructions and bytes of the graph saved with the decompilation, paged by block |
 | `instructions_at` | exact citations missing from the loaded graph and linear disassembly |
+| `find_function` | the function filter: the rows a name names exactly or as pseudocode prints it |
 | `callers`, `callees` | paged direct transfers, with import slots kept separate from code addresses |
 | `search_strings`, `read_native_bytes` | paged string results and mapped byte ranges |
 | `annotations`, `annotate` | load and save function annotations with the current revision |

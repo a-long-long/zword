@@ -86,7 +86,15 @@ pub(crate) fn graph(blocks: Vec<Block>) -> FunctionGraph {
 }
 
 fn summary_of(graph: &FunctionGraph, nested: &[(u64, CalleeStack)]) -> CalleeStack {
-    summarize_graph(graph, &|_| false, &|_| None, &mut |address| {
+    summary_under(ReadRule::Outputs025, graph, nested)
+}
+
+fn summary_under(
+    rule: ReadRule,
+    graph: &FunctionGraph,
+    nested: &[(u64, CalleeStack)],
+) -> CalleeStack {
+    summarize_graph(rule, graph, &|_| false, &|_| None, &mut |address| {
         nested
             .iter()
             .find(|(known, _)| *known == address)
@@ -98,10 +106,22 @@ fn summary_of(graph: &FunctionGraph, nested: &[(u64, CalleeStack)]) -> CalleeSta
     })
 }
 
-fn pops(bytes: u16) -> CalleeStack {
+pub(crate) fn pops(bytes: u16) -> CalleeStack {
     CalleeStack {
         pops: Ok(bytes),
         ..CalleeStack::default()
+    }
+}
+
+/// An import that removes `bytes` of arguments. Nothing else is known of it.
+fn removing(bytes: u16) -> ImportEvidence {
+    ImportEvidence {
+        kind: I386Kind::Stdcall,
+        pops: bytes,
+        words: None,
+        basis: I386Basis::Decoration,
+        registers: 0,
+        reads: 0,
     }
 }
 
@@ -244,7 +264,7 @@ fn conditional_cleanup_stays_separate_from_proven_depth_and_propagates() {
     inner
         .warnings
         .push("unresolved indirect call at 0x402004".into());
-    let mut callee = summary_of(&inner, &[]);
+    let mut callee = summary_under(ReadRule::Before025, &inner, &[]);
     assert_eq!(callee.words(), ["unknown=depth-unknown", "args=4"]);
     callee.inferred_pops = retry(&inner, &[]);
     assert_eq!(callee.inferred_pops, Some(4));
@@ -321,7 +341,7 @@ fn an_unresolved_call_cannot_explain_away_a_bad_frame_or_a_tail_jump() {
             AnalysisProfile::I386CallerCleanup,
             &tail,
             &|_| true,
-            &|_| Some(4),
+            &|_| Some(removing(4)),
             &mut |_| unreachable!()
         ),
         None
@@ -460,6 +480,33 @@ fn the_stack_probe_is_recognised_byte_for_byte() {
     assert!(!is_stack_probe(&changed));
 }
 
+/// `cmp ecx, [0x40b3a0]; jne; return; jmp report`. The return is a plain
+/// one or, in newer code and only for the graphs of 0.2.5, `ret 0`. One
+/// that removes anything is another function's.
+#[test]
+fn the_cookie_check_returns_plainly_or_with_a_zero_pop() {
+    let known = |branch: &[u8], ret: &[u8]| {
+        let mut code = vec![0x3b, 0x0d, 0xa0, 0xb3, 0x40, 0];
+        code.extend_from_slice(branch);
+        code.extend_from_slice(ret);
+        code.extend_from_slice(&[0xe9, 0, 1, 0, 0]);
+        [false, true].map(|zero_pop| {
+            let compared = cookie_check(0x40_1000, &code, zero_pop);
+            assert!(compared.is_none_or(|address| address == 0x40_b3a0));
+            compared.is_some()
+        })
+    };
+    assert_eq!(known(&[0x75, 1], &[0xc3]), [true, true]);
+    assert_eq!(known(&[0x75, 2], &[0xf3, 0xc3]), [true, true]);
+    assert_eq!(known(&[0xf2, 0x75, 2], &[0xf2, 0xc3]), [true, true]);
+    assert_eq!(known(&[0x75, 3], &[0xc2, 0, 0]), [false, true]);
+    for pops in [[4, 0], [0, 1]] {
+        assert_eq!(known(&[0x75, 3], &[0xc2, pops[0], pops[1]]), [false; 2]);
+    }
+    // je instead of jne
+    assert_eq!(known(&[0x74, 3], &[0xc2, 0, 0]), [false; 2]);
+}
+
 fn import(library: &str, name: &str) -> PeImportTarget {
     use crate::pe_metadata::{PeImportTable, PeString};
     let string = |text: &str| PeString {
@@ -490,17 +537,17 @@ fn a_nonreturning_import_thunk_cannot_balance_the_retry() {
     )]);
     for name in ["ExitProcess", "_ExitProcess@4", "FreeLibraryAndExitThread"] {
         let target = import("KERNEL32.dll", name);
-        let bytes = import_evidence(&target).unwrap().pops;
         let summary = summarize_with_returns(
             AnalysisProfile::I386CallerCleanup,
             &thunk,
             &|_| true,
-            &|_| Some(bytes),
+            &|_| import_evidence(&target).ok(),
             &mut |_| unreachable!(),
             &|_| noreturn_import(&target),
         );
         assert!(summary.noreturn_import, "{name}");
-        assert_eq!(summary.pops, Ok(bytes)); // original evidence is unchanged
+        // The original evidence is unchanged.
+        assert_eq!(summary.pops, Ok(import_evidence(&target).unwrap().pops));
         assert_eq!(retry(&body, &[(0x403000, summary)]), None, "{name}");
     }
     assert!(!noreturn_import(&import("KERNEL32.dll", "CloseHandle")));
@@ -523,7 +570,7 @@ fn a_direct_import_call_that_never_returns_vetoes_an_otherwise_balanced_retry() 
             AnalysisProfile::I386CallerCleanup,
             &body,
             &|slot| slot == 0x402000,
-            &|_| Some(import_evidence(&target).unwrap().pops),
+            &|_| import_evidence(&target).ok(),
             &mut |_| unreachable!(),
             &|slot| slot == 0x402000 && noreturn_import(&target),
         );
@@ -575,7 +622,7 @@ fn effects_of(blocks: &[IrBlock], address: u64) -> Vec<Effect> {
         .unwrap()
 }
 
-fn warn(graph: &mut FunctionGraph, target: u64, summary: &CalleeStack) {
+pub(crate) fn warn(graph: &mut FunctionGraph, target: u64, summary: &CalleeStack) {
     let mut summaries = BTreeMap::new();
     summaries.insert(target, summary.words());
     graph.warnings.extend(crate::callee_effects::warnings(
@@ -701,6 +748,8 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
                 stack_words: Some(1),
+                reads: None,
+                edx_alone: false,
             }),
             ..
         }]
@@ -787,6 +836,8 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
             callee_pops: 8,
             stack_words: Some(2),
             basis: I386Basis::CalleeCode,
+            reads: None,
+            edx_alone: false,
         }
     );
     assert_eq!(*pop, stack_pop(8));
@@ -840,6 +891,8 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                     callee_pops: 0,
                     stack_words: Some(1),
                     basis: I386Basis::CallerCleanup,
+                    reads: None,
+                    edx_alone: false,
                 }),
                 ..
             }]
@@ -864,6 +917,8 @@ fn the_header_names_each_convention_with_its_basis() {
             callee_pops: 0,
             stack_words: None,
             basis,
+            reads: None,
+            edx_alone: false,
         }))
     };
     let text = header_conventions(
@@ -944,16 +999,20 @@ fn a_modeled_caller_decompiles_with_its_arguments_and_a_known_stack() {
 
 /// The convention `own_convention` reads from one hand-built body.
 fn own(code: &[u8]) -> I386Call {
+    own_under(ReadRule::Outputs025, code)
+}
+
+fn own_under(rule: ReadRule, code: &[u8]) -> I386Call {
     let graph = graph(vec![block(0x401000, code, &[])]);
     let ir = crate::ir::lift_function_for_schema(&graph, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    match own_convention(&ir) {
+    match own_convention(rule, &ir, &Default::default()) {
         CallConvention::I386(call) => call,
         other => panic!("unexpected convention: {other:?}"),
     }
 }
 
 /// The parameter names of a decompiled function's header line, in order.
-fn parameter_names(header: &str) -> Vec<String> {
+pub(crate) fn parameter_names(header: &str) -> Vec<String> {
     let inside = header
         .split_once('(')
         .expect("a header has an argument list")
@@ -1028,7 +1087,8 @@ fn a_register_read_in_a_later_block_is_still_an_argument() {
         block(0x40100a, &[0x8b, 0xc2, 0xc3], &[]),
     ]);
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(ReadRule::Outputs025, &ir, &Default::default())
+    else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1058,7 +1118,8 @@ fn a_byte_written_on_every_path_is_no_entry_value_where_paths_join() {
     ]);
     assert_eq!(body.blocks[1].instructions[0].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(ReadRule::Outputs025, &ir, &Default::default())
+    else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1080,7 +1141,8 @@ fn a_frame_pointer_the_body_does_not_set_does_not_veto_the_arguments() {
     let body = graph(vec![block(0x401000, &code, &[])]);
     assert_eq!(body.blocks[0].instructions[1].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(ReadRule::Outputs025, &ir, &Default::default())
+    else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1107,7 +1169,8 @@ fn an_entry_register_written_first_or_saved_for_a_local_is_no_argument() {
     let caller = graph(vec![block(0x401000, &code, &[])]);
     assert_eq!(caller.blocks[0].instructions[0].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(ReadRule::Outputs025, &ir, &Default::default())
+    else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1117,10 +1180,18 @@ fn an_entry_register_written_first_or_saved_for_a_local_is_no_argument() {
 }
 
 #[test]
-fn a_partial_write_leaves_a_wider_entry_read_an_argument() {
-    // mov cl, 1; mov eax, ecx; ret: the high bytes are still the entry value.
+fn a_byte_the_body_wrote_is_no_entry_value() {
+    // mov cl, 1; mov eax, ecx; ret: the high bytes are still the entry value,
+    // which counted before 0.2.5.
+    let wide = [0xb1, 0x01, 0x8b, 0xc1, 0xc3];
+    let before = own_under(ReadRule::Before025, &wide).kind;
     assert_eq!(
-        own(&[0xb1, 0x01, 0x8b, 0xc1, 0xc3]).kind,
+        (before, own(&wide).kind),
+        (I386Kind::Thiscall, I386Kind::Cdecl)
+    );
+    // mov ch, 1; mov eax, ecx; ret: CL is the entry value's.
+    assert_eq!(
+        own(&[0xb5, 0x01, 0x8b, 0xc1, 0xc3]).kind,
         I386Kind::Thiscall
     );
     // mov cl, 1; mov al, cl; ret: the read is the byte the body wrote.
@@ -1135,6 +1206,180 @@ fn a_partial_write_leaves_a_wider_entry_read_an_argument() {
         own(&[0xb5, 0x01, 0xb1, 0x02, 0x66, 0x89, 0xc8, 0xc3]).kind,
         I386Kind::Cdecl
     );
+}
+
+/// Setting a register to a constant with `or reg, -1` or `and reg, 0` reads
+/// nothing of it, and neither does the `lea reg, [reg]` that aligns a loop:
+/// no argument of the function, and none at a call of it. What depends on
+/// the old value still counts.
+#[test]
+fn a_constant_or_a_filler_reads_no_entry_register() {
+    use I386Kind::{Cdecl, Fastcall, Thiscall};
+    // The code, what it is, and its convention before 0.2.5 and now.
+    let cases: [(&[u8], &str, I386Kind, I386Kind); 16] = [
+        (
+            &[0x83, 0xca, 0xff, 0x8b, 0xc2, 0xc3],
+            "or edx, -1; mov eax, edx",
+            Fastcall,
+            Cdecl,
+        ),
+        (
+            &[0x81, 0xc9, 0xff, 0xff, 0xff, 0xff, 0x8b, 0xc1, 0xc3],
+            "or ecx, 0ffffffffh; mov eax, ecx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x83, 0xe1, 0x00, 0x8b, 0xc1, 0xc3],
+            "and ecx, 0; mov eax, ecx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x80, 0xc9, 0xff, 0x8a, 0xc1, 0xc3],
+            "or cl, 0ffh; mov al, cl",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x66, 0x83, 0xc9, 0xff, 0x66, 0x8b, 0xc1, 0xc3],
+            "or cx, -1; mov ax, cx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x8d, 0x49, 0x00, 0x8b, 0x4c, 0x24, 0x04, 0x8b, 0xc1, 0xc3],
+            "lea ecx, [ecx+0]; mov ecx, [esp+4]; mov eax, ecx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[
+                0x8d, 0x89, 0, 0, 0, 0, 0x8b, 0x4c, 0x24, 0x04, 0x8b, 0xc1, 0xc3,
+            ],
+            "lea ecx, [ecx+00000000h]; mov ecx, [esp+4]; mov eax, ecx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x8b, 0xc9, 0x8b, 0x4c, 0x24, 0x04, 0x8b, 0xc1, 0xc3],
+            "mov ecx, ecx; mov ecx, [esp+4]; mov eax, ecx",
+            Cdecl,
+            Cdecl,
+        ),
+        (
+            &[0x8b, 0xc9, 0x8b, 0x01, 0xc3],
+            "mov ecx, ecx; mov eax, [ecx]",
+            Thiscall,
+            Thiscall,
+        ),
+        (
+            &[0x83, 0xce, 0xff, 0x8b, 0x01, 0x03, 0xc6, 0xc3],
+            "or esi, -1; mov eax, [ecx]; add eax, esi",
+            Cdecl,
+            Thiscall,
+        ),
+        (
+            &[0x8d, 0x49, 0x00, 0x8b, 0x01, 0xc3],
+            "lea ecx, [ecx+0]; mov eax, [ecx]",
+            Thiscall,
+            Thiscall,
+        ),
+        (
+            &[0x80, 0xc9, 0xff, 0x8b, 0xc1, 0xc3],
+            // The lowest byte is the function's own from here on.
+            "or cl, 0ffh; mov eax, ecx",
+            Thiscall,
+            Cdecl,
+        ),
+        (
+            &[0x81, 0xc9, 0xff, 0x00, 0x00, 0x00, 0x8b, 0xc1, 0xc3],
+            "or ecx, 0ffh; mov eax, ecx",
+            Thiscall,
+            Thiscall,
+        ),
+        (
+            &[0x83, 0xe1, 0xff, 0x8b, 0xc1, 0xc3],
+            "and ecx, -1; mov eax, ecx",
+            Thiscall,
+            Thiscall,
+        ),
+        (
+            &[0x83, 0xe2, 0x01, 0x8b, 0xc2, 0xc3],
+            "and edx, 1; mov eax, edx",
+            Fastcall,
+            Fastcall,
+        ),
+        (
+            &[0x8d, 0x49, 0x04, 0x8b, 0xc1, 0xc3],
+            "lea ecx, [ecx+4]; mov eax, ecx",
+            Thiscall,
+            Thiscall,
+        ),
+    ];
+    for (code, name, before, now) in cases {
+        for (rule, expected) in [(ReadRule::Before025, before), (ReadRule::Outputs025, now)] {
+            assert_eq!(own_under(rule, code).kind, expected, "{name}, {rule:?}");
+            // A caller learns the same registers of it.
+            let summary = summary_under(rule, &graph(vec![block(0x401000, code, &[])]), &[]);
+            let taken = match (summary.other, summary.ecx, summary.edx) {
+                (Some(_), ..) | (None, false, false) => Cdecl,
+                (None, true, false) => Thiscall,
+                (None, _, true) => Fastcall,
+            };
+            assert_eq!(taken, expected, "{name}, {rule:?}: {:?}", summary.words());
+        }
+    }
+}
+
+/// `lea esp, [esp]` in front of a loop leaves the stack where it was.
+#[test]
+fn a_filler_of_the_stack_pointer_keeps_its_place() {
+    // push esi; lea esp, [esp+0]; mov eax, [ecx]; pop esi; ret 4
+    for filler in [
+        &[0x8d, 0x64, 0x24, 0x00][..],
+        &[0x8d, 0xa4, 0x24, 0, 0, 0, 0],
+        &[0x8b, 0xe4],
+    ] {
+        let code = [&[0x56][..], filler, &[0x8b, 0x01, 0x5e, 0xc2, 4, 0]].concat();
+        let summary = summary_of(&graph(vec![block(0x401000, &code, &[])]), &[]);
+        assert_eq!(summary.pops, Ok(4), "{filler:02x?}");
+        assert!(summary.ecx && summary.other.is_none(), "{filler:02x?}");
+    }
+}
+
+/// The C runtime's `isalnum`: `or edx, -1` stood for two parameters nobody
+/// passes. A text of an earlier version keeps them.
+#[test]
+fn a_function_that_sets_its_registers_first_shows_no_register_parameter() {
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+    // mov eax, [esp+4]; or edx, -1; cmp eax, edx; movzx ecx, al;
+    // cmove ecx, edx; mov eax, ecx; ret
+    let code = [
+        0x8b, 0x44, 0x24, 0x04, 0x83, 0xca, 0xff, 0x3b, 0xc2, 0x0f, 0xb6, 0xc8, 0x0f, 0x44, 0xca,
+        0x8b, 0xc1, 0xc3,
+    ];
+    let graph = graph(vec![block(0x401000, &code, &[])]);
+    for (requested, expected) in [
+        (profile::current(), &["stack_4"][..]),
+        (
+            profile::before_outputs_025(),
+            &["ecx", "edx", "stack_4"][..],
+        ),
+    ] {
+        let output = run(&graph, &Context::for_profile(requested));
+        let lines = &output.decompilation.lines;
+        let header = lines
+            .iter()
+            .find(|line| line.text.contains("sub_401000("))
+            .expect("a function header");
+        assert_eq!(parameter_names(&header.text), expected);
+        assert_eq!(
+            output.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete
+        );
+    }
 }
 
 #[test]
@@ -1159,6 +1404,51 @@ fn an_unconventional_entry_register_keeps_the_returns_convention() {
         (order.kind, order.basis),
         (I386Kind::Cdecl, I386Basis::OwnReturns)
     );
+}
+
+/// A register no convention passes keeps ECX and EDX out of the header only
+/// where the body takes a value from it, not where it works with a byte it
+/// wrote there, and not where `bsr` or `bsf` would leave it as it was.
+#[test]
+fn a_register_the_body_sets_itself_does_not_veto_the_arguments() {
+    use I386Kind::{Cdecl, Fastcall, Thiscall};
+    let cases: [(&[u8], &str, I386Kind, I386Kind); 5] = [
+        (
+            &[0x8a, 0x1a, 0x8d, 0x43, 0xcc, 0x03, 0xc1, 0xc3],
+            "mov bl, [edx]; lea eax, [ebx-34h]; add eax, ecx",
+            Cdecl,
+            Fastcall,
+        ),
+        (
+            &[0x0f, 0xbd, 0xc1, 0x40, 0xc3],
+            "bsr eax, ecx; inc eax",
+            Cdecl,
+            Thiscall,
+        ),
+        (
+            &[0x0f, 0xbc, 0xc1, 0x40, 0xc3],
+            "bsf eax, ecx; inc eax",
+            Cdecl,
+            Thiscall,
+        ),
+        // A value may stay in EAX.
+        (
+            &[0x85, 0xc9, 0x0f, 0x45, 0xc1, 0x40, 0xc3],
+            "test ecx, ecx; cmovne eax, ecx; inc eax",
+            Cdecl,
+            Cdecl,
+        ),
+        (
+            &[0x03, 0xc3, 0x03, 0xc1, 0xc3],
+            "add eax, ebx; add eax, ecx",
+            Cdecl,
+            Cdecl,
+        ),
+    ];
+    for (code, text, before, now) in cases {
+        assert_eq!(own_under(ReadRule::Before025, code).kind, before, "{text}");
+        assert_eq!(own(code).kind, now, "{text}");
+    }
 }
 
 #[test]
@@ -1244,7 +1534,12 @@ fn thiscall_and_cdecl_functions_decompile_with_their_arguments() {
 /// One block at 0x401000 whose import slots from 0x402060 up are `imports`
 /// of KERNEL32.dll.
 pub(crate) fn importing_graph(code: &[u8], imports: &[&str]) -> FunctionGraph {
-    let mut graph = graph(vec![block(0x401000, code, &[])]);
+    importing(graph(vec![block(0x401000, code, &[])]), imports)
+}
+
+/// `graph` in an image whose import slots from 0x402060 up are `imports` of
+/// KERNEL32.dll.
+pub(crate) fn importing(mut graph: FunctionGraph, imports: &[&str]) -> FunctionGraph {
     let mut slots = crate::pe_metadata::PeImportIndex::new();
     for (index, name) in imports.iter().enumerate() {
         let slot = 0x402060 + 4 * index as u64;
@@ -1313,3 +1608,8 @@ fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
     let record = moved.blocks[0].instructions[1].clone();
     assert_eq!(witnessed_import_slot(&moved.blocks, &record), None);
 }
+
+#[path = "x86_32_words_tests.rs"]
+mod pushed_words;
+#[path = "x86_32_restores_tests.rs"]
+mod restored_depth;

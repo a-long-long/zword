@@ -450,6 +450,17 @@ fn lift_rv64(
                     ),
                 },
             };
+            // The jump of a PLT entry, which links `t1` for the lazy resolver
+            // ([`riscv::Pairing`]).
+            if rd != ZERO && record.flow == "indirect_branch" {
+                return exact(vec![
+                    write(rd, constant(next, 64)),
+                    Effect::Branch {
+                        target,
+                        condition: None,
+                    },
+                ]);
+            }
             transfer(instruction, target, next)
         }
         _ => None,

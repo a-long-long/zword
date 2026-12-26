@@ -25,14 +25,17 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernelcache::{CPU_TYPE_ARM64, Kernelcache, Status};
+use crate::kernelcache::{CPU_TYPE_ARM64, Evidence, Kernelcache, Status};
 use crate::xnu_tables;
 
 /// Bump when the analysis output changes so cached results are rebuilt.
 /// 2: kmod_info start/stop at their packed offsets, `nosys` for sysent
 /// entry 0, sound register tracking for loads, atomics and writeback.
 /// 3: a panic-string name is given only to the one function that prints it.
-pub const ANALYSIS_VERSION: u32 = 3;
+/// 4: only name file-backed kmod_info records with a non-null address,
+/// recognize IOKit class literals in validated executable __TEXT, and
+/// extend the IOKit virtual method labels.
+pub const ANALYSIS_VERSION: u32 = 4;
 /// `kmod_info.start` and `.stop` (64-bit, `#pragma pack(4)`).
 pub const KMOD_INFO_START: u64 = 180;
 pub const KMOD_INFO_STOP: u64 = 188;
@@ -172,12 +175,12 @@ pub struct VirtualMethod {
     pub slot_address: u64,
     pub target: u64,
     pub name: String,
-    /// True when the parent class has the same function in this slot.
+    /// True when the parent has the same target and diversity in this slot.
     pub inherited: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pac_diversity: Option<u16>,
     /// Known mangled name whose `ptrauth_string_discriminator` equals the
-    /// slot's diversity, when one does.
+    /// slot's diversity and agrees with its class lineage, when unambiguous.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub discriminator_match: Option<String>,
 }
@@ -1118,11 +1121,16 @@ impl<'a> Analyzer<'a> {
         found
     }
 
-    fn kmod_entries(&mut self) -> Vec<KextEntry> {
+    fn kmod_entries(&mut self) -> (Vec<KextEntry>, usize) {
         let cache = self.cache;
         let mut entries = Vec::new();
+        let mut incomplete = 0;
         for image in &cache.images {
-            let Some(info) = image.kmod_info else {
+            let partial_module =
+                image.evidence == Evidence::MergedPrelink && image.status != Status::Complete;
+            // Interface-only extensions can explicitly record a null pointer.
+            let Some(info) = image.kmod_info.filter(|&address| address != 0) else {
+                incomplete += usize::from(partial_module);
                 continue;
             };
             // struct kmod_info (libkern/libkern/kmod.h) is declared under
@@ -1130,25 +1138,54 @@ impl<'a> Analyzer<'a> {
             // name[64] 16, version[64] 80, reference_count 144,
             // reference_list 148, address 156, size 164, hdr_size 172,
             // start 180, stop 188 (sizeof 196, as kmod_info_64_v1_t).
-            let text = |offset: u64| {
-                let mut bytes = [0u8; 64];
-                cache.read_va(info + offset, &mut bytes).ok()?;
+            // Check the entire address range before adding any field offsets.
+            let mut record = [0u8; KMOD_INFO_STOP as usize + 8];
+            if !cache.read_kmod_info(info, &mut record) {
+                incomplete += 1;
+                continue;
+            }
+            incomplete += usize::from(partial_module);
+            let text = |offset: usize| {
+                let bytes = &record[offset..offset + 64];
                 let end = bytes.iter().position(|&b| b == 0).unwrap_or(64);
                 std::str::from_utf8(&bytes[..end])
                     .ok()
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             };
+            // A merged record can be readable while its code interval is
+            // missing or contradicted by one of these pointers. Keep the
+            // metadata, but do not name another module's code for this one.
+            let entry_point = |offset| {
+                if partial_module {
+                    return None;
+                }
+                cache.code_pointer(info.checked_add(offset)?)
+            };
             let entry = KextEntry {
                 bundle_id: image.bundle_id.clone(),
                 kmod_info: info,
                 name: text(16),
                 version: text(80),
-                start: cache.code_pointer(info + KMOD_INFO_START),
-                stop: cache.code_pointer(info + KMOD_INFO_STOP),
+                start: entry_point(KMOD_INFO_START),
+                stop: entry_point(KMOD_INFO_STOP),
             };
             entries.push(entry);
         }
+        // With chained fixups code_pointer returns only a decoded slot.
+        // The record address is observed even when a callable address
+        // depends on the inferred local collection level.
+        let entry_confidence = if matches!(
+            cache.fixup_summary,
+            crate::kernelcache::FixupSummary::Chained {
+                inferred_local_level: Some(_),
+                ..
+            }
+        ) {
+            Confidence::InferredHigh
+        } else {
+            Confidence::Observed
+        };
         for entry in &entries {
             if let Some(start) = entry.start {
                 self.push_name(
@@ -1156,7 +1193,7 @@ impl<'a> Analyzer<'a> {
                     format!("{}::kmod_start", entry.bundle_id),
                     NameKind::Function,
                     NameSource::KmodInfo,
-                    Confidence::Observed,
+                    entry_confidence,
                 );
             }
             if let Some(stop) = entry.stop {
@@ -1165,7 +1202,7 @@ impl<'a> Analyzer<'a> {
                     format!("{}::kmod_stop", entry.bundle_id),
                     NameKind::Function,
                     NameSource::KmodInfo,
-                    Confidence::Observed,
+                    entry_confidence,
                 );
             }
             self.push_name(
@@ -1176,7 +1213,7 @@ impl<'a> Analyzer<'a> {
                 Confidence::Observed,
             );
         }
-        entries
+        (entries, incomplete)
     }
 
     fn symbol_tables(&mut self) -> usize {
@@ -1218,26 +1255,89 @@ impl<'a> Analyzer<'a> {
         getmeta: &[(u64, u64)],
     ) -> (Option<u64>, Vec<IokitClass>) {
         let cache = self.cache;
-        // Count calls whose second argument names a C++ class.
+        let literals = executable_class_literals(cache);
+        // A static metaclass needs writable storage, often in the zero-fill
+        // tail of __DATA. Validate the declared mapping, not just file bytes.
+        let storage = IokitSpans::new(cache.top.segments.iter().filter_map(|s| {
+            if s.initial_protection & 2 == 0
+                || s.executable()
+                || (s.file_size != 0 && s.file_offset.checked_add(s.file_size)? > cache.source.size)
+            {
+                return None;
+            }
+            Some((s.vmaddr, s.vmaddr.checked_add(s.vmsize)?))
+        }));
+        // The scan follows executable segment permissions. Exclude typed
+        // literal sections in both the collection and embedded images, even
+        // when a malformed declaration cannot supply class names.
+        let pools = IokitSpans::new(
+            std::iter::once(&cache.top)
+                .chain(cache.images.iter().filter_map(|image| image.macho.as_ref()))
+                .flat_map(|image| &image.segments)
+                .flat_map(|segment| &segment.sections)
+                .filter(|s| s.name == "__cstring" || matches!(s.flags & 0xff, 2..=5 | 0xe))
+                .map(|s| (s.address, s.address.saturating_add(s.size))),
+        );
+        let instruction = |pc: u64| {
+            if pc == 0
+                || pc & 3 != 0
+                || pools.end_at(pc + 3) > pc
+                || !cache.is_executable(pc)
+                || !cache.is_executable(pc + 3)
+            {
+                return None;
+            }
+            cache.u32_va(pc)
+        };
+        // Count distinct metaclasses per destination, never repeated calls
+        // for the same object.
+        let mut votes = HashSet::new();
         let mut counts: HashMap<u64, usize> = HashMap::new();
         let mut named: Vec<(CallSite, String)> = Vec::new();
         for site in ctor_sites {
             let (Some(this), Some(name_address)) = (site.args[0], site.args[1]) else {
                 continue;
             };
-            if cache.is_executable(this) {
+            if this == 0
+                || this & 7 != 0
+                || storage.end_at(this).saturating_sub(this) < 8
+                || cache.is_executable(this)
+                || pools.end_at(this + 7) > this
+            {
                 continue;
             }
-            let Some(name) = self.string_at(name_address) else {
+            let Some(direct) = instruction(site.site).and_then(|word| bl_target(word, site.site))
+            else {
                 continue;
             };
-            if !is_class_name(&name) {
+            if instruction(site.target).is_none()
+                || (direct != site.target && instruction(direct).is_none())
+            {
+                continue;
+            }
+            let name = if let Some(pool) = &literals
+                && pool.contains(&name_address)
+            {
+                // Include the NUL in the bound, even for the final literal.
+                let limit = (pool.end - name_address).min(MAX_STRING as u64);
+                cache.c_string(name_address, limit as usize)
+            } else {
+                self.string_at(name_address)
+            };
+            let Some(name) = name else {
+                continue;
+            };
+            if !is_class_name(&name) || !votes.insert((site.target, this)) {
                 continue;
             }
             *counts.entry(site.target).or_default() += 1;
             named.push((*site, name));
         }
-        let Some((&best, &best_count)) = counts.iter().max_by_key(|(_, count)| **count) else {
+        drop(votes);
+        let Some((&best, &best_count)) = counts
+            .iter()
+            .max_by_key(|&(&target, &count)| (count, std::cmp::Reverse(target)))
+        else {
             return (None, Vec::new());
         };
         if best_count < 3 {
@@ -1350,8 +1450,8 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.name_methods(&mut classes);
-        // Keep only the slots a class introduces or overrides; inherited
-        // slots are resolved through the superclass when presented.
+        // Only identical entries can be reconstructed from the parent.
+        // Keep a child's differing (including absent) diversity in the cache.
         for class in &mut classes {
             class.slot_count = class.methods.len();
             class.methods.retain(|method| !method.inherited);
@@ -1359,65 +1459,84 @@ impl<'a> Analyzer<'a> {
         (Some(best), classes)
     }
 
-    /// Mark inherited slots and name each method once, by the class that
-    /// introduces it; overrides keep the parent's slot label.
+    /// Mark identical inherited slots and name each method once, by the
+    /// class that introduces it.
     fn name_methods(&mut self, classes: &mut [IokitClass]) {
-        let index_of: HashMap<String, usize> = classes
-            .iter()
-            .enumerate()
-            .map(|(index, class)| (class.name.clone(), index))
-            .collect();
-        // Ancestor chains, bounded against cycles.
+        // A repeated class name cannot establish which declaration owns a
+        // slot. Leave the entire affected chain structural, including cycles.
+        let mut index_of = HashMap::new();
+        for (index, class) in classes.iter().enumerate() {
+            index_of
+                .entry(class.name.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(index));
+        }
         let ancestors = |start: usize| {
             let mut chain = Vec::new();
-            let mut current = classes[start].superclass.clone();
-            while let Some(name) = current {
-                let Some(&index) = index_of.get(&name) else {
-                    break;
-                };
-                if chain.contains(&index) || chain.len() > 64 {
-                    break;
+            let mut current = start;
+            loop {
+                let class = &classes[current];
+                if index_of[class.name.as_str()] != Some(current) {
+                    return None;
                 }
-                chain.push(index);
-                current = classes[index].superclass.clone();
+                let Some(name) = class.superclass.as_deref() else {
+                    return Some(chain);
+                };
+                let parent = index_of.get(name).copied().flatten()?;
+                if parent == start
+                    || chain.contains(&parent)
+                    || chain.len() >= 64
+                    || class.super_metaclass != Some(classes[parent].metaclass)
+                {
+                    return None;
+                }
+                chain.push(parent);
+                current = parent;
             }
-            chain
         };
-        let chains: Vec<Vec<usize>> = (0..classes.len()).map(ancestors).collect();
+        let chains: Vec<_> = (0..classes.len()).map(ancestors).collect();
         // Depth order: parents are labelled before children.
         let mut order: Vec<usize> = (0..classes.len()).collect();
-        order.sort_by_key(|&index| chains[index].len());
+        order.sort_by_key(|&index| chains[index].as_ref().map_or(usize::MAX, Vec::len));
         let known = known_discriminators();
+        // Carry only the known keys of each lineage, never rescan entire
+        // ancestor vtables for each descendant slot. Leaves need no cache.
+        let parents: HashSet<_> = chains
+            .iter()
+            .flatten()
+            .filter_map(|c| c.first().copied())
+            .collect();
+        let mut positions: HashMap<usize, SlotPositions> = HashMap::new();
         for &index in &order {
-            let parent = chains[index].first().copied();
-            let lineage: Vec<String> = std::iter::once(classes[index].name.clone())
-                .chain(chains[index].iter().map(|&i| classes[i].name.clone()))
-                .collect();
-            let parent_methods: Vec<(u64, String)> = parent
-                .map(|parent| {
-                    classes[parent]
-                        .methods
-                        .iter()
-                        .map(|method| (method.target, method.name.clone()))
-                        .collect()
-                })
+            let Some(chain) = &chains[index] else {
+                continue;
+            };
+            // A class without a recovered vtable contributes no new keys.
+            // Descendants can use the nearest ancestor's positions directly.
+            if classes[index].methods.is_empty() {
+                continue;
+            }
+            let mut slots = chain
+                .iter()
+                .find_map(|i| positions.get(i))
+                .cloned()
                 .unwrap_or_default();
-            for method in &mut classes[index].methods {
-                if let Some(diversity) = method.pac_diversity
-                    && let Some((declaring, mangled, label)) = known.get(&diversity)
-                    && lineage.iter().any(|name| name == declaring)
-                {
-                    method.discriminator_match = Some((*mangled).to_owned());
-                    method.name = (*label).to_owned();
-                }
-                if let Some((target, label)) = parent_methods.get(method.slot) {
-                    method.inherited = *target == method.target;
-                    if method.discriminator_match.is_none() && method.name != "getMetaClass" {
-                        method.name = label.clone();
-                    }
-                }
+            let mut methods = std::mem::take(&mut classes[index].methods);
+            label_slots(
+                &mut methods,
+                &classes[index].name,
+                classes,
+                chain,
+                &known,
+                &mut slots,
+            );
+            classes[index].methods = methods;
+            if parents.contains(&index) && !slots.is_empty() {
+                positions.insert(index, slots);
             }
         }
+        drop(positions);
+        drop(chains);
         let mut named: HashSet<u64> = HashSet::new();
         for &index in &order {
             let class = &classes[index];
@@ -1749,6 +1868,83 @@ fn vtable_around(cache: &Kernelcache, slot: u64) -> Option<(u64, VtableEntries)>
     Some((start, entries))
 }
 
+/// Prefix maxima give bounded range checks even with overlapping sections.
+/// Endpoints are exclusive. An empty or overflowing mapping gives no storage.
+struct IokitSpans(Vec<(u64, u64)>);
+
+impl IokitSpans {
+    fn new(spans: impl Iterator<Item = (u64, u64)>) -> Self {
+        let mut spans: Vec<_> = spans.filter(|&(start, end)| start < end).collect();
+        spans.sort_unstable();
+        let mut high = 0;
+        for (_, end) in &mut spans {
+            high = high.max(*end);
+            *end = high;
+        }
+        Self(spans)
+    }
+
+    fn end_at(&self, address: u64) -> u64 {
+        let next = self.0.partition_point(|&(start, _)| start <= address);
+        self.0[..next].last().map_or(0, |&(_, end)| end)
+    }
+}
+
+/// Some prelinked kernels map their literal pool read-execute. Validate the
+/// top-level declaration once, never once per candidate constructor call.
+fn executable_class_literals(cache: &Kernelcache) -> Option<std::ops::Range<u64>> {
+    let text = cache.top.segment("__TEXT")?;
+    let strings = text.sections.iter().find(|s| s.name == "__cstring")?;
+    if cache.top.file_type != crate::kernelcache::MH_EXECUTE
+        || text.initial_protection != 5 // VM_PROT_READ | VM_PROT_EXECUTE
+        || text.flags & 1 != 0 // SG_HIGHVM places padding before the file bytes
+        || strings.segment != text.name
+        || strings.flags != crate::dyld_macho::S_CSTRING_LITERALS
+        || strings.size == 0
+    {
+        return None;
+    }
+    let start = strings.address;
+    let end = start.checked_add(strings.size)?;
+    let offset = u64::from(strings.file_offset);
+    let file_end = offset.checked_add(strings.size)?;
+    if text.file_offset.checked_add(start.checked_sub(text.vmaddr)?)? != offset
+        || end > text.vmaddr.checked_add(text.vmsize)?
+        || file_end > text.file_offset.checked_add(text.file_size)?
+        || file_end > cache.source.size
+        // Skip the Mach-O header and its sizeofcmds bytes of load commands.
+        || offset < 32 + u64::from(cache.source.u32_at(20).ok()?)
+    {
+        return None;
+    }
+
+    // A matching offset at both ends can hide another mapping in the middle.
+    // Reject conflicting section types and aliases of the same file bytes too.
+    let overlaps = |address: u64, size: u64, lo: u64, hi: u64| {
+        size != 0 && address < hi && address.saturating_add(size) > lo
+    };
+    for segment in &cache.top.segments {
+        if !std::ptr::eq(segment, text)
+            && (segment.name == "__TEXT"
+                || overlaps(segment.vmaddr, segment.vmsize, start, end)
+                || overlaps(segment.file_offset, segment.file_size, offset, file_end))
+        {
+            return None;
+        }
+        for other in &segment.sections {
+            if !std::ptr::eq(other, strings)
+                && ((other.segment == "__TEXT" && other.name == "__cstring")
+                    || overlaps(other.address, other.size, start, end)
+                    || (!matches!(other.flags & 0xff, 1 | 0xc | 0x12) // zero-fill types
+                        && overlaps(u64::from(other.file_offset), other.size, offset, file_end)))
+            {
+                return None;
+            }
+        }
+    }
+    Some(start..end)
+}
+
 fn is_class_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     !bytes.is_empty()
@@ -1763,10 +1959,125 @@ fn is_function_name(text: &str) -> bool {
     is_class_name(text) && text.len() >= 4 && text.bytes().any(|b| b.is_ascii_lowercase())
 }
 
-/// `ptrauth_string_discriminator` values of well-known virtual methods:
-/// diversity -> (declaring class, mangled name, label).
-fn known_discriminators() -> HashMap<u16, (&'static str, &'static str, &'static str)> {
-    const METHODS: &[(&str, &str, &str)] = &[
+/// Declaring class, Itanium name (without the Mach-O prefix), display label.
+type KnownMethod = (&'static str, &'static str, &'static str);
+/// Known diversity to its single slot number, or None on disagreement.
+type SlotPositions = HashMap<u16, Option<usize>>;
+
+fn label_slots(
+    methods: &mut [VirtualMethod],
+    class: &str,
+    classes: &[IokitClass],
+    chain: &[usize],
+    known: &HashMap<u16, Option<KnownMethod>>,
+    slots: &mut SlotPositions,
+) {
+    // One position per key throughout the lineage. Repetitions at the
+    // same position are ordinary overrides. A move makes both ambiguous.
+    for method in methods.iter() {
+        if let Some(key) = method.pac_diversity
+            && known.contains_key(&key)
+        {
+            let position = slots.entry(key).or_insert(Some(method.slot));
+            if *position != Some(method.slot) {
+                *position = None;
+            }
+        }
+    }
+    for method in methods {
+        // The return of a known metaclass instance is independent evidence.
+        if method.name == "getMetaClass" {
+            continue;
+        }
+        let parent = chain
+            .first()
+            .and_then(|&i| classes[i].methods.get(method.slot));
+        // A plain slot may have borrowed a label through several plain
+        // overrides. Check its original key before compacting it, too.
+        if !slots.is_empty() {
+            let source_key = method.pac_diversity.or_else(|| {
+                chain
+                    .iter()
+                    .find_map(|&i| classes[i].methods.get(method.slot)?.pac_diversity)
+            });
+            if source_key.is_some_and(|key| slots.get(&key) == Some(&None)) {
+                continue;
+            }
+        }
+        if let Some(parent) = parent
+            && parent.target == method.target
+            && parent.pac_diversity == method.pac_diversity
+        {
+            // The parent already resolved this exact entry, including
+            // any reason to keep it unnamed.
+            method.inherited = true;
+            method.name.clone_from(&parent.name);
+            method
+                .discriminator_match
+                .clone_from(&parent.discriminator_match);
+            continue;
+        }
+        if let Some(key) = method.pac_diversity
+            && let Some(candidate) = known.get(&key)
+        {
+            let Some(&(declaring, mangled, label)) = candidate.as_ref() else {
+                continue;
+            };
+            if class != declaring && !chain.iter().any(|&i| classes[i].name == declaring) {
+                continue;
+            }
+            // When the declaration is visible, its slot must agree. A
+            // different known declaration on the same slot also rules it out.
+            if chain.iter().any(|&i| {
+                let ancestor = &classes[i];
+                let Some(slot) = ancestor.methods.get(method.slot) else {
+                    return ancestor.name == declaring && !ancestor.methods.is_empty();
+                };
+                if ancestor.get_meta_class == Some(slot.target) && label != "getMetaClass" {
+                    return true;
+                }
+                slot.pac_diversity.is_some_and(|other| {
+                    if other == key {
+                        slot.discriminator_match.is_none()
+                    } else {
+                        ancestor.name == declaring || known.contains_key(&other)
+                    }
+                })
+            }) {
+                continue;
+            }
+            method.discriminator_match = Some(mangled.to_owned());
+            method.name = label.to_owned();
+        }
+        // A plain override may borrow a structural label. Never let an
+        // unknown diversity silently acquire an ancestor's conflicting name
+        // through an intermediate entry with no diversity.
+        if let Some(parent) = parent
+            && method.pac_diversity.is_none()
+            && parent.name != "getMetaClass"
+        {
+            method.name.clone_from(&parent.name);
+        }
+    }
+}
+
+/// A short discriminator is not unique. Keep a collision unresolved
+/// regardless of declaration order or the number of colliding entries.
+fn unique_discriminators(
+    entries: impl IntoIterator<Item = (u16, KnownMethod)>,
+) -> HashMap<u16, Option<KnownMethod>> {
+    let mut known = HashMap::new();
+    for (key, method) in entries {
+        known
+            .entry(key)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(method));
+    }
+    known
+}
+
+fn known_discriminators() -> HashMap<u16, Option<KnownMethod>> {
+    const METHODS: &[KnownMethod] = &[
         (
             "OSMetaClassBase",
             "_ZNK15OSMetaClassBase12getMetaClassEv",
@@ -1819,9 +2130,142 @@ fn known_discriminators() -> HashMap<u16, (&'static str, &'static str, &'static 
         ),
         ("OSObject", "_ZN8OSObject4initEv", "init"),
         ("OSObject", "_ZN8OSObject4freeEv", "free"),
+        // Apple's XNU iokit/IOKit/IORegistryEntry.h. IOService overrides
+        // these initializers, but the slots originate in IORegistryEntry.
+        (
+            "IORegistryEntry",
+            "_ZN15IORegistryEntry4initEP12OSDictionary",
+            "init(OSDictionary*)",
+        ),
+        (
+            "IORegistryEntry",
+            "_ZN15IORegistryEntry4initEPS_PK15IORegistryPlane",
+            "init(IORegistryEntry*,const IORegistryPlane*)",
+        ),
+        (
+            "IORegistryEntry",
+            "_ZN15IORegistryEntry13setPropertiesEP8OSObject",
+            "setProperties",
+        ),
+        (
+            "IORegistryEntry",
+            "_ZNK15IORegistryEntry19serializePropertiesEP11OSSerialize",
+            "serializeProperties",
+        ),
+        (
+            "IORegistryEntry",
+            "_ZNK15IORegistryEntry11compareNameEP8OSStringPS1_",
+            "compareName",
+        ),
+        (
+            "IORegistryEntry",
+            "_ZNK15IORegistryEntry12compareNamesEP8OSObjectPP8OSString",
+            "compareNames",
+        ),
+        // XNU iokit/IOKit/IOService.h. Keep overloads distinct and
+        // include the const qualifier on the member function in its name.
+        ("IOService", "_ZNK9IOService8getStateEv", "getState"),
+        (
+            "IOService",
+            "_ZN9IOService15registerServiceEj",
+            "registerService",
+        ),
         ("IOService", "_ZN9IOService5probeEPS_Pi", "probe"),
         ("IOService", "_ZN9IOService5startEPS_", "start"),
         ("IOService", "_ZN9IOService4stopEPS_", "stop"),
+        ("IOService", "_ZN9IOService4openEPS_jPv", "open"),
+        ("IOService", "_ZN9IOService5closeEPS_j", "close"),
+        ("IOService", "_ZNK9IOService6isOpenEPKS_", "isOpen"),
+        (
+            "IOService",
+            "_ZN9IOService10handleOpenEPS_jPv",
+            "handleOpen",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService11handleCloseEPS_j",
+            "handleClose",
+        ),
+        (
+            "IOService",
+            "_ZNK9IOService12handleIsOpenEPKS_",
+            "handleIsOpen",
+        ),
+        ("IOService", "_ZN9IOService9terminateEj", "terminate"),
+        ("IOService", "_ZN9IOService8finalizeEj", "finalize"),
+        (
+            "IOService",
+            "_ZN9IOService16requestTerminateEPS_j",
+            "requestTerminate",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService13willTerminateEPS_j",
+            "willTerminate",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService12didTerminateEPS_jPb",
+            "didTerminate",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService18systemWillShutdownEj",
+            "systemWillShutdown",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService18matchPropertyTableEP12OSDictionaryPi",
+            "matchPropertyTable(OSDictionary*,SInt32*)",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService18matchPropertyTableEP12OSDictionary",
+            "matchPropertyTable(OSDictionary*)",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService13matchLocationEPS_",
+            "matchLocation",
+        ),
+        ("IOService", "_ZN9IOService6attachEPS_", "attach"),
+        ("IOService", "_ZN9IOService6detachEPS_", "detach"),
+        ("IOService", "_ZNK9IOService11getProviderEv", "getProvider"),
+        ("IOService", "_ZNK9IOService11getWorkLoopEv", "getWorkLoop"),
+        ("IOService", "_ZNK9IOService9getClientEv", "getClient"),
+        ("IOService", "_ZN9IOService12getResourcesEv", "getResources"),
+        ("IOService", "_ZN9IOService12requestProbeEj", "requestProbe"),
+        ("IOService", "_ZN9IOService7messageEjPS_Pv", "message"),
+        (
+            "IOService",
+            "_ZN9IOService13setPowerStateEmPS_",
+            "setPowerState",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService22powerStateWillChangeToEmmPS_",
+            "powerStateWillChangeTo",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService21powerStateDidChangeToEmmPS_",
+            "powerStateDidChangeTo",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService31initialPowerStateForDomainStateEm",
+            "initialPowerStateForDomainState",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService27maxCapabilityForDomainStateEm",
+            "maxCapabilityForDomainState",
+        ),
+        (
+            "IOService",
+            "_ZN9IOService24powerStateForDomainStateEm",
+            "powerStateForDomainState",
+        ),
         (
             "IOService",
             "_ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient",
@@ -1853,15 +2297,11 @@ fn known_discriminators() -> HashMap<u16, (&'static str, &'static str, &'static 
             "clientDied",
         ),
     ];
-    METHODS
-        .iter()
-        .map(|&(class, mangled, label)| {
-            (
-                xnu_tables::ptrauth_string_discriminator(mangled),
-                (class, mangled, label),
-            )
-        })
-        .collect()
+    unique_discriminators(
+        METHODS
+            .iter()
+            .map(|&entry| (xnu_tables::ptrauth_string_discriminator(entry.1), entry)),
+    )
 }
 
 /// Run every analysis over an open kernelcache.
@@ -1881,11 +2321,18 @@ pub fn analyze(cache: &Kernelcache) -> KernelAnalysis {
         status: Status::Complete,
         detail: Some(format!("{symbol_count} defined symbols")),
     });
-    let kexts = analyzer.kmod_entries();
+    let (kexts, incomplete) = analyzer.kmod_entries();
+    let mut detail = format!("{} kmod_info records", kexts.len());
+    let status = if incomplete == 0 {
+        Status::Complete
+    } else {
+        detail.push_str(&format!(", {incomplete} incomplete module entries"));
+        Status::Partial
+    };
     analyzer.parts.push(Part {
         name: "kmod_info".into(),
-        status: Status::Complete,
-        detail: Some(format!("{} kmod_info records", kexts.len())),
+        status,
+        detail: Some(detail),
     });
     let syscalls = analyzer.find_sysent();
     analyzer.parts.push(Part {
@@ -2054,20 +2501,45 @@ pub fn callers(cache: &Kernelcache, target: u64, limit: usize) -> Vec<(u64, bool
 // ---------------------------------------------------------------------------
 // Persistent cache.
 
-/// A cheap identity of the collection file: its size and the SHA-256 of its
-/// first and last MiB. A changed collection of the same size that keeps both
-/// edges reuses a stale analysis; the binary ID of the store covers the full
-/// content for everything else.
+/// Key by analysis version and the SHA-256 of the entire admitted collection.
+/// The store's object directory supplies only a candidate digest. Reuse it
+/// only if its authenticated verification record matches this open handle.
 pub fn file_key(cache: &Kernelcache) -> Result<String> {
+    use crate::{snapshot_verify, store};
+
     let size = cache.source.size;
+    let mut file = cache.source.locked_file();
+    let before = snapshot_verify::stamp(&file).ok();
+    let digest = if before.is_some()
+        && let Some(id) = cache
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+        && store::validate_binary_id(id).is_ok()
+        && snapshot_verify::vouched_open_file(&cache.path, &mut file, id, size)
+    {
+        id.to_owned()
+    } else {
+        cache.source.hash_checking_pages(&mut file)?
+    };
+    anyhow::ensure!(
+        file.metadata()?.len() == size
+            && before.is_none_or(|stamp| {
+                snapshot_verify::stamp(&file).is_ok_and(|after| stamp == after)
+            }),
+        "kernel collection changed while computing the analysis key"
+    );
+    // Keep old edge-sampled keys out of this namespace, even for small files.
     let mut hasher = Sha256::new();
-    hasher.update(size.to_le_bytes());
+    hasher.update(b"zword.kernel-analysis.sha256\0");
     hasher.update(ANALYSIS_VERSION.to_le_bytes());
-    let edge = size.min(1 << 20);
-    let head = cache.source.read_vec(0, edge, 1 << 20)?;
-    hasher.update(&head);
-    let tail = cache.source.read_vec(size - edge, edge, 1 << 20)?;
-    hasher.update(&tail);
+    hasher.update(digest.as_bytes());
+    // Empty reservations no longer force a partial header scan. The second
+    // revision can also recover page-ending pointers used to infer names.
+    if cache.reserved_prelink {
+        hasher.update(b"\0empty-prelink/v2");
+    }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -2078,6 +2550,7 @@ fn cache_path(root: &Path, key: &str) -> PathBuf {
 /// Load a saved analysis or run and save one.
 pub fn analyze_cached(root: &Path, cache: &Kernelcache) -> Result<(KernelAnalysis, bool)> {
     let key = file_key(cache)?;
+    cache.source.check_unchanged()?;
     let path = cache_path(root, &key);
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(analysis) = serde_json::from_slice::<KernelAnalysis>(&bytes)
@@ -2086,6 +2559,7 @@ pub fn analyze_cached(root: &Path, cache: &Kernelcache) -> Result<(KernelAnalysi
         return Ok((analysis, true));
     }
     let analysis = analyze(cache);
+    cache.source.check_unchanged()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -2120,7 +2594,7 @@ pub fn index_names(
     path: &Path,
     ranges: &[(u64, u64)],
 ) -> Result<Vec<(u64, String, String, bool)>> {
-    let cache = Kernelcache::open(path)?;
+    let cache = Kernelcache::open_for_index(path)?;
     let (analysis, _) = analyze_cached(root, &cache)?;
     let mut seen = BTreeMap::new();
     // The image's own segments: kernel and kext segments interleave in a
@@ -2156,6 +2630,262 @@ pub fn index_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slot(index: usize, diversity: u16) -> VirtualMethod {
+        VirtualMethod {
+            slot: index,
+            slot_address: 0,
+            target: 0,
+            name: format!("vmethod_{index}"),
+            inherited: false,
+            pac_diversity: Some(diversity),
+            discriminator_match: None,
+        }
+    }
+
+    fn label_root(
+        methods: &mut [VirtualMethod],
+        class: &str,
+        known: &HashMap<u16, Option<KnownMethod>>,
+    ) {
+        label_slots(methods, class, &[], &[], known, &mut SlotPositions::new());
+    }
+
+    #[test]
+    fn method_labels_require_the_declaring_class_and_keep_overloads_distinct() {
+        let known = known_discriminators();
+        assert!(known.values().all(Option::is_some));
+        let cases = [
+            ("_ZNK9IOService11getWorkLoopEv", "getWorkLoop"),
+            (
+                "_ZN9IOService18matchPropertyTableEP12OSDictionaryPi",
+                "matchPropertyTable(OSDictionary*,SInt32*)",
+            ),
+            (
+                "_ZN9IOService18matchPropertyTableEP12OSDictionary",
+                "matchPropertyTable(OSDictionary*)",
+            ),
+        ];
+        let mut slots: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, _))| slot(i, xnu_tables::ptrauth_string_discriminator(name)))
+            .collect();
+        label_root(&mut slots, "OSObject", &known);
+        assert!(slots.iter().all(|slot| slot.discriminator_match.is_none()));
+        label_root(&mut slots, "IOService", &known);
+        for (method, (mangled, label)) in slots.iter().zip(cases) {
+            assert_eq!(method.name, label);
+            assert_eq!(method.discriminator_match.as_deref(), Some(mangled));
+        }
+    }
+
+    #[test]
+    fn ambiguous_method_keys_leave_structural_slot_names() {
+        let service = ("IOService", "_ZN9IOService6attachEPS_", "attach");
+        let other = ("IOService", "_ZN9IOService6detachEPS_", "detach");
+        // Synthetic keys stand for colliding declarations (including a
+        // third insertion), and a unique key repeated in two vtable slots.
+        let known = unique_discriminators([(1, service), (1, other), (1, service), (2, other)]);
+        let mut slots = [slot(0, 1), slot(1, 2), slot(2, 2)];
+        label_root(&mut slots, "IOService", &known);
+        for method in slots {
+            assert_eq!(method.name, format!("vmethod_{}", method.slot));
+            assert!(method.discriminator_match.is_none());
+        }
+        // Independent getMetaClass evidence outranks a different label.
+        let mut getter = [slot(0, 2)];
+        getter[0].name = "getMetaClass".to_owned();
+        label_root(&mut getter, "IOService", &known);
+        assert_eq!(getter[0].name, "getMetaClass");
+        assert!(getter[0].discriminator_match.is_none());
+    }
+
+    #[test]
+    fn only_empty_prelink_reservations_get_a_new_analysis_key() -> Result<()> {
+        use crate::kernelcache::Layout;
+        use crate::strings::fixtures::{Scratch, macho64, write};
+
+        let scratch = Scratch::new("kernel-reservations");
+        let root = &scratch.0;
+        let open = |bytes: &[u8]| Kernelcache::open(&write(root, bytes));
+        let key = |bytes: &[u8], suffix: &[u8]| {
+            let mut hash = Sha256::new();
+            hash.update(b"zword.kernel-analysis.sha256\0");
+            hash.update(ANALYSIS_VERSION.to_le_bytes());
+            hash.update(format!("{:x}", Sha256::digest(bytes)));
+            hash.update(suffix);
+            format!("{:x}", hash.finalize())
+        };
+        let mut bytes = macho64();
+        assert_eq!(file_key(&open(&bytes)?)?, key(&bytes, b""));
+
+        // Append two sectionless LC_SEGMENT_64 commands in the header padding.
+        bytes[16..20].copy_from_slice(&8u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&(488u32 + 2 * 72).to_le_bytes());
+        let start = 32 + 488;
+        for (i, name) in [b"__PRELINK_TEXT", b"__PRELINK_INFO"].iter().enumerate() {
+            let at = start + 72 * i;
+            bytes[at..at + 4].copy_from_slice(&0x19u32.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&72u32.to_le_bytes());
+            bytes[at + 8..at + 8 + name.len()].copy_from_slice(*name);
+        }
+        let cache = open(&bytes)?;
+        assert_eq!(cache.layout, Layout::Standalone);
+        assert_eq!(cache.status, Status::Complete);
+        let old_key = key(&bytes, b"");
+        let preview_key = key(&bytes, b"\0empty-prelink/v1");
+        let public_key = key(&bytes, b"\0empty-prelink/v2");
+        assert_eq!(file_key(&cache)?, public_key);
+        assert_ne!(file_key(&cache)?, old_key);
+
+        // Build the actual legacy result first. The function index still
+        // uses this interpretation even with a newer public analysis saved.
+        let legacy = Kernelcache::open_for_index(&cache.path)?;
+        assert_eq!(legacy.layout, Layout::Prelinked);
+        assert_eq!(legacy.status, Status::Partial);
+        assert_eq!(file_key(&legacy)?, old_key);
+        let main = 0x1_0000_0300;
+        let names = |store: &Path| index_names(store, &cache.path, &[(main, main + 1)]);
+        let indexed = names(root)?;
+        assert_eq!(
+            indexed,
+            [(
+                main,
+                "_main".to_owned(),
+                "observed; symbol_table".to_owned(),
+                true
+            )]
+        );
+        let old_path = cache_path(root, &old_key);
+        let saved = std::fs::read(&old_path)?;
+        let (old, reused) = analyze_cached(root, &legacy)?;
+        assert!(reused);
+        assert_eq!(old.name_at(main).unwrap().name, "_main");
+        assert_eq!(serde_json::to_vec(&old)?, saved);
+        assert!(!cache_path(root, &public_key).exists());
+
+        let preview_path = cache_path(root, &preview_key);
+        let mut preview = analyze(&cache);
+        preview.warnings.push("previous analysis".into());
+        let preview_bytes = serde_json::to_vec(&preview)?;
+        std::fs::write(&preview_path, &preview_bytes)?;
+
+        let (cold, reused) = analyze_cached(root, &cache)?;
+        assert!(!reused);
+        assert_ne!(cold.warnings, preview.warnings);
+        assert_eq!(cold.name_at(main).unwrap().name, "_main");
+        // Unsupported x86-64 code patterns still make the analysis partial.
+        assert_eq!(cold.status, Status::Partial);
+        let (warm, reused) = analyze_cached(root, &open(&bytes)?)?;
+        assert!(reused);
+        assert_eq!(serde_json::to_vec(&cold)?, serde_json::to_vec(&warm)?);
+        assert_eq!(names(root)?, indexed);
+        assert_eq!(std::fs::read(old_path)?, saved);
+        assert_eq!(std::fs::read(preview_path)?, preview_bytes);
+
+        // Reverse the order in a clean store. The public entry alone must
+        // never satisfy even the first function-index request.
+        let other = root.join("public-first");
+        let (_, reused) = analyze_cached(&other, &cache)?;
+        assert!(!reused);
+        assert!(!cache_path(&other, &old_key).exists());
+        assert_eq!(names(&other)?, indexed);
+        assert!(cache_path(&other, &old_key).exists());
+
+        bytes[start + 32] = 1; // A declared virtual extent, even without file bytes.
+        let nonempty = open(&bytes)?;
+        assert_eq!(nonempty.layout, Layout::Prelinked);
+        assert_eq!(file_key(&nonempty)?, key(&bytes, b""));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_analysis_tracks_symbol_edits_between_identical_edges() -> Result<()> {
+        use crate::strings::fixtures::{Scratch, macho64};
+
+        let scratch = Scratch::new("kernel-middle");
+        let path = scratch.0.join("kernel");
+        let mut bytes = macho64();
+        // Move the fixture's LC_SYMTAB string table into the middle MiB.
+        let middle = 0x18_0000;
+        bytes.resize(3 << 20, 0);
+        bytes.copy_within(0x440..0x480, middle);
+        bytes[0x160..0x164].copy_from_slice(&(middle as u32).to_le_bytes());
+        std::fs::write(&path, &bytes)?;
+        let lookup = || -> Result<(String, bool)> {
+            let (analysis, reused) = analyze_cached(&scratch.0, &Kernelcache::open(&path)?)?;
+            Ok((
+                analysis.name_at(0x1_0000_0300).unwrap().name.clone(),
+                reused,
+            ))
+        };
+        assert_eq!(lookup()?, ("_main".to_owned(), false));
+        assert_eq!(lookup()?, ("_main".to_owned(), true));
+
+        // Backdate this private fixture so even a coarse clock sees the edit.
+        crate::snapshot_verify::seal_private_path(&path)?;
+        let earlier = Kernelcache::open(&path)?;
+        assert_eq!(
+            analyze(&earlier).name_at(0x1_0000_0300).unwrap().name,
+            "_main"
+        );
+        // A single byte changes, preserving both MiB sampled by the old key.
+        bytes[middle + 16] = b'p';
+        std::fs::write(&path, &bytes)?;
+        // The raw hash must catch stale resident bytes independently of
+        // the admission stamp checked later by analyze_cached.
+        assert!(
+            file_key(&earlier)
+                .unwrap_err()
+                .to_string()
+                .contains("cached page")
+        );
+        assert!(analyze_cached(&scratch.0, &earlier).is_err());
+        assert_eq!(lookup()?, ("_pain".to_owned(), false));
+        assert_eq!(lookup()?, ("_pain".to_owned(), true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_snapshot_cannot_rekey_an_earlier_handle_after_a_path_swap() -> Result<()> {
+        use crate::strings::fixtures::{Scratch, macho64, write};
+        use crate::{snapshot_verify, store};
+
+        let scratch = Scratch::new("kernel-swap");
+        let root = scratch.0.join("store");
+        let mut bytes = macho64();
+        let raw = write(&scratch.0, &bytes);
+        let id = store::hash_file(&raw)?;
+        let path = store::object_directory(&root, &id, true)?.join("input.bin");
+        bytes[0x450] = b'M'; // Same size, different symbol name.
+        std::fs::write(&path, &bytes)?;
+        let earlier = Kernelcache::open(&path)?;
+        let old_key = file_key(&earlier)?;
+
+        // Publish the genuine snapshot and its authenticated record at the
+        // earlier pathname. They must only vouch for the new file object.
+        std::fs::rename(&path, scratch.0.join("earlier"))?;
+        let snapshot = store::snapshot_input(&raw, &root, 4096)?;
+        assert_eq!(snapshot.path, path);
+        let current = Kernelcache::open(&path)?;
+        let verified = |cache: &Kernelcache| {
+            snapshot_verify::vouched_open_file(
+                &path,
+                &mut cache.source.locked_file(),
+                &id,
+                cache.source.size,
+            )
+        };
+        let force_full = std::env::var_os("ZWORD_FULL_VERIFY").is_some_and(|value| value == "1");
+        assert_eq!(verified(&current), !force_full);
+        assert!(!verified(&earlier));
+        assert_eq!(file_key(&earlier)?, old_key);
+        let raw_key = file_key(&Kernelcache::open(&raw)?)?;
+        assert_ne!(raw_key, old_key);
+        assert_eq!(file_key(&current)?, raw_key);
+        Ok(())
+    }
 
     #[test]
     fn the_code_scan_stops_over_unbacked_address_space() {

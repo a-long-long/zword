@@ -1,5 +1,5 @@
-//! ELF x86-64 dispatch tables with no guard before the jump, whose selector
-//! a mask bounds, as compilers emit them for a `match` on a value whose
+//! ELF and Mach-O x86-64 dispatch tables with no guard before the jump, whose
+//! selector a mask bounds, as compilers emit them for a `match` on a value whose
 //! range the language guarantees (a Rust enum discriminant, `x & 3`):
 //!
 //! ```text
@@ -16,7 +16,7 @@
 //! 3.4.1.1), so the table has at most the mask plus one rows, and that bound
 //! holds whatever else points into the table. The table is read only when
 //! every one of those rows leads to a case the function can reach: inside
-//! the function extent the ELF function table declares, or in a part of the
+//! the function extent the image's function table declares, or in a part of the
 //! function outside it, and not inside an instruction the function's graph
 //! decodes. As for `general::infer_masked`, nothing may enter the
 //! instructions after the `and` but the `and` itself
@@ -262,8 +262,9 @@ fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
     })
 }
 
-/// The function's extent as the ELF function table declares it (up to the
-/// next function when no size is given), within the executable segment.
+/// The function's extent as the image's function table declares it (up to the
+/// next function when no size is given, as in `LC_FUNCTION_STARTS`), within
+/// the executable segment.
 fn function_extent(image: &Image, entry: u64) -> Option<std::ops::Range<u64>> {
     let extents = image.function_extents();
     let declared_end = *extents.get(&entry)?;
