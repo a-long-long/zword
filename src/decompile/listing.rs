@@ -29,6 +29,7 @@ struct Listing<'a> {
     bytes: usize,
     call_site_evidence: bool,
     explicit_call_arguments: bool,
+    aarch64_ldg: bool,
 }
 
 impl Listing<'_> {
@@ -277,6 +278,40 @@ impl Listing<'_> {
                 function.var_name(loc.var())
             ),
             Op::Intrinsic { name, args } => {
+                // The LDG displacement is in the effect, and the SSA reads
+                // are in variable order. Label each input at its actual use.
+                if self.aarch64_ldg
+                    && let Some(IntrinsicDef::Effect { effect, reads, .. }) =
+                        function.intrinsics.get(*name as usize)
+                    && let Effect::Aarch64LoadTag {
+                        base,
+                        destination,
+                        offset,
+                    } = effect.as_ref()
+                {
+                    let form = match destination {
+                        None => "ldg_discard",
+                        Some(old) if old == base => "ldg_in_place",
+                        Some(_) => "ldg",
+                    };
+                    let is_old = |var| {
+                        destination
+                            .as_ref()
+                            .is_some_and(|r| function.var_is(var, &r.root))
+                    };
+                    let mut text = format!("intrinsic_aarch64_{form}_{name}(");
+                    for (index, &arg) in args.iter().enumerate() {
+                        let role = match reads.get(index) {
+                            Some(&var) if function.var_is(var, &base.root) => "base",
+                            Some(&var) if function.var_is(var, "memory") => "memory",
+                            Some(&var) if is_old(var) => "old",
+                            _ => "unknown",
+                        };
+                        let _ = write!(text, "{role} = {}, ", self.name(arg));
+                    }
+                    let _ = write!(text, "offset = {offset})");
+                    return text;
+                }
                 let label = match function.intrinsics.get(*name as usize) {
                     Some(IntrinsicDef::Effect { effect, .. }) => variant_name(effect),
                     Some(IntrinsicDef::Value { op }) => {
@@ -524,6 +559,7 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
         bytes: 0,
         call_site_evidence: profile.has_call_site_evidence(),
         explicit_call_arguments: profile.has_explicit_call_arguments(),
+        aarch64_ldg: profile.has_aarch64_ldg(),
         result: Decompilation {
             schema_version: profile.decompilation_schema,
             ir_schema_version: ir.schema_version,
@@ -575,4 +611,87 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
         });
     }
     listing.result
+}
+
+#[cfg(test)]
+#[test]
+fn ldg_listing_preserves_input_roles_signed_bytes_and_instruction_origin() {
+    use crate::decompile::{profile, ssa_build};
+    use crate::ir::{arm64e_x1_tests::graph, lift_function_for_profile};
+
+    let prior = profile::before_aarch64_ldg();
+    let request = profile::with_aarch64_ldg(prior);
+    for (word, expected) in [
+        (
+            0xd960_1020,
+            "ldg_0(old = in_x0, base = in_x1, memory = in_memory, offset = 16)",
+        ),
+        (
+            0xd97f_f020,
+            "ldg_0(old = in_x0, base = in_x1, memory = in_memory, offset = -16)",
+        ),
+        (
+            0xd960_1001,
+            "ldg_0(base = in_x0, old = in_x1, memory = in_memory, offset = 16)",
+        ),
+        (
+            0xd960_0000,
+            "ldg_in_place_0(base = in_x0, memory = in_memory, offset = 0)",
+        ),
+        (
+            0xd960_001f,
+            "ldg_discard_0(base = in_x0, memory = in_memory, offset = 0)",
+        ),
+        (
+            0xd970_03ff,
+            "ldg_discard_0(base = in_sp, memory = in_memory, offset = -4096)",
+        ),
+    ] {
+        let mut g = graph(word, 0x1000, "next");
+        let mut ret = graph(0xd65f_03c0, 0x1004, "return");
+        ret.blocks[0].instructions[0].successors.clear();
+        g.blocks[0]
+            .instructions
+            .extend(ret.blocks.remove(0).instructions);
+        g.instruction_count = 2;
+        let selected = profile::for_graph(request, &g);
+        let ir = lift_function_for_profile(&g, selected);
+        let f = ssa_build::build(&ir, &Default::default()).unwrap().function;
+        let listing = render(&ir, &f, selected);
+        assert_eq!(listing.status, DecompilationStatus::Partial);
+        assert!(!listing.coverage.output_limited);
+        let line = listing
+            .lines
+            .iter()
+            .find(|line| line.text.contains("intrinsic_aarch64_ldg"))
+            .unwrap();
+        assert!(
+            line.text.ends_with(&format!("{expected};")),
+            "{}",
+            line.text
+        );
+        let source = line.source.as_ref().unwrap();
+        assert_eq!((source.address, source.size), (0x1000, 4));
+        assert_eq!(source.bytes, ir.blocks[0].instructions[0].bytes.as_str());
+        let [token] = line.tokens.as_slice() else {
+            panic!("{line:?}");
+        };
+        assert_eq!(token.kind, TokenKind::Intrinsic);
+        assert_eq!(token.basis, Basis::Unknown);
+        assert_eq!(f.origins.members(token.origin), [0]);
+        assert_eq!(
+            token.start as usize + usize::from(token.len),
+            line.text.len()
+        );
+        assert!(matches!(token.entity, Some(EntityRef::Value { .. })));
+
+        let old = profile::for_graph(prior, &g);
+        let old_ir = lift_function_for_profile(&g, old);
+        let old_f = ssa_build::build(&old_ir, &Default::default())
+            .unwrap()
+            .function;
+        let previous = render(&old_ir, &old_f, old);
+        assert_eq!(previous.coverage.rendered_opaque, 1);
+        assert!(!previous.text().contains("intrinsic_aarch64_ldg"));
+    }
 }

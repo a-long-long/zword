@@ -135,6 +135,9 @@ pub(crate) fn forget_void_results(
         let value = &mut function.values[id as usize];
         value.op = Op::Unknown { var, cause };
         value.basis = super::origin::Basis::Unknown;
+        if !function.void_leftovers.contains(&cause) {
+            function.void_leftovers.push(cause);
+        }
         if !forgotten.contains(callee) {
             forgotten.push(callee.clone());
         }

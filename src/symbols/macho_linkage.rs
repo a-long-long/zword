@@ -32,8 +32,8 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use super::{
-    MAX_NAME_CHARS, Reader, SymbolQuery, SymbolRole, SymbolRow, SymbolView, TableSummary, demangle,
-    macho_indirect_entries,
+    MAX_NAME_CHARS, Reader, SymbolQuery, SymbolRole, SymbolRow, SymbolView, TableSummary,
+    demangle_name_only, macho_indirect_entries,
 };
 use crate::{
     dyld_symbols::{self, ExportKind},
@@ -238,7 +238,9 @@ fn bounded_name(name: &str) -> (String, bool) {
 }
 
 fn demangled(name: &str) -> (Option<String>, Option<&'static str>) {
-    match name.strip_prefix('_').and_then(demangle) {
+    // The name-only decoding; the page decodes the rows it keeps in full
+    // (`Reader::offer`).
+    match name.strip_prefix('_').and_then(demangle_name_only) {
         Some((text, scheme)) => (Some(text), Some(scheme)),
         None => (None, None),
     }
@@ -461,6 +463,8 @@ pub(super) fn read(reader: &mut Reader<'_>, layout: &Layout, mach: &Mach) -> Res
         budget: reader.budget,
         budget_spent: reader.budget_spent,
         keep_bytes: MAX_LINKAGE_NAME_BYTES,
+        full: None,
+        underscored: true,
     };
     nlist.mach(mach)?;
     let nlist_bounded = nlist.matched > nlist.rows.len();

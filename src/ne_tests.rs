@@ -2215,7 +2215,7 @@ fn same_root_byte_xchg_does_not_conflict_in_ssa() {
 /// loader's zero byte.
 #[test]
 fn zero_filled_segment_tail_completes_truncated_return() {
-    let mut one = vec![
+    let one = vec![
         0x55, // push bp
         0x8b, 0xec, // mov bp, sp
         0x5d, // pop bp

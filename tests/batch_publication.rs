@@ -107,13 +107,13 @@ impl Plan {
             .canonicalize()
             .context("resolving the scratch parent")?
             .join(format!("zword-batch-{}-{now}-{serial}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
         }
-        builder.create(&root)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&root)?;
         #[cfg(windows)]
         {
             zword::windows_path_trust::windows_profile::admit_or_protect_empty_confidential_directory(&root)?;

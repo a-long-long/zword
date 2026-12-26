@@ -44,6 +44,9 @@ pub(crate) enum Kind {
     },
     /// `DSB`, `DMB` or `ISB` with its option.
     Barrier(&'static str),
+    /// The `NOP` hint with the condition always (`arm32::A32_NOP`), under
+    /// `DecodeProfile::Frames` only.
+    Nop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +359,7 @@ impl Kind {
                 option => format!("{name} #{option}"),
             },
             Self::ConditionalReturn => String::new(),
+            Self::Nop => "nop".to_owned(),
             Self::Undefined => format!("udf #{}", ((word >> 8) & 0xfff) << 4 | (word & 15)),
             Self::Media(name) => match name {
                 "rev" | "rev16" | "revsh" | "rbit" | "sxtb" | "sxth" | "uxtb" | "uxth"

@@ -150,6 +150,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         })
     }
 
+    fn elf_i386_stack_entry(&self, entry: u64) -> bool {
+        self.inner.elf_i386_stack_entry(entry)
+    }
+
     fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
         self.inner.called_start(address, mode)
     }
@@ -249,8 +253,40 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.call_pointers(address)
     }
 
+    fn string_slots(&self, address: u64) -> u8 {
+        self.inner.string_slots(address)
+    }
+
     fn call_widths(&self, address: u64) -> u16 {
         self.inner.call_widths(address)
+    }
+
+    fn caller_structs(&self, address: u64) -> super::calls::CallerStructs {
+        self.inner.caller_structs(address)
+    }
+
+    fn forwarded_pointers(&self, address: u64) -> super::calls::CallerStructs {
+        self.inner.forwarded_pointers(address)
+    }
+
+    fn itanium_name(&self, which: super::calls::TableName, shown: &str) -> Option<String> {
+        self.inner.itanium_name(which, shown)
+    }
+
+    fn imported_name(&self, slot: u64, symbol: &str) -> Option<String> {
+        self.inner.imported_name(slot, symbol)
+    }
+
+    fn stub_name(&self, address: u64) -> Option<String> {
+        self.inner.stub_name(address)
+    }
+
+    fn itanium_questions(&self) -> super::calls::ItaniumQuestions<'_> {
+        self.inner.itanium_questions()
+    }
+
+    fn caller_widths(&self, address: u64) -> u16 {
+        self.inner.caller_widths(address)
     }
 
     fn body_signature(

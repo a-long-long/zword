@@ -107,7 +107,13 @@ impl SweepImageInput {
 
 pub enum ImageSource {
     Native(PathBuf),
+    /// V1 fileset view. The member subtype alone selects the decoder.
     Fileset {
+        parent: PathBuf,
+        ordinal: usize,
+    },
+    /// V2 fileset view. The arm64e member must belong to an x1 fileset.
+    FilesetX1 {
         parent: PathBuf,
         ordinal: usize,
     },
@@ -169,27 +175,19 @@ impl ImageSource {
         if let Some(source) = dyld_view::resolved(root, path) {
             return Ok(source);
         }
-        let mut file = File::open(path)?;
-        let is_sparse = read_prefix(&mut file)?.is_some_and(|prefix| prefix == *b"ZWDYV003");
-        let source = if is_sparse {
-            Self::resolve(path, |id| {
-                store::open_snapshot_with_max_bytes(
-                    root,
-                    id,
-                    Some(crate::dyld_sparse::MAX_PACK_BYTES),
-                )
-            })?
-        } else {
-            Self::resolve(path, |id| store::open_snapshot(root, id))?
-        };
+        let source = Self::resolve_with_limits(
+            path,
+            |id, limit| store::open_snapshot_with_max_bytes(root, id, limit),
+            true,
+        )?;
         dyld_view::remember_resolved(root, path, &source);
         Ok(source)
     }
 
     /// Resolve all dependencies from the verified store used by the descriptor.
     /// A stored relocatable object resolves to its laid-out image.
-    pub fn resolve(path: &Path, resolve: impl FnMut(&str) -> Result<PathBuf>) -> Result<Self> {
-        Self::resolve_with(path, resolve, true)
+    pub fn resolve(path: &Path, mut resolve: impl FnMut(&str) -> Result<PathBuf>) -> Result<Self> {
+        Self::resolve_with_limits(path, |id, _| resolve(id), true)
     }
 
     /// As [`Self::resolve`], but a relocatable object stays the object as it
@@ -197,23 +195,30 @@ impl ImageSource {
     /// report its section offsets, not the synthetic layout.
     pub fn resolve_observed(
         path: &Path,
-        resolve: impl FnMut(&str) -> Result<PathBuf>,
+        mut resolve: impl FnMut(&str) -> Result<PathBuf>,
     ) -> Result<Self> {
-        Self::resolve_with(path, resolve, false)
+        Self::resolve_with_limits(path, |id, _| resolve(id), false)
     }
 
-    fn resolve_with(
+    /// Resolve the dependencies of the parsed descriptor. The resolver must
+    /// apply the given per-object limit before hashing any snapshot candidate.
+    /// Set `layout` for analysis, or clear it for [`Self::resolve_observed`].
+    pub fn resolve_with_limits(
         path: &Path,
-        mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+        mut resolve_dependency: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
         layout: bool,
     ) -> Result<Self> {
+        let mut resolve = |id: &str| resolve_dependency(id, None);
         let mut file = File::open(path)?;
         if let Some(prefix) = read_prefix(&mut file)? {
             if fileset_view::has_magic(&prefix) {
                 let view = fileset_view::read_body(&mut file)?;
-                return Ok(Self::Fileset {
-                    parent: resolve(&view.parent_binary_id)?,
-                    ordinal: view.ordinal,
+                let parent = resolve(&view.parent_binary_id)?;
+                let ordinal = view.ordinal;
+                return Ok(if fileset_view::is_x1_view(&prefix) {
+                    Self::FilesetX1 { parent, ordinal }
+                } else {
+                    Self::Fileset { parent, ordinal }
                 });
             }
             if macho_slice_view::has_magic(&prefix) {
@@ -239,7 +244,9 @@ impl ImageSource {
             if dyld_view::has_magic(&prefix) {
                 let view = dyld_view::read_body(&mut file)?;
                 if !view.sparse_sources.is_empty() {
-                    let sources = dyld_view::resolve_sparse_sources(&view, &mut resolve)?;
+                    let sources = dyld_view::resolve_sparse_sources(&view, |id| {
+                        resolve_dependency(id, Some(crate::dyld_sparse::MAX_PACK_BYTES))
+                    })?;
                     return Ok(Self::DyldSparse {
                         descriptor: path.to_owned(),
                         image_index: view.image_index,
@@ -293,6 +300,14 @@ impl ImageSource {
         match self {
             Self::Native(path) => Image::open(path).map(|image| with_provenance(image, path)),
             Self::Fileset { parent, ordinal } => Image::open_fileset_image(parent, *ordinal),
+            Self::FilesetX1 { parent, ordinal } => {
+                let image = Image::open_fileset(parent, *ordinal, true)?;
+                ensure!(
+                    image.is_fileset_x1_view(),
+                    "expected an arm64e member of an arm64e.x1 fileset"
+                );
+                Ok(image)
+            }
             Self::MachoSlice { parent, index } => Ok(Image::open_macho_slice(parent, *index)?.0),
             Self::Dyld {
                 parent,
@@ -348,16 +363,32 @@ impl ImageSource {
         artifact_sha256: &str,
         mut resolve: impl FnMut(&str) -> Result<PathBuf>,
     ) -> Result<(Image, Vec<SourceIdentity>, Option<ViewSelection>)> {
+        Self::open_verified_with_limits(path, artifact_sha256, |id, _| resolve(id))
+    }
+
+    pub(crate) fn open_verified_with_limits(
+        path: &Path,
+        artifact_sha256: &str,
+        mut resolve: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
+    ) -> Result<(Image, Vec<SourceIdentity>, Option<ViewSelection>)> {
         let mut resolved_ids = Vec::new();
-        let source = Self::resolve(path, |id| {
-            // As in `resolve_with`, but here so the identity is recorded.
-            let found = match resolve(id) {
-                Ok(found) => found,
-                Err(error) => crate::dyld_inplace::resolve_member(path, id)?.ok_or(error)?,
-            };
-            resolved_ids.push(id.to_owned());
-            Ok(found)
-        })?;
+        let source = Self::resolve_with_limits(
+            path,
+            |id, limit| {
+                // Sparse sources carry their own identities. Only stored packs
+                // and manifests are admissible, never an in-place cache file.
+                if limit.is_some() {
+                    return resolve(id, limit);
+                }
+                let found = match resolve(id, None) {
+                    Ok(found) => found,
+                    Err(error) => crate::dyld_inplace::resolve_member(path, id)?.ok_or(error)?,
+                };
+                resolved_ids.push(id.to_owned());
+                Ok(found)
+            },
+            true,
+        )?;
         if let Self::DyldSparse {
             image_index,
             sources,
@@ -404,7 +435,7 @@ impl ImageSource {
                     sources,
                 )
             }
-            Self::Fileset { ordinal, .. } => (
+            Self::Fileset { ordinal, .. } | Self::FilesetX1 { ordinal, .. } => (
                 source.open()?,
                 Some(ViewSelection::MachoFileset { ordinal: *ordinal }),
                 Vec::new(),

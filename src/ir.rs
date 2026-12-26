@@ -6,9 +6,7 @@
 
 use std::sync::Arc;
 
-use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
-};
+use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
@@ -205,6 +203,18 @@ pub(crate) const ARM32_FPSCR_NZCV: &str = "arm_fpscr_nzcv";
 /// The ARM32 pseudo-register holding FPSCR's QC bit and cumulative
 /// exception flags.
 pub(crate) const ARM32_FPSCR_STATUS: &str = "arm_fpscr_status";
+/// The ARM32 pseudo-register read for the word a store of the PC writes
+/// (semantic profile bit 97, `arm32_apcs_ir`): the address of the
+/// instruction plus 8 or plus 12, as the core defines. No instruction
+/// writes it, and its value is not the function's to know: the HIR builder
+/// reads it as an unknown of the reading instruction (`ssa_build`).
+pub(crate) const ARM32_PC_STORE: &str = "arm_pc_store";
+/// The reason of the bounded effect a profiling call of ARM32 code
+/// compiled with `-pg` has besides its writes (semantic profile bit 97,
+/// `arm32_apcs_ir`): the registers the entry may change are unknown after
+/// it, and nothing else is. It names a rule, not a gap, so the HIR builder
+/// leaves those registers unknown without an opaque statement.
+pub(crate) const ARM32_PROFILING_CLOBBER: &str = "registers a profiling entry may change";
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 pub use crate::x86_16_abi::{X86_16Basis, X86_16Call};
@@ -700,6 +710,136 @@ fn read_graph_has_arm64e_x1_words(graph: &FunctionGraph, schema_version: u32) ->
         .any(changes)
 }
 
+/// FEAT_MTE LDG reads an allocation tag from the addressed granule.
+/// Only a decoded fall-through can authorize the additional lift.
+fn aarch64_ldg_word(record: &InstructionRecord) -> Option<u32> {
+    if record.pe_import.is_some()
+        || record.flow != "next"
+        || record.address & 3 != 0
+        || record.successors.as_slice() != [record.address.checked_add(4)?]
+    {
+        return None;
+    }
+    aarch64_system_word(record).filter(|word| word & 0xffe0_0c00 == 0xd960_0000)
+}
+
+/// The previous profile must have left the lift opaque. This layer never
+/// adds an edge, chooses an instruction set or revisits a graph stop.
+pub(crate) fn graph_has_aarch64_ldg(graph: &FunctionGraph, schema_version: u32) -> bool {
+    graph.format == "macho"
+        && graph.architecture == "aarch64"
+        && schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .chain(graph.exception_cleanup.iter().flat_map(|part| &part.blocks))
+            .flat_map(|block| &block.instructions)
+            .any(|r| {
+                aarch64_ldg_word(r).is_some()
+                    && lift_aarch64_record(graph, r, schema_version).status == LiftStatus::Opaque
+            })
+}
+
+/// Called only after the LDG predicate succeeds. A start inside the
+/// graph can be left out only when every incoming edge is a direct,
+/// unconditional jump with a single successor (tailcall::starts_in_graph).
+/// Keep one path to a tag read independent of the callee names, so even
+/// the first trim cannot remove all tag evidence from a published overlay.
+pub(crate) fn fileset_ldg_survives_trim(
+    graph: &FunctionGraph,
+    prior: &crate::decompile::profile::SemanticProfile,
+) -> bool {
+    if let [only] = graph.blocks.as_slice() {
+        return only.start == graph.entry;
+    }
+    // Bound the scratch space even for a caller-supplied graph. Use the
+    // same block ceiling as tailcall and decline duplicate starts.
+    if graph.blocks.len() > 1 << 16 {
+        return false;
+    }
+    let mut unseen: std::collections::HashMap<_, _> =
+        graph.blocks.iter().map(|b| (b.start, b)).collect();
+    if unseen.len() != graph.blocks.len() {
+        return false;
+    }
+    let Some(entry) = unseen.remove(&graph.entry) else {
+        return false;
+    };
+    let lift = |record| {
+        lift_aarch64_record_with_layers(
+            graph,
+            record,
+            prior.ir_schema,
+            prior.has_arm64e_x1(),
+            prior.has_tindex_changes(),
+            prior.has_a64_gaps(),
+            prior.has_simd_conversions(),
+        )
+    };
+    let mut work = vec![entry];
+    while let Some(block) = work.pop() {
+        if block.instructions.iter().any(|record| {
+            aarch64_ldg_word(record).is_some() && lift(record).status == LiftStatus::Opaque
+        }) {
+            return true;
+        }
+        if let [target] = block.successors.as_slice()
+            && let Some(last) = block.instructions.last()
+            && crate::decompile::tailcall::jump_destination(&lift(last).effects) == Some(*target)
+        {
+            continue;
+        }
+        for target in &block.successors {
+            if let Some(next) = unseen.remove(target) {
+                work.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// The signed imm9 counts 16-byte tag granules. Rn = 31 names SP and
+/// Rt = 31 discards the result while retaining the tag access.
+fn aarch64_ldg_effect(word: u32) -> Effect {
+    let slice = |root| RegisterSlice {
+        root,
+        low_bit: 0,
+        bits: 64,
+    };
+    let rn = (word >> 5) & 31;
+    let rt = word & 31;
+    let imm9 = ((word >> 12) & 0x1ff) as i16;
+    Effect::Aarch64LoadTag {
+        base: slice(if rn == 31 {
+            RegisterName::new("sp")
+        } else {
+            aarch64_x(rn)
+        }),
+        offset: ((imm9 ^ 0x100) - 0x100) * 16,
+        destination: (rt != 31).then(|| slice(aarch64_x(rt))),
+    }
+}
+
+/// Keep the bounded effects only for a matching word and operand set.
+pub(crate) fn aarch64_ldg_partial(instruction: &InstructionIr) -> bool {
+    let [effect @ Effect::Aarch64LoadTag { .. }] = instruction.effects.as_slice() else {
+        return false;
+    };
+    if instruction.status != LiftStatus::Partial
+        || instruction.pe_import.is_some()
+        || instruction.address & 3 != 0
+        || instruction.size != 4
+    {
+        return false;
+    }
+    let mut bytes = [0; 4];
+    if decode_hex_into(&instruction.bytes, &mut bytes) != Some(4) {
+        return false;
+    }
+    let word = u32::from_le_bytes(bytes);
+    word & 0xffe0_0c00 == 0xd960_0000 && *effect == aarch64_ldg_effect(word)
+}
+
 fn aarch64_system_word(record: &InstructionRecord) -> Option<u32> {
     let mut bytes = [0; 4];
     (record.size == 4
@@ -918,11 +1058,32 @@ const AARCH64_V_NAMES: [&str; 32] = [
     "v28", "v29", "v30", "v31",
 ];
 
-fn numbered_name(names: &[&str; 32], prefix: char, number: u32) -> RegisterName {
+/// The AArch64 stack pointer's name, `sp`, as [`aarch64_x`].
+pub(crate) fn aarch64_sp() -> RegisterName {
+    cached_name(0, 32, "sp")
+}
+
+fn numbered_name(names: &[&'static str; 32], prefix: char, number: u32) -> RegisterName {
     match names.get(number as usize) {
-        Some(name) => RegisterName::new(name),
+        Some(name) => cached_name(usize::from(prefix == 'v'), number as usize, name),
         None => RegisterName::new(&format!("{prefix}{number}")),
     }
+}
+
+thread_local! {
+    /// The shared names of `x0` to `x31` and `sp`, and of `v0` to `v31`,
+    /// once the thread has named each: the table's own, found without
+    /// hashing the name again.
+    static AARCH64_NAMES: std::cell::RefCell<[[Option<RegisterName>; 33]; 2]> =
+        const { std::cell::RefCell::new([const { [const { None }; 33] }; 2]) };
+}
+
+fn cached_name(set: usize, slot: usize, name: &'static str) -> RegisterName {
+    AARCH64_NAMES.with(|names| {
+        names.borrow_mut()[set][slot]
+            .get_or_insert_with(|| RegisterName::new(name))
+            .clone()
+    })
 }
 
 impl std::ops::Deref for RegisterName {
@@ -1173,6 +1334,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root == "arm_ge"
         // ARM32 FPSCR's fields (IR schema 61).
         || matches!(root, ARM32_FPSCR | ARM32_FPSCR_NZCV | ARM32_FPSCR_STATUS)
+        || root == ARM32_PC_STORE
         || root.starts_with("mips_")
         || root.starts_with("r5900_f")
         || root.starts_with("spu_r")
@@ -3905,6 +4067,17 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<RegisterSlice>,
     },
+    /// LDG Xt, [Xn|SP, #offset] (FEAT_MTE). On successful tag access,
+    /// use the 16-byte granule containing the base plus the signed byte
+    /// offset. The destination is also an input. Only bits 59:56 of its
+    /// previous value receive the tag. With XZR there is no destination.
+    /// The base never writes back. Tag state, access permissions, alignment
+    /// faults and the returned tag are outside the model, so the lift is partial.
+    Aarch64LoadTag {
+        base: RegisterSlice,
+        offset: i16,
+        destination: Option<RegisterSlice>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -4773,6 +4946,51 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
     arm32_ir::vfp_modeled(mode, word)
 }
 
+/// A record of one instruction alone, for the tests of other readers of the
+/// same words.
+#[cfg(test)]
+fn lone_record(bytes: &[u8], address: u64) -> Option<crate::analysis::InstructionRecord> {
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(crate::analysis::InstructionRecord {
+        address,
+        size: bytes.len() as u32,
+        bytes: crate::analysis::RecordBytes::from_hex(&hex)?,
+        text: String::new(),
+        flow: crate::analysis::Flow::from_static("next"),
+        successors: smallvec::SmallVec::new(),
+        thumb_it: None,
+        jump_table: None,
+        go_call: None,
+        pe_import: None,
+        xbe_kernel_import: None,
+    })
+}
+
+/// One AArch64 instruction as the current schema lifts it.
+#[cfg(test)]
+pub(crate) fn aarch64_instruction(word: u32, address: u64) -> Option<InstructionIr> {
+    let record = lone_record(&word.to_le_bytes(), address)?;
+    let schema = crate::decompile::profile::current().ir_schema;
+    Some(aarch64_ir::lift_record(&record, true, true, schema))
+}
+
+/// One ARM32 instruction as the current schema lifts it.
+#[cfg(test)]
+pub(crate) fn arm32_instruction(
+    mode: crate::arm32::ArmMode,
+    bytes: &[u8],
+    address: u64,
+) -> Option<InstructionIr> {
+    let record = lone_record(bytes, address)?;
+    Some(arm32_ir::lift_record_with(
+        &record,
+        mode,
+        ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        true,
+        false,
+    ))
+}
+
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
     lift_function_with_leavew(graph, schema_version, false)
 }
@@ -4794,6 +5012,8 @@ pub(crate) fn lift_function_for_schema_x1(
         false,
         false,
         false,
+        false,
+        None,
     )
 }
 
@@ -4814,7 +5034,102 @@ pub(crate) fn lift_function_for_schema_thumb_coprocessors(
         false,
         false,
         true,
+        false,
+        None,
     )
+}
+
+/// The profiling calls a graph names: the call sites of its
+/// `analysis::PROFILING_CALL_WARNING_PREFIX` warnings whose record is a
+/// direct call, each with the entry called. Only the APCS analyzer's ARM32
+/// ELF graphs carry such a warning.
+fn profiling_calls(graph: &FunctionGraph) -> Vec<(u64, crate::analysis::ProfilingEntry)> {
+    if graph.format != "elf" || graph.architecture != "arm" {
+        return Vec::new();
+    }
+    let named: Vec<_> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| crate::analysis::parse_profiling_call(warning))
+        .collect();
+    if named.is_empty() {
+        return named;
+    }
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| record.flow == "call" && record.thumb_it.is_none())
+        .filter_map(|record| {
+            named
+                .iter()
+                .find(|(address, _)| *address == record.address)
+                .copied()
+        })
+        .collect()
+}
+
+/// Whether the function of `graph` opens with the frame push of the ARM
+/// Procedure Call Standard (`arm32::a32_apcs_push`, with or without the
+/// PC) among the first instructions of its entry block. The frame restore
+/// that continues is lifted only for such a function.
+fn opens_arm32_apcs_frame(graph: &FunctionGraph) -> bool {
+    graph.arm_mode == Some(crate::arm32::ArmMode::Arm)
+        && graph
+            .blocks
+            .iter()
+            .find(|block| block.start == graph.entry)
+            .is_some_and(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .take(crate::arm32::APCS_PROLOGUE_WORDS)
+                    .any(|record| {
+                        let mut bytes = [0; 4];
+                        decode_hex_into(&record.bytes, &mut bytes) == Some(4)
+                            && crate::arm32::a32_apcs_push(u32::from_le_bytes(bytes)).is_some()
+                    })
+            })
+}
+
+/// Whether profile bit 97 may change the lift of `graph`: an ARM32 ELF
+/// graph of IR schema 61 that names a profiling call ([`profiling_calls`])
+/// or, in A32 code, holds a word the layer lifts
+/// (`arm32_ir::apcs_frame_word`). Those are the frame words of the ARM
+/// Procedure Call Standard (a `PUSH` with the PC, a frame return, a frame
+/// restore) and also two words no earlier lift models, wherever they
+/// stand: an unconditional `MOVT` and the `NOP` hint. So a function
+/// without a frame or a profiling call is rendered under the bit as well
+/// when it holds one of those two, and takes the bit's profile identity.
+pub(crate) fn graph_has_arm32_apcs_frames(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Arm32ApcsFrames,
+        schema_version,
+        || read_graph_has_arm32_apcs_frames(graph, schema_version),
+    )
+}
+
+fn read_graph_has_arm32_apcs_frames(graph: &FunctionGraph, schema_version: u32) -> bool {
+    if schema_version < ARM32_INDIRECT_IR_SCHEMA_VERSION
+        || graph.format != "elf"
+        || graph.architecture != "arm"
+    {
+        return false;
+    }
+    if !profiling_calls(graph).is_empty() {
+        return true;
+    }
+    graph.arm_mode == Some(crate::arm32::ArmMode::Arm)
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                let mut bytes = [0; 4];
+                decode_hex_into(&record.bytes, &mut bytes) == Some(4)
+                    && arm32_ir::apcs_frame_word(u32::from_le_bytes(bytes))
+            })
 }
 
 /// Whether the graph is ARM32 Thumb code that holds a 32-bit word of the
@@ -4838,6 +5153,19 @@ pub(crate) fn lift_function_for_profile(
     graph: &FunctionGraph,
     profile: &crate::decompile::profile::SemanticProfile,
 ) -> FunctionIr {
+    let tag_schema = (profile.has_aarch64_ldg() && profile.valid_ldg_profile())
+        .then(|| profile.document_ir_schema());
+    // A forged document schema must not enable the tag or promote the
+    // ordinary instructions of a registered historical row.
+    let profile = if profile.has_aarch64_ldg()
+        && tag_schema.is_none()
+        && supports_schema(profile.ir_schema)
+        && let Some(registered) = crate::decompile::profile::profile(profile.id)
+    {
+        registered
+    } else {
+        profile
+    };
     let mut ir = lift_function_with_layers(
         graph,
         profile.ir_schema,
@@ -4847,6 +5175,8 @@ pub(crate) fn lift_function_for_profile(
         profile.has_a64_gaps(),
         profile.has_simd_conversions(),
         profile.has_thumb_coprocessors(),
+        profile.has_arm32_apcs_frames(),
+        tag_schema,
     );
     if profile.has_darwin_exit() {
         mark_darwin_exits(graph, &mut ir);
@@ -5041,6 +5371,8 @@ fn lift_function_with_leavew(
         false,
         false,
         false,
+        false,
+        None,
     )
 }
 
@@ -5053,7 +5385,19 @@ fn lift_function_with_layers(
     conditional_compares: bool,
     simd_conversions: bool,
     thumb_coprocessors: bool,
+    apcs_frames: bool,
+    ldg_schema: Option<u32>,
 ) -> FunctionIr {
+    // Profile bit 97: the calls the graph names profiling calls.
+    let profiling = if apcs_frames && schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION {
+        profiling_calls(graph)
+    } else {
+        Vec::new()
+    };
+    let apcs_prologue = apcs_frames && opens_arm32_apcs_frame(graph);
+    // Keep every non-tag lift, call summary and coverage decision on the
+    // original schema. Only publishing a verified LDG changes the document.
+    let mut document_schema = schema_version;
     let convention = CallConvention::for_image(&graph.format, &graph.architecture)
         .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
     let mut exact_count = 0;
@@ -5146,6 +5490,9 @@ fn lift_function_with_layers(
                 .instructions
                 .iter()
                 .map(|record| {
+                    // The x86-64 lift decodes the record once and keeps its
+                    // mnemonic for the coverage count.
+                    let mut decoded_mnemonic = None;
                     let mut lifted = if let Some(instructions) = &mut mips {
                         instructions.next().expect("one lift per graph instruction")
                     } else if let Some(instructions) = &mut r5900 {
@@ -5191,7 +5538,7 @@ fn lift_function_with_layers(
                             schema_version >= SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
                         )
                     } else if crate::aarch64::is_aarch64(&graph.architecture) {
-                        lift_aarch64_record_with_layers(
+                        let mut arm = lift_aarch64_record_with_layers(
                             graph,
                             record,
                             schema_version,
@@ -5199,9 +5546,23 @@ fn lift_function_with_layers(
                             tindex_changes,
                             conditional_compares,
                             simd_conversions,
-                        )
+                        );
+                        if let Some(tag_schema) = ldg_schema
+                            && graph.format == "macho"
+                            && graph.architecture == "aarch64"
+                            && tag_schema >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+                            && arm.status == LiftStatus::Opaque
+                            && let Some(word) = aarch64_ldg_word(record)
+                        {
+                            arm.effects = vec![aarch64_ldg_effect(word)];
+                            arm.status = LiftStatus::Partial;
+                            document_schema = tag_schema;
+                        }
+                        arm
                     } else if graph.architecture == "x86_64" {
-                        let mut lifted = lift_record_with_leavew(record, schema_version, leavew);
+                        let (mut lifted, mnemonic) =
+                            lift_record_with_mnemonic(record, schema_version, leavew);
+                        decoded_mnemonic = Some(mnemonic);
                         // INT 29h is a Windows service, so only a PE image
                         // gives it a meaning beyond a software interrupt.
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -5265,7 +5626,29 @@ fn lift_function_with_layers(
                                     == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
                                 && mode == crate::arm32::ArmMode::Thumb)
                     {
-                        arm32_ir::lift_record_with(record, mode, schema_version, thumb_coprocessors)
+                        if let Some((_, entry)) = profiling
+                            .iter()
+                            .find(|(address, _)| *address == record.address)
+                        {
+                            let (status, effects) = arm32_ir::profiling_call(*entry);
+                            InstructionIr {
+                                address: record.address,
+                                size: record.size,
+                                bytes: record.bytes.as_str().into(),
+                                status,
+                                effects,
+                                pe_import: None,
+                            }
+                        } else {
+                            arm32_ir::lift_record_with(
+                                record,
+                                mode,
+                                schema_version,
+                                thumb_coprocessors,
+                                apcs_frames
+                                    && (apcs_prologue || !arm32_ir::apcs_frame_restore(record)),
+                            )
+                        }
                     } else {
                         opaque(record, "unsupported instruction architecture")
                     };
@@ -5302,7 +5685,11 @@ fn lift_function_with_layers(
                         LiftStatus::Opaque => opaque_count += 1,
                     }
                     if track_coverage {
-                        let counts = coverage.entry(record_mnemonic(record)).or_default();
+                        let mnemonic = match decoded_mnemonic {
+                            Some(mnemonic) => mnemonic.map_or(UNDECODED_MNEMONIC, mnemonic_name),
+                            None => record_mnemonic(record),
+                        };
+                        let counts = coverage.entry(mnemonic).or_default();
                         counts[match lifted.status {
                             LiftStatus::Exact => 0,
                             LiftStatus::Partial => 1,
@@ -5329,7 +5716,7 @@ fn lift_function_with_layers(
         crate::x86_16_abi::model_calls(graph, &mut blocks, schema_version);
     }
     FunctionIr {
-        schema_version,
+        schema_version: document_schema,
         source_schema_version: graph.schema_version,
         entry: graph.entry,
         status: if graph.status == AnalysisStatus::Complete
@@ -5364,17 +5751,18 @@ fn record_mnemonic(record: &InstructionRecord) -> &'static str {
     let mut bytes = [0; 15];
     let decoded = decode_hex_into(&record.bytes, &mut bytes)
         .filter(|length| *length == record.size as usize && (1..=15).contains(length))
-        .map(|length| {
-            Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE).decode()
-        })
+        .map(|length| crate::analysis::decode_x86(64, &bytes[..length], record.address))
         .filter(|instruction| {
             !instruction.is_invalid() && instruction.len() == record.size as usize
         });
     match decoded {
         Some(instruction) => mnemonic_name(instruction.mnemonic()),
-        None => "(undecoded)",
+        None => UNDECODED_MNEMONIC,
     }
 }
+
+/// The coverage mnemonic of a record whose bytes do not decode to it.
+const UNDECODED_MNEMONIC: &str = "(undecoded)";
 
 /// The lower-case `Debug` spelling of an iced mnemonic. Every spelling is
 /// made once, into one string.
@@ -5569,9 +5957,7 @@ fn read_graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
                 let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
                     return false;
                 };
-                let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
+                let instruction = crate::analysis::decode_x86(64, &bytes[..length], record.address);
                 !instruction.is_invalid()
                     && instruction.len() == length
                     && x86_simd::vex_extract_width(&instruction).is_some()
@@ -5609,8 +5995,7 @@ fn read_graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool
             {
                 return false;
             }
-            let instruction =
-                Decoder::with_ip(bitness, bytes, record.address, DecoderOptions::NONE).decode();
+            let instruction = crate::analysis::decode_x86(bitness, bytes, record.address);
             instruction.len() == bytes.len() && is_x86_leavew(record, &instruction)
         })
     };
@@ -5684,9 +6069,7 @@ fn read_graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
                 if length != record.size as usize || length > bytes.len() {
                     return false;
                 }
-                let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
+                let instruction = crate::analysis::decode_x86(64, &bytes[..length], record.address);
                 !instruction.is_invalid()
                     && instruction.len() == length
                     && x86_simd::lift_packed_convert(&instruction).is_some()
@@ -5735,9 +6118,7 @@ fn read_graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
                 if length != record.size as usize || length > bytes.len() {
                     return false;
                 }
-                let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
+                let instruction = crate::analysis::decode_x86(64, &bytes[..length], record.address);
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
                 }
@@ -5765,23 +6146,40 @@ fn lift_record_with_leavew(
     schema_version: u32,
     leavew: bool,
 ) -> InstructionIr {
+    lift_record_with_mnemonic(record, schema_version, leavew).0
+}
+
+/// [`lift_record_with_leavew`], and the mnemonic [`record_mnemonic`] finds
+/// for the record (`None` where it finds none), from the same decode.
+fn lift_record_with_mnemonic(
+    record: &InstructionRecord,
+    schema_version: u32,
+    leavew: bool,
+) -> (InstructionIr, Option<Mnemonic>) {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-        return opaque(record, "invalid source byte encoding");
+        return (opaque(record, "invalid source byte encoding"), None);
     };
     if length != record.size as usize || length == 0 || length > bytes.len() {
-        return opaque(
-            record,
-            "source byte length does not match instruction record",
+        return (
+            opaque(
+                record,
+                "source byte length does not match instruction record",
+            ),
+            None,
         );
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE);
-    let instruction = decoder.decode();
+    let instruction = crate::analysis::decode_x86(64, &bytes[..length], record.address);
+    let mnemonic =
+        (!instruction.is_invalid() && instruction.len() == length).then(|| instruction.mnemonic());
     if instruction.is_invalid() || instruction.len() != length || instruction.ip() != record.address
     {
-        return opaque(
-            record,
-            "source bytes do not decode to the recorded instruction",
+        return (
+            opaque(
+                record,
+                "source bytes do not decode to the recorded instruction",
+            ),
+            mnemonic,
         );
     }
     let expanded_x86 = schema_version > LEGACY_IR_SCHEMA_VERSION;
@@ -5810,14 +6208,17 @@ fn lift_record_with_leavew(
     } else {
         lift_decoded(&instruction, schema_version)
     };
-    InstructionIr {
-        address: record.address,
-        size: record.size,
-        bytes: record.bytes.as_str().into(),
-        status,
-        effects,
-        pe_import: None,
-    }
+    (
+        InstructionIr {
+            address: record.address,
+            size: record.size,
+            bytes: record.bytes.as_str().into(),
+            status,
+            effects,
+            pe_import: None,
+        },
+        mnemonic,
+    )
 }
 
 fn lift_decoded(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
@@ -6785,6 +7186,10 @@ pub(crate) fn decode_hex_into(
 ) -> Option<usize> {
     hex.decode_into(buffer)
 }
+
+#[cfg(test)]
+#[path = "aarch64_ldg_tests.rs"]
+mod aarch64_ldg_tests;
 
 #[cfg(test)]
 mod tests {

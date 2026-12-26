@@ -313,6 +313,7 @@ fn an_import_never_replaces_a_declared_or_debug_info_signature() {
     );
     assert_eq!(imported["status"], "applied", "{imported:#}");
     assert_eq!(imported["skipped"]["type_kept"], 1, "{imported:#}");
+    assert!(imported["types"]["retained_imported_signatures"].is_null());
     assert_eq!(
         imported["skipped_examples"]["type_kept"][0]["kept_source"],
         "declared"
@@ -345,6 +346,7 @@ fn an_import_never_replaces_a_declared_or_debug_info_signature() {
     assert_eq!(imported["status"], "applied", "{imported:#}");
     // Both functions have a signature from the debug file.
     assert_eq!(imported["skipped"]["type_kept"], 2, "{imported:#}");
+    assert!(imported["types"]["retained_imported_signatures"].is_null());
     assert_eq!(imported["types"]["prototypes"]["promoted"], 0);
     assert_eq!(
         imported["skipped_examples"]["type_kept"][0]["kept_source"],
@@ -362,6 +364,69 @@ fn an_import_never_replaces_a_declared_or_debug_info_signature() {
             .contains("int process_nodes(node_t *n, int count, const char *label)"),
         "{typed:#}"
     );
+}
+
+#[test]
+fn text_only_replacement_reports_the_imported_signature_that_survives() {
+    let scratch = fixtures::Scratch::new("interop-kept-import");
+    let store = scratch.0.join("store");
+    let image = fixtures::write(&scratch.0, &fixtures::elf64_code(&[0x89, 0xf8, 0xc3]));
+    let plain = run(&store, &["decompile", image.to_str().unwrap(), "0x1000"]);
+    let id = plain["binary_id"].as_str().unwrap();
+    let xml = |types: &str, prototype: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<PROGRAM NAME="fixture">
+  <PROPERTIES>
+    <PROPERTY NAME="Program Information.Executable SHA256" TYPE="string" VALUE="{id}"/>
+  </PROPERTIES>
+  <DATATYPES>{types}</DATATYPES>
+  <FUNCTIONS><FUNCTION ENTRY_POINT="1000" NAME="inspect">
+    <TYPEINFO_CMT>{prototype}</TYPEINFO_CMT>
+  </FUNCTION></FUNCTIONS>
+</PROGRAM>"#
+        )
+    };
+    let first = write(
+        &scratch.0.join("first.xml"),
+        &xml("", "int inspect(int original)"),
+    );
+    let saved = run(&store, &["interop-import", id, &first]);
+    assert_eq!(saved["written"]["type.function_signature"], 1, "{saved}");
+    let signature = || entry(&store, id, "type.function_signature", "0x1000");
+    let original = signature();
+    assert_eq!(original["value"]["source"], "imported");
+    let text = "int inspect(Parcel *replacement)";
+    let tags = r#"<STRUCTURE NAME="Parcel" NAMESPACE="/new" SIZE="0x20"/>
+                  <UNION NAME="Parcel" NAMESPACE="/other" SIZE="0x8"/>"#;
+    let new = write(&scratch.0.join("new.xml"), &xml(tags, text));
+    let args = ["interop-import", id, &new, "--on-conflict", "overwrite"];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    let dry = run(&store, &preview);
+    assert_eq!(dry["status"], "dry_run");
+    assert_eq!(dry["revision"], saved["revision"]);
+    let applied = run(&store, &args);
+    assert_eq!(applied["status"], "applied", "{applied}");
+    assert_eq!(applied["written"]["interop.prototype"], 1);
+    let raw = entry(&store, id, "interop.prototype", "0x1000");
+    assert_eq!(raw["value"]["c"], text);
+    let again = run(&store, &args);
+    assert_eq!(again["status"], "unchanged", "{again}");
+    assert_eq!(again["revision"], applied["revision"]);
+    assert_eq!(signature()["value"], original["value"]);
+    let typed = run(&store, &["decompile", id, "0x1000"]);
+    assert_eq!(
+        typed["types"]["signature"]["origin"],
+        original["value"]["origin"]
+    );
+    for answer in [&dry, &applied, &again] {
+        assert_eq!(answer["skipped"]["type_unknown"], 1);
+        assert_eq!(answer["types"]["prototypes"]["promoted"], 0);
+        let kept = &answer["types"]["retained_imported_signatures"];
+        assert_eq!(kept["count"], 1, "{answer}");
+        assert_eq!(kept["addresses"], serde_json::json!(["0x1000"]));
+    }
 }
 
 /// Every key below `value`, as a path.
@@ -486,6 +551,97 @@ fn a_binary_without_imports_gets_no_import_fields() {
         ],
         "{typed:#}"
     );
+}
+
+#[test]
+fn imported_receiver_fields_need_a_matching_applied_layout() {
+    let scratch = fixtures::Scratch::new("imported-receiver");
+    let store = scratch.0.join("store");
+    // A sectionless ELF. Two 32-bit reads from the first argument at byte
+    // 24, followed by their sum. No symbol or debug information names it.
+    let code = [
+        0x8b, 0x4f, 0x18, 0x8b, 0x57, 0x18, 0x01, 0xd1, 0x89, 0xc8, 0xc3,
+    ];
+    let image = fixtures::write(&scratch.0, &fixtures::elf64_code(&code));
+    let plain = run(&store, &["decompile", image.to_str().unwrap(), "0x1000"]);
+    let id = plain["binary_id"].as_str().unwrap();
+    let raw = plain["pseudocode"].as_str().unwrap();
+    assert_eq!(raw.matches("rdi[6]").count(), 2, "{raw}");
+
+    let xml = write(
+        &scratch.0.join("receiver.xml"),
+        &format!(
+            r#"<?xml version="1.0"?>
+<PROGRAM NAME="receiver.elf">
+  <PROPERTIES>
+    <PROPERTY NAME="Program Information.Executable SHA256" TYPE="string" VALUE="{id}"/>
+  </PROPERTIES>
+  <DATATYPES>
+    <STRUCTURE NAME="Parcel" NAMESPACE="/parts" SIZE="0x20">
+      <MEMBER OFFSET="0x18" DATATYPE="uint" DATATYPE_NAMESPACE="/" NAME="xml_only" SIZE="0x4"/>
+    </STRUCTURE>
+  </DATATYPES>
+  <FUNCTIONS>
+    <FUNCTION ENTRY_POINT="1000" NAME="Parcel::read_total" LIBRARY_FUNCTION="n">
+      <TYPEINFO_CMT>unsigned Parcel::read_total(Parcel *item)</TYPEINFO_CMT>
+    </FUNCTION>
+  </FUNCTIONS>
+</PROGRAM>"#
+        ),
+    );
+    let imported = run(&store, &["interop-import", id, &xml]);
+    assert_eq!(imported["verification"]["recorded_sha256"], "match");
+    assert_eq!(imported["written"]["interop.struct"], 1, "{imported}");
+    assert_eq!(imported["written"]["type.function_signature"], 1);
+    assert!(imported["written"]["type.struct"].is_null());
+
+    let read = || run(&store, &["decompile", id, "0x1000"]);
+    let unresolved = |answer: Value| {
+        let types = &answer["types"];
+        assert_eq!(types["signature"]["source"], "imported", "{answer}");
+        assert_eq!(types["signature"]["header_rewritten"], true);
+        assert_eq!(types["fields_unresolved"]["count"], 2, "{answer}");
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(text.matches("((uint32_t *)item)[6]").count(), 2, "{text}");
+        assert!(!text.contains("item->"), "{text}");
+    };
+    unresolved(read());
+
+    // Same starting byte, wrong width. Neither half of a wide field is
+    // evidence of a four-byte member.
+    let wide = "struct Parcel { unsigned char pad[24]; unsigned long long wide; };";
+    let defined = run(&store, &["types-define", id, "--c", wide]);
+    assert_eq!(defined["status"], "applied", "{defined}");
+    unresolved(read());
+
+    // Parcel.lanes[1] starts at byte 16. The union at byte 24 has one
+    // matching width. Its first member is deliberately too small.
+    let layout = "union Mark { unsigned short narrow; unsigned score; };
+                  struct Lane { unsigned long long serial; union Mark mark; };
+                  struct Parcel { struct Lane lanes[2]; };";
+    let defined = run(&store, &["types-define", id, "--c", layout, "--replace"]);
+    assert_eq!(defined["status"], "applied", "{defined}");
+    assert!(defined["types"].as_array().unwrap().iter().any(|row| {
+        row["name"] == "Parcel" && row["source"] == "declared" && row["size"] == 32
+    }));
+    let typed = read();
+    let text = typed["pseudocode"].as_str().unwrap();
+    let member = "item->lanes[1].mark.score";
+    assert_eq!(text.matches(member).count(), 2, "{text}");
+    assert!(!text.contains("xml_only"), "{text}");
+    assert_eq!(typed["types"]["signature"]["source"], "imported");
+    assert!(typed["types"]["fields_unresolved"].is_null());
+    let rows = typed["types"]["substitutions"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| {
+            row["kind"] == "field" && row["was"] == "rdi[6]" && row["shown"] == member
+        })
+    );
+    let bare = run(
+        &store,
+        &["decompile", id, "0x1000", "--no-types", "--no-annotations"],
+    );
+    assert_eq!(bare["pseudocode"], plain["pseudocode"]);
 }
 
 /// A struct type applied to a variable the readable-text layer declares

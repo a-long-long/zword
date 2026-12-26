@@ -57,8 +57,8 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; the v195, v196, v197, v198 and v199 sweep plans carry
-  the v194 export discovery marker).
+  (`ne_far_call` evidence; the v208 through v218 sweep plans carry the v208
+  export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
   register and performs an indirect far transfer (`FF /3` CALL m16:16 or
@@ -142,12 +142,12 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v204 profile, which pins that row and that
+A sweep of an NE module plans the v218 profile, which pins that row and that
 IR schema, so a fresh plan writes the text of profile 96 under it. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
 name no longer match the ones a function command reads. The plan carries the
-export discovery marker of v194, so the exported entry points and the
+export discovery marker of v208, so the exported entry points and the
 relocated far-call targets are candidates of the sweep.
 
 A segment override is kept on the memory operand (`es:[bx]`), and so is a
@@ -381,7 +381,7 @@ NE call:
 Earlier profiles keep their saved text.
 
 A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the
-profile 95 / IR schema 71 plans, compared with the v199 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
+profile 95 / IR schema 71 plans, compared with the v213 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
 
 ### Segment-base SSA variables (profile 91)
 
@@ -450,7 +450,7 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v204), over the v70 one
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v218), over the v70 one
 zword sweep-run <binary-id> <sweep-id>        # writes the profile-96 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
@@ -459,7 +459,7 @@ cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocation
 ## Known limitations
 
 - A sweep of an NE module seeds the exported entry points as candidates
-  since the v194 plan: the entry table gives every ordinal its address, so
+  since the v208 plan: the entry table gives every ordinal its address, so
   an exported function that no other path reaches is decompiled by a sweep
   too. The function index reads the entry table and the name tables, so
   `find-function`, `function-at` and `decompile` accept an exported name and

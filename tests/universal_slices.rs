@@ -246,7 +246,7 @@ fn a_thin_arm64e_x1_image_is_swept_like_its_arm64e_twin() {
     let (x1_export, x1_rows) = rows(x1, "x1.tsv");
     let (arm64e_export, arm64e_rows) = rows(arm64e, "arm64e.tsv");
     // The same code gives the same candidates, statuses and pseudocode; the
-    // plans differ (v184 and v183).
+    // plans differ (v202 and v201).
     assert_eq!(
         x1_export["candidate_count"],
         arm64e_export["candidate_count"]

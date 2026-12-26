@@ -977,6 +977,7 @@ mod tests {
             rows,
             next_offset: None,
             warnings: Vec::new(),
+            limit_hit: None,
         }
     }
 
@@ -1132,6 +1133,7 @@ mod tests {
                 total: Some(130),
                 next_offset: Some(2),
                 warnings: vec!["bounded".into()],
+                limit_hit: None,
             }),
         );
         let (rows, _) = tree.rows(1);

@@ -68,6 +68,9 @@ pub mod known;
 pub mod named_objects;
 pub mod objects;
 mod slots;
+pub(super) mod translated;
+#[cfg(test)]
+mod translated_tests;
 
 use known::{FnSig, K, Layout, To};
 
@@ -104,10 +107,9 @@ pub const fn entry_query(address: u64) -> Callee<'static> {
 /// show the GNU C library.
 pub const OTHER_C_LIBRARY_ROW: u32 = u32::MAX - 6;
 
-/// How the pass asks whether the structures of the GNU C library
-/// (`objects`) are not known to be an ELF image's: as an import no call can
-/// have, asked only where one would name an object, and answered only for
-/// an image of another or an unknown C library.
+/// An import no call can have, answered only for an ELF image of another
+/// or an unknown C library. It vetoes GNU structure layouts (`objects`)
+/// and source-message evidence that requires the GNU LP64 ABI (bit 113).
 pub const C_LIBRARY_QUERY: Callee<'static> = Callee::Import {
     library: "",
     name: Some("(C library)"),
@@ -147,6 +149,17 @@ pub enum ProtoSource {
     /// every access through it is one byte, or it is given a string. Weak,
     /// as the two above.
     Use,
+    /// The image's call evidence (semantic bit 108): the structure every
+    /// possible caller hands a parameter the address of, or the one a known
+    /// prototype the body hands it on to takes. Weaker still: it types only
+    /// a parameter no other fact types.
+    CallEvidence,
+    /// Profile bit 94: the `%s` conversions of a format string handed to
+    /// a function of the image that reads every argument register after
+    /// it, as a variadic function saving them for `va_start` does
+    /// (`Pass::wrapper_format_facts`). Inferred, and weak as
+    /// [`ProtoSource::FormatString`].
+    FormatWrapper,
 }
 
 impl ProtoSource {
@@ -161,6 +174,8 @@ impl ProtoSource {
             ProtoSource::CalleeBody => "callee_body",
             ProtoSource::FormatString => "format_string",
             ProtoSource::Use => "inferred_from_use",
+            ProtoSource::CallEvidence => "call_evidence",
+            ProtoSource::FormatWrapper => "inferred_format_wrapper",
         }
     }
 
@@ -168,7 +183,11 @@ impl ProtoSource {
     fn is_weak(self) -> bool {
         matches!(
             self,
-            ProtoSource::CalleeBody | ProtoSource::FormatString | ProtoSource::Use
+            ProtoSource::CalleeBody
+                | ProtoSource::FormatString
+                | ProtoSource::Use
+                | ProtoSource::CallEvidence
+                | ProtoSource::FormatWrapper
         )
     }
 }
@@ -290,13 +309,56 @@ enum SharedClass {
 enum SharedPointee {
     Opaque,
     Type(Box<SharedType>),
+    /// A structure layout of the built-in tables (the wrapper-pointer
+    /// layer, `PassSet::WRAPPER_STRUCT_POINTERS`), by its tag and size.
+    Struct(SharedLayout),
+}
+
+/// A structure layout of the built-in tables (`known`), recorded in a
+/// callee log by its tag and size: reading one back finds the same table
+/// entry or fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedLayout(&'static Layout);
+
+#[derive(Serialize, Deserialize)]
+struct SharedLayoutWire {
+    tag: String,
+    size: u32,
+}
+
+impl Serialize for SharedLayout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SharedLayoutWire {
+            tag: self.0.tag.to_owned(),
+            size: self.0.size,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SharedLayoutWire::deserialize(deserializer)?;
+        known::layout_by_tag_and_size(&wire.tag, wire.size)
+            .map(SharedLayout)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "no built-in layout struct {} of {} bytes",
+                    wire.tag, wire.size
+                ))
+            })
+    }
 }
 
 impl SharedType {
-    /// `None` for a pointer to a layout or a function of the built-in
-    /// tables (`known`): those are the driver and UEFI entry types, which
-    /// a callee's text does not pass on as plain data.
-    fn of(ty: &LibType) -> Option<Self> {
+    /// `None` for a pointer to a function of the built-in tables (`known`)
+    /// and, unless `structs`, to one of their layouts: before the
+    /// wrapper-pointer layer those were the driver and UEFI entry types
+    /// only, which a callee's text does not pass on as plain data. The
+    /// layer (`PassSet::WRAPPER_STRUCT_POINTERS`) shares the libc layouts
+    /// a wrapper passes to its callee (`struct timespec *`, `struct stat *`)
+    /// with the wrapper's callers.
+    fn of(ty: &LibType, structs: bool) -> Option<Self> {
         Some(SharedType {
             spelling: ty.spelling.clone(),
             canon: ty.canon.clone(),
@@ -308,11 +370,25 @@ impl SharedType {
                 TyClass::Other => SharedClass::Other,
                 TyClass::Pointer(pointee) => SharedClass::Pointer(match pointee {
                     Pointee::Opaque => SharedPointee::Opaque,
+                    Pointee::Struct(layout) if structs => {
+                        SharedPointee::Struct(SharedLayout(layout))
+                    }
                     Pointee::Struct(_) | Pointee::Fn(_) => return None,
-                    Pointee::Type(inner) => SharedPointee::Type(Box::new(Self::of(inner)?)),
+                    Pointee::Type(inner) => {
+                        SharedPointee::Type(Box::new(Self::of(inner, structs)?))
+                    }
                 }),
             },
         })
+    }
+
+    /// The tag of the built-in structure layout the type points to (the
+    /// wrapper-pointer layer).
+    fn struct_tag(&self) -> Option<&'static str> {
+        match &self.class {
+            SharedClass::Pointer(SharedPointee::Struct(layout)) => Some(layout.0.tag),
+            _ => None,
+        }
     }
 
     fn lib(&self) -> LibType {
@@ -328,6 +404,7 @@ impl SharedType {
                 SharedClass::Pointer(pointee) => TyClass::Pointer(match pointee {
                     SharedPointee::Opaque => Pointee::Opaque,
                     SharedPointee::Type(inner) => Pointee::Type(Rc::new(inner.lib())),
+                    SharedPointee::Struct(layout) => Pointee::Struct(layout.0),
                 }),
             },
         }
@@ -409,6 +486,40 @@ pub fn from_known(ty: &K) -> LibType {
                 LibType::pointer(name, 8, Pointee::Type(Rc::new(inner)), &canon, &c_type)
             }
         },
+    }
+}
+
+/// The declaration spelling of the pointer type `ty` without `const`, with
+/// every typedef name kept (`char **`, `time_t *`, `void *`); `None` for a
+/// type that has no such spelling (a function, an array, a handle).
+pub(crate) fn plain_spelling(ty: TypeRef) -> Option<String> {
+    fn spell(ty: TypeRef, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match ty.kind() {
+            TypeKind::Pointer { pointee, .. } => {
+                let inner = spell(pointee, depth + 1)?;
+                Some(if inner.ends_with('*') {
+                    inner + "*"
+                } else {
+                    inner + " *"
+                })
+            }
+            TypeKind::Typedef { name, .. } => Some(name.to_owned()),
+            TypeKind::Void
+            | TypeKind::Bool
+            | TypeKind::Int(_)
+            | TypeKind::Float(_)
+            | TypeKind::Struct(_)
+            | TypeKind::Union(_)
+            | TypeKind::Enum(_) => Some(ty.render()),
+            _ => None,
+        }
+    }
+    match ty.kind() {
+        TypeKind::Pointer { .. } => spell(ty, 0),
+        _ => None,
     }
 }
 
@@ -602,6 +713,9 @@ struct Group {
     facts: Vec<Fact>,
     members: Vec<ValueId>,
     not_rendered: Option<NotRenderedReason>,
+    /// A declaration only. The full register is not a member of this
+    /// group and cannot propagate the narrow type to a caller.
+    plt_parameter: Option<VarId>,
 }
 
 #[derive(Debug, Clone)]
@@ -636,6 +750,11 @@ struct ArgumentType {
     fixed_integer: bool,
 }
 
+const _: () = {
+    assert!(MAX_ROUNDS <= u8::MAX as usize);
+    assert!(size_of::<super::emit_text::ScalarInputs>() + size_of::<u8>() <= size_of::<usize>());
+};
+
 /// The result of the pass for one function.
 #[derive(Debug, Clone, Default)]
 pub struct Typing {
@@ -648,7 +767,10 @@ pub struct Typing {
     slots: Vec<SlotType>,
     entry: Option<Entry>,
     sp_name: String,
-    rounds: usize,
+    // The bounded counter and the pending scalar declarations together
+    // fit in the former usize counter, including on 32-bit hosts.
+    rounds: u8,
+    pub(super) scalar_inputs: super::emit_text::ScalarInputs,
     /// The readable-text layer's results (`super::readable_text`).
     readable: Option<super::readable_text::Readable>,
     /// Byte-pointer arithmetic on a typed group's values (readable-text
@@ -662,6 +784,9 @@ pub struct Typing {
     named: bool,
     /// The use-types layer is on (`PassSet::USE_TYPES`).
     use_types: bool,
+    /// The wrapper-pointer layer is on (`PassSet::WRAPPER_STRUCT_POINTERS`):
+    /// `body_types` keeps pointers to built-in structure layouts.
+    struct_pointees: bool,
     /// The calls whose callee has a prototype, by instruction, and the
     /// arguments (call instruction, value) that pass one of its integer
     /// parameters, outside a variadic tail (exact-casts layer).
@@ -685,9 +810,16 @@ pub struct Typing {
     /// The image's pointer argument masks for this entry (bit 123).
     /// An input to printing only, never to `body_types`.
     pub(super) call_pointers: u16,
+    /// The independent string-slot answer for printing (semantic bit 113).
+    pub(super) string_slots: u8,
+    /// Weak source-format evidence, also for printing only (bit 113).
+    pub(super) translated_strings: u8,
     /// What the calls read of this entry's registers (bit 124,
     /// `CalleeSource::call_widths`). An input to printing only too.
     pub(super) call_widths: u16,
+    /// What every direct caller puts in this ARM32 entry's argument
+    /// registers (bit 95, `CalleeSource::caller_widths`). For printing.
+    pub(super) caller_widths: u16,
 }
 
 /// A callee whose prototype declares no result.
@@ -771,14 +903,17 @@ pub(crate) fn callers_return(unread: &super::return_uses::UnreadResult) -> Typed
 fn printed_as_integer(
     function: &Function,
     calls: &CallTable,
+    convention: CallConvention,
     tree: &Tree,
     values: &[ValueId],
     bytes: bool,
 ) -> bool {
     let same = |id: &ValueId| values.contains(id);
-    let sp = (0..function.vars.len())
-        .filter_map(|index| VarId::try_from(index).ok())
-        .find(|&var| function.var_is(var, "rsp"));
+    let sp = calls::stack_pointer(convention).and_then(|name| {
+        (0..function.vars.len())
+            .filter_map(|index| VarId::try_from(index).ok())
+            .find(|&var| function.var_is(var, name))
+    });
     let constant = |id: ValueId| match function.value(id).op {
         Op::Const(constant) => Some(constant.get()),
         _ => None,
@@ -879,9 +1014,10 @@ impl Typing {
         tree: &Tree,
         inferred: &super::inferred_types::Inferred,
         calls: &CallTable,
-        register: VarId,
+        (register, convention): (VarId, CallConvention),
         bytes: bool,
     ) -> bool {
+        let bits = calls::call_evidence_bits(convention);
         let mut entries = function
             .values
             .iter()
@@ -891,7 +1027,7 @@ impl Typing {
             return false;
         };
         let entry = index as ValueId;
-        if value.bits != 64
+        if Some(value.bits) != bits
             || value.class != super::hir::Class::Int
             || entries.next().is_some()
             || tree.var(entry).is_some()
@@ -922,7 +1058,7 @@ impl Typing {
             && !inferred.forwarded.iter().any(|(&load, &source)| {
                 source == entry && (tree.var(load).is_some() || self.group_of.contains_key(&load))
             })
-            && !printed_as_integer(function, calls, tree, &values, bytes)
+            && !printed_as_integer(function, calls, convention, tree, &values, bytes)
     }
 
     /// The readable-declarations layer's `void` evidence.
@@ -943,12 +1079,140 @@ impl Typing {
         self.void_exits.unread = unread;
     }
 
+    /// Let `body_types` answer pointers to built-in structure layouts (the
+    /// wrapper-pointer layer, `PassSet::WRAPPER_STRUCT_POINTERS`).
+    pub fn share_struct_pointees(&mut self, on: bool) {
+        self.struct_pointees = on;
+    }
+
     /// The result the return-types layer dropped, as reply metadata: a
     /// `void` return whose source is the image's callers, with the call
     /// sites that ignore it. The typed emitter builds the same value, so a
     /// reply says the same whether the text or the flat listing was stored.
     pub(crate) fn unread_return(&self) -> Option<TypedName> {
         self.void_exits.unread.as_ref().map(callers_return)
+    }
+
+    /// Bit 103. The graph and the two fixed declarations agree on which
+    /// registers are forwarded, including the signedness of integers.
+    /// Require the recovered call to show just those unchanged live-ins.
+    /// Neither widening nor truncation is printed at the call.
+    pub(super) fn plt_parameters(
+        &mut self,
+        function: &Function,
+        table: &CallTable,
+        summary: &FunctionSummary,
+        callees: &dyn CalleeSource,
+    ) {
+        let ([block], [call]) = (function.blocks.as_slice(), table.calls.as_slice()) else {
+            return;
+        };
+        let Terminator::TailCall { site, .. } = &block.term else {
+            return;
+        };
+        let Target::Direct { address } = site.target else {
+            return;
+        };
+        if !self.use_types
+            || self.entry.is_some()
+            || !call.tail
+            || call.target != Some(address)
+            || call.convention != Some(CallConvention::SysvAmd64)
+            || call.convention != site.convention
+            || call.kind != calls::CalleeKind::Symbol
+            || call.arity != Source::Heuristic
+            || call.inferred.is_some()
+            || call.via.is_some()
+            || call.carried.is_some()
+            || call.hide_arguments
+            || call.incomplete_arguments
+            || call.float_withheld != 0
+            || call.unplaced_sysv_slots != 0
+        {
+            return;
+        }
+        let Some((own, target)) = callees.plt_forwarded_rows(function.entry, address) else {
+            return;
+        };
+        let (Some(own), Some(target)) = (protos::by_row_id(own), protos::by_row_id(target)) else {
+            return;
+        };
+        if table.definition_name.as_deref() != Some(own.symbol())
+            || call.name.as_deref() != Some(target.symbol())
+            || summary.params.len() != call.args.len()
+            || call.args.len() != own.param_count()
+            || call.args.len() != target.param_count()
+            || self.argument_types.len() != call.args.len()
+        {
+            return;
+        }
+
+        let registers = calls::argument_registers(CallConvention::SysvAmd64);
+        for (index, arg) in call.args.iter().enumerate() {
+            let ArgPlace::Register(var) = arg.place else {
+                return;
+            };
+            let value = function.value(arg.value);
+            if arg.float.is_some()
+                || arg.confidence != super::confidence::Confidence::Low
+                || summary.params[index].place != ParamPlace::Register(var)
+                || !registers
+                    .get(index)
+                    .is_some_and(|name| function.var_is(var, name))
+                || value.op != Op::LiveIn(var)
+                || value.bits != 64
+                || value.class != super::hir::Class::Int
+                || value.uses != 1
+                || value.tainted
+                || !site.args.iter().any(|held| {
+                    held.loc == super::hir::ArgLoc::Register(var)
+                        && held.value == arg.value
+                        && !held.written
+                })
+                || function.values.iter().filter(|v| v.op == value.op).count() != 1
+            {
+                return;
+            }
+        }
+        // A symbol lookup may also find a separate declaration for the
+        // callee. Check the actual argument type retained for printing.
+        let pair = own.params().zip(target.params());
+        for (index, ((param, taken), arg)) in pair.zip(&call.args).enumerate() {
+            let ArgPlace::Register(var) = arg.place else {
+                continue;
+            };
+            let actual = &self.argument_types[index];
+            if !matches!(param.ty.resolved().kind(), TypeKind::Int(kind) if kind.bytes(DataModel::Lp64) == 4)
+                || actual.value != arg.value
+                || actual.bytes != 4
+                || actual.spelling != taken.ty.render()
+                || !self.integer_args.contains(&(call.instruction, arg.value))
+                || self.group_of.contains_key(&arg.value)
+                || self
+                    .conflicts
+                    .iter()
+                    .any(|group| group.members.contains(&arg.value))
+            {
+                continue;
+            }
+            let ty = Rc::new(from_proto(param.ty, DataModel::Lp64));
+            let role: Rc<str> =
+                format!("parameter {index} matches a 32-bit integer forwarded through the PLT")
+                    .into();
+            let facts = [own, target].map(|row| Fact {
+                ty: ty.clone(),
+                source: ProtoSource::Symbol,
+                via: row.symbol().into(),
+                role: role.clone(),
+            });
+            self.groups.push(Group {
+                ty,
+                facts: facts.into(),
+                members: Vec::new(),
+                not_rendered: None,
+                plt_parameter: Some(var),
+            });
+        }
     }
 
     /// The library types the function's text gives the parameters in the
@@ -985,7 +1249,7 @@ impl Typing {
                         Some(_) => return None,
                     }
                 }
-                found.and_then(|group| SharedType::of(&self.groups[group].ty))
+                found.and_then(|group| SharedType::of(&self.groups[group].ty, self.struct_pointees))
             })
             .collect();
         let returns = self
@@ -993,7 +1257,7 @@ impl Typing {
             .as_ref()
             .and_then(|readable| readable.returns.as_ref())
             .filter(|returns| returns.groups.iter().all(|&group| printed(group)))
-            .and_then(|returns| SharedType::of(&returns.ty));
+            .and_then(|returns| SharedType::of(&returns.ty, self.struct_pointees));
         (params, returns)
     }
 }
@@ -1055,6 +1319,11 @@ struct Pass<'a> {
     /// A pointer the text steps by a constant may be typed, the emitter
     /// scaling the step (`SemanticProfile::scales_typed_pointer_steps`).
     scales_steps: bool,
+    /// The wrapper-pointer layer (`PassSet::WRAPPER_STRUCT_POINTERS`) of
+    /// the profile callees are read under: a frame object whose address a
+    /// call passes where the callee's own signature reads a built-in
+    /// structure pointer takes that structure (`named_objects`).
+    wrapper_structs: bool,
     /// The use-types layer (`PassSet::USE_TYPES`), over the array-types
     /// layer and the ones below it.
     use_types: bool,
@@ -1077,6 +1346,15 @@ struct Pass<'a> {
     /// The named-objects layer (`PassSet::NAMED_OBJECTS`), over the
     /// use-types layer: the target whose structures type frame objects.
     objects: Option<objects::Target>,
+    /// Semantic bit 108: parameters typed from the image's call evidence.
+    caller_structs: bool,
+    /// Profile bit 94: pointer types across comparisons (`slots`) and
+    /// from the format strings calls no prototype types are handed
+    /// (`Pass::wrapper_format_facts`).
+    pointer_evidence: bool,
+    /// Profile bit 96: parameters typed from the pointer types the image's
+    /// call evidence forwards (`CalleeSource::forwarded_pointers`).
+    forwarded_pointers: bool,
 }
 
 /// The width of the integer type `ty` points at, if it is a pointer to one.
@@ -1179,6 +1457,9 @@ pub fn infer_layers(
         false,
         false,
         false,
+        false,
+        false,
+        false,
     )
 }
 
@@ -1203,6 +1484,9 @@ pub fn infer_all(
     slots: bool,
     byte_access: bool,
     named_objects: bool,
+    caller_structs: bool,
+    pointer_evidence: bool,
+    forwarded_pointers: bool,
 ) -> Typing {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Typing::default();
@@ -1240,6 +1524,7 @@ pub fn infer_all(
             .then(|| known::AbiLayouts::for_image(format, architecture))
             .flatten(),
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
+        wrapper_structs: callee_types.is_some_and(SemanticProfile::has_wrapper_struct_pointers),
         use_types: use_types && arrays && propagated && named && declarations && readable,
         spills: spills && use_types && arrays && propagated && named && declarations && readable,
         slots: false,
@@ -1249,6 +1534,36 @@ pub fn infer_all(
         objects: (named_objects && use_types && arrays && readable)
             .then(|| objects::Target::for_image(format, architecture))
             .flatten(),
+        caller_structs: caller_structs
+            && use_types
+            && arrays
+            && propagated
+            && named
+            && declarations
+            && readable
+            && format == "elf"
+            && architecture == "x86_64",
+        pointer_evidence: pointer_evidence
+            && use_types
+            && arrays
+            && propagated
+            && named
+            && declarations
+            && readable
+            && slots
+            && spills
+            && format == "elf"
+            && architecture == "x86_64",
+        forwarded_pointers: forwarded_pointers
+            && caller_structs
+            && use_types
+            && arrays
+            && propagated
+            && named
+            && declarations
+            && readable
+            && format == "elf"
+            && architecture == "x86_64",
     };
     if slots && pass.spills {
         pass.slots = true;
@@ -1318,6 +1633,7 @@ pub fn void_call_results(
         arrays: false,
         layouts: None,
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
+        wrapper_structs: callee_types.is_some_and(SemanticProfile::has_wrapper_struct_pointers),
         use_types: false,
         spills: false,
         slots: false,
@@ -1325,6 +1641,9 @@ pub fn void_call_results(
         slot_sp: None,
         slot_registers: &[],
         objects: None,
+        caller_structs: false,
+        pointer_evidence: false,
+        forwarded_pointers: false,
     };
     pass.bodies = pass.collect_bodies(callee_types);
     let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
@@ -1755,6 +2074,111 @@ impl<'a> Pass<'a> {
         facts
     }
 
+    /// Semantic bit 108: facts for the entry values of the register
+    /// parameters the image's call evidence gives a structure
+    /// (`CalleeSource::caller_structs`).
+    /// Profile bit 96 adds the pointer types the call evidence forwards
+    /// (`CalleeSource::forwarded_pointers`) to the positions without a
+    /// structure.
+    fn call_evidence_facts(&self) -> BTreeMap<ValueId, Vec<Fact>> {
+        let mut facts: BTreeMap<ValueId, Vec<Fact>> = BTreeMap::new();
+        if !self.caller_structs || self.convention != Some(CallConvention::SysvAmd64) {
+            return facts;
+        }
+        // Bit 96 asks first: the image's call evidence is then read once,
+        // with the forwarded types, and answers the structures too.
+        let forwarded = if self.forwarded_pointers {
+            self.callees.forwarded_pointers(self.function.entry)
+        } else {
+            calls::CallerStructs::default()
+        };
+        let answer = self.callees.caller_structs(self.function.entry);
+        if answer.is_empty() && forwarded.is_empty() {
+            return facts;
+        }
+        let registers = calls::argument_registers(CallConvention::SysvAmd64);
+        for (index, known) in answer.0.iter().enumerate() {
+            let typed = match *known {
+                Some((row, param)) => self.structure(row, param),
+                None => forwarded.0[index].and_then(|(row, param)| self.forwarded(row, param)),
+            };
+            let (Some(register), Some((ty, via))) = (registers.get(index), typed) else {
+                continue;
+            };
+            let Some(var) = (0..self.function.vars.len())
+                .filter_map(|var| VarId::try_from(var).ok())
+                .find(|&var| self.function.var_is(var, register))
+            else {
+                continue;
+            };
+            let ty = Rc::new(ty);
+            let via: Rc<str> = via.into();
+            let role: Rc<str> = format!("parameter {index}").into();
+            for (id, value) in self.function.values.iter().enumerate() {
+                if value.op == Op::LiveIn(var) && value.bits == 64 {
+                    facts.entry(id as ValueId).or_default().push(Fact {
+                        ty: ty.clone(),
+                        source: ProtoSource::CallEvidence,
+                        via: via.clone(),
+                        role: role.clone(),
+                    });
+                }
+            }
+        }
+        facts
+    }
+
+    /// The type of parameter `param` of the prototype row `row`, a pointer
+    /// to neither code nor a structure (profile bit 96), spelled without
+    /// `const`, and what it was read from.
+    fn forwarded(&self, row: u32, param: u8) -> Option<(LibType, &'static str)> {
+        let sig = protos::by_row_id(protos::RowId(row))?;
+        let ty = sig.params().nth(usize::from(param))?.ty;
+        let TypeKind::Pointer { pointee, .. } = ty.resolved().kind() else {
+            return None;
+        };
+        if matches!(
+            pointee.resolved().kind(),
+            TypeKind::Function(_) | TypeKind::Struct(_) | TypeKind::Union(_)
+        ) {
+            return None;
+        }
+        // Every prototype parameter of this plain spelling gives the same
+        // answer (`call_pointers::pointees`), so neither the spelling nor
+        // the evidence names the one this row happens to be.
+        let mut lib = from_proto(ty, self.model);
+        lib.spelling = plain_spelling(ty)?;
+        Some((lib, "forwarding calls"))
+    }
+
+    /// A pointer to the structure that parameter `param` of the prototype
+    /// row `row` points at, without its `const`, and the prototype's name.
+    /// The pointee is opaque: the evidence names the structure, not that
+    /// each access of the body is one of its fields, and a field path
+    /// through a nested member need not compile where the structure is
+    /// declared otherwise.
+    fn structure(&self, row: u32, param: u8) -> Option<(LibType, &'static str)> {
+        let sig = protos::by_row_id(protos::RowId(row))?;
+        let ty = sig.params().nth(usize::from(param))?.ty;
+        let TypeKind::Pointer { pointee, .. } = ty.resolved().kind() else {
+            return None;
+        };
+        // The canonical name keeps the tag's own kind.
+        let named = match pointee.resolved().kind() {
+            TypeKind::Struct(tag) => format!("struct {tag}"),
+            TypeKind::Union(tag) => format!("union {tag}"),
+            _ => return None,
+        };
+        let ty = LibType::pointer(
+            &format!("{} *", pointee.render()),
+            8,
+            Pointee::Opaque,
+            &named,
+            &named,
+        );
+        Some((ty, sig.symbol()))
+    }
+
     /// The entry-spill-types layer: a `char *` for each argument a `%s`
     /// conversion of a printf-style call's constant format string consumes
     /// (`calls::printf_string_arguments`), as facts that type only what no
@@ -1828,6 +2252,114 @@ impl<'a> Pass<'a> {
                     arg,
                     &ty,
                     ProtoSource::FormatString,
+                    &via,
+                    &role,
+                    facts,
+                    &mut no_slots,
+                );
+            }
+        }
+    }
+
+    /// Profile bit 94: a direct call no prototype types that is handed a
+    /// printf-style format string, a constant one or a message translated
+    /// by `gettext`, `dgettext` or `dcgettext`, passes the values its
+    /// conversions read in the argument locations after it, as a wrapper
+    /// of `vprintf` takes them: the argument of a `%s` conversion is a
+    /// `char *`. The callee must read every argument register after the
+    /// format, as a variadic function's `va_start` saves them: one taking a
+    /// `va_list`, or a string that is data (`register_conv("%s", f)`),
+    /// reads only its fixed parameters. Only the first format a call is
+    /// handed counts, a format with a conversion the parser does not take
+    /// counts for nothing, and the facts are weak: they type only what
+    /// nothing documented types.
+    fn wrapper_format_facts(
+        &self,
+        calls: &[(&RecoveredCall, Option<ValueId>)],
+        facts: &mut BTreeMap<ValueId, Vec<Fact>>,
+    ) {
+        if !matches!(self.convention, Some(CallConvention::SysvAmd64)) {
+            return;
+        }
+        let mut no_slots: BTreeMap<Slot, Vec<Fact>> = BTreeMap::new();
+        let mut string: Option<Rc<LibType>> = None;
+        let registers = calls::argument_registers(CallConvention::SysvAmd64).len();
+        for &(call, _) in calls {
+            if self.signature(call).is_some()
+                || call
+                    .convention
+                    .is_some_and(|c| c != CallConvention::SysvAmd64)
+            {
+                continue;
+            }
+            let mut found = None;
+            for index in 0..registers {
+                let Some(arg) = self.argument(call, Mapping::ByPlace, index) else {
+                    continue;
+                };
+                let text = match self.value(arg).op {
+                    Op::Const(constant) => u64::try_from(constant.get())
+                        .ok()
+                        .and_then(|address| self.callees.string_at(address))
+                        .and_then(|(text, wide)| (!wide).then_some(text)),
+                    Op::CallResult { .. } => {
+                        translated::message(self.function, self.table, self.callees, arg)
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|text| text.contains('%')) {
+                    found = Some((index, text));
+                    break;
+                }
+            }
+            let Some((index, text)) = found else {
+                continue;
+            };
+            let after = ((1u32 << registers) - 1) & !((1u32 << (index + 1)) - 1);
+            let variadic = call.target.is_some_and(|target| {
+                self.callees
+                    .argument_reads(target, CallConvention::SysvAmd64)
+                    .is_some_and(|reads| reads & after == after)
+            });
+            if !variadic {
+                continue;
+            }
+            let Some(strings) = calls::printf_string_arguments("printf", &text) else {
+                continue;
+            };
+            if !strings.contains(&true) {
+                continue;
+            }
+            let via: Rc<str> = call.name.as_deref().unwrap_or("a format wrapper").into();
+            let ty = string
+                .get_or_insert_with(|| {
+                    Rc::new(LibType::pointer(
+                        "char *",
+                        self.model.pointer_bytes(),
+                        Pointee::Type(Rc::new(LibType::integer("char", 1, true))),
+                        "i8",
+                        "int8_t",
+                    ))
+                })
+                .clone();
+            for (offset, is_string) in strings.into_iter().enumerate() {
+                let at = index + 1 + offset;
+                if at >= registers {
+                    break;
+                }
+                let Some(arg) = self.argument(call, Mapping::ByPlace, at) else {
+                    break;
+                };
+                if !is_string {
+                    continue;
+                }
+                let role: Rc<str> =
+                    format!("argument {at} (a %s of the format it is handed)").into();
+                self.argument_fact(
+                    arg,
+                    &ty,
+                    ProtoSource::FormatWrapper,
                     &via,
                     &role,
                     facts,
@@ -2381,9 +2913,18 @@ impl<'a> Pass<'a> {
         if self.spills {
             self.format_facts(&calls, &mut weak);
         }
+        if self.pointer_evidence {
+            self.wrapper_format_facts(&calls, &mut weak);
+        }
+        let evidence = self.call_evidence_facts();
         // Nothing to type: the groups are not needed, unless the byte-access
         // layer types one from its uses.
-        if seeds.is_empty() && slot_seeds.is_empty() && entry.is_none() && weak.is_empty() {
+        if seeds.is_empty()
+            && slot_seeds.is_empty()
+            && entry.is_none()
+            && weak.is_empty()
+            && evidence.is_empty()
+        {
             let typing = if self.byte_access && self.byte_candidates().is_some() {
                 let spills = self.entry_spills();
                 self.extend(&[], &spills, &seeds, &slot_seeds)
@@ -2448,6 +2989,20 @@ impl<'a> Pass<'a> {
             }
             for (id, list) in weak {
                 if (id as usize) < parent.len() && !documented.contains(&find(&mut parent, id)) {
+                    seeds.entry(id).or_default().extend(list);
+                }
+            }
+        }
+        // Bit 108: call evidence types only a group nothing else types.
+        if !evidence.is_empty() {
+            let mut typed: IdSet<u32> = IdSet::default();
+            for &id in seeds.keys() {
+                if (id as usize) < parent.len() {
+                    typed.insert(find(&mut parent, id));
+                }
+            }
+            for (id, list) in evidence {
+                if (id as usize) < parent.len() && !typed.contains(&find(&mut parent, id)) {
                     seeds.entry(id).or_default().extend(list);
                 }
             }
@@ -2563,6 +3118,7 @@ impl<'a> Pass<'a> {
                             facts: list,
                             members,
                             not_rendered: None,
+                            plt_parameter: None,
                         });
                     }
                     None => {
@@ -2716,7 +3272,8 @@ impl<'a> Pass<'a> {
             sp_name: self
                 .sp
                 .map_or_else(|| "sp".to_owned(), |sp| self.function.var_name(sp)),
-            rounds,
+            rounds: u8::try_from(rounds).expect("propagation stops at MAX_ROUNDS"),
+            scalar_inputs: Default::default(),
             readable: None,
             byte_arithmetic: Vec::new(),
             void_exits: self.void_exits(),
@@ -2729,7 +3286,11 @@ impl<'a> Pass<'a> {
             cast_groups: Default::default(),
             slot_groups: Vec::new(),
             call_pointers: 0,
+            string_slots: 0,
+            translated_strings: 0,
             call_widths: 0,
+            caller_widths: 0,
+            struct_pointees: false,
         };
         if let Some(extension) = extension {
             let mut group_of = |id: ValueId| {
@@ -2874,8 +3435,11 @@ impl<'a> Pass<'a> {
                     if super::emit::float_returned_lane(function, values).is_some() {
                         return None;
                     }
-                    // `return;` leaves no value a caller could use.
-                    let value = super::emit::returned(function, values)?;
+                    // `return;` leaves no value a caller could use. So
+                    // does a return only the explicit-returns layer
+                    // states: the declared type is the one the callers
+                    // read, without the layer.
+                    let value = super::emit::declared_returned(function, values)?;
                     let width = self.value(value).bits;
                     if bits.is_some_and(|bits| bits != width) {
                         return None;
@@ -3871,6 +4435,19 @@ impl Typing {
         tree: &Tree,
         folded: &dyn Fn(ValueId) -> bool,
     ) -> Rendered<'t> {
+        self.for_tree_with_plt(function, table, tree, folded, true)
+    }
+
+    /// A reprint can reuse types recovered under a newer profile. Expose
+    /// PLT declarations only to printers with the corresponding pass.
+    pub(super) fn for_tree_with_plt<'t>(
+        &'t self,
+        function: &Function,
+        table: &CallTable,
+        tree: &Tree,
+        folded: &dyn Fn(ValueId) -> bool,
+        plt_arguments: bool,
+    ) -> Rendered<'t> {
         let mut blocked = IdSet::default();
         let mut kept_addresses = IdSet::default();
         for (&address, &(base, _)) in &self.field_addresses {
@@ -3947,6 +4524,17 @@ impl Typing {
                     params.insert(var, group);
                 } else {
                     untypable.insert(var);
+                }
+            }
+        }
+        // Declaration-only groups are appended after value typing.
+        if plt_arguments {
+            for (index, group) in self.groups.iter().enumerate().rev() {
+                let Some(var) = group.plt_parameter else {
+                    break;
+                };
+                if !untypable.contains(&var) && printable(index) {
+                    params.entry(var).or_insert(index);
                 }
             }
         }
@@ -4725,7 +5313,12 @@ impl Rendered<'_> {
                 .map_or_else(|| param.name.clone(), str::to_owned);
             if let Some(&group) = self.params.get(&var) {
                 let group = &typing.groups[group];
-                if group.facts[0].source == ProtoSource::Use {
+                // Bit 108's call evidence is listed with the other inferred
+                // types.
+                if matches!(
+                    group.facts[0].source,
+                    ProtoSource::Use | ProtoSource::CallEvidence | ProtoSource::FormatWrapper
+                ) {
                     push(&mut inferred, &mut 0, name, "parameter", group);
                 } else {
                     push(
@@ -4778,6 +5371,7 @@ impl Rendered<'_> {
                 facts: slot.facts.clone(),
                 members: Vec::new(),
                 not_rendered: None,
+                plt_parameter: None,
             };
             let kind = match slot.slot {
                 Slot::Stack(_) => "stack_slot",
@@ -4887,7 +5481,7 @@ impl Rendered<'_> {
             entry: entry.evidence.to_owned(),
             application: "inferred: the documented parameter types and structure layouts are applied to the registers of the entry convention".to_owned(),
         });
-        report.rounds = typing.rounds;
+        report.rounds = usize::from(typing.rounds);
         Some(report)
     }
 }

@@ -49,6 +49,8 @@ pub(crate) enum Fact {
     PeResourceLoader,
     Aarch64GuardedTable,
     Aarch64SignedAdd,
+    Arm32ApcsFrames,
+    TwoReturns,
 }
 
 /// The answers one graph can hold. A selection asks fewer questions than
@@ -90,6 +92,8 @@ impl Answers {
 /// the same graph, unchanged: it may have moved in between.
 pub(crate) struct GraphFacts {
     answers: std::cell::Cell<Answers>,
+    /// The profiles the selections from this graph chose, by request.
+    selected: std::cell::Cell<Selected>,
     /// What tells one graph from another cheaply, for the debug check that
     /// the caller kept to one graph.
     #[cfg(debug_assertions)]
@@ -100,17 +104,35 @@ impl Default for GraphFacts {
     fn default() -> Self {
         Self {
             answers: std::cell::Cell::new(Answers::NONE),
+            selected: std::cell::Cell::default(),
             #[cfg(debug_assertions)]
             graph: std::cell::Cell::new(None),
         }
     }
 }
 
+/// What `profile::for_graph_with_callees` chose for one graph from each
+/// profile it was asked, and the source of callees it asked: a selection
+/// from the same graph asks the source for the same answers, and a
+/// profile the selection peels to selects what it did before. A selection
+/// with another source starts again.
+#[derive(Default)]
+struct Selected {
+    /// The address of the source's data, or `None` before the first.
+    source: Option<usize>,
+    profiles: super::id_hash::IdMap<profile::ProfileId, &'static SemanticProfile>,
+}
+
+/// The most selections one graph keeps. A selection peels some fifty
+/// profiles, and a sweep selects about fifteen times from one graph.
+const MAX_SELECTED: usize = 4096;
+
 /// The graph whose answers the thread holds, by the address of the
 /// reference its selection borrows, and the answers.
 struct Held {
     graph: usize,
     answers: Answers,
+    selected: Selected,
 }
 
 thread_local! {
@@ -137,6 +159,7 @@ impl Drop for Selecting<'_> {
         let held = HELD.with(|held| std::mem::replace(&mut *held.borrow_mut(), outer));
         if let Some(held) = held {
             self.facts.answers.set(held.answers);
+            self.facts.selected.set(held.selected);
         }
     }
 }
@@ -161,6 +184,7 @@ impl GraphFacts {
         let inner = Held {
             graph: address_of(graph),
             answers: self.answers.get(),
+            selected: self.selected.take(),
         };
         let outer = HELD.with(|held| held.borrow_mut().replace(inner));
         Selecting {
@@ -225,6 +249,57 @@ pub(crate) fn once(
         }
     });
     answer
+}
+
+/// The profile `graph` selects from `requested` with `callees`: the one a
+/// selection from this graph and source chose before while the thread
+/// holds the graph's answers, or `select`'s, which is then kept. `select`
+/// must be a function of the request, the graph and the source alone.
+///
+/// The source is told apart by the address of its data, which the
+/// selection borrows: a source without data (one that answers nothing of
+/// its own) is asked every time.
+pub(crate) fn selected_once(
+    graph: &FunctionGraph,
+    callees: &dyn CalleeSource,
+    requested: &'static SemanticProfile,
+    select: impl FnOnce() -> &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    if std::mem::size_of_val(callees) == 0 {
+        return select();
+    }
+    let source = std::ptr::from_ref(callees).cast::<()>() as usize;
+    let address = address_of(graph);
+    let known = HELD.with(|held| match &mut *held.borrow_mut() {
+        Some(held) if held.graph == address => {
+            let selected = &mut held.selected;
+            if selected.source != Some(source) {
+                selected.source = Some(source);
+                selected.profiles.clear();
+            }
+            Some(selected.profiles.get(&requested.id).copied())
+        }
+        _ => None,
+    });
+    let Some(known) = known else {
+        return select();
+    };
+    if let Some(chosen) = known {
+        return chosen;
+    }
+    // `select` selects again for the profiles it peels to: nothing is
+    // borrowed while it runs.
+    let chosen = select();
+    HELD.with(|held| {
+        if let Some(held) = &mut *held.borrow_mut()
+            && held.graph == address
+            && held.selected.source == Some(source)
+            && held.selected.profiles.len() < MAX_SELECTED
+        {
+            held.selected.profiles.insert(requested.id, chosen);
+        }
+    });
+    chosen
 }
 
 #[cfg(test)]
@@ -317,6 +392,97 @@ mod tests {
             true
         }));
         assert!(read.get());
+    }
+
+    /// A selection is kept for the held graph and the source it was made
+    /// with: the same request is answered without selecting again, another
+    /// source, another graph or a source without data selects again.
+    #[test]
+    fn a_selection_is_made_once_for_the_held_graph_and_source() {
+        struct Source(#[allow(dead_code)] u8);
+        impl CalleeSource for Source {}
+        let (first, second) = (graph(0x1000), graph(0x2000));
+        let (one, other) = (Source(1), Source(2));
+        let current = profile::current();
+        let native = profile::native();
+        let selections = Cell::new(0);
+        let select = |graph: &FunctionGraph, source: &dyn CalleeSource, chosen| {
+            selected_once(graph, source, current, || {
+                selections.set(selections.get() + 1);
+                chosen
+            })
+        };
+        // Outside a selection every request selects.
+        assert_eq!(select(&first, &one, native), native);
+        assert_eq!(select(&first, &one, current), current);
+        assert_eq!(selections.replace(0), 2);
+        let facts = GraphFacts::default();
+        {
+            let _selecting = facts.selecting(&first);
+            assert_eq!(select(&first, &one, native), native);
+            assert_eq!(select(&first, &one, current), native);
+            assert_eq!(selections.replace(0), 1);
+            // Another graph selects every time.
+            assert_eq!(select(&second, &one, current), current);
+            assert_eq!(select(&second, &one, native), native);
+            assert_eq!(selections.replace(0), 2);
+            // A source without data selects every time.
+            let none = super::super::calls::NoCallees;
+            assert_eq!(select(&first, &none, current), current);
+            assert_eq!(selections.replace(0), 1);
+            // Another source starts again, and so does the first after it.
+            assert_eq!(select(&first, &other, current), current);
+            assert_eq!(select(&first, &other, native), current);
+            assert_eq!(select(&first, &one, current), current);
+            assert_eq!(selections.replace(0), 2);
+        }
+        // The next selection with the same facts keeps what was chosen,
+        // also for the graph moved elsewhere.
+        let moved = Box::new(first);
+        let _selecting = facts.selecting(&moved);
+        assert_eq!(select(&moved, &one, native), current);
+        assert_eq!(selections.get(), 0);
+    }
+
+    /// Profiles a sweep of a Mach-O AArch64 binary selects from, each
+    /// asked with sources with data, give what selecting anew gives.
+    #[test]
+    fn kept_selections_select_the_same_profiles() {
+        struct Source(#[allow(dead_code)] u8);
+        impl CalleeSource for Source {}
+        let graphs = [
+            crate::ir::linux_exit_tests::graph(true),
+            crate::ir::linux_exit_tests::graph(false),
+            crate::ir::darwin_exit_tests::graph(true),
+            crate::ir::tindex_changes_tests::graph("next", "macho"),
+        ];
+        let requests: Vec<&'static SemanticProfile> = [
+            profile::current().id,
+            0x21807000fce7ff03dfffffffffa046,
+            0x21807000fce00003dffffefffca027,
+            0x21807000fce12803dffffefffca03b,
+            0x21807000fce00003dffffefffea027,
+            0x21807000fce12c03dffffefffca027,
+            0x21807000fce32803dffffefffea027,
+            0x21807000fce12803dffffefffce043,
+        ]
+        .into_iter()
+        .map(|id| profile::profile(id).expect("a profile of a sweep"))
+        .collect();
+        let (one, other) = (Source(1), Source(2));
+        for graph in &graphs {
+            let facts = GraphFacts::default();
+            for _ in 0..2 {
+                for &requested in &requests {
+                    for source in [&one as &dyn CalleeSource, &other, &one] {
+                        assert_eq!(
+                            facts.select_with_callees(requested, graph, source),
+                            profile::for_graph_with_callees(requested, graph, source)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The selection with facts is the selection without, on graphs that

@@ -281,3 +281,133 @@ fn a_width_never_replaces_another_type_or_reaches_a_whole_read() {
     );
     assert_eq!(old, new.decompilation.text());
 }
+
+#[test]
+fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explicit() {
+    struct Slots(bool, Option<&'static str>);
+    impl CalleeSource for Slots {
+        fn string_slots(&self, address: u64) -> u8 {
+            assert!(self.0, "earlier profile asked for string slots");
+            assert_eq!(address, ENTRY);
+            1
+        }
+
+        fn call_pointers(&self, _: u64) -> u16 {
+            1
+        }
+
+        fn closed_argument_reads(&self, address: u64, _: CallConvention) -> Option<u32> {
+            (address == TARGET).then_some(1)
+        }
+
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            let Callee::Address(TARGET) = *callee else {
+                return None;
+            };
+            let found = protos::lookup(protos::Family::for_format("elf")?, None, self.1?)?;
+            super::callees::convert(found.prototype, "elf", "x86_64")
+        }
+        fn name(&self, address: u64) -> Option<String> {
+            self.1.filter(|_| address == TARGET).map(str::to_owned)
+        }
+    }
+    let render = |code: &[u8], new: bool, name| {
+        let mut graph = crate::analysis::test_x64_graph(code, ENTRY, ENTRY);
+        graph.format = "elf".to_owned();
+        let profile = if new {
+            profile::current()
+        } else {
+            profile::before_string_slots()
+        };
+        pipeline::run_owned_with(graph, &Context::for_profile(profile), &Slots(new, name))
+    };
+    let old = render(CALL, false, None);
+    let new = render(CALL, true, None);
+    let text = new.decompilation.text();
+    let slots = pipeline::run_owned_with(
+        crate::analysis::test_x64_graph(CALL, ENTRY, ENTRY),
+        &Context::for_profile(profile::before_ssa_provenance()),
+        &Slots(true, None),
+    );
+    assert_eq!(old.profile.id ^ slots.profile.id, 1 << 113);
+    let status = pipeline::run_owned_with(
+        crate::analysis::test_x64_graph(CALL, ENTRY, ENTRY),
+        &Context::for_profile(profile::before_individual_frame_declarations()),
+        &Slots(true, None),
+    );
+    assert_eq!(status.profile.id ^ slots.profile.id, 1 << 105);
+    assert_eq!(
+        new.profile.id ^ status.profile.id,
+        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+    );
+    assert_eq!(status.decompilation.text(), new.decompilation.text());
+    assert_eq!(slots.decompilation.text(), text);
+    assert!(old.decompilation.text().contains("void *rdi"));
+    assert!(
+        text.contains("char **rdi") && text.contains("sub_2000(rdi)"),
+        "{text}"
+    );
+    let report = new.decompilation.library_types.as_ref().unwrap();
+    let row = report
+        .inferred
+        .iter()
+        .find(|row| row.name == "rdi")
+        .unwrap();
+    assert_eq!(row.ty, "char **");
+    assert_eq!(row.source, "inferred_from_use");
+    assert!(row.role.contains("prototype") && row.role.contains("Qualifiers"));
+    // A single-use load folded into a pointer argument stays a pointer.
+    let duplicate = [
+        0x53, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x3f, 0xe8, 0xf4, 0x0f, 0, 0, 0x48, 0x89, 0x03, 0x5b,
+        0xc3,
+    ];
+    let text = render(&duplicate, true, Some("strdup"))
+        .decompilation
+        .text();
+    assert!(text.contains("char **rdi"), "{text}");
+    assert!(!text.contains("strdup((uint64_t)*rdi)"), "{text}");
+    assert!(
+        text.contains("strdup(*rdi)") || text.contains("strdup(v"),
+        "{text}"
+    );
+    // A shared cursor is stored as an integer for the byte sum, then
+    // converted back to the pointer the prototype expects.
+    let materialized = [
+        0x55, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x83, 0xec, 0x08, // rbx = rdi
+        0x48, 0x8b, 0x2f, 0x48, 0x89, 0xef, // rbp = *rdi, rdi = rbp
+        0xe8, 0xec, 0x0f, 0, 0, // call strlen
+        0x48, 0x8d, 0x44, 0x05, 1, // rax = rbp + rax + 1
+        0x48, 0x89, 0x03, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0x5d, 0xc3,
+    ];
+    let text = render(&materialized, true, Some("strlen"))
+        .decompilation
+        .text();
+    assert!(
+        text.contains("char **rdi") && text.contains("strlen((const char *)v1)"),
+        "{text}"
+    );
+    // A load and an integer store must keep all 64 bits. No implicit
+    // conversion from an integer to the pointed-to char pointer.
+    let word = [0x48, 0x8b, 0x07, 0x48, 0x89, 0x37, 0xc3];
+    let old = render(&word, false, None).decompilation.text();
+    let text = render(&word, true, None).decompilation.text();
+    assert!(old.contains("uint64_t *rdi"), "{old}");
+    assert!(
+        text.contains("char **rdi")
+            && text.contains("(uint64_t)*rdi")
+            && text.contains("*rdi = (char *)rsi"),
+        "{text}"
+    );
+    for (code, name) in [
+        (CALL, Some("strlen")),
+        (CALL, Some("malloc")),
+        (&[0x48, 0x89, 0xf8, 0xc3][..], None), // return value
+        (&[0x0f, 0xb6, 7, 0xc3], None),        // byte pointer
+        (&[0x48, 0x89, 0x3e, 0xc3], None),     // store of the argument
+    ] {
+        assert_eq!(
+            render(code, true, name).decompilation.text(),
+            render(code, false, name).decompilation.text()
+        );
+    }
+}

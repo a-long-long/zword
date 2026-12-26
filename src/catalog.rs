@@ -249,6 +249,13 @@ fn native_sweep_ids(root: &Path, binary_id: &str) -> Result<Vec<String>> {
 
 /// The native sweep of a binary with the most published results, for callers
 /// that did not keep a sweep ID. Ties resolve to the smallest ID.
+///
+/// One kind of plan is not a sweep of its binary: a plan of a little-endian
+/// ELF32 ARM relocatable object that was sealed unsupported, without
+/// candidates, under a profile other than the ARM32 ELF one. It was made
+/// before such objects were laid out (`elf_rel`); a plan made now is under
+/// the ARM32 ELF profile. With no other plan the binary has no sweep, and
+/// the caller says to prepare one. Every other plan ranks as it always did.
 pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>> {
     validate_binary_id(binary_id)?;
     // A sweep planned with the binary's current function definitions is
@@ -257,10 +264,18 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
         .digest
         .clone();
     let mut best: Option<(bool, usize, String)> = None;
+    let mut arm32_object = None;
     for sweep_id in native_sweep_ids(root, binary_id)? {
         let Ok(progress) = sweep::sweep_status_progress(root, binary_id, &sweep_id) else {
             continue;
         };
+        if progress.candidate_count == 0
+            && progress.discovery_status == crate::discovery::DiscoveryStatus::Unsupported
+            && *arm32_object.get_or_insert_with(|| is_arm32_relocatable_object(root, binary_id))
+            && !sweep::plan_has_arm32_elf_profile(root, binary_id, &sweep_id)
+        {
+            continue;
+        }
         let matches = progress.user_definitions == current;
         let done = progress.candidate_count - progress.pending;
         if best
@@ -271,6 +286,17 @@ pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>>
         }
     }
     Ok(best.map(|(_, _, sweep_id)| sweep_id))
+}
+
+/// Whether the stored input is a little-endian ELF32 ARM relocatable object.
+fn is_arm32_relocatable_object(root: &Path, binary_id: &str) -> bool {
+    crate::store::open_snapshot(root, binary_id).is_ok_and(|snapshot| {
+        let mut head = [0; 20];
+        File::open(snapshot)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+            .is_ok()
+            && crate::elf_rel::relocatable_architecture(&head) == Some("arm")
+    })
 }
 
 fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {
@@ -379,11 +405,10 @@ fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {
                 sweeps.push(row);
             }
         }
-        for index_id in strings::index_ids(directory, "references-")? {
-            // Any target works here. Only the index metadata is used.
-            match references::page(root, binary_id, &index_id, 0, 0, 1) {
-                Ok(page) => {
-                    let metadata = &page.index.metadata;
+        for index_id in references::index_ids(directory)? {
+            match references::describe(root, binary_id, &index_id) {
+                Ok(index) => {
+                    let metadata = &index.metadata;
                     indexes.push(IndexListing {
                         kind: "references",
                         index_id,
@@ -555,6 +580,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A plan without candidates is the binary's sweep like any other, for
+    /// every input but an ELF32 ARM relocatable object whose plan predates
+    /// its layout (tests/arm32_relocatable.rs has that one).
+    #[test]
+    fn a_plan_without_candidates_is_still_the_best_sweep_of_its_binary() {
+        let scratch = fixtures::Scratch::new("catalog-empty-plan");
+        let root = &scratch.0;
+        // A relocatable object zword does not lay out (ELF64, RISC-V): its
+        // plan is unsupported and has no candidates.
+        let mut riscv = vec![0u8; 64];
+        riscv[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        riscv[6] = 1;
+        riscv[16] = 1;
+        riscv[18] = 243;
+        // An ARM32 object with nothing to lay out: its plan is made under
+        // the ARM32 ELF profile.
+        let mut arm = vec![0u8; 52 + 40];
+        arm[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        arm[16] = 1;
+        arm[18] = 40;
+        arm[20] = 1;
+        arm[32] = 52;
+        arm[40] = 52;
+        arm[46] = 40;
+        arm[48] = 1;
+        for bytes in [riscv, arm] {
+            let id = import_fixture(root, &bytes);
+            let plan = sweep::prepare_sweep(root, &id, DiscoveryLimits::default()).unwrap();
+            assert_eq!(plan.candidate_count, 0);
+            assert_eq!(
+                best_native_sweep(root, &id).unwrap().as_deref(),
+                Some(plan.sweep_id.as_str()),
+                "{:?}",
+                plan.discovery_warnings
+            );
+        }
     }
 
     #[test]

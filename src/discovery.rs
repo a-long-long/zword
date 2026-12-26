@@ -21,9 +21,13 @@ use crate::thumb_it::{ThumbItState, ThumbItStep};
 pub(crate) mod elf_plt;
 mod hybrid_code;
 mod macho_inline_data;
+pub(crate) mod prelinked;
+mod thumb_calls;
 pub(crate) use elf_plt::is_orbis_elf_file;
 pub(crate) use macho_inline_data::MAX_MACHO_INLINE_DATA_ENTRIES;
 pub use macho_inline_data::{MachoInlineDataEntry, MachoInlineDataKind};
+#[cfg(test)]
+pub(crate) use thumb_calls::thumb_call_fixture;
 
 const WINDOW_BYTES: usize = 16 * 1024;
 /// Resource ceilings of one discovery. They bound memory and time on hostile
@@ -239,6 +243,18 @@ pub enum CandidateEvidence {
     Arm32LiteralPool {
         source: u64,
         slot: u64,
+    },
+    /// Two distinct BL encodings point to a Thumb push saving LR. The
+    /// encodings are observed, their use as calls and this start speculative.
+    Arm32ThumbCalls {
+        sources: [u64; 2],
+    },
+    /// A Thumb `BL` at `source`, on a path decoded only speculatively from
+    /// an [`CandidateEvidence::Arm32ThumbCalls`] start, reaches this
+    /// address. The ordinary walk reached neither the call nor the path.
+    /// Speculative.
+    Arm32SpeculativeCall {
+        source: u64,
     },
     /// A RIP-relative `lea` at `source`, in code decoded from another
     /// entry, computes this address in a PE x86-64 image. The address
@@ -635,6 +651,8 @@ pub(crate) struct DiscoveryPolicy {
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
     pub arm32_elf_core: bool,
+    /// v197 sweep discovery only. Function and code indexes retain v134.
+    pub arm32_thumb_calls: bool,
     /// Follow ARM32 literal pool pointers in raw firmware (sweep v146).
     /// Function and code indexes keep their existing discovery policy.
     pub arm32_literal_pools: bool,
@@ -675,6 +693,13 @@ pub(crate) struct DiscoveryPolicy {
     /// screen kept every candidate. Off in [`DiscoveryPolicy::CURRENT`],
     /// whose function and code indexes keep their candidates.
     pub macho_unwind_libunwind_rows: bool,
+    /// Sweep v193 adds the embedded instruction sections of a split
+    /// ARM64 kernelcache, as does its v21 function index. Earlier plans
+    /// and the code index keep their ranges.
+    pub macho_prelinked_sections: bool,
+    /// Only v196 carries a verified, section-ordered LC_FUNCTION_STARTS table from
+    /// the opened fileset member. Other consumers keep the strict reader.
+    pub fileset_starts: Option<crate::image::fileset_starts::OrderedStarts>,
     /// Do not take a prologue pattern as a function start when it lies
     /// inside the range of an x86-64 ELF frame description entry (FDE) that
     /// starts elsewhere. No sweep plan sets it: the function of the row does
@@ -716,11 +741,14 @@ impl DiscoveryPolicy {
         pe_tolerant_runtime_table: false,
         pe_bounded_guard_config: false,
         arm32_elf_core: true,
+        arm32_thumb_calls: false,
         arm32_literal_pools: false,
         arm32_raw_tables: false,
         macho_metadata_starts: false,
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
+        macho_prelinked_sections: false,
+        fileset_starts: None,
         elf_unwind_row_interiors: false,
         ne_far_calls: true,
         ne_exports: true,
@@ -736,21 +764,26 @@ impl DiscoveryPolicy {
     }
 }
 
-/// Discover with the current policy and the user's function starts.
-pub(crate) fn discover_with_user_starts(
+/// Only the split kernel profile needs the checked code ranges again:
+/// the outer section table alone cannot bound the indexed extents.
+pub(crate) fn discover_for_function_index(
     image: &Image,
     limits: DiscoveryLimits,
     user_starts: Vec<UserStart>,
-) -> Discovery {
-    discover_with_decoded_policy(
+) -> Result<(Discovery, Option<Vec<ExecutableRange>>)> {
+    let split = prelinked::split_index_image(image)?;
+    let mut ranges = split.then(Vec::new);
+    let (discovery, _) = discover_with_decoded_policy(
         image,
         limits,
         DiscoveryPolicy {
             user_starts,
+            macho_prelinked_sections: split,
             ..DiscoveryPolicy::CURRENT
         },
-    )
-    .0
+        ranges.as_mut(),
+    );
+    Ok((discovery, ranges))
 }
 
 /// The direct reset transfer of a verified A32 exception vector table.
@@ -798,7 +831,7 @@ pub(crate) fn discover_with_policy(
     limits: DiscoveryLimits,
     policy: DiscoveryPolicy,
 ) -> Discovery {
-    discover_with_decoded_policy(image, limits, policy).0
+    discover_with_decoded_policy(image, limits, policy, None).0
 }
 
 /// Discover and also return which instructions were decoded, for passes
@@ -807,13 +840,14 @@ pub(crate) fn discover_with_decoded(
     image: &Image,
     limits: DiscoveryLimits,
 ) -> (Discovery, DecodedSet) {
-    discover_with_decoded_policy(image, limits, DiscoveryPolicy::CURRENT)
+    discover_with_decoded_policy(image, limits, DiscoveryPolicy::CURRENT, None)
 }
 
 fn discover_with_decoded_policy(
     image: &Image,
     limits: DiscoveryLimits,
     policy: DiscoveryPolicy,
+    index_ranges: Option<&mut Vec<ExecutableRange>>,
 ) -> (Discovery, DecodedSet) {
     let mut warnings = image.dyld_warnings().to_vec();
     let mut macho = if valid_limits(limits) {
@@ -827,6 +861,9 @@ fn discover_with_decoded_policy(
     } else {
         None
     };
+    if policy.macho_prelinked_sections && valid_limits(limits) {
+        prelinked::extend(image, &mut macho, &mut warnings);
+    }
     if let Some(metadata) = &mut macho {
         warnings.append(&mut metadata.warnings);
     }
@@ -841,7 +878,7 @@ fn discover_with_decoded_policy(
     } else {
         None
     };
-    discover_core(image, limits, macho, pe_go, warnings, policy)
+    discover_core(image, limits, macho, pe_go, warnings, policy, index_ranges)
 }
 
 fn valid_limits(limits: DiscoveryLimits) -> bool {
@@ -865,6 +902,7 @@ fn discover_with_metadata(
         pe_go,
         warnings,
         DiscoveryPolicy::CURRENT,
+        None,
     )
     .0
 }
@@ -875,7 +913,8 @@ fn discover_core(
     mut macho: Option<MachoDiscovery>,
     pe_go: Option<&GoImageFunctions>,
     warnings: Vec<String>,
-    policy: DiscoveryPolicy,
+    mut policy: DiscoveryPolicy,
+    index_ranges: Option<&mut Vec<ExecutableRange>>,
 ) -> (Discovery, DecodedSet) {
     let mut ranges = executable_ranges(image);
     let overlaps = ranges.windows(2).any(|pair| pair[0].end > pair[1].start);
@@ -915,6 +954,13 @@ fn discover_core(
         {
             ranges = exclude_range(ranges, build_id);
         }
+    }
+    if let Some(code) = index_ranges
+        && scope == Some(DiscoveryScope::MachoInstructionSections)
+    {
+        // The same sorted, disjoint ranges used by traversal, after
+        // merging overlaps and excluding data. Adjacent members stay apart.
+        code.clone_from(&ranges);
     }
     let bounded_macho = scope.is_some();
     let cell_sections = image.cell_code_ranges();
@@ -1211,7 +1257,10 @@ fn discover_core(
                 .push(format!("R5900 .eh_frame discovery skipped: {error:#}")),
         }
     }
-    let runtime_starts = if policy.pe_tolerant_runtime_table {
+    let runtime_starts = if let Some(ordered) = policy.fileset_starts.take() {
+        discovery.warnings.push(ordered.warning);
+        Ok(Some(ordered.starts))
+    } else if policy.pe_tolerant_runtime_table {
         image.runtime_function_starts_tolerant(limits.max_candidates)
     } else if policy.pe_any_size_runtime_table {
         image.runtime_function_starts_any_size(limits.max_candidates)
@@ -1890,11 +1939,42 @@ fn discover_core(
         discovery.inferred_macho_data = screened.entries;
     }
     state.seed_objc_tail_stubs(&discovery.inferred_macho_data);
+    // Finish the entire v134 walk, including its IT conflict handling,
+    // before spending any budget on speculative starts. Preserve even
+    // entries for which the ordinary walk could establish no extent.
+    let retained = (policy.arm32_thumb_calls
+        && policy.arm32_elf_core
+        && image.is_arm32_elf()
+        && !overlaps
+        && limits.max_scan_bytes > 0)
+        .then(|| {
+            let mut retained = AddressBits::new(0..0);
+            attribute_rows(
+                state.candidates.values_mut(),
+                &ranges,
+                &state.decoded,
+                |address| {
+                    retained.insert(address);
+                    true
+                },
+            );
+            state.seed_thumb_calls(&mut discovery, &policy.user_starts);
+            retained
+        });
     discovery.unexplored_ranges = unexplored(&ranges, &state.decoded);
     discovery.decoded_instructions = state.decoded.len();
     discovery.decoded_bytes = state.decoded.bytes;
     discovery.candidates = state.candidates.into_values().collect();
-    attribute_extents(&mut discovery.candidates, &ranges, &state.decoded);
+    if let Some(retained) = retained {
+        attribute_rows(
+            discovery.candidates.iter_mut(),
+            &ranges,
+            &state.decoded,
+            |address| !retained.contains(address),
+        );
+    } else {
+        attribute_extents(&mut discovery.candidates, &ranges, &state.decoded);
+    }
     if let Some(hybrid) = hybrid {
         hybrid_code::discover_x64(image, hybrid, &x64_ranges, state.executable, &mut discovery);
     }
@@ -1960,7 +2040,17 @@ fn attribute_extents(
     ranges: &[ExecutableRange],
     decoded: &DecodedSet,
 ) {
-    use crate::analysis::BoundaryConfidence;
+    attribute_rows(candidates.iter_mut(), ranges, decoded, |_| true);
+}
+
+/// Both the ordinary inventory and v197's earlier walk use the same
+/// neighbors. A retained entry still bounds its neighbors when skipped.
+fn attribute_rows<'a>(
+    candidates: impl DoubleEndedIterator<Item = &'a mut FunctionCandidate>,
+    ranges: &[ExecutableRange],
+    decoded: &DecodedSet,
+    mut include: impl FnMut(u64) -> bool,
+) {
     let table_backed = |candidate: &FunctionCandidate| {
         candidate.evidence.iter().any(|evidence| {
             matches!(
@@ -1977,79 +2067,87 @@ fn attribute_extents(
             )
         })
     };
-    // The next table-backed entry above each candidate, found right to left.
-    let mut next_table_entry = vec![u64::MAX; candidates.len()];
-    let mut seen = u64::MAX;
-    for (index, candidate) in candidates.iter().enumerate().rev() {
-        next_table_entry[index] = seen;
+    let mut next = None;
+    let mut next_table = u64::MAX;
+    for candidate in candidates.rev() {
+        if include(candidate.address) {
+            attribute_extent(candidate, next, next_table, ranges, decoded);
+        }
+        next = Some(candidate.address);
         if table_backed(candidate) {
-            seen = candidate.address;
+            next_table = candidate.address;
         }
     }
-    for index in 0..candidates.len() {
-        let address = candidates[index].address;
-        let range_end = ranges
-            .get(ranges.partition_point(|range| range.end <= address))
-            .filter(|range| range.start <= address)
-            .map(|range| range.end);
-        let Some(range_end) = range_end else {
-            continue;
+}
+
+fn attribute_extent(
+    candidate: &mut FunctionCandidate,
+    next: Option<u64>,
+    next_table_entry: u64,
+    ranges: &[ExecutableRange],
+    decoded: &DecodedSet,
+) {
+    use crate::analysis::BoundaryConfidence;
+    let address = candidate.address;
+    let range_end = ranges
+        .get(ranges.partition_point(|range| range.end <= address))
+        .filter(|range| range.start <= address)
+        .map(|range| range.end);
+    let Some(range_end) = range_end else {
+        return;
+    };
+    let next_entry = next.map_or(range_end, |next| next.min(range_end));
+    let declared = candidate.evidence.iter().find_map(|evidence| {
+        let (size, source) = match *evidence {
+            CandidateEvidence::R5900Frame { declared_size, .. } => {
+                (declared_size, ExtentSource::UnwindRange)
+            }
+            CandidateEvidence::PeExceptionDirectory {
+                declared_size: Some(size),
+                ..
+            } => (size, ExtentSource::UnwindRange),
+            CandidateEvidence::GoRuntimeFunction { declared_size, .. } => {
+                (declared_size, ExtentSource::GoTableSpan)
+            }
+            CandidateEvidence::ElfSymbol {
+                declared_size: Some(size),
+                ..
+            } => (size, ExtentSource::SymbolSize),
+            _ => return None,
         };
-        let next_entry = candidates
-            .get(index + 1)
-            .map_or(range_end, |next| next.address.min(range_end));
-        let declared = candidates[index].evidence.iter().find_map(|evidence| {
-            let (size, source) = match *evidence {
-                CandidateEvidence::R5900Frame { declared_size, .. } => {
-                    (declared_size, ExtentSource::UnwindRange)
-                }
-                CandidateEvidence::PeExceptionDirectory {
-                    declared_size: Some(size),
-                    ..
-                } => (size, ExtentSource::UnwindRange),
-                CandidateEvidence::GoRuntimeFunction { declared_size, .. } => {
-                    (declared_size, ExtentSource::GoTableSpan)
-                }
-                CandidateEvidence::ElfSymbol {
-                    declared_size: Some(size),
-                    ..
-                } => (size, ExtentSource::SymbolSize),
-                _ => return None,
-            };
-            let end = address.checked_add(size)?;
-            (size != 0 && end <= range_end).then_some((end, source))
-        });
-        candidates[index].extent = if let Some((end, source)) = declared {
-            Some(FunctionExtent {
-                end,
-                confidence: if next_table_entry[index] >= end {
-                    BoundaryConfidence::Verified
-                } else {
-                    BoundaryConfidence::Inferred
-                },
-                source,
-            })
-        } else if !decoded.is_start(address) {
-            None
-        } else if let Some(end) = decoded
-            .covered_end(address, next_entry)
-            .filter(|_| index + 1 < candidates.len() && next_entry < range_end)
-        {
-            Some(FunctionExtent {
-                end,
-                confidence: BoundaryConfidence::Inferred,
-                source: ExtentSource::NextFunctionStart,
-            })
-        } else {
-            // No later entry bounds this one. Only the bytes decoded
-            // contiguously from the entry are attributed to it.
-            Some(FunctionExtent {
-                end: decoded.covered.next_absent(address..next_entry),
-                confidence: BoundaryConfidence::Unknown,
-                source: ExtentSource::DecodedRun,
-            })
-        };
-    }
+        let end = address.checked_add(size)?;
+        (size != 0 && end <= range_end).then_some((end, source))
+    });
+    candidate.extent = if let Some((end, source)) = declared {
+        Some(FunctionExtent {
+            end,
+            confidence: if next_table_entry >= end {
+                BoundaryConfidence::Verified
+            } else {
+                BoundaryConfidence::Inferred
+            },
+            source,
+        })
+    } else if !decoded.is_start(address) {
+        None
+    } else if let Some(end) = decoded
+        .covered_end(address, next_entry)
+        .filter(|_| next.is_some() && next_entry < range_end)
+    {
+        Some(FunctionExtent {
+            end,
+            confidence: BoundaryConfidence::Inferred,
+            source: ExtentSource::NextFunctionStart,
+        })
+    } else {
+        // No later entry bounds this one. Only the bytes decoded
+        // contiguously from the entry are attributed to it.
+        Some(FunctionExtent {
+            end: decoded.covered.next_absent(address..next_entry),
+            confidence: BoundaryConfidence::Unknown,
+            source: ExtentSource::DecodedRun,
+        })
+    };
 }
 
 fn ppu_evidence(row: &crate::image::PpuDescriptor) -> CandidateEvidence {
@@ -3446,7 +3544,7 @@ impl Traversal<'_> {
         };
         let instruction =
             InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile)
-                .with_arm64e_x1(self.image.is_arm64e_x1())
+                .with_arm64e_x1(self.image.uses_arm64e_x1_decoder())
                 .decode();
         let mut flow = instruction.flow();
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
@@ -3555,7 +3653,7 @@ impl Traversal<'_> {
                     self.attempts += 1;
                     let address = cursor + offset as u64;
                     let instruction = InstructionDecoder::new(self.isa, &bytes[offset..], address)
-                        .with_arm64e_x1(self.image.is_arm64e_x1())
+                        .with_arm64e_x1(self.image.uses_arm64e_x1_decoder())
                         .decode();
                     let length = instruction.len();
                     let Some(flow) = instruction
@@ -4030,7 +4128,7 @@ impl Traversal<'_> {
                         if self.isa.is_aligned(address)
                             && last_frame.is_none_or(|last| address > last)
                             && let Some(frame) =
-                                aarch64::frame_sequence(suffix, self.image.is_arm64e_x1())
+                                aarch64::frame_sequence(suffix, self.image.uses_arm64e_x1_decoder())
                         {
                             last_frame = address.checked_add(frame as u64);
                             self.candidate(
@@ -4274,7 +4372,7 @@ fn executable_ranges(image: &Image) -> Vec<ExecutableRange> {
 /// a Mach-O's instruction sections (or its executable segments without the
 /// header), the code sections of a Cell or R5900 ELF, and otherwise every
 /// file-backed executable range. Merged and sorted.
-pub(crate) fn user_start_code_ranges(image: &Image) -> Vec<ExecutableRange> {
+pub(crate) fn user_start_code_ranges(image: &Image) -> Result<Vec<ExecutableRange>> {
     let mut ranges = executable_ranges(image);
     merge_ranges(&mut ranges);
     let to_ranges = |sections: &[Range<u64>]| {
@@ -4289,11 +4387,27 @@ pub(crate) fn user_start_code_ranges(image: &Image) -> Vec<ExecutableRange> {
         merge_ranges(&mut ranges);
         ranges
     };
-    if let Ok(Some(metadata)) =
-        image.macho_discovery_metadata(DiscoveryLimits::default().max_candidates)
-    {
+    let mut macho = image
+        .macho_discovery_metadata(DiscoveryLimits::default().max_candidates)
+        .unwrap_or_default();
+    let split = prelinked::split_index_image(image)?;
+    if split {
+        // The index reports skipped headers. For validation a missing
+        // section is sufficient to refuse the requested address.
+        prelinked::extend(image, &mut macho, &mut Vec::new());
+    }
+    if let Some(metadata) = macho {
         if let Some(code) = &metadata.code_ranges {
             ranges = to_ranges(code);
+            if split
+                && let Some(build_id) = metadata
+                    .symbols
+                    .go_functions
+                    .as_ref()
+                    .and_then(|go| go.build_id_range.as_ref())
+            {
+                ranges = exclude_range(ranges, build_id);
+            }
         } else if let Some(header) = &metadata.header_range {
             ranges = exclude_range(ranges, header);
         }
@@ -4304,7 +4418,15 @@ pub(crate) fn user_start_code_ranges(image: &Image) -> Vec<ExecutableRange> {
     {
         ranges = to_ranges(sections);
     }
-    ranges
+    if split {
+        // The inner sections already have a whole number of instructions.
+        // A short tail of an outer section cannot contain a four-byte start.
+        for range in &mut ranges {
+            range.end &= !3;
+        }
+        ranges.retain(|r| r.start < r.end);
+    }
+    Ok(ranges)
 }
 
 /// The file-backed executable address ranges of an image, merged and sorted.
@@ -5660,6 +5782,7 @@ mod tests {
                     objc_tail_stubs: tail_policy,
                     ..DiscoveryPolicy::CURRENT
                 },
+                None,
             )
             .0
         };

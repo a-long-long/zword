@@ -111,7 +111,7 @@ pub fn info(files: &DyldFiles) -> Result<Value> {
         Err(error) => json!({"status": "failed", "error": format!("{error:#}")}),
     };
     let listed = files.files();
-    Ok(json!({
+    let mut info = json!({
         "status": files.status,
         "architecture": files.architecture,
         "base_address": hex(files.base_address),
@@ -124,7 +124,11 @@ pub fn info(files: &DyldFiles) -> Result<Value> {
         "local_symbols": local,
         "objc": objc,
         "issues": files.issues,
-    }))
+    });
+    if let Some(table) = files.tpro_mappings() {
+        info["tpro_mappings"] = serde_json::to_value(table)?;
+    }
+    Ok(info)
 }
 
 /// File-backed cache summary for estimating selection cost. This does not
@@ -165,6 +169,15 @@ pub fn images(
     limit: usize,
 ) -> Result<Value> {
     check_page(limit)?;
+    if let Some(issue) = files.x1_inventory_issue() {
+        return Ok(json!({
+            "status": "partial",
+            "image_count": files.image_count(),
+            "images": [],
+            "next_offset": null,
+            "issues": [issue],
+        }));
+    }
     let mut rows = Vec::new();
     let mut matched = 0_usize;
     let needle = query.map(str::to_ascii_lowercase);
@@ -367,16 +380,26 @@ pub fn pointers(files: &DyldFiles, address: u64, count: usize) -> Result<Value> 
     check_page(count)?;
     let size = files.pointer_size() as u64;
     let mut rows = Vec::with_capacity(count);
+    let mut status = "complete";
     for index in 0..count as u64 {
-        match files.pointer_at(address + index * size) {
-            Ok(read) => rows.push(serde_json::to_value(read)?),
+        let slot = address
+            .checked_add(index * size)
+            .context("dyld pointer address overflows")?;
+        match files.pointer_at(slot) {
+            Ok(read) => {
+                if read.issue.is_some() {
+                    status = "partial";
+                }
+                rows.push(serde_json::to_value(read)?);
+            }
             Err(error) => {
-                rows.push(json!({"address": hex(address + index * size), "status": "failed", "error": format!("{error:#}")}));
+                status = if rows.is_empty() { "failed" } else { "partial" };
+                rows.push(json!({"address": hex(slot), "status": "failed", "error": format!("{error:#}")}));
                 break;
             }
         }
     }
-    Ok(json!({"status": "complete", "pointer_size": size, "pointers": rows}))
+    Ok(json!({"status": status, "pointer_size": size, "pointers": rows}))
 }
 
 fn target_address(files: &DyldFiles, layout: &ImageLayout, target: &str) -> Result<u64> {

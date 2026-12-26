@@ -241,21 +241,42 @@ fn record_accepts_at(
     digest: &str,
     size: u64,
 ) -> bool {
+    let Some(record) = authenticated_record(record_file, digest, size) else {
+        return false;
+    };
+    File::open(path).is_ok_and(|mut file| record_matches_file(&record, &mut file))
+}
+
+/// Check the record beside `path` against the handle already being read.
+/// Reopening the pathname here could verify a different file after a rename.
+pub(crate) fn vouched_open_file(path: &Path, file: &mut File, digest: &str, size: u64) -> bool {
+    authenticated_record(&record_path(path), digest, size)
+        .is_some_and(|record| record_matches_file(&record, file))
+}
+
+fn authenticated_record(record_file: &Path, digest: &str, size: u64) -> Option<Record> {
     if std::env::var_os("ZWORD_FULL_VERIFY").is_some_and(|value| value == "1") {
-        return false;
+        return None;
     }
-    let Ok(record_metadata) = fs::symlink_metadata(record_file) else {
-        return false;
-    };
+    let record_metadata = fs::symlink_metadata(record_file).ok()?;
     if !record_metadata.is_file() || record_metadata.len() > MAX_RECORD_BYTES {
-        return false;
+        return None;
     }
-    let Ok(bytes) = fs::read(record_file) else {
-        return false;
-    };
-    let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
-        return false;
-    };
+    // The file can be replaced or grow after the path check. Validate
+    // the opened handle and cap the read even if its length changes.
+    let file = File::open(record_file).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
+    let record = serde_json::from_slice::<Record>(&bytes).ok()?;
     // The MAC comes first: nothing else in a record that this installation
     // did not write is worth reading.
     if record.version != RECORD_VERSION
@@ -264,19 +285,20 @@ fn record_accepts_at(
         || record.size != size
         || is_racy(&record)
     {
-        return false;
+        return None;
     }
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
+    Some(record)
+}
+
+fn record_matches_file(record: &Record, file: &mut File) -> bool {
     if !file
         .metadata()
-        .is_ok_and(|opened| opened.is_file() && opened.len() == size)
-        || !identity(&file).is_ok_and(|current| current == record.identity)
+        .is_ok_and(|opened| opened.is_file() && opened.len() == record.size)
+        || !identity(file).is_ok_and(|current| current == record.identity)
     {
         return false;
     }
-    sample_digest(&mut file, size, record.sample_key.as_bytes())
+    sample_digest(file, record.size, record.sample_key.as_bytes())
         .is_ok_and(|sample| sample == record.sample_digest)
 }
 
@@ -636,6 +658,17 @@ mod tests {
             assert!(matches(&path, &metadata, &id).unwrap());
             assert!(accepts(&path, &id));
         }
+        // JSON accepts trailing whitespace. Only the size bound rejects
+        // this otherwise authentic record one byte past the limit.
+        let mut padded = record;
+        padded.resize(MAX_RECORD_BYTES as usize, b' ');
+        fs::write(&cache, &padded).unwrap();
+        assert!(accepts(&path, &id));
+        padded.push(b' ');
+        fs::write(&cache, &padded).unwrap();
+        assert!(!accepts(&path, &id));
+        assert!(matches(&path, &metadata, &id).unwrap());
+        assert!(accepts(&path, &id));
         let _ = fs::remove_dir_all(&dir);
     }
 

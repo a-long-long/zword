@@ -1097,7 +1097,7 @@ fn write(rd: u32, bits: u8, use_sp: bool, value: Value) -> Option<Effect> {
 
 fn register(number: u32, bits: u8, use_sp: bool) -> Option<Location> {
     let root = match number {
-        31 if use_sp => crate::ir::RegisterName::new("sp"),
+        31 if use_sp => crate::ir::aarch64_sp(),
         31 => return None,
         _ => crate::ir::aarch64_x(number),
     };

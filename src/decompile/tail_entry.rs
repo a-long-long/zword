@@ -118,6 +118,26 @@ impl<'a> EntryState<'a> {
         self.kept(values, link, Form::Whole, true)
     }
 
+    /// Whether `value`, the stack pointer at a jump, is the entry stack
+    /// pointer reloaded from the function's own frame (semantic profile
+    /// bit 97): the frame restore of the ARM Procedure Call Standard before
+    /// a tail call, `ldm sp, {fp, sp, lr}`, loads the stack pointer from
+    /// the slot the prologue stored it to (`mov ip, sp; push {fp, ip, lr,
+    /// pc}`). The reload is proven as a preserved register's is
+    /// ([`EntryState::save`]).
+    pub(crate) fn stack_reloaded(&self, value: ValueId) -> bool {
+        let Some(sp) = self.sp else {
+            return false;
+        };
+        let mut steps = MAX_STEPS;
+        matches!(
+            self.function.values.get(value as usize).map(|v| &v.op),
+            Some(Op::Load { .. })
+        ) && self
+            .save(value, &mut steps)
+            .is_some_and(|saved| sp_entry_offset(self.function, saved, sp) == Some(0))
+    }
+
     /// Whether every register `preserves` keeps across a call holds its
     /// entry value at a jump with `values`. The stack pointer is the
     /// caller's to judge. Under AAPCS64 the low halves of V8 to V15 are

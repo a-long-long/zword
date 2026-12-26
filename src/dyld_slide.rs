@@ -679,6 +679,15 @@ impl DyldFiles {
                 );
                 let mut bytes = vec![0; entry.slide_info_size as usize];
                 self.read_file(entry.file, entry.slide_info_offset, &mut bytes)?;
+                // The file may have changed since the inspection read only
+                // the header. Check the actual bytes passed to the decoder.
+                if self.architecture == crate::dyld_cache::ARM64E_X1 {
+                    ensure!(
+                        crate::dyld_cache::parse_slide_info_header(&bytes, entry.slide_info_size)
+                            .supports_x1(entry.size),
+                        "unsupported arm64e.x1 slide info layout"
+                    );
+                }
                 let info = SlideInfo::parse(&bytes)?;
                 let pages = info.page_count() as u64;
                 let covered = pages.saturating_mul(u64::from(info.page_size()));

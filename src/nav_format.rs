@@ -127,8 +127,11 @@ pub(crate) fn resolve_observed(root: &Path, snapshot: &Path) -> Result<ImageSour
     if let Some(source) = crate::dyld_view::resolved(root, snapshot) {
         return Ok(source);
     }
-    let source =
-        ImageSource::resolve_observed(snapshot, |id| crate::store::open_snapshot(root, id))?;
+    let source = ImageSource::resolve_with_limits(
+        snapshot,
+        |id, limit| crate::store::open_snapshot_with_max_bytes(root, id, limit),
+        false,
+    )?;
     // As resolve_in_store: one verification of a dyld view per process.
     crate::dyld_view::remember_resolved(root, snapshot, &source);
     Ok(source)
@@ -152,7 +155,7 @@ pub(crate) fn open_source(source: ImageSource) -> Result<Opened> {
                 ViewOrigin::MachoSliceParent { index },
             )
         }
-        ImageSource::Fileset { .. } => Opened::Unsupported(
+        ImageSource::Fileset { .. } | ImageSource::FilesetX1 { .. } => Opened::Unsupported(
             "Mach-O fileset views are not supported by this tool. Use read_fileset_bytes or \
              read_native_bytes on the view for byte access."
                 .to_owned(),

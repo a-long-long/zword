@@ -1474,7 +1474,7 @@ mod tests {
         );
         let new_page = current.read_page(0, 2)?;
 
-        for profile in [Profile::V1, Profile::V2, Profile::V3] {
+        for profile in [Profile::V1, Profile::V2, Profile::V3, Profile::V4] {
             let legacy = prepare_profile(&cache, root, id, &snapshot.path, profile, None)?;
             assert_ne!(current.sweep_id, legacy.sweep_id);
             let original = Runner::open(root, id, &legacy.sweep_id)?;
@@ -1516,6 +1516,84 @@ mod tests {
     }
 
     #[test]
+    fn resumed_sweeps_keep_their_array_width_check() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("example.dex");
+        // Put the bodyless method first. The resumed slice must decode the
+        // goto/16 past a width-3 array, even if a newer sweep already did.
+        let units = [0x29u16, 8, 0x0300, 3, 1, 0, 0x0201, 3, 0x0e];
+        let mut bytes = crate::dex_store::tests::fixture(units.len());
+        bytes[220] = 1;
+        bytes[224] = 0;
+        for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+            chunk.copy_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&source, bytes)?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let id = &snapshot.binary_id;
+        let cache = DexInputCache::default();
+        let current = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
+        let runner = Runner::open(root, id, &current.sweep_id)?;
+        let done = runner.run_with_snapshot(&cache, 2, || Ok(snapshot.path.clone()))?;
+        assert_eq!((done.complete, done.unsupported, done.failed), (1, 1, 0));
+        let new_page = runner.read_page(1, 1)?;
+        let new_id = new_page.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_deref()
+            .unwrap();
+        for profile in [Profile::V1, Profile::V2, Profile::V3, Profile::V4] {
+            let plan = prepare_profile(
+                &cache,
+                root,
+                id,
+                &snapshot.path,
+                profile,
+                Some(ResultStorage::ContiguousV2),
+            )?;
+            assert_ne!(plan.sweep_id, current.sweep_id);
+            let runner = Runner::open(root, id, &plan.sweep_id)?;
+            let first = runner.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
+            assert_eq!((first.pending, first.unsupported), (1, 1));
+            drop(runner);
+            let resumed = Runner::open(root, id, &plan.sweep_id)?;
+            let done = resumed.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
+            assert_eq!((done.pending, done.failed), (0, 1));
+            let page = resumed.read_page(1, 1)?;
+            let row = page.entries[0].result.as_ref().unwrap();
+            assert_eq!(row.status, MethodStatus::Failed);
+            assert_eq!(
+                row.error.as_deref(),
+                Some("invalid Dalvik array element width at file offset 0xf8")
+            );
+            let old_id = row.artifact_id.as_deref().unwrap();
+            assert_ne!(old_id, new_id);
+            let old = dex_pseudocode_store::page(root, id, 0, 1, old_id, 0, 8)?;
+            assert_eq!(
+                old.artifact.metadata.schema_version,
+                profile.schema_version()
+            );
+            assert_eq!(old.artifact.metadata.decoded_code_units, 2);
+            assert_eq!(old.lines.len(), 1);
+        }
+        let new = dex_pseudocode_store::page(root, id, 0, 1, new_id, 0, 8)?;
+        assert_eq!(new.artifact.metadata.schema_version, 5);
+        assert_eq!(new.artifact.metadata.decoded_code_units, 9);
+        assert_eq!(
+            new.lines[1].text,
+            "data fill-array-data-payload (6 code units);"
+        );
+        assert_eq!(
+            (new.lines[2].unit_offset, new.lines[2].reachable),
+            (8, true)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preparing_again_preserves_an_existing_prior_sweep() -> Result<()> {
         for prior in [None, Some(ResultStorage::ContiguousV1)] {
             let (_test_root, scratch) = test_materialization()?;
@@ -1528,7 +1606,7 @@ mod tests {
             let existing =
                 prepare_profile(&cache, root, id, &snapshot.path, Profile::CURRENT, prior)?;
             let runner = Runner::open(root, id, &existing.sweep_id)?;
-            assert_eq!(runner.profile, Profile::V4);
+            assert_eq!(runner.profile, Profile::V5);
             let partial = runner.run_with_snapshot(&cache, 1, || Ok(snapshot.path.clone()))?;
             assert_eq!(partial.pending, 1);
             let prepared = prepare_with_snapshot(&cache, root, id, &snapshot.path)?;
@@ -1536,7 +1614,7 @@ mod tests {
             assert_eq!(prepared.pending, 1);
             assert_eq!(
                 Runner::open(root, id, &prepared.sweep_id)?.profile,
-                Profile::V4
+                Profile::V5
             );
         }
         Ok(())

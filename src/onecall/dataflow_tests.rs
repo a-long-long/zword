@@ -74,6 +74,106 @@ fn kinds(answer: &Value, key: &str) -> Vec<String> {
 }
 
 #[test]
+fn arm32_dataflow_tracks_definition_edits_and_saved_graphs() -> Result<()> {
+    use crate::{
+        annotations::{Source, tools::Writer},
+        arm32::ArmMode::{Arm, Thumb},
+        function_definitions::{self, Requested},
+        onecall,
+    };
+
+    // The entry now returns immediately. At the next word A32 sees MOV R4,
+    // MOV R0, #7, BL to the entry, BX LR. Thumb returns at the first halfword.
+    const SLOT: u64 = 0x100ac;
+    let mut bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-a.elf").to_vec();
+    let words = [
+        0xe12fff1e_u32,
+        0xe3a04770,
+        0xe3a00007,
+        0xebfffffb,
+        0xe12fff1e,
+    ];
+    for (i, word) in words.into_iter().enumerate() {
+        let offset = 0xa8 + 4 * i;
+        bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let scratch = fixtures::Scratch::new("dataflow-arm-mode");
+    let binary = import_fixture(&scratch.0, &bytes);
+    let open = opener(&scratch.0, &binary);
+    let new_session = || Session::new(&scratch.0, &binary, &open);
+    let define = |mode| -> Result<()> {
+        let edit = function_definitions::define(
+            &new_session(),
+            &[Requested {
+                address: hex(SLOT | u64::from(mode == Thumb)),
+                name: None,
+            }],
+            false,
+            &Writer {
+                by: Source::User,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(edit["defined"], 1, "{edit}");
+        Ok(())
+    };
+    let decompile =
+        || onecall::decompile(&new_session(), &Subject::Address(SLOT), Default::default());
+    let origin = |at| value_origin(&new_session(), at, &OriginWhat::Return, Detail::Full);
+    let uses = |at| value_uses(&new_session(), at, UsesWhat::Param(1), 0, 4, Detail::Full);
+
+    define(Arm)?;
+    let arm = decompile()?;
+    define(Thumb)?;
+    let thumb = decompile()?;
+    assert_ne!(arm["graph"]["artifact_id"], thumb["graph"]["artifact_id"]);
+
+    // First SSA lookup, with both saved graphs present and A32 longer.
+    let first = origin(SLOT)?;
+    assert_eq!(
+        first["analysis"]["graph_artifact_id"], thumb["graph"]["artifact_id"],
+        "{first}"
+    );
+    assert_eq!(first["returns"], json!([hex(SLOT)]));
+    define(Arm)?;
+    let callers = caller_args(
+        &new_session(),
+        &Subject::Address(0x100a8),
+        1,
+        0,
+        8,
+        Detail::Full,
+    )?;
+    assert_eq!(
+        callers["call_sites"][0]["call_site"],
+        hex(SLOT + 8),
+        "{callers}"
+    );
+    assert_eq!(
+        callers["call_sites"][0]["sources"][0]["value"], "0x7",
+        "{callers}"
+    );
+    for answer in [origin(SLOT + 4)?, uses(SLOT + 4)?] {
+        assert_eq!(
+            answer["analysis"]["graph_artifact_id"], arm["graph"]["artifact_id"],
+            "{answer}"
+        );
+    }
+
+    // Both SSA graphs have been prepared in this process. Only A32 owns +4.
+    define(Thumb)?;
+    for answer in [origin(SLOT + 4)?, uses(SLOT + 4)?] {
+        assert_eq!(answer["status"], "not_found", "{answer}");
+        assert_eq!(answer["reason"], "not_in_recovered_graph", "{answer}");
+    }
+    assert_eq!(
+        origin(SLOT)?["analysis"]["decompilation_artifact_id"],
+        thumb["decompilation"]["artifact_id"]
+    );
+    Ok(())
+}
+
+#[test]
 fn what_arguments_are_parsed_and_bounded() {
     assert_eq!(OriginWhat::parse("arg:1").unwrap(), OriginWhat::Arg(1));
     assert_eq!(OriginWhat::parse("arg:32").unwrap(), OriginWhat::Arg(32));

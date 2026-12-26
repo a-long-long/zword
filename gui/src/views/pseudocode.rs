@@ -21,6 +21,7 @@ use egui::{
 use super::global_card::{self, Hovered, Owner};
 use super::{autoscroll, find};
 use crate::item_menu::{self, ItemAction, ItemTarget};
+use crate::mcp::states::Unknowns;
 use crate::mcp::tools::{Decompilation, PseudoLine, Status};
 use crate::model::FunctionView;
 use crate::theme::{self, DARK, text, tokens, widgets};
@@ -123,6 +124,26 @@ pub fn status_row(d: &Decompilation, page_error: Option<&str>) -> Option<StatusR
         body
     };
     reasons.extend(d.partial_reasons.iter().cloned());
+    if !d.index.warnings.is_empty() {
+        reasons.push(format!(
+            "The index has {} — see Details",
+            text::counted(d.index.warnings.len(), "warning", "warnings")
+        ));
+    }
+    if let Some(relocations) = &d.unapplied_relocations {
+        let count = relocations.count.unwrap_or(relocations.sites.len());
+        reasons.push(if count > 0 {
+            format!(
+                "{} not applied by the object layout — see Details",
+                text::counted(count, "relocation site", "relocation sites")
+            )
+        } else {
+            "Relocations of this function were not applied — see Details".into()
+        });
+    }
+    if let Some(unknowns) = &d.unknowns {
+        reasons.extend(unknown_reasons(unknowns, Unknowns::HOVER));
+    }
     if let Some(note) = &d.note {
         reasons.push(note.clone());
     }
@@ -136,6 +157,68 @@ pub fn status_row(d: &Decompilation, page_error: Option<&str>) -> Option<StatusR
     })
 }
 
+/// The unknowns of a decompilation for a hover: a heading line with the
+/// count, then at most `limit` reasons and "and N more".
+fn unknown_reasons(unknowns: &Unknowns, limit: usize) -> Vec<String> {
+    if unknowns.total == 0 && unknowns.error.is_none() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "{} not resolved:",
+        text::sentence_case(&text::counted(unknowns.total, "effect", "effects"))
+    )];
+    lines.extend(
+        unknowns
+            .lines(limit)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    if let Some(error) = &unknowns.error {
+        lines.push(format!("  The reasons were not read ({error})"));
+    }
+    lines
+}
+
+/// The Unknowns part of the Details window: each reason the engine saved
+/// with the decompilation, with its instruction address where it gives one.
+fn unknown_details(ui: &mut Ui, unknowns: &Unknowns) {
+    if unknowns.total == 0 && unknowns.error.is_none() {
+        return;
+    }
+    ui.add_space(tokens::S2);
+    ui.label(
+        text::caption(format!(
+            "{} Not resolved · {}",
+            text::WARN_GLYPH,
+            text::counted(unknowns.total, "effect", "effects")
+        ))
+        .color(DARK.warn),
+    );
+    // One row each: the address, then the reason wrapped in what is left
+    // of the window's width.
+    for row in &unknowns.rows {
+        ui.horizontal(|ui| {
+            match row.address {
+                Some(address) => ui.label(text::code(text::addr(address)).color(DARK.observed)),
+                None => ui.label(text::caption("no address").color(DARK.text_muted)),
+            };
+            ui.add(egui::Label::new(text::caption(&row.reason).color(DARK.text)).wrap());
+        });
+    }
+    let more = unknowns.more(unknowns.rows.len());
+    if more > 0 && !unknowns.rows.is_empty() {
+        ui.label(text::caption(format!("and {more} more")).color(DARK.text_muted));
+    }
+    if let Some(error) = &unknowns.error {
+        ui.add(
+            egui::Label::new(
+                text::caption(format!("The reasons were not read ({error})")).color(DARK.warn),
+            )
+            .wrap(),
+        );
+    }
+}
+
 /// The status row next to the function's address: one label that names
 /// the layers that are not complete, with the reasons on hover.
 pub fn summary(ui: &mut Ui, view: &FunctionView) {
@@ -145,11 +228,199 @@ pub fn summary(ui: &mut Ui, view: &FunctionView) {
     let Some(d) = &view.decompilation else {
         return;
     };
-    if let Some(row) = status_row(d, view.pseudocode_page_error.as_deref()) {
+    let row = status_row(d, view.pseudocode_page_error.as_deref());
+    // A first-pass answer says so before any layer status, and alone
+    // while the better answer is on its way: its statuses are not final.
+    if let Some(notice) = refine_notice(view) {
+        if notice.refining {
+            ui.spinner();
+        }
+        let mut hover = notice.reasons.clone();
+        if let Some(row) = &row {
+            hover.push(format!("First pass: {}", row.text));
+        }
+        ui.label(text::caption(&notice.text).color(notice.color))
+            .on_hover_text(hover.join("\n"));
+        if notice.refining {
+            return;
+        }
+    }
+    if let Some(row) = row {
         let response = ui.label(text::caption(&row.text).color(row.color));
         if !row.reasons.is_empty() {
             response.on_hover_text(row.reasons.join("\n"));
         }
+    }
+}
+
+/// The notice of a first-pass answer (`refinement`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefineNotice {
+    pub text: String,
+    pub color: Color32,
+    /// A repeat is waiting or running.
+    pub refining: bool,
+    /// The hover: what the answer lacks and why.
+    pub reasons: Vec<String>,
+}
+
+/// "First-pass answer, refining…" for a decompilation whose better answer
+/// is being fetched, or the final word when it never arrived. `None` for
+/// an answer that lacks nothing.
+pub fn refine_notice(view: &FunctionView) -> Option<RefineNotice> {
+    use crate::model::RefineState;
+    let refinement = view.decompilation.as_ref()?.refinement.as_ref();
+    let mut reasons = Vec::new();
+    let lacks = refinement
+        .map(|r| r.pending_label())
+        .filter(|label| !label.is_empty());
+    if let Some(lacks) = &lacks {
+        reasons.push(format!("Not in this answer yet: {lacks}."));
+    }
+    let (text, color, refining) = match &view.refine {
+        RefineState::Final | RefineState::Refined { .. } => return None,
+        RefineState::FirstPass => ("First-pass answer".to_owned(), DARK.inferred, false),
+        RefineState::Retrying { attempt, of } => (
+            format!(
+                "First-pass answer, refining{} (repeat {attempt} of {of})",
+                text::ELLIPSIS
+            ),
+            DARK.inferred,
+            true,
+        ),
+        RefineState::Ended { attempts, reason } => {
+            reasons.push(reason.clone());
+            reasons.push("Decompile again (F5) to ask once more.".into());
+            (
+                format!(
+                    "{} First-pass answer, not refined after {}",
+                    text::WARN_GLYPH,
+                    text::counted(*attempts as usize, "repeat", "repeats")
+                ),
+                DARK.warn,
+                false,
+            )
+        }
+    };
+    if let Some(message) = refinement.and_then(|r| r.message.as_ref()) {
+        reasons.push(message.clone());
+    }
+    Some(RefineNotice {
+        text,
+        color,
+        refining,
+        reasons,
+    })
+}
+
+/// The Refinement section of the Details window.
+fn refinement_details(ui: &mut Ui, view: &FunctionView, d: &Decompilation) {
+    use crate::model::RefineState;
+    let Some(notice) = refine_notice(view) else {
+        if let RefineState::Refined { attempts } = &view.refine {
+            ui.label(
+                text::caption(format!(
+                    "Refined answer: replaced the first pass after {}.",
+                    text::counted(*attempts as usize, "repeat", "repeats")
+                ))
+                .color(DARK.text_muted),
+            );
+        }
+        return;
+    };
+    widgets::subheader(ui, "Refinement");
+    ui.horizontal(|ui| {
+        if notice.refining {
+            ui.spinner();
+        }
+        ui.label(text::caption(&notice.text).color(notice.color));
+    });
+    if let Some(r) = &d.refinement {
+        let mut facts = vec![format!("Engine state {}", r.state.label())];
+        if let Some(bound) = &r.bounded_by {
+            facts.push(format!("bounded by {}", bound.replace('_', " ")));
+        }
+        match r.index_stored {
+            Some(true) => facts.push("function index stored".into()),
+            Some(false) => facts.push("no function index yet".into()),
+            None => {}
+        }
+        if let (Some(budget), Some(elapsed)) = (r.budget_ms, r.elapsed_ms) {
+            facts.push(format!("{elapsed} ms of a {budget} ms budget"));
+        }
+        ui.add(egui::Label::new(text::caption(facts.join(" · ")).color(DARK.text_muted)).wrap());
+    }
+    for reason in &notice.reasons {
+        ui.add(egui::Label::new(text::caption(reason).color(DARK.text_muted)).wrap());
+    }
+    widgets::rule(ui);
+}
+
+/// The relocation sites of the function the object layout did not apply:
+/// one row per site with its type and address.
+fn relocation_details(ui: &mut Ui, d: &Decompilation) {
+    let Some(relocations) = &d.unapplied_relocations else {
+        return;
+    };
+    ui.add_space(tokens::S2);
+    let count = relocations.count.unwrap_or(relocations.sites.len());
+    let title = if count > 0 {
+        format!(
+            "{} Unapplied relocations · {}",
+            text::WARN_GLYPH,
+            text::counted(count, "site", "sites")
+        )
+    } else {
+        format!("{} Unapplied relocations", text::WARN_GLYPH)
+    };
+    ui.label(text::caption(title).color(DARK.warn));
+    if !relocations.sites.is_empty() {
+        egui::Grid::new("unapplied_relocations")
+            .spacing([tokens::S6, tokens::S1])
+            .show(ui, |ui| {
+                for site in &relocations.sites {
+                    ui.label(text::code(&site.kind).color(DARK.text));
+                    match site.address {
+                        Some(address) => {
+                            ui.label(text::code(text::addr(address)).color(DARK.observed))
+                        }
+                        None => ui.label(text::caption("address not given")),
+                    };
+                    match site.loaded_by {
+                        Some(by) => ui.label(text::caption(format!(
+                            "loaded by the instruction at {}",
+                            text::addr(by)
+                        ))),
+                        None => ui.label(""),
+                    };
+                    ui.end_row();
+                }
+            });
+        ui.add(
+            egui::Label::new(
+                text::caption(
+                    "What is read at these sites is the object's stored bytes or the \
+                     layout's marker, not a linked target or address.",
+                )
+                .color(DARK.text_muted),
+            )
+            .wrap(),
+        );
+    }
+    match relocations.unlisted() {
+        Some(rest) => {
+            ui.label(text::caption(format!(
+                "+{} not listed by the engine",
+                text::counted(rest, "site", "sites")
+            )));
+        }
+        None if relocations.more => {
+            ui.label(text::caption("More sites are not listed by the engine."));
+        }
+        None => {}
+    }
+    if relocations.sites.is_empty() && !relocations.text.is_empty() {
+        ui.add(egui::Label::new(text::caption(&relocations.text).color(DARK.warn)).wrap());
     }
 }
 
@@ -198,6 +469,9 @@ fn status_label(ui: &mut Ui, status: &Status) {
 
 /// The Coverage section of the Details window.
 pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
+    if let Some(d) = &view.decompilation {
+        refinement_details(ui, view, d);
+    }
     widgets::subheader(ui, "Coverage");
     let Some(d) = &view.decompilation else {
         ui.label(text::caption("No decompilation result."));
@@ -240,6 +514,40 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
     for reason in &d.partial_reasons {
         line(ui, format!("{} {reason}", text::WARN_GLYPH), DARK.warn);
     }
+    if !d.index.warnings.is_empty() {
+        line(
+            ui,
+            format!(
+                "{} The index is {} · {} listed under Index below",
+                text::WARN_GLYPH,
+                match &d.index.status {
+                    Status::Missing => "incomplete",
+                    status => status.label(),
+                },
+                text::counted(d.index.warnings.len(), "warning", "warnings"),
+            ),
+            DARK.warn,
+        );
+    }
+    if let Some(unknowns) = &d.unknowns {
+        unknown_details(ui, unknowns);
+    }
+    relocation_details(ui, d);
+    if let Some(names) = d.decoded_names.as_ref().filter(|names| names.is_bounded()) {
+        line(
+            ui,
+            format!(
+                "{} Decoded C++ names · bounded{}",
+                text::WARN_GLYPH,
+                names
+                    .note
+                    .as_ref()
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default()
+            ),
+            DARK.warn,
+        );
+    }
     if d.abi_assumed_calls > 0 || d.heuristic_arity_calls > 0 {
         line(
             ui,
@@ -250,6 +558,9 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
             ),
             DARK.inferred,
         );
+    }
+    if d.declared_elf_start {
+        line(ui, "Declared ELF function start".into(), DARK.observed);
     }
     if let Some(source) = &d.name_inferred_from {
         line(ui, format!("Name inferred from {source}"), DARK.inferred);
@@ -1250,6 +1561,152 @@ mod tests {
         }
     }
 
+    /// Texts painted by the Coverage section of Details for `view`.
+    fn details_texts(view: &FunctionView) -> Vec<String> {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(510.0, 540.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| coverage_details(ui, view));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn details_list_the_unknowns_whole_with_their_addresses() {
+        let reply = serde_json::json!({
+            "status": "partial", "address": "0x5b0", "binary_id": "b",
+            "decompilation": {"status": "partial", "artifact_id": "a", "unknown_count": 10}
+        });
+        let mut dec = Decompilation::parse(&reply);
+        let long = "the order between integer and floating-point parameters is not \
+                    determined by the registers the body reads";
+        let mut rows = vec![serde_json::json!({"address": null, "reason": long})];
+        rows.extend((1..8).map(|i| {
+            serde_json::json!({"address": format!("0x{:x}", 0x5b0 + 4 * i), "reason": "floating-point return value is not rendered"})
+        }));
+        dec.set_unknowns(Ok(
+            serde_json::json!({"unknown_count": 10, "unknowns": rows}),
+        ));
+        let mut view = FunctionView::default();
+        view.decompilation = Some(dec);
+        let texts = details_texts(&view);
+        assert!(
+            texts.iter().any(|t| t == "▲ Not resolved · 10 effects"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "no address"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "0x5b4"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == long), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "and 2 more"), "{texts:?}");
+        // The reason wraps in the window's width, not a word to a line.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(510.0, 540.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| coverage_details(ui, &view));
+        out.textures_delta.clear();
+        let rows = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == long => {
+                    Some(text.galley.rows.len())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!((1..=3).contains(&rows), "{rows} rows");
+    }
+
+    #[test]
+    fn details_list_each_unapplied_relocation_site_and_the_refinement() {
+        use crate::model::RefineState;
+        let reply = serde_json::json!({
+            "status": "partial", "address": "0x10012",
+            "decompilation": {"status": "partial"},
+            "graph": {"status": "partial", "unapplied_relocations":
+                "unapplied relocations: 3 relocation sites of this function were not applied \
+                 by the object layout, so what is read there is the object's stored bytes, not \
+                 a linked target or address: R_ARM_THM_JUMP8 (103) at 0x10014; type 250 at \
+                 0x10020, loaded by the instruction at 0x10018; ..."},
+            "index": {"status": "partial", "completeness": {"reasons": [
+                {"reason": "warning", "warning": "first"}, {"reason": "warning", "warning": "second"}]}},
+            "refinement": {"state": "pending", "bounded_by": "budget_ms", "index_stored": false,
+                "budget_ms": 1, "elapsed_ms": 188, "retryable": true,
+                "pending": ["function", "index", "declaration_types"],
+                "message": "This call's budget ended before a function index existed."}
+        });
+        let mut view = FunctionView::default();
+        view.decompilation = Some(Decompilation::parse(&reply));
+        view.refine = RefineState::Retrying { attempt: 2, of: 4 };
+        let texts = details_texts(&view);
+        let has = |needle: &str| texts.iter().any(|t| t.contains(needle));
+        assert!(has("Unapplied relocations · 3 sites"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "R_ARM_THM_JUMP8 (103)"));
+        assert!(texts.iter().any(|t| t == "type 250"));
+        assert!(has("loaded by the instruction at"));
+        assert!(has("+1 site not listed by the engine"));
+        assert!(has(
+            "The index is partial · 2 warnings listed under Index below"
+        ));
+        assert!(texts.iter().any(|t| t == "Refinement"));
+        assert!(has("First-pass answer, refining… (repeat 2 of 4)"));
+        assert!(has(
+            "Engine state pending · bounded by budget ms · no function index yet"
+        ));
+        assert!(has("188 ms of a 1 ms budget"));
+        assert!(has(
+            "This call's budget ended before a function index existed."
+        ));
+
+        view.refine = RefineState::Ended {
+            attempts: 4,
+            reason: "The engine still answered with the first pass after 4 repeats.".into(),
+        };
+        let texts = details_texts(&view);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("First-pass answer, not refined after 4 repeats")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("still answered with the first pass"))
+        );
+
+        view.refine = RefineState::Refined { attempts: 1 };
+        view.decompilation.as_mut().unwrap().refinement = None;
+        let texts = details_texts(&view);
+        assert!(!texts.iter().any(|t| t == "Refinement"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Refined answer: replaced the first pass after 1 repeat.")
+        );
+        // An answer with none of the fields shows none of the sections.
+        let plain = view_of(Vec::new());
+        let texts = details_texts(&plain);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("relocation") || t.contains("Refine") || t.contains("Index")),
+            "{texts:?}"
+        );
+    }
+
     fn view_of(lines: Vec<PseudoLine>) -> FunctionView {
         let mut view = FunctionView::default();
         view.address = 0xfffffff007004000;
@@ -1293,6 +1750,25 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn coverage_distinguishes_a_declared_elf_start_from_an_inferred_name() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut view = FunctionView::default();
+        for (matched, declared) in [("elf_symbol", true), ("entry", false)] {
+            view.decompilation = Some(Decompilation::parse(&serde_json::json!({
+                "address": "0x40010a", "address_match": matched, "status": "partial",
+                "function": {"name": "helper", "name_inferred_from": "call sites"}
+            })));
+            let mut out = ctx.run_ui(Default::default(), |ui| coverage_details(ui, &view));
+            out.textures_delta.clear();
+            let labels = texts(&out.shapes);
+            let shown = |label: &str| labels.iter().any(|(text, _, _)| text == label);
+            assert_eq!(shown("Declared ELF function start"), declared);
+            assert!(shown("Name inferred from call sites"));
+        }
     }
 
     #[test]

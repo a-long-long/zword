@@ -29,6 +29,8 @@ pub enum PlistValue {
     Bool(bool),
     /// Base64 data: only its encoded length is kept.
     Data(usize),
+    /// The fileset reader can request exact UUID-sized data for KC IDs.
+    Data16([u8; 16]),
     /// `date` and `real` text, kept verbatim.
     Other(String),
 }
@@ -71,6 +73,7 @@ struct Parser<'a> {
     position: usize,
     values: usize,
     ids: HashMap<String, PlistValue>,
+    keep_uuid_data: bool,
 }
 
 enum Token<'a> {
@@ -87,6 +90,10 @@ enum Token<'a> {
 /// Parse an XML property list. Leading NUL padding and trailing NULs (the
 /// prelinker pads the section) are ignored.
 pub fn parse(bytes: &[u8]) -> Result<PlistValue> {
+    parse_with_uuid_data(bytes, false)
+}
+
+pub(crate) fn parse_with_uuid_data(bytes: &[u8], keep_uuid_data: bool) -> Result<PlistValue> {
     ensure!(
         bytes.len() <= MAX_PLIST_BYTES,
         "plist is {} bytes, above the {MAX_PLIST_BYTES}-byte limit",
@@ -101,6 +108,7 @@ pub fn parse(bytes: &[u8]) -> Result<PlistValue> {
         position: 0,
         values: 0,
         ids: HashMap::new(),
+        keep_uuid_data,
     };
     // Skip to the root value: the optional `plist` element wraps it.
     loop {
@@ -126,7 +134,7 @@ pub fn parse(bytes: &[u8]) -> Result<PlistValue> {
             } => return parser.value(name, attributes, empty, 0),
             Token::Text(text) if text.trim().is_empty() => continue,
             Token::Text(_) => bail!("text outside the plist root"),
-            Token::Close(name) => bail!("unexpected closing tag {name}"),
+            Token::Close(_) => bail!("unexpected closing tag"),
             Token::End => bail!("plist has no root value"),
         }
     }
@@ -152,7 +160,7 @@ impl<'a> Parser<'a> {
                 } => return self.value(name, attributes, empty, depth),
                 Token::Text(text) if text.trim().is_empty() => continue,
                 Token::Text(_) => bail!("unexpected text where a plist value belongs"),
-                Token::Close(name) => bail!("unexpected closing tag {name}"),
+                Token::Close(_) => bail!("unexpected closing tag"),
                 Token::End => bail!("plist ends inside a value"),
             }
         }
@@ -178,11 +186,11 @@ impl<'a> Parser<'a> {
                 self.expect_close(name)?;
             }
             let Some(value) = self.ids.get(&reference) else {
-                bail!("IDREF {reference} names no earlier ID");
+                bail!("IDREF names no earlier ID");
             };
             // A shared value is cloned: count its size against the budget
             // so repeated references to a large value cannot amplify work.
-            let size = weight(value);
+            let size = clone_weight(value, depth)?;
             self.values = self.values.saturating_add(size);
             ensure!(
                 self.values <= MAX_VALUES,
@@ -250,23 +258,33 @@ impl<'a> Parser<'a> {
                 }
                 PlistValue::Bool(name == "true")
             }
-            "data" => PlistValue::Data(if empty {
-                0
-            } else {
-                self.text_until("data")?.trim().len()
-            }),
+            "data" if empty => PlistValue::Data(0),
+            "data" => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let text = self.text_until("data")?;
+                let encoded = text.trim();
+                let mut uuid = [0; 16];
+                if self.keep_uuid_data
+                    && encoded.len() == 24
+                    && matches!(STANDARD.decode_slice(encoded, &mut uuid), Ok(16))
+                {
+                    PlistValue::Data16(uuid)
+                } else {
+                    PlistValue::Data(encoded.len())
+                }
+            }
             "date" | "real" => PlistValue::Other(if empty {
                 String::new()
             } else {
                 self.text_until(name)?
             }),
-            other => bail!("unsupported plist element {other}"),
+            _ => bail!("unsupported plist element"),
         };
         if let Some(id) = attribute("ID") {
             ensure!(self.ids.len() < MAX_VALUES, "too many plist IDs");
             // The saved copy is a clone too: nested IDs would otherwise copy
             // each enclosing value once per level.
-            self.values = self.values.saturating_add(weight(&value));
+            self.values = self.values.saturating_add(clone_weight(&value, depth)?);
             ensure!(
                 self.values <= MAX_VALUES,
                 "plist IDs copy past {MAX_VALUES} values"
@@ -279,7 +297,7 @@ impl<'a> Parser<'a> {
     fn expect_close(&mut self, name: &str) -> Result<()> {
         match self.token()? {
             Token::Close(close) if close == name => Ok(()),
-            _ => bail!("expected </{name}>"),
+            _ => bail!("expected matching closing tag"),
         }
     }
 
@@ -363,20 +381,23 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The budget a cloned value costs: one per value plus one per
-/// `WEIGHT_BYTES` bytes of text it holds, so references to one large string
-/// cannot clone it without bound.
-fn weight(value: &PlistValue) -> usize {
+/// Check the subtree at its destination depth before cloning. A chain of
+/// sibling IDs can nest far deeper than the XML. Each visited node costs at
+/// least one unit of the copy budget, plus one per `WEIGHT_BYTES` of text.
+fn clone_weight(value: &PlistValue, depth: usize) -> Result<usize> {
+    ensure!(depth < MAX_DEPTH, "plist nesting exceeds {MAX_DEPTH}");
     let text = |text: &str| 1 + text.len() / WEIGHT_BYTES;
     match value {
-        PlistValue::Dict(entries) => entries.iter().fold(1usize, |sum, (key, value)| {
-            sum.saturating_add(text(key)).saturating_add(weight(value))
+        PlistValue::Dict(entries) => entries.iter().try_fold(1usize, |sum, (key, value)| {
+            Ok(sum
+                .saturating_add(text(key))
+                .saturating_add(clone_weight(value, depth + 1)?))
         }),
-        PlistValue::Array(values) => values
-            .iter()
-            .fold(1usize, |sum, value| sum.saturating_add(weight(value))),
-        PlistValue::String(value) | PlistValue::Other(value) => text(value),
-        _ => 1,
+        PlistValue::Array(values) => values.iter().try_fold(1usize, |sum, value| {
+            Ok(sum.saturating_add(clone_weight(value, depth + 1)?))
+        }),
+        PlistValue::String(value) | PlistValue::Other(value) => Ok(text(value)),
+        _ => Ok(1),
     }
 }
 
@@ -428,7 +449,7 @@ fn unescape(bytes: &[u8]) -> Result<String> {
                 } else if let Some(decimal) = entity.strip_prefix('#') {
                     decimal.parse()?
                 } else {
-                    bail!("unknown entity &{entity};");
+                    bail!("unknown entity");
                 };
                 char::from_u32(code).ok_or_else(|| anyhow::anyhow!("invalid character"))?
             }
@@ -454,6 +475,16 @@ fn parse_integer(text: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_fileset_reader_keeps_validated_uuid_data() {
+        let bytes = b"<data>AQEBAQEBAQEBAQEBAQEBAQ==</data>";
+        assert_eq!(parse(bytes).unwrap(), PlistValue::Data(24));
+        assert_eq!(
+            parse_with_uuid_data(bytes, true).unwrap(),
+            PlistValue::Data16([1; 16])
+        );
+    }
 
     #[test]
     fn parses_prelink_style_ids_and_hex_integers() {
@@ -499,6 +530,49 @@ mod tests {
         let deep = "<array>".repeat(200) + &"</array>".repeat(200);
         assert!(parse(deep.as_bytes()).is_err());
         assert!(parse(b"<plist><dict><key>a</key></dict></plist>").is_err());
+    }
+
+    #[test]
+    fn depth_limit_counts_expanded_references() {
+        // The root, initial array, dict and flag account for four levels.
+        // Each sibling wraps the previous array without nesting the XML.
+        let mut text =
+            String::from("<array><array ID='0'><dict><key>flag</key><true/></dict></array>");
+        for id in 1..=60 {
+            text.push_str(&format!(
+                "<array ID='{id}'><array IDREF='{}'/><false/></array>",
+                id - 1
+            ));
+        }
+        assert!(parse(format!("{text}</array>").as_bytes()).is_ok());
+        // The last wrapper has no ID. Checking only when saving an ID
+        // would allow this 65-level tree into the returned value.
+        text.push_str("<array><array IDREF='60'/></array></array>");
+        let error = parse(text.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("nesting exceeds 64"), "{error}");
+    }
+
+    #[test]
+    fn diagnostics_do_not_echo_untrusted_names_or_references() {
+        let name = "MARKER".repeat(1024);
+        for (text, reason) in [
+            (format!("</{name}>"), "unexpected closing tag"),
+            (format!("<plist></{name}>"), "unexpected closing tag"),
+            (format!("<{name}/>"), "unsupported plist element"),
+            (
+                format!("<array IDREF='{name}'/>"),
+                "IDREF names no earlier ID",
+            ),
+            (
+                format!("<{name} IDREF='0'></bad>"),
+                "expected matching closing tag",
+            ),
+            (String::from("<string>&MARKER;</string>"), "unknown entity"),
+        ] {
+            let error = format!("{:#}", parse(text.as_bytes()).unwrap_err());
+            assert!(error.contains(reason));
+            assert!(error.len() < 128 && !error.contains("MARKER"));
+        }
     }
 
     /// One 1 MiB string referenced 100,000 times would clone 100 GiB; the

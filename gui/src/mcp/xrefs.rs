@@ -217,6 +217,9 @@ pub struct XrefPage {
     /// The name the engine resolved the target to.
     pub subject: Option<String>,
     pub warnings: Vec<String>,
+    /// The bound that stopped the reference index (`coverage.limit_hit`):
+    /// the rows are limited. Also the first of `warnings`.
+    pub limit_hit: Option<super::states::LimitHit>,
 }
 
 impl XrefPage {
@@ -260,7 +263,8 @@ impl XrefPage {
             .as_str()
             .or_else(|| subject["function"]["name"].as_str())
             .map(super::text::label);
-        let mut warnings: Vec<String> = Vec::new();
+        let limit_hit = super::states::LimitHit::parse(reply);
+        let mut warnings: Vec<String> = limit_hit.iter().map(|hit| hit.describe()).collect();
         for reason in partial_reasons(reply) {
             if !warnings.contains(&reason) {
                 warnings.push(reason);
@@ -276,6 +280,7 @@ impl XrefPage {
             message: reply["message"].as_str().map(super::text::label),
             subject,
             warnings,
+            limit_hit,
         })
     }
 }

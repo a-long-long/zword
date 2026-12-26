@@ -19,6 +19,11 @@ use crate::ssa::{
 pub mod abi;
 #[cfg(test)]
 mod argument_slots_tests;
+#[cfg(test)]
+mod arm32_apcs_tests;
+#[cfg(test)]
+mod arm32_call_argument_tests;
+pub mod arm32_caller_widths;
 pub mod arm32_calls;
 #[cfg(test)]
 mod arm_semantics_tests;
@@ -38,6 +43,8 @@ mod call_pointer_render_tests;
 pub mod call_results;
 pub mod callee_reads;
 pub mod callees;
+#[cfg(test)]
+mod caller_structs_tests;
 pub mod calls;
 pub mod cancel;
 #[cfg(test)]
@@ -64,6 +71,7 @@ mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
 pub mod dom;
+mod elf_i386_words;
 pub(crate) mod elf_plt_exports;
 pub mod emit;
 pub mod emit_text;
@@ -72,11 +80,16 @@ mod emit_text_inferred_tests;
 #[cfg(test)]
 mod entry_spill_types_tests;
 pub mod eval;
+pub(crate) mod explicit_returns;
+#[cfg(test)]
+mod explicit_returns_tests;
 pub(crate) mod float_calls;
 #[cfg(test)]
 mod float_calls_tests;
 #[cfg(test)]
 mod forwarded_floats_tests;
+#[cfg(test)]
+mod forwarded_pointers_tests;
 #[cfg(test)]
 mod frame_cursor_tests;
 #[cfg(test)]
@@ -90,6 +103,7 @@ pub(crate) mod graph_facts;
 pub mod hir;
 pub mod id_hash;
 pub mod inferred_types;
+pub(crate) mod itanium_names;
 pub mod library_types;
 pub mod limits;
 pub mod listing;
@@ -97,6 +111,8 @@ pub mod literals;
 pub mod liveness;
 #[cfg(test)]
 mod load_reuse_tests;
+#[cfg(test)]
+mod loop_counter_names_tests;
 pub(crate) mod m68k_results;
 pub mod macho_cleanup;
 #[cfg(test)]
@@ -117,6 +133,9 @@ mod pe_stack_probe;
 #[cfg(test)]
 mod pe_stack_probe_tests;
 pub mod pipeline;
+#[cfg(test)]
+mod pointer_evidence_tests;
+pub(crate) mod printer_names;
 pub mod profile;
 pub mod protos;
 #[cfg(test)]
@@ -130,6 +149,8 @@ pub mod return_uses;
 pub mod rules;
 #[cfg(test)]
 mod same_callee_answers_tests;
+#[cfg(test)]
+mod scalar_float_tests;
 pub mod sccp;
 #[cfg(test)]
 mod shared_void_exit_tests;
@@ -1481,6 +1502,7 @@ fn render_instructions(
                     }
                 },
                 Effect::Aarch64PointerAuth { .. }
+                | Effect::Aarch64LoadTag { .. }
                 | Effect::Aarch64Trap { .. }
                 | Effect::Aarch64Divide { .. }
                 | Effect::Aarch64ConditionalCompare { .. }
@@ -3715,10 +3737,13 @@ mod tests {
     }
 
     /// The callee-types layer reads a function's own signature by
-    /// decompiling it again under the profile without that layer
-    /// (`callee_reads::body_signature`). A run that answers the read from
-    /// its own recovered function (`pipeline::SignatureFork`) gives the
-    /// read's answer and leaves its own output as it was.
+    /// decompiling it again under the profile of its callee reads
+    /// (`profile::callee_reader`, `callee_reads::body_signature`). A run
+    /// that answers the read from its own recovered function
+    /// (`pipeline::SignatureFork`) gives the read's answer and leaves its
+    /// own output as it was. That holds for a function the explicit-returns
+    /// layer is selected for as well: the reader's profile is without that
+    /// layer, and the fork is matched on it.
     #[test]
     fn a_run_answers_the_signature_read_of_its_own_function() {
         use crate::decompile::calls::NoCallees;
@@ -3726,11 +3751,47 @@ mod tests {
         let current = pipeline::Context::current();
         assert!(current.profile.has_callee_types());
         let mut answered = 0;
-        for format in ["elf", "pe"] {
-            for graph in corpus_graphs("x86_64", format, &corpus) {
+        let mut explicit = (0, 0);
+        // The functions of the explicit-returns fixtures: compiler output
+        // with more than one return instruction, which the one-block
+        // graphs of the instruction corpus do not have.
+        let fixture = |bytes: &'static [u8]| {
+            let image =
+                crate::image::Image::open_snapshot_bytes("returns.elf".as_ref(), bytes.into())
+                    .unwrap();
+            let symbols = image.function_symbols(1 << 16).unwrap().entries;
+            symbols
+                .into_values()
+                .filter(|symbol| symbol.name.is_some())
+                .map(|symbol| {
+                    crate::analysis::analyze_function_with_profile(
+                        &image,
+                        symbol.address,
+                        Limits {
+                            max_instructions: 4096,
+                            max_blocks: 512,
+                        },
+                        crate::analysis::AnalysisProfile::Current,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let fixtures = [
+            &include_bytes!("../tests/fixtures/explicit_returns/returns-gcc-O2.x64")[..],
+            &include_bytes!("../tests/fixtures/explicit_returns/returns-clang-O2.a64")[..],
+        ];
+        for format in ["elf", "pe", "fixtures"] {
+            let graphs: Vec<FunctionGraph> = match format {
+                "fixtures" => fixtures.into_iter().flat_map(fixture).collect(),
+                _ => corpus_graphs("x86_64", format, &corpus).collect(),
+            };
+            for graph in graphs {
                 let plain = pipeline::run_owned_with(graph.clone(), &current, &NoCallees);
                 let selected = profile::for_graph_with_callees(current.profile, &graph, &NoCallees);
-                let shadow = profile::without_callee_types(selected);
+                let shadow = profile::callee_reader(selected);
+                assert!(!shadow.has_callee_types() && !shadow.has_explicit_returns());
                 let read = pipeline::run_owned_with(
                     graph.clone(),
                     &pipeline::Context::for_profile(shadow),
@@ -3753,13 +3814,36 @@ mod tests {
                 // No answer where the run cannot give the read's (PE x64
                 // rows annotate resource calls after the text) or does not
                 // reach the typed text.
-                if let Some(answer) = fork.answer() {
+                let answer = fork.answer();
+                if let Some(answer) = &answer {
                     answered += 1;
-                    assert_eq!(answer, expected, "0x{:x} ({format})", graph.entry);
+                    assert_eq!(*answer, expected, "0x{:x} ({format})", graph.entry);
+                }
+                // A graph with two returns runs under the explicit-returns
+                // layer, which the reader's profile is without: its read is
+                // answered wherever the read of the same graph without the
+                // layer is.
+                if selected.has_explicit_returns() {
+                    assert!(explicit_returns::candidate(&graph));
+                    let before = profile::without_explicit_returns(selected);
+                    assert_eq!(profile::callee_reader(before).id, shadow.id);
+                    let mut fork = pipeline::SignatureFork::new(shadow, &NoCallees);
+                    pipeline::run_owned_with_signature(
+                        graph.clone(),
+                        &pipeline::Context::for_profile(before),
+                        &NoCallees,
+                        Some(&mut fork),
+                    );
+                    assert_eq!(answer, fork.answer(), "0x{:x} ({format})", graph.entry);
+                    explicit.0 += 1;
+                    explicit.1 += usize::from(answer.is_some());
                 }
             }
         }
         assert!(answered > 0);
+        // Some graph took the layer, and each of those was answered.
+        assert!(explicit.0 > 0);
+        assert_eq!(explicit.0, explicit.1);
     }
 
     #[test]

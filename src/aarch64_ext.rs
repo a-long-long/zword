@@ -13,10 +13,10 @@
 //! `-(imm16 * 4)`; `objdump` and the IR (`aarch64_coverage`) use the
 //! latter.
 //!
-//! The decode applies only to arm64e.x1 images
-//! (`crate::image::Image::is_arm64e_x1`). No build before this one analyzed
-//! such an image, so every graph made with it is new, and graphs of every
-//! other image keep the words as the vendored decoder reads them.
+//! `crate::image::Image::uses_arm64e_x1_decoder` selects this decoder for
+//! arm64e.x1 images and for an arm64e member explicitly opened under the
+//! x1 fileset policy. The member's observed subtype stays arm64e. Its
+//! original fileset view keeps the vendored decoder.
 //!
 //! Encodings follow the Arm A-profile A64 ISA (DDI 0602 2024-12 and later):
 //! data-processing (1 source) opcodes 000110 to 001000, data-processing (2

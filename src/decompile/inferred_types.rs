@@ -72,6 +72,8 @@ pub enum Decl {
     /// A parameter used as a field base or passed as a pointer across a
     /// call. The pointed-to type is unknown.
     VoidPointer,
+    /// A byte-string cursor or output parameter on SysV x86-64.
+    StringSlot,
     /// `int32_t`: a 32-bit value read as a signed number.
     Int32,
     /// `int64_t`: a 64-bit value read as a signed number (the cast-types
@@ -92,6 +94,7 @@ impl Decl {
             Decl::Bool => "bool".to_owned(),
             Decl::Pointer(bits) => format!("uint{bits}_t *"),
             Decl::VoidPointer => "void *".to_owned(),
+            Decl::StringSlot => "char **".to_owned(),
             Decl::Int32 => "int32_t".to_owned(),
             Decl::Int64 => "int64_t".to_owned(),
             // Spelled by `Inferred::spelling`, which knows the name.
@@ -107,6 +110,9 @@ impl Decl {
             Decl::Bool => "every value given is 0 or 1",
             Decl::Pointer(_) => "every access through it is of this width",
             Decl::VoidPointer => "a reloaded parameter addresses memory at a field offset",
+            Decl::StringSlot => {
+                "a prototype here or in a direct callee identifies a byte-string pointer written at offset zero. Qualifiers and any enclosing object are unknown"
+            }
             Decl::Int32 | Decl::Int64 => "its reads are signed comparisons and sign extensions",
             Decl::Struct(_) => "every access is a field at a constant offset",
             Decl::String => "every value given is a string and every read a pointer",
@@ -133,6 +139,8 @@ pub struct Inferred {
     pub vars: Vec<Option<Decl>>,
     /// The inferred declaration of each parameter, by its register.
     pub params: IdMap<VarId, Decl>,
+    /// Only these functions need to check for stores to a char **.
+    pub string_slots: bool,
     /// Arithmetic on a typed pointer, printed in its elements: the value,
     /// the pointer it steps from, and the step.
     pub steps: IdMap<ValueId, (ValueId, Step)>,
@@ -220,6 +228,9 @@ pub struct Inferred {
     /// Semantic bit 124: the parameters whose width is what the functions
     /// they are passed to read.
     pub call_widths: smallvec::SmallVec<[VarId; 2]>,
+    /// Semantic bit 95: the ARM32 parameters whose width is what every
+    /// direct caller extends them from.
+    pub caller_widths: smallvec::SmallVec<[VarId; 2]>,
 }
 
 impl Inferred {
@@ -360,7 +371,7 @@ pub fn infer(
     prototype_widths: Option<&super::library_types::Rendered<'_>>,
     byte_runs: bool,
     spill_widths: bool,
-    call_width: Option<&dyn Fn(VarId) -> Option<u16>>,
+    call_width: Option<&dyn Fn(VarId) -> Option<(u16, u16, bool)>>,
     arguments: Option<ArgumentInputs>,
 ) -> Inferred {
     let mut pass = Pass {
@@ -473,12 +484,18 @@ pub fn infer(
             && let Some(width) = pass.spill_width(calls, *var, values, sp)
         {
             inferred.params.insert(*var, Decl::Uint(width));
-        } else if bits == 64
-            && let Some(width) = call_width.and_then(|width| width(*var))
-            && pass.forwarded_width(values, width)
+        } else if let Some((width, callers)) = call_width
+            .and_then(|width| width(*var))
+            .and_then(|(register, width, callers)| (register == bits).then_some((width, callers)))
         {
-            inferred.params.insert(*var, Decl::Uint(width));
-            inferred.call_widths.push(*var);
+            // Bit 95: the callers' extension holds zeros above the width.
+            if callers && pass.extended_width(values, width) {
+                inferred.params.insert(*var, Decl::Uint(width));
+                inferred.caller_widths.push(*var);
+            } else if !callers && pass.forwarded_width(values, width) {
+                inferred.params.insert(*var, Decl::Uint(width));
+                inferred.call_widths.push(*var);
+            }
         }
         // The use-types layer: a parameter of 32 bits (or read only at its
         // low 32) or of 64 bits, read as a signed number by the rule of the

@@ -1642,9 +1642,24 @@ fn inspect_fat_macho(file: &mut File, page_offset: usize, limit: usize) -> Resul
     parse_fat_macho(file, page_offset, limit, false)
 }
 
+const MAX_FAT_SLICES: usize = 4096;
+pub(crate) const MAX_MACHO_FAT_TABLE_BYTES: usize = 8 + MAX_FAT_SLICES * 32;
+
 /// Select one slice only after checking that every declared range is disjoint.
 pub(crate) fn read_macho_slice(file: &mut File, index: usize) -> Result<FatSlice> {
-    parse_fat_macho(file, index, 1, true)?
+    file.rewind()?;
+    let length = file.metadata()?.len();
+    read_macho_slice_table(file, length, index)
+}
+
+/// A captured fat table need only contain the header and entries. Check
+/// every slice range against the length of the complete parent.
+pub(crate) fn read_macho_slice_table(
+    table: impl Read,
+    length: u64,
+    index: usize,
+) -> Result<FatSlice> {
+    parse_fat_macho_table(table, length, index, 1, true)?
         .context("file is not a fat Mach-O image")?
         .slices
         .into_iter()
@@ -1668,6 +1683,16 @@ fn parse_fat_macho(
 ) -> Result<Option<FatInfo>> {
     file.seek(SeekFrom::Start(0))?;
     let length = file.metadata()?.len();
+    parse_fat_macho_table(file, length, page_offset, limit, validate_layout)
+}
+
+fn parse_fat_macho_table(
+    mut file: impl Read,
+    length: u64,
+    page_offset: usize,
+    limit: usize,
+    validate_layout: bool,
+) -> Result<Option<FatInfo>> {
     let mut header = [0_u8; 8];
     file.read_exact(&mut header)?;
     let (little, wide) = match &header[..4] {
@@ -1678,7 +1703,7 @@ fn parse_fat_macho(
         _ => return Ok(None),
     };
     let count = read_u32(&header[4..8], little) as usize;
-    if count > 4096 {
+    if count > MAX_FAT_SLICES {
         bail!("Mach-O fat header has too many slices");
     }
     let stride = if wide { 32_u64 } else { 20_u64 };
@@ -4140,6 +4165,13 @@ mod tests {
             let slice = read_macho_slice(&mut file, 1)?;
             assert_eq!((slice.index, slice.offset, slice.size), (1, 160, 16));
             assert!(read_macho_slice(&mut file, 2).is_err());
+            let captured = read_macho_slice_table(&image[..72], 176, 1)?;
+            assert_eq!(
+                (captured.index, captured.offset, captured.size),
+                (1, 160, 16)
+            );
+            assert!(read_macho_slice_table(&image[..71], 176, 0).is_err());
+            assert!(read_macho_slice_table(&image[..72], 175, 0).is_err());
             drop(file);
 
             let bytes = macho_slice_view::read_bytes(&path, 1, 14, 64)?;
@@ -4173,6 +4205,10 @@ mod tests {
                     .err()
                     .context("strict selection accepted an invalid table")?;
                 assert!(error.to_string().contains(message), "{error}");
+                let captured = read_macho_slice_table(&malformed[..72], 176, 0)
+                    .err()
+                    .context("captured table accepted an invalid layout")?;
+                assert_eq!(captured.to_string(), error.to_string());
                 if message != "extends beyond" {
                     let inspected = inspect(&path, 1)?.fat.unwrap();
                     assert_eq!(inspected.total_slices, 2);

@@ -41,11 +41,25 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
     assert!(old.fallback.is_none() && new.fallback.is_none());
     // The later type layers change no text here: these frames have no
     // locals, and no function of the image hands on a pointer.
+    let prior = run(profile::before_string_slots());
     let current = run(profile::current());
     assert_eq!(
-        current.profile.id ^ new.profile.id,
+        prior.profile.id ^ new.profile.id,
         (1 << 115) | profile::X64_LOCAL_TYPE_OFFSETS | profile::CALL_POINTERS_PROFILE_OFFSET
     );
+    let slots = run(profile::before_ssa_provenance());
+    assert_eq!(slots.profile.id ^ prior.profile.id, 1 << 113);
+    let status = run(profile::before_individual_frame_declarations());
+    assert_eq!(status.profile.id ^ slots.profile.id, 1 << 105);
+    // An x86-64 graph takes no bit 99, with two return instructions or one.
+    assert!(!current.profile.has_explicit_returns());
+    assert_eq!(
+        current.profile.id ^ status.profile.id,
+        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+    );
+    assert_eq!(status.decompilation.text(), current.decompilation.text());
+    assert_eq!(slots.decompilation.text(), current.decompilation.text());
+    assert_eq!(prior.decompilation.text(), new.decompilation.text());
     assert_eq!(current.decompilation.text(), new.decompilation.text());
     (old.decompilation.text(), new)
 }

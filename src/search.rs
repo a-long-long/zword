@@ -17,6 +17,7 @@ mod insn;
 pub mod known;
 mod pattern;
 mod scan;
+mod stream_cache;
 
 use std::{
     cell::RefCell,
@@ -1000,6 +1001,16 @@ enum Chosen {
     },
 }
 
+/// Carry the original deadline through graph lookup, cursor seeks and
+/// cache publication. Linear search keeps its separate preparation budget.
+fn code_deadline(session: &Session<'_>, chosen: Option<&Chosen>) -> Option<Instant> {
+    if matches!(chosen, Some(Chosen::Graphs { .. })) {
+        session.budget.deadline()
+    } else {
+        deadline(session)
+    }
+}
+
 fn choose_source(
     session: &Session<'_>,
     source: CodeSource,
@@ -1254,7 +1265,7 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
         return Ok(index_preparing(session, "search_instructions", fraction));
     }
     let mut index_note = indexed.note();
-    let mut work = Work::new(deadline(session));
+    let mut work = Work::new(code_deadline(session, Some(&chosen)));
     let page = match &chosen {
         Chosen::Linear => {
             let plan = match &indexed {
@@ -1295,15 +1306,15 @@ pub fn search_instructions(session: &Session<'_>, search: &InsnSearch) -> Result
         Chosen::Graphs {
             sweep_id,
             candidates,
-            ..
+            pending,
         } => {
             let stream = GraphStream::new(
-                session.root,
-                session.binary_id,
+                session,
                 sweep_id,
                 *candidates,
+                *pending == 0,
                 arch,
-                0,
+                search.paging.index,
                 stats.clone(),
             );
             let mut source =
@@ -1714,18 +1725,18 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
                 Chosen::Graphs {
                     sweep_id,
                     candidates,
-                    ..
+                    pending,
                 },
                 _,
                 _,
             ) => parts.push(Box::new(ConstSource::new(
                 GraphStream::new(
-                    session.root,
-                    session.binary_id,
+                    session,
                     sweep_id,
                     *candidates,
+                    *pending == 0,
                     arch,
-                    0,
+                    search.paging.index,
                     stats.clone(),
                 ),
                 values.clone(),
@@ -1742,7 +1753,7 @@ pub fn search_constants(session: &Session<'_>, search: &ConstSearch) -> Result<V
             Some(index),
         )));
     }
-    let mut work = Work::new(deadline(session));
+    let mut work = Work::new(code_deadline(session, chosen.as_ref()));
     let page = {
         let mut source = Phases::new(parts);
         scan::page(&mut source, cursor, search.paging.limit, &mut work)?

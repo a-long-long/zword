@@ -10,6 +10,17 @@ const MALLOC: u64 = 0x1400;
 const STRLEN: u64 = 0x1500;
 const MEMSET: u64 = 0x1600;
 const ABORT: u64 = 0x1700;
+const STRDUP: u64 = 0x1800;
+const STRNLEN: u64 = 0x1900;
+const STRSPN: u64 = 0x1a00;
+const STRCSPN: u64 = 0x1b00;
+const WCTYPE: u64 = 0x1c00;
+const STRXFRM: u64 = 0x1d00;
+const STRTOUL: u64 = 0x1e00;
+const STAT: u64 = 0x1f00;
+const TCGETATTR: u64 = 0x2000;
+const TCSETATTR: u64 = 0x2100;
+const E: u64 = 0x1380;
 const DATA: u64 = 0x4000;
 const TABLE: u64 = 0x4080;
 
@@ -21,6 +32,16 @@ impl CalleeSource for Library {
             Callee::Address(STRLEN) => "strlen",
             Callee::Address(MEMSET) => "memset",
             Callee::Address(ABORT) => "abort",
+            Callee::Address(STRDUP) => "strdup",
+            Callee::Address(STRNLEN) => "strnlen",
+            Callee::Address(STRSPN) => "strspn",
+            Callee::Address(STRCSPN) => "strcspn",
+            Callee::Address(WCTYPE) => "wctype",
+            Callee::Address(STRXFRM) => "strxfrm",
+            Callee::Address(STRTOUL) => "strtoul",
+            Callee::Address(STAT) => "stat",
+            Callee::Address(TCGETATTR) => "tcgetattr",
+            Callee::Address(TCSETATTR) => "tcsetattr",
             _ => return None,
         };
         let found = protos::lookup(protos::Family::for_format("elf")?, None, name)?;
@@ -49,13 +70,29 @@ fn answers(code: Vec<(u64, Vec<u8>)>, windows: bool) -> Answers {
 }
 
 /// The answers for an image with the jump table `table` at `TABLE`.
-fn answers_with(mut code: Vec<(u64, Vec<u8>)>, windows: bool, table: &[u8]) -> Answers {
+fn answers_with(code: Vec<(u64, Vec<u8>)>, windows: bool, table: &[u8]) -> Answers {
+    with_index(code, windows, table).0
+}
+
+fn with_index(code: Vec<(u64, Vec<u8>)>, windows: bool, table: &[u8]) -> (Answers, CallerIndex) {
+    with_extents(code, windows, table, None)
+}
+
+fn with_extents(
+    mut code: Vec<(u64, Vec<u8>)>,
+    windows: bool,
+    table: &[u8],
+    short: Option<u64>,
+) -> (Answers, CallerIndex) {
     let functions = code
         .iter()
-        .map(|(a, b)| (*a, *a + b.len() as u64))
+        .map(|(a, b)| (*a, *a + b.len() as u64 + u64::from(short == Some(*a))))
         .collect::<Vec<_>>();
     let starts = functions.iter().map(|r| r.0).collect::<Vec<_>>();
-    for addr in [MALLOC, STRLEN, MEMSET, ABORT] {
+    for addr in [
+        MALLOC, STRLEN, MEMSET, ABORT, STRDUP, STRNLEN, STRSPN, STRCSPN, WCTYPE, STRXFRM, STRTOUL,
+        STAT, TCGETATTR, TCSETATTR,
+    ] {
         code.push((addr, vec![0xc3]));
     }
     let mut index = CallerIndex::scan(code, &[], None, A);
@@ -76,6 +113,7 @@ fn answers_with(mut code: Vec<(u64, Vec<u8>)>, windows: bool, table: &[u8]) -> A
         data: data_range(&segments),
         absolute: true,
         windows,
+        elf: !windows,
         factory: InstructionInfoFactory::new(),
         positions: widths::Positions::new(flow::registers(windows)),
         read: &|address, len| (address == TABLE).then(|| table.get(..len).map(<[u8]>::to_vec))?,
@@ -86,8 +124,14 @@ fn answers_with(mut code: Vec<(u64, Vec<u8>)>, windows: bool, table: &[u8]) -> A
         known: Default::default(),
         answers: Vec::new(),
         locals: Vec::new(),
+        structs: Vec::new(),
+        frame_tags: Vec::new(),
+        frame_overflow: false,
+        row_tags: [0; ARGS],
+        found: Default::default(),
+        types: pointees::Found::new(true),
     };
-    index.summarize(&mut scan, &starts)
+    (index.summarize(&mut scan, &starts), index)
 }
 
 const BYTE_LOAD: &[u8] = &[0x0f, 0xb6, 0x07, 0xc3];
@@ -898,7 +942,19 @@ fn exhaustion_never_exposes_a_provisional_answer() {
     unrelated.facts[0] = READ | BYTE | ACROSS;
     rows.push(unrelated);
     let targets = (0..=MAX_ROUNDS as u64).collect();
-    assert_eq!(&*solve(rows, calls, targets, &[]).0, &[(A, 0x101, 0)]);
+    assert_eq!(
+        &*solve(
+            rows,
+            calls,
+            targets,
+            &[],
+            &[],
+            Default::default(),
+            Default::default()
+        )
+        .0,
+        &[(A, 0x101, 0)]
+    );
 }
 
 #[test]
@@ -949,4 +1005,786 @@ fn every_site_start_is_found_in_a_word() {
             assert!(found.eq(all), "{body:x?}");
         }
     }
+}
+
+fn advance(entry: u64, prefix: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut arithmetic = extra.to_vec();
+    arithmetic.extend([0x48, 0x8d, 0x44, 0x03, 1]); // rax = rbx + rax + 1
+    advance_by(entry, prefix, &arithmetic)
+}
+
+fn advance_by(entry: u64, prefix: &[u8], arithmetic: &[u8]) -> Vec<u8> {
+    advance_after(entry, prefix, STRLEN, &[], arithmetic)
+}
+
+fn advance_after(
+    entry: u64,
+    prefix: &[u8],
+    target: u64,
+    args: &[u8],
+    arithmetic: &[u8],
+) -> Vec<u8> {
+    let mut code = prefix.to_vec();
+    code.extend([
+        0x53, 0x41, 0x54, // save rbx, r12
+        0x49, 0x89, 0xfc, // r12 = rdi
+        0x48, 0x8b, 0x1f, // rbx = *rdi
+        0x48, 0x89, 0xdf, // rdi = rbx
+    ]);
+    code.extend(args);
+    let mut code = rel(entry, code, target);
+    code.extend(arithmetic);
+    code.extend([
+        0x49, 0x89, 0x04, 0x24, // *r12 = rax
+        0x41, 0x5c, 0x5b, 0xc3,
+    ]);
+    code
+}
+
+fn slots(code: Vec<(u64, Vec<u8>)>, order: &[u64]) -> Vec<u8> {
+    let (answers, index) = with_index(code, false, &[]);
+    let index = std::sync::Arc::new(index);
+    let first = answers.0.clone();
+    let values = order
+        .iter()
+        .map(|&entry| answers.string_slots(entry, &Library, || Some(index.clone()), || true))
+        .collect();
+    assert_eq!(answers.0, first);
+    values
+}
+
+#[test]
+fn string_slots_require_a_byte_length_prototype_for_all_count_advances() {
+    for arithmetic in [
+        &[0x48, 0x8d, 0x44, 3, 1][..],            // lea rax,[rbx+rax+1]
+        &[0x48, 0x01, 0xd8],                      // add rax,rbx
+        &[0x48, 0x83, 0xc0, 1, 0x48, 0x8d, 4, 3], // add rax,1 then lea rax,[rbx+rax]
+    ] {
+        let check = |target, args: &[u8]| {
+            let body = advance_after(A, &[], target, args, arithmetic);
+            slots(vec![(A, body)], &[A])
+        };
+        for target in [STRLEN, STRNLEN, STRSPN, STRCSPN] {
+            assert_eq!(check(target, &[]), [1], "{target:x} {arithmetic:x?}");
+        }
+        assert_eq!(check(WCTYPE, &[]), [0]); // classification descriptor
+        assert_eq!(check(STRTOUL, &[0x31, 0xf6, 0x31, 0xd2]), [0]); // parsed number
+        // strxfrm(NULL, cursor, 0) returns a size for a different string.
+        let transform = [0x48, 0x89, 0xde, 0x31, 0xff, 0x31, 0xd2];
+        assert_eq!(check(STRXFRM, &transform), [0]);
+    }
+}
+
+#[test]
+fn string_slots_accept_commuted_full_word_adds_only_with_a_count_and_cursor() {
+    let check = |ops: &[u8]| slots(vec![(A, advance_by(A, &[], ops))], &[A]);
+    assert_eq!(check(&[0x48, 0x01, 0xd8]), [1]); // add rax,rbx
+    assert_eq!(check(&[0x48, 0xff, 0xc3, 0x48, 0x03, 0xc3]), [1]); // ++rbx first
+    for ops in [
+        &[0x01, 0xd8][..],                     // add eax,ebx
+        &[0xb4, 1, 0x48, 0x01, 0xd8],          // modified high byte of count
+        &[0x48, 0x89, 0xf0, 0x48, 0x01, 0xd8], // unrelated scalar
+        &[0x48, 0x01, 0xf8],                   // stale rdi
+        &[0x4c, 0x01, 0xe0],                   // slot itself
+        &[0x49, 0x03, 0x04, 0x24],             // memory operand
+        &[0x48, 0x29, 0xd8],                   // subtract
+        &[0xf0, 0x48, 0x01, 0xd8],             // invalid LOCK on a register
+    ] {
+        assert_eq!(check(ops), [0], "{ops:x?}");
+    }
+}
+
+#[test]
+fn string_slots_allow_one_bounded_count_bias_only_at_the_next_cursor_lea() {
+    let add = &[0x48, 0x83, 0xc0, 1][..]; // add rax,1
+    let lea = &[0x48, 0x8d, 0x04, 0x03][..]; // lea rax,[rbx+rax]
+    let check = |ops: &[&[u8]]| slots(vec![(A, advance_by(A, &[], &ops.concat()))], &[A]);
+    assert_eq!(check(&[add, lea]), [1]);
+    let reversed = &[0x48, 0x8d, 0x0c, 0x18, 0x48, 0x89, 0xc8]; // rcx = rax+rbx
+    assert_eq!(check(&[add, reversed]), [1]);
+    for n in [i32::MIN, -1, 0, 1, 4096, 4097, i32::MAX] {
+        let result = check(&[&[0x48, 0x05], &n.to_le_bytes(), lea]);
+        assert_eq!(result, [u8::from(matches!(n, 1 | 4096))], "{n}");
+    }
+    for before in [
+        &[0x48, 0x83, 0xc0, 0xff][..], // negative imm8
+        &[0x83, 0xc0, 1],              // add eax,1
+        &[0x66, 0x83, 0xc0, 1],        // add ax,1
+        &[0x48, 0xff, 0xc0],           // inc rax
+    ] {
+        assert_eq!(check(&[before, lea]), [0], "{before:x?}");
+    }
+    for between in [
+        add,                                   // chained bias
+        &[0x90],                               // intervening instruction
+        &[0x74, 0],                            // branch to the next instruction
+        &[0x50, 0x58],                         // spill and reload
+        &[0x48, 0x89, 0xc1, 0x48, 0x89, 0xc8], // copy and restore
+    ] {
+        assert_eq!(check(&[add, between, lea]), [0], "{between:x?}");
+    }
+    for after in [
+        &[0x48, 0x01, 0xd8][..],                  // register add
+        &[0x48, 0x8d, 0x04, 0x43],                // scale 2
+        &[0x48, 0x8d, 0x44, 3, 1],                // extra displacement
+        &[0x48, 0x8d, 0x44, 3, 0xff],             // negative displacement
+        &[0x67, 0x48, 0x8d, 4, 3],                // 32-bit address
+        &[0x64, 0x48, 0x8d, 4, 3],                // segment prefix
+        &[0x48, 0x8d, 4, 6],                      // unrelated base
+        &[0x48, 0x8d, 0x0c, 3, 0x48, 0x8d, 4, 3], // reuse
+    ] {
+        assert_eq!(check(&[add, after]), [0], "{after:x?}");
+    }
+    for prior in [
+        &[0x48, 0xff, 0xc3][..], // already advanced cursor
+        &[0xb0, 0],              // partial count overwrite
+        &[0x48, 0x89, 0xf0],     // unknown in place of count
+    ] {
+        assert_eq!(check(&[prior, add, lea]), [0], "{prior:x?}");
+    }
+    // Both paths reach the same LEA. A bad count on just one path vetoes it.
+    assert_eq!(check(&[&[0x74, 4], add, lea]), [1]);
+    assert_eq!(check(&[&[0x74, 2, 0xb0, 0], add, lea]), [0]);
+}
+
+#[test]
+fn string_slots_never_pair_cursor_use_with_a_biased_store_on_a_disjoint_path() {
+    let check = |argument| {
+        let first = vec![
+            0x53, 0x41, 0x54, // save rbx, r12
+            0x49, 0x89, 0xfc, 0x48, 0x8b, 0x1f, // r12 = rdi, rbx = *rdi
+            0x74, 10, // branch to the path with the store
+            0x48, 0x89, 0xdf, // rdi = rbx
+        ];
+        let mut body = rel(A, first, STRLEN);
+        body.extend([0xeb, 20, 0x48, 0x89, argument]); // skip store path, or set rdi
+        let mut body = rel(A, body, STRLEN);
+        body.extend([
+            0x48, 0x83, 0xc0, 1, 0x48, 0x8d, 4, 3, // rax = rbx + (rax + 1)
+            0x49, 0x89, 4, 0x24, // *r12 = rax
+            0x41, 0x5c, 0x5b, 0xc3,
+        ]);
+        slots(vec![(A, body)], &[A])
+    };
+    assert_eq!(check(0xdf), [1]); // strlen(cursor)
+    assert_eq!(check(0xf7), [0]); // strlen(rsi)
+}
+
+#[test]
+fn string_slots_follow_only_one_unchanged_direct_hop_in_either_order() {
+    let mut tail = rel(C, vec![], B);
+    tail[0] = 0xe9;
+    let code = vec![
+        (A, call(A, &[], B)),
+        (B, advance(B, &[], &[])),
+        (C, tail),
+        (D, call(D, &[], A)),
+    ];
+    assert_eq!(slots(code.clone(), &[A, B, C, D]), [1, 1, 1, 0]);
+    assert_eq!(slots(code, &[D, C, B, A]), [0, 1, 1, 1]);
+    for changed in [
+        &[0x48, 0xff, 0xc7][..], // advance outer
+        &[0x48, 0x8b, 0x47, 8],  // another field
+        &[0x48, 0x89, 0x3e],     // escape to unknown memory
+        &[0x48, 0x89, 0xfe],     // ambiguous second argument
+    ] {
+        let code = vec![(A, call(A, changed, B)), (B, advance(B, &[], &[]))];
+        assert_eq!(slots(code, &[A]), [0], "{changed:x?}");
+    }
+    let conflict = vec![
+        (A, call(A, &[0xbf, 7, 0, 0, 0], B)),
+        (B, advance(B, &[], &[])),
+    ];
+    assert_eq!(slots(conflict, &[B]), [0]);
+}
+
+#[test]
+fn string_slots_require_private_spills_and_a_typed_writeback_on_a_complete_path() {
+    let mut clear = vec![
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x75, 0xf8, // spill rsi
+        0x48, 0xc7, 0x06, 0, 0, 0, 0, // *rsi = 0
+    ];
+    let output = |prefix: &[u8], target| {
+        let mut body = rel(A, prefix.to_vec(), target);
+        body.extend([0x48, 0x8b, 0x75, 0xf8, 0x48, 0x89, 6, 0xc9, 0xc3]);
+        slots(vec![(A, body)], &[A])
+    };
+    assert_eq!(output(&clear, STRDUP), [2]);
+    assert_eq!(output(&clear, MALLOC), [0]);
+    assert_eq!(output(&clear, STRLEN), [0]);
+    assert_eq!(output(&clear[..12], STRDUP), [0]);
+    clear.extend([0xc6, 0x45, 0xfc, 0]); // partial overwrite of spill
+    assert_eq!(output(&clear, STRDUP), [0]);
+    let good = advance(A, &[], &[]);
+    let mut no_write = good[..16].to_vec();
+    no_write.extend([0x41, 0x5c, 0x5b, 0xc3]);
+    assert_eq!(slots(vec![(A, no_write)], &[A]), [0]);
+    let mut guarded = advance(A, &[0x48, 0x85, 0xff, 0x74, good.len() as u8], &[]);
+    guarded.push(0xc3);
+    assert_eq!(slots(vec![(A, guarded)], &[A]), [1]);
+    for extra in [
+        &[0x49, 0x8b, 0x54, 0x24, 8][..],   // another word
+        &[0x41, 0x8b, 0x14, 0x24],          // mixed width
+        &[0x49, 0x8b, 0x14, 0x34],          // indexed
+        &[0x49, 0x89, 0x14, 0x24],          // unknown store
+        &[0x74, 4, 0x49, 0x89, 0x14, 0x24], // one bad path
+        &[0xff, 0xd2],                      // indirect call
+        &[0x74, 0xfe],                      // loop exhausts the proof budget
+        &[0x48, 0x8b, 0x0b],                // word read through cursor
+        &[0x48, 0x01, 0xd3],                // arbitrary offset
+        &[0x4c, 0x89, 0x26],                // escape
+    ] {
+        let code = advance(A, &[], extra);
+        assert_eq!(slots(vec![(A, code)], &[A]), [0], "{extra:x?}");
+    }
+}
+
+#[test]
+fn string_slots_retry_a_missing_index_and_incomplete_or_failed_capture() {
+    use std::sync::Arc;
+    let bodies = vec![(A, advance(A, &[], &[])), (B, advance(B, &[], &[]))];
+    let (bounded, short) = with_extents(bodies.clone(), false, &[], Some(B));
+    assert_eq!(
+        bounded.string_slots(A, &Library, || Some(Arc::new(short)), || true),
+        1
+    );
+    assert_eq!(
+        bounded.string_slots(B, &Library, || panic!("unbacked"), || true),
+        0
+    );
+    assert_eq!(
+        bounded.string_slots(A, &Library, || panic!("warm"), || true),
+        1
+    );
+    let (answers, index) = with_index(bodies.clone(), false, &[]);
+    assert_eq!(bounded.0, answers.0);
+    let (_, mut short) = with_index(bodies, false, &[]);
+    let Code::Held(bytes) = &mut short.code else {
+        panic!("held bytes")
+    };
+    bytes
+        .iter_mut()
+        .find(|(addr, _)| *addr == B)
+        .unwrap()
+        .1
+        .truncate(1);
+    assert_eq!(answers.string_slots(A, &Library, || None, || true), 0);
+    assert_eq!(
+        answers.string_slots(A, &Library, || Some(Arc::new(short)), || true),
+        0
+    );
+    let index = Arc::new(index);
+    let healthy = std::cell::Cell::new(true);
+    assert_eq!(
+        answers.string_slots(
+            A,
+            &Library,
+            || Some(index.clone()),
+            || healthy.replace(false)
+        ),
+        0
+    );
+    assert_eq!(
+        answers.string_slots(B, &Library, || Some(index), || true),
+        1
+    );
+    assert_eq!(
+        answers.string_slots(A, &Library, || panic!("warm"), || false),
+        0
+    );
+    assert_eq!(
+        answers.string_slots(A, &Library, || panic!("warm"), || true),
+        1
+    );
+}
+
+#[test]
+fn string_slots_reject_overlapping_instructions_and_result_or_volatile_escapes() {
+    // An edge lands on the second byte of a two-byte nop.
+    let overlap = advance(A, &[0x74, 1, 0x66, 0x90], &[]);
+    assert_eq!(slots(vec![(A, overlap)], &[A]), [0]);
+    let mut probe = rel(A, vec![], B);
+    probe.extend([0x48, 0x8b, 0, 0xc3]); // word read through the returned cursor
+    assert_eq!(
+        slots(vec![(A, probe), (B, advance(B, &[], &[]))], &[A, B]),
+        [0, 1]
+    );
+    let escaped = advance(A, &[], &[0x4c, 0x89, 0xe2]); // rdx = r12 before ret
+    assert_eq!(slots(vec![(A, escaped)], &[A]), [0]);
+    for (copy, store) in [(0xfa, 0x02), (0xfb, 0x03)] {
+        // Save the slot in R10 or R11 and write through the old alias
+        // after another function had the register.
+        let mut caller = rel(A, vec![0x49, 0x89, copy], B);
+        caller.extend([0x49, 0xc7, store, 0, 0, 0, 0, 0xc3]);
+        assert_eq!(
+            slots(vec![(A, caller), (B, advance(B, &[], &[]))], &[A]),
+            [0]
+        );
+    }
+}
+
+#[test]
+fn string_slots_keep_direct_proofs_on_wrapper_saturation_and_bound_summary_storage() {
+    // Prior layout: entry, seven masks of six bytes each, the read
+    // summary, two counts and two flags. The new byte uses tail padding.
+    use std::mem::{align_of, size_of};
+    let prior = 8 + 7 * ARGS + size_of::<widths::Reads>() + 8 + 2;
+    assert_eq!(
+        size_of::<Summary>(),
+        prior.next_multiple_of(align_of::<Summary>())
+    );
+    let mut bodies = vec![(A, advance(A, &[], &[])), (B, advance(B, &[], &[]))];
+    for n in 0..=string_slots::LIMIT {
+        let entry = 0x100 + 8 * n as u64;
+        bodies.push((entry, call(entry, &[], A)));
+    }
+    bodies.sort_unstable_by_key(|b| b.0);
+    assert_eq!(slots(bodies, &[A, B, 0x100]), [1, 1, 0]);
+    let mut guarded = rel(A, vec![0x74, 6], B);
+    guarded.push(0xc3);
+    guarded = rel(A, guarded, B);
+    guarded.push(0xc3);
+    assert_eq!(
+        slots(vec![(A, guarded), (B, advance(B, &[], &[]))], &[A, B]),
+        [1, 1]
+    );
+}
+
+#[test]
+fn string_slots_never_publish_a_partial_table_after_a_paged_read_fails() {
+    use crate::image::input::{ImageInput, PagedSnapshot};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let body = advance(A, &[], &[]);
+    let (answers, mut index) = with_index(vec![(A, body.clone())], false, &[]);
+    let scratch = crate::strings::fixtures::Scratch::new("string-slot-capture");
+    let path = scratch.0.join("code.bin");
+    std::fs::write(&path, &body).unwrap();
+    let pages = PagedSnapshot::capture(
+        std::fs::File::open(&path).unwrap(),
+        body.len() as u64,
+        &format!("{:x}", Sha256::digest(&body)),
+        2,
+    )
+    .unwrap();
+    let reader = ImageInput::from_paged(pages.clone())
+        .capture_reader()
+        .unwrap();
+    index.code = Code::Paged(super::super::PagedCode {
+        segments: vec![(A, body.len() as u64, 0)],
+        reader,
+        pages: Default::default(),
+    });
+    pages.forget_resident_pages();
+    pages.inject_read_failures(usize::MAX);
+    assert_eq!(
+        answers.string_slots(
+            A,
+            &Library,
+            || Some(Arc::new(index)),
+            || pages.failure().is_none()
+        ),
+        0
+    );
+    assert!(pages.failure().is_some());
+    let (_, fresh) = with_index(vec![(A, body)], false, &[]);
+    assert_eq!(
+        answers.string_slots(A, &Library, || Some(Arc::new(fresh)), || true),
+        1
+    );
+}
+
+/// The prototype row of the import at `address` in the test library and
+/// the parameter index that names a structure.
+fn structure(address: u64, param: u8) -> Option<(u32, u8)> {
+    Some((Library.prototype(&Callee::Address(address))?.row, param))
+}
+
+const RESERVE: &[u8] = &[0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00]; // sub rsp,0x98
+const RELEASE: &[u8] = &[0x48, 0x81, 0xc4, 0x98, 0x00, 0x00, 0x00, 0xc3]; // add rsp,0x98; ret
+const RSI_OBJECT: &[u8] = &[0x48, 0x8d, 0x74, 0x24, 0x10]; // lea rsi,[rsp+0x10]
+const RDI_OBJECT: &[u8] = &[0x48, 0x8d, 0x7c, 0x24, 0x10]; // lea rdi,[rsp+0x10]
+const FIELD_LOAD: &[u8] = &[0x8b, 0x47, 0x18, 0xc3]; // mov eax,[rdi+0x18]; ret
+
+/// A body that hands the frame object at `[rsp+0x10]` first to `typed` in
+/// RSI and then to `local` in RDI.
+fn object_caller(at: u64, typed: u64, local: u64) -> Vec<u8> {
+    let mut code = RESERVE.to_vec();
+    code.extend(RSI_OBJECT);
+    let mut code = rel(at, code, typed);
+    code.extend(RDI_OBJECT);
+    let mut code = rel(at, code, local);
+    code.extend(RELEASE);
+    code
+}
+
+#[test]
+fn structs_follow_typed_frame_objects_to_a_local_callee() {
+    let types = answers(
+        vec![
+            (A, object_caller(A, STAT, C)),
+            (B, object_caller(B, STAT, C)),
+            (C, FIELD_LOAD.to_vec()),
+        ],
+        false,
+    );
+    let stat = structure(STAT, 1);
+    assert!(stat.is_some());
+    assert_eq!(types.structs(C).0, [stat, None, None, None, None, None]);
+    assert!(types.structs(A).is_empty());
+    assert!(types.structs(B).is_empty());
+}
+
+#[test]
+fn structs_need_every_caller_to_agree() {
+    // Another structure.
+    let types = answers(
+        vec![
+            (A, object_caller(A, STAT, C)),
+            (B, object_caller(B, TCGETATTR, C)),
+            (C, FIELD_LOAD.to_vec()),
+        ],
+        false,
+    );
+    assert!(types.structs(C).is_empty());
+    // A caller that passes a number.
+    let number = call(B, &[0xbf, 0x05, 0x00, 0x00, 0x00], C); // mov edi,5
+    let types = answers(
+        vec![
+            (A, object_caller(A, STAT, C)),
+            (B, number),
+            (C, FIELD_LOAD.to_vec()),
+        ],
+        false,
+    );
+    assert!(types.structs(C).is_empty());
+    // A frame object no prototype names.
+    let mut plain = RESERVE.to_vec();
+    plain.extend(RDI_OBJECT);
+    let mut plain = rel(B, plain, C);
+    plain.extend(RELEASE);
+    let types = answers(
+        vec![
+            (A, object_caller(A, STAT, C)),
+            (B, plain),
+            (C, FIELD_LOAD.to_vec()),
+        ],
+        false,
+    );
+    assert!(types.structs(C).is_empty());
+    // Zero agrees with every caller.
+    let null = call(B, &[0x31, 0xff], C); // xor edi,edi
+    let types = answers(
+        vec![
+            (A, object_caller(A, STAT, C)),
+            (B, null),
+            (C, FIELD_LOAD.to_vec()),
+        ],
+        false,
+    );
+    assert_eq!(types.structs(C).0[0], structure(STAT, 1));
+}
+
+#[test]
+fn structs_pass_up_from_uses_and_down_through_forwarded_parameters() {
+    // D hands its RDX to tcsetattr and E hands its own RDX to D: both use
+    // it as a `struct termios`. A hands a `tcgetattr` object to B, which
+    // forwards it to C unchanged.
+    let forward_rsi = call(E, &[], D);
+    let forward_rdi = call(B, &[], C);
+    let types = answers(
+        vec![
+            (A, object_caller(A, TCGETATTR, B)),
+            (B, forward_rdi),
+            (C, FIELD_LOAD.to_vec()),
+            (D, call(D, &[], TCSETATTR)),
+            (E, forward_rsi),
+        ],
+        false,
+    );
+    let termios = structure(TCGETATTR, 1);
+    assert!(termios.is_some());
+    assert_eq!(types.structs(B).0[0], termios);
+    assert_eq!(types.structs(C).0[0], termios);
+    // The first prototype that names a structure names it for the image.
+    assert_eq!(types.structs(D).0, [None, None, termios, None, None, None]);
+    assert_eq!(types.structs(E).0, [None, None, termios, None, None, None]);
+}
+
+#[test]
+fn structs_keep_a_frame_object_two_prototypes_disagree_on_untyped() {
+    let mut code = RESERVE.to_vec();
+    code.extend(RSI_OBJECT);
+    let mut code = rel(A, code, STAT);
+    code.extend(RSI_OBJECT);
+    let mut code = rel(A, code, TCGETATTR);
+    code.extend(RDI_OBJECT);
+    let mut code = rel(A, code, C);
+    code.extend(RELEASE);
+    let types = answers(vec![(A, code), (C, FIELD_LOAD.to_vec())], false);
+    assert!(types.structs(C).is_empty());
+}
+
+/// Bit 96: the prototype row of the import at `address` in the test
+/// library and the index of its parameter whose type an answer names.
+fn pointer(address: u64, param: u8) -> Option<(u32, u8)> {
+    structure(address, param)
+}
+
+const KEEP_RDI: &[u8] = &[0x48, 0x89, 0xfb]; // mov rbx,rdi
+const RESTORE_RDI: &[u8] = &[0x48, 0x89, 0xdf]; // mov rdi,rbx
+
+/// A body that hands its RDI unchanged to `first` and then to `second`.
+fn both(at: u64, first: u64, second: u64) -> Vec<u8> {
+    let code = rel(at, KEEP_RDI.to_vec(), first);
+    let mut code = code;
+    code.extend(RESTORE_RDI);
+    call(at, &code, second)
+}
+
+#[test]
+fn forwarded_pointers_follow_a_chain_of_local_calls() {
+    // A hands its RDI to B, B to C, and C to strlen.
+    let types = answers(
+        vec![
+            (A, call(A, &[], B)),
+            (B, call(B, &[], C)),
+            (C, call(C, &[], STRLEN)),
+        ],
+        false,
+    );
+    let string = pointer(STRLEN, 0);
+    assert!(string.is_some());
+    for entry in [A, B, C] {
+        assert_eq!(
+            types.forwarded(entry).0,
+            [string, None, None, None, None, None]
+        );
+    }
+    // The pointer masks say the same, and nothing else here.
+    assert!(types.structs(A).is_empty());
+    // A number at the end of the chain is no pointer.
+    let types = answers(
+        vec![
+            (A, call(A, &[], B)),
+            (B, call(B, &[], C)),
+            (C, call(C, &[], TCSETATTR)),
+        ],
+        false,
+    );
+    for entry in [A, B, C] {
+        assert!(types.forwarded(entry).is_empty());
+    }
+}
+
+#[test]
+fn forwarded_pointers_settle_around_a_cycle() {
+    // A and B call each other; B also hands the value to strlen.
+    let types = answers(vec![(A, call(A, &[], B)), (B, both(B, A, STRLEN))], false);
+    let string = pointer(STRLEN, 0);
+    assert_eq!(types.forwarded(A).0[0], string);
+    assert_eq!(types.forwarded(B).0[0], string);
+    // A cycle with no prototype says nothing.
+    let types = answers(vec![(A, call(A, &[], B)), (B, call(B, &[], A))], false);
+    assert!(types.forwarded(A).is_empty());
+    assert!(types.forwarded(B).is_empty());
+    // A conflict anywhere on the cycle reaches all of it.
+    let types = answers(
+        vec![(A, both(A, B, TCSETATTR)), (B, both(B, A, STRLEN))],
+        false,
+    );
+    assert!(types.forwarded(A).is_empty());
+    assert!(types.forwarded(B).is_empty());
+}
+
+#[test]
+fn forwarded_pointers_abstain_on_two_types_but_not_on_void() {
+    // B takes a string, D a number, E both a path and a `struct stat *`.
+    let mut stat = vec![0x48, 0x89, 0xfe]; // mov rsi,rdi
+    stat = call(E, &stat, STAT);
+    let code = vec![
+        (A, both(A, B, D)),
+        (B, call(B, &[], STRLEN)),
+        (C, both(C, B, MEMSET)),
+        (D, call(D, &[], TCSETATTR)),
+        (E, stat),
+    ];
+    let types = answers(code, false);
+    let string = pointer(STRLEN, 0);
+    assert!(types.forwarded(A).is_empty());
+    // B takes a string, but A, a caller, also hands the value to a number.
+    assert!(types.forwarded(B).is_empty());
+    // `void *` gives way to the string.
+    assert_eq!(types.forwarded(C).0[0], string);
+    assert!(types.forwarded(D).is_empty());
+    assert!(types.forwarded(E).is_empty());
+    // A `void *` alone is left to the pointer masks where they answer
+    // (bit 123), and answered where arithmetic in another callee keeps
+    // them from it.
+    let types = answers(vec![(A, call(A, &[], MEMSET))], false);
+    assert_eq!(types.pointers(A) & 1, 1);
+    assert!(types.forwarded(A).is_empty());
+    let multiply = call(B, &[0x48, 0x0f, 0xaf, 0xc7], MEMSET); // imul rax,rdi
+    let types = answers(vec![(A, both(A, MEMSET, B)), (B, multiply)], false);
+    assert_eq!(types.pointers(A), 0);
+    assert_eq!(types.forwarded(A).0[0], pointer(MEMSET, 0));
+    // A structure is bit 108's to answer.
+    let types = answers(vec![(A, call(A, &[], TCGETATTR))], false);
+    assert!(types.forwarded(A).is_empty());
+    assert!(!types.structs(A).is_empty());
+}
+
+#[test]
+fn forwarded_pointers_pass_down_only_from_every_known_caller() {
+    // A uses its RDI as a string and hands it to C, which reads a byte
+    // through it: A is C's only caller.
+    let reader = BYTE_LOAD.to_vec();
+    let types = answers(vec![(A, both(A, STRLEN, C)), (C, reader.clone())], false);
+    let string = pointer(STRLEN, 0);
+    assert_eq!(types.forwarded(C).0[0], string);
+    // A second caller that passes something unknown withholds agreement.
+    let unknown = call(B, &[0x48, 0x8b, 0x3f], C); // mov rdi,[rdi]
+    let types = answers(
+        vec![(A, both(A, STRLEN, C)), (B, unknown), (C, reader.clone())],
+        false,
+    );
+    assert!(types.forwarded(C).is_empty());
+    // So does a function whose address is taken: its callers are unknown.
+    let mut lea = vec![0x48, 0x8d, 0x05]; // lea rax,[rip+C]
+    lea.extend(((C as i64 - (D as i64 + 7)) as i32).to_le_bytes());
+    lea.push(0xc3);
+    let types = answers(vec![(A, both(A, STRLEN, C)), (C, reader), (D, lea)], false);
+    assert!(types.forwarded(C).is_empty());
+    assert_eq!(types.forwarded(A).0[0], string);
+}
+
+#[test]
+fn forwarded_pointers_never_type_a_number() {
+    // B multiplies its RDI before it hands it to strlen: B is answered
+    // for nothing, and tells A, which forwards to it, nothing.
+    let mut multiply = vec![0x48, 0x0f, 0xaf, 0xc7]; // imul rax,rdi
+    multiply = call(B, &multiply, STRLEN);
+    let types = answers(vec![(A, call(A, &[], B)), (B, multiply)], false);
+    assert!(types.forwarded(A).is_empty());
+    assert!(types.forwarded(B).is_empty());
+    // C takes a string, but D hands it the number 5.
+    let five = call(D, &[0xbf, 0x05, 0x00, 0x00, 0x00], C); // mov edi,5
+    let types = answers(vec![(C, call(C, &[], STRLEN)), (D, five)], false);
+    assert!(types.forwarded(C).is_empty());
+    // A number handed on: A hands B the number 5, and B hands it to C.
+    let number = call(A, &[0xbf, 0x05, 0x00, 0x00, 0x00], B); // mov edi,5
+    let types = answers(
+        vec![(A, number), (B, call(B, &[], C)), (C, call(C, &[], STRLEN))],
+        false,
+    );
+    assert!(types.forwarded(B).is_empty());
+    assert!(types.forwarded(C).is_empty());
+}
+
+#[test]
+fn the_forwarded_pointer_mask_takes_no_room_in_a_summary() {
+    // One summary a function: bit 96 keeps its tables in the scratch of the
+    // pointer solver's rounds and its mask in what was padding.
+    assert_eq!(std::mem::size_of::<Summary>(), 80);
+}
+
+#[test]
+fn forwarded_pointers_name_a_type_by_its_plain_spelling() {
+    // `strcpy`'s `char *` destination and `strlen`'s `const char *` are
+    // one type: no conflict, whichever comes first.
+    const STRCPY: u64 = 0x2200;
+    struct Copy;
+    impl CalleeSource for Copy {
+        fn prototype(&self, target: &Callee<'_>) -> Option<Prototype> {
+            let name = match target {
+                Callee::Address(STRCPY) => "strcpy",
+                Callee::Address(STRLEN) => "strlen",
+                _ => return None,
+            };
+            let found = protos::lookup(protos::Family::for_format("elf")?, None, name)?;
+            callees::convert(found.prototype, "elf", "x86_64")
+        }
+    }
+    for (first, second) in [(STRCPY, STRLEN), (STRLEN, STRCPY)] {
+        let code = vec![(A, both(A, first, second)), (STRCPY, vec![0xc3])];
+        let functions = code
+            .iter()
+            .map(|(a, b)| (*a, *a + b.len() as u64))
+            .collect::<Vec<_>>();
+        let starts = functions.iter().map(|r| r.0).collect::<Vec<_>>();
+        let mut all = code;
+        all.push((STRLEN, vec![0xc3]));
+        let mut index = CallerIndex::scan(all, &[], None, A);
+        index.set_functions(functions);
+        let mut scan = Scan {
+            callees: &Copy,
+            segments: &[],
+            data: (0, 0),
+            absolute: true,
+            windows: false,
+            elf: true,
+            factory: InstructionInfoFactory::new(),
+            positions: widths::Positions::new(flow::registers(false)),
+            read: &|_, _| None,
+            walk: flow::Walk::default(),
+            calls: Vec::new(),
+            walk_calls: 0,
+            last_site: 0,
+            known: Default::default(),
+            answers: Vec::new(),
+            locals: Vec::new(),
+            structs: Vec::new(),
+            frame_tags: Vec::new(),
+            frame_overflow: false,
+            row_tags: [0; ARGS],
+            found: Default::default(),
+            types: pointees::Found::new(true),
+        };
+        let types = index.summarize(&mut scan, &starts);
+        let answer = types.forwarded(A).0[0];
+        let first_row = Copy.prototype(&Callee::Address(first)).map(|p| (p.row, 0));
+        assert_eq!(answer, first_row, "{first:x}");
+    }
+}
+
+#[test]
+fn forwarded_pointers_take_a_veto_from_any_caller() {
+    // C hands its RDI to strlen. D multiplies the value it hands C, E also
+    // hands it to a number parameter: each vetoes C, as a number would.
+    let multiply = call(D, &[0x48, 0x0f, 0xaf, 0xc7], C); // imul rax,rdi
+    let types = answers(vec![(C, call(C, &[], STRLEN)), (D, multiply)], false);
+    assert!(types.forwarded(C).is_empty());
+    let types = answers(
+        vec![(C, call(C, &[], STRLEN)), (E, both(E, TCSETATTR, C))],
+        false,
+    );
+    assert!(types.forwarded(C).is_empty());
+    // Without them C keeps its answer.
+    let types = answers(vec![(C, call(C, &[], STRLEN)), (E, call(E, &[], C))], false);
+    assert_eq!(types.forwarded(C).0[0], pointer(STRLEN, 0));
+    // Callers agree only on a position the function reads: C reads a byte
+    // through RSI and never reads RDI.
+    let reader = vec![0x0f, 0xb6, 0x06, 0xc3]; // movzx eax,byte [rsi]; ret
+    let types = answers(vec![(A, both(A, STRLEN, C)), (C, reader)], false);
+    assert!(types.forwarded(C).0[0].is_none());
+}
+
+#[test]
+fn released_profiles_keep_no_forwarded_pointer_state() {
+    // Without bit 96 the scan names no type and solves nothing.
+    let mut found = pointees::Found::new(false);
+    let ty = protos::lookup(protos::Family::for_format("elf").unwrap(), None, "strlen")
+        .unwrap()
+        .prototype
+        .params()
+        .next()
+        .unwrap()
+        .ty;
+    assert_eq!(
+        found.id(ty, crate::decompile::abi::DataModel::Lp64, 1, 0),
+        0
+    );
+    assert_eq!(found.keep(0, &[CONFLICT; ARGS]), 0);
+    assert!(!found.enabled());
 }

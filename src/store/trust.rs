@@ -445,14 +445,30 @@ fn default_state_directory() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
+        std::env::var_os("ZWORD_STATE_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(user_state_directory)
+    }
+}
+
+/// The user's own state directory of this platform, whatever
+/// ZWORD_STATE_DIR names: where another installation of the same user
+/// keeps its key and session registry. The MCP server's path opens refuse
+/// it beside the chosen one.
+#[doc(hidden)]
+pub fn user_state_directory() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        default_state_directory()
+    }
+    #[cfg(not(test))]
+    {
         let variable = |name: &str| {
             std::env::var_os(name)
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
         };
-        if let Some(directory) = variable("ZWORD_STATE_DIR") {
-            return Some(directory);
-        }
         if cfg!(windows) {
             variable("LOCALAPPDATA").map(|base| base.join("zword"))
         } else if cfg!(target_os = "macos") {

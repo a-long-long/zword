@@ -209,7 +209,7 @@ fn is_hex(text: &str) -> bool {
 #[derive(Default)]
 struct Origins {
     by_kind: [u64; 17],
-    by_variable: std::collections::HashMap<u64, u64>,
+    by_variable: crate::decompile::id_hash::InputMap<u64, u64>,
 }
 
 impl Origins {

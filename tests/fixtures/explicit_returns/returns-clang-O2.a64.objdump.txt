@@ -1,0 +1,269 @@
+
+returns-clang-O2.a64:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+00000000000105ec <sum_list>:
+   105ec:      	cbz	x0, 0x1061c <sum_list+0x30>
+   105f0:      	subs	x9, x1, #0x1
+   105f4:      	b.lt	0x10628 <sum_list+0x3c>
+   105f8:      	mov	x8, xzr
+   105fc:      	ldp	x11, x0, [x0]
+   10600:      	add	x8, x11, x8
+   10604:      	cbz	x0, 0x10614 <sum_list+0x28>
+   10608:      	mov	x10, x9
+   1060c:      	sub	x9, x9, #0x1
+   10610:      	cbnz	x10, 0x105fc <sum_list+0x10>
+   10614:      	mov	x0, x8
+   10618:      	ret
+   1061c:      	mov	x8, xzr
+   10620:      	mov	x0, x8
+   10624:      	ret
+   10628:      	mov	x0, #-0x1               // =-1
+   1062c:      	ret
+
+0000000000010630 <scale_or_keep>:
+   10630:      	cbz	x1, 0x10640 <scale_or_keep+0x10>
+   10634:      	ldr	x8, [x1]
+   10638:      	add	x0, x8, x8, lsl #1
+   1063c:      	ret
+   10640:      	adrp	x8, 0x30000 <strlen+0x30000>
+   10644:      	ldr	x9, [x8, #0xa88]
+   10648:      	sub	x9, x9, #0x1
+   1064c:      	str	x9, [x8, #0xa88]
+   10650:      	ret
+
+0000000000010654 <report>:
+   10654:      	cbz	x0, 0x1067c <report+0x28>
+   10658:      	stp	x29, x30, [sp, #-0x10]!
+   1065c:      	mov	x29, sp
+   10660:      	ldr	x0, [x0]
+   10664:      	bl	0x10940 <note@plt>
+   10668:      	adrp	x8, 0x30000 <strlen+0x30000>
+   1066c:      	ldr	x9, [x8, #0xa88]
+   10670:      	add	x9, x9, #0x1
+   10674:      	str	x9, [x8, #0xa88]
+   10678:      	ldp	x29, x30, [sp], #0x10
+   1067c:      	ret
+
+0000000000010680 <report_twice>:
+   10680:      	cbz	x0, 0x106cc <report_twice+0x4c>
+   10684:      	stp	x29, x30, [sp, #-0x20]!
+   10688:      	str	x19, [sp, #0x10]
+   1068c:      	mov	x29, sp
+   10690:      	mov	x19, x1
+   10694:      	cbz	x1, 0x106b0 <report_twice+0x30>
+   10698:      	ldr	x0, [x0]
+   1069c:      	bl	0x10940 <note@plt>
+   106a0:      	ldr	x0, [x19]
+   106a4:      	bl	0x10940 <note@plt>
+   106a8:      	mov	w8, #0x1                // =1
+   106ac:      	b	0x106b4 <report_twice+0x34>
+   106b0:      	mov	x8, #-0x1               // =-1
+   106b4:      	adrp	x9, 0x30000 <strlen+0x30000>
+   106b8:      	ldr	x10, [x9, #0xa88]
+   106bc:      	add	x8, x10, x8
+   106c0:      	str	x8, [x9, #0xa88]
+   106c4:      	ldr	x19, [sp, #0x10]
+   106c8:      	ldp	x29, x30, [sp], #0x20
+   106cc:      	ret
+
+00000000000106d0 <release>:
+   106d0:      	stp	x29, x30, [sp, #-0x10]!
+   106d4:      	mov	x29, sp
+   106d8:      	cbz	x0, 0x106ec <release+0x1c>
+   106dc:      	ldr	x0, [x0]
+   106e0:      	bl	0x10940 <note@plt>
+   106e4:      	mov	w8, #0x1                // =1
+   106e8:      	b	0x106f8 <release+0x28>
+   106ec:      	mov	x0, x1
+   106f0:      	bl	0x10950 <free@plt>
+   106f4:      	mov	x8, #-0x1               // =-1
+   106f8:      	adrp	x9, 0x30000 <strlen+0x30000>
+   106fc:      	ldr	x10, [x9, #0xa88]
+   10700:      	add	x8, x10, x8
+   10704:      	str	x8, [x9, #0xa88]
+   10708:      	ldp	x29, x30, [sp], #0x10
+   1070c:      	ret
+
+0000000000010710 <pick>:
+   10710:      	cbz	x0, 0x10724 <pick+0x14>
+   10714:      	ldr	x0, [x0]
+   10718:      	tbnz	x0, #0x3f, 0x10720 <pick+0x10>
+   1071c:      	b	0x10940 <note@plt>
+   10720:      	mov	x1, xzr
+   10724:      	mov	x0, x1
+   10728:      	ret
+
+000000000001072c <bump>:
+   1072c:      	cbz	x0, 0x1074c <bump+0x20>
+   10730:      	ldr	x8, [x0]
+   10734:      	adrp	x9, 0x30000 <strlen+0x30000>
+   10738:      	ldr	x10, [x9, #0xa88]
+   1073c:      	cmp	x8, #0x0
+   10740:      	csinv	x8, x8, xzr, ge
+   10744:      	add	x8, x10, x8
+   10748:      	str	x8, [x9, #0xa88]
+   1074c:      	ret
+
+0000000000010750 <hand_back>:
+   10750:      	adrp	x8, 0x30000 <strlen+0x30000>
+   10754:      	ldr	x9, [x8, #0xa88]
+   10758:      	cbz	x9, 0x10768 <hand_back+0x18>
+   1075c:      	sub	x9, x9, #0x1
+   10760:      	str	x9, [x8, #0xa88]
+   10764:      	ret
+   10768:      	stp	x29, x30, [sp, #-0x10]!
+   1076c:      	mov	x29, sp
+   10770:      	mov	w0, #0x7                // =7
+   10774:      	bl	0x10940 <note@plt>
+   10778:      	add	x0, x0, #0x1
+   1077c:      	ldp	x29, x30, [sp], #0x10
+   10780:      	ret
+
+0000000000010784 <hand_join>:
+   10784:      	adrp	x8, 0x30000 <strlen+0x30000>
+   10788:      	ldr	x9, [x8, #0xa88]
+   1078c:      	tbnz	x9, #0x3f, 0x107c4 <hand_join+0x40>
+   10790:      	stp	x29, x30, [sp, #-0x20]!
+   10794:      	stp	x20, x19, [sp, #0x10]
+   10798:      	mov	x29, sp
+   1079c:      	adrp	x19, 0x30000 <strlen+0x30000>
+   107a0:      	ldr	x8, [x19, #0xa90]
+   107a4:      	cbz	x8, 0x107d0 <hand_join+0x4c>
+   107a8:      	nop
+   107ac:      	adr	x8, 0x30a90 <other>
+   107b0:      	mov	x20, x0
+   107b4:      	mov	x0, x8
+   107b8:      	bl	0x10950 <free@plt>
+   107bc:      	mov	x0, x20
+   107c0:      	b	0x107dc <hand_join+0x58>
+   107c4:      	mov	w0, #0x5                // =5
+   107c8:      	str	xzr, [x8, #0xa88]
+   107cc:      	ret
+   107d0:      	mov	w0, #0x7                // =7
+   107d4:      	bl	0x10940 <note@plt>
+   107d8:      	add	x0, x0, #0x1
+   107dc:      	ldr	x8, [x19, #0xa90]
+   107e0:      	add	x8, x8, #0x1
+   107e4:      	str	x8, [x19, #0xa90]
+   107e8:      	ldp	x20, x19, [sp, #0x10]
+   107ec:      	ldp	x29, x30, [sp], #0x20
+   107f0:      	ret
+
+00000000000107f4 <settle_slot>:
+   107f4:      	stp	x29, x30, [sp, #-0x20]!
+   107f8:      	str	x19, [sp, #0x10]
+   107fc:      	mov	x29, sp
+   10800:      	mov	x19, x2
+   10804:      	cbz	x0, 0x10818 <settle_slot+0x24>
+   10808:      	ldr	x0, [x0]
+   1080c:      	bl	0x10940 <note@plt>
+   10810:      	str	x19, [x19, #0x8]
+   10814:      	b	0x10824 <settle_slot+0x30>
+   10818:      	mov	x0, x1
+   1081c:      	bl	0x10950 <free@plt>
+   10820:      	str	x19, [x19]
+   10824:      	ldr	x19, [sp, #0x10]
+   10828:      	ldp	x29, x30, [sp], #0x20
+   1082c:      	ret
+
+0000000000010830 <skip>:
+   10830:      	cbz	x1, 0x1086c <skip+0x3c>
+   10834:      	stp	x29, x30, [sp, #-0x20]!
+   10838:      	stp	x20, x19, [sp, #0x10]
+   1083c:      	mov	x29, sp
+   10840:      	mov	x19, x1
+   10844:      	mov	x20, x0
+   10848:      	bl	0x10960 <strlen@plt>
+   1084c:      	str	x0, [x19]
+   10850:      	mov	x0, x20
+   10854:      	mov	w1, #0x61               // =97
+   10858:      	bl	0x10970 <strchr@plt>
+   1085c:      	str	x19, [x19, #0x8]
+   10860:      	ldp	x20, x19, [sp, #0x10]
+   10864:      	ldp	x29, x30, [sp], #0x20
+   10868:      	ret
+   1086c:      	adrp	x8, 0x30000 <strlen+0x30000>
+   10870:      	ldr	x9, [x8, #0xa88]
+   10874:      	sub	x9, x9, #0x1
+   10878:      	str	x9, [x8, #0xa88]
+   1087c:      	ret
+
+0000000000010880 <main>:
+   10880:      	sub	sp, sp, #0x50
+   10884:      	stp	x29, x30, [sp, #0x30]
+   10888:      	stp	x20, x19, [sp, #0x40]
+   1088c:      	add	x29, sp, #0x30
+   10890:      	nop
+   10894:      	adr	x8, 0x3a8 <strlen+0x3a8>
+   10898:      	mov	w9, #0x1                // =1
+   1089c:      	ldr	q0, [x8]
+   108a0:      	sub	x8, x29, #0x10
+   108a4:      	nop
+   108a8:      	adr	x0, 0x30a98 <buffer>
+   108ac:      	add	x1, sp, #0x8
+   108b0:      	stp	x9, x8, [sp, #0x10]
+   108b4:      	stur	q0, [x29, #-0x10]
+   108b8:      	str	xzr, [sp, #0x8]
+   108bc:      	bl	0x10830 <skip>
+   108c0:      	mov	x19, x0
+   108c4:      	add	x0, sp, #0x8
+   108c8:      	sub	x1, x29, #0x10
+   108cc:      	bl	0x106d0 <release>
+   108d0:      	add	x0, sp, #0x8
+   108d4:      	bl	0x1072c <bump>
+   108d8:      	add	x0, sp, #0x10
+   108dc:      	mov	w1, #0x2                // =2
+   108e0:      	bl	0x105ec <sum_list>
+   108e4:      	mov	x20, x0
+   108e8:      	add	x1, sp, #0x8
+   108ec:      	mov	w0, #0x1                // =1
+   108f0:      	bl	0x10630 <scale_or_keep>
+   108f4:      	add	w20, w0, w20
+   108f8:      	add	x0, sp, #0x8
+   108fc:      	mov	w1, #0x3                // =3
+   10900:      	bl	0x10710 <pick>
+   10904:      	ldrb	w8, [x19]
+   10908:      	add	w9, w20, w0
+   1090c:      	add	w0, w9, w8
+   10910:      	ldp	x20, x19, [sp, #0x40]
+   10914:      	ldp	x29, x30, [sp, #0x30]
+   10918:      	add	sp, sp, #0x50
+   1091c:      	ret
+
+Disassembly of section .plt:
+
+0000000000010920 <.plt>:
+   10920:      	stp	x16, x30, [sp, #-0x10]!
+   10924:      	adrp	x16, 0x30000 <strlen+0x30000>
+   10928:      	ldr	x17, [x16, #0xa60]
+   1092c:      	add	x16, x16, #0xa60
+   10930:      	br	x17
+   10934:      	nop
+   10938:      	nop
+   1093c:      	nop
+
+0000000000010940 <note@plt>:
+   10940:      	adrp	x16, 0x30000 <strlen+0x30000>
+   10944:      	ldr	x17, [x16, #0xa68]
+   10948:      	add	x16, x16, #0xa68
+   1094c:      	br	x17
+
+0000000000010950 <free@plt>:
+   10950:      	adrp	x16, 0x30000 <strlen+0x30000>
+   10954:      	ldr	x17, [x16, #0xa70]
+   10958:      	add	x16, x16, #0xa70
+   1095c:      	br	x17
+
+0000000000010960 <strlen@plt>:
+   10960:      	adrp	x16, 0x30000 <strlen+0x30000>
+   10964:      	ldr	x17, [x16, #0xa78]
+   10968:      	add	x16, x16, #0xa78
+   1096c:      	br	x17
+
+0000000000010970 <strchr@plt>:
+   10970:      	adrp	x16, 0x30000 <strlen+0x30000>
+   10974:      	ldr	x17, [x16, #0xa80]
+   10978:      	add	x16, x16, #0xa80
+   1097c:      	br	x17

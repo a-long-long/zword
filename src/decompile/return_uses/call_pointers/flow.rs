@@ -253,7 +253,8 @@ impl Summary {
 /// parameter has none.
 const LEVEL: u32 = 6;
 
-fn pointer(ty: TypeRef) -> Option<u8> {
+/// The use a pointer parameter of this type makes of its argument.
+pub(super) fn pointer(ty: TypeRef) -> Option<u8> {
     let TypeKind::Pointer { pointee, .. } = ty.resolved().kind() else {
         return None;
     };
@@ -263,6 +264,30 @@ fn pointer(ty: TypeRef) -> Option<u8> {
         TypeKind::Function(_) => None,
         _ => Some(OTHER),
     }
+}
+
+/// The id of the structure `pointee` names (`structs`), interned in
+/// `table` with the first prototype parameter that names it; 0 for none.
+fn structure(
+    table: &mut Vec<((bool, &'static str), u32, u8)>,
+    pointee: TypeRef,
+    row: u32,
+    index: usize,
+) -> u8 {
+    // A union and a structure of the same tag are different types.
+    let key = match pointee.resolved().kind() {
+        TypeKind::Struct(tag) => (false, tag),
+        TypeKind::Union(tag) => (true, tag),
+        _ => return 0,
+    };
+    if let Some(at) = table.iter().position(|known| known.0 == key) {
+        return at as u8 + 1;
+    }
+    if table.len() >= super::structs::LIMIT {
+        return 0;
+    }
+    table.push((key, row, index as u8));
+    table.len() as u8
 }
 
 /// A call target's prototype, as the walk reads it.
@@ -281,6 +306,11 @@ pub(super) enum Known {
         open: bool,
         result: Source,
         returns: bool,
+        /// The id of the structure each pointer position points at
+        /// (`structs`), 0 for none.
+        tags: [u8; ARGS],
+        /// The type id of each position (`pointees`), 0 for none.
+        types: [u8; ARGS],
     },
 }
 
@@ -329,7 +359,15 @@ impl Walk {
             Ok(at) => at,
             Err(at) => {
                 self.leaders.insert(at, address);
-                self.blocks.insert(at, State::default());
+                // The scan reuses its state storage across functions. Move
+                // only the active prefix, using a spare for the new leader.
+                // The first join overwrites it before the block can run.
+                let active = self.leaders.len();
+                if self.blocks.len() < active {
+                    self.blocks.insert(at, State::default());
+                } else {
+                    self.blocks[at..active].rotate_right(1);
+                }
                 self.live.insert(at, false);
                 self.queued.insert(at, false);
                 // Shift the queued indexes at or past the new one.
@@ -452,10 +490,14 @@ impl Scan<'_> {
                 return Known::Opaque { returns };
             }
             let mut kinds = SmallVec::new();
+            let mut tags = [0; ARGS];
+            let mut types = [0; ARGS];
             let mut open = sig.is_variadic();
-            for param in sig.params().take(ARGS) {
+            for (index, param) in sig.params().take(ARGS).enumerate() {
+                types[index] = self.types.id(param.ty, model, proto.row, index);
                 let bytes = match param.ty.resolved().kind() {
-                    TypeKind::Pointer { .. } => {
+                    TypeKind::Pointer { pointee, .. } => {
+                        tags[index] = structure(&mut self.structs, pointee, proto.row, index);
                         kinds.push(pointer(param.ty).unwrap_or(CONFLICT));
                         continue;
                     }
@@ -482,12 +524,35 @@ impl Scan<'_> {
                 open,
                 result,
                 returns,
+                tags,
+                types,
             }
         })();
         let index = self.answers.len();
         self.answers.push(answer);
         self.known.insert(key, index as u32);
         &self.answers[index]
+    }
+
+    /// Keep what the body just walked, the row `row`, says of structures:
+    /// the structure each typed frame address is, and each parameter.
+    pub(super) fn keep_structs(&mut self, row: u32) {
+        if self.row_tags != [0; ARGS] {
+            self.found.uses.push((row, self.row_tags));
+        }
+        if self.frame_tags.is_empty() || self.frame_overflow {
+            return;
+        }
+        let tags = &mut self.frame_tags;
+        tags.sort_unstable();
+        let mut objects: Vec<(i16, u8)> = Vec::with_capacity(tags.len());
+        for &(at, id) in tags.iter() {
+            match objects.last_mut() {
+                Some(last) if last.0 == at => last.1 = super::structs::join(last.1, id),
+                _ => objects.push((at, id)),
+            }
+        }
+        self.found.frames.push((row, objects.into_boxed_slice()));
     }
 
     /// Whether the call can return.
@@ -546,18 +611,25 @@ impl Scan<'_> {
         let mut result = Source::Unknown;
         let mut returns = true;
         let held = std::mem::take(&mut state.held);
+        let elf = self.elf;
         let known = match target {
             Some((slot, address)) => self.known(slot, address),
             None => &Known::Opaque { returns: true },
         };
+        let mut typed_tags = [0; ARGS];
+        let mut typed_types = [0; ARGS];
         match known {
             Known::Typed {
                 kinds,
                 open,
                 result: typed,
                 returns: known,
+                tags,
+                types,
             } => {
                 returns = *known;
+                typed_tags = *tags;
+                typed_types = *types;
                 if held.live != 0 {
                     for i in 0..ARGS {
                         match kinds.get(i) {
@@ -582,6 +654,12 @@ impl Scan<'_> {
                     }
                 }
                 result = *typed;
+                // A cheap prefilter only. The slot proof checks the exact
+                // resolved types again, including the distinction between
+                // a plain char and a one-byte integer.
+                if elf && (result == Source::Bytes || kinds.contains(&BYTE)) {
+                    row.slot_candidates |= super::string_slots::PROTOTYPE;
+                }
             }
             Known::Opaque { returns: known } => {
                 returns = *known;
@@ -594,6 +672,26 @@ impl Scan<'_> {
                 }
                 _ => row.reads.hand(held, u8::MAX, widths::WHOLE),
             },
+        }
+        for (&src, &id) in args.iter().zip(&typed_types) {
+            if let Source::Parameter(p) = src {
+                self.types.hand(usize::from(p), id);
+            }
+        }
+        for (&src, &tag) in args.iter().zip(&typed_tags) {
+            match src {
+                _ if tag == 0 => {}
+                Source::Frame(at) if self.frame_tags.len() < super::structs::FRAME_OBJECTS => {
+                    self.frame_tags.push((at, tag));
+                }
+                // Too many to keep: no frame object of this body is typed.
+                Source::Frame(_) => self.frame_overflow = true,
+                Source::Parameter(p) => {
+                    let at = &mut self.row_tags[usize::from(p)];
+                    *at = super::structs::join(*at, tag);
+                }
+                _ => {}
+            }
         }
         let stored = state.slots.iter().map(|slot| slot.1);
         let lowest = args
@@ -748,6 +846,11 @@ impl Scan<'_> {
                 state.set(dst, self.address(ins.immediate(1), false));
             }
             Mnemonic::Mov if ins.op0_kind() == OpKind::Memory && width == 8 => {
+                if self.elf
+                    && let Source::Parameter(i) = state.get(base)
+                {
+                    row.slot_candidates |= 1 << i;
+                }
                 let value = if src.is_gpr64() {
                     state.get(src)
                 } else if immediate(ins.op1_kind()) {
@@ -1030,6 +1133,10 @@ impl Scan<'_> {
         walk.tables.clear();
         self.walk_calls = self.calls.len();
         self.last_site = 0;
+        self.frame_tags.clear();
+        self.frame_overflow = false;
+        self.row_tags = [0; ARGS];
+        self.types.drop_row();
 
         let mut state = State::default();
         state.set(Register::RSP, Source::Frame(0));
@@ -1439,7 +1546,7 @@ pub(super) fn writes(op: Mnemonic) -> bool {
     !matches!(op, Mnemonic::Cmp | Mnemonic::Test)
 }
 
-fn immediate(k: OpKind) -> bool {
+pub(super) fn immediate(k: OpKind) -> bool {
     matches!(
         k,
         OpKind::Immediate8
@@ -1467,16 +1574,14 @@ mod tests {
         }
     }
 
-    /// Every encoding of the opcodes of `plain`, over registers that hold
-    /// each kind of value, leaves the state and the facts `other` leaves.
-    #[test]
-    fn the_two_operand_path_is_the_general_one() {
-        let mut scan = Scan {
+    fn test_scan() -> Scan<'static> {
+        Scan {
             callees: &None,
             segments: &[],
             data: (0, 0),
             absolute: true,
             windows: false,
+            elf: false,
             factory: InstructionInfoFactory::new(),
             positions: widths::Positions::new(registers(false)),
             read: &|_, _| ::std::option::Option::None,
@@ -1487,7 +1592,63 @@ mod tests {
             known: Default::default(),
             answers: Vec::new(),
             locals: Vec::new(),
-        };
+            structs: Vec::new(),
+            frame_tags: Vec::new(),
+            frame_overflow: false,
+            row_tags: [0; ARGS],
+            found: Default::default(),
+            types: Default::default(),
+        }
+    }
+
+    #[test]
+    fn dynamic_leaders_reuse_block_storage_across_functions() {
+        let mut scan = test_scan();
+        for i in 0..64 {
+            let entry = 0x1000 + i * 16;
+            // jrcxz to the return. On alternate iterations another
+            // known block follows that target, so insertion moves it.
+            let bytes = [0xe3, 1, 0x90, 0xc3, 0xc3];
+            let mut fresh = test_scan();
+            for worker in [&mut scan, &mut fresh] {
+                worker.walk.sites.clear();
+                worker.walk.leaders.clear();
+                worker.walk.leaders.push(entry);
+                if i % 2 == 0 {
+                    worker.walk.leaders.push(entry + 4);
+                }
+            }
+            let row = scan.read(entry, &bytes).unwrap();
+            let expected = fresh.read(entry, &bytes).unwrap();
+            assert_eq!(row.facts, expected.facts);
+            assert_eq!(row.reads, expected.reads);
+            assert_eq!(scan.walk.leaders, fresh.walk.leaders);
+            assert_eq!(scan.walk.leaders[1], entry + 3);
+            assert_eq!(scan.walk.blocks.len(), 3);
+        }
+    }
+
+    #[test]
+    fn inserting_a_leader_keeps_the_queued_successors_state() {
+        let mut scan = test_scan();
+        scan.walk.blocks.resize(3, State::default());
+        scan.walk.leaders.extend([0x1000, 0x1006]);
+        let bytes = [
+            0x74, 4, // je to the load, queuing its entry state
+            0xe3, 1, // jrcxz adds a leader before the queued block
+            0x90, 0xc3, // nop; ret
+            0x8a, 0x07, 0xc3, // mov al, [rdi]; ret
+        ];
+        let row = scan.read(0x1000, &bytes).unwrap();
+        assert_eq!(scan.walk.leaders, [0x1000, 0x1005, 0x1006]);
+        assert_eq!(row.facts[0], READ | BYTE);
+    }
+
+    /// Every encoding of the opcodes of `plain`, over registers that hold
+    /// each kind of value, leaves the state and the facts `other` leaves.
+    #[test]
+    fn the_two_operand_path_is_the_general_one() {
+        let mut scan = test_scan();
         let mut start = State::default();
         for (i, value) in [
             Source::Parameter(0),

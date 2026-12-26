@@ -32,13 +32,13 @@ The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an 
 
 ## Why Zword
 
-**⚡ Whole-binary speed.** Zword decompiles every function in a 12,000-function binary in under 7 seconds. Across five real-world binaries it turned 34,063 functions into pseudocode in 18 seconds, and not one failed.
+**⚡ Whole-binary speed.** Zword decompiles every function in a 13,000-function binary in under 8 seconds. Across five real-world binaries it turned 34,063 functions into pseudocode in 23 seconds, and not one failed.
 
 **🧠 Built for agents from day one.** MCP is native here, not bolted on. Agents get one-call tools for find, decompile, callers, strings and diffs. Answers are compact and come back in pages, so even huge functions fit a model's context. Many agents can share one server, and an interrupted sweep picks up where it stopped.
 
 **🔍 Answers you can trust.** Every answer says what was read directly from the file and what was inferred. Each function carries an explicit `complete` or `partial` status, and pseudocode cites the original instructions. On every gate run, more than 300 decompiled functions are recompiled and executed against the original binaries.
 
-**📖 Pseudocode people actually read.** Measured function by function against Ghidra 12.2, Zword's output wins **64 to 18**, with 22 ties. It has 35% fewer `goto`s, 83% fewer unknown values and no `DAT_` placeholder names. It names imports, strings and globals, prints recovered struct definitions, and infers `void` returns.
+**📖 Pseudocode people actually read.** Measured function by function against Ghidra 12.2, Zword's output wins **66 to 17**, with 21 ties. It has 15% fewer `goto`s, 83% fewer unknown values and no `DAT_` placeholder names. It names imports, strings and globals, prints recovered struct definitions, and infers `void` returns.
 
 **📦 Goes where the code lives.** Zword works inside IPSWs, kernelcaches, dyld shared caches, APKs, IPAs, disk images and console packages. It keeps each piece's original coordinates, so every answer points back to the exact bytes.
 
@@ -49,16 +49,16 @@ The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an 
 ### Accuracy: highest DecBench Union score among traditional decompilers
 
 <p align="center">
-  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores with Zword 0.2.3 scored from C alone. Sample set — Zword 38.0%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%. Unoptimized — Zword 58.8%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%. Optimized — Zword 40.7%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%." width="900">
+  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores with Zword 0.2.4 scored from C alone. Sample set — Zword 38.4%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%. Unoptimized — Zword 60.0%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%. Optimized — Zword 41.1%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%." width="900">
 </p>
 
 [DecBench](https://decbench.com) compares decompiled functions with their known source. It checks control flow, variable types against debug information, and whether the C recompiles to the same bytes. A function counts toward the **Union** score if it matches perfectly on at least one of those checks.
 
-Zword 0.2.3 has the highest Union score on all three sets among the six traditional decompilers compared. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code, Zword scored **58.8%** against IDA Pro's 49.1% and Ghidra's 37.5%. Other entries, AI agents among them, score higher where DecBench ran them: up to 62.4% on the sample set and 72.1% on optimized code.
+Zword 0.2.4 has the highest Union score on all three sets among the six traditional decompilers compared. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code, Zword scored **60.0%** against IDA Pro's 49.1% and Ghidra's 37.5%. Other entries, AI agents among them, score higher where DecBench ran them: up to 62.4% on the sample set and 72.1% on optimized code.
 
-We compared Zword 0.2.2 and 0.2.3 using only their stored C output. Union scores rose from 37.2% to **38.0%** on the 250-function sample, from 58.2% to **58.8%** on 34,260 eligible unoptimized functions and from 40.0% to **40.7%** on 35,173 eligible optimized functions.
+We compared Zword 0.2.3 and 0.2.4 using only their stored C output. Union scores rose from 38.0% to **38.4%** on the 250-function sample, from 58.8% to **60.0%** on 34,260 eligible unoptimized functions and from 40.7% to **41.1%** on 35,173 eligible optimized functions.
 
-This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, and on Byte for optimized code; on Type, Kuna, angr and Binary Ninja still lead. See the [full tables and method](benchmarks/results/decbench-0.2.3/README.md).
+This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, on Type for the sample set and on Byte for optimized code, and shares the Byte lead on the sample set with angr. angr leads on Type and Byte for unoptimized code, and Binary Ninja on Type for optimized code. See the [full tables and method](benchmarks/results/decbench-0.2.4/README.md).
 
 *Corrected 14 December 2026: the 0.2.2 scores first published here were up to 3.6 points too high (40.8%, 60.9% and 41.8%). The other tools' published scores were made with DecBench's September and October 2026 scoring rules; Zword had been scored with newer ones, which count `while (true)` as `for (;;)` and leave inlined callees' variables out of the type check. All tools are now compared under the same rules; no ranking among the six changed.*
 
@@ -72,9 +72,9 @@ The task was to analyse each binary and decompile every function in it. Across e
 
 When decompiled functions are recompiled and run against the original machine code, **1,203 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 9.6 to 31 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured (Zword 0.2.1 took 78 seconds that day and 61.7 seconds on 13 December), so part of the gap to Kuna comes from the day.
 
-The released 0.2.1 CLI took **61.7 seconds** in the same session as the 0.2.2 run (**55.65 seconds**). Median wall time, CPU time and peak memory fell on every binary. The November 2026 launch build `3a7c67b8` took 61 seconds and was 39 times faster than Ghidra ([benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md)). The chart shows 0.2.2. Measured in one session on 15 December, 0.2.3 used 1.8% less wall time and 2.6% less CPU time than 0.2.2, with the same summed peak memory ([0.2.3 results](benchmarks/results/whole-binary-0.2.3/README.md)).
+The released 0.2.1 CLI took **61.7 seconds** in the same session as the 0.2.2 run (**55.65 seconds**). Median wall time, CPU time and peak memory fell on every binary. The November 2026 launch build `3a7c67b8` took 61 seconds and was 39 times faster than Ghidra ([benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md)). The chart shows 0.2.2. Measured in one session on 21 December, 0.2.4 used 6.8% less wall time and 7.5% less CPU time than 0.2.3, with 4.1% less summed peak memory ([0.2.4 results](benchmarks/results/whole-binary-0.2.4/README.md)); 0.2.3 had used 1.8% less wall time than 0.2.2 on 15 December ([0.2.3 results](benchmarks/results/whole-binary-0.2.3/README.md)).
 
-The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword took 0.4 to 20 seconds on the same binaries ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
+The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword 0.1.0 took 0.4 to 20 seconds on the same binaries, measured on 26 November 2026 ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
 
 ### What this changes in a real engagement
 
@@ -88,28 +88,28 @@ The other open-source decompilers are slower still. Decompiling every function t
 
 | | Zword | Ghidra 12.2 |
 | --- | ---: | ---: |
-| **Functions won** | **64** | 18 |
-| Ties | 22 | 22 |
-| `goto` statements | **92** | 142 |
-| Labels | **36** | 100 |
+| **Functions won** | **66** | 17 |
+| Ties | 21 | 21 |
+| `goto` statements | **121** | 142 |
+| Labels | **42** | 100 |
 | Unknown values | **17** | 102 |
 | `DAT_` placeholder names | **0** | 248 |
-| Total nesting depth | **169** | 244 |
+| Total nesting depth | **171** | 244 |
 | Median function length (lines) | **15** | 21.5 |
 
 **Whole-binary decompilation.** Every function, one command, timed end to end:
 
 | Binary | Functions | Time | Failed |
 | --- | ---: | ---: | ---: |
-| GNU tar (ELF x64) | 1,038 | 0.96 s | 0 |
-| notepad.exe (PE x64) | 522 | 0.61 s | 0 |
-| ntdll.dll (PE x64) | 6,351 | 4.12 s | 0 |
-| Python 3.12 (ELF x64, stripped) | 12,247 | 6.71 s | 0 |
-| Apple Mach-O (arm64) | 13,905 | 5.94 s | 0 |
+| GNU tar (ELF x64) | 1,038 | 0.98 s | 0 |
+| notepad.exe (PE x64) | 522 | 0.51 s | 0 |
+| ntdll.dll (PE x64) | 6,351 | 4.85 s | 0 |
+| Python 3.12 (ELF x64, stripped) | 12,247 | 8.96 s | 0 |
+| Apple Mach-O (arm64) | 13,905 | 7.53 s | 0 |
 
-**Checked by execution.** On every gate run, decompiled functions from tar and notepad are recompiled and run against the original binaries: 311 of them pass.
+**Checked by execution.** On every gate run, decompiled functions from tar and notepad are recompiled and run against the original binaries: 339 of them pass.
 
-These numbers come from the release-candidate build, measured on Linux with 32 CPUs. Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md). The evidence and corpus policy for published comparisons is in [Benchmarks](benchmarks/README.md).
+These numbers come from the 0.2.4 release build (commit `1ba4e3e21`, profile-guided; zword-mcp SHA-256 `44d6b277a9761d25`), measured on 21 December 2026 on Linux with 32 CPUs. Each binary was swept on a fresh store, all five at once, and its time is that sweep's own. The run is recorded in [baseline-1ba4e3e21-m4.json](benchmarks/scorecard/baseline-1ba4e3e21-m4.json). Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md). The evidence and corpus policy for published comparisons is in [Benchmarks](benchmarks/README.md).
 
 ## Quick start
 
@@ -135,15 +135,15 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.2 or earlier again](docs/release-0.2.3.md#upgrading-a-store) to use them with 0.2.3.
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.3 or earlier again](docs/release-0.2.4.md#upgrading-a-store) to use them with 0.2.4.
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Desktop preview
 
-`zword-gui` is an optional desktop client for `zword-mcp` 0.2.3. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
+`zword-gui` is an optional desktop client for `zword-mcp` 0.2.4. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
 
-**Windows.** Download the desktop preview and matching engine archive from the 0.2.3 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the desktop preview and matching engine archive from the 0.2.4 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Install the [build prerequisites](docs/install.md#desktop-preview), then build both executables from the source root.
 
@@ -206,7 +206,11 @@ zword-mcp --listen 127.0.0.1:8765 --store /abs/path/zword-store --import-root /a
 claude mcp add --transport http zword http://127.0.0.1:8765/mcp
 ```
 
+A browser-based agent can use the same server once you name its origin with `--cors-origin` ([browser clients](docs/cli-reference.md#browser-clients-cors)).
+
 The setup command exposes a compact core catalog and lets agents discover specialist tools on demand. Use `--tools all`, or combine groups such as `--tools core,apple`.
+
+**Agent skill.** [`skills/zword`](skills/zword/SKILL.md) tells an agent which tool answers each question, what to do with each status and how to cite the original bytes, over MCP or the command line. Copy the `skills/zword` folder into your client's skills folder: for Claude Code, `~/.claude/skills/` for every project or `.claude/skills/` in one project.
 
 [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow guide](docs/agent-workflow.md)
 
@@ -218,6 +222,7 @@ Zword keeps its analysis in `./.zword` (or `--store DIR`) and reuses it in later
 zword find-function ./app parse_header        # where is it?
 zword callers ./app parse_header              # who calls it?
 zword decompile ./app parse_header --text     # what does it do?
+zword decompile ./app parse_header --emit-c   # the same as a C file
 zword find-string ./app 'usage:'              # who uses this string?
 zword sweep-export ./app --output app.tsv     # decompile everything
 ```

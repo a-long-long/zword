@@ -1,0 +1,121 @@
+
+idiom.elf:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00010000 <mcount>:
+   10000:	e1a0c00d 	mov	ip, sp
+   10004:	e92dd800 	push	{fp, ip, lr, pc}
+   10008:	e24cb004 	sub	fp, ip, #4
+   1000c:	e2503000 	subs	r3, r0, #0
+   10010:	0a000006 	beq	10030 <mcount+0x30>
+   10014:	e3a00000 	mov	r0, #0
+   10018:	e5932004 	ldr	r2, [r3, #4]
+   1001c:	e5933000 	ldr	r3, [r3]
+   10020:	e0800002 	add	r0, r0, r2
+   10024:	e3530000 	cmp	r3, #0
+   10028:	1afffffa 	bne	10018 <mcount+0x18>
+   1002c:	e89da800 	ldm	sp, {fp, sp, pc}
+   10030:	e1a00003 	mov	r0, r3
+   10034:	e89da800 	ldm	sp, {fp, sp, pc}
+
+00010038 <counts>:
+   10038:	e1a0c00d 	mov	ip, sp
+   1003c:	e92dd830 	push	{r4, r5, fp, ip, lr, pc}
+   10040:	e24cb004 	sub	fp, ip, #4
+   10044:	e1a03001 	mov	r3, r1
+   10048:	e1a04000 	mov	r4, r0
+   1004c:	e3a01001 	mov	r1, #1
+   10050:	e1a00003 	mov	r0, r3
+   10054:	eb000007 	bl	10078 <ext_sink>
+   10058:	e1a01000 	mov	r1, r0
+   1005c:	e1a00004 	mov	r0, r4
+   10060:	ebffffe6 	bl	10000 <mcount>
+   10064:	e0800001 	add	r0, r0, r1
+   10068:	e89da830 	ldm	sp, {r4, r5, fp, sp, pc}
+
+0001006c <__gnu_mcount_nc>:
+   1006c:	e92d400f 	push	{r0, r1, r2, r3, lr}
+   10070:	e8bd500f 	pop	{r0, r1, r2, r3, ip, lr}
+   10074:	e12fff1c 	bx	ip
+
+00010078 <ext_sink>:
+   10078:	e0800001 	add	r0, r0, r1
+   1007c:	e12fff1e 	bx	lr
+
+00010080 <cond_plain>:
+   10080:	e1a0c00d 	mov	ip, sp
+   10084:	e92dd800 	push	{fp, ip, lr, pc}
+   10088:	e24cb004 	sub	fp, ip, #4
+   1008c:	e3510000 	cmp	r1, #0
+   10090:	1bffffda 	blne	10000 <mcount>
+   10094:	e2800001 	add	r0, r0, #1
+   10098:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+0001009c <cond_nc>:
+   1009c:	e1a0c00d 	mov	ip, sp
+   100a0:	e92dd800 	push	{fp, ip, lr, pc}
+   100a4:	e24cb004 	sub	fp, ip, #4
+   100a8:	e3510000 	cmp	r1, #0
+   100ac:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   100b0:	1bffffed 	blne	1006c <__gnu_mcount_nc>
+   100b4:	e2800001 	add	r0, r0, #1
+   100b8:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+000100bc <bare_nc>:
+   100bc:	e1a0c00d 	mov	ip, sp
+   100c0:	e92dd800 	push	{fp, ip, lr, pc}
+   100c4:	e24cb004 	sub	fp, ip, #4
+   100c8:	ebffffe7 	bl	1006c <__gnu_mcount_nc>
+   100cc:	e2800001 	add	r0, r0, #1
+   100d0:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+000100d4 <with_nc>:
+   100d4:	e1a0c00d 	mov	ip, sp
+   100d8:	e92dd800 	push	{fp, ip, lr, pc}
+   100dc:	e24cb004 	sub	fp, ip, #4
+   100e0:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   100e4:	ebffffe0 	bl	1006c <__gnu_mcount_nc>
+   100e8:	e2800001 	add	r0, r0, #1
+   100ec:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+000100f0 <reads_pc_word>:
+   100f0:	e1a0c00d 	mov	ip, sp
+   100f4:	e92dd800 	push	{fp, ip, lr, pc}
+   100f8:	e24cb004 	sub	fp, ip, #4
+   100fc:	e59b0000 	ldr	r0, [fp]
+   10100:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+00010104 <reads_ip>:
+   10104:	e1a0c00d 	mov	ip, sp
+   10108:	e92dd800 	push	{fp, ip, lr, pc}
+   1010c:	e24cb004 	sub	fp, ip, #4
+   10110:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   10114:	ebffffd4 	bl	1006c <__gnu_mcount_nc>
+   10118:	e580c000 	str	ip, [r0]
+   1011c:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+00010120 <reads_lr>:
+   10120:	e1a0c00d 	mov	ip, sp
+   10124:	e92dd800 	push	{fp, ip, lr, pc}
+   10128:	e24cb004 	sub	fp, ip, #4
+   1012c:	e1a0c00e 	mov	ip, lr
+   10130:	ebffffb2 	bl	10000 <mcount>
+   10134:	e580e000 	str	lr, [r0]
+   10138:	e91ba800 	ldmdb	fp, {fp, sp, pc}
+
+0001013c <bare_return>:
+   1013c:	e2800001 	add	r0, r0, #1
+   10140:	e89da800 	ldm	sp, {fp, sp, pc}
+
+00010144 <bare_restore>:
+   10144:	e89d6800 	ldm	sp, {fp, sp, lr}
+   10148:	eaffffca 	b	10078 <ext_sink>
+
+0001014c <_start>:
+   1014c:	e3a00000 	mov	r0, #0
+   10150:	e3a01002 	mov	r1, #2
+   10154:	ebffffb7 	bl	10038 <counts>
+   10158:	e3a07001 	mov	r7, #1
+   1015c:	ef000000 	svc	0x00000000

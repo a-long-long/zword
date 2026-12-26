@@ -1864,7 +1864,7 @@ fn validate_written_value(kind: &str, value: &Value) -> std::result::Result<(), 
 
 /// Check one edit on its own. The state-dependent rules (unique names)
 /// are checked on the state after the whole batch.
-fn validate_edit(edit: &Edit) -> std::result::Result<(), String> {
+pub(crate) fn validate_edit(edit: &Edit) -> std::result::Result<(), String> {
     validate_key(edit.kind(), edit.key())?;
     validate_written_key(edit.kind(), edit.key())?;
     if let Edit::Set { kind, value, .. } | Edit::Restore { kind, value, .. } = edit {

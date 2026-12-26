@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 #[path = "dalvik.rs"]
 mod dalvik;
-pub(crate) use dalvik::{COVERAGE as INSTRUCTION_COVERAGE, visit_located_method, visit_method};
+pub(crate) use dalvik::{
+    ArrayWidthCheck, COVERAGE as INSTRUCTION_COVERAGE, visit_located_method, visit_method,
+};
 pub use dalvik::{
     DexIndexKind, DexInstruction, DexInstructionPage, DexInstructionRows, DexOperandIndex,
     DexPayload, DexTarget, DexTargetKind, method_instructions,
@@ -1903,6 +1905,7 @@ pub(crate) mod tests {
                         &bytes,
                         class_index as usize,
                         method_index,
+                        ArrayWidthCheck::Reference,
                         max_rows,
                         |row| {
                             targeted_rows.push(row);
@@ -1911,10 +1914,16 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                     let mut located_rows = Vec::new();
-                    let located = visit_located_method(&bytes, &locator, max_rows, |row| {
-                        located_rows.push(row);
-                        Ok::<(), ()>(())
-                    })
+                    let located = visit_located_method(
+                        &bytes,
+                        &locator,
+                        ArrayWidthCheck::Reference,
+                        max_rows,
+                        |row| {
+                            located_rows.push(row);
+                            Ok::<(), ()>(())
+                        },
+                    )
                     .unwrap();
                     assert_eq!(
                         serde_json::to_value((targeted, targeted_rows)).unwrap(),

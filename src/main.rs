@@ -16,6 +16,8 @@ use zword::{
 };
 use zword::{capsule, catalog, function_index, lookup, onecall, strings, symbols};
 
+mod c_export;
+
 /// Package version, the source commit recorded by `build.rs`, and the target.
 const VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -465,7 +467,7 @@ impl OneCallTarget {
         &self,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        self.run_with(None, task, None, |_| true)
+        self.run_with(None, task, None, |_, _| Ok(true))
     }
 
     /// As `run`, printing the answer of `tool` in the requested detail.
@@ -475,17 +477,18 @@ impl OneCallTarget {
         detail: &DetailArgument,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        self.run_with(Some((tool, detail.detail()?)), task, None, |_| true)
+        self.run_with(Some((tool, detail.detail()?)), task, None, |_, _| Ok(true))
     }
 
     /// As `run_shaped` for `decompile`, whose task may answer again
     /// ([`onecall::Session::answer_again`]).
     fn run_decompile(&self, detail: &DetailArgument, task: &AnswerTask<'_>) -> Result<()> {
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
-        self.run_with(shape, task, Some(task), |_| true)
+        self.run_with(shape, task, Some(task), |_, _| Ok(true))
     }
 
-    /// As `run`. `print` sees the result and says whether to print it.
+    /// As `run`. `print_json` sees the final result and decides whether
+    /// to print it as JSON or handle the output itself.
     /// `again` answers once more when the session says a later call would
     /// answer differently ([`onecall::Session::answer_again`]).
     fn run_with(
@@ -493,7 +496,7 @@ impl OneCallTarget {
         shape: Option<(onecall::Tool, onecall::Detail)>,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
         again: Option<&AnswerTask<'_>>,
-        print: impl FnOnce(&serde_json::Value) -> bool,
+        print_json: impl FnOnce(&onecall::Session<'_>, &serde_json::Value) -> Result<bool>,
     ) -> Result<()> {
         // Kernelcache member selection: see kernel_query::kext_binary_id.
         // Dyld cache image selection: see dyld_inplace::open_cache_image. The
@@ -627,7 +630,7 @@ impl OneCallTarget {
         if let Some(again) = again {
             result = session.answer_again(result, again, &present);
         }
-        if print(&result) {
+        if print_json(&session, &result)? {
             println!("{result}");
         }
         exit_status_of(&result)
@@ -637,15 +640,11 @@ impl OneCallTarget {
     /// binary ID of one in the store. Anything unreadable is not, and is
     /// reported by the ordinary resolution.
     fn universal_input(&self) -> bool {
-        let path = if onecall::is_binary_id(&self.target) {
-            match store::open_snapshot(&self.store, &self.target.to_ascii_lowercase()) {
-                Ok(path) => path,
-                Err(_) => return false,
-            }
+        if onecall::is_binary_id(&self.target) {
+            onecall::is_universal_id(&self.store, &self.target.to_ascii_lowercase())
         } else {
-            PathBuf::from(&self.target)
-        };
-        macho_slice_view::is_universal(&path).unwrap_or(false)
+            macho_slice_view::is_universal(Path::new(&self.target)).unwrap_or(false)
+        }
     }
 
     /// As `run`, printing only the pseudocode of a finished decompilation.
@@ -653,20 +652,125 @@ impl OneCallTarget {
     fn run_text(&self, detail: &DetailArgument, task: &AnswerTask<'_>) -> Result<()> {
         let mut text = None;
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
-        self.run_with(shape, task, Some(task), |result| {
+        self.run_with(shape, task, Some(task), |_, result| {
             text = result["pseudocode"].as_str().map(str::to_owned);
             if text.is_some()
                 && let Some(warning) = result["entry_warning"].as_str()
             {
                 eprintln!("warning: {warning}");
             }
-            text.is_none()
+            // The text alone cannot say that a repeat has more.
+            if text.is_some()
+                && let Some(message) = result["refinement"]["message"].as_str()
+            {
+                eprintln!("warning: {message}");
+            }
+            Ok(text.is_none())
         })?;
         if let Some(text) = text {
             print!("{text}");
         }
         Ok(())
     }
+
+    fn run_c(&self, max_bytes: usize, task: &AnswerTask<'_>) -> Result<()> {
+        // Keep the graph pin, coverage and page counts for the export checks.
+        // The task still uses the caller's detail and preparation budget.
+        let shape = Some((onecall::Tool::Decompile, onecall::Detail::Full));
+        self.run_with(shape, task, Some(task), |session, result| {
+            print_c(session, result, max_bytes)?;
+            Ok(false)
+        })
+    }
+}
+
+/// Finish validating and rendering the whole function before writing any C.
+fn print_c(
+    session: &onecall::Session<'_>,
+    result: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<()> {
+    use anyhow::{Context, bail, ensure};
+    use std::io::Write;
+
+    if let Some(warning) = result["entry_warning"].as_str() {
+        writeln!(std::io::stderr().lock(), "warning: {warning}")?;
+    }
+    if let Some(message) = result["refinement"]["message"].as_str() {
+        writeln!(std::io::stderr().lock(), "warning: {message}")?;
+    }
+    let status = result["status"].as_str().unwrap_or("unknown");
+    let text = match (status, result["pseudocode"].as_str()) {
+        ("complete" | "partial", Some(text)) => text,
+        ("preparing", _) => bail!("preparing: run the same command again or increase --budget-ms"),
+        _ => {
+            let message = result["message"].as_str().unwrap_or("no native pseudocode");
+            bail!("{status}: {message} Run without --emit-c for details.");
+        }
+    };
+    // Ordinary pages always return at least one line, even above the byte
+    // budget. Check the actual bytes after the read-time layers, too.
+    if result["complete_text"] != true || text.len() > max_bytes {
+        let limit = onecall::MAX_DECOMPILE_BYTES;
+        if max_bytes < limit {
+            bail!(
+                "incomplete pseudocode: increase --max-bytes up to {limit} for the whole function"
+            );
+        }
+        bail!("pseudocode exceeds --max-bytes {limit}. Run without --emit-c to page the text.");
+    }
+    c_export::validate(result)?;
+
+    // A hybrid PE's code ranges can use different instruction sets. Read
+    // the exact pinned graph's metadata, skipping all of its blocks.
+    let entry = onecall::debugger::parse_hex(result["address"].as_str().context("missing entry")?)?;
+    let pin = result["decompilation"]["graph_artifact_id"]
+        .as_str()
+        .context("missing decompilation graph pin")?;
+    ensure!(
+        result["binary_id"] == session.binary_id && result["graph"]["artifact_id"] == pin,
+        "decompilation does not match the selected binary and graph"
+    );
+    let blocks = usize::try_from(
+        result["graph"]["block_count"]
+            .as_u64()
+            .context("missing graph block count")?,
+    )?;
+    let graph = store::read_function_page_artifact(
+        session.root,
+        session.binary_id,
+        entry,
+        blocks,
+        1,
+        Some(pin),
+    )
+    .context("reading the pinned graph's architecture")?;
+    ensure!(
+        graph.artifact_id == pin
+            && graph.block_count == blocks
+            && graph.status == result["graph"]["status"],
+        "the pinned graph does not match the decompilation"
+    );
+    // Address spellings alone are not evidence. Use only the exact page
+    // still held by this session, without a second read of the store.
+    let lines = result["decompilation"]["artifact_id"]
+        .as_str()
+        .and_then(|id| {
+            let count = usize::try_from(result["lines_returned"].as_u64()?).ok()?;
+            session.returned_lines(entry, id, 0, count)
+        });
+    let source = c_export::render(
+        result,
+        &graph.architecture,
+        lines
+            .as_ref()
+            .map(|page| page.lines.as_slice())
+            .unwrap_or_default(),
+    )?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(source.as_bytes())
+        .and_then(|()| out.flush())
+        .context("writing C source to stdout")
 }
 
 /// A task that can answer a second time ([`onecall::Session::answer_again`]).
@@ -1631,6 +1735,15 @@ enum Command {
         /// Include supported static address computations and memory references.
         #[arg(long)]
         include_data: bool,
+        /// Function graphs the index may hold, from 1 to 1048576. Defaults to 262144.
+        #[arg(long, value_name = "N")]
+        max_graphs: Option<usize>,
+        /// Instructions the index may read, from 1 to 256000000. Defaults to 16000000.
+        #[arg(long, value_name = "N")]
+        max_instructions: Option<usize>,
+        /// Reference rows the index may hold, from 1 to 33554432. Defaults to 4194304.
+        #[arg(long, value_name = "N")]
+        max_references: Option<usize>,
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
@@ -1894,7 +2007,11 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         offset: usize,
         /// Pseudocode bytes to return before paging, up to 1048576.
-        #[arg(long, default_value_t = onecall::DEFAULT_DECOMPILE_BYTES)]
+        #[arg(
+            long,
+            default_value_t = onecall::DEFAULT_DECOMPILE_BYTES,
+            default_value_if("emit_c", "true", "1048576")
+        )]
         max_bytes: usize,
         /// Return source bytes per line and a control address for conditional lines.
         #[arg(long)]
@@ -1912,6 +2029,10 @@ enum Command {
         /// Print only the pseudocode text instead of the JSON result.
         #[arg(long)]
         text: bool,
+        /// Print inferred C to stdout. Requires the whole pseudocode in
+        /// one page (--max-bytes defaults to 1048576). Errors go to stderr.
+        #[arg(long, conflicts_with_all = ["text", "evidence"])]
+        emit_c: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -2588,6 +2709,36 @@ fn take_strict_path_trust(args: &mut Vec<OsString>) -> bool {
     args.len() != before
 }
 
+fn c_export_error(error: anyhow::Error) -> ! {
+    use std::io::Write;
+    let message = format!("{error:#}");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "zword decompile --emit-c: {}",
+        message.escape_debug()
+    );
+    std::process::exit(1);
+}
+
+/// Path trust must be set before parsing. Keep early errors off redirected
+/// C output, respecting the end of options for positional file names.
+fn startup_error(args: &[OsString], error: anyhow::Error) -> ! {
+    if args.get(1).is_some_and(|arg| arg == "decompile")
+        && args
+            .iter()
+            .skip(2)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--emit-c")
+    {
+        c_export_error(error);
+    }
+    println!(
+        "{}",
+        serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+    );
+    std::process::exit(1);
+}
+
 fn main() {
     let mut args: Vec<_> = std::env::args_os().collect();
     // Before any thread starts: the arena choice of glibc's allocator is
@@ -2602,11 +2753,7 @@ fn main() {
     // the environment, before anything opens the store.
     let strict = take_strict_path_trust(&mut args);
     if let Err(error) = zword::windows_path_trust::install_strict_path_trust(strict) {
-        println!(
-            "{}",
-            serde_json::json!({ "status": "error", "message": format!("{error:#}") })
-        );
-        std::process::exit(1);
+        startup_error(&args, error);
     }
     // The operator override of the Windows access-control check comes from
     // the environment only; say so when it is in effect.
@@ -2616,15 +2763,10 @@ fn main() {
                 eprintln!("zword: {note}");
             }
         }
-        Err(error) => {
-            println!(
-                "{}",
-                serde_json::json!({ "status": "error", "message": format!("{error:#}") })
-            );
-            std::process::exit(1);
-        }
+        Err(error) => startup_error(&args, error),
     }
     let (command, store) = parse_command(&args);
+    let emit_c = matches!(&command, Command::Decompile { emit_c: true, .. });
     let result = run_with_store(command, store.as_deref(), &args);
     // An access list entry of an orphaned SID was ignored: say which.
     for note in zword::windows_path_trust::take_ignored_notes() {
@@ -2639,6 +2781,9 @@ fn main() {
         );
     }
     if let Err(error) = result {
+        if emit_c {
+            c_export_error(error);
+        }
         // The reply is already printed and its status says why.
         if error.is::<ReportedFailure>() {
             std::process::exit(1);
@@ -4005,7 +4150,26 @@ fn run(command: Command) -> Result<()> {
                 65_536,
                 4_096,
             )?;
-            let callees = decompile::callees::for_binary(&store_path, &binary_id, None);
+            let callees =
+                match decompile::callees::for_decompilation(&store_path, &binary_id, &graph) {
+                    Ok(names) => names,
+                    Err(error) => {
+                        // Without an explicit pin we only now know which graph
+                        // to look up. Its stored answer needs no live snapshot.
+                        if graph_artifact_id.is_none()
+                            && let Some(saved) = decompile::pipeline::cached_current_for_pin(
+                                &store_path,
+                                &binary_id,
+                                address,
+                                &graph_id,
+                            )?
+                        {
+                            println!("{}", serde_json::to_string(&saved)?);
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                };
             let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
             let saved = decomp_store::save_output(&store_path, &binary_id, &graph_id, &output)?;
             println!("{}", serde_json::to_string(&saved)?);
@@ -4299,10 +4463,15 @@ fn run(command: Command) -> Result<()> {
             binary_id,
             sweep_id,
             include_data,
+            max_graphs,
+            max_instructions,
+            max_references,
             store,
         } => {
+            let budget =
+                references::IndexBudget::new(max_graphs, max_instructions, max_references)?;
             let index =
-                references::build_with_options(&store, &binary_id, &sweep_id, include_data)?;
+                references::build_with_budget(&store, &binary_id, &sweep_id, include_data, budget)?;
             println!("{}", serde_json::to_string(&index)?);
         }
         Command::XrefTo {
@@ -4353,9 +4522,11 @@ fn run(command: Command) -> Result<()> {
             count,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
-            let source = native_view::ImageSource::resolve_observed(&path, |parent| {
-                store::open_snapshot(&store, parent)
-            })?;
+            let source = native_view::ImageSource::resolve_with_limits(
+                &path,
+                |id, limit| store::open_snapshot_with_max_bytes(&store, id, limit),
+                false,
+            )?;
             let image = source.open()?;
             let mut reply = serde_json::to_value(zword::instruction_window::instructions_at(
                 &image, address, count,
@@ -4624,7 +4795,19 @@ fn run(command: Command) -> Result<()> {
             entry,
             export,
             text,
+            emit_c,
         } => {
+            if emit_c {
+                anyhow::ensure!(
+                    offset == 0,
+                    "C export requires the whole function. Omit --offset or set it to 0."
+                );
+                anyhow::ensure!(
+                    (1..=onecall::MAX_DECOMPILE_BYTES).contains(&max_bytes),
+                    "--max-bytes must be between 1 and {}",
+                    onecall::MAX_DECOMPILE_BYTES
+                );
+            }
             let special = entry || export.is_some();
             anyhow::ensure!(
                 !(special && function.is_some()),
@@ -4666,7 +4849,9 @@ fn run(command: Command) -> Result<()> {
                     onecall::decompile(session, subject, options)
                 })
             };
-            if text {
+            if emit_c {
+                target.run_c(max_bytes, &task)?
+            } else if text {
                 anyhow::ensure!(!evidence, "--text and --evidence cannot be combined");
                 target.run_text(&detail, &task)?
             } else {
@@ -5703,6 +5888,35 @@ mod bootstrap_dispatch_tests {
         }
         let (inspect, store) = parse_command(&argv(&["zword", "inspect", "binary"]));
         assert!(store.is_none() && matches!(inspect, Command::Inspect(_)));
+    }
+}
+
+#[cfg(test)]
+mod decompile_parser_tests {
+    use super::*;
+
+    #[test]
+    fn only_c_export_defaults_to_the_largest_pseudocode_page() {
+        for (flags, expected) in [
+            ("", onecall::DEFAULT_DECOMPILE_BYTES),
+            ("--text", onecall::DEFAULT_DECOMPILE_BYTES),
+            ("--emit-c", onecall::MAX_DECOMPILE_BYTES),
+            ("--max-bytes 100 --emit-c", 100),
+            (
+                "--emit-c --max-bytes 262144",
+                onecall::DEFAULT_DECOMPILE_BYTES,
+            ),
+        ] {
+            let args: Vec<_> = ["zword", "decompile", "binary", "main"]
+                .into_iter()
+                .chain(flags.split_whitespace())
+                .map(OsString::from)
+                .collect();
+            let (Command::Decompile { max_bytes, .. }, _) = parse_command(&args) else {
+                panic!("expected decompile");
+            };
+            assert_eq!(max_bytes, expected, "{flags}");
+        }
     }
 }
 

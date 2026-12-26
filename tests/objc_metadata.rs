@@ -480,6 +480,52 @@ fn sweep_discovery_starts_functions_at_the_methods_the_metadata_lists() {
     }
 }
 
+/// The v183 slice policy found these starts even on x86-64. Switching to
+/// x64 rendering must not lose them when metadata is the only evidence.
+#[test]
+fn universal_x64_sweep_keeps_the_runtime_method_starts() {
+    let mut m = fixture(CPU_TYPE_X86_64);
+    for imp in [0x1000, 0x1010, 0x1020, 0x1030, 0x1040] {
+        m.bytes(a(imp), &[0xc3]);
+    }
+    let thin = m.finish();
+    let mut fat = Vec::new();
+    for word in [
+        0xcafe_babe,
+        1,
+        CPU_TYPE_X86_64,
+        0,
+        4096,
+        thin.len() as u32,
+        12,
+    ] {
+        fat.extend_from_slice(&word.to_be_bytes());
+    }
+    fat.resize(4096, 0);
+    fat.extend_from_slice(&thin);
+    let scratch = common::Scratch::new("objc-x64-slice");
+    let source = scratch.file("objc.fat", &fat);
+    let root = scratch.path().join("store");
+    let parent = store::snapshot_input(&source, &root, 1 << 20).unwrap();
+    let (view, _) =
+        zword::macho_slice_view::select(&root, &parent.path, &parent.binary_id, 0).unwrap();
+    let limits = DiscoveryLimits {
+        max_scan_bytes: 0,
+        ..Default::default()
+    };
+    let plan = sweep::prepare_sweep(&root, &view.binary_id, limits).unwrap();
+    let page = sweep::read_sweep_page(&root, &view.binary_id, &plan.sweep_id, 0, 64).unwrap();
+    let method = page
+        .entries
+        .iter()
+        .map(|entry| &entry.candidate)
+        .find(|candidate| candidate.address == a(0x1010))
+        .expect("the slice must retain Foo's metadata-only start");
+    assert_eq!(method.name.as_deref(), Some("-[Foo doThing:with:]"));
+    assert_eq!(method.evidence, [CandidateEvidence::MachoObjcMetadata]);
+    assert_eq!(method.confidence, CandidateConfidence::RuntimeTable);
+}
+
 #[test]
 fn hostile_counts_offsets_and_pointers_give_partial_or_failed_records() {
     let mut m = fixture(CPU_TYPE_ARM64);

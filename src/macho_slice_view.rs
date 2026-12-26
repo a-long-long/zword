@@ -101,12 +101,21 @@ fn publish_slice(
         parent_binary_id: parent_binary_id.to_ascii_lowercase(),
         index,
     };
-    let mut encoded = [0; VIEW_BYTES];
-    encoded[..8].copy_from_slice(MAGIC);
-    encoded[8..72].copy_from_slice(view.parent_binary_id.as_bytes());
-    encoded[72..].copy_from_slice(&u64::try_from(index)?.to_le_bytes());
-    let snapshot = native_view::publish(root, &encoded)?;
+    let snapshot = native_view::publish(root, &view.encode()?)?;
     Ok((snapshot, view))
+}
+
+impl MachoSliceView {
+    /// The bytes whose digest identifies this slice, including when the
+    /// descriptor is absent and only the verified parent is available.
+    pub(crate) fn encode(&self) -> Result<[u8; VIEW_BYTES]> {
+        store::validate_binary_id(&self.parent_binary_id)?;
+        let mut encoded = [0; VIEW_BYTES];
+        encoded[..8].copy_from_slice(MAGIC);
+        encoded[8..72].copy_from_slice(self.parent_binary_id.as_bytes());
+        encoded[72..].copy_from_slice(&u64::try_from(self.index)?.to_le_bytes());
+        Ok(encoded)
+    }
 }
 
 /// Read an original slice-relative byte range from a verified parent snapshot.

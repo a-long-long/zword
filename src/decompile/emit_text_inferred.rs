@@ -244,9 +244,13 @@ impl Printer<'_> {
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
                 Some(Decl::Bool) => CTy::S(32),
-                Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_) | Decl::String) => {
-                    CTy::Other
-                }
+                Some(
+                    Decl::Pointer(_)
+                    | Decl::VoidPointer
+                    | Decl::StringSlot
+                    | Decl::Struct(_)
+                    | Decl::String,
+                ) => CTy::Other,
                 Some(Decl::Int32) => CTy::I(32),
                 Some(Decl::Int64) => CTy::I(64),
                 None => promoted(bits),
@@ -277,8 +281,9 @@ impl Printer<'_> {
                     CTy::I(32)
                 } else if let Some(Decl::Int64) = self.decls.param(var) {
                     CTy::I(64)
-                } else if let Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_)) =
-                    self.decls.param(var)
+                } else if let Some(
+                    Decl::Pointer(_) | Decl::VoidPointer | Decl::StringSlot | Decl::Struct(_),
+                ) = self.decls.param(var)
                 {
                     CTy::Other
                 } else {
@@ -808,8 +813,9 @@ impl Printer<'_> {
                 Op::Load { .. } => {
                     if let Some(&entry) = self.decls.forwarded.get(&id)
                         && let Op::LiveIn(register) = self.function.value(entry).op
-                        && let Some(decl @ (Decl::Pointer(_) | Decl::VoidPointer)) =
-                            self.decls.param(register)
+                        && let Some(
+                            decl @ (Decl::Pointer(_) | Decl::VoidPointer | Decl::StringSlot),
+                        ) = self.decls.param(register)
                     {
                         return Some(decl);
                     }
@@ -1059,7 +1065,7 @@ impl Printer<'_> {
     pub(super) fn pointer_expression(&self, id: ValueId) -> bool {
         if matches!(
             self.pointer_decl(id),
-            Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::VoidPointer)
+            Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::VoidPointer | Decl::StringSlot)
         ) || self.decls.taken_slot(id).is_some()
             || self.object_address(id).is_some()
             || self.string_var(id)
@@ -1074,6 +1080,12 @@ impl Printer<'_> {
                 .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    pub(super) fn string_slot(&self, address: ValueId, bits: u16) -> bool {
+        self.decls.string_slots
+            && bits == 64
+            && self.pointer_decl(address) == Some(Decl::StringSlot)
+    }
+
     /// An access of `bits` at `address` through a typed pointer: `*p` at
     /// the pointer, `p[k]` at a step of whole elements, `p[x]` at a byte
     /// pointer plus an integer. False when the address is no such pointer.
@@ -1085,7 +1097,14 @@ impl Printer<'_> {
         address: ValueId,
     ) -> bool {
         let value = self.function.value(id);
-        if self.typed_pointer(address) == Some(bits) {
+        let slot = self.string_slot(address, bits);
+        if slot || self.typed_pointer(address) == Some(bits) {
+            // A plain word load needs the same unsigned bits even when
+            // the C lvalue is now a char pointer. A load used as a typed
+            // pointer already has its own explicit dereference cast.
+            if slot && matches!(value.op, Op::Load { .. }) {
+                self.cast(line, id, "uint64_t");
+            }
             self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
             self.pointer_ok = Some(address);
             self.operand(line, address, UNARY);

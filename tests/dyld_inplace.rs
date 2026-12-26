@@ -428,6 +428,146 @@ fn a_changed_or_moved_cache_file_is_reported_not_analysed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn replace_preserving_size_and_mtime(path: &Path, bytes: &[u8]) {
+    let metadata = std::fs::metadata(path).unwrap();
+    assert_eq!(metadata.len(), bytes.len() as u64);
+    std::fs::rename(path, path.with_extension("previous")).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn a_replaced_descriptor_resolves_its_own_image_even_when_sources_are_unchanged() {
+    use zword::{dyld_view, native_view::ImageSource};
+
+    let dir = scratch("descriptor");
+    let main = write(&Spec::new(Arch::Arm64e, Slide::V5), &dir);
+    let store = dir.join("store");
+    let descriptor = dir.join("descriptor");
+    let bytes = |selector| {
+        let selected = dyld_view::open_cache_image(&store, &main, selector, u64::MAX).unwrap();
+        std::fs::read(selected.snapshot).unwrap()
+    };
+    let index = || {
+        let ImageSource::Dyld { image_index, .. } =
+            ImageSource::resolve_in_store(&store, &descriptor).unwrap()
+        else {
+            panic!("expected dyld view");
+        };
+        image_index
+    };
+    std::fs::write(&descriptor, bytes("0")).unwrap();
+    age(&descriptor);
+    assert_eq!(index(), 0);
+    replace_preserving_size_and_mtime(&descriptor, &bytes("1"));
+    assert_eq!(index(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_verification_rehashes_every_source_on_repeated_resolution() {
+    use std::sync::atomic::Ordering;
+    use zword::{dyld_inplace, native_view::ImageSource, snapshot_verify::FULL_HASHES};
+
+    // Isolate the process-wide verification mode and hash counter.
+    if !std::env::var_os("ZWORD_FULL_VERIFY").is_some_and(|value| value == "1") {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .env("ZWORD_FULL_VERIFY", "1")
+            .args([
+                "--exact",
+                "full_verification_rehashes_every_source_on_repeated_resolution",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = scratch("full-verify");
+    let main = write(
+        &Spec::new(Arch::Arm64e, Slide::V5).split().symbols_file(),
+        &dir,
+    );
+    let store = dir.join("store");
+    let view = dyld_inplace::open_cache_image(&store, &main, "libfoo", u64::MAX).unwrap();
+    for _ in 0..2 {
+        let before = FULL_HASHES.load(Ordering::Relaxed);
+        ImageSource::resolve_in_store(&store, &view.snapshot)
+            .unwrap()
+            .open()
+            .unwrap();
+        assert!(FULL_HASHES.load(Ordering::Relaxed) - before >= view.cache_files as u64);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run the library calls in one process so both the verified source paths and
+/// the decoded symbols from the previous selection are still cached.
+#[test]
+fn reselecting_replaced_files_at_the_same_paths_uses_the_new_symbols() {
+    use zword::{discovery, dyld_inplace, native_view::ImageSource};
+
+    let spec = Spec::new(Arch::Arm64e, Slide::V5);
+    for (name, spec, suffix, address, before, after) in [
+        ("main", spec.clone(), "", BAR, "_bar", "_baz"),
+        ("linkedit", spec.clone().split(), ".02", FOO, "_foo", "_new"),
+        (
+            "symbols",
+            spec.split().symbols_file(),
+            ".symbols",
+            BAR,
+            "_bar",
+            "_baz",
+        ),
+    ] {
+        let dir = scratch(name);
+        let main = write(&spec, &dir);
+        let store = dir.join("store");
+        let select = || dyld_inplace::open_cache_image(&store, &main, "libfoo", u64::MAX).unwrap();
+        let resolve = |path: &Path| ImageSource::resolve_in_store(&store, path);
+        let symbol = |path: &Path| {
+            let image = resolve(path).unwrap().open().unwrap();
+            discovery::discover(&image, Default::default())
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.address == address)
+                .unwrap()
+                .name
+                .unwrap()
+        };
+        let first = select();
+        assert_eq!(symbol(&first.snapshot), before, "{name}");
+
+        // Replace just one source. Keep its size, UUID and modification time.
+        let source = main.with_file_name(format!("dyld_shared_cache_test{suffix}"));
+        let mut bytes = std::fs::read(&source).unwrap();
+        let mut changed = 0;
+        for i in 0..bytes.len() - before.len() {
+            if bytes[i + before.len()] == 0 && bytes[i..].starts_with(before.as_bytes()) {
+                bytes[i..i + before.len()].copy_from_slice(after.as_bytes());
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+        replace_preserving_size_and_mtime(&source, &bytes);
+
+        let second = select();
+        assert_ne!(first.binary_id, second.binary_id);
+        assert_eq!(second.image_index, first.image_index);
+        assert_eq!(symbol(&second.snapshot), after, "{name}");
+        let error = resolve(&first.snapshot).err().expect("stale path reused");
+        assert!(
+            error.to_string().contains("changed since it was selected"),
+            "{error:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn copy_and_sparse_are_exclusive() {
     let dir = scratch("modes");

@@ -76,22 +76,63 @@ pub(super) fn pure_routine(name: &str) -> bool {
     )
 }
 
+/// The decoder work the names of one class model may cost in all: the
+/// typeinfo names, the names bound to vtable slots and every function
+/// symbol are the image's, and a table of costly ones is not decoded name
+/// by name without end. A name the work no longer covers is treated as one
+/// the decoder refuses (a class keeps its raw name, a symbol names no
+/// member), and the model says that it is partial ([`Names::limited`]).
+pub(super) struct Names(std::cell::RefCell<crate::symbols::NameWork>);
+
+impl Names {
+    pub(super) fn new() -> Self {
+        Self(std::cell::RefCell::new(
+            crate::symbols::NameWork::for_classes(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn within(work: crate::symbols::NameWork) -> Self {
+        Self(std::cell::RefCell::new(work))
+    }
+
+    /// Whether a name was not decoded because the work ran out.
+    pub(super) fn limited(&self) -> bool {
+        self.0.borrow().limited()
+    }
+
+    /// What the model says when it was.
+    pub(super) const LIMITED: &str = "C++ names were decoded only until the class model reached \
+         its bound on decoding work: a class read after that keeps its mangled name, and \
+         function symbols read after that name no constructor, destructor or method";
+
+    fn symbol(&self, raw: &str) -> Option<demangle::ItaniumSymbol> {
+        let mut work = self.0.borrow_mut();
+        demangle::itanium_symbol_within(raw, work.decoder()?).ok()
+    }
+
+    fn ty(&self, body: &str) -> Option<String> {
+        let mut work = self.0.borrow_mut();
+        demangle::itanium_type_within(body, work.decoder()?).ok()
+    }
+}
+
 /// A typeinfo name string as shown: `(shown, raw, demangled)`.
-fn type_name(raw: &str) -> (String, bool) {
+fn type_name(raw: &str, names: &Names) -> (String, bool) {
     // GCC marks a type local to a translation unit with a leading '*'.
     let body = raw.strip_prefix('*').unwrap_or(raw);
-    match demangle::itanium_type(body) {
+    match names.ty(body) {
         Some(name) => (name, true),
         None => (raw.to_owned(), false),
     }
 }
 
 /// The class a `_ZTI` symbol names, for an imported base.
-fn typeinfo_symbol_name(symbol: &str) -> Option<String> {
+fn typeinfo_symbol_name(symbol: &str, names: &Names) -> Option<String> {
     let symbol = symbol.split('@').next().unwrap_or(symbol);
     let symbol = symbol.strip_prefix("__imp_").unwrap_or(symbol);
     let body = undecorated(symbol).strip_prefix("_ZTI")?;
-    demangle::itanium_type(body).or_else(|| Some(body.to_owned()))
+    names.ty(body).or_else(|| Some(body.to_owned()))
 }
 
 /// MinGW's version 2 runtime pseudo-relocations: `{0, 0, 1}` then
@@ -341,13 +382,13 @@ pub(super) enum BaseRef {
     Imported(String),
 }
 
-pub(super) fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
+pub(super) fn base_ref(data: &Data, at: u64, names: &Names) -> Option<BaseRef> {
     if data.defined.contains_key(&at) {
         return data.pointer(at).map(BaseRef::Local);
     }
     if let Some(name) = data.bound(at) {
         return Some(BaseRef::Imported(
-            typeinfo_symbol_name(name).unwrap_or_else(|| name.to_owned()),
+            typeinfo_symbol_name(name, names).unwrap_or_else(|| name.to_owned()),
         ));
     }
     // A zero word is not a typeinfo object: the base is unreadable, not a
@@ -357,7 +398,13 @@ pub(super) fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
         .map(BaseRef::Local)
 }
 
-pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut ClassModel) {
+pub(super) fn read(
+    image: &Image,
+    data: &Data,
+    symbols: &Symbols,
+    model: &mut ClassModel,
+    decoder: &Names,
+) {
     let (found, truncated) = typeinfos(image, data, symbols);
     if truncated {
         model.reason("more typeinfo objects or typeinfo-class vtables than are read");
@@ -401,7 +448,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         if raw.is_empty() {
             continue;
         }
-        let (name, demangled) = type_name(&raw);
+        let (name, demangled) = type_name(&raw, decoder);
         let count = if kind == "vmi_class" {
             data.u32(address + 2 * w + 4).unwrap_or(0) as usize
         } else {
@@ -444,7 +491,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
     for (&address, &index) in &class_at {
         let kind = model.classes[index].kind;
         match kind {
-            Some("si_class") => match base_ref(data, address + 2 * w).and_then(resolve) {
+            Some("si_class") => match base_ref(data, address + 2 * w, decoder).and_then(resolve) {
                 Some((name, class)) => model.classes[index].bases.push(Base {
                     name,
                     class,
@@ -464,7 +511,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                 for base in 0..count.min(MAX_BASES) as u64 {
                     let entry = address + 2 * w + 8 + 2 * w * base;
                     let (Some((name, class)), Some(flags)) = (
-                        base_ref(data, entry).and_then(resolve),
+                        base_ref(data, entry, decoder).and_then(resolve),
                         data.signed_word(entry + w),
                     ) else {
                         model.classes[index].bases_partial = true;
@@ -537,7 +584,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             let function = pure_routine(bare)
                 || (bare.starts_with("_Z")
                     && !bare.starts_with("_ZT")
-                    && demangle::itanium_symbol(bare).is_some_and(|symbol| {
+                    && decoder.symbol(bare).is_some_and(|symbol| {
                         symbol.special.is_none() && symbol.text.contains('(')
                     }));
             if !function {
@@ -653,7 +700,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
 
 /// Members, constructors and destructors named by the image's function
 /// symbols (Itanium `_Z` and MSVC `?` names).
-pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel) {
+pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel, names: &Names) {
     if model.classes.is_empty() {
         return;
     }
@@ -666,7 +713,7 @@ pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel) {
             raw.as_str()
         };
         let (scope, text, structor) = if raw.starts_with("_Z") {
-            let Some(symbol) = demangle::itanium_symbol(raw) else {
+            let Some(symbol) = names.symbol(raw) else {
                 continue;
             };
             if symbol.special.is_some() {
@@ -753,7 +800,7 @@ mod fuzz_regressions {
         };
         let mut model = ClassModel::empty(&image);
 
-        super::read(&image, &data, &symbols, &mut model);
+        super::read(&image, &data, &symbols, &mut model, &super::Names::new());
 
         assert_eq!(model.abi, Abi::Itanium);
         assert!(model.classes.is_empty());

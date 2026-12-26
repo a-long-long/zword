@@ -957,6 +957,63 @@ fn unknown_relocation_types_are_reported_not_applied() {
     assert_eq!(x86_rel32_target(&image, 0x1007f, 5), 0x12000);
 }
 
+/// A relocation section whose `sh_link` is not the object's symbol table:
+/// its rows are unapplied relocations like any other. The calls they leave
+/// (`e8 00 00 00 00`, a call to the next instruction) are pointed at the
+/// marker, and one warning counts the sections.
+#[test]
+fn relocation_sections_of_another_symbol_table_mark_their_calls() {
+    let mut object = read_fixture("demo-x86_64.o");
+    // The section header table (e_shoff at 0x28, 64-byte headers): header 2
+    // is .rela.text, sh_link at +40 is 13 (.symtab). It becomes 14 (.strtab).
+    let table = u64::from_le_bytes(object[0x28..0x30].try_into().unwrap()) as usize;
+    let link = table + 2 * 64 + 40;
+    assert_eq!(object[link..link + 4], 13u32.to_le_bytes());
+    object[link..link + 4].copy_from_slice(&14u32.to_le_bytes());
+    let layout = zword::elf_rel::layout(&object, "t").unwrap();
+    let report = &layout.report;
+    // The ten rows of .rela.text (demo-x86_64.o.readelf.txt); the eight of
+    // the other two tables are applied as before.
+    assert_eq!(report.relocations_unapplied, 10, "{report:?}");
+    assert_eq!(report.relocations_applied, 8);
+    assert!(
+        report.unapplied_examples[0].contains("its relocation section names another symbol table"),
+        "{:?}",
+        report.unapplied_examples
+    );
+    let counted: Vec<&String> = report
+        .warnings
+        .iter()
+        .filter(|w| w.contains("name a symbol table other than the object's"))
+        .collect();
+    assert_eq!(counted.len(), 1, "{:?}", report.warnings);
+    assert!(
+        counted[0].starts_with("1 relocation sections name a symbol table")
+            && counted[0].contains("(first: .rela.text, index 2)")
+            && counted[0].ends_with("their 10 relocations were not applied"),
+        "{}",
+        counted[0]
+    );
+    // No import is made from rows whose symbols are unknown, so the marker
+    // is on the page after the guard page that follows the data.
+    assert!(report.externs.is_empty(), "{:?}", report.externs);
+    // The four PLT32 calls (at 0x2e, 0x7f, 0x95 and 0xae) reach the marker.
+    assert_eq!(report.unresolved_branches, 4);
+    let scratch = Scratch::new("foreign-table");
+    let image = Image::open(&scratch.file("laid-out", &layout.bytes)).unwrap();
+    let marker = x86_rel32_target(&image, 0x1002e, 5);
+    assert_eq!(bytes_at(&image, marker, 2), [0x0f, 0x0b]);
+    for call in [0x1007f, 0x10095, 0x100ae] {
+        assert_eq!(x86_rel32_target(&image, call, 5), marker, "{call:#x}");
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("__zword_unresolved_relocation"))
+    );
+}
+
 /// Without unresolved branches the marker is not placed (its page stays
 /// unmapped) and the layout is the one the address tests above pin.
 #[test]
@@ -1222,5 +1279,174 @@ fn real_kernel_modules_lay_out() {
             path.display(),
             layout.report.unapplied_examples
         );
+    }
+}
+
+/// The layout version is 2, as in 0.2.3, and the layouts of the objects
+/// compilers write are byte for byte the ones 0.2.3 wrote: the hashes
+/// below are of the output of the layout module of the 0.2.3 release
+/// (src/elf_rel.rs as tagged, built on its own) for these fixtures with
+/// the source name "pin". Derived images are found through a pointer file
+/// named for the version and are identified by a hash of these bytes, so
+/// a store written by 0.2.3 keeps resolving to the same images. What the
+/// version does not cover is argued at `elf_rel::LAYOUT_VERSION`: the
+/// bytes differ from 0.2.3 only for objects with a relocation section of
+/// another symbol table (the two tests above and below), and for ELF32 ARM
+/// objects, which 0.2.3 refused.
+#[test]
+fn layouts_of_compiler_objects_are_the_bytes_of_the_0_2_3_layout() {
+    use sha2::{Digest, Sha256};
+    assert_eq!(zword::elf_rel::LAYOUT_VERSION, 2);
+    assert_eq!(zword::image::OBJECT_LAYOUT_POINTER, "object-layout-v2.id");
+    for (name, length, sha256) in [
+        (
+            "big-gcc-medium.o",
+            11896,
+            "b6ea9c2ba837bd10b0865792358c93dbbaa4cffc5d00921790c0575f8c44e789",
+        ),
+        (
+            "big64-clang-aarch64.o",
+            11429,
+            "b83a84eb21b4aa6bd4d7b405501a3ad2ed7c4000b14d14c212022a3aefd4c3b5",
+        ),
+        (
+            "demo-aarch64.o",
+            16784,
+            "4781e87a18d0b3648654a2cbac86a7387e2d4136e6d86b80802c96cc50da6849",
+        ),
+        (
+            "demo-x86_64.o",
+            16968,
+            "59260f6588181b820f27523ac47ff069aa9062e42922a65ebd1f5201fcc5e0e2",
+        ),
+        (
+            "module-x86_64.o",
+            12547,
+            "59fd2b54d26d29973e19478f3d4050284a83a53be81d9401ce7e8ebebf6cff18",
+        ),
+    ] {
+        let layout = zword::elf_rel::layout(&read_fixture(name), "pin").unwrap();
+        assert_eq!(layout.report.layout_version, 2, "{name}");
+        assert_eq!(layout.bytes.len(), length, "{name}");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&layout.bytes)),
+            sha256,
+            "{name}"
+        );
+    }
+}
+
+/// demo-x86_64.o with `.rela.text` naming `.strtab` as its symbol table
+/// and `copies` more section headers of the same table.
+fn object_with_shared_foreign_tables(copies: usize) -> Vec<u8> {
+    let mut object = read_fixture("demo-x86_64.o");
+    // The section header table (e_shoff at 0x28, e_shnum at 0x3c, 64-byte
+    // headers) is the last thing in the file; header 2 is .rela.text (240
+    // bytes at 0x470, sh_link 13 at +40).
+    let table = u64::from_le_bytes(object[0x28..0x30].try_into().unwrap()) as usize;
+    let count = usize::from(u16::from_le_bytes(object[0x3c..0x3e].try_into().unwrap()));
+    assert_eq!((count, table + 64 * count), (16, object.len()));
+    let link = table + 2 * 64 + 40;
+    assert_eq!(object[link..link + 4], 13u32.to_le_bytes());
+    object[link..link + 4].copy_from_slice(&14u32.to_le_bytes());
+    let header = object[table + 2 * 64..table + 3 * 64].to_vec();
+    for _ in 0..copies {
+        object.extend_from_slice(&header);
+    }
+    object[0x3c..0x3e].copy_from_slice(&((count + copies) as u16).to_le_bytes());
+    object
+}
+
+/// Relocation sections of another symbol table are counted apart from the
+/// object's own relocations. 0.2.3 skipped such a section unread, so its
+/// rows counted toward neither the relocation limit nor the bytes the
+/// tables may take, and an object whose section headers share one such
+/// table past what the object has bytes for was laid out. It still is:
+/// as many tables as the object has bytes for are visited (their calls
+/// reach the marker), the rest are counted as unapplied without being
+/// read, and the warning says so.
+#[test]
+fn shared_tables_of_another_symbol_table_do_not_refuse_the_object() {
+    // 201 headers of 240 bytes of rows: 48,240 bytes in an object of
+    // 2,744 + 200 * 64 = 15,544 bytes, which has bytes for 64 tables.
+    let object = object_with_shared_foreign_tables(200);
+    assert_eq!(object.len(), 15_544);
+    let layout = zword::elf_rel::layout(&object, "t").unwrap();
+    let report = &layout.report;
+    assert_eq!(report.relocations_unapplied, 2010, "{report:?}");
+    assert_eq!(report.relocations_applied, 8);
+    let counted: Vec<&String> = report
+        .warnings
+        .iter()
+        .filter(|w| w.contains("name a symbol table other than the object's"))
+        .collect();
+    assert_eq!(counted.len(), 1, "{:?}", report.warnings);
+    assert!(
+        counted[0].starts_with("201 relocation sections name a symbol table")
+            && counted[0].contains(
+                "their 2010 relocations were not applied; 1370 of those rows, in 137 of the \
+                 sections, are past what is read of them"
+            )
+            && counted[0].ends_with("so a branch there keeps its stored displacement"),
+        "{}",
+        counted[0]
+    );
+    // The four calls of the visited rows reach the marker, each once.
+    assert_eq!(report.unresolved_branches, 4);
+    let scratch = Scratch::new("foreign-shared");
+    let image = Image::open(&scratch.file("laid-out", &layout.bytes)).unwrap();
+    let marker = x86_rel32_target(&image, 0x1002e, 5);
+    assert_eq!(bytes_at(&image, marker, 2), [0x0f, 0x0b]);
+    for call in [0x1007f, 0x10095, 0x100ae] {
+        assert_eq!(x86_rel32_target(&image, call, 5), marker, "{call:#x}");
+    }
+
+    // Within what the object has bytes for, every table is visited and
+    // the warning is the one of a single such section.
+    let layout = zword::elf_rel::layout(&object_with_shared_foreign_tables(3), "t").unwrap();
+    assert_eq!(layout.report.relocations_unapplied, 40);
+    assert!(
+        layout.report.warnings.iter().any(|w| w
+            .starts_with("4 relocation sections name a symbol table")
+            && w.ends_with("their 40 relocations were not applied")),
+        "{:?}",
+        layout.report.warnings
+    );
+
+    // The object's own tables keep their limits: the same headers with the
+    // object's symbol table are refused.
+    let mut own = object;
+    let table = u64::from_le_bytes(own[0x28..0x30].try_into().unwrap()) as usize;
+    for index in std::iter::once(2).chain(16..216) {
+        let link = table + index * 64 + 40;
+        own[link..link + 4].copy_from_slice(&13u32.to_le_bytes());
+    }
+    let Err(error) = zword::elf_rel::layout(&own, "t") else {
+        panic!("shared tables of the object's symbol table were laid out");
+    };
+    assert!(
+        format!("{error:#}").contains("section headers share one table"),
+        "{error:#}"
+    );
+}
+
+/// The object of the test above, damaged in its section header table and
+/// file header: it lays out or is refused, within bounds.
+#[test]
+fn damaged_objects_with_shared_foreign_tables_never_panic() {
+    let original = object_with_shared_foreign_tables(40);
+    let table = u64::from_le_bytes(original[0x28..0x30].try_into().unwrap()) as usize;
+    let places = (0..64)
+        .chain(table..table + 4 * 64)
+        .chain(original.len() - 128..original.len());
+    for at in places {
+        for value in [0x00, 0xff, 0x7f, 0x80, 0x0d] {
+            let mut bytes = original.clone();
+            bytes[at] = value;
+            if let Ok(layout) = zword::elf_rel::layout(&bytes, "t") {
+                assert!(layout.bytes.len() < 64 << 20, "{at}: unbounded output");
+                assert!(serde_json::to_vec(&layout.report).unwrap().len() < 1 << 20);
+            }
+        }
     }
 }

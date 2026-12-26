@@ -6,6 +6,7 @@
 //! default, so a newer server that adds fields keeps working. Anything the
 //! GUI needs but cannot find is reported, never invented.
 
+use super::states::{IndexState, LimitHit, Refinement, StateNote, UnappliedRelocations, Unknowns};
 use super::text;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -436,6 +437,8 @@ pub struct FunctionPage {
     pub not_read: Vec<String>,
     /// Executable bytes no discovery reached (`index.unexplored_bytes`).
     pub unexplored_bytes: Option<u64>,
+    /// The index summary's own status, whole warnings and name details.
+    pub index: IndexState,
 }
 
 impl FunctionPage {
@@ -455,6 +458,7 @@ impl FunctionPage {
             message: reply["message"].as_str().map(text::label),
             not_read: string_list(&reply["index"]["not_read"]),
             unexplored_bytes: reply["index"]["unexplored_bytes"].as_u64(),
+            index: IndexState::parse(reply),
         };
         if page.status.has_answer()
             && let Err(reason) = page.read_rows(reply)
@@ -752,6 +756,8 @@ pub struct Decompilation {
     pub binary_id: Option<String>,
     /// Function entry the server resolved.
     pub address: Option<u64>,
+    /// An ELF symbol declares the resolved start, independently of any indexed name or extent.
+    pub declared_elf_start: bool,
     pub name: Option<String>,
     pub annotated_name: Option<String>,
     pub annotated_comment: Option<String>,
@@ -789,6 +795,23 @@ pub struct Decompilation {
     pub note: Option<String>,
     /// Set when the saved records are not authenticated (`store_provenance`).
     pub store_note: Option<String>,
+    /// The answer is the first pass alone (`refinement`): a repeat of the
+    /// call has the function row, the index summary and the declaration's
+    /// types.
+    pub refinement: Option<Refinement>,
+    /// Relocation sites of the function the object layout did not apply
+    /// (`graph.unapplied_relocations`).
+    pub unapplied_relocations: Option<UnappliedRelocations>,
+    /// The answer's index summary: status, whole warnings, name details.
+    pub index: IndexState,
+    /// `decoded_names`: a lookup by a decoded C++ spelling was bounded.
+    pub decoded_names: Option<StateNote>,
+    /// `decompilation.unknown_count`: unresolved effects saved with the
+    /// pinned decompilation.
+    pub unknown_count: usize,
+    /// Their reasons, read with [`Decompilation::unknowns_request`] after
+    /// the answer (`None` until read, or when there are none).
+    pub unknowns: Option<Unknowns>,
 }
 
 fn count_or_len(v: &Value) -> usize {
@@ -833,6 +856,10 @@ impl Decompilation {
         let status = Status::parse(&reply["status"]);
         let dec = &reply["decompilation"];
         let function = &reply["function"];
+        let address = parse_address(&reply["address"]);
+        let declared_elf_start = reply["address_match"].as_str() == Some("elf_symbol")
+            && address.is_some()
+            && matches!(status, Status::Complete | Status::Partial);
         let lines: Vec<PseudoLine> = match &reply["lines"] {
             Value::Array(rows) => rows.iter().map(PseudoLine::parse).collect(),
             _ => reply["text"]
@@ -841,8 +868,16 @@ impl Decompilation {
                 .map(|t| t.lines().map(PseudoLine::plain).collect())
                 .unwrap_or_default(),
         };
+        let index = IndexState::parse(reply);
         let mut partial = partial_reasons(reply);
         partial.extend(partial_reasons(dec));
+        // The index's own reasons are listed whole from `index`; the
+        // flattened line would repeat them cut short.
+        if !index.warnings.is_empty() {
+            partial.retain(|reason| !reason.starts_with("index: "));
+        }
+        let unapplied_relocations =
+            UnappliedRelocations::parse(&reply["graph"]["unapplied_relocations"]);
         let unmodeled = dec["unmodeled_instructions"]
             .as_array()
             .map(|a| {
@@ -866,8 +901,8 @@ impl Decompilation {
                 .as_str()
                 .or_else(|| reply["resolved_input"]["binary_id"].as_str())
                 .map(text::raw),
-            address: parse_address(&reply["address"])
-                .or_else(|| parse_address(&function["address"])),
+            address: address.or_else(|| parse_address(&function["address"])),
+            declared_elf_start,
             name: function["name"]
                 .as_str()
                 .or_else(|| reply["name"].as_str())
@@ -919,7 +954,36 @@ impl Decompilation {
             source_is: reply["source_is"].as_str().map(text::label),
             note: dec["note"].as_str().map(text::label),
             store_note: store_note(reply),
+            refinement: Refinement::parse(reply),
+            unapplied_relocations,
+            index,
+            decoded_names: StateNote::parse(&reply["decoded_names"]),
+            unknown_count: dec["unknown_count"].as_u64().unwrap_or(0) as usize,
+            unknowns: None,
         }
+    }
+
+    /// `read_decompilation_diagnostics` arguments for this answer's
+    /// unknowns, when it has some and they are not read yet.
+    pub fn unknowns_request(&self) -> Option<Value> {
+        if self.unknown_count == 0 || self.unknowns.is_some() || !self.status.has_answer() {
+            return None;
+        }
+        Some(Unknowns::arguments(
+            self.binary_id.as_deref()?,
+            self.address?,
+            self.artifact_id.as_deref()?,
+        ))
+    }
+
+    /// Keep the unknowns read for `reply`, or why they were not.
+    pub fn set_unknowns(&mut self, reply: Result<Value, String>) {
+        let count = self.unknown_count;
+        self.unknowns = Some(
+            reply
+                .and_then(|reply| Unknowns::parse(&reply, count))
+                .unwrap_or_else(|message| Unknowns::failed(count, &message)),
+        );
     }
 }
 
@@ -1191,6 +1255,9 @@ pub struct ReferencePage {
     pub total: Option<usize>,
     pub next_offset: Option<usize>,
     pub warnings: Vec<String>,
+    /// The bound that stopped the reference index (`coverage.limit_hit`):
+    /// the rows are limited. Also the first of `warnings`.
+    pub limit_hit: Option<LimitHit>,
 }
 
 impl ReferencePage {
@@ -1201,12 +1268,18 @@ impl ReferencePage {
             None if !status.has_answer() => Vec::new(),
             None => return Err(format!("{} reply has no reference rows", direction.tool())),
         };
+        let limit_hit = LimitHit::parse(reply);
+        let mut warnings = page_warnings(reply);
+        if let Some(hit) = &limit_hit {
+            warnings.insert(0, hit.describe());
+        }
         Ok(Self {
             status,
             rows,
             total: ordinal(&reply["total"]),
             next_offset: ordinal(&reply["next_offset"]),
-            warnings: page_warnings(reply),
+            warnings,
+            limit_hit,
         })
     }
 }

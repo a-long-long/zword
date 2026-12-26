@@ -44,7 +44,14 @@
 //!   line with the declared prototype. When the counts differ, the
 //!   parameters both have show the declared types and names, a parameter
 //!   only the code has keeps its inferred type, one only the prototype has
-//!   is left out, and the reply's `signature.header_partial` says so;
+//!   is left out, and the reply's `signature.header_partial` says so.
+//!   Under semantic bit 116, native ARM register names are matched only
+//!   for an explicitly declared prototype whose parameters each fit one
+//!   AAPCS32 core register and whose result is void or fits one such
+//!   register. Only the names change. The return and parameter declarations
+//!   must already match to show the full prototype on any page.
+//!   An inferred i386 entry stack word has no proven correspondence to
+//!   a prototype parameter, so the prototype is withheld;
 //! - a debug-info signature's name is shown for function tokens that have
 //!   no annotated name;
 //! - `p->field_N`, a field of a structure the struct-types layer inferred
@@ -281,6 +288,15 @@ pub struct Applied {
     pub summary: Value,
 }
 
+/// A native AAPCS32 parameter has a display name but no new type evidence.
+/// A live variable annotation is applied to individual tokens by the
+/// annotation pass, while a whole-header replacement must include it here.
+struct ArmName {
+    register: &'static str,
+    shown: String,
+    annotated: bool,
+}
+
 struct Context<'a> {
     set: &'a AnnotationSet,
     abi: Abi,
@@ -288,12 +304,19 @@ struct Context<'a> {
     entry: u64,
     artifact: &'a str,
     stack_pointer: &'static str,
+    native_arm_names: bool,
+    arm_names: Vec<ArmName>,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     globals: Arc<GlobalIndex>,
     used_types: BTreeMap<String, String>,
     /// The set names a variable of this function.
     variable_names: bool,
+    /// The loop counters the page prints by name (semantic bit 93), with
+    /// the generated name each printed as before.
+    counters: HashMap<String, String>,
+    /// The counter names the set gives another meaning in this function.
+    claimed_counters: std::collections::BTreeSet<String>,
     /// Member lookups given up at the layout step budget on this page.
     member_lookups_cut: usize,
     /// The bytes of each field the struct-types layer's definitions name
@@ -1324,8 +1347,97 @@ fn postfix_follows(text: &str, end: usize) -> bool {
     after.starts_with(['[', '(', '.']) || after.starts_with("->")
 }
 
+/// The artifact and the display rules selected for all passes over its
+/// page, including a retry after annotation growth.
+pub(crate) struct PinnedTypes<'a> {
+    set: &'a AnnotationSet,
+    entry: u64,
+    artifact: &'a str,
+    native_arm_names: bool,
+}
+
+const PROFILE_UNAVAILABLE: &str = "the stored ARM32 decompilation profile could not be verified. Retry this page to apply saved types";
+
+impl<'a> PinnedTypes<'a> {
+    pub(crate) fn stored(
+        root: &std::path::Path,
+        binary_id: &str,
+        set: &'a AnnotationSet,
+        entry: u64,
+        artifact: &'a str,
+    ) -> Result<Self, &'static str> {
+        Self::select(set, entry, artifact, || {
+            crate::decomp_store::stored_semantic_profile(root, binary_id, entry, artifact)
+        })
+    }
+
+    /// Only the verified decompilation pin selects bit 116. A readable
+    /// older profile keeps its display. A failed read establishes neither
+    /// behavior, even when a session still has the original lines.
+    fn select(
+        set: &'a AnnotationSet,
+        entry: u64,
+        artifact: &'a str,
+        read: impl FnOnce() -> anyhow::Result<crate::decompile::profile::ProfileId>,
+    ) -> Result<Self, &'static str> {
+        use crate::decompile::profile::{
+            ARM_CALL_ARGUMENT_OFFSETS, ARM32_CALL_ARGUMENTS_PROFILE_OFFSET, profile,
+        };
+        let arm = Some((Abi::AAPCS32, Platform::Posix));
+        let native_arm_names = store::config_of(set) == arm
+            && set
+                .get(store::CONFIG, store::CONFIG_KEY)
+                .is_some_and(|config| {
+                    config.value["format"] == "elf"
+                        && config.value["architecture"]
+                            .as_str()
+                            .is_some_and(|arch| store::abi_for("elf", arch) == arm)
+                })
+            && set
+                .get(store::SIGNATURE, &annotations::address_key(entry))
+                // Packed entries keep the source outside the payload.
+                // Require an explicit source here because `provenance`
+                // defaults older entries without one to `declared`.
+                .filter(|entry| entry.value["source"] == store::DECLARED)
+                .is_some_and(|entry| {
+                    let value = store::unpack(&entry.value);
+                    value["name_only"] != true && !value["return"].is_null()
+                })
+            && {
+                let id = read().map_err(|_| PROFILE_UNAVAILABLE)?;
+                id & ARM_CALL_ARGUMENT_OFFSETS == ARM32_CALL_ARGUMENTS_PROFILE_OFFSET
+                    && profile(id).is_some_and(|profile| !profile.is_legacy())
+            };
+        Ok(Self {
+            set,
+            entry,
+            artifact,
+            native_arm_names,
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        lines: &[SourceLine],
+        definitions: &[SourceLine],
+        whole_function: bool,
+    ) -> Option<Applied> {
+        apply_page(
+            self.set,
+            self.entry,
+            self.artifact,
+            lines,
+            definitions,
+            whole_function,
+            self.native_arm_names,
+        )
+    }
+}
+
 /// The edits for `lines` (stored lines of the function at `entry`, from
 /// decompilation `artifact`). None when the set holds no types.
+/// Without the store to verify the artifact's profile, retain the
+/// historical behavior.
 /// `definitions` are the stored lines before `lines` that define the
 /// struct-types layer's structures, when the page starts after them.
 /// `whole_function` says the lines are every line of the function: only
@@ -1340,12 +1452,32 @@ pub fn apply(
     definitions: &[SourceLine],
     whole_function: bool,
 ) -> Option<Applied> {
+    let _ = binary_id;
+    apply_page(
+        set,
+        entry,
+        artifact,
+        lines,
+        definitions,
+        whole_function,
+        false,
+    )
+}
+
+fn apply_page(
+    set: &AnnotationSet,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    whole_function: bool,
+    native_arm_names: bool,
+) -> Option<Applied> {
     if !has_types(set) {
         return None;
     }
     let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
     let resolvers = Resolvers::new(set, &abi, platform);
-    let _ = binary_id;
     let globals = globals(set, &abi, &resolvers);
     let pointer_size = u64::from(abi.pointer_size);
     // A variable's or a signature parameter's subscripts and steps count
@@ -1367,6 +1499,8 @@ pub fn apply(
         entry,
         artifact,
         stack_pointer: store::stack_pointer(&abi),
+        native_arm_names,
+        arm_names: Vec::new(),
         vars: HashMap::new(),
         slots: BTreeMap::new(),
         globals,
@@ -1375,6 +1509,23 @@ pub fn apply(
             .prefixed(annotations::VARIABLE_NAME, &format!("0x{entry:x}/"))
             .next()
             .is_some(),
+        counters: definitions
+            .iter()
+            .chain(lines)
+            .flat_map(|line| {
+                line.tokens
+                    .iter()
+                    .filter(|token| token.kind == TokenKind::Local)
+                    .filter_map(|token| {
+                        let start = token.start as usize;
+                        let text = line.text.get(start..start + usize::from(token.len))?;
+                        let generated =
+                            annotations::present::counter_generated_name(text, token.entity)?;
+                        Some((text.to_owned(), generated))
+                    })
+            })
+            .collect(),
+        claimed_counters: annotations::present::claimed_counter_names(set, entry, artifact),
         member_lookups_cut: 0,
         struct_fields: struct_fields(
             definitions
@@ -1414,6 +1565,21 @@ pub fn apply(
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
+    // The first page read may contain only a recursive call. Decide the
+    // function and register names from the saved signature and annotations
+    // alone, without borrowing any type evidence from other pages.
+    let signature = loaded.signature.clone();
+    let withheld_signature = loaded.withheld.clone();
+    let arm_reason = signature
+        .as_ref()
+        .filter(|_| native_arm_names)
+        .and_then(|(name, sig, _)| context.arm_parameters(name.as_deref(), sig));
+    if arm_reason.is_some() {
+        // The generic loader also populated the older bare rN aliases.
+        // A withheld prototype must not rename either spelling.
+        context.vars.retain(|_, var| var.applied);
+    }
+    context.signature_withheld = withheld_signature.is_some() || arm_reason.is_some();
     // How the stored text declares each name; a typed pointer's steps are
     // only rescaled when the text treated it as a byte address.
     if context
@@ -1423,12 +1589,12 @@ pub fn apply(
     {
         context.stored_decls = stored_declarations(lines, &context.abi, &context.resolvers);
     }
-    let signature = loaded.signature.clone();
-    let withheld_signature = loaded.withheld.clone();
-    context.signature_withheld = withheld_signature.is_some();
     // The header line the prototype replaces, found before planning: the
     // parameters whose type it shows are planned like applied variables.
     let header = signature.as_ref().and_then(|(name, sig, _)| {
+        if context.signature_withheld {
+            return None;
+        }
         lines.iter().enumerate().find_map(|(index, line)| {
             context
                 .header(line, name.as_deref(), sig)
@@ -1510,6 +1676,13 @@ pub fn apply(
         // tell whether the text shows it.
         if !header_done {
             summary["signature"]["header_rewritten"] = json!(false);
+        }
+        if context.signature_withheld {
+            let reason = arm_reason.unwrap_or(
+                "the inferred i386 entry stack words cannot be mapped to the saved prototype's parameters"
+            );
+            summary["signature"]["withheld"] = json!(reason);
+            summary["partial"] = json!(true);
         }
         // The header shows the parameters the prototype and the code both
         // have; the reply says which are left as inferred or not shown.
@@ -1657,6 +1830,11 @@ pub fn partial_reason(summary: &Value) -> Option<String> {
     }
     if let Some(reason) = summary["signature"]["header_partial"].as_str() {
         reasons.push(format!("the header shows the prototype in part: {reason}"));
+    }
+    if summary["signature"]["header_rewritten"] == false
+        && let Some(reason) = summary["signature"]["withheld"].as_str()
+    {
+        reasons.push(format!("the saved prototype was withheld because {reason}"));
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
 }
@@ -1968,6 +2146,118 @@ impl Context<'_> {
         (Some((name, signature, source)), None)
     }
 
+    /// The native ARM printer spells the ABI's `r0` as `arm_r0`. Decide the
+    /// names from the saved signature and annotations, independently of
+    /// which lines are visible. A wide or floating argument or an indirect
+    /// result could place the next argument in a different register.
+    fn arm_parameters(&mut self, name: Option<&str>, sig: &Signature) -> Option<&'static str> {
+        let registers =
+            crate::decompile::calls::argument_registers(crate::ir::CallConvention::Aapcs32);
+        use Encoding::{Bool, Signed, SignedChar, Unsigned, UnsignedChar};
+        let word = |ty: &Ty| {
+            matches!(
+                self.strip(ty),
+                Ty::Pointer { size: 4, .. }
+                    | Ty::Base {
+                        size: 1 | 2 | 4,
+                        encoding: Bool | Signed | Unsigned | SignedChar | UnsignedChar,
+                        ..
+                    }
+            )
+        };
+        if sig.variadic
+            || sig.calling_convention.is_some()
+            || sig.params.len() > registers.len()
+            || sig.ret.as_ref().is_some_and(|ty| !word(ty))
+            || sig.params.iter().any(|(_, ty)| !word(ty))
+        {
+            return Some(
+                "the prototype does not establish one AAPCS32 core register per parameter",
+            );
+        }
+        let entry = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))?;
+        let value = store::unpack(&entry.value);
+        let saved = store::argument_registers(&self.abi);
+        if value["abi"]
+            .as_str()
+            .is_some_and(|abi| abi != self.abi.name)
+            || sig.params.iter().enumerate().any(|(slot, _)| {
+                value["params"][slot]["location"]["register"]
+                    .as_str()
+                    .is_some_and(|reg| reg != saved[slot] && reg != registers[slot])
+            })
+        {
+            return Some("the saved ABI or register locations disagree with AAPCS32");
+        }
+        // Reserve all four spellings, including unnamed and omitted
+        // arguments. A pin on one slot can hide another slot's name.
+        const COLLISION: &str =
+            "an AAPCS32 parameter name conflicts with another name in the function";
+        let mut names = Vec::<ArmName>::with_capacity(registers.len());
+        for (slot, &register) in registers.iter().enumerate() {
+            if slot < sig.params.len()
+                && (self.vars.contains_key(register)
+                    || self.vars.get(saved[slot]).is_none_or(|var| var.applied))
+            {
+                return Some(
+                    "an applied variable type prevents matching the AAPCS32 parameter names",
+                );
+            }
+            let annotation = self.variable_name(register);
+            let raw = annotation
+                .or_else(|| sig.params.get(slot).map(|(param, _)| param.as_str()))
+                .filter(|param| !param.is_empty())
+                .unwrap_or(register);
+            let shown = crate::ident::display(raw).into_owned();
+            if names.iter().any(|prior| prior.shown == shown)
+                || self.set.function_name(self.entry).or(name) == Some(raw)
+                || (raw != register
+                    && (raw.starts_with("arm_")
+                        || raw.starts_with("local_")
+                        || raw.starts_with("var_")
+                        || raw.starts_with("buf_")
+                        || raw
+                            .strip_prefix("g_")
+                            .is_some_and(|hex| u64::from_str_radix(hex, 16).is_ok())
+                        || (raw.is_ascii() && annotations::validate_variable_name(raw).is_err())
+                        || self.set.named(raw).is_some()))
+            {
+                return Some(COLLISION);
+            }
+            names.push(ArmName {
+                register,
+                shown,
+                annotated: annotation.is_some(),
+            });
+        }
+        let conflicts = |name: &str| names.iter().any(|param| param.shown == name);
+        let prefix = format!("0x{:x}/", self.entry);
+        if self
+            .set
+            .prefixed(annotations::VARIABLE_NAME, &prefix)
+            .any(|(key, entry)| {
+                !registers.contains(&&key[prefix.len()..])
+                    && entry.value["pin"]
+                        .as_str()
+                        .is_none_or(|pin| pin == self.artifact)
+                    && entry.value["name"].as_str().is_some_and(conflicts)
+            })
+            || self
+                .vars
+                .values()
+                .filter(|var| var.applied)
+                .chain(self.slots.values())
+                .any(|var| var.name.as_deref().is_some_and(conflicts))
+        {
+            return Some(COLLISION);
+        }
+        names.truncate(sig.params.len());
+        self.arm_names = names;
+        None
+    }
+
     fn load_variables(&mut self) {
         let prefix = format!("0x{:x}/", self.entry);
         for (key, entry) in self.set.prefixed(store::VARIABLE, &prefix) {
@@ -1998,29 +2288,36 @@ impl Context<'_> {
         }
     }
 
+    fn variable_name(&self, ident: &str) -> Option<&str> {
+        if !self.variable_names {
+            return None;
+        }
+        // A loop counter's annotation may be keyed by the name it printed
+        // as before it was named (semantic bit 93).
+        annotations::present::variable_annotation(
+            self.set,
+            self.entry,
+            self.artifact,
+            ident,
+            self.counters.get(ident).map(String::as_str),
+        )
+    }
+
     /// The name shown for an identifier: an annotated variable name, else
     /// a typed variable's name, else the identifier.
     fn display(&self, ident: &str) -> String {
-        if self.variable_names
-            && let Some(name) = self
-                .set
-                .get(
-                    annotations::VARIABLE_NAME,
-                    &annotations::variable_key(self.entry, ident),
-                )
-                .filter(|entry| {
-                    entry.value["pin"]
-                        .as_str()
-                        .is_none_or(|pin| pin == self.artifact)
-                })
-                .and_then(|entry| entry.value["name"].as_str())
-        {
+        if let Some(name) = self.variable_name(ident) {
             return crate::ident::display(name).into_owned();
         }
-        self.vars
-            .get(ident)
-            .and_then(|var| var.name.clone())
-            .unwrap_or_else(|| ident.to_owned())
+        if let Some(name) = self.vars.get(ident).and_then(|var| var.name.clone()) {
+            return name;
+        }
+        // A counter whose name the set gives something else prints as its
+        // generated name, as the annotation layer prints its other uses.
+        match self.counters.get(ident) {
+            Some(generated) if self.claimed_counters.contains(ident) => generated.clone(),
+            _ => ident.to_owned(),
+        }
     }
 
     /// Note that an applied variable's type produced an edit, so the caller
@@ -2132,7 +2429,81 @@ impl Context<'_> {
         if line.text.trim_start().starts_with("//") || (function.start as usize) > end {
             return None;
         }
+        // Only the i386 ELF entry-word layer marks the first stack word
+        // with both an assumed type and an assumed parameter token. Check
+        // the stored header here, since load_signature can be memoized on
+        // a page with no header. Even equal counts do not map these words
+        // to parameters, and a prototype would leave the body names unbound.
+        use crate::decompile::origin::{Basis, EMPTY_ORIGIN};
+        if self.abi == Abi::SYSV_I386
+            && let Some(first) = params.first()
+            && first.basis == Basis::Assumed
+            && first.origin == EMPTY_ORIGIN
+            && token_text(&line.text, first) == Some("stack_4")
+            && line.tokens.iter().any(|ty| {
+                ty.kind == TokenKind::Type
+                    && ty.basis == Basis::Assumed
+                    && ty.origin == EMPTY_ORIGIN
+                    && ty.start.checked_add(u32::from(ty.len) + 1) == Some(first.start)
+                    && token_text(&line.text, ty) == Some("uint32_t")
+            })
+        {
+            self.signature_withheld = true;
+            return None;
+        }
+        if self.native_arm_names
+            && (function.origin != EMPTY_ORIGIN
+                || line.text.get(..function.start as usize)?.contains('('))
+        {
+            // A condition containing a recursive call can also end in `) {`.
+            return None;
+        }
+        let original = token_text(&line.text, function)?;
+        let shown = self
+            .set
+            .function_name(self.entry)
+            .or(name)
+            .map(|name| crate::ident::display(name).into_owned())
+            .unwrap_or_else(|| original.to_owned());
         let registers = store::argument_registers(&self.abi);
+        if self.native_arm_names
+            && (params.is_empty()
+                || params.iter().any(|token| {
+                    token_text(&line.text, token).is_none_or(|name| !registers.contains(&name))
+                }))
+        {
+            // A page containing only the header cannot prove the width
+            // of a later access. Compare the complete declaration using
+            // the stored names before replacing any of them.
+            let start = line.text.len() - line.text.trim_start().len();
+            let was = line.text.get(start..end)?;
+            let mut expected = safe_signature(sig);
+            for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
+                *param = binding.register.to_owned();
+            }
+            if params.len() != self.arm_names.len()
+                || params
+                    .iter()
+                    .zip(&self.arm_names)
+                    .any(|(token, binding)| token_text(&line.text, token) != Some(binding.register))
+                || c::render_signature(original, &expected) != was
+            {
+                self.header_partial = Some(
+                    "the stored AAPCS32 return type, parameters or register order differ from the prototype, so only matching names are shown".into()
+                );
+                return None;
+            }
+            for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
+                param.clone_from(&binding.shown);
+            }
+            return Some(LineEdit {
+                start,
+                end,
+                text: c::render_signature(&shown, &expected),
+                kind: "signature",
+                was: was.to_owned(),
+            });
+        }
         let covered = params.len().min(sig.params.len());
         let counts_agree = params.len() == sig.params.len();
         if !counts_agree {
@@ -2159,15 +2530,6 @@ impl Context<'_> {
                 return None;
             }
         }
-        let original = line
-            .text
-            .get(function.start as usize..function.start as usize + usize::from(function.len))?;
-        let shown = self
-            .set
-            .function_name(self.entry)
-            .or(name)
-            .map(|name| crate::ident::display(name).into_owned())
-            .unwrap_or_else(|| original.to_owned());
         // Parameter names as the body shows them. A parameter the
         // prototype leaves unnamed (a decorated C++ name states no names)
         // is printed as the body refers to it, its register.
@@ -2290,6 +2652,23 @@ impl Context<'_> {
             let Some(original) = text.get(start..start + usize::from(token.len)) else {
                 continue;
             };
+            if token.kind == TokenKind::Param
+                && let Some(binding) = self
+                    .arm_names
+                    .iter()
+                    .find(|binding| binding.register == original)
+            {
+                if !binding.annotated && binding.shown != original {
+                    edits.push(LineEdit {
+                        start,
+                        end,
+                        text: binding.shown.clone(),
+                        kind: "parameter",
+                        was: original.to_owned(),
+                    });
+                }
+                continue;
+            }
             // A constant byte step of a typed pointer, printed in elements
             // because C scales it.
             if matches!(token.kind, TokenKind::Param | TokenKind::Local) {
@@ -4562,7 +4941,12 @@ mod tests {
 
     fn applied_lines(set: &AnnotationSet, lines: &[SourceLine], whole: bool) -> Applied {
         let artifact = "b".repeat(64);
-        apply(set, &"a".repeat(64), 0x1000, &artifact, lines, &[], whole).unwrap()
+        PinnedTypes::select(set, 0x1000, &artifact, || {
+            Ok(crate::decompile::profile::before_aarch64_call_arguments().id)
+        })
+        .unwrap()
+        .apply(lines, &[], whole)
+        .unwrap()
     }
 
     fn declaration_line(
@@ -5037,6 +5421,789 @@ mod tests {
             entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
         );
         set
+    }
+
+    fn i386_signature(format: &str, prototype: &str) -> AnnotationSet {
+        target_signature(format, "i386", prototype)
+    }
+
+    fn target_signature(format: &str, architecture: &str, prototype: &str) -> AnnotationSet {
+        let (abi, platform) = store::abi_for(format, architecture).unwrap();
+        let mut set = AnnotationSet::default();
+        set.insert_for_tests(
+            store::CONFIG,
+            store::CONFIG_KEY,
+            entry(store::config_value(&abi, platform, format, architecture)),
+        );
+        let (name, sig) = c::parse_prototype(prototype, &abi, &c::NoTypes).unwrap();
+        set.insert_for_tests(
+            store::SIGNATURE,
+            "0x1000",
+            entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+        );
+        set
+    }
+
+    #[test]
+    fn aapcs32_prototype_names_the_parameter_in_the_header_and_store() {
+        let set = target_signature("elf", "arm", "void f(uint16_t *out)");
+        let mut header = tokened(
+            "void sub_1000(uint16_t *arm_r0) {",
+            &[
+                (0, 4, TokenKind::Type),
+                (5, 8, TokenKind::Function),
+                (24, 6, TokenKind::Param),
+            ],
+        );
+        header.tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+        let store = tokened(
+            "    *arm_r0 = 7;",
+            &[
+                (4, 1, TokenKind::Operator),
+                (5, 6, TokenKind::Param),
+                (12, 1, TokenKind::Operator),
+                (14, 1, TokenKind::Literal),
+            ],
+        );
+        let lines = [header, store];
+        let (before, _) = shown_lines(&set, &lines[1..], false);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], "void f(uint16_t *out) {");
+        assert_eq!(shown[1], "    *out = 7;");
+        assert_eq!(summary["substitution_count"], 2);
+        assert_eq!(before, shown[1..]);
+        assert_eq!(shown_lines(&set, &lines[..1], false).0, shown[..1]);
+        assert_eq!(shown_lines(&set, &lines[1..], false).0, before);
+        assert_eq!(lines[0].text, "void sub_1000(uint16_t *arm_r0) {");
+        assert_eq!(lines[1].text, "    *arm_r0 = 7;");
+    }
+
+    #[test]
+    fn aapcs32_requires_a_known_arm32_only_argument_profile() {
+        use crate::decompile::profile::{
+            self, AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET as A64,
+            ARM32_CALL_ARGUMENTS_PROFILE_OFFSET as A32,
+        };
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+        let lines = arm_word("arm_r0");
+        let artifact = "b".repeat(64);
+        let legacy = apply(&set, &"a".repeat(64), 0x1000, &artifact, &lines, &[], true).unwrap();
+        assert_eq!(legacy.edits[0][0].text, "uint32_t f(uint32_t n)");
+        assert!(legacy.edits[1].is_empty());
+        let old = profile::before_arm32_call_arguments().id;
+        assert_eq!(old & (A32 | A64), 0);
+        let failed = PinnedTypes::select(&set, 0x1000, &artifact, || anyhow::bail!("read failed"));
+        assert_eq!(failed.err(), Some(PROFILE_UNAVAILABLE));
+        for id in [
+            old,
+            old | A64,
+            old | A32 | A64,
+            profile::ProfileId::MAX & !A64,
+        ] {
+            let pinned = PinnedTypes::select(&set, 0x1000, &artifact, || Ok(id)).unwrap();
+            let applied = pinned.apply(&lines, &[], true).unwrap();
+            assert_eq!(applied.edits, legacy.edits, "{id:?}");
+            assert_eq!(applied.summary, legacy.summary, "{id:?}");
+        }
+        let mut reads = 0;
+        let pinned = PinnedTypes::select(&set, 0x1000, &artifact, || {
+            reads += 1;
+            Ok(old | A32)
+        })
+        .unwrap();
+        for whole in [true, false] {
+            let applied = pinned.apply(&lines, &[], whole).unwrap();
+            assert_eq!(applied.edits[1][0].text, "n");
+        }
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn only_an_arm_elf_signature_needs_the_stored_profile() {
+        let artifact = "b".repeat(64);
+        let no_read = || -> anyhow::Result<crate::decompile::profile::ProfileId> {
+            panic!("unrelated display opened the manifest")
+        };
+        let mut set = target_signature("elf", "arm", "int f(int n)");
+        assert!(
+            !PinnedTypes::select(&set, 0x2000, &artifact, no_read)
+                .unwrap()
+                .native_arm_names
+        );
+        set.insert_for_tests(
+            store::SIGNATURE,
+            "0x1000",
+            entry(store::pack(json!({"name": "f", "name_only": true}))),
+        );
+        assert!(
+            !PinnedTypes::select(&set, 0x1000, &artifact, no_read)
+                .unwrap()
+                .native_arm_names
+        );
+        let x86 = target_signature("elf", "x86_64", "int f(int n)");
+        assert!(
+            !PinnedTypes::select(&x86, 0x1000, &artifact, no_read)
+                .unwrap()
+                .native_arm_names
+        );
+        for (format, arch) in [
+            ("raw_firmware", "arm"),
+            ("macho", "arm"),
+            ("elf", "aarch64"),
+        ] {
+            let mut set = target_signature("elf", "arm", "int f(int n)");
+            set.insert_for_tests(
+                store::CONFIG,
+                store::CONFIG_KEY,
+                entry(store::config_value(
+                    &Abi::AAPCS32,
+                    Platform::Posix,
+                    format,
+                    arch,
+                )),
+            );
+            assert!(
+                !PinnedTypes::select(&set, 0x1000, &artifact, no_read)
+                    .unwrap()
+                    .native_arm_names
+            );
+        }
+    }
+
+    fn arm_word(register: &str) -> [SourceLine; 2] {
+        let mut header = tokened(
+            &format!("uint32_t sub_1000(uint32_t {register}) {{"),
+            &[
+                (9, 8, TokenKind::Function),
+                (27, register.len(), TokenKind::Param),
+            ],
+        );
+        header.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+        let body = tokened(
+            &format!("    return {register};"),
+            &[(11, register.len(), TokenKind::Param)],
+        );
+        [header, body]
+    }
+
+    #[test]
+    fn aapcs32_uses_exact_register_tokens_on_each_page() {
+        let set = target_signature("elf", "thumb", "uint32_t f(int a, int b, int c, int d)");
+        let mut body = tokened(
+            "    return arm_r0 + arm_r1 + arm_r2 + arm_r3;",
+            &[
+                (11, 6, TokenKind::Param),
+                (20, 6, TokenKind::Param),
+                (29, 6, TokenKind::Param),
+                (38, 6, TokenKind::Param),
+            ],
+        );
+        let blank = tokened("}", &[]);
+        assert!(applied_lines(&set, &[blank], false).edits[0].is_empty());
+        assert_eq!(
+            shown_lines(&set, std::slice::from_ref(&body), false).0[0],
+            "    return a + b + c + d;"
+        );
+        body.tokens[0].kind = TokenKind::Local;
+        body.tokens[1].kind = TokenKind::Global;
+        assert_eq!(
+            shown_lines(&set, &[body], false).0[0],
+            "    return arm_r0 + arm_r1 + c + d;"
+        );
+        let mixed = tokened(
+            "    return arm_r0 + arm_r0;",
+            &[(11, 6, TokenKind::Param), (20, 6, TokenKind::Local)],
+        );
+        assert_eq!(
+            shown_lines(&set, &[mixed], false).0[0],
+            "    return a + arm_r0;"
+        );
+        for register in ["arm_r4", "arm_r10", "stack_0"] {
+            let lines = arm_word(register);
+            assert!(applied_lines(&set, &lines[1..], false).edits[0].is_empty());
+        }
+        let x86 = target_signature("elf", "x86_64", "int f(int a)");
+        assert!(applied_lines(&x86, &arm_word("arm_r0")[1..], false).edits[0].is_empty());
+    }
+
+    #[test]
+    fn aapcs32_keeps_unnamed_parameters_and_legacy_spellings() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t)");
+        for register in ["arm_r0", "r0"] {
+            let lines = arm_word(register);
+            let (shown, _) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("uint32_t f(uint32_t {register}) {{"));
+            assert_eq!(shown[1], lines[1].text);
+        }
+    }
+
+    #[test]
+    fn aapcs32_uses_only_a_current_variable_name_pin() {
+        let lines = arm_word("arm_r0");
+        for (pin, name) in [("b", "chosen"), ("c", "value")] {
+            let mut set = target_signature("elf", "arm", "uint32_t f(uint32_t value)");
+            set.insert_for_tests(
+                annotations::VARIABLE_NAME,
+                &annotations::variable_key(0x1000, "arm_r0"),
+                entry(json!({"name":"chosen", "pin":pin.repeat(64)})),
+            );
+            let (shown, _) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("uint32_t f(uint32_t {name}) {{"));
+            // A live variable name is left to annotations::present. A
+            // stale one must not block the saved parameter name.
+            assert_eq!(
+                shown[1],
+                if pin == "b" {
+                    "    return arm_r0;"
+                } else {
+                    "    return value;"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn aapcs32_withholds_uncertain_register_assignments() {
+        for prototype in [
+            "uint32_t f(uint64_t wide, int n)",
+            "uint32_t f(float first, int n)",
+            "struct large f(int n)",
+            "uint32_t f(int n, ...)",
+            "uint32_t f(int a, int b, int c, int d, int e)",
+        ] {
+            let set = target_signature("elf", "arm", prototype);
+            let lines = arm_word("arm_r0");
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], lines[0].text, "{prototype}");
+            assert_eq!(shown[1], lines[1].text, "{prototype}");
+            assert_eq!(summary["signature"]["header_rewritten"], false);
+            assert_eq!(summary["partial"], true);
+            assert!(partial_reason(&summary).unwrap().contains("AAPCS32"));
+            assert!(applied_lines(&set, &lines[1..], false).edits[0].is_empty());
+        }
+    }
+
+    #[test]
+    fn aapcs32_a_missing_first_register_never_shifts_the_second() {
+        for register in ["arm_r1", "arm_r4", "arm_d0", "stack_0"] {
+            let set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+            let lines = arm_word(register);
+            let (shown, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(shown[0], format!("uint32_t f(uint32_t {register}) {{"));
+            assert_eq!(shown[1], lines[1].text);
+            assert_eq!(summary["signature"]["header_rewritten"], false);
+            assert_eq!(summary["partial"], true);
+            assert!(partial_reason(&summary).unwrap().contains("AAPCS32"));
+            assert!(applied_lines(&set, &lines[1..], false).edits[0].is_empty());
+        }
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t n, uint32_t m)");
+        let lines = arm_word("arm_r1");
+        let (body, _) = shown_lines(&set, &lines[1..], false);
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], "uint32_t f(uint32_t m) {");
+        assert_eq!(shown[1], "    return m;");
+        assert_eq!(body, shown[1..]);
+        assert_eq!(summary["signature"]["header_rewritten"], false);
+        assert!(partial_reason(&summary).unwrap().contains("AAPCS32"));
+    }
+
+    #[test]
+    fn aapcs32_does_not_overwrite_a_variable_type() {
+        let mut set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+        let ty = c::parse_type("uint32_t", &Abi::AAPCS32, &c::NoTypes).unwrap();
+        set.insert_for_tests(
+            store::VARIABLE,
+            "0x1000/arm_r0",
+            entry(json!({
+                "name": "chosen",
+                "type": store::ty_to_json(&ty),
+                "source": store::DECLARED,
+                "pin": "b".repeat(64),
+            })),
+        );
+        let (shown, summary) = shown_lines(&set, &arm_word("arm_r0"), true);
+        assert_eq!(shown[0], "uint32_t sub_1000(uint32_t chosen) {");
+        assert_eq!(shown[1], "    return chosen;");
+        assert!(partial_reason(&summary).unwrap().contains("variable type"));
+    }
+
+    #[test]
+    fn aapcs32_checks_native_field_conflicts_after_a_header_only_page() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t *p)");
+        let mut lines = arm_word("arm_r0");
+        lines[0] = tokened(
+            "uint32_t sub_1000(struct s_1000_1 *arm_r0) {",
+            &[(9, 8, TokenKind::Function), (35, 6, TokenKind::Param)],
+        );
+        lines[0].tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+        lines[1] = tokened(
+            "    return arm_r0->field_0;",
+            &[
+                (11, 6, TokenKind::Param),
+                (17, 2, TokenKind::Operator),
+                (19, 7, TokenKind::Field),
+            ],
+        );
+        let (header, first) = shown_lines(&set, &lines[..1], false);
+        assert_eq!(header[0], "uint32_t f(struct s_1000_1 *p) {");
+        assert!(partial_reason(&first).is_some());
+        let (shown, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[0], header[0]);
+        assert_eq!(shown[1], "    return p->field_0;");
+        assert_eq!(shown_lines(&set, &lines[1..], false).0, shown[1..]);
+        assert_eq!(partial_reason(&summary), partial_reason(&first));
+    }
+
+    #[test]
+    fn aapcs32_conflicting_field_pages_concatenate_to_the_whole_answer() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t *p)");
+        let mut lines = arm_word("arm_r0");
+        lines[1] = tokened(
+            "    return arm_r0->field_0;",
+            &[
+                (11, 6, TokenKind::Param),
+                (17, 2, TokenKind::Operator),
+                (19, 7, TokenKind::Field),
+            ],
+        );
+        let (body, _) = shown_lines(&set, &lines[1..], false);
+        let (header, _) = shown_lines(&set, &lines[..1], false);
+        let (whole, summary) = shown_lines(&set, &lines, true);
+        assert_eq!([header, body].concat(), whole);
+        assert_eq!(whole[0], "uint32_t f(uint32_t p) {");
+        assert_eq!(whole[1], "    return p->field_0;");
+        assert!(partial_reason(&summary).is_some());
+    }
+
+    #[test]
+    fn aapcs32_keeps_the_width_of_a_stored_pointer_on_every_page() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t *p)");
+        let mut header = tokened(
+            "uint32_t sub_1000(uint8_t *arm_r0) {",
+            &[(9, 8, TokenKind::Function), (27, 6, TokenKind::Param)],
+        );
+        header.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+        let body = tokened(
+            "    return *arm_r0 + arm_r0[1];",
+            &[(12, 6, TokenKind::Param), (21, 6, TokenKind::Param)],
+        );
+        let lines = [header, body];
+        let (whole, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(whole[0], "uint32_t f(uint8_t *p) {");
+        assert_eq!(whole[1], "    return *p + p[1];");
+        assert!(partial_reason(&summary).is_some());
+        assert_eq!(shown_lines(&set, &lines[..1], false).0, whole[..1]);
+        assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+    }
+
+    #[test]
+    fn aapcs32_escapes_a_saved_name_once_in_the_header_and_body() {
+        let mut set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+        let mut value = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+        value["params"][0]["name"] = json!("größe");
+        set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+        let lines = arm_word("arm_r0");
+        let (whole, _) = shown_lines(&set, &lines, true);
+        assert_eq!(whole[0], r"uint32_t f(uint32_t gr\u{f6}\u{df}e) {");
+        assert_eq!(whole[1], r"    return gr\u{f6}\u{df}e;");
+        assert_eq!(shown_lines(&set, &lines[..1], false).0, whole[..1]);
+        assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+    }
+
+    #[test]
+    fn aapcs32_recursive_pages_use_the_same_name_and_keep_the_stored_return() {
+        for (prototype, name, param, partial) in [
+            ("uint32_t f(uint32_t n)", "f", "n", false),
+            ("void f(uint32_t n)", "f", "n", true),
+            ("void f(double n)", "sub_1000", "arm_r0", true),
+        ] {
+            let set = target_signature("elf", "arm", prototype);
+            let [header, _] = arm_word("arm_r0");
+            let mut condition = tokened(
+                "    if (sub_1000(arm_r0)) {",
+                &[(8, 8, TokenKind::Function), (17, 6, TokenKind::Param)],
+            );
+            let mut call = tokened("    return sub_1000(7);", &[(11, 8, TokenKind::Function)]);
+            for line in [&mut condition, &mut call] {
+                line.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+            }
+            call.tokens[0].origin = 1;
+            let lines = [header, condition, call];
+            let (isolated, _) = shown_lines(&set, &lines[2..], false);
+            let (whole, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(whole[0], format!("uint32_t {name}(uint32_t {param}) {{"));
+            assert_eq!(whole[1], format!("    if ({name}({param})) {{"));
+            assert_eq!(whole[2], format!("    return {name}(7);"));
+            assert_eq!(isolated, whole[2..]);
+            assert_eq!(partial_reason(&summary).is_some(), partial);
+            assert_eq!(shown_lines(&set, &lines[..1], false).0, whole[..1]);
+            let (branch, info) = shown_lines(&set, &lines[1..2], false);
+            assert_eq!(branch, whole[1..2]);
+            assert!(info["signature"]["header_partial"].is_null());
+        }
+    }
+
+    #[test]
+    fn aapcs32_never_scales_an_integer_as_a_declared_pointer() {
+        let set = target_signature("elf", "arm", "uint32_t f(uint32_t *p)");
+        let [header, _] = arm_word("arm_r0");
+        let body = tokened(
+            "    return arm_r0 + 4;",
+            &[
+                (11, 6, TokenKind::Param),
+                (18, 1, TokenKind::Operator),
+                (20, 1, TokenKind::Literal),
+            ],
+        );
+        let lines = [header, body];
+        let (whole, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(whole[0], "uint32_t f(uint32_t p) {");
+        assert_eq!(whole[1], "    return p + 4;");
+        assert!(partial_reason(&summary).is_some());
+        assert!(summary["pointer_steps"].is_null());
+        assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+    }
+
+    #[test]
+    fn aapcs32_rejects_collisions_even_on_pages_missing_the_other_name() {
+        let mut header = tokened(
+            "uint32_t sub_1000(uint32_t arm_r0, uint32_t arm_r1) {",
+            &[
+                (9, 8, TokenKind::Function),
+                (27, 6, TokenKind::Param),
+                (44, 6, TokenKind::Param),
+            ],
+        );
+        header.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+        let body = tokened(
+            "    return arm_r0 - arm_r1;",
+            &[(11, 6, TokenKind::Param), (20, 6, TokenKind::Param)],
+        );
+        let lines = [header, body];
+        for (first, second, pin) in [
+            ("x", "y", "arm_r0"),
+            ("x", "y", "v1"),
+            ("arm_r1", "", ""),
+            ("v1", "y", ""),
+            ("local_10_32", "y", ""),
+            ("g_1234", "y", ""),
+        ] {
+            let prototype = format!("uint32_t f(uint32_t {first}, uint32_t {second})");
+            let mut set = target_signature("elf", "arm", &prototype);
+            if !pin.is_empty() {
+                set.insert_for_tests(
+                    annotations::VARIABLE_NAME,
+                    &annotations::variable_key(0x1000, pin),
+                    entry(json!({"name": "y", "pin": "b".repeat(64)})),
+                );
+            }
+            let (one, _) = shown_lines(&set, &arm_word("arm_r1")[1..], false);
+            assert_eq!(one[0], "    return arm_r1;");
+            let applied = applied_lines(&set, &lines, true);
+            assert_eq!(applied.summary["substitution_count"], 0, "{prototype}");
+            assert!(
+                partial_reason(&applied.summary)
+                    .unwrap()
+                    .contains("conflicts")
+            );
+        }
+    }
+
+    #[test]
+    fn aapcs32_checks_the_saved_abi_and_direct_register_location() {
+        for (abi, register, matched) in [
+            ("aapcs32", "r0", true),
+            ("aapcs32", "r1", false),
+            ("sysv-i386", "r0", false),
+        ] {
+            let mut set = target_signature("elf", "arm", "uint32_t f(uint32_t n)");
+            let mut value = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+            value["abi"] = json!(abi);
+            value["params"][0]["location"] = json!({"register": register});
+            set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+            let lines = arm_word("arm_r0");
+            let (whole, summary) = shown_lines(&set, &lines, true);
+            if matched {
+                assert_eq!(whole[0], "uint32_t f(uint32_t n) {");
+                assert_eq!(whole[1], "    return n;");
+                assert!(partial_reason(&summary).is_none());
+            } else {
+                assert_eq!(whole[0], lines[0].text);
+                assert_eq!(whole[1], lines[1].text);
+                assert!(partial_reason(&summary).unwrap().contains("disagree"));
+            }
+            assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+        }
+    }
+
+    fn arm_debug_signature(prototype: &str, matched: bool, packed: bool) -> AnnotationSet {
+        let abi = Abi::AAPCS32;
+        let (name, sig) = c::parse_prototype(prototype, &abi, &c::NoTypes).unwrap();
+        let mut value = store::signature_to_json(Some(&name), &sig, store::DEBUG_INFO);
+        let sha = "0123456789abcdef".repeat(4);
+        value["debug_file"] = json!(store::debug_ref(&sha));
+        let mut set = AnnotationSet::default();
+        if matched {
+            set.insert_for_tests(store::DEBUG_FILE, &sha, entry(json!({"sha256": sha})));
+        }
+        set.insert_for_tests(
+            store::CONFIG,
+            store::CONFIG_KEY,
+            entry(store::config_value(&abi, Platform::Posix, "elf", "arm")),
+        );
+        set.insert_for_tests(
+            store::SIGNATURE,
+            "0x1000",
+            entry(if packed { store::pack(value) } else { value }),
+        );
+        set
+    }
+
+    #[test]
+    fn aapcs32_only_the_saved_declaration_selects_native_names() {
+        let prototype = "uint32_t f(uint32_t n)";
+        let lines = arm_word("arm_r0");
+        for packed in [false, true] {
+            for declared in [false, true] {
+                let mut set = arm_debug_signature(prototype, true, packed);
+                if declared {
+                    // apply_type replaces the signature at this address.
+                    // The matched debug file is still in the same set.
+                    let abi = Abi::AAPCS32;
+                    let (name, sig) = c::parse_prototype(prototype, &abi, &c::NoTypes).unwrap();
+                    let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+                    value["abi"] = json!(abi.name);
+                    set.insert_for_tests(store::SIGNATURE, "0x1000", entry(value));
+                }
+                let (whole, summary) = shown_lines(&set, &lines, true);
+                assert_eq!(whole[0], "uint32_t f(uint32_t n) {");
+                if declared {
+                    assert_eq!(whole[1], "    return n;");
+                    assert_eq!(summary["signature"]["source"], store::DECLARED);
+                } else {
+                    assert_eq!(whole[1], lines[1].text);
+                    assert_eq!(summary["signature"]["source"], store::DEBUG_INFO);
+                }
+                assert!(partial_reason(&summary).is_none());
+                assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+            }
+        }
+    }
+
+    /// The storeless API has always used the original display. Compare
+    /// every substitution and diagnostic, including pages without a header.
+    fn assert_historical_arm_display(set: &AnnotationSet, lines: &[SourceLine]) {
+        let artifact = "b".repeat(64);
+        let pinned = PinnedTypes::select(set, 0x1000, &artifact, || {
+            panic!("an undeclared signature tried to open the manifest")
+        })
+        .unwrap();
+        assert!(!pinned.native_arm_names);
+        for (page, whole) in [(&lines[1..], false), (&lines[..1], false), (lines, true)] {
+            let expected =
+                apply(set, &"a".repeat(64), 0x1000, &artifact, page, &[], whole).unwrap();
+            let actual = pinned.apply(page, &[], whole).unwrap();
+            assert_eq!(actual.edits, expected.edits);
+            assert_eq!(actual.summary, expected.summary);
+        }
+    }
+
+    #[test]
+    fn aapcs32_debug_prototypes_keep_their_historical_text_and_diagnostics() {
+        for matched in [false, true] {
+            for packed in [false, true] {
+                for prototype in [
+                    "uint32_t f(float n, uint32_t m)",
+                    "uint32_t f(uint32_t *p)",
+                    "uint32_t f(uint32_t v1)",
+                ] {
+                    for register in ["arm_r0", "r0"] {
+                        let set = arm_debug_signature(prototype, matched, packed);
+                        let [header, body] = arm_word(register);
+                        let mut call =
+                            tokened("    return sub_1000(7);", &[(11, 8, TokenKind::Function)]);
+                        call.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+                        let lines = [header, body, call];
+                        assert_historical_arm_display(&set, &lines);
+                        let (whole, summary) = shown_lines(&set, &lines, true);
+                        assert_eq!(
+                            summary["signature"]["source"],
+                            if matched {
+                                store::DEBUG_INFO
+                            } else {
+                                store::UNVERIFIED
+                            }
+                        );
+                        assert_eq!(whole[2], "    return f(7);");
+                        assert_eq!(shown_lines(&set, &lines[2..], false).0, whole[2..]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aapcs32_other_signature_sources_do_not_opt_in_by_abi() {
+        for source in [
+            Some(store::IMPORTED),
+            Some(store::DEBUG_INFO),
+            Some("unknown"),
+            None,
+        ] {
+            for packed in [false, true] {
+                let mut set = arm_debug_signature("uint32_t f(uint32_t size)", true, false);
+                let mut value = set.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+                value["abi"] = json!(Abi::AAPCS32.name);
+                value["params"][0]["location"] = json!({"register": "r1"});
+                if source == Some(store::DEBUG_INFO) {
+                    value["forced"] = json!(true);
+                } else {
+                    value.as_object_mut().unwrap().remove("debug_file");
+                }
+                match source {
+                    Some(source) => value["source"] = json!(source),
+                    None => {
+                        value.as_object_mut().unwrap().remove("source");
+                    }
+                }
+                set.insert_for_tests(
+                    store::SIGNATURE,
+                    "0x1000",
+                    entry(if packed { store::pack(value) } else { value }),
+                );
+                assert_historical_arm_display(&set, &arm_word("arm_r0"));
+            }
+        }
+    }
+
+    #[test]
+    fn aapcs32_a_declared_float_does_not_shift_the_next_word() {
+        let set = target_signature("elf", "arm", "uint32_t f(float n, uint32_t m)");
+        for register in ["arm_r0", "r0"] {
+            let lines = arm_word(register);
+            let (whole, summary) = shown_lines(&set, &lines, true);
+            assert_eq!(whole[0], lines[0].text);
+            assert_eq!(whole[1], lines[1].text);
+            assert!(partial_reason(&summary).unwrap().contains("AAPCS32"));
+            assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+        }
+    }
+
+    #[test]
+    fn aapcs32_withheld_prototypes_keep_independent_debug_names() {
+        for matched in [false, true] {
+            let name = if matched { "f" } else { "sub_1000" };
+            for packed in [false, true] {
+                // The original display withholds a prototype when the
+                // layout of a field read through its register is unknown.
+                let set = arm_debug_signature("uint32_t f(uint32_t *p)", matched, packed);
+                let [header, _] = arm_word("r0");
+                let body = tokened(
+                    "    return r0->field_0;",
+                    &[
+                        (11, 2, TokenKind::Param),
+                        (13, 2, TokenKind::Operator),
+                        (15, 7, TokenKind::Field),
+                    ],
+                );
+                let mut call = tokened("    return sub_1000(7);", &[(11, 8, TokenKind::Function)]);
+                call.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
+                let lines = [header, body, call];
+                let (whole, summary) = shown_lines(&set, &lines, true);
+                assert_eq!(whole[0], format!("uint32_t {name}(uint32_t r0) {{"));
+                assert_eq!(whole[1], lines[1].text);
+                assert_eq!(whole[2], format!("    return {name}(7);"));
+                assert_eq!(summary["partial"], true);
+                assert!(
+                    summary["signature"]["withheld"]
+                        .as_str()
+                        .unwrap()
+                        .contains("field_0")
+                );
+                assert_historical_arm_display(&set, &lines);
+                assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
+                assert_eq!(shown_lines(&set, &lines[2..], false).0, whole[2..]);
+            }
+        }
+    }
+
+    fn entry_word_header() -> SourceLine {
+        let mut header = tokened(
+            "uint64_t probe(uint32_t stack_4) {",
+            &[
+                (0, 8, TokenKind::Type),
+                (9, 5, TokenKind::Function),
+                (15, 8, TokenKind::Type),
+                (24, 7, TokenKind::Param),
+            ],
+        );
+        header.tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+        header.tokens[2].basis = Basis::Assumed;
+        header.tokens[3].basis = Basis::Assumed;
+        header
+    }
+
+    #[test]
+    fn i386_entry_words_withhold_prototypes_even_after_a_body_only_page() {
+        let mut body = tokened(
+            "    return stack_4 + 4;",
+            &[
+                (11, 7, TokenKind::Param),
+                (19, 1, TokenKind::Operator),
+                (21, 1, TokenKind::Literal),
+            ],
+        );
+        body.tokens[0].basis = Basis::Assumed;
+        body.tokens[0].origin = 1;
+        let lines = [entry_word_header(), body];
+        for prototype in [
+            "uint32_t *saved(uint32_t *p)",
+            "uint32_t saved(uint32_t n)",
+            "uint32_t saved(uint32_t n, uint32_t m)",
+        ] {
+            let set = i386_signature("elf", prototype);
+            let (shown, before) = shown_lines(&set, &lines[1..], false);
+            assert_eq!(shown[0], lines[1].text);
+            assert!(before["signature"]["withheld"].is_null());
+            for (page, whole) in [(&lines[..1], false), (&lines[..], true)] {
+                let (shown, summary) = shown_lines(&set, page, whole);
+                assert_eq!(shown[0], lines[0].text);
+                assert_eq!(summary["substitution_count"], 0);
+                assert_eq!(summary["signature"]["header_rewritten"], false);
+                assert!(summary["signature"]["withheld"].is_string());
+                assert_eq!(summary["partial"], true);
+                assert!(
+                    partial_reason(&summary)
+                        .unwrap()
+                        .contains("entry stack words")
+                );
+                if whole {
+                    assert_eq!(shown[1], lines[1].text);
+                    assert!(summary["pointer_steps"].is_null());
+                }
+            }
+            let (_, after) = shown_lines(&set, &lines[1..], false);
+            assert_eq!(before, after);
+        }
+    }
+
+    #[test]
+    fn only_the_i386_elf_entry_word_tokens_block_a_matching_prototype() {
+        let mut plain = entry_word_header();
+        plain.tokens.remove(2);
+        let mut derived = entry_word_header();
+        derived.tokens[2].basis = Basis::Derived;
+        for (format, header) in [
+            ("elf", plain),
+            ("elf", derived),
+            ("pe", entry_word_header()),
+        ] {
+            let set = i386_signature(format, "uint32_t saved(uint32_t n)");
+            let (shown, summary) = shown_lines(&set, &[header], true);
+            assert_eq!(shown[0], "uint32_t saved(uint32_t n) {");
+            assert!(summary["signature"]["withheld"].is_null());
+            assert!(partial_reason(&summary).is_none());
+        }
     }
 
     /// A typed `uint32_t *out` stepped by four bytes prints `out + 1`,

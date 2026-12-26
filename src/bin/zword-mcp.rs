@@ -65,7 +65,7 @@ const REQUEST_BODY_BYTES: usize = security::MAX_HTTP_BODY_BYTES;
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// The answer of every tool that takes a file path on a server started
 /// without `--import-root`.
-const NO_IMPORT_ROOT: &str = "this server was started without --import-root, so no tool opens a file by path (binary IDs of the store still work). The operator must restart zword-mcp with --import-root DIR, a directory holding only the files to analyse; an agent cannot set it";
+const NO_IMPORT_ROOT: &str = "this server was started without --import-root or --allow-path-open, so no tool opens a file by path (binary IDs of the store still work). The operator must restart zword-mcp with --import-root DIR, a directory holding only the files to analyse, or, for trusted local use over stdio, with --allow-path-open (any file the server's user can read); an agent cannot set either";
 const MAX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 const MAX_VERIFIED_SNAPSHOTS: usize = 128;
 /// Snapshot verifications that hash at once. More than one, so a slow
@@ -97,6 +97,9 @@ async fn pause(duration: Duration) {
     let _ = tokio::task::spawn_blocking(move || std::thread::sleep(duration)).await;
 }
 const MAX_JOB_WAIT_MS: u64 = 30_000;
+/// How often an idle stdio server checks whether it may exit
+/// (`--idle-shutdown-secs`).
+const IDLE_POLL: Duration = Duration::from_millis(500);
 const BUSY_RETRY_AFTER_MS: u64 = 250;
 /// How long a sweep job slice that holds every shared worker runs before a
 /// waiting call may stop it: the bound on the wait it causes, as with the
@@ -108,7 +111,35 @@ const MAX_CACHED_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
 type WorkKey = (String, Option<u64>);
 type SweepKey = (String, String);
-type Verification = watch::Receiver<Option<Result<PathBuf, Arc<str>>>>;
+// A bounded dependency must not join an unrestricted verification of the
+// same digest, nor should a size refusal block ordinary uses of that input.
+type VerificationKey = (String, Option<u64>);
+#[derive(Clone)]
+struct Verification {
+    result: watch::Receiver<Option<Result<PathBuf, Arc<str>>>>,
+    retry_after_repair: bool,
+}
+
+impl Verification {
+    // A pending check may have already verified a path that the repair
+    // superseded. Keep it counted until it finishes, then check again for
+    // callers that arrived after the repair.
+    fn repaired(&mut self) -> bool {
+        self.retry_after_repair = true;
+        self.result.borrow().as_ref().is_none_or(Result::is_ok)
+    }
+
+    async fn wait(mut self) -> Result<PathBuf> {
+        let result = self
+            .result
+            .wait_for(Option::is_some)
+            .await?
+            .clone()
+            .context("verification completed without a result")?;
+        result.map_err(|message| anyhow::anyhow!("{message}"))
+    }
+}
+
 type FlightResult = watch::Receiver<Option<Arc<CallToolResult>>>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -175,6 +206,7 @@ enum FlightKey {
     PrepareSweep {
         binary_id: String,
         limits: discovery::DiscoveryLimits,
+        annotation_revision: u64,
     },
     PrepareWasmSweep {
         binary_id: String,
@@ -192,6 +224,7 @@ enum FlightKey {
         binary_id: String,
         sweep_id: String,
         include_data: bool,
+        budget: references::IndexBudget,
     },
     BuildSourceSymbolIndex {
         snapshot_id: String,
@@ -373,7 +406,7 @@ const COMPACT_DIRECT_TOOLS: &[&str] = &[
 const COMPACT_SUMMARIES: &[(&str, &str)] = &[
     (
         "import_artifact",
-        "Optional: report a file's kind, architecture, entry and image base. Analysis tools import a path on first use.",
+        "Import a local file into the store and return its binary_id, size and kind (other tools import on first use).",
     ),
     (
         "inspect_artifact",
@@ -802,6 +835,8 @@ mod libsig_tools;
 
 #[path = "zword_mcp/debugger.rs"]
 mod debug_tools;
+#[path = "zword_mcp/host.rs"]
+mod host;
 #[path = "zword_mcp/isolation.rs"]
 mod isolation_glue;
 #[path = "zword_mcp/local_session.rs"]
@@ -817,7 +852,7 @@ mod security;
     version = VERSION,
     args_conflicts_with_subcommands = true,
     about = "Serve a shared zword analysis store over MCP (stdio by default, Streamable HTTP with --listen)",
-    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor, Pi, OpenCode and Antigravity\n      (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
+    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor, Pi, OpenCode and Antigravity\n      (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it. For trusted local use over\n  stdio, --allow-path-open lets tools open any file this user can read by absolute path.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
 )]
 struct Cli {
     /// Streamable HTTP socket on a loopback address (never another one).
@@ -833,8 +868,26 @@ struct Cli {
     #[arg(long, requires = "listen")]
     http_token_file: Option<PathBuf>,
 
+    /// Let browser pages of this exact origin call the HTTP server (CORS);
+    /// repeat it for more origins. Off by default: without it every request
+    /// from a web page is refused. An origin is what the browser sends as
+    /// Origin, matched byte for byte: https://host[:port],
+    /// http://localhost[:port] (or 127.0.0.1, [::1]; no other plain-http
+    /// host), moz-extension://ID or chrome-extension://ID. There is no
+    /// wildcard. A page of a named origin still needs the bearer token, and
+    /// with it can do everything any client of this server can: name only
+    /// origins whose every page and script you trust.
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        requires = "listen",
+        value_parser = security::parse_cors_origin
+    )]
+    cors_origin: Vec<security::CorsOrigin>,
+
     /// Disable the owner-local session registry and attach channel in stdio mode.
-    /// Debugger access or a patch output directory always disables attachment.
+    /// Debugger access, a patch output directory or path opens always
+    /// disable attachment.
     /// ZWORD_MCP_NO_LOCAL_SESSION=1 does the same.
     #[arg(long)]
     no_local_session: bool,
@@ -862,6 +915,39 @@ struct Cli {
     /// operator adds a root; no request can.
     #[arg(long = "import-root", value_name = "DIR")]
     import_root: Vec<PathBuf>,
+
+    /// Trusted local use over stdio: tools open a file by an absolute path
+    /// anywhere this server's user can read, without --import-root (which
+    /// still works beside it). Regular files only; the store, Zword's
+    /// private state and its installation key stay unreadable. Refused
+    /// with --listen: it never applies to HTTP clients. It turns local
+    /// session attachment off. ZWORD_MCP_ALLOW_PATH_OPEN=1 does the same.
+    /// Only the operator sets it; no request can.
+    #[arg(long)]
+    allow_path_open: bool,
+
+    /// The budget_ms of a call that passes none, from 100 to 600000
+    /// (default 2000): how long the call waits for index preparation
+    /// before it answers status preparing (repeat it to continue). Not a
+    /// hard timeout: a call that has its indexes can run longer. A call's
+    /// own budget_ms still wins. ZWORD_MCP_CALL_BUDGET_MS does the same.
+    #[arg(long, value_name = "MS")]
+    call_budget_ms: Option<u64>,
+
+    /// Most bytes of result text one tool answer may carry, from 1024 to
+    /// 3145728. A longer answer of a tool that pages returns what fits
+    /// with next_offset or next_call; any other is refused with status
+    /// output_limit_reached. Without it only the 3 MiB MCP reply limit
+    /// applies. ZWORD_MCP_MAX_OUTPUT_BYTES does the same.
+    #[arg(long, value_name = "BYTES")]
+    max_output_bytes: Option<u64>,
+
+    /// Stdio only: exit with status 0 after this many seconds with no
+    /// request in flight, no background job (sweep, index build) and no
+    /// attached local client, from 0 (off, the default) to 604800.
+    /// ZWORD_MCP_IDLE_SHUTDOWN_SECS does the same.
+    #[arg(long, value_name = "SECS")]
+    idle_shutdown_secs: Option<u64>,
 
     /// Windows: treat this exact SID as trusted when the store and output
     /// folders are checked, beside the user, SYSTEM and Administrators.
@@ -947,6 +1033,22 @@ struct Cli {
     /// Concurrent targeted analysis jobs on one binary. Defaults to up to two.
     #[arg(long)]
     jobs_per_binary: Option<usize>,
+
+    /// Most function graphs a client may ask build_reference_index to hold
+    /// (its max_graphs), from 262144 to 1048576. Defaults to 262144, the
+    /// bound of a build that names none, so clients cannot raise it.
+    #[arg(long, value_name = "N")]
+    xref_max_graphs: Option<usize>,
+
+    /// Most instructions a client may ask build_reference_index to read
+    /// (its max_instructions), from 16000000 to 256000000. Defaults to 16000000.
+    #[arg(long, value_name = "N")]
+    xref_max_instructions: Option<usize>,
+
+    /// Most reference rows a client may ask build_reference_index to hold
+    /// (its max_references), from 4194304 to 33554432. Defaults to 4194304.
+    #[arg(long, value_name = "N")]
+    xref_max_references: Option<usize>,
 
     /// Also send each result as MCP structuredContent. By default a result
     /// is sent once, as the JSON text block every client reads.
@@ -1408,15 +1510,38 @@ struct State {
     /// the same handle-relative rules; the roots are tried in the order
     /// the operator gave them.
     more_import_roots: Vec<ImportRoot>,
+    /// `--allow-path-open`: the volume roots absolute paths are admitted
+    /// under, by the import-root rules. `None` without it.
+    path_open: Option<PathOpen>,
+    /// `--call-budget-ms`: the budget of a call that names none, when
+    /// the operator set one; otherwise `onecall::DEFAULT_BUDGET_MS`.
+    default_budget_ms: Option<u64>,
+    /// `--max-output-bytes`: the most result text one answer carries.
+    max_output_bytes: Option<usize>,
+    /// Requests in flight, for `--idle-shutdown-secs`.
+    activity: host::Activity,
+    /// The effective launch options, as `initialize` reports them.
+    launch: host::HostOptions,
     /// Keep the private state and installation key outside all import roots.
     private_state: Option<PathBuf>,
+    /// The user's default state directory when it is not `private_state`:
+    /// path opens refuse it too.
+    other_state_directories: Vec<PathBuf>,
     max_input_bytes: u64,
+    /// The largest reference index bounds a client may request
+    /// (`--xref-max-graphs`, `--xref-max-instructions`,
+    /// `--xref-max-references`): the default bounds unless the operator
+    /// raised them.
+    index_ceiling: references::IndexBudget,
     jobs_per_binary: usize,
     workers: Arc<Semaphore>,
     sweep_workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
     verifier: Arc<Semaphore>,
     graph_cache_probes: Arc<Semaphore>,
+    sweep_revision_probe: Arc<Semaphore>,
+    // Plans waiting for that probe, apart from the sweep lane.
+    sweep_revision_waiters: Arc<Semaphore>,
     heavy_requests: Arc<Semaphore>,
     sweep_requests: Arc<Semaphore>,
     read_requests: Arc<Semaphore>,
@@ -1425,7 +1550,7 @@ struct State {
     flights: Mutex<HashMap<FlightKey, FlightResult>>,
     // Weak entries retain a gate only while requests share it.
     gates: Mutex<HashMap<WorkKey, Weak<Semaphore>>>,
-    verified_paths: Mutex<HashMap<String, Verification>>,
+    verified_paths: Mutex<HashMap<VerificationKey, Verification>>,
     dex_inputs: dex_pseudocode_store::DexInputCache,
     jvm_inputs: jvm_store::JvmInputCache,
     jvm_sweep_runner: Mutex<Option<(SweepKey, Arc<jvm_sweep::Runner>)>>,
@@ -1488,6 +1613,9 @@ struct State {
     /// Failures the tests inject into background sweep jobs.
     #[cfg(test)]
     faults: TestFaults,
+    /// Tool runs `call_tool` started (`dispatch_call`).
+    #[cfg(test)]
+    dispatches: AtomicUsize,
 }
 
 /// Faults injected into the image opens of background sweep jobs, for the
@@ -1552,6 +1680,20 @@ struct ImportRoot {
 
 impl ImportRoot {
     fn pin(configured: &Path, store: &Path) -> Result<Self> {
+        Self::pin_with(configured, store, store::ImportRootAnchor::for_mcp)
+    }
+
+    /// The root of a volume for one path open: its walks also refuse to
+    /// cross a device or pseudo file system (`ImportRootAnchor::for_path_open`).
+    fn pin_volume(volume: &Path, store: &Path) -> Result<Self> {
+        Self::pin_with(volume, store, store::ImportRootAnchor::for_path_open)
+    }
+
+    fn pin_with(
+        configured: &Path,
+        store: &Path,
+        anchor: fn(&Path) -> Result<store::ImportRootAnchor>,
+    ) -> Result<Self> {
         let configured = std::path::absolute(configured)?;
         let canonical = canonical_directory(&configured)?;
         if !store.as_os_str().is_empty() {
@@ -1570,12 +1712,85 @@ impl ImportRoot {
                 .components()
                 .any(|part| part == std::path::Component::ParentDir))
         .then_some(configured);
-        let anchor = store::ImportRootAnchor::for_mcp(&canonical)?;
+        let anchor = anchor(&canonical)?;
         Ok(Self {
             path: canonical,
             alias,
             anchor,
         })
+    }
+}
+
+/// Trusted local path opens (`--allow-path-open`). Each open pins the root
+/// of the volume the absolute path is on as an import root of its own, for
+/// that call only: a path is admitted by exactly the import-root rules
+/// (`ImportRootAnchor::resolve_file_outside_store`: a handle-relative walk
+/// that crosses neither the store nor the private state, a regular file
+/// at the end, never the installation key), so the root is the whole
+/// volume and nothing else about the rules changes. No handle is kept
+/// between calls, so a removable drive can be ejected and a drive letter
+/// given to another volume works.
+#[derive(Default)]
+struct PathOpen;
+
+/// The anchor a file was admitted through: a configured import root, or
+/// the root of its volume opened for this call (`--allow-path-open`).
+enum Anchored<'a> {
+    Root(&'a store::ImportRootAnchor),
+    Volume(Box<ImportRoot>),
+}
+
+impl std::ops::Deref for Anchored<'_> {
+    type Target = store::ImportRootAnchor;
+
+    fn deref(&self) -> &store::ImportRootAnchor {
+        match self {
+            Self::Root(anchor) => anchor,
+            Self::Volume(root) => &root.anchor,
+        }
+    }
+}
+
+/// Whether a path is `/dev` or below it, as spelled. macOS compares the
+/// name without ASCII case, as its default volumes do (`/DEV/fd/7`). The
+/// walk also refuses any directory of the device file system itself,
+/// whatever the spelling (`ImportRootAnchor::for_path_open`).
+#[cfg(unix)]
+fn under_dev(path: &Path) -> bool {
+    let mut components = path.components();
+    components.next() == Some(std::path::Component::RootDir)
+        && components.next().is_some_and(|first| {
+            let name = first.as_os_str();
+            if cfg!(target_os = "macos") {
+                name.eq_ignore_ascii_case("dev")
+            } else {
+                name == "dev"
+            }
+        })
+}
+
+/// Why a path open was refused, from the walk's error.
+fn path_open_refusal(path: &str, error: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
+    if detail.contains("not a regular file") {
+        anyhow::anyhow!(
+            "{path} is not a regular file: path opens admit regular files only (no directory, device, FIFO or socket)"
+        )
+    } else if detail.contains("a path open does not cross") {
+        let reason = detail
+            .rsplit("a path open does not cross ")
+            .next()
+            .unwrap_or_default();
+        anyhow::anyhow!("{path} is on or below {reason}: path opens admit files to analyse only")
+    } else if detail.contains("snapshot store or private state")
+        || detail.contains("private state file")
+        || detail.contains("private state changed")
+    {
+        anyhow::anyhow!(
+            "{path} is in the store or Zword's private state, which no tool reads by path"
+        )
+    } else {
+        anyhow::anyhow!("could not open {path}: {detail}")
     }
 }
 
@@ -1605,6 +1820,8 @@ impl State {
             (&self.readers, READ_WORKERS),
             (&self.verifier, VERIFIER_PERMITS),
             (&self.graph_cache_probes, GRAPH_CACHE_PROBES),
+            (&self.sweep_revision_probe, 1),
+            (&self.sweep_revision_waiters, sweep_requests),
             (&self.heavy_requests, heavy_requests),
             (&self.sweep_requests, sweep_requests),
             (&self.read_requests, RESERVED_READ_REQUESTS),
@@ -1625,6 +1842,28 @@ impl State {
                 .lock()
                 .is_ok_and(|jobs| jobs.values().all(|job| !unfinished(&job.done)))
             && self.flights.lock().is_ok_and(|flights| flights.is_empty())
+    }
+
+    /// Ask every background job of this process to stop, as cancel_sweep
+    /// does: a sweep job stops at its next candidate boundary and keeps the
+    /// results it published (start_sweep with its sweep_id resumes it).
+    /// Called when the server stops serving.
+    fn cancel_background_jobs(&self) {
+        if let Ok(jobs) = self.sweep_jobs.lock() {
+            for job in jobs.values().filter(|job| job.outcome().is_none()) {
+                job.cancel.store(true, Ordering::SeqCst);
+                if let Ok(current) = job.slice_stop.lock()
+                    && let Some(stop) = current.as_ref()
+                {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        if let Ok(jobs) = self.dex_sweep_jobs.lock() {
+            for job in jobs.values().filter(|job| job.is_running()) {
+                job.cancel.send_replace(true);
+            }
+        }
     }
 
     fn pin_import_root(&mut self) -> Result<()> {
@@ -1694,14 +1933,118 @@ impl State {
 
     /// The anchor of the root an admitted path is in: the root with the
     /// longest matching prefix.
-    fn anchor_for(&self, admitted: &Path) -> Result<&store::ImportRootAnchor> {
-        self.import_anchor()?;
-        self.import_roots()
+    fn anchor_for(&self, admitted: &Path) -> Result<Anchored<'_>> {
+        self.imports_available()?;
+        let configured = self
+            .import_roots()
             .into_iter()
             .filter(|(root, _, _)| admitted.starts_with(root))
             .max_by_key(|(root, _, _)| root.as_os_str().len())
-            .map(|(_, _, anchor)| anchor)
-            .ok_or_else(|| self.not_admitted("a file"))
+            .map(|(_, _, anchor)| anchor);
+        if let Some(anchor) = configured {
+            return Ok(Anchored::Root(anchor));
+        }
+        // A file admitted by a path open: the root of its volume.
+        if self.path_open.is_some() && admitted.is_absolute() {
+            return self
+                .path_open_root(admitted)
+                .map(|root| Anchored::Volume(Box::new(root)));
+        }
+        Err(self.not_admitted("a file"))
+    }
+
+    /// Imports by path are possible: the store is writable and the
+    /// operator gave an import root or `--allow-path-open`.
+    fn imports_available(&self) -> Result<()> {
+        ensure!(
+            !self.read_only(),
+            "imports are unavailable for a read-only capsule store"
+        );
+        ensure!(
+            self.import_root_anchor.is_some() || self.path_open.is_some(),
+            NO_IMPORT_ROOT
+        );
+        Ok(())
+    }
+
+    /// The budget of a call: its own `budget_ms`, else the operator's
+    /// `--call-budget-ms`, else `None` (`onecall::DEFAULT_BUDGET_MS`).
+    fn request_budget_ms(&self, requested: Option<u64>) -> Option<u64> {
+        requested.or(self.default_budget_ms)
+    }
+
+    /// The root of the volume an absolute path is on, opened for one path
+    /// open. Only an absolute path is accepted; on Windows only a local
+    /// drive path (`C:\...` or `\\?\C:\...`), never a device namespace,
+    /// pipe or network path.
+    fn path_open_root(&self, requested: &Path) -> Result<ImportRoot> {
+        self.path_open.as_ref().context(NO_IMPORT_ROOT)?;
+        ensure!(
+            requested.is_absolute(),
+            "{} is a relative path{}: --allow-path-open admits absolute paths only",
+            requested.display(),
+            if self.import_roots().is_empty() {
+                ""
+            } else {
+                " that no import root admits"
+            }
+        );
+        #[cfg(windows)]
+        let volume = {
+            use std::path::{Component, Prefix};
+            let drive = match requested.components().next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)
+                        if drive.is_ascii_alphabetic() =>
+                    {
+                        drive.to_ascii_uppercase()
+                    }
+                    _ => bail!(
+                        "path opens take a local drive path such as C:\\dir\\file: device namespace (\\\\.\\), \\\\?\\GLOBALROOT, pipe and network (UNC) paths are refused"
+                    ),
+                },
+                _ => bail!("path opens take a local drive path such as C:\\dir\\file"),
+            };
+            PathBuf::from(format!("{}:\\", char::from(drive)))
+        };
+        #[cfg(not(windows))]
+        let volume = PathBuf::from("/");
+        ImportRoot::pin_volume(&volume, &self.store)
+    }
+
+    /// Admit an absolute path anywhere this user can read
+    /// (`--allow-path-open`), by the import-root rules over the root of its
+    /// volume: the store and the private state are excluded during the
+    /// walk by identity and after it by path, as for any import root, and
+    /// the file must be regular and within `--max-input-bytes` when read.
+    fn path_open_file(&self, path: &str) -> Result<(PathBuf, fs::File)> {
+        let requested = Path::new(path);
+        let root = self.path_open_root(requested)?;
+        let mapped = map_root_alias(&root.path, root.alias.as_deref(), requested);
+        let (admitted, file) = root
+            .anchor
+            .resolve_file_outside_store(&mapped, &self.store)
+            .map_err(|error| path_open_refusal(path, error))?;
+        ensure!(
+            !self.is_store_path(&admitted)
+                && !self.conflicts_with_private_state(&admitted, false)
+                && !self.in_other_state_directory(&admitted),
+            "{path} is in the store or Zword's private state, which no tool reads by path"
+        );
+        // Device nodes and descriptor aliases: on macOS and the BSDs
+        // /dev/fd/N duplicates the server's own descriptor N, a store file
+        // among them, and passes the walk's regular-file check.
+        #[cfg(unix)]
+        ensure!(
+            !under_dev(&admitted),
+            "{path} is under /dev: path opens admit files to analyse only, no device or descriptor alias"
+        );
+        if let Some(name) = host::pseudo_file_system(&file) {
+            bail!(
+                "{path} is on the kernel pseudo file system {name}: path opens admit files to analyse only"
+            );
+        }
+        Ok((admitted, file))
     }
 
     /// Whether this server serves a read-only store: a capsule, or a
@@ -1732,7 +2075,13 @@ impl State {
             !self.read_only(),
             "imports are unavailable for a read-only capsule store"
         );
-        self.import_root_anchor.as_ref().context(NO_IMPORT_ROOT)
+        match (&self.import_root_anchor, &self.path_open) {
+            (Some(anchor), _) => Ok(anchor),
+            (None, Some(_)) => bail!(
+                "a directory is opened only within --import-root: --allow-path-open admits regular files only"
+            ),
+            (None, None) => bail!(NO_IMPORT_ROOT),
+        }
     }
 
     fn policy(&self) -> std::sync::RwLockReadGuard<'_, security::Policy> {
@@ -1769,14 +2118,26 @@ impl State {
             import_root_alias: None,
             import_root_anchor: None,
             more_import_roots: Vec::new(),
+            path_open: None,
+            default_budget_ms: None,
+            max_output_bytes: None,
+            activity: host::Activity::default(),
+            launch: host::HostOptions::default(),
             private_state: store::trust::state_directory(),
+            other_state_directories: store::trust::user_state_directory()
+                .filter(|default| Some(default) != store::trust::state_directory().as_ref())
+                .into_iter()
+                .collect(),
             max_input_bytes,
+            index_ceiling: references::IndexBudget::default(),
             jobs_per_binary: limits.per_binary,
             workers: Arc::new(Semaphore::new(limits.total)),
             sweep_workers: Arc::new(Semaphore::new(limits.sweep)),
             readers: Arc::new(Semaphore::new(READ_WORKERS)),
             verifier: Arc::new(Semaphore::new(VERIFIER_PERMITS)),
             graph_cache_probes: Arc::new(Semaphore::new(GRAPH_CACHE_PROBES)),
+            sweep_revision_probe: Arc::new(Semaphore::new(1)),
+            sweep_revision_waiters: Arc::new(Semaphore::new(sweep_requests)),
             heavy_requests: Arc::new(Semaphore::new(heavy_requests)),
             sweep_requests: Arc::new(Semaphore::new(sweep_requests)),
             read_requests: Arc::new(Semaphore::new(RESERVED_READ_REQUESTS)),
@@ -1813,6 +2174,8 @@ impl State {
             store_provenance: None,
             #[cfg(test)]
             faults: TestFaults::default(),
+            #[cfg(test)]
+            dispatches: AtomicUsize::new(0),
         }
     }
 
@@ -1824,11 +2187,17 @@ impl State {
             return None;
         }
         let anchor = self.import_root_anchor.as_ref();
+        // The input's directory is searched through the root that admitted
+        // it: its import root, or the root of its volume for a path open;
+        // a path relative to the first import root, through that root.
+        let input_anchor = input
+            .and_then(|path| self.anchor_for(Path::new(path)).ok())
+            .or(anchor.map(Anchored::Root));
         let search = zword::types::symbols::Search {
             symbols: Some(&self.symbol_path),
             input_dir: input
                 .and_then(|path| Path::new(path).parent())
-                .zip(anchor)
+                .zip(input_anchor.as_deref())
                 .map(|(directory, anchor)| (directory.to_owned(), anchor)),
             import_roots: anchor.into_iter().collect(),
         };
@@ -1943,11 +2312,7 @@ impl State {
         binary_id: &str,
     ) -> Result<(PathBuf, lookup::OpenedImage)> {
         let path = handle.block_on(self.open_snapshot(binary_id))?;
-        let image = lookup::open_image(&path, |path| {
-            native_view::ImageSource::resolve(path, |parent| {
-                handle.block_on(self.open_snapshot(parent))
-            })
-        })?;
+        let image = lookup::open_image(&path, |path| self.image_source_on(handle, path))?;
         Ok((path, image))
     }
 
@@ -2087,7 +2452,7 @@ impl State {
     /// root that leads into another is refused as before: each root admits
     /// only what resolves inside itself. No request can add a root.
     fn import_file(&self, path: &str) -> Result<(PathBuf, fs::File)> {
-        self.import_anchor()?;
+        self.imports_available()?;
         ensure!(path.len() <= 4096, "import path exceeds 4096 bytes");
         let requested = Path::new(path);
         for (root, alias, anchor) in self.import_roots() {
@@ -2104,6 +2469,11 @@ impl State {
                 continue;
             }
             return Ok((path, file));
+        }
+        // No import root admits it: with --allow-path-open, an absolute
+        // path anywhere this user can read, by the same rules.
+        if self.path_open.is_some() {
+            return self.path_open_file(path);
         }
         Err(self.not_admitted("a regular file"))
     }
@@ -2137,6 +2507,26 @@ impl State {
             || path
                 .canonicalize()
                 .is_ok_and(|path| overlaps(&path, &registry))
+    }
+
+    /// Whether an admitted path is inside another per-user state directory
+    /// of Zword than this server's (the user's default one when the server
+    /// was given ZWORD_STATE_DIR): other installation keys and the
+    /// credentials of other sessions. Compared by canonical path.
+    fn in_other_state_directory(&self, admitted: &Path) -> bool {
+        let canonical = admitted.canonicalize().ok();
+        self.other_state_directories.iter().any(|directory| {
+            let resolved = directory.canonicalize().ok();
+            [Some(directory), resolved.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|directory| {
+                    admitted.starts_with(directory)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|path| path.starts_with(directory))
+                })
+        })
     }
 
     fn pin_import_file(&self, path: &str, max_bytes: u64) -> Result<(PathBuf, store::PinnedInput)> {
@@ -2294,6 +2684,75 @@ impl State {
             .cloned())
     }
 
+    // Preparation reads definitions later, inside the sweep worker. Only
+    // share a flight with callers that saw the same append-only annotation
+    // revision. A digest alone can repeat if the leader plans with an edit
+    // that is then undone by another process before a follower arrives.
+    async fn sweep_revision(
+        self: &Arc<Self>,
+        binary_id: String,
+        limits: discovery::DiscoveryLimits,
+    ) -> Result<u64, CallToolResult> {
+        // Bound the probe before touching the store. At full capacity
+        // only a possible duplicate can use a waiter slot. run_coalesced
+        // checks the full key again after we release both permits.
+        let (mut admission, in_lane) = match self.sweep_requests.clone().try_acquire_owned() {
+            Ok(request) => (request, true),
+            Err(_) => {
+                let Ok(flights) = self.flights.lock() else {
+                    return Err(failure(anyhow::anyhow!(
+                        "in-flight request map lock poisoned"
+                    )));
+                };
+                if !flights.keys().any(|key| {
+                    matches!(key, FlightKey::PrepareSweep {
+                        binary_id: id, limits: active, ..
+                    } if id == &binary_id && active == &limits)
+                }) {
+                    return Err(busy());
+                }
+                let waiter = self
+                    .coalesced_waiters
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy())?;
+                (waiter, false)
+            }
+        };
+        // A cold log can require replay. Serialize these reads apart
+        // from interactive graph probes and the sweep workers that may
+        // already be preparing this very plan. While another replay
+        // holds the probe, wait in a slot of its own: queued plans must
+        // not take the sweep lane from the other sweep tools.
+        let probe = match self.sweep_revision_probe.clone().try_acquire_owned() {
+            Ok(probe) => Some(probe),
+            Err(_) => {
+                if in_lane {
+                    admission = self
+                        .sweep_revision_waiters
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| busy())?;
+                }
+                None
+            }
+        };
+        let state = self.clone();
+        let revision = async {
+            let probe = match probe {
+                Some(probe) => probe,
+                None => state.sweep_revision_probe.clone().acquire_owned().await?,
+            };
+            tokio::task::spawn_blocking(move || {
+                let _held = (admission, probe);
+                zword::annotations::revision(&state.store, &binary_id)
+            })
+            .await?
+        }
+        .await;
+        revision.map_err(failure)
+    }
+
     async fn probe_cache(self: &Arc<Self>, key: &FlightKey) -> Result<Option<CallToolResult>> {
         if let FlightKey::Decompile {
             binary_id,
@@ -2347,86 +2806,142 @@ impl State {
     }
 
     async fn open_snapshot(self: &Arc<Self>, id: &str) -> Result<PathBuf> {
-        let mut verification = {
-            let mut paths = self
-                .verified_paths
-                .lock()
-                .map_err(|_| anyhow::anyhow!("verified snapshot map lock poisoned"))?;
-            let completed_success = paths.get(id).is_some_and(|verification| {
-                verification.borrow().as_ref().is_some_and(Result::is_ok)
-            });
-            if let Some(verification) = paths.get(id)
-                && !completed_success
-            {
-                verification.clone()
-            } else {
-                let replacing = paths.contains_key(id);
-                if !replacing && paths.len() >= MAX_VERIFIED_SNAPSHOTS {
-                    paths.retain(|_, verification| verification.borrow().is_none());
-                }
-                ensure!(
-                    replacing || paths.len() < MAX_VERIFIED_SNAPSHOTS,
-                    "too many pending snapshot verifications"
-                );
-                let (sender, verification) = watch::channel(None);
-                paths.insert(id.to_owned(), verification.clone());
-                let state = self.clone();
-                let id = id.to_owned();
-                tokio::spawn(async move {
-                    let result = state.verify_snapshot(&id).await;
-                    let failed = result.is_err();
-                    sender.send_replace(Some(
-                        result.map_err(|error| public_error_message(&error).into()),
-                    ));
-                    if failed {
-                        // STO-M5: the failure answers for a short while, so a
-                        // damaged object is not hashed again on every request;
-                        // then the entry goes and the next request retries.
-                        tokio::time::sleep(VERIFICATION_FAILURE_TTL).await;
-                        if let Ok(mut paths) = state.verified_paths.lock()
-                            && paths.get(&id).is_some_and(|entry| {
-                                entry.borrow().as_ref().is_some_and(Result::is_err)
-                            })
-                        {
-                            paths.remove(&id);
-                        }
-                    }
-                });
-                verification
-            }
+        self.open_snapshot_with_limit(id, None).await
+    }
+
+    async fn open_snapshot_with_limit(
+        self: &Arc<Self>,
+        id: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<PathBuf> {
+        let verification = self.snapshot_verification(id, max_bytes)?;
+        let retry = verification.retry_after_repair;
+        let result = verification.wait().await;
+        if retry {
+            return self.snapshot_verification(id, max_bytes)?.wait().await;
+        }
+        result
+    }
+
+    fn snapshot_verification(
+        self: &Arc<Self>,
+        id: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<Verification> {
+        let key = (id.to_owned(), max_bytes);
+        let mut paths = self
+            .verified_paths
+            .lock()
+            .map_err(|_| anyhow::anyhow!("verified snapshot map lock poisoned"))?;
+        if let Some(verification) = paths.get(&key)
+            && verification
+                .result
+                .borrow()
+                .as_ref()
+                .is_none_or(|result| result.is_err() && !verification.retry_after_repair)
+        {
+            return Ok(verification.clone());
+        }
+        let replacing = paths.contains_key(&key);
+        if !replacing && paths.len() >= MAX_VERIFIED_SNAPSHOTS {
+            paths.retain(|_, verification| verification.result.borrow().is_none());
+        }
+        ensure!(
+            replacing || paths.len() < MAX_VERIFIED_SNAPSHOTS,
+            "too many pending snapshot verifications"
+        );
+        let (sender, result) = watch::channel(None);
+        let verification = Verification {
+            result,
+            retry_after_repair: false,
         };
-        let result = verification
-            .wait_for(Option::is_some)
-            .await?
-            .clone()
-            .context("verification completed without a result")?;
-        result.map_err(|message| anyhow::anyhow!("{message}"))
+        paths.insert(key.clone(), verification.clone());
+        let state = self.clone();
+        tokio::spawn(async move {
+            let result = state.verify_snapshot(&key.0, max_bytes).await;
+            let failed = result.is_err();
+            sender.send_replace(Some(
+                result.map_err(|error| public_error_message(&error).into()),
+            ));
+            if failed {
+                // STO-M5: the failure answers for a short while, so a
+                // damaged object is not hashed again on every request;
+                // then the entry goes and the next request retries.
+                tokio::time::sleep(VERIFICATION_FAILURE_TTL).await;
+                if let Ok(mut paths) = state.verified_paths.lock()
+                    && paths
+                        .get(&key)
+                        .is_some_and(|entry| entry.result.same_channel(&sender.subscribe()))
+                {
+                    paths.remove(&key);
+                }
+            }
+        });
+        Ok(verification)
     }
 
     fn remember_snapshot(&self, id: &str, path: PathBuf) {
         if let Ok(mut paths) = self.verified_paths.lock() {
             // A verified reimport may repair a damaged canonical snapshot by
             // publishing a sibling file. Future requests must use that path.
-            if paths.contains_key(id) || paths.len() < MAX_VERIFIED_SNAPSHOTS {
-                paths.insert(id.to_owned(), watch::channel(Some(Ok(path))).1);
+            // Discard bounded failures too. A repaired candidate must still
+            // pass the size check before being used by a sparse view.
+            paths.retain(|(digest, _), entry| digest != id || entry.repaired());
+            let key = (id.to_owned(), None);
+            if !paths.contains_key(&key) && paths.len() < MAX_VERIFIED_SNAPSHOTS {
+                paths.insert(
+                    key,
+                    Verification {
+                        result: watch::channel(Some(Ok(path))).1,
+                        retry_after_repair: false,
+                    },
+                );
             }
         }
     }
 
-    // Runs on a blocking worker, where the parent can share the verifier flight.
-    fn image_source(self: &Arc<Self>, path: &Path) -> Result<native_view::ImageSource> {
-        native_view::ImageSource::resolve(path, |parent| {
-            tokio::runtime::Handle::current().block_on(self.open_snapshot(parent))
-        })
+    // A sparse selection can repair a manifest or pack without reporting
+    // its ID. Invalidate bounded failures and mark pending checks for retry.
+    fn sparse_selection_completed(&self) {
+        if let Ok(mut paths) = self.verified_paths.lock() {
+            paths.retain(|(_, limit), entry| limit.is_none() || entry.repaired());
+        }
     }
 
-    async fn verify_snapshot(&self, id: &str) -> Result<PathBuf> {
+    // Runs on a blocking worker, where the parent can share the verifier flight.
+    fn dependency_resolver(self: &Arc<Self>) -> impl FnMut(&str, Option<u64>) -> Result<PathBuf> {
+        let handle = tokio::runtime::Handle::current();
+        move |id, limit| handle.block_on(self.open_snapshot_with_limit(id, limit))
+    }
+
+    fn image_source(self: &Arc<Self>, path: &Path) -> Result<native_view::ImageSource> {
+        self.image_source_on(&tokio::runtime::Handle::current(), path)
+    }
+
+    // Sweep workers can run outside Tokio, so use the caller's handle.
+    fn image_source_on(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        path: &Path,
+    ) -> Result<native_view::ImageSource> {
+        native_view::ImageSource::resolve_with_limits(
+            path,
+            |id, limit| handle.block_on(self.open_snapshot_with_limit(id, limit)),
+            true,
+        )
+    }
+
+    fn observed_image_source(self: &Arc<Self>, path: &Path) -> Result<native_view::ImageSource> {
+        native_view::ImageSource::resolve_with_limits(path, self.dependency_resolver(), false)
+    }
+
+    async fn verify_snapshot(&self, id: &str, max_bytes: Option<u64>) -> Result<PathBuf> {
         let permit = self.verifier.clone().acquire_owned().await?;
         let root = self.store.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            store::open_snapshot(&root, &id)
+            store::open_snapshot_with_max_bytes(&root, &id, max_bytes)
         })
         .await?
     }
@@ -3517,6 +4032,41 @@ struct BuildReferenceIndexRequest {
     /// Include supported static data references. Defaults to false.
     #[serde(default)]
     include_data: bool,
+    /// Function graphs the index may hold, from 1 to 1048576. Defaults to
+    /// 262144, which is also the most this server accepts unless its
+    /// operator raised it.
+    max_graphs: Option<usize>,
+    /// Instructions the index may read, from 1 to 256000000. Defaults to
+    /// 16000000, the most this server accepts unless its operator raised it.
+    max_instructions: Option<usize>,
+    /// Reference rows the index may hold, from 1 to 33554432. Defaults to
+    /// 4194304, the most this server accepts unless its operator raised it.
+    max_references: Option<usize>,
+}
+
+impl BuildReferenceIndexRequest {
+    /// The bounds this request asks for, when the server accepts them. A
+    /// bound the request leaves out and the same bound given its default
+    /// value are one budget, so the two share a build.
+    fn budget(&self, ceiling: &references::IndexBudget) -> Result<references::IndexBudget> {
+        let budget = references::IndexBudget::new(
+            self.max_graphs,
+            self.max_instructions,
+            self.max_references,
+        )?;
+        if let Some(limit) = budget.above(ceiling) {
+            bail!(
+                "{} {} is above this server's ceiling of {}. The server's operator raises it by \
+                 starting zword-mcp with --xref-{} N (at most {}); a client cannot",
+                limit.mcp_parameter(),
+                budget.value(limit),
+                ceiling.value(limit),
+                limit.mcp_parameter().replace('_', "-"),
+                limit.hard_cap()
+            );
+        }
+        Ok(budget)
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4766,7 +5316,131 @@ impl Zword {
         Ok(router)
     }
 
+    /// The tools `tools/list` offers. With `--allow-path-open`, each one
+    /// that takes a path says it may be absolute anywhere.
     fn advertised_tools(&self) -> Vec<Tool> {
+        let mut tools = self.catalog_tools();
+        if self.state.path_open.is_some() {
+            tools.iter_mut().for_each(mark_path_open);
+        }
+        tools
+    }
+
+    /// Whether the tool a call names pages its answer by `max_reply_bytes`
+    /// (its schema has that argument); through a gateway, the named tool.
+    fn pages_by_reply_bytes(
+        &self,
+        called: &str,
+        arguments: Option<&serde_json::Map<String, Value>>,
+    ) -> bool {
+        let (router, name) = match called {
+            "invoke_tool" | "invoke_read_tool" => (
+                self.full_tool_router.as_deref(),
+                arguments
+                    .and_then(|arguments| arguments.get("name"))
+                    .and_then(Value::as_str),
+            ),
+            _ => (Some(self.tool_router.as_ref()), Some(called)),
+        };
+        router
+            .zip(name)
+            .and_then(|(router, name)| router.get(name))
+            .is_some_and(|tool| {
+                tool.input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|properties| properties.contains_key("max_reply_bytes"))
+            })
+    }
+
+    /// The labels every reply gets: the resource tool's name, the
+    /// untrusted-text label, the store's provenance.
+    fn label_reply(
+        &self,
+        answering_tool: &str,
+        response: &mut rmcp::model::CallToolResponse,
+        handled_in_worker: bool,
+    ) {
+        let rmcp::model::CallToolResponse::Complete(result) = response else {
+            return;
+        };
+        name_the_resource_tool(result);
+        label_untrusted_text(answering_tool, result);
+        if let Some(provenance) = &self.state.store_provenance {
+            label_store_provenance(provenance, result);
+        }
+        // A worker's reply is labelled: the worker ran this call_tool.
+        if !handled_in_worker {
+            label_cached_text(answering_tool, self.state.store_provenance.as_ref(), result);
+        }
+    }
+
+    /// Run one tool call: in an analysis worker when the pool takes it,
+    /// else here. True with the answer when a worker answered.
+    async fn dispatch_call(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        local_client_id: Option<u64>,
+    ) -> Result<(rmcp::model::CallToolResponse, bool), rmcp::ErrorData> {
+        #[cfg(test)]
+        self.state.dispatches.fetch_add(1, Ordering::SeqCst);
+        let forwarded = isolation_glue::forward(
+            &request,
+            &context,
+            local_client_id,
+            self.uses_direct_routes_on_compact_worker(),
+        )
+        .await;
+        match forwarded {
+            Some(response) => Ok((response, true)),
+            None => {
+                let call =
+                    rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                Ok((self.tool_router.call(call).await?, false))
+            }
+        }
+    }
+
+    /// Decide to exit because idle (`--idle-shutdown-secs`): nothing has
+    /// run for `after`; then, closing, so no request can start, nothing
+    /// runs still. False, and not closing, otherwise. A request that
+    /// arrives once this is true is answered `server_closing`; none in
+    /// flight is ever cancelled.
+    async fn close_if_idle(&self, after: Duration) -> bool {
+        if !self.idle_for(after).await || !self.state.activity.try_close() {
+            return false;
+        }
+        let quiet = self.state.quiescent()
+            && self
+                .local_client
+                .as_ref()
+                .is_none_or(|client| client.session.attached() == 0)
+            && isolation_glue::workers_quiescent().await;
+        if !quiet {
+            self.state.activity.reopen();
+        }
+        quiet
+    }
+
+    /// Nothing runs and nothing has for `after` (`--idle-shutdown-secs`):
+    /// no request in flight here or in an analysis worker, no background
+    /// job (sweep, index preparation) in this process or a worker, and no
+    /// attached owner-local client.
+    async fn idle_for(&self, after: Duration) -> bool {
+        self.state
+            .activity
+            .quiet_for()
+            .is_some_and(|quiet| quiet >= after)
+            && self.state.quiescent()
+            && self
+                .local_client
+                .as_ref()
+                .is_none_or(|client| client.session.attached() == 0)
+            && isolation_glue::workers_quiescent().await
+    }
+
+    fn catalog_tools(&self) -> Vec<Tool> {
         let mut tools = self.tool_router.list_all();
         if self.full_tool_router.is_none()
             || self.uses_direct_routes_on_compact_worker()
@@ -4889,6 +5563,10 @@ impl Zword {
             }
             return match router.get(&name) {
                 Some(tool) => {
+                    let mut tool = tool.clone();
+                    if self.state.path_open.is_some() {
+                        mark_path_open(&mut tool);
+                    }
                     bounded_result(json!({ "status": "ok", "tool": tool })).unwrap_or_else(failure)
                 }
                 None => failure(anyhow::anyhow!("unknown zword tool `{name}`")),
@@ -5139,7 +5817,7 @@ impl Zword {
                 return failure(anyhow::anyhow!("provide exactly one of binary_id or path"));
             }
         };
-        let budget_ms = binary.budget_ms;
+        let budget_ms = state.request_budget_ms(binary.budget_ms);
         let retry = move |binary_id: &str| {
             let mut arguments = arguments.clone();
             arguments["binary_id"] = json!(binary_id);
@@ -5253,6 +5931,10 @@ impl Zword {
         // readers, so a busy analysis lane does not delay it.
         let lane = if warm { Lane::Read } else { Lane::Heavy };
         let results = self.state.clone();
+        // Another request may restore a snapshot and warm its index
+        // before this call returns. Track what this call actually used.
+        let unchecked = cache_key.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+        let used_unchecked = unchecked.clone();
         // Dropped with this request: a client that cancels, or a server that
         // stops, stops the decompiler pipeline of the call at its next stage
         // boundary, and the incomplete output is not saved.
@@ -5271,6 +5953,7 @@ impl Zword {
                 let open = || state.open_native(&handle, &binary_id);
                 let mut session = onecall::Session::new(&state.store, &binary_id, &open);
                 session.cache = Some(&state.nav);
+                session.unchecked_index = used_unchecked.as_deref();
                 session.budget = onecall::Budget::new(if waited_ms > 0 {
                     Some(
                         budget_ms
@@ -5425,6 +6108,13 @@ impl Zword {
             {
                 return false;
             }
+            // Nor is a first answer returned without its second pass
+            // (onecall::Session::answer_again): a repeat of this very call
+            // must run to add the detail, not be served the answer that
+            // lacks it.
+            if value.get("refinement").is_some() {
+                return false;
+            }
             if memoized {
                 value.get("decompilation").is_some()
             } else {
@@ -5436,6 +6126,7 @@ impl Zword {
             }
         };
         if let Some(key) = cache_key
+            && !unchecked.is_some_and(|flag| flag.load(Ordering::Relaxed))
             && result.structured_content.as_ref().is_some_and(finished)
         {
             ResultCache::put(&results.results, key, &result, results.structured_content);
@@ -5449,7 +6140,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Import a local file into the shared store. Returns its SHA-256 binary_id, observed kind, architecture, entry and image base, and the next call. Optional: one-call tools import a path on first use."
+        description = "Import a local file into the store and return its binary_id. The reply also has the file's size, observed kind, architecture, entry and image base, and the next call. Optional: one-call tools import a path on first use."
     )]
     async fn import_artifact(
         &self,
@@ -5710,14 +6401,12 @@ impl Zword {
                 };
                 self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
                     let path = path.context("missing verified snapshot")?;
-                    let preview = native_preview::preview_verified_native_function(
+                    let preview = native_preview::preview_verified_native_function_with_limits(
                         &path,
                         &id,
                         address,
                         limits,
-                        |parent| {
-                            tokio::runtime::Handle::current().block_on(state.open_snapshot(parent))
-                        },
+                        state.dependency_resolver(),
                     )?;
                     native_preview_value(preview)
                 })
@@ -5784,14 +6473,12 @@ impl Zword {
                 };
                 self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
                     let path = path.context("missing verified snapshot")?;
-                    let previews = native_preview::preview_verified_native_functions(
+                    let previews = native_preview::preview_verified_native_functions_with_limits(
                         &path,
                         &id,
                         &addresses,
                         limits,
-                        |parent| {
-                            tokio::runtime::Handle::current().block_on(state.open_snapshot(parent))
-                        },
+                        state.dependency_resolver(),
                     )?;
                     native_previews_value(previews)
                 })
@@ -6248,8 +6935,11 @@ impl Zword {
                     &query,
                     state.max_input_bytes,
                     request.max_cache_bytes,
-                    anchor,
+                    &anchor,
                 )?;
+                if query.sparse {
+                    state.sparse_selection_completed();
+                }
                 if let Some(id) = result["binary_id"].as_str()
                     && let Ok(snapshot) = store::open_snapshot(&state.store, id)
                 {
@@ -6261,7 +6951,7 @@ impl Zword {
                 zword::dyld_reader::DyldFiles::open_with_import_root_file_anchor_outside_store(
                     &cache,
                     admitted,
-                    anchor,
+                    &anchor,
                     &state.store,
                 )?;
             if action == zword::dyld_cli::DyldAction::Info && detail == onecall::Detail::Brief {
@@ -6606,7 +7296,7 @@ impl Zword {
                     .anchor_for(&report.path)
                     .and_then(|anchor| {
                         zword::pe_resources::anchored_mui_candidates(
-                            anchor,
+                            &anchor,
                             &report.path,
                             &state.store,
                         )
@@ -9670,7 +10360,7 @@ impl Zword {
                     65_536,
                     4_096,
                 )?;
-                let callees = decompile::callees::for_binary(&state.store, &id, None);
+                let callees = decompile::callees::for_decompilation(&state.store, &id, &graph)?;
                 let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
                 let saved = decomp_store::save_output(&state.store, &id, &graph_id, &output)?;
                 let result = semantic_summary(&saved, false)?;
@@ -9951,10 +10641,15 @@ impl Zword {
             Ok(limits) => limits,
             Err(error) => return failure(error),
         };
+        let annotation_revision = match self.state.sweep_revision(id.clone(), limits).await {
+            Ok(revision) => revision,
+            Err(result) => return result,
+        };
         self.run_coalesced(
             FlightKey::PrepareSweep {
                 binary_id: id.clone(),
                 limits,
+                annotation_revision,
             },
             Some(id.clone()),
             move |state, path| {
@@ -10133,7 +10828,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer xrefs (no sweep needed). Persist direct transfers, inferred jump table edges, PE and XBE import slot uses, and optionally supported static data references from saved sweep graphs."
+        description = "Prefer xrefs (no sweep needed). Persist direct transfers, inferred jump table edges, PE and XBE import slot uses, and optionally supported static data references from saved sweep graphs. A build that stops at a bound returns budget_limited with limit_hit naming the bound (graphs, instructions or references), its value and the parameter that raises it (max_graphs, max_instructions, max_references). A value above the default is accepted only up to the ceiling the server's operator set. Builds of one binary run one at a time."
     )]
     async fn build_reference_index(
         &self,
@@ -10145,19 +10840,25 @@ impl Zword {
             Ok(identity) => identity,
             Err(error) => return failure(error),
         };
+        let budget = match request.budget(&self.state.index_ceiling) {
+            Ok(budget) => budget,
+            Err(error) => return failure(error),
+        };
         self.run_coalesced(
             FlightKey::BuildReferenceIndex {
                 binary_id: binary_id.clone(),
                 sweep_id: sweep_id.clone(),
                 include_data: request.include_data,
+                budget,
             },
             None,
             move |state, _| {
-                Ok(serde_json::to_value(references::build_with_options(
+                Ok(serde_json::to_value(references::build_with_budget(
                     &state.store,
                     &binary_id,
                     &sweep_id,
                     request.include_data,
+                    budget,
                 )?)?)
             },
         )
@@ -10380,7 +11081,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string or search_strings, which build this index when it is missing. Scan an imported ELF, PE, or thin Mach-O image (or a Mach-O slice view) for ASCII, UTF-8, and UTF-16LE strings of 4 or more characters and persist a verified, content-addressed string index. Returns index_id and coverage counts. Cost: one pass over the file. An 8 MB PE took under half a second. The bytes outside executable regions are scanned first and runs inside code take the rows left, up to 1,000,000 rows and 2 GiB; a budget that leaves runs out gives status partial, and coverage says from which file offset data runs (data_complete_before_file_offset) and code runs (executable_complete_before_file_offset) are missing. Building again returns the same index_id. Other artifact kinds return status unsupported. Next: search_strings."
+        description = "Prefer find_string or search_strings, which build the index when it is missing. Scan an imported ELF, PE, thin Mach-O image or Mach-O slice for ASCII, UTF-8 and UTF-16LE strings of 4 or more visible characters. For a fileset member, the scan covers its entire parent collection. Returns index_id and coverage counts. One pass scans data before executable regions, up to 1,000,000 rows and 2 GiB. When the budget leaves runs out, status is partial. Coverage gives the first missing file offsets for data (data_complete_before_file_offset) and code (executable_complete_before_file_offset). Building again returns the same index_id. Other artifact kinds return status unsupported. Use search_strings to page the results."
     )]
     async fn build_string_index(
         &self,
@@ -10606,7 +11307,8 @@ impl Zword {
             {
                 let handle = tokio::runtime::Handle::current();
                 let open = || state.open_native(&handle, &id);
-                let session = onecall::Session::new(&state.store, &id, &open);
+                let mut session = onecall::Session::new(&state.store, &id, &open);
+                session.budget = onecall::Budget::new(state.request_budget_ms(None));
                 if let Some((address, export_name)) =
                     onecall::export_address_by_ordinal(&session, &name)
                 {
@@ -11742,9 +12444,7 @@ impl Zword {
                                     #[cfg(test)]
                                     worker_state.faults.before_open()?;
                                     input.open(&binary, &snapshot, |snapshot| {
-                                        native_view::ImageSource::resolve(snapshot, |parent| {
-                                            handle.block_on(worker_state.open_snapshot(parent))
-                                        })
+                                        worker_state.image_source_on(&handle, snapshot)
                                     })
                                 };
                                 runner.run_to_completion(&slice, open, &mut |update| {
@@ -12137,7 +12837,7 @@ impl Zword {
             Err(result) => return result,
         };
         let retry = request.retry(&old, &new);
-        let budget_ms = request.budget_ms;
+        let budget_ms = self.state.request_budget_ms(request.budget_ms);
         self.run(Lane::Heavy, None, None, move |state, _| {
             let handle = tokio::runtime::Handle::current();
             let open_old = || state.open_native(&handle, &old);
@@ -12420,7 +13120,7 @@ impl Zword {
         };
         let state = self.state.clone();
         let registry = self.debug.clone();
-        let budget_ms = binary.budget_ms;
+        let budget_ms = state.request_budget_ms(binary.budget_ms);
         let outcome = tokio::task::spawn_blocking(move || {
             let handle = tokio::runtime::Handle::current();
             let open = || state.open_native(&handle, &binary_id);
@@ -13657,11 +14357,7 @@ fn observed_instruction_window(
     count: usize,
     include_immediates: bool,
 ) -> Result<Value> {
-    let handle = tokio::runtime::Handle::current();
-    let image = native_view::ImageSource::resolve_observed(snapshot, |parent| {
-        handle.block_on(state.open_snapshot(parent))
-    })?
-    .open()?;
+    let image = state.observed_image_source(snapshot)?.open()?;
     let mut window =
         zword::instruction_window::decode_window(&image, address, count, include_immediates)?;
     let names_partial = window.has_nameable_targets() && {
@@ -13853,10 +14549,7 @@ fn mark_instruction_evidence(
         ensure!(!rows.is_empty(), "no instruction rows");
         let handle = tokio::runtime::Handle::current();
         let path = handle.block_on(state.open_snapshot(binary_id))?;
-        let image = native_view::ImageSource::resolve_observed(&path, |parent| {
-            handle.block_on(state.open_snapshot(parent))
-        })?
-        .open()?;
+        let image = state.observed_image_source(&path)?.open()?;
         let coordinates = rows
             .iter()
             .map(|row| {
@@ -14359,6 +15052,216 @@ fn cap_final_tool_result(
     }
 }
 
+/// The server instructions, with what the operator's launch options
+/// change: path opens, and a default budget or output cap other than the
+/// built-in one. Unchanged without them.
+fn launch_instructions(base: &str, state: &State) -> String {
+    let mut text = base.to_owned();
+    if state.path_open.is_some() {
+        text.push_str(PATH_OPEN_INSTRUCTIONS);
+    }
+    if let Some(ms) = state.default_budget_ms {
+        text.push_str(&format!(
+            " On this server budget_ms defaults to {ms} (--call-budget-ms)."
+        ));
+    }
+    if let Some(bytes) = state.max_output_bytes {
+        text.push_str(&format!(
+            " One answer carries at most {bytes} bytes of result text (--max-output-bytes): longer ones page (next_offset, next_call) or are refused with status output_limit_reached."
+        ));
+    }
+    text
+}
+
+/// What the server instructions add with `--allow-path-open`.
+const PATH_OPEN_INSTRUCTIONS: &str = " Path opens: the operator started this server with --allow-path-open, so a path may also be an absolute path to any regular file this server's user can read, except the store and Zword's private state; relative paths still need --import-root.";
+
+/// What a tool that takes a path says with `--allow-path-open`.
+const PATH_OPEN_TOOL_NOTE: &str =
+    " Server has --allow-path-open: path may be an absolute path to any file this user can read.";
+
+/// Say in a tool that takes `path` that this server allows path opens.
+fn mark_path_open(tool: &mut Tool) {
+    // A directory is opened only within an import root.
+    if tool.name == "index_source_directory" {
+        return;
+    }
+    let takes_path = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key("path"));
+    if takes_path {
+        let mut description = tool.description.as_deref().unwrap_or_default().to_owned();
+        description.push_str(PATH_OPEN_TOOL_NOTE);
+        tool.description = Some(description.into());
+    }
+}
+
+/// How long a call refused while the server decides to close waits
+/// before it retries: the decision takes at most a status round trip to
+/// each worker.
+const CLOSING_RETRY_AFTER_MS: u64 = 1000;
+
+/// The answer of a request that reaches a server already closing because
+/// it was idle.
+fn closing_error() -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "status": "unavailable",
+        "error": "server_closing",
+        "retryable": true,
+        "retry_after_ms": CLOSING_RETRY_AFTER_MS,
+        "message": "This server is deciding whether to shut down after being idle (--idle-shutdown-secs) and started no request. Retry after retry_after_ms: the server either goes on serving or has exited, and then a new one serves the same store, which keeps everything published.",
+    }))
+}
+
+/// The bytes the labels added after a tool answers can take in its text
+/// (`untrusted_text`, `store_provenance`), reserved below a reply bound.
+fn label_reserve(provenance: Option<&Value>) -> usize {
+    let label = |key: &str, value: &Value| {
+        // ,"key":value
+        key.len() + 4 + serde_json::to_string(value).map_or(0, |text| text.len())
+    };
+    label("untrusted_text", &json!(security::UNTRUSTED_TEXT))
+        + provenance.map_or(0, |provenance| label("store_provenance", provenance))
+}
+
+/// Bytes of result text an answer carries.
+fn result_text_bytes(result: &CallToolResult) -> usize {
+    result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text())
+        .map(|text| text.text.len())
+        .sum()
+}
+
+/// The arguments a call passes to the tool it names: through a gateway,
+/// its `arguments` object (created when absent).
+fn tool_arguments<'a>(
+    called: &str,
+    request: &'a mut rmcp::model::CallToolRequestParams,
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    let arguments = request.arguments.get_or_insert_with(Default::default);
+    if matches!(called, "invoke_tool" | "invoke_read_tool") {
+        return arguments
+            .entry("arguments")
+            .or_insert_with(|| json!({}))
+            .as_object_mut();
+    }
+    Some(arguments)
+}
+
+/// Answers asked again, at most, to keep a reply bound.
+const MAX_REPLY_BOUND_RETRIES: usize = 3;
+/// Bytes left free below a reply bound when an answer is asked again.
+const REPLY_BOUND_MARGIN: usize = 64;
+
+fn reply_is_budget_refusal(result: &CallToolResult) -> bool {
+    result
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .and_then(|text| serde_json::from_str::<Value>(&text.text).ok())
+        .is_some_and(|value| is_budget_refusal(&value))
+}
+
+/// An answer asked again with a lowered budget names the caller's bound
+/// in its continuation and, for a refusal, the bytes that bound needs.
+fn restore_reply_bound(
+    result: &mut CallToolResult,
+    asked: usize,
+    bound: usize,
+    structured_content: bool,
+) {
+    let Some(mut value) = result
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .and_then(|text| serde_json::from_str::<Value>(&text.text).ok())
+    else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(arguments) = value
+        .get_mut("next_call")
+        .and_then(|call| call.get_mut("arguments"))
+        .and_then(Value::as_object_mut)
+        && arguments.get("max_reply_bytes").and_then(Value::as_u64) == Some(asked as u64)
+    {
+        arguments.insert("max_reply_bytes".to_owned(), json!(bound));
+        changed = true;
+    }
+    if is_budget_refusal(&value) {
+        if value["max_reply_bytes"].as_u64() == Some(asked as u64) {
+            value["max_reply_bytes"] = json!(bound);
+        }
+        if let Some(required) = value["required_bytes"].as_u64() {
+            value["required_bytes"] = json!(required + (bound - asked) as u64);
+        }
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    let is_error = result.is_error;
+    *result = CallToolResult::structured(value);
+    result.is_error = is_error;
+    if !structured_content {
+        result.structured_content = None;
+    }
+}
+
+/// Lower a `max_reply_bytes` the caller set above the output cap to it.
+fn clamp_reply_budget(called: &str, request: &mut rmcp::model::CallToolRequestParams, cap: usize) {
+    if let Some(arguments) = tool_arguments(called, request)
+        && let Some(requested) = arguments.get("max_reply_bytes").and_then(Value::as_u64)
+        && requested > cap as u64
+    {
+        arguments.insert("max_reply_bytes".to_owned(), json!(cap));
+    }
+}
+
+/// Ask the tool a call names for at most `budget` reply bytes.
+fn set_reply_budget(called: &str, request: &mut rmcp::model::CallToolRequestParams, budget: usize) {
+    if let Some(arguments) = tool_arguments(called, request) {
+        arguments.insert("max_reply_bytes".to_owned(), json!(budget));
+    }
+}
+
+/// A budget refusal the operator's output cap caused (the record needs
+/// more than the cap, which no request can raise) says so: status
+/// `output_limit_reached`, the cap, and how to raise it.
+fn name_output_limit(result: &mut CallToolResult, cap: usize, structured_content: bool) {
+    let Some(mut value) = result
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .and_then(|text| serde_json::from_str::<Value>(&text.text).ok())
+    else {
+        return;
+    };
+    let required = value["required_bytes"].as_u64().unwrap_or(0);
+    if !is_budget_refusal(&value) || required <= cap as u64 {
+        return;
+    }
+    value["status"] = json!(OUTPUT_LIMIT_REACHED);
+    value["error"] = json!(OUTPUT_LIMIT_REACHED);
+    value["max_output_bytes"] = json!(cap);
+    value["message"] = json!(format!(
+        "This answer needs at least {required} bytes of result text, more than this server's output limit of {cap} bytes. The operator sets that limit when the server starts (--max-output-bytes or {}); no request can raise it. Ask for less (a smaller limit, range or page, or detail brief), or have the operator raise the limit.",
+        host::MAX_OUTPUT_ENV
+    ));
+    *result = CallToolResult::structured(value);
+    result.is_error = Some(true);
+    if !structured_content {
+        result.structured_content = None;
+    }
+}
+
+/// The `status` and `error` of an answer refused by `--max-output-bytes`.
+const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+
 fn capped_preflight_error(mut result: CallToolResult) -> rmcp::model::CallToolResponse {
     cap_final_tool_result(&mut result, true, None, None, None);
     rmcp::model::CallToolResponse::Complete(result)
@@ -14424,6 +15327,7 @@ impl ServerHandler for Zword {
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        self.state.activity.touch();
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools: self.advertised_tools(),
@@ -14439,9 +15343,24 @@ impl ServerHandler for Zword {
         mut request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        // In flight until this returns (--idle-shutdown-secs). A server
+        // that is closing because it was idle starts nothing more.
+        let Some(_busy) = self.state.activity.begin() else {
+            return Ok(rmcp::model::CallToolResponse::Complete(closing_error()));
+        };
         let called_name = request.name.clone();
         if let Some(arguments) = request.arguments.as_mut() {
             rename_argument_aliases(&called_name, arguments);
+        }
+        // --max-output-bytes: a tool that pages by reply bytes is never
+        // asked for more than the cap.
+        let output_cap = self.state.max_output_bytes;
+        let pages_by_reply_bytes =
+            self.pages_by_reply_bytes(&called_name, request.arguments.as_ref());
+        if let Some(cap) = output_cap
+            && pages_by_reply_bytes
+        {
+            clamp_reply_budget(&called_name, &mut request, cap);
         }
         let supplied_arguments = request.arguments.as_ref().and_then(|arguments| {
             if matches!(called_name.as_ref(), "invoke_tool" | "invoke_read_tool") {
@@ -14453,6 +15372,14 @@ impl ServerHandler for Zword {
         let requested_reply_budget = valid_requested_reply_budget(
             supplied_arguments.and_then(|arguments| arguments.get("max_reply_bytes")),
         );
+        let caller_reply_budget = requested_reply_budget;
+        // The bound of this answer: the caller's reply budget, at most the
+        // operator's output cap.
+        let requested_reply_budget = match (requested_reply_budget, output_cap) {
+            (Some(requested), Some(cap)) => Some(requested.min(cap)),
+            (None, Some(cap)) => Some(cap),
+            (requested, None) => requested,
+        };
         let requested_offset = supplied_arguments
             .and_then(|arguments| arguments.get("offset"))
             .and_then(Value::as_u64)
@@ -14527,45 +15454,101 @@ impl ServerHandler for Zword {
             client.initialized(context.peer.clone());
             client.id
         });
-        let forwarded = isolation_glue::forward(
-            &request,
-            &context,
-            local_client_id,
-            self.uses_direct_routes_on_compact_worker(),
-        )
-        .await;
-        let handled_in_worker = forwarded.is_some();
-        let mut response = match forwarded {
-            Some(response) => response,
-            None => {
-                let call =
-                    rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                self.tool_router.call(call).await?
+        // A tool that pages by reply bytes keeps its bound for the whole
+        // result text, the labels added below included: the caller's
+        // max_reply_bytes or the documented 16384, at most the output cap.
+        // An answer over it is asked again with a budget lowered by the
+        // excess, and its continuation names the bound again.
+        let bound = pages_by_reply_bytes.then(|| {
+            caller_reply_budget
+                .unwrap_or(page_budget::DEFAULT_REPLY_BYTES)
+                .min(output_cap.unwrap_or(usize::MAX))
+        });
+        // A bound the caller or the output cap set is asked for at once,
+        // less what the labels take, so the tool runs once.
+        let mut first_ask = None;
+        if let Some(bound) = bound
+            && (caller_reply_budget.is_some()
+                || output_cap.is_some_and(|cap| cap < page_budget::DEFAULT_REPLY_BYTES))
+        {
+            let ask = bound
+                .saturating_sub(label_reserve(self.state.store_provenance.as_ref()))
+                .max(page_budget::MIN_REPLY_BYTES);
+            set_reply_budget(&called_name, &mut request, ask);
+            first_ask = Some(ask);
+        }
+        let base = bound.map(|_| (request.clone(), context.clone()));
+        let (mut response, mut handled_in_worker) = self
+            .dispatch_call(request, context, local_client_id)
+            .await?;
+        self.label_reply(&answering_tool, &mut response, handled_in_worker);
+        if let (Some(bound), Some((base_request, base_context))) = (bound, base) {
+            // What the tool was asked for, when anything.
+            let mut asked = first_ask;
+            let mut first = None;
+            for _ in 0..MAX_REPLY_BOUND_RETRIES {
+                let rmcp::model::CallToolResponse::Complete(result) = &response else {
+                    break;
+                };
+                let bytes = result_text_bytes(result);
+                if bytes <= bound || result.is_error == Some(true) {
+                    break;
+                }
+                // Lowered by the excess: what the labels and other
+                // fields outside the tool's own fit add. A tool that did
+                // not fit by bytes at all is first asked for the bound.
+                let lowered = asked
+                    .unwrap_or(bound)
+                    .saturating_sub(bytes - bound + REPLY_BOUND_MARGIN);
+                let next = match asked {
+                    None if lowered < page_budget::MIN_REPLY_BYTES => bound,
+                    _ => lowered,
+                };
+                if next < page_budget::MIN_REPLY_BYTES {
+                    break;
+                }
+                if caller_reply_budget.is_none() && first.is_none() {
+                    first = Some((response.clone(), handled_in_worker));
+                }
+                let mut request = base_request.clone();
+                set_reply_budget(&called_name, &mut request, next);
+                (response, handled_in_worker) = self
+                    .dispatch_call(request, base_context.clone(), local_client_id)
+                    .await?;
+                self.label_reply(&answering_tool, &mut response, handled_in_worker);
+                asked = Some(next);
             }
-        };
-        if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
-            if let Some(client) = &self.local_client {
-                client.observe_tool(
-                    &answering_tool,
-                    result,
-                    handled_in_worker,
-                    self,
-                    source.as_ref(),
-                );
+            // A record that fits no lowered budget, or a failure of the
+            // call asked again: a caller that named no budget gets the
+            // first answer (a function graph reader returns one larger
+            // block alone, as documented).
+            let failed_again = match &response {
+                rmcp::model::CallToolResponse::Complete(result) => {
+                    result.is_error == Some(true) || reply_is_budget_refusal(result)
+                }
+                _ => false,
+            };
+            match first {
+                Some(first) if failed_again => (response, handled_in_worker) = first,
+                _ => {
+                    if let rmcp::model::CallToolResponse::Complete(result) = &mut response
+                        && let Some(asked) = asked.filter(|asked| *asked < bound)
+                    {
+                        restore_reply_bound(result, asked, bound, self.state.structured_content);
+                    }
+                }
             }
-            name_the_resource_tool(result);
-            label_untrusted_text(&answering_tool, result);
-            if let Some(provenance) = &self.state.store_provenance {
-                label_store_provenance(provenance, result);
-            }
-            // A worker's reply is labelled: the worker ran this call_tool.
-            if !handled_in_worker {
-                label_cached_text(
-                    &answering_tool,
-                    self.state.store_provenance.as_ref(),
-                    result,
-                );
-            }
+        }
+        if let rmcp::model::CallToolResponse::Complete(result) = &mut response
+            && let Some(client) = &self.local_client
+        {
+            client.observe_tool(
+                &answering_tool,
+                result,
+                handled_in_worker,
+                self,
+                source.as_ref(),
+            );
         }
         if !self.state.structured_content
             && let rmcp::model::CallToolResponse::Complete(result) = &mut response
@@ -14583,6 +15566,9 @@ impl ServerHandler for Zword {
                 requested_offset,
                 requested_cursor.as_deref(),
             );
+            if let Some(cap) = output_cap {
+                name_output_limit(result, cap, self.state.structured_content);
+            }
         }
         Ok(response)
     }
@@ -14595,21 +15581,27 @@ impl ServerHandler for Zword {
                 .enable_resources()
                 .build();
         }
-        ServerConfig::new(capabilities)
+        let instructions = if self.full_tool_router.is_some() && self.state.read_only() {
+            COMPACT_CAPSULE_SERVER_INSTRUCTIONS
+        } else if self.full_tool_router.is_some() && !self.uses_direct_routes_on_compact_worker() {
+            COMPACT_SERVER_INSTRUCTIONS
+        } else if self.state.read_only() {
+            CAPSULE_SERVER_INSTRUCTIONS
+        } else {
+            SERVER_INSTRUCTIONS
+        };
+        let mut config = ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("zword-mcp", VERSION))
-            .with_instructions(
-                if self.full_tool_router.is_some() && self.state.read_only() {
-                    COMPACT_CAPSULE_SERVER_INSTRUCTIONS
-                } else if self.full_tool_router.is_some()
-                    && !self.uses_direct_routes_on_compact_worker()
-                {
-                    COMPACT_SERVER_INSTRUCTIONS
-                } else if self.state.read_only() {
-                    CAPSULE_SERVER_INSTRUCTIONS
-                } else {
-                    SERVER_INSTRUCTIONS
-                },
-            )
+            .with_instructions(launch_instructions(instructions, &self.state));
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "zword/launch".to_owned(),
+            self.state
+                .launch
+                .describe(onecall::DEFAULT_BUDGET_MS, MAX_RESPONSE_BYTES),
+        );
+        config.meta = Some(rmcp::model::MetaObject(meta));
+        config
     }
 }
 
@@ -14910,7 +15902,7 @@ fn select_in_place_dyld_image(
         &query,
         state.max_input_bytes,
         None,
-        anchor,
+        &anchor,
     )?;
     let member = result["binary_id"]
         .as_str()
@@ -15003,7 +15995,7 @@ fn select_image(
             &query,
             state.max_input_bytes,
             None,
-            anchor,
+            &anchor,
         )?;
         ensure!(
             result["cache_binary_id"] == container_id,
@@ -15829,8 +16821,19 @@ fn main() -> Result<()> {
     // A worker applies its limits and waits for its parent before it
     // opens the store; it then runs on threads with large stacks.
     let worker = isolation_glue::prepare_worker(&cli)?;
-    isolation_glue::runtime(&cli)?.block_on(serve(cli, worker))
+    let runtime = isolation_glue::runtime(&cli)?;
+    let result = runtime.block_on(serve(cli, worker));
+    if result.is_ok() && IDLE_EXIT.load(Ordering::SeqCst) {
+        // Nothing runs (that is why the server stopped) but the blocking
+        // read of stdin, which would hold a normal runtime shutdown until
+        // the client closes it.
+        runtime.shutdown_background();
+    }
+    result
 }
+
+/// Set when a stdio server stops because it was idle (`--idle-shutdown-secs`).
+static IDLE_EXIT: AtomicBool = AtomicBool::new(false);
 
 async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     if let Some(CliCommand::Setup(args)) = &cli.command {
@@ -15852,6 +16855,24 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     }
     let limits = WorkerLimits::new(cli.jobs, cli.sweep_jobs, cli.jobs_per_binary)?;
     ensure!(cli.max_input_bytes > 0, "max-input-bytes must be positive");
+    // The host launch options, from the command line and the environment;
+    // path opens and idle shutdown are refused with --listen.
+    let launch = host::HostOptions::resolve(
+        host::Given {
+            allow_path_open: cli.allow_path_open,
+            call_budget_ms: cli.call_budget_ms,
+            max_output_bytes: cli.max_output_bytes,
+            idle_shutdown_secs: cli.idle_shutdown_secs,
+            listening: cli.listen.is_some(),
+        },
+        |name| std::env::var_os(name),
+    )?;
+    let index_ceiling = references::IndexBudget::ceiling(
+        cli.xref_max_graphs,
+        cli.xref_max_instructions,
+        cli.xref_max_references,
+    )
+    .context("--xref-max-graphs, --xref-max-instructions, --xref-max-references")?;
     // Detect and verify capsule authority before creating or opening any
     // ordinary writable store state.
     if cli
@@ -15960,6 +16981,16 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     if !capsule_mode {
         state.add_import_roots(cli.import_root.get(1..).unwrap_or_default())?;
     }
+    // A read-only store opens no file by path, as it has no import root.
+    if launch.allow_path_open && !capsule_mode {
+        state.path_open = Some(PathOpen::default());
+    }
+    state.default_budget_ms = launch.call_budget_ms;
+    state.max_output_bytes = launch.max_output_bytes;
+    state.launch = host::HostOptions {
+        allow_path_open: state.path_open.is_some(),
+        ..launch
+    };
     // Why this process has no installation key, if it has none: the
     // registry is then unreadable and no store can be authenticated.
     // A writable store is checked too: what this server writes into it
@@ -15981,7 +17012,21 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         .iter()
         .map(|(root, _, _)| *root)
         .collect();
-    let mut notes = security::startup_notes(&policy, &roots, cli.listen.is_some());
+    let mut notes = security::startup_notes(
+        &policy,
+        &roots,
+        cli.listen.is_some(),
+        state.path_open.is_some(),
+    );
+    if state.path_open.is_some() {
+        notes.push(host::PATH_OPEN_NOTE.to_owned());
+    }
+    if launch.idle_shutdown_secs > 0 {
+        notes.push(format!(
+            "zword-mcp: exits after {} s with no request, background job or attached client (--idle-shutdown-secs).",
+            launch.idle_shutdown_secs
+        ));
+    }
     if let (Some(_), Some(reason)) = (&state.store_provenance, &key_unavailable) {
         notes.push(format!(
             "zword-mcp: the store {} cannot be authenticated because this installation has no usable installation key ({reason}). Its records are integrity-checked only, and replies say so in store_provenance. Zword keeps the key in its per-user state folder (%LOCALAPPDATA%\\zword on Windows, or ZWORD_STATE_DIR), which must be private to you; see \"Windows: when Zword refuses a folder\" in docs/install.md.",
@@ -16040,6 +17085,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         state.bootstrap_read = bootstrap_read;
     }
     state.capsule_lease = capsule_lease;
+    state.index_ceiling = index_ceiling;
     state.structured_content = cli.structured_content;
     state.symbol_path =
         zword::types::symbols::SymbolPath::from_option_or_env(cli.symbol_path.as_deref());
@@ -16074,7 +17120,19 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         } else {
             eprintln!("zword-mcp: requests need the configured bearer token");
         }
-        let (router, stop) = http_router(zword, bound, token);
+        let mut cors = cli.cors_origin.clone();
+        cors.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        cors.dedup();
+        if !cors.is_empty() {
+            eprintln!(
+                "zword-mcp: browser pages of these origins can call this server with the bearer token (--cors-origin): {}. Every page and script of such an origin can then read and change the whole store.",
+                cors.iter()
+                    .map(security::CorsOrigin::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let (router, stop) = http_router(zword, bound, token, cors);
         axum::serve(security::LimitedListener::new(listener), router)
             .with_graceful_shutdown(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -16085,9 +17143,12 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         let mut attach = None;
         // An attached client shares the stdio service and its operator policy.
         // Keep process control and patch writes on the original transport.
+        // Path opens widen what a client reads to every file of the user:
+        // no same-user process gets that by attaching.
         let local_session_disabled = cli.no_local_session
             || cli.enable_debugger
             || cli.patch_output_dir.is_some()
+            || zword.state.path_open.is_some()
             || std::env::var_os("ZWORD_MCP_NO_LOCAL_SESSION").is_some_and(|value| value == "1");
         if !local_session_disabled && !zword.state.read_only() {
             let start = || {
@@ -16116,19 +17177,45 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         // and writes run on the IO reactor instead of a blocking-pool thread
         // per message: a repeat read is one hand-off shorter each way. Other
         // platforms and non-pipe streams use the blocking handles.
+        let idle = Duration::from_secs(launch.idle_shutdown_secs);
+        let service = zword.clone();
         let result = async {
             let client = zword.local_client.clone();
             let running = zword.serve(stdio_pipes()).await?;
             if let Some(client) = client {
                 client.initialized(running.peer().clone());
             }
+            // --idle-shutdown-secs: stop serving once nothing has run for
+            // that long; the same clean exit as at the end of stdin.
+            let watcher = (!idle.is_zero()).then(|| {
+                let token = running.cancellation_token();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    while !service.close_if_idle(idle).await {
+                        tokio::time::sleep(IDLE_POLL.min(idle)).await;
+                    }
+                    eprintln!(
+                        "zword-mcp: idle for {} s with nothing running: exiting (--idle-shutdown-secs)",
+                        idle.as_secs()
+                    );
+                    IDLE_EXIT.store(true, Ordering::SeqCst);
+                    token.cancel();
+                })
+            });
             running.waiting().await?;
+            if let Some(watcher) = watcher {
+                watcher.abort();
+            }
             Ok::<(), anyhow::Error>(())
         }
         .await;
         if let Some(attach) = attach {
             attach.stop().await;
         }
+        // At the end of stdin a background job of this process stops at
+        // its next candidate boundary, keeping what it published; a job in
+        // an analysis worker stops when the worker sees its parent go.
+        service.state.cancel_background_jobs();
         result?;
     }
     Ok(())
@@ -16136,15 +17223,22 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
 
 /// The HTTP transport: the MCP service at /mcp behind the guard (this
 /// server's Host, no foreign Origin, the bearer token), on top of the
-/// transport's own Host and Origin validation.
+/// transport's own Host and Origin validation. `cors` holds the origins of
+/// --cors-origin, the only origins the transport's check admits: a request
+/// with any other Origin, this server's own included, is answered 403
+/// (the guard alone would let the server's own origin through). With no
+/// named origin, every request that has an Origin is refused.
 fn http_router(
     zword: Zword,
     bound: SocketAddr,
     token: String,
+    cors: Vec<security::CorsOrigin>,
 ) -> (axum::Router, impl FnOnce() + Send + 'static) {
-    let guard = security::HttpGuard::new(token, bound);
+    let allowed_origins: Vec<String> = cors.iter().map(security::CorsOrigin::with_port).collect();
+    let guard = security::HttpGuard::new(token, bound).with_cors_origins(cors);
     let config = StreamableHttpServerConfig::default()
         .with_allowed_hosts([bound.ip().to_string(), "localhost".to_owned()])
+        .with_allowed_origins(allowed_origins)
         .enforce_origin_validation()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -16333,6 +17427,25 @@ mod tests {
     }
 
     use super::{native_fixtures, onecall_fixtures};
+
+    /// `reply` (a reply, or a row attached to one) of a call made with the
+    /// default budget is an answer. One that says the budget ended first
+    /// (`preparing`, or `refinement` on a decompile) fails the test with
+    /// the budget and the time taken: the machine was loaded, and the test
+    /// is to be run again, not to accept less.
+    fn within_the_default_budget(reply: &Value) {
+        let signal = if reply["status"] == "preparing" {
+            &reply["preparing"]
+        } else if reply.get("refinement").is_some() {
+            &reply["refinement"]
+        } else {
+            return;
+        };
+        panic!(
+            "a call with the default budget did not finish within it (budget_ms {}, elapsed_ms {}): the machine was likely loaded while this test ran. Run the test again.\nreply: {reply}",
+            signal["budget_ms"], signal["elapsed_ms"]
+        );
+    }
 
     fn structured(result: CallToolResult) -> Value {
         assert_eq!(result.is_error, Some(false), "{result:?}");
@@ -17364,6 +18477,195 @@ mod tests {
             .clone();
         rename_argument_aliases("read_artifact_bytes", &mut kept);
         assert_eq!(kept["offset"], 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_dyld_dependencies_skip_oversized_candidates_and_accept_repairs() -> Result<()> {
+        use super::dyld_builder::{Arch, Slide, Spec, T1, build};
+        use zword::dyld_sparse::{MAX_PACK_BYTES, SparseManifest};
+
+        let scratch = native_fixtures::Scratch::new("mcp-dyld-sparse-limits");
+        let root = scratch.0.join("store");
+        let imports = scratch.0.join("imports");
+        fs::create_dir(&imports)?;
+        build(&Spec::new(Arch::Arm64e, Slide::V5).split())
+            .write(&imports, "dyld_shared_cache_test");
+        let mut state = State::new(
+            root.clone(),
+            imports.canonicalize()?,
+            1 << 20,
+            WorkerLimits::new(4, None, None)?,
+        );
+        state.pin_import_root()?;
+        let service = Zword::new(Arc::new(state));
+        let select = || {
+            service.dyld_cache(Parameters(serde_json::from_value(json!({
+                "path": "dyld_shared_cache_test", "action": "select", "image": "1", "sparse": true
+            })).unwrap()))
+        };
+        let selection = structured(select().await);
+        let id = selection["binary_id"].as_str().context("sparse view")?;
+        let descriptor = store::open_snapshot(&root, id)?;
+        let view = dyld_view::read(&descriptor)?.context("dyld descriptor")?;
+        let manifest_id = &view.sparse_sources[0].manifest_id;
+        let manifest =
+            SparseManifest::decode(&fs::read(store::open_snapshot(&root, manifest_id)?)?)?;
+        let request = json!({"binary_id": id, "address": format!("{T1:#x}")});
+        let bytes = || {
+            service.read_native_bytes(Parameters(NativeBytesRequest {
+                binary_id: id.to_owned(),
+                address: format!("{T1:#x}"),
+                length: Some(4),
+                allow_short: false,
+            }))
+        };
+        let expected = structured(bytes().await);
+
+        for dependency in [manifest_id, &manifest.ranges[0].pack_sha256] {
+            // Both the canonical path and a sibling are too large. The store
+            // counts them as unread, before any digest or decoder error.
+            let original = store::open_snapshot(&root, dependency)?;
+            let saved = original.with_file_name("saved.bin");
+            fs::rename(&original, &saved)?;
+            fs::File::create(&original)?.set_len(MAX_PACK_BYTES + 1)?;
+            fs::File::create(original.with_file_name("input-long.bin"))?
+                .set_len(MAX_PACK_BYTES + 1)?;
+
+            let observed = service
+                .instructions_at(Parameters(serde_json::from_value(request.clone())?))
+                .await;
+            let preview = structured(
+                service
+                    .preview_native_function(Parameters(serde_json::from_value(request.clone())?))
+                    .await,
+            );
+            let analysis = bytes().await;
+            for reply in [observed, analysis] {
+                assert_eq!(reply.is_error, Some(true), "{reply:?}");
+                let message = &reply.structured_content.context("failure")?["message"];
+                assert_eq!(message, &preview["message"]);
+                let message = message.as_str().context("diagnostic")?;
+                assert!(message.contains(dependency), "{message}");
+                assert!(
+                    message
+                        .contains("2 candidate(s) exceed the input size limit and were not read"),
+                    "{message}"
+                );
+            }
+
+            // Reselect through MCP while the refusal is cached. This
+            // publishes a verified sibling beside the oversized candidates.
+            assert_eq!(structured(select().await)["binary_id"], id);
+            let repaired =
+                store::open_snapshot_with_max_bytes(&root, dependency, Some(MAX_PACK_BYTES))?;
+            assert_ne!(repaired, original);
+            assert_eq!(fs::read(repaired)?, fs::read(saved)?);
+            assert_eq!(structured(bytes().await), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_dyld_repair_keeps_pending_checks_counted_until_they_finish() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-dyld-pending-repair");
+        let root = scratch.0.join("store");
+        let input = native_fixtures::write(&scratch.0, b"repaired");
+        let snapshot = store::snapshot_input(&input, &root, 1024)?;
+        let id = &snapshot.binary_id;
+        let bounded = Some(zword::dyld_sparse::MAX_PACK_BYTES);
+        let old = scratch.0.join("superseded.bin");
+        for (limit, stale) in [
+            (bounded, Err("old failure".into())),
+            (bounded, Ok(old.clone())),
+            (Some(snapshot.size - 1), Ok(old.clone())),
+            (None, Ok(old)),
+        ] {
+            let state = test_service_with_store(root.clone()).state;
+            let (_held, result) = watch::channel(None);
+            let filler = Verification {
+                result,
+                retry_after_repair: false,
+            };
+            let (sender, result) = watch::channel(None);
+            let pending = Verification {
+                result,
+                retry_after_repair: false,
+            };
+            {
+                let mut paths = state.verified_paths.lock().unwrap();
+                for n in 1..MAX_VERIFIED_SNAPSHOTS {
+                    paths.insert((format!("{n:064x}"), limit), filler.clone());
+                }
+                paths.insert((id.clone(), limit), pending.clone());
+            }
+            if limit.is_some() {
+                state.sparse_selection_completed();
+            } else {
+                state.remember_snapshot(id, snapshot.path.clone());
+            }
+            assert!(state.snapshot_verification(&"a".repeat(64), limit).is_err());
+            let shared = state.snapshot_verification(id, limit)?;
+            assert!(shared.result.same_channel(&pending.result));
+            // Neither a late failure nor a late success naming the old
+            // path may be reused by a caller arriving after the repair.
+            let (read, _) = tokio::join!(biased;
+                state.open_snapshot_with_limit(id, limit),
+                async { sender.send_replace(Some(stale)); },
+            );
+            if limit.is_some_and(|max| max < snapshot.size) {
+                assert!(
+                    read.unwrap_err()
+                        .to_string()
+                        .contains("exceed the input size limit")
+                );
+            } else {
+                assert_eq!(read?, snapshot.path);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_dyld_verification_does_not_share_an_unrestricted_flight() -> Result<()> {
+        use zword::dyld_sparse::MAX_PACK_BYTES;
+
+        let scratch = native_fixtures::Scratch::new("mcp-dyld-sparse-flights");
+        let root = scratch.0.join("store");
+        let file = scratch.0.join("ordinary");
+        let size = MAX_PACK_BYTES + 1;
+        fs::File::create(&file)?.set_len(size)?;
+        let snapshot = store::snapshot_input(&file, &root, size)?;
+        let state = test_service_with_store(root).state;
+        let id = &snapshot.binary_id;
+        // Both requests start before the spawned verifier can run on this
+        // single-threaded runtime. Only the unrestricted request can succeed.
+        let (normal, bounded) = tokio::join!(
+            state.open_snapshot(id),
+            state.open_snapshot_with_limit(id, Some(MAX_PACK_BYTES)),
+        );
+        assert_eq!(normal?, snapshot.path);
+        let failure = bounded.unwrap_err().to_string();
+        assert!(failure.contains("exceed the input size limit"), "{failure}");
+        assert_eq!(state.open_snapshot(id).await?, snapshot.path);
+        assert_eq!(
+            state.open_snapshot_with_limit(id, Some(size)).await?,
+            snapshot.path
+        );
+
+        // Holding every verifier permit leaves only a cached refusal able
+        // to answer. Neither successful lookup above may displace it.
+        let _permits = state
+            .verifier
+            .clone()
+            .acquire_many_owned(VERIFIER_PERMITS as u32)
+            .await?;
+        let again = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.open_snapshot_with_limit(id, Some(MAX_PACK_BYTES)),
+        )
+        .await?;
+        assert_eq!(again.unwrap_err().to_string(), failure);
         Ok(())
     }
 
@@ -18546,15 +19848,91 @@ mod tests {
                 break;
             }
         }
+        // Issue #89: a build that stops at a bound names it and the
+        // parameter that raises it; a bound outside its range is refused.
+        let bounded = |max_graphs| {
+            service.build_reference_index(Parameters(BuildReferenceIndexRequest {
+                binary_id: binary_id.clone(),
+                sweep_id: sweep_id.clone(),
+                include_data: true,
+                max_graphs: Some(max_graphs),
+                max_instructions: None,
+                max_references: None,
+            }))
+        };
+        let limited = structured(bounded(1).await);
+        assert_eq!(limited["coverage"]["budget_limited"], true);
+        assert_eq!(limited["coverage"]["graphs_indexed"], 1);
+        assert_eq!(
+            limited["coverage"]["limit_hit"],
+            json!({
+                "limit": "graphs",
+                "value": 1,
+                "hard_cap": 1_048_576,
+                "cli_option": "--max-graphs",
+                "mcp_parameter": "max_graphs",
+            })
+        );
+        assert_eq!(bounded(0).await.is_error, Some(true));
+        assert_eq!(bounded(1_048_577).await.is_error, Some(true));
+        // A bound above the default is above this server's ceiling, which
+        // only its operator raises.
+        let refused = bounded(262_145).await;
+        assert_eq!(refused.is_error, Some(true));
+        let refusal = serde_json::to_string(&refused)?;
+        assert!(
+            refusal.contains("max_graphs 262145 is above this server's ceiling of 262144")
+                && refusal.contains("--xref-max-graphs N (at most 1048576)"),
+            "{refusal}"
+        );
+        let request = |max_graphs, max_instructions, max_references| BuildReferenceIndexRequest {
+            binary_id: binary_id.clone(),
+            sweep_id: sweep_id.clone(),
+            include_data: true,
+            max_graphs,
+            max_instructions,
+            max_references,
+        };
+        let ceiling = references::IndexBudget::ceiling(Some(1_048_576), None, None)?;
+        assert!(request(Some(262_145), None, None).budget(&ceiling).is_ok());
+        assert!(
+            request(None, Some(16_000_001), None)
+                .budget(&ceiling)
+                .is_err()
+        );
+        assert!(references::IndexBudget::ceiling(Some(262_143), None, None).is_err());
+        // A request that names the default bounds shares the flight of one
+        // that names none; two different bounds are two flights.
+        let flight = |request: BuildReferenceIndexRequest| {
+            Ok::<_, anyhow::Error>(FlightKey::BuildReferenceIndex {
+                binary_id: request.binary_id.clone(),
+                sweep_id: request.sweep_id.clone(),
+                include_data: request.include_data,
+                budget: request.budget(&service.state.index_ceiling)?,
+            })
+        };
+        let omitted = flight(request(None, None, None))?;
+        assert_eq!(
+            flight(request(Some(262_144), Some(16_000_000), Some(4_194_304)))?,
+            omitted
+        );
+        let one = flight(request(Some(1), None, None))?;
+        let two = flight(request(Some(2), None, None))?;
+        assert!(one != two && one != omitted && two != omitted);
         let reference_index = structured(
             service
                 .build_reference_index(Parameters(BuildReferenceIndexRequest {
                     binary_id: binary_id.clone(),
                     sweep_id: sweep_id.clone(),
                     include_data: true,
+                    max_graphs: None,
+                    max_instructions: None,
+                    max_references: None,
                 }))
                 .await,
         );
+        assert_eq!(reference_index["coverage"]["budget_limited"], false);
+        assert!(reference_index["coverage"].get("limit_hit").is_none());
         let joined = references(service.clone(), binary_id.clone()).await;
         assert_ne!(joined["status"], "index_not_built");
         assert_eq!(joined["reference_index"]["state"], "ready");
@@ -20171,6 +21549,242 @@ mod tests {
             }
         }
         assert_eq!(bytes, expected);
+        drop(service);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_sweep_flights_follow_external_definition_edits() -> Result<()> {
+        // No edit, an edit after planning, and a definition added between
+        // key selection and planning then removed before the second call.
+        for (first_seeded, second_seeded) in [(false, false), (false, true), (true, false)] {
+            let scratch = native_fixtures::Scratch::new("mcp-prepare-flight");
+            let source = native_fixtures::write(
+                &scratch.0,
+                include_bytes!("../../tests/fixtures/function_definitions/hidden.elf"),
+            );
+            let id = store::snapshot_input(&source, &scratch.0, 1 << 20)?.binary_id;
+            let service = test_service_with_store(scratch.0.clone());
+            let editor = test_service_with_store(scratch.0.clone());
+            let edit = async |remove: bool| -> Result<()> {
+                let request = serde_json::from_value(json!({
+                    "binary_id": id, "functions": ["0x200110"], "remove": remove,
+                }))?;
+                let result = structured(editor.define_function(Parameters(request)).await);
+                assert_eq!(result["status"], "applied", "{result}");
+                Ok(())
+            };
+            let limits = discovery::DiscoveryLimits::default();
+            let key = FlightKey::PrepareSweep {
+                binary_id: id.clone(),
+                limits,
+                annotation_revision: service
+                    .state
+                    .sweep_revision(id.clone(), limits)
+                    .await
+                    .unwrap(),
+            };
+            if first_seeded {
+                edit(false).await?;
+            }
+            let (planned, ready) = tokio::sync::oneshot::channel();
+            let (release, finish) = mpsc::channel();
+            let leader = tokio::spawn({
+                let service = service.clone();
+                let id = id.clone();
+                async move {
+                    service
+                        .run_coalesced(key, Some(id.clone()), move |state, path| {
+                            let progress = sweep::prepare_sweep_with_snapshot(
+                                &state.store,
+                                &id,
+                                limits,
+                                &path.unwrap(),
+                            )?;
+                            let _ = planned.send(());
+                            finish.recv_timeout(Duration::from_secs(10))?;
+                            Ok(serde_json::to_value(progress)?)
+                        })
+                        .await
+                }
+            });
+            ready.await?;
+            if first_seeded != second_seeded {
+                edit(!second_seeded).await?;
+            }
+            let follower = tokio::spawn({
+                let service = service.clone();
+                let request = serde_json::from_value(json!({"binary_id": id}))?;
+                async move { service.prepare_sweep(Parameters(request)).await }
+            });
+            // Release the first response only after the second call
+            // has either joined it or finished its own preparation.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !follower.is_finished()
+                    && service.state.coalesced_waiters.available_permits() == MAX_COALESCED_WAITERS
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let shared = !follower.is_finished();
+            release.send(())?;
+            let first = structured(leader.await?);
+            let second = structured(follower.await?);
+            if first_seeded == second_seeded {
+                assert!(shared);
+                assert_eq!(first, second);
+            } else {
+                assert_ne!(
+                    first["sweep_id"], second["sweep_id"],
+                    "first_seeded={first_seeded}"
+                );
+            }
+            for (plan, seeded) in [(&first, first_seeded), (&second, second_seeded)] {
+                assert_eq!(plan["user_definitions"].is_string(), seeded);
+                let page = sweep::read_sweep_page(
+                    &scratch.0,
+                    &id,
+                    plan["sweep_id"].as_str().unwrap(),
+                    0,
+                    32,
+                )?;
+                assert!(page.next_offset.is_none());
+                let hidden = page
+                    .entries
+                    .iter()
+                    .find(|row| row.candidate.address == 0x200110);
+                assert_eq!(hidden.is_some(), seeded);
+                if let Some(row) = hidden {
+                    assert!(
+                        row.candidate
+                            .evidence
+                            .contains(&discovery::CandidateEvidence::UserDefinition)
+                    );
+                }
+            }
+            assert!(service.state.quiescent());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_sweep_flight_probes_are_bounded_and_cancellable() -> Result<()> {
+        let (root, id) = tiny_snapshot("sweep-probes")?;
+        let service = test_service_with_store(root.clone());
+        let state = &service.state;
+        let probe = state.sweep_revision_probe.acquire().await?;
+        assert!(!state.quiescent());
+        let sweeps = state
+            .sweep_requests
+            .acquire_many(state.sweep_requests.available_permits() as u32)
+            .await?;
+        let waiters = state
+            .coalesced_waiters
+            .acquire_many((MAX_COALESCED_WAITERS - 1) as u32)
+            .await?;
+        let request = |id: &str, scan| {
+            Parameters(PrepareSweepRequest {
+                binary_id: id.to_owned(),
+                max_candidates: None,
+                max_instructions: None,
+                max_scan_bytes: scan,
+            })
+        };
+        // No sweep slots. Only the matching request can take the last
+        // waiter slot for a probe, and cancellation must give it back.
+        let marker = json!({"sweep_id": "shared"});
+        let result = Arc::new(CallToolResult::structured(marker.clone()));
+        let (_sender, response) = watch::channel(Some(result));
+        let key = FlightKey::PrepareSweep {
+            binary_id: id.clone(),
+            limits: discovery::DiscoveryLimits::default(),
+            annotation_revision: 0,
+        };
+        state.flights.lock().unwrap().insert(key.clone(), response);
+        let quick = async |request| {
+            tokio::time::timeout(Duration::from_secs(2), service.prepare_sweep(request)).await
+        };
+        for other in [request(&id, Some(0)), request(&"a".repeat(64), None)] {
+            assert_eq!(structured(quick(other).await?), busy_value());
+        }
+        let pending = tokio::spawn({
+            let service = service.clone();
+            let duplicate = request(&id, None);
+            async move { service.prepare_sweep(duplicate).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.coalesced_waiters.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(structured(quick(request(&id, None)).await?), busy_value());
+        assert_eq!(state.flights.lock().unwrap().len(), 1);
+        let graph_probes = state
+            .graph_cache_probes
+            .try_acquire_many(GRAPH_CACHE_PROBES as u32)?;
+        assert_eq!(state.readers.available_permits(), READ_WORKERS);
+        assert_eq!(state.workers.available_permits(), state.worker_limit);
+        assert_eq!(state.sweep_workers.available_permits(), state.sweep_limit);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(state.coalesced_waiters.available_permits(), 1);
+        drop(probe);
+        assert_eq!(structured(quick(request(&id, None)).await?), marker);
+        state.flights.lock().unwrap().remove(&key);
+        drop((graph_probes, sweeps, waiters));
+        assert!(state.quiescent());
+        drop(service);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plans_waiting_for_a_revision_replay_leave_the_sweep_lane_free() -> Result<()> {
+        let (root, id) = tiny_snapshot("sweep-probe-lane")?;
+        let service = test_service_with_store(root.clone());
+        let state = &service.state;
+        let lane = state.sweep_requests.available_permits();
+        let probe = state.sweep_revision_probe.acquire().await?;
+        let request = |scan| {
+            Parameters(PrepareSweepRequest {
+                binary_id: id.clone(),
+                max_candidates: None,
+                max_instructions: None,
+                max_scan_bytes: scan,
+            })
+        };
+        let pending = tokio::spawn({
+            let service = service.clone();
+            let request = request(None);
+            async move { service.prepare_sweep(request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.sweep_revision_waiters.available_permits() == lane {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        // The queued plan holds a waiter slot, not a sweep-lane permit.
+        assert_eq!(state.sweep_requests.available_permits(), lane);
+        // With every waiter slot taken, a further plan is busy at once.
+        let waiters = state
+            .sweep_revision_waiters
+            .acquire_many((lane - 1) as u32)
+            .await?;
+        let quick = tokio::time::timeout(
+            Duration::from_secs(2),
+            service.prepare_sweep(request(Some(0))),
+        )
+        .await?;
+        assert_eq!(structured(quick), busy_value());
+        assert_eq!(state.sweep_requests.available_permits(), lane);
+        drop((waiters, probe));
+        let plan = structured(tokio::time::timeout(Duration::from_secs(60), pending).await??);
+        assert!(plan["sweep_id"].is_string(), "{plan}");
+        assert!(state.quiescent());
         drop(service);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -22170,6 +23784,66 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], "run 1 failed and was started again: store busy");
         assert_eq!(listed[1].as_str().unwrap().len(), 512);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detached_kernel_index_answer_is_rechecked_after_reimport() -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let scratch = native_fixtures::Scratch::new("mcp-detached-kernel");
+        let root = &scratch.0;
+        let mut bytes = native_fixtures::macho64();
+        let segment = 32 + 232 + 8; // second LC_SEGMENT_64
+        bytes[segment..segment + 16].fill(0);
+        bytes[segment..segment + 5].copy_from_slice(b"__KLD");
+        let source = native_fixtures::write(root, &bytes);
+        let snapshot = store::snapshot_input(&source, root, 1 << 20)?;
+        let id = &snapshot.binary_id;
+        let image = zword::image::Image::open(&snapshot.path)?;
+        let current = zword::function_index::build(root, id, &snapshot.path, &image)?;
+        drop(image);
+
+        // Write an otherwise valid v6 index with no names or starts.
+        let mut header = current.header.clone();
+        header.profile = zword::function_index::FUNCTION_INDEX_PROFILE.to_owned();
+        header.function_count = 0;
+        header.named_function_count = 0;
+        header.name_count = 0;
+        header.import_count = 0;
+        header.extent_coverage = None;
+        let header = serde_json::to_vec(&header)?;
+        let mut old = b"ZWFNIX01".to_vec();
+        old.extend(4u32.to_le_bytes());
+        old.extend((header.len() as u64).to_le_bytes());
+        old.extend([0; 24]); // lengths of functions, names and text
+        old.extend(header);
+        let digest = Sha256::digest(&old);
+        old.extend(digest);
+        fs::write(snapshot.path.with_file_name("function-index-v6.zwi"), old)?;
+        fs::rename(&snapshot.path, root.join("detached"))?;
+
+        let service = test_service_with_store(root.clone());
+        let request = || find_function_request(by_id(id), "_main");
+        let cached = || service.state.results.lock().unwrap().results.len();
+        let first = structured(service.find_function(request()).await);
+        assert_eq!(first["index"]["functions"], 0, "{first}");
+        assert_eq!(cached(), 0);
+        assert!(!service.state.nav.is_warm(id, false, false));
+
+        let restored = store::snapshot_input(&source, root, 1 << 20)?;
+        service.state.remember_snapshot(id, restored.path);
+        let repaired = structured(service.find_function(request()).await);
+        assert_eq!(
+            repaired["index"]["index_id"],
+            current.index_id(),
+            "{repaired}"
+        );
+        assert!(service.state.nav.is_warm(id, false, false));
+        // The rebuild reports prepared.built_now. The next hit is reusable.
+        let repeat = structured(service.find_function(request()).await);
+        assert_eq!(repeat["index"], repaired["index"]);
+        assert_eq!(cached(), 1);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24210,6 +25884,7 @@ mod tests {
         };
 
         let whole = structured(decompile(at(&hex(callers[1])), None, Some(1 << 20), "full").await);
+        within_the_default_budget(&whole);
         assert_eq!(whole["complete_text"], true, "{whole}");
         let text = whole["pseudocode"].as_str().unwrap().to_owned();
         assert!(
@@ -24220,6 +25895,7 @@ mod tests {
 
         let mut pages = Vec::new();
         let mut page = structured(decompile(at(&hex(callers[1])), None, None, "brief").await);
+        within_the_default_budget(&page);
         assert!(
             matches!(
                 page["analysis_status"].as_str(),
@@ -24256,6 +25932,7 @@ mod tests {
             request.0.offset = Some(next as usize);
             request.0.detail = Some("brief".to_owned());
             page = structured(service.decompile(request).await);
+            within_the_default_budget(&page);
         }
         assert!(pages.len() >= 3, "{}", pages.len());
         assert_eq!(pages.concat(), text);
@@ -24264,11 +25941,13 @@ mod tests {
         request.0.decompile_rows = Some(3);
         request.0.detail = Some("brief".to_owned());
         let answer = structured(service.callers(request).await);
+        within_the_default_budget(&answer);
         assert_eq!(answer["total"], 3, "{answer}");
         let attached = answer["decompiled"].as_array().unwrap();
         assert_eq!(attached.len(), 3);
         let mut total = 0;
         for (row, address) in attached.iter().zip(callers) {
+            within_the_default_budget(row);
             assert_eq!(row["address"], hex(address), "{row}");
             assert_eq!(row["complete_text"], false, "{row}");
             let call = &row["next_call"];
@@ -25259,6 +26938,7 @@ mod tests {
     }
 
     /// How one real-server session is run and what it must show.
+    #[cfg(unix)]
     struct Expect<'a> {
         /// The first stop's function, or none when the first stop is
         /// outside the binary (a library's session starts in the program).
@@ -25271,6 +26951,7 @@ mod tests {
 
     /// The expected exit code of the test programs:
     /// (add3(1, 2, 3) + checksum("zword-debug")) & 0x7f.
+    #[cfg(unix)]
     fn test_program_exit_code() -> u64 {
         let sum = b"zword-debug".iter().fold(0_i64, |sum, &byte| {
             sum.wrapping_mul(31).wrapping_add(byte.into())
@@ -25283,6 +26964,7 @@ mod tests {
     /// continue (the known arguments, the function and its line), break at
     /// checksum, continue (its length argument; the message in memory),
     /// step, clear both, continue to the exit code, close.
+    #[cfg(unix)]
     async fn exercise(
         service: &Zword,
         open: debug_tools::DebugOpenRequest,
@@ -25460,6 +27142,7 @@ mod tests {
     }
 
     /// Wait for a Unix socket a server creates.
+    #[cfg(unix)]
     fn wait_for_socket(path: &Path) {
         let until = Instant::now() + Duration::from_secs(10);
         while !path.exists() && Instant::now() < until {
@@ -25875,6 +27558,7 @@ mod tests {
 
     /// Start a debug server for `program` and return the open request:
     /// gdbserver through the pipe form, or lldb-server on a Unix socket.
+    #[cfg(unix)]
     fn round3_open(
         service: &Zword,
         server: &str,
@@ -25901,6 +27585,7 @@ mod tests {
         Ok((request, Some(child)))
     }
 
+    #[cfg(unix)]
     async fn run_until_exit(service: &Zword, label: &str) -> Value {
         let end = structured(
             service
@@ -25914,6 +27599,7 @@ mod tests {
         end
     }
 
+    #[cfg(unix)]
     async fn close_debug(service: &Zword, kill: bool) {
         structured(
             service
@@ -27003,8 +28689,8 @@ mod tests {
                 .verified_paths
                 .lock()
                 .unwrap()
-                .get(&id)
-                .is_some_and(|entry| entry.borrow().as_ref().is_some_and(Result::is_err))
+                .get(&(id.clone(), None))
+                .is_some_and(|entry| entry.result.borrow().as_ref().is_some_and(Result::is_err))
         );
         let verifier = service
             .state
@@ -27138,7 +28824,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let bound = listener.local_addr()?;
         let token = security::generate_token()?;
-        let (router, stop) = http_router(test_service(), bound, token.clone());
+        let (router, stop) = http_router(test_service(), bound, token.clone(), Vec::new());
         let server = tokio::spawn(async move {
             let _ = axum::serve(security::LimitedListener::new(listener), router).await;
         });
@@ -27201,6 +28887,1075 @@ mod tests {
         assert_eq!(post(vec![host, bearer]).await?, 200);
         stop();
         server.abort();
+        Ok(())
+    }
+
+    /// --cors-origin is a start-up flag of the HTTP transport: repeatable,
+    /// empty by default, and a value that is not one exact origin stops the
+    /// server before it listens.
+    #[test]
+    fn cors_origins_are_exact_start_up_values_of_the_http_transport() -> Result<()> {
+        let listen = ["zword-mcp", "--listen", "127.0.0.1:0"];
+        assert!(Cli::try_parse_from(listen)?.cors_origin.is_empty());
+        let cli = Cli::try_parse_from(listen.into_iter().chain([
+            "--cors-origin",
+            "https://app.example",
+            "--cors-origin",
+            "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        ]))?;
+        let origins: Vec<&str> = cli
+            .cors_origin
+            .iter()
+            .map(security::CorsOrigin::as_str)
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                "https://app.example",
+                "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+            ]
+        );
+        for (value, reason) in [
+            ("*", "no wildcard"),
+            ("any", "no wildcard"),
+            ("null", "null origin"),
+            ("https://*.example", "not part of an origin"),
+            ("https://app.example/", "not part of an origin"),
+            ("https://App.example", "lower case"),
+            ("https://app.example:443", "default port"),
+            ("app.example", "no scheme://"),
+            ("", "no scheme://"),
+            ("http://app.example", "plain http origin"),
+            ("http://192.168.1.5:3000", "plain http origin"),
+        ] {
+            let Err(error) =
+                Cli::try_parse_from(listen.into_iter().chain(["--cors-origin", value]))
+            else {
+                panic!("--cors-origin {value:?} was accepted");
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains("--cors-origin") && error.contains(reason),
+                "{value:?}: {error}"
+            );
+        }
+        // It belongs to --listen: stdio has no origins.
+        assert!(
+            Cli::try_parse_from(["zword-mcp", "--cors-origin", "https://app.example"]).is_err()
+        );
+        Ok(())
+    }
+
+    /// One request to the HTTP transport: the status and the header lines
+    /// of the answer, in lower case.
+    async fn http_exchange(bound: SocketAddr, request: String) -> Result<(u16, Vec<String>)> {
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            let mut stream = std::net::TcpStream::connect(bound).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let head = text.split("\r\n\r\n").next().unwrap_or_default();
+            let mut lines = head.lines();
+            let status = lines
+                .next()
+                .and_then(|line| line.split(' ').nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("an HTTP status line");
+            (status, lines.map(str::to_ascii_lowercase).collect())
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    /// --cors-origin end to end, through the guard and the transport's own
+    /// Origin check: MCP is served to a page of a named origin that has the
+    /// token, with that origin in Access-Control-Allow-Origin; its preflight
+    /// is answered; every other origin is refused with no CORS header. A
+    /// server without the option answers no page and adds no header.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_http_transport_serves_pages_of_named_origins_only() -> Result<()> {
+        const EXTENSION: &str = "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let has = |headers: &[String], line: &str| headers.iter().any(|header| header == line);
+        let cors = |headers: &[String]| {
+            headers
+                .iter()
+                .any(|header| header.starts_with("access-control-"))
+        };
+        for named in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let bound = listener.local_addr()?;
+            let token = security::generate_token()?;
+            let origins = if named {
+                ["https://app.example", "http://localhost:3000", EXTENSION]
+                    .into_iter()
+                    .map(|origin| security::parse_cors_origin(origin).unwrap())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (router, stop) = http_router(test_service(), bound, token.clone(), origins);
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(security::LimitedListener::new(listener), router).await;
+            });
+            let post = |origin: Option<&str>, with_token: bool| {
+                let mut request = format!(
+                    "POST /mcp HTTP/1.1\r\nHost: {bound}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
+                    body.len()
+                );
+                if let Some(origin) = origin {
+                    request.push_str(&format!(
+                        "Origin: {origin}\r\nSec-Fetch-Site: cross-site\r\n"
+                    ));
+                }
+                if with_token {
+                    request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+                }
+                request.push_str("\r\n");
+                request.push_str(body);
+                http_exchange(bound, request)
+            };
+            let preflight = |origin: &str| {
+                http_exchange(
+                    bound,
+                    format!(
+                        "OPTIONS /mcp HTTP/1.1\r\nHost: {bound}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nConnection: close\r\n\r\n"
+                    ),
+                )
+            };
+            // A client that is no browser is served either way.
+            let (status, headers) = post(None, true).await?;
+            assert_eq!(status, 200, "{named}: {headers:?}");
+            assert!(!cors(&headers), "{named}: {headers:?}");
+            assert_eq!(has(&headers, "vary: origin"), named, "{headers:?}");
+            for origin in ["https://app.example", "http://localhost:3000", EXTENSION] {
+                let (status, headers) = post(Some(origin), true).await?;
+                if named {
+                    assert_eq!(status, 200, "{origin}: {headers:?}");
+                    assert!(
+                        has(&headers, &format!("access-control-allow-origin: {origin}")),
+                        "{origin}: {headers:?}"
+                    );
+                    assert!(has(&headers, "vary: origin"), "{origin}: {headers:?}");
+                    assert!(
+                        !headers
+                            .iter()
+                            .any(|header| header.starts_with("access-control-allow-credentials")),
+                        "{origin}: {headers:?}"
+                    );
+                    let (status, headers) = post(Some(origin), false).await?;
+                    assert_eq!(status, 401, "{origin}: {headers:?}");
+                    let (status, headers) = preflight(origin).await?;
+                    assert_eq!(status, 204, "{origin}: {headers:?}");
+                    assert!(
+                        has(&headers, &format!("access-control-allow-origin: {origin}")),
+                        "{origin}: {headers:?}"
+                    );
+                    // The preflight lists the methods this transport
+                    // serves and no other: a page told it may send GET or
+                    // DELETE would be answered 405.
+                    assert!(
+                        has(&headers, "access-control-allow-methods: post"),
+                        "{origin}: {headers:?}"
+                    );
+                    for method in ["GET", "DELETE"] {
+                        let (status, headers) = http_exchange(
+                            bound,
+                            format!(
+                                "{method} /mcp HTTP/1.1\r\nHost: {bound}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\n\r\n"
+                            ),
+                        )
+                        .await?;
+                        assert_eq!(status, 405, "{method} {origin}: {headers:?}");
+                        assert!(has(&headers, "allow: post"), "{method}: {headers:?}");
+                    }
+                } else {
+                    assert_eq!(status, 403, "{origin}: {headers:?}");
+                    assert!(!cors(&headers), "{origin}: {headers:?}");
+                    assert!(!has(&headers, "vary: origin"), "{origin}: {headers:?}");
+                    let (status, headers) = preflight(origin).await?;
+                    assert_eq!(status, 403, "{origin}: {headers:?}");
+                    assert!(!cors(&headers), "{origin}: {headers:?}");
+                }
+            }
+            // A page the server itself would serve, marked same-origin by
+            // the browser: the guard lets it by and the transport refuses
+            // it, with or without named origins.
+            for own in [
+                format!("http://{bound}"),
+                format!("http://localhost:{}", bound.port()),
+            ] {
+                let host = own.trim_start_matches("http://");
+                let (status, headers) = http_exchange(
+                    bound,
+                    format!(
+                        "POST /mcp HTTP/1.1\r\nHost: {host}\r\nOrigin: {own}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await?;
+                assert_eq!(status, 403, "{named} {own}: {headers:?}");
+                assert!(!cors(&headers), "{named} {own}: {headers:?}");
+            }
+            // Other spellings and other origins: refused, with the token.
+            // An extension origin in another case or with a port is not the
+            // named one, whatever the transport's own matching would make
+            // of it.
+            let upper_id = EXTENSION.replace("4f1b2c3d", "4F1B2C3D");
+            for origin in [
+                "MOZ-EXTENSION://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                "Moz-Extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                upper_id.as_str(),
+                "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d:443",
+                "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d:80",
+                "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d:8080",
+                "moz-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d/",
+                "chrome-extension://4f1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                "https://attacker.example",
+                "https://app.example:443",
+                "https://app.example:8443",
+                "https://APP.example",
+                "https://app.example/",
+                "http://localhost:3001",
+                "http://localhost",
+                "null",
+            ] {
+                let (status, headers) = post(Some(origin), true).await?;
+                assert_eq!(status, 403, "{named} {origin}: {headers:?}");
+                assert!(!cors(&headers), "{named} {origin}: {headers:?}");
+                let (status, headers) = preflight(origin).await?;
+                assert_eq!(status, 403, "{named} {origin}: {headers:?}");
+                assert!(!cors(&headers), "{named} {origin}: {headers:?}");
+            }
+            stop();
+            server.abort();
+        }
+        Ok(())
+    }
+
+    /// A service with `--allow-path-open` over a new store, without an
+    /// import root unless `root` names one.
+    fn path_open_service(scratch: &Path, root: Option<&Path>, max_input_bytes: u64) -> Zword {
+        let store = scratch.join(format!("store-{}", unique()));
+        create_private_test_store(&store).unwrap();
+        let mut state = State::new(
+            store.canonicalize().unwrap(),
+            root.map(Path::to_owned).unwrap_or_default(),
+            max_input_bytes,
+            WorkerLimits::new(4, None, None).unwrap(),
+        );
+        state.pin_import_root().unwrap();
+        state.path_open = Some(PathOpen::default());
+        state.launch.allow_path_open = true;
+        Zword::new(Arc::new(state))
+    }
+
+    /// Tool calls through `call_tool`, as a client makes them.
+    struct Caller {
+        service: Zword,
+        peer: rmcp::service::Peer<rmcp::RoleServer>,
+        next: i64,
+    }
+
+    impl Caller {
+        fn new(service: Zword) -> Self {
+            use tokio::io::AsyncReadExt;
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let running =
+                rmcp::service::serve_directly(service.clone(), tokio::io::split(ours), None);
+            let peer = running.peer().clone();
+            tokio::spawn(async move {
+                let _running = running;
+                let mut theirs = theirs;
+                let mut sink = vec![0_u8; 16 * 1024];
+                while theirs.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+            });
+            Self {
+                service,
+                peer,
+                next: 0,
+            }
+        }
+
+        /// Whether the call failed, the JSON answer and its text bytes.
+        async fn call(&mut self, name: &str, arguments: Value) -> Result<(bool, Value, usize)> {
+            self.next += 1;
+            let context = rmcp::service::RequestContext::new(
+                rmcp::model::NumberOrString::Number(self.next),
+                self.peer.clone(),
+            );
+            let request = CallToolRequestParams::new(name.to_owned())
+                .with_arguments(arguments.as_object().context("arguments")?.clone());
+            let rmcp::model::CallToolResponse::Complete(result) =
+                ServerHandler::call_tool(&self.service, request, context)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            else {
+                bail!("not a complete answer");
+            };
+            let text = &result.content[0].as_text().context("a text block")?.text;
+            Ok((
+                result.is_error == Some(true),
+                serde_json::from_str(text)?,
+                text.len(),
+            ))
+        }
+    }
+
+    #[test]
+    fn path_open_admits_absolute_regular_files_by_the_import_root_rules() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let state = &service.state;
+        let samples = scratch.0.join("samples");
+        fs::create_dir_all(&samples)?;
+        let sample = samples.join("sample.bin");
+        fs::write(&sample, b"\x7fELF sample")?;
+        let sample = sample.canonicalize()?;
+        let (admitted, mut file) = state.import_file(sample.to_str().context("utf-8")?)?;
+        assert_eq!(admitted, sample);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        assert_eq!(bytes, b"\x7fELF sample");
+        // Companions are found through the root of the file's volume.
+        assert!(state.anchor_for(&admitted).is_ok());
+        let error = |path: &str| format!("{:#}", state.import_file(path).unwrap_err());
+        assert!(error("samples/sample.bin").contains("absolute paths only"));
+        assert!(error(samples.to_str().unwrap()).contains("not a regular file"));
+        assert!(error(&"a".repeat(4097)).contains("4096 bytes"));
+        // The store, by path and through ..; then the private state.
+        let stored = state.store.join("objects-test");
+        fs::write(&stored, b"stored bytes")?;
+        assert!(error(stored.to_str().unwrap()).contains("store"));
+        let dotted = state
+            .store
+            .join("..")
+            .join(state.store.file_name().unwrap());
+        assert!(error(dotted.join("objects-test").to_str().unwrap()).contains("store"));
+        let private = scratch.0.join("private");
+        fs::create_dir_all(&private)?;
+        fs::write(private.join("installation.key"), [7_u8; 32])?;
+        let mut state = State::new(
+            state.store.clone(),
+            PathBuf::new(),
+            1 << 20,
+            WorkerLimits::new(4, None, None)?,
+        );
+        state.path_open = Some(PathOpen::default());
+        state.private_state = Some(private.canonicalize()?);
+        let key = private.join("installation.key").canonicalize()?;
+        let refused = format!(
+            "{:#}",
+            state.import_file(key.to_str().unwrap()).unwrap_err()
+        );
+        assert!(refused.contains("private state"), "{refused}");
+        // Directories need an import root.
+        let directory = format!("{:#}", state.import_anchor().err().context("refused")?);
+        assert!(directory.contains("regular files only"), "{directory}");
+        Ok(())
+    }
+
+    #[test]
+    fn without_path_open_no_absolute_path_is_admitted() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-no-path-open");
+        let sample = scratch.0.join("sample.bin");
+        fs::write(&sample, b"bytes")?;
+        let service = test_service_with_store(scratch.0.join("store"));
+        let refused = format!(
+            "{:#}",
+            service
+                .state
+                .import_file(sample.canonicalize()?.to_str().unwrap())
+                .unwrap_err()
+        );
+        assert!(
+            refused.contains("--import-root") && refused.contains("--allow-path-open"),
+            "{refused}"
+        );
+        assert!(refused.contains("an agent cannot set either"), "{refused}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_open_follows_links_to_targets_that_pass_the_rules() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-links");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let state = &service.state;
+        let sample = scratch.0.join("sample.bin");
+        fs::write(&sample, b"sample")?;
+        let sample = sample.canonicalize()?;
+        symlink(&sample, scratch.0.join("link"))?;
+        symlink("link", scratch.0.join("relative-link"))?;
+        for link in ["link", "relative-link"] {
+            let (admitted, _) = state.import_file(scratch.0.join(link).to_str().unwrap())?;
+            assert_eq!(admitted, sample, "{link}");
+        }
+        fs::write(state.store.join("record"), b"stored")?;
+        symlink(state.store.join("record"), scratch.0.join("into-store"))?;
+        symlink(&state.store, scratch.0.join("store-link"))?;
+        for path in [
+            scratch.0.join("into-store"),
+            scratch.0.join("store-link").join("record"),
+        ] {
+            assert!(
+                state.import_file(path.to_str().unwrap()).is_err(),
+                "{path:?}"
+            );
+        }
+        let fifo = scratch.0.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        // /dev/null is refused at /dev, before its type is read.
+        let refused = format!("{:#}", state.import_file("/dev/null").unwrap_err());
+        assert!(refused.contains("/dev"), "{refused}");
+        for path in [fifo.to_str().unwrap(), "/"] {
+            let refused = format!("{:#}", state.import_file(path).unwrap_err());
+            assert!(refused.contains("not a regular file"), "{path}: {refused}");
+        }
+        #[cfg(target_os = "linux")]
+        for path in [
+            "/proc/self/status",
+            "/proc/self/environ",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+        ] {
+            if Path::new(path).exists() {
+                let refused = format!("{:#}", state.import_file(path).unwrap_err());
+                assert!(refused.contains("pseudo file system"), "{path}: {refused}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_open_takes_local_drive_paths_only() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-windows");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let state = &service.state;
+        let sample = scratch.0.join("sample.bin");
+        fs::write(&sample, b"sample")?;
+        let verbatim = sample.canonicalize()?;
+        let verbatim = verbatim.to_str().unwrap();
+        let plain = verbatim.trim_start_matches(r"\\?\");
+        let (first, _) = state.import_file(verbatim)?;
+        let (second, _) = state.import_file(plain)?;
+        assert_eq!(first, second);
+        for path in [
+            r"\\.\pipe\zword-path-open-test",
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:\Windows\win.ini",
+            r"\\?\GLOBALROOT\Device\Null",
+            r"\\localhost\C$\Windows\win.ini",
+            r"\\?\UNC\localhost\C$\Windows\win.ini",
+        ] {
+            let refused = format!("{:#}", state.import_file(path).unwrap_err());
+            assert!(refused.contains("local drive path"), "{path}: {refused}");
+        }
+        for path in [r"C:relative.bin", r"\rooted.bin"] {
+            let refused = format!("{:#}", state.import_file(path).unwrap_err());
+            assert!(refused.contains("absolute paths only"), "{path}: {refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_open_keeps_import_roots_first() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-roots");
+        let root = scratch.0.join("root");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("in-root.bin"), b"inside")?;
+        let outside = scratch.0.join("outside.bin");
+        fs::write(&outside, b"outside")?;
+        let service = path_open_service(&scratch.0, Some(&root.canonicalize()?), 1 << 20);
+        let state = &service.state;
+        let (inside, _) = state.import_file("in-root.bin")?;
+        assert_eq!(inside, root.canonicalize()?.join("in-root.bin"));
+        let (admitted, _) = state.import_file(outside.canonicalize()?.to_str().unwrap())?;
+        assert_eq!(admitted, outside.canonicalize()?);
+        let refused = format!("{:#}", state.import_file("missing.bin").unwrap_err());
+        assert!(refused.contains("no import root admits"), "{refused}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn path_open_imports_report_the_binary_and_respect_the_size_cap() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-import");
+        let bytes = onecall_fixtures::elf(native_fixtures::elf64());
+        let sample = scratch.0.join("fixture.elf");
+        fs::write(&sample, &bytes)?;
+        let large = scratch.0.join("large.elf");
+        fs::write(&large, [bytes.as_slice(), &[0; 64]].concat())?;
+        let service = path_open_service(&scratch.0, None, bytes.len() as u64);
+        let reply = structured(
+            service
+                .import_artifact(Parameters(ImportRequest {
+                    path: sample.canonicalize()?.display().to_string(),
+                }))
+                .await,
+        );
+        assert_eq!(reply["status"], "complete", "{reply}");
+        assert!(reply["binary_id"].is_string());
+        assert_eq!(reply["size"], bytes.len());
+        assert_eq!(reply["observed"]["kind"], "elf");
+        assert!(reply["next"].is_string());
+        let refused = service
+            .import_artifact(Parameters(ImportRequest {
+                path: large.canonicalize()?.display().to_string(),
+            }))
+            .await;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn path_open_mode_is_named_in_instructions_and_tool_descriptions() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-text");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let instructions = service.get_info().instructions.unwrap_or_default();
+        assert!(
+            instructions.ends_with(PATH_OPEN_INSTRUCTIONS),
+            "{instructions}"
+        );
+        let tools = service.advertised_tools();
+        let import = tools
+            .iter()
+            .find(|tool| tool.name == "import_artifact")
+            .context("import_artifact")?;
+        let description = import.description.as_deref().unwrap_or_default();
+        assert!(
+            description.starts_with("Import a local file into the store and return its binary_id.")
+                && description.ends_with(PATH_OPEN_TOOL_NOTE),
+            "{description}"
+        );
+        let decompile = tools
+            .iter()
+            .find(|tool| tool.name == "decompile")
+            .context("decompile")?;
+        assert!(
+            decompile
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .ends_with(PATH_OPEN_TOOL_NOTE)
+        );
+        let directory = tools
+            .iter()
+            .find(|tool| tool.name == "index_source_directory")
+            .context("index_source_directory")?;
+        assert!(
+            !directory
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--allow-path-open")
+        );
+        // Without the option nothing changes.
+        let plain = test_service();
+        assert_eq!(
+            plain.get_info().instructions.as_deref(),
+            Some(SERVER_INSTRUCTIONS)
+        );
+        assert!(plain.advertised_tools().iter().all(|tool| {
+            !tool
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--allow-path-open")
+        }));
+        let meta = plain.get_info().meta.context("meta")?;
+        assert_eq!(meta.0["zword/launch"]["path_open"], "import_root_only");
+        assert_eq!(
+            meta.0["zword/launch"]["call_budget_ms"],
+            onecall::DEFAULT_BUDGET_MS
+        );
+        // Import is offered in every selection.
+        for selection in ["compact", "core", "all"] {
+            assert!(
+                Zword::selected_tool_router(selection, false)?.has_route("import_artifact"),
+                "{selection}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_call_budget_is_the_budget_of_a_call_that_names_none() -> Result<()> {
+        let mut state = State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        );
+        state.default_budget_ms = Some(150);
+        let id = "ab".repeat(32);
+        // A background preparation that never ends: a call waits for it
+        // within its budget, then answers preparing with that budget.
+        state
+            .preparations
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::new(Job::default()));
+        assert_eq!(state.request_budget_ms(None), Some(150));
+        assert_eq!(state.request_budget_ms(Some(40)), Some(40));
+        let mut caller = Caller::new(Zword::new(Arc::new(state)));
+        let started = Instant::now();
+        let (_, reply, _) = caller
+            .call("find_function", json!({"binary_id": id, "name": "main"}))
+            .await?;
+        let waited = started.elapsed();
+        assert_eq!(reply["status"], "preparing", "{reply}");
+        assert_eq!(reply["preparing"]["budget_ms"], 150, "{reply}");
+        assert_eq!(reply["retry"]["arguments"]["budget_ms"], 150, "{reply}");
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        assert!(
+            waited < Duration::from_millis(onecall::DEFAULT_BUDGET_MS),
+            "{waited:?}"
+        );
+        // A call's own budget_ms wins.
+        let (_, own, _) = caller
+            .call(
+                "find_function",
+                json!({"binary_id": id, "name": "main", "budget_ms": 300}),
+            )
+            .await?;
+        assert_eq!(own["preparing"]["budget_ms"], 300, "{own}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_output_cap_pages_tools_that_page_and_refuses_the_others() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-output-cap");
+        let bytes = native_fixtures::elf64_code(&onecall_fixtures::many_calls(120));
+        let open = |cap: Option<usize>| {
+            let store = scratch.0.join(format!("store-{}", unique()));
+            let inputs = scratch.0.join("inputs");
+            create_private_test_store(&store).unwrap();
+            fs::create_dir_all(&inputs).unwrap();
+            fs::write(inputs.join("fixture.bin"), &bytes).unwrap();
+            let mut state = State::new(
+                store.canonicalize().unwrap(),
+                inputs.canonicalize().unwrap(),
+                1 << 20,
+                WorkerLimits::new(4, None, None).unwrap(),
+            );
+            state.pin_import_root().unwrap();
+            state.max_output_bytes = cap;
+            Caller::new(Zword::new(Arc::new(state)))
+        };
+        let list = json!({"path": "fixture.bin", "limit": 64});
+        let callees = json!({"path": "fixture.bin", "address": "0x1000", "limit": 64});
+        // Without a cap: the answers as before, larger than the cap below.
+        let mut plain = open(None);
+        let (failed, listed, listed_bytes) = plain.call("list_functions", list.clone()).await?;
+        assert!(!failed, "{listed}");
+        assert_eq!(listed["functions"].as_array().map(Vec::len), Some(64));
+        let (failed, called, called_bytes) = plain.call("callees", callees.clone()).await?;
+        assert!(!failed, "{called}");
+        let cap = 4096;
+        assert!(
+            listed_bytes > cap && called_bytes > cap,
+            "{listed_bytes} {called_bytes}"
+        );
+
+        let mut capped = open(Some(cap));
+        // A tool that pages by reply bytes returns what fits and continues.
+        let (failed, page, page_bytes) = capped.call("list_functions", list.clone()).await?;
+        assert!(!failed, "{page}");
+        assert!(page_bytes <= cap, "{page_bytes}");
+        let rows = page["functions"].as_array().map_or(0, Vec::len);
+        assert!(rows > 0 && rows < 64, "{page}");
+        assert_eq!(page["next_offset"], rows, "{page}");
+        // The caller's larger budget is lowered to the cap.
+        let mut asked = list.clone();
+        asked["max_reply_bytes"] = json!(1 << 20);
+        let (failed, _, asked_bytes) = capped.call("list_functions", asked).await?;
+        assert!(!failed && asked_bytes <= cap, "{asked_bytes}");
+        // One that does not page by bytes says the cap was reached.
+        let (failed, refused, _) = capped.call("callees", callees).await?;
+        assert!(failed, "{refused}");
+        assert_eq!(refused["status"], OUTPUT_LIMIT_REACHED, "{refused}");
+        assert_eq!(refused["max_output_bytes"], cap, "{refused}");
+        let message = refused["message"].as_str().unwrap_or_default();
+        assert!(message.contains("--max-output-bytes"), "{message}");
+        // A small answer is unchanged.
+        let (failed, small, _) = capped
+            .call(
+                "callees",
+                json!({"path": "fixture.bin", "address": "0x1000", "limit": 1}),
+            )
+            .await?;
+        assert!(!failed, "{small}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_means_no_request_job_or_client() -> Result<()> {
+        let service = test_service();
+        assert!(service.idle_for(Duration::ZERO).await);
+        assert!(!service.idle_for(Duration::from_secs(3600)).await);
+        {
+            let _busy = service.state.activity.begin();
+            assert!(!service.idle_for(Duration::ZERO).await);
+        }
+        assert!(service.idle_for(Duration::ZERO).await);
+        let job = Arc::new(Job::default());
+        service
+            .state
+            .preparations
+            .lock()
+            .unwrap()
+            .insert("cd".repeat(32), job.clone());
+        assert!(!service.idle_for(Duration::ZERO).await);
+        job.finish();
+        assert!(service.idle_for(Duration::ZERO).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reply_budgets_bound_the_whole_result_text_of_every_page() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-reply-bound");
+        let bytes = native_fixtures::elf64_code(&onecall_fixtures::many_calls(2500));
+        let open = |cap: Option<usize>, provenance: bool| {
+            let store = scratch.0.join(format!("store-{}", unique()));
+            let inputs = scratch.0.join("inputs");
+            create_private_test_store(&store).unwrap();
+            fs::create_dir_all(&inputs).unwrap();
+            fs::write(inputs.join("fixture.bin"), &bytes).unwrap();
+            let mut state = State::new(
+                store.canonicalize().unwrap(),
+                inputs.canonicalize().unwrap(),
+                1 << 20,
+                WorkerLimits::new(4, None, None).unwrap(),
+            );
+            state.pin_import_root().unwrap();
+            state.max_output_bytes = cap;
+            // A received store: every reply also carries store_provenance.
+            if provenance {
+                state.store_provenance =
+                    Some(json!({"origin": "external", "authenticated": false}));
+            }
+            Caller::new(Zword::new(Arc::new(state)))
+        };
+        for (cap, provenance, explicit) in [
+            (None, false, None),
+            (None, true, None),
+            (None, true, Some(4096)),
+            (Some(6000), true, None),
+            (Some(3000), false, Some(8192)),
+        ] {
+            let bound = explicit
+                .unwrap_or(page_budget::DEFAULT_REPLY_BYTES)
+                .min(cap.unwrap_or(usize::MAX));
+            let mut caller = open(cap, provenance);
+            let mut arguments =
+                json!({"path": "fixture.bin", "address": "0x1000", "assume_entry": true});
+            if let Some(explicit) = explicit {
+                arguments["max_reply_bytes"] = json!(explicit);
+            }
+            let mut pages = 0;
+            loop {
+                let (failed, page, page_bytes) = caller.call("decompile", arguments).await?;
+                assert!(!failed, "{cap:?} {explicit:?}: {page}");
+                assert!(
+                    page_bytes <= bound,
+                    "{cap:?} {provenance} {explicit:?} page {pages}: {page_bytes} > {bound}"
+                );
+                pages += 1;
+                let next = &page["next_call"];
+                if next.is_null() || pages > 64 {
+                    break;
+                }
+                assert_eq!(next["arguments"]["max_reply_bytes"], bound, "{next}");
+                arguments = next["arguments"].clone();
+            }
+            assert!(pages > 1, "{cap:?} {explicit:?}: one page");
+            // list_functions keeps the same bound.
+            let mut list = json!({"path": "fixture.bin", "limit": 256});
+            if let Some(explicit) = explicit {
+                list["max_reply_bytes"] = json!(explicit);
+            }
+            let (failed, listed, listed_bytes) = caller.call("list_functions", list).await?;
+            assert!(!failed, "{listed}");
+            assert!(listed_bytes <= bound, "{listed_bytes} > {bound}");
+        }
+        Ok(())
+    }
+
+    /// Everything under /dev is refused: on macOS and the BSDs /dev/fd/N
+    /// duplicates a descriptor the server holds (a store file among them)
+    /// and passes the regular-file check of the walk; on Linux /dev/shm
+    /// holds regular files of other programs.
+    #[cfg(unix)]
+    #[test]
+    fn path_open_refuses_everything_under_dev() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-dev");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let state = &service.state;
+        let stored = state.store.join("held-record");
+        fs::write(&stored, b"stored bytes")?;
+        let held = fs::File::open(&stored)?;
+        let alias = format!("/dev/fd/{}", held.as_raw_fd());
+        assert!(state.import_file(&alias).is_err(), "{alias} was admitted");
+        let outside = scratch.0.join("outside.bin");
+        fs::write(&outside, b"outside")?;
+        let other = fs::File::open(&outside)?;
+        let alias = format!("/dev/fd/{}", other.as_raw_fd());
+        if let Err(error) = state.import_file(&alias) {
+            // macOS and the BSDs: the alias itself is refused. (Linux
+            // walks /dev/fd -> /proc/self/fd as text to the file's own
+            // path, which is admitted by that path's rules.)
+            assert!(format!("{error:#}").contains("/dev"), "{error:#}");
+        }
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            let file = shm.join(format!("zword-path-open-test-{}", std::process::id()));
+            fs::write(&file, b"shared memory")?;
+            let refused = state.import_file(file.to_str().unwrap()).map(drop);
+            let _ = fs::remove_file(&file);
+            let refused = format!("{:#}", refused.unwrap_err());
+            assert!(refused.contains("/dev"), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_open_refuses_the_users_other_state_directory() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-other-state");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let mut state = Arc::into_inner(service.state).context("one owner")?;
+        let other = scratch.0.join("default-state");
+        fs::create_dir_all(other.join("sessions"))?;
+        fs::write(other.join("installation.key"), [9_u8; 32])?;
+        fs::write(other.join("sessions").join("entry.json"), b"{}")?;
+        state.other_state_directories = vec![other.clone()];
+        for file in [
+            other.join("installation.key"),
+            other.join("sessions").join("entry.json"),
+        ] {
+            let refused = format!(
+                "{:#}",
+                state.import_file(file.to_str().unwrap()).unwrap_err()
+            );
+            assert!(refused.contains("private state"), "{refused}");
+        }
+        let beside = scratch.0.join("beside.bin");
+        fs::write(&beside, b"beside")?;
+        assert!(state.import_file(beside.to_str().unwrap()).is_ok());
+        // The server's own list: the user's default directory unless it is
+        // the chosen one.
+        let fresh = State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        );
+        assert!(
+            fresh
+                .other_state_directories
+                .iter()
+                .all(|directory| Some(directory) != fresh.private_state.as_ref())
+        );
+        Ok(())
+    }
+
+    /// No volume root is held between calls: each open pins its own.
+    #[test]
+    fn path_open_holds_no_volume_root_between_calls() -> Result<()> {
+        assert_eq!(std::mem::size_of::<PathOpen>(), 0);
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-per-call");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        let sample = scratch.0.join("sample.bin");
+        fs::write(&sample, b"sample")?;
+        let sample = sample.canonicalize()?;
+        let anchor = service.state.anchor_for(&sample)?;
+        assert!(matches!(anchor, Anchored::Volume(_)));
+        drop(anchor);
+        for _ in 0..3 {
+            service.state.import_file(sample.to_str().unwrap())?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_closing_server_refuses_new_calls_and_never_closes_under_one() -> Result<()> {
+        let service = test_service();
+        let busy = service.state.activity.begin();
+        assert!(busy.is_some());
+        assert!(!service.close_if_idle(Duration::ZERO).await);
+        assert!(!service.state.activity.closing());
+        drop(busy);
+        // A background job: closing starts, then is called off.
+        let job = Arc::new(Job::default());
+        service
+            .state
+            .preparations
+            .lock()
+            .unwrap()
+            .insert("ef".repeat(32), job.clone());
+        assert!(!service.close_if_idle(Duration::ZERO).await);
+        assert!(!service.state.activity.closing());
+        job.finish();
+        assert!(service.close_if_idle(Duration::ZERO).await);
+        assert!(service.state.activity.closing());
+        let mut caller = Caller::new(service.clone());
+        let (failed, answer, _) = caller.call("list_store", json!({})).await?;
+        assert!(failed, "{answer}");
+        assert_eq!(answer["status"], "unavailable", "{answer}");
+        assert_eq!(answer["error"], "server_closing", "{answer}");
+        // The close may still be called off: the caller retries.
+        assert_eq!(answer["retryable"], true, "{answer}");
+        assert_eq!(answer["retry_after_ms"], CLOSING_RETRY_AFTER_MS, "{answer}");
+        assert_eq!(service.state.dispatches.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_bound_below_the_default_runs_the_tool_once() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-reply-once");
+        let bytes = native_fixtures::elf64_code(&onecall_fixtures::many_calls(2500));
+        let open = |cap: Option<usize>| {
+            let store = scratch.0.join(format!("store-{}", unique()));
+            let inputs = scratch.0.join("inputs");
+            create_private_test_store(&store).unwrap();
+            fs::create_dir_all(&inputs).unwrap();
+            fs::write(inputs.join("fixture.bin"), &bytes).unwrap();
+            let mut state = State::new(
+                store.canonicalize().unwrap(),
+                inputs.canonicalize().unwrap(),
+                1 << 20,
+                WorkerLimits::new(4, None, None).unwrap(),
+            );
+            state.pin_import_root().unwrap();
+            state.max_output_bytes = cap;
+            state.store_provenance = Some(json!({"origin": "external", "authenticated": false}));
+            let service = Zword::new(Arc::new(state));
+            (Caller::new(service.clone()), service)
+        };
+        for (cap, explicit) in [
+            (Some(4096), None),
+            (None, Some(4096)),
+            (Some(8000), Some(16384)),
+        ] {
+            let (mut caller, service) = open(cap);
+            let bound = explicit.unwrap_or(16384).min(cap.unwrap_or(usize::MAX));
+            for (tool, mut arguments) in [
+                (
+                    "list_functions",
+                    json!({"path": "fixture.bin", "limit": 256}),
+                ),
+                (
+                    "decompile",
+                    json!({"path": "fixture.bin", "address": "0x1000", "assume_entry": true}),
+                ),
+            ] {
+                if let Some(explicit) = explicit {
+                    arguments["max_reply_bytes"] = json!(explicit);
+                }
+                let before = service.state.dispatches.load(Ordering::SeqCst);
+                let (failed, answer, answer_bytes) = caller.call(tool, arguments).await?;
+                let runs = service.state.dispatches.load(Ordering::SeqCst) - before;
+                assert!(!failed, "{tool}: {answer}");
+                assert!(answer_bytes <= bound, "{tool}: {answer_bytes} > {bound}");
+                assert_eq!(runs, 1, "{tool} {cap:?} {explicit:?} ran {runs} times");
+                if tool == "decompile" {
+                    assert_eq!(answer["next_call"]["arguments"]["max_reply_bytes"], bound);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The PDB beside a path-opened file is found through the root of its
+    /// volume, also when an import root is configured beside path opens.
+    #[tokio::test]
+    async fn decompile_finds_the_pdb_beside_a_path_opened_file() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-pdb-path-open");
+        let root = scratch.0.join("root");
+        let samples = scratch.0.join("samples");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&samples)?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb");
+        fs::copy(fixtures.join("t64.exe"), samples.join("t64.exe"))?;
+        fs::copy(fixtures.join("t64.pdb"), samples.join("t64.pdb"))?;
+        let service = path_open_service(&scratch.0, Some(&root.canonicalize()?), 1 << 24);
+        let exe = samples.join("t64.exe").canonicalize()?;
+        let binary = BinaryRef {
+            binary_id: None,
+            path: Some(exe.display().to_string()),
+            budget_ms: Some(60_000),
+            image: None,
+            annotations: None,
+            classes: None,
+        };
+        let helper = structured(
+            service
+                .decompile(decompile_request(binary, named("helper")))
+                .await,
+        );
+        ensure!(helper["pdb"]["state"] == "loaded", "{}", helper["pdb"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_is_matched_by_component_and_without_case_on_macos() {
+        for path in ["/dev", "/dev/fd/7", "/dev/shm/x"] {
+            assert!(under_dev(Path::new(path)), "{path}");
+        }
+        for path in ["/devices/x", "/tmp/dev/x", "/home/dev"] {
+            assert!(!under_dev(Path::new(path)), "{path}");
+        }
+        for path in ["/DEV/fd/7", "/Dev/stdin", "/dEv/null"] {
+            assert_eq!(
+                under_dev(Path::new(path)),
+                cfg!(target_os = "macos"),
+                "{path}"
+            );
+        }
+    }
+
+    /// macOS: a case variant of /dev reaches devfs on the default
+    /// case-insensitive volume, and the walk refuses it there (compiles
+    /// here; runs on macOS only).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn path_open_refuses_case_variants_of_dev() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-dev-case");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        for path in ["/DEV/fd/0", "/Dev/null", "/dev/fd/0"] {
+            let refused = format!("{:#}", service.state.import_file(path).unwrap_err());
+            assert!(refused.contains("/dev"), "{path}: {refused}");
+        }
+        Ok(())
+    }
+
+    /// /proc is refused by the walk, at the directory, before the leaf's
+    /// own file system check: the reply names the crossed file system with
+    /// "on or below", which the leaf check never says.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn path_open_refuses_proc_at_the_directory_it_crosses() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-path-open-proc-walk");
+        let service = path_open_service(&scratch.0, None, 1 << 20);
+        for path in ["/proc/self/status", "/proc/self/root/etc/hostname"] {
+            let refused = format!("{:#}", service.state.import_file(path).unwrap_err());
+            assert!(
+                refused.contains("is on or below the pseudo file system proc"),
+                "{path}: {refused}"
+            );
+        }
         Ok(())
     }
 }

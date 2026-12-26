@@ -34,6 +34,7 @@ use crate::{
     psx, xbe,
 };
 
+pub(crate) mod fileset_starts;
 pub(crate) mod input;
 mod pe_eh;
 pub(crate) mod pe_hybrid;
@@ -189,6 +190,8 @@ struct ImageTables {
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
+    /// See [`Image::arm32_profiling_entries`].
+    arm32_profiling: OnceLock<Vec<(u64, String)>>,
     /// The RVA ranges a PE32+ image's loader metadata writes, read once for
     /// every static dispatch table check (see [`pe_loader_writes`]).
     pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
@@ -206,6 +209,7 @@ struct ImageTables {
     noreturn_closure: Mutex<[NoReturnClosure; 2]>,
     /// See [`Image::elf_slot_definitions`].
     elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
+    checked_plt_slots: OnceLock<Range<u64>>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
@@ -238,6 +242,8 @@ struct FunctionEvidence {
     /// other functions were analyzed first.
     proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
     strict_preview_stack_failure: bool,
+    /// Applicability of the little-endian ARM argument summaries.
+    arm_call_layout: OnceLock<bool>,
     /// The image's key in the callee summary cache
     /// (`callee_effects::image_key`), worked out once per handle.
     callee_summary_key: OnceLock<u64>,
@@ -371,7 +377,7 @@ pub struct Image {
     vector_entries: Vec<u64>,
     macho_slice: Option<Range<u64>>,
     high_vm_segments: BTreeSet<usize>,
-    fileset_header: Option<FilesetHeader>,
+    fileset_header: Option<Box<FilesetHeader>>,
     dyld: Option<DyldImage>,
 }
 
@@ -418,6 +424,13 @@ impl OwnedSnapshot {
 struct FilesetHeader {
     file_offset: u64,
     vm_range: Range<u64>,
+    ordinal: u32,
+    /// Only an ordinary arm64e member using its x1 container's decoder.
+    /// V1 views keep this off even with the same parent and ordinal.
+    x1_parent_decoder: bool,
+    /// Size and handle identity before either Mach-O header was parsed.
+    parent_size: u64,
+    stamp: crate::snapshot_verify::Stamp,
 }
 
 struct DyldImage {
@@ -445,11 +458,16 @@ struct ElfMetadata {
     little_endian_elf64: bool,
     has_interpreter: bool,
     arm32: bool,
+    /// A fixed executable with neither a dynamic section nor an interpreter.
+    arm32_static_executable: bool,
     arm32_entry_mode: Option<ArmMode>,
     /// The view declares a Thumb-only core (a raw Cortex-M flash view), so
     /// every executable address runs in Thumb mode.
     arm32_thumb_only: bool,
     arm32_modes: ArmModeCache,
+    /// The image is a layout zword made of a relocatable ELF object: its
+    /// trailer holds a layout report of the current layout version.
+    laid_out_object: bool,
     /// A linked ARM ELF whose own metadata says its core runs Thumb only
     /// (see `Image::arm32_elf_core_mode`), read on first use.
     arm32_elf_thumb_only: OnceLock<bool>,
@@ -538,7 +556,27 @@ pub(crate) type NeRelocationCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 pub(crate) type NeFixupCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeFixup>>>, String>>;
-pub(crate) type ArmModeCache = OnceLock<Result<Arc<ArmModeIndex>, String>>;
+/// What is read once of a linked ARM ELF and shared by the views of one
+/// image: its ARM/Thumb modes, and, for the layout of a relocatable object,
+/// the relocation sites the layout left unapplied. The two are read apart,
+/// so that an image whose modes cannot be read (more sections or symbols
+/// than the mode reader takes) still names its unapplied sites.
+#[derive(Default)]
+pub(crate) struct ArmModeCache {
+    modes: OnceLock<Result<Arc<ArmModeIndex>, String>>,
+    unapplied: OnceLock<Arc<ArmUnapplied>>,
+}
+
+/// The relocation sites that the layout of a relocatable ARM object left
+/// unapplied (`elf_rel::ARM_UNAPPLIED_SECTION`). Empty for a linked image.
+#[derive(Default)]
+pub(crate) struct ArmUnapplied {
+    /// (address, relocation type), by address.
+    sites: Vec<(u32, u32)>,
+    /// The layout had unapplied sites that the section does not list, or
+    /// the section is not as the layout writes it.
+    unlisted: bool,
+}
 
 /// What the metadata of a PE32 (i386) image says about its calls: the
 /// import slots and the Control Flow Guard check slot (observed), each read
@@ -621,10 +659,17 @@ const MAX_ARM_ATTRIBUTE_BYTES: u64 = 64 * 1024;
 /// an `.ARM.attributes` section. `None` when the bytes are not a well-formed
 /// version-A attributes section, or when a file-scope tag cannot be parsed.
 pub(crate) fn parse_arm32_build_attributes(bytes: &[u8]) -> Option<Arm32BuildAttributes> {
-    fn uleb(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    parse_arm32_attributes(bytes, false)
+}
+
+fn parse_arm32_attributes(bytes: &[u8], unique_isa: bool) -> Option<Arm32BuildAttributes> {
+    let uleb = |bytes: &[u8], at: &mut usize| -> Option<u64> {
         let mut value = 0_u64;
         for shift in (0..64).step_by(7) {
             let byte = *bytes.get(*at)?;
+            if unique_isa && shift == 63 && byte > 1 {
+                return None;
+            }
             *at += 1;
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
@@ -632,7 +677,7 @@ pub(crate) fn parse_arm32_build_attributes(bytes: &[u8]) -> Option<Arm32BuildAtt
             }
         }
         None
-    }
+    };
     fn ntbs(bytes: &[u8], at: &mut usize) -> Option<()> {
         let length = bytes.get(*at..)?.iter().position(|&byte| byte == 0)?;
         *at += length + 1;
@@ -669,12 +714,24 @@ pub(crate) fn parse_arm32_build_attributes(bytes: &[u8]) -> Option<Arm32BuildAtt
             // 1 is Tag_File; section- and symbol-scoped attributes do not
             // describe the whole file.
             if tag != 1 || found.is_some() {
+                // v197 abstains on a second file scope or local overrides.
+                // Keep the original file-scope reader for older profiles.
+                if unique_isa {
+                    return None;
+                }
                 continue;
             }
             let mut attributes = Arm32BuildAttributes::default();
+            let mut seen_isa = [false; 3];
             let mut at = 5;
             while at < body.len() {
                 let tag = uleb(body, &mut at)?;
+                if unique_isa
+                    && (7..=9).contains(&tag)
+                    && std::mem::replace(&mut seen_isa[(tag - 7) as usize], true)
+                {
+                    return None;
+                }
                 match tag {
                     // Tag_CPU_raw_name and Tag_CPU_name are strings.
                     4 | 5 => ntbs(body, &mut at)?,
@@ -863,6 +920,21 @@ struct ElfMetadataRegion {
 }
 
 impl Image {
+    /// Whether a sweep of this ELF AArch64 or ARM32 image plans a key that
+    /// carries the explicit-returns layer (`sweep::takes_explicit_returns`):
+    /// a little-endian ELF64 AArch64 image, or a little-endian ELF32 ARM one
+    /// (linked, or the layout of an object). A big-endian image of either
+    /// CPU and an ELF32 AArch64 one plan another key. Observed from the ELF
+    /// header.
+    pub(crate) fn elf_sweep_states_returns(&self) -> bool {
+        self.info.format == "elf"
+            && match self.info.architecture.as_str() {
+                "aarch64" => self.elf_metadata.little_endian_elf64,
+                "arm" => self.elf_metadata.arm32,
+                _ => false,
+            }
+    }
+
     /// Whether the system call numbers of this ELF AArch64 image are read as
     /// Linux's (the generic table, `include/uapi/asm-generic/unistd.h`):
     /// its `EI_OSABI` byte is `ELFOSABI_NONE` (System V, which Linux and
@@ -1064,7 +1136,7 @@ impl Image {
         } else {
             coff_object_kind(&mut source)?
         };
-        let (info, elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
+        let (info, mut elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
             let (info, elf_metadata) = parse_elf(&mut source)?;
             if info.architecture == crate::mips::R5900_ARCHITECTURE
                 && elf_metadata.r5900_code_ranges.is_none()
@@ -1193,6 +1265,7 @@ impl Image {
                 ("elf", "elf_relocatable") | ("pe", "coff_object")
             )
         {
+            elf_metadata.laid_out_object = info.format == "elf";
             open_warnings.extend(
                 report
                     .warnings
@@ -1244,14 +1317,117 @@ impl Image {
         xbe::parse_exports(&mut *file, &header).map(Some)
     }
 
-    /// Whether this is an arm64e.x1 Mach-O image, whose code is decoded with
-    /// the FEAT_CSSC, FEAT_CPA, FEAT_PAuth_LR and FEAT_CMPBR forms of
-    /// `crate::aarch64_ext`. No earlier build analyzed such an image, so every
-    /// graph, plan and text made from one is made under these rules.
+    /// Whether this image's own Mach-O header declares arm64e.x1.
     pub fn is_arm64e_x1(&self) -> bool {
         self.info
             .architecture_variant
             .is_some_and(|variant| variant.is_arm64e_x1())
+    }
+
+    /// Instruction decoding policy, separate from the observed CPU subtype.
+    /// A V2 fileset view also recognizes x1 encodings in an arm64e member.
+    pub(crate) fn uses_arm64e_x1_decoder(&self) -> bool {
+        self.is_arm64e_x1() || self.is_fileset_x1_view()
+    }
+
+    pub(crate) fn is_fileset_view(&self) -> bool {
+        self.fileset_header.is_some()
+    }
+
+    pub(crate) fn is_fileset_x1_view(&self) -> bool {
+        self.fileset_header
+            .as_ref()
+            .is_some_and(|header| header.x1_parent_decoder)
+    }
+
+    pub(crate) fn verify_fileset_x1_view(&self, binary_id: &str) -> Result<()> {
+        ensure!(
+            self.is_fileset_x1_view(),
+            "expected an arm64e member of an arm64e.x1 fileset"
+        );
+        self.verify_fileset_view(binary_id)
+    }
+
+    /// A resolver can supply a path outside the descriptor's own store.
+    /// Bind the decoder policy, opened parent and entry to the requested ID.
+    pub(crate) fn verify_fileset_view(&self, binary_id: &str) -> Result<()> {
+        let header = self
+            .fileset_header
+            .as_ref()
+            .context("expected fileset member")?;
+        self.verified_fileset_read(binary_id, header.x1_parent_decoder, None, |_| {
+            Ok((header.ordinal as usize, ()))
+        })
+    }
+
+    /// A table reader may independently recover the entry ordinal. Check
+    /// that ordinal and the actual parent handle before returning any rows.
+    fn verified_fileset_read<T>(
+        &self,
+        binary_id: &str,
+        x1: bool,
+        hash_limit: Option<u64>,
+        read: impl FnOnce(&mut ImageInput) -> Result<(usize, T)>,
+    ) -> Result<T> {
+        use crate::{fileset_view, snapshot_verify, store};
+
+        let mut input = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let ImageInput::File(parent, _) = &mut *input else {
+            bail!("expected fileset source file");
+        };
+        let header = self
+            .fileset_header
+            .as_ref()
+            .context("expected fileset member")?;
+        ensure!(
+            header.stamp == snapshot_verify::stamp(parent)?,
+            "fileset parent changed"
+        );
+        let size = header.parent_size;
+        // A store directory gives a digest hint only. Verify the record on
+        // the handle that supplied both headers, otherwise hash that handle.
+        let hint = self
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str());
+        let digest = match hint {
+            Some(id)
+                if store::validate_binary_id(id).is_ok()
+                    && snapshot_verify::vouched_open_file(&self.path, parent, id, size) =>
+            {
+                id.to_owned()
+            }
+            _ => {
+                // A verified resolver may admit more than the default import
+                // limit. Bound the hash by the original size. The ordered
+                // start reader also retains its own stricter v196 limit.
+                let cap = size.min(hash_limit.unwrap_or(size));
+                let mut hashed = 0;
+                let id = store::hash_open_file_bounded_with(parent, cap, |offset, bytes| {
+                    hashed = offset + bytes.len() as u64;
+                    Ok(())
+                })?;
+                ensure!(hashed == size, "fileset parent changed");
+                id
+            }
+        };
+        let (ordinal, result) = read(&mut input)?;
+        ensure!(
+            fileset_view::view_id(&digest, ordinal, x1)? == binary_id,
+            "resolved fileset does not match its binary ID"
+        );
+        let ImageInput::File(parent, _) = &*input else {
+            unreachable!()
+        };
+        ensure!(
+            header.stamp == snapshot_verify::stamp(parent)?,
+            "fileset parent changed"
+        );
+        Ok(result)
     }
 
     /// Open one thin Mach-O slice using the parent file as backing storage.
@@ -1349,9 +1525,22 @@ impl Image {
         ))
     }
 
-    /// Load one embedded Mach-O image in the fileset's original coordinates.
+    /// Load a member by its own subtype, as in a V1 fileset view.
+    /// For stored descriptors, use [`crate::native_view::ImageSource::resolve_in_store`]
+    /// and open that source to retain the descriptor's decoder policy.
     pub fn open_fileset_image(path: &Path, ordinal: usize) -> Result<Self> {
-        let (source, selected) = macho_fileset::open_image(path, ordinal)
+        Self::open_fileset(path, ordinal, false)
+    }
+
+    /// New selections and local previews can opt into the parent decoder.
+    pub(crate) fn open_fileset(path: &Path, ordinal: usize, allow_x1_parent: bool) -> Result<Self> {
+        let macho_fileset::OpenedImage {
+            file: source,
+            inspection: selected,
+            container,
+            size: parent_size,
+            stamp,
+        } = macho_fileset::open_image_with_context(path, ordinal)
             .with_context(|| format!("opening {}", path.display()))?;
         if selected.status != MachFilesetStatus::Complete {
             bail!(
@@ -1361,7 +1550,14 @@ impl Image {
             );
         }
         let header = selected.header.context("missing selected Mach-O header")?;
-        let vm_start = selected.entry.context("missing fileset entry")?.vmaddr;
+        let entry = selected.entry.context("missing fileset entry")?;
+        // Complete inspection checked both LE64 headers and equal CPU types.
+        // The high subtype bits describe the member's own PAC ABI.
+        let x1_parent_decoder = allow_x1_parent
+            && macho::CpuSubtype(header.cpu_subtype).id() == macho::CPU_SUBTYPE_ARM64E
+            && container.is_some_and(|h| is_arm64e_x1_subtype(h.cpu_type, h.cpu_subtype));
+        let ordinal = u32::try_from(entry.ordinal)?;
+        let vm_start = entry.vmaddr;
         let vm_end = vm_start
             .checked_add(header.header_and_commands_size)
             .context("fileset header VM range overflow")?;
@@ -1411,6 +1607,10 @@ impl Image {
         if entry.is_some_and(|address| vm_range.contains(&address)) {
             bail!("fileset entry point overlaps the embedded Mach-O header or load commands");
         }
+        ensure!(
+            stamp == crate::snapshot_verify::stamp(&source)?,
+            "fileset parent changed"
+        );
         Ok(Self {
             info: ImageInfo {
                 format: "macho".to_owned(),
@@ -1438,10 +1638,14 @@ impl Image {
             vector_entries: Vec::new(),
             macho_slice: None,
             high_vm_segments,
-            fileset_header: Some(FilesetHeader {
+            fileset_header: Some(Box::new(FilesetHeader {
                 file_offset: header.file_offset,
                 vm_range,
-            }),
+                ordinal,
+                x1_parent_decoder,
+                parent_size,
+                stamp,
+            })),
             dyld: None,
         })
     }
@@ -1879,6 +2083,44 @@ impl Image {
                 })
                 .unwrap_or_default()
         })
+    }
+
+    /// The function symbols of an ARM32 ELF image that carry the name of a
+    /// compiler profiling entry (`analysis::ProfilingEntry::of_name`:
+    /// `__gnu_mcount_nc`, `__gnu_mcount`, `mcount`), by address. Read once.
+    /// Empty for every other image.
+    pub(crate) fn arm32_profiling_entries(&self) -> &[(u64, String)] {
+        const MAX_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+        self.function_evidence.arm32_profiling.get_or_init(|| {
+            if self.info.format != "elf" || self.info.architecture != "arm" {
+                return Vec::new();
+            }
+            self.function_symbols(MAX_ROWS)
+                .map(|symbols| {
+                    symbols
+                        .entries
+                        .into_values()
+                        .filter_map(|symbol| {
+                            let name = symbol.name?;
+                            // A Thumb symbol's value has bit 0 set; a
+                            // call's destination does not.
+                            crate::analysis::ProfilingEntry::of_name(&name)
+                                .map(|_| (symbol.address & !1, name))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// An exact start from a linked ELF function symbol. Unlike
+    /// `function_extents`, this excludes unwind and Go runtime declarations.
+    pub(crate) fn has_elf_function_symbol(&self, address: u64) -> bool {
+        self.info.format == "elf"
+            && self
+                .evidence_symbols()
+                .binary_search_by_key(&address, |&(start, _, _)| start)
+                .is_ok()
     }
 
     pub(crate) fn function_extents(&self) -> &BTreeMap<u64, Option<u64>> {
@@ -2526,6 +2768,14 @@ impl Image {
             .as_ref()
     }
 
+    /// A contiguous run of unambiguous ELF64 x86-64 JUMP_SLOT bindings.
+    /// The ordinary import lookup keeps the first row as before. The
+    /// forwarding proof additionally requires a complete relocation scan.
+    pub(crate) fn checked_plt_slots(&self) -> Option<Range<u64>> {
+        let _ = self.import_slots();
+        self.function_evidence.checked_plt_slots.get().cloned()
+    }
+
     fn elf_import_slots(&self) -> Result<BTreeMap<u64, ImportSlot>> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
@@ -2538,12 +2788,18 @@ impl Image {
         let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
             return Ok(slots);
         };
+        let mut verified = self.info.architecture == "x86_64";
+        let mut terminated = false;
         let mut tags = BTreeMap::new();
         let mut rows = BTreeMap::new();
         for (index, row) in dynamic.chunks_exact(16).enumerate() {
             let tag = u64_at(row, 0, endian)?;
             if tag == 0 {
+                terminated = true;
                 break;
+            }
+            if matches!(tag, 2 | 3 | 5..=11 | 20 | 23) && tags.contains_key(&tag) {
+                verified = false;
             }
             tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
             rows.entry(tag).or_insert(index as u64 * 16);
@@ -2567,16 +2823,31 @@ impl Image {
         type Named = Option<(String, u64, u64)>;
         let mut names: BTreeMap<u64, Named> = BTreeMap::new();
         let mut remaining = MAX_RELOCATIONS;
+        // DT_REL, packed relocations and slots rewritten by another
+        // relocation cannot corroborate a unique binding.
+        verified &= terminated
+            && tags.get(&11) == Some(&SYMBOL_BYTES)
+            && tags.get(&20) == Some(&7)
+            && tags.contains_key(&7) == tags.contains_key(&8)
+            && (!tags.contains_key(&7) || tags.get(&9) == Some(&RELA_BYTES))
+            && !tags.keys().any(|t| {
+                matches!(
+                    *t,
+                    17..=19 | 35..=37 | 0x6000_000f..=0x6000_0012 | 0x6fff_e000..=0x6fff_e003
+                )
+            });
+        let mut jump_slots: Option<Range<u64>> = None;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
         let tables = [
             (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),
             (tags.get(&7), tags.get(&8), true),
         ];
-        for (address, size, rela) in tables {
+        for (table, (address, size, rela)) in tables.into_iter().enumerate() {
             let (Some(&address), Some(&size), true) = (address, size, rela) else {
                 continue;
             };
             let rows = (size / RELA_BYTES).min(remaining);
+            verified &= rows * RELA_BYTES == size && address.checked_add(size).is_some();
             remaining -= rows;
             let mut row = 0;
             while row < rows {
@@ -2589,6 +2860,25 @@ impl Image {
                     let slot = u64_at(entry, 0, endian)?;
                     let info = u64_at(entry, 8, endian)?;
                     let symbol = info >> 32;
+                    if verified {
+                        let end = slot.checked_add(8);
+                        verified = slot.is_multiple_of(8) && end.is_some();
+                        if table == 0 {
+                            verified &= info as u32 == 7
+                                && symbol != 0
+                                && entry[16..] == [0; 8]
+                                && jump_slots.as_ref().is_none_or(|range| range.end == slot);
+                            if verified {
+                                jump_slots.get_or_insert(slot..slot).end = slot + 8;
+                            }
+                        } else {
+                            // R_X86_64_64, GLOB_DAT and RELATIVE write one word.
+                            verified &= matches!(info as u32, 1 | 6 | 8)
+                                && jump_slots
+                                    .as_ref()
+                                    .is_some_and(|range| !range.contains(&slot));
+                        }
+                    }
                     if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
                         continue;
                     }
@@ -2648,6 +2938,14 @@ impl Image {
                 symbol_file_offset: None,
                 library: None,
             });
+        }
+        if verified && let Some(range) = jump_slots
+            // The first three GOT words belong to the loader.
+            && tags.get(&3).is_none_or(|&got| got.checked_add(24).is_some_and(|end| {
+                range.end <= got || end <= range.start
+            }))
+        {
+            let _ = self.function_evidence.checked_plt_slots.set(range);
         }
         Ok(slots)
     }
@@ -2951,8 +3249,404 @@ impl Image {
         Ok(result)
     }
 
+    /// The string cursor proof reads eight-byte pointers. EM_X86_64 alone
+    /// also covers x32, which uses four-byte pointers in an ELF32 image.
+    pub(crate) fn x86_64_string_slot_layout(&self) -> bool {
+        self.info.format == "elf"
+            && self.info.architecture == "x86_64"
+            && self.elf_metadata.little_endian_elf64
+    }
+
+    /// The single file-backed code section for the ELF i386 incoming-word
+    /// layer. The image reader checks EM_386, ELF32 little endian and LOAD
+    /// extents. A linked header and OSABI narrow the scope, without inferring
+    /// the operating system or a calling convention. Check the relevant
+    /// headers and relocation tables once when building the callee table.
+    pub(crate) fn elf_i386_stack_text(&self) -> Option<Range<u64>> {
+        use object::read::elf::{FileHeader, ProgramHeader, SectionHeader};
+
+        if self.info.format != "elf"
+            || self.info.architecture != "i386"
+            || !self.elf_metadata.linked_sections
+            || !matches!(self.elf_metadata.os_abi, 0 | 3)
+            || !self.open_warnings.is_empty()
+            // The caller checks the sorted unwind starts as well. Bound
+            // both the rows read and their per-row LOAD mapping checks.
+            || self.elf_metadata.unwind_headers.iter().any(|header| {
+                header.size > 512 * 1024 || self.info.segments.len() > 64
+            })
+            || !matches!(
+                self.go_call_index.get_or_init(|| self.open_go_call_index()),
+                Ok(None)
+            )
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let data = BoundedObjectRead::new(&cache, None);
+        let header = elf::FileHeader32::<object::LittleEndian>::parse(&data).ok()?;
+        let endian = header.endian().ok()?;
+        let sections = header.sections(endian, &data).ok()?;
+        if sections.len() > 16_384
+            || header.e_version(endian) != 1
+            || header.e_ehsize(endian) != 52
+            || header.e_phentsize(endian) != 32
+        {
+            return None;
+        }
+        let mut remaining = 1usize << 20;
+        let mut text = None;
+        for (index, section) in sections.enumerate().skip(1) {
+            let name = sections.section_name(endian, section).ok()?;
+            remaining = remaining.checked_sub(name.len())?;
+            if name == b".text" {
+                if text.is_some()
+                    || section.sh_type(endian) != elf::SHT_PROGBITS
+                    || section.sh_flags(endian) != (elf::SHF_ALLOC | elf::SHF_EXECINSTR)
+                {
+                    return None;
+                }
+                let (offset, size) = section.file_range(endian)?;
+                let start = u64::from(section.sh_addr(endian));
+                text = Some((index, offset, start..start.checked_add(size)?));
+            } else if name.is_empty()
+                || GoSectionKind::elf(Some(name)).is_some()
+                || matches!(name, b".note.go.buildid" | b".gosymtab" | b".noptrbss")
+            {
+                return None;
+            }
+        }
+        let (index, offset, text) = text?;
+        let overlaps = |start: u64, size: u64| {
+            size != 0 && start < text.end && start.saturating_add(size) > text.start
+        };
+        if text.is_empty()
+            || sections.enumerate().any(|(other, section)| {
+                other != index
+                    && section.sh_flags(endian).contains(elf::SHF_ALLOC)
+                    && overlaps(
+                        section.sh_addr(endian).into(),
+                        section.sh_size(endian).into(),
+                    )
+            })
+        {
+            return None;
+        }
+        // Import slots alone miss local and relative relocations. Inspect
+        // the allocated tables and explicit text-relocation declarations,
+        // without following loader pointers or simulating the loader.
+        let mut budget = 1u64 << 20;
+        let mut check = |kind, (offset, size): (u64, u64), stride: u32| {
+            budget = budget.checked_sub(size)?;
+            if stride == 0 || !size.is_multiple_of(u64::from(stride)) {
+                return None;
+            }
+            let bytes = (&data).read_bytes_at(offset, size).ok()?;
+            let mut next = None;
+            for row in bytes.chunks_exact(stride as usize) {
+                let word = u64::from(u32_at(row, 0, 1).ok()?);
+                if kind == elf::SHT_DYNAMIC {
+                    match elf::DynamicTag(word as i64) {
+                        elf::DT_NULL => return Some(()),
+                        elf::DT_TEXTREL
+                        | elf::DT_ANDROID_REL
+                        | elf::DT_ANDROID_RELA
+                        | elf::DT_ANDROID_RELR => return None,
+                        elf::DT_FLAGS
+                            if u64::from(u32_at(row, 4, 1).ok()?) & elf::DF_TEXTREL.0 != 0 =>
+                        {
+                            return None;
+                        }
+                        _ => continue,
+                    }
+                }
+                // A RELR bitmap covers the following 31 words. Veto a
+                // whole intersecting span even when some bits are clear.
+                let (start, extent) = match kind {
+                    elf::SHT_RELR if word & 1 != 0 => (next?, 31 * 4),
+                    elf::SHT_RELR => (word, 4),
+                    // A copy relocation has the symbol's size. Other
+                    // writes include two-word TLS descriptors.
+                    _ if row[4] == elf::R_386_COPY.0 as u8 && word < text.end => return None,
+                    _ => (word, 8),
+                };
+                if overlaps(start, extent) || start + extent > 1 << 32 {
+                    return None;
+                }
+                next = Some(start + extent);
+            }
+            (kind != elf::SHT_DYNAMIC).then_some(())
+        };
+        for program in header.program_headers(endian, &data).ok()? {
+            if program.p_type(endian) == elf::PT_DYNAMIC {
+                check(elf::SHT_DYNAMIC, program.file_range(endian), 8)?;
+            }
+        }
+        for section in sections.iter() {
+            if !section.sh_flags(endian).contains(elf::SHF_ALLOC) {
+                continue;
+            }
+            let kind = section.sh_type(endian);
+            let stride = match kind {
+                elf::SHT_REL | elf::SHT_DYNAMIC => 8,
+                elf::SHT_RELA => 12,
+                elf::SHT_RELR => 4,
+                elf::SHT_ANDROID_REL
+                | elf::SHT_ANDROID_RELA
+                | elf::SHT_ANDROID_RELR
+                | elf::SHT_CREL => return None,
+                _ => continue,
+            };
+            if section.sh_entsize(endian) != stride {
+                return None;
+            }
+            check(kind, section.file_range(endian)?, stride)?;
+        }
+        let mut loads = self
+            .info
+            .segments
+            .iter()
+            .filter(|s| overlaps(s.address, s.memory_size));
+        let load = loads.next()?;
+        let delta = text.start.checked_sub(load.address)?;
+        (loads.next().is_none()
+            && load.readable
+            && load.executable
+            && !load.writable
+            && text.end - load.address <= load.file_size
+            && load.file_offset.checked_add(delta)? == offset)
+            .then_some(text)
+    }
+
+    /// Only the ARM argument layers use this test. Old profiles keep
+    /// their symbol discovery and byte-order decisions.
+    pub(crate) fn arm_call_layout(&self) -> bool {
+        *self.function_evidence.arm_call_layout.get_or_init(|| {
+            match (self.info.architecture.as_str(), self.info.format.as_str()) {
+                ("arm", "elf") => {
+                    self.is_arm32_elf() && matches!(self.arm32_go_sections(), Ok(false))
+                }
+                (arch, "elf") if crate::aarch64::is_aarch64(arch) => {
+                    self.elf_metadata.little_endian_elf64
+                }
+                (arch, "macho") if crate::aarch64::is_aarch64(arch) => {
+                    // Selected slices, fileset and dyld views check their
+                    // headers when opened. Check a thin file as well.
+                    let mut magic = [0; 4];
+                    self.macho_slice.is_some()
+                        || self.fileset_header.is_some()
+                        || self.dyld.is_some()
+                        || self.read_source(0, 0, &mut magic).is_ok()
+                            && magic == macho::MH_MAGIC_64.to_le_bytes()
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// The ordinary Go index does not parse ARM32. A named section is
+    /// enough to decline AAPCS inference without trusting its contents.
+    fn arm32_go_sections(&self) -> Result<bool> {
+        if !self.elf_metadata.linked_sections {
+            return Ok(false);
+        }
+        // File clones can share the position used for seek + read.
+        // Serialize the entire parse with other readers of this handle.
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(&bounded)?;
+        ensure!(
+            object.elf_section_table().len() <= 16_384,
+            "too many ELF sections"
+        );
+        // Different sections can point into the same long string. Bound
+        // name comparisons independently of the reader's byte budget.
+        let mut remaining = 1usize << 20;
+        for section in object.sections() {
+            let name = section.name_bytes()?;
+            remaining = remaining
+                .checked_sub(name.len())
+                .context("ARM ELF section names exceed the scan limit")?;
+            if matches!(
+                GoSectionKind::elf(Some(name)),
+                Some(GoSectionKind::Table | GoSectionKind::BuildInfo | GoSectionKind::Module)
+            ) || name == b".note.go.buildid"
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read an inline ARM32 dispatch table under a fixed ELF load map.
+    /// The ELF64 dynamic relocation rules do not establish this for ELF32.
+    pub(crate) fn read_static_arm32_dispatch(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
+        if !self.elf_metadata.arm32_static_executable
+            || !(1..=MAX_STATIC_TABLE_BYTES).contains(&buffer.len())
+        {
+            return None;
+        }
+        let size = buffer.len() as u64;
+        let end = address.checked_add(size)?;
+        let mut overlaps = self.info.segments.iter().filter(|segment| {
+            address.max(segment.address)
+                < end.min(segment.address.saturating_add(segment.memory_size))
+        });
+        let segment = overlaps.next()?;
+        if !segment.readable || !segment.executable || segment.writable || overlaps.next().is_some()
+        {
+            return None;
+        }
+        let offset = segment_file_offset(segment, address, size)?;
+        self.read_source(0, offset, buffer).ok()
+    }
+
+    /// A linked ARM32 ELF executable (`ET_EXEC`): one whose addresses are
+    /// fixed and that no other image calls into.
+    pub(crate) fn is_arm32_static_executable(&self) -> bool {
+        self.elf_metadata.arm32_static_executable
+    }
+
     pub(crate) fn is_arm32_elf(&self) -> bool {
         self.elf_metadata.arm32
+    }
+
+    /// v197 sweep discovery only. The mode index verifies the section's
+    /// extent and file backing. Additionally require a stripped, fixed
+    /// image, a unique immutable .text and no metadata overlay there.
+    pub(crate) fn arm32_thumb_call_text(&self) -> Option<(u64, Range<usize>, Arc<[u8]>)> {
+        use object::read::elf::{FileHeader, ProgramHeader, SectionHeader};
+
+        if !self.elf_metadata.arm32_static_executable
+            || !self.elf_metadata.linked_sections
+            || !self.elf_metadata.unwind_headers.is_empty()
+            || !self.open_warnings.is_empty()
+            || self.arm32_entry_mode() != Some(ArmMode::Thumb)
+            || self.arm32_elf_core_mode(self.info.entry?) != Some(ArmMode::Thumb)
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let data = BoundedObjectRead::new(&cache, None);
+        let header = elf::FileHeader32::<object::LittleEndian>::parse(&data).ok()?;
+        let endian = header.endian().ok()?;
+        if header.e_version(endian) != 1
+            || header.e_ehsize(endian) != 52
+            || header.e_phentsize(endian) != 32
+            || header.e_shentsize(endian) != 40
+            || !(1..=16_384).contains(&header.e_shnum(endian))
+        {
+            return None;
+        }
+        let sections = header.sections(endian, &data).ok()?;
+        let mut remaining = 1usize << 20;
+        let mut found = None;
+        for (index, section) in sections.enumerate().skip(1) {
+            if section.sh_type(endian) == elf::SHT_ARM_ATTRIBUTES {
+                let (offset, size) = section.file_range(endian)?;
+                let attributes = (&data).read_bytes_at(offset, size).ok()?;
+                // The new pass recognizes Thumb-2 frames. Thumb-1 and
+                // values requiring further architecture inference abstain.
+                if parse_arm32_attributes(attributes, true)?.thumb_isa_use != 2 {
+                    return None;
+                }
+            }
+            if matches!(
+                section.sh_type(endian),
+                elf::SHT_SYMTAB
+                    | elf::SHT_DYNSYM
+                    | elf::SHT_DYNAMIC
+                    | elf::SHT_REL
+                    | elf::SHT_RELA
+                    | elf::SHT_RELR
+                    | elf::SHT_ANDROID_REL
+                    | elf::SHT_ANDROID_RELA
+                    | elf::SHT_ANDROID_RELR
+                    | elf::SHT_CREL
+            ) {
+                return None;
+            }
+            let name = sections.section_name(endian, section).ok()?;
+            remaining = remaining.checked_sub(name.len())?;
+            if name == b".text" {
+                if found.is_some()
+                    || section.sh_type(endian) != elf::SHT_PROGBITS
+                    || section.sh_flags(endian) != (elf::SHF_ALLOC | elf::SHF_EXECINSTR)
+                {
+                    return None;
+                }
+                let (offset, size) = section.file_range(endian)?;
+                let start = u64::from(section.sh_addr(endian));
+                found = Some((index, offset, start..start.checked_add(size)?));
+            } else if GoSectionKind::elf(Some(name)).is_some() {
+                return None;
+            }
+        }
+        let (index, offset, text) = found?;
+        let size = text.end - text.start;
+        let bytes = offset..offset.checked_add(size)?;
+        if size < 2
+            || text.start % 2 != 0
+            || self.arm32_code_section(text.start)? != text
+            || offset < 52
+            || ranges_overlap(
+                bytes.clone(),
+                header.e_phoff(endian).into(),
+                u64::from(header.e_phnum(endian)) * 32,
+            )
+            || ranges_overlap(
+                bytes.clone(),
+                header.e_shoff(endian).into(),
+                u64::from(header.e_shnum(endian)) * 40,
+            )
+            || sections.enumerate().any(|(other, section)| {
+                other != index
+                    && ((section.sh_flags(endian).contains(elf::SHF_ALLOC)
+                        && ranges_overlap(
+                            text.clone(),
+                            section.sh_addr(endian).into(),
+                            section.sh_size(endian).into(),
+                        ))
+                        || section
+                            .file_range(endian)
+                            .is_some_and(|(start, len)| ranges_overlap(bytes.clone(), start, len)))
+            })
+        {
+            return None;
+        }
+        for program in header.program_headers(endian, &data).ok()? {
+            let (file_start, file_len) = program.file_range(endian);
+            if !matches!(program.p_type(endian), elf::PT_LOAD | elf::PT_NULL)
+                && (ranges_overlap(bytes.clone(), file_start, file_len)
+                    || ranges_overlap(
+                        text.clone(),
+                        program.p_vaddr(endian).into(),
+                        program.p_memsz(endian).into(),
+                    ))
+            {
+                return None;
+            }
+        }
+        let mut loads = self.info.segments.iter().filter(|s| {
+            ranges_overlap(text.clone(), s.address, s.memory_size)
+                || ranges_overlap(bytes.clone(), s.file_offset, s.file_size)
+        });
+        let load = loads.next()?;
+        let file_range = usize::try_from(bytes.start).ok()?..usize::try_from(bytes.end).ok()?;
+        let captured = file.owned_bytes()?;
+        (file_range.end <= captured.len()
+            && loads.next().is_none()
+            && load.readable
+            && load.executable
+            && !load.writable
+            && segment_file_offset(load, text.start, size)? == offset)
+            .then(|| (text.start, file_range, Arc::clone(captured)))
     }
 
     /// A 64-bit big-endian PowerPC image with ELFv1 function descriptors.
@@ -3235,6 +3929,58 @@ impl Image {
         }
     }
 
+    /// Whether a linked ARM ELF's own metadata admits `mode` for a start at
+    /// `address` that has no mode evidence of its own, and names no code of
+    /// the other mode anywhere. All observed in the file:
+    ///
+    /// - `.ARM.attributes` is present and declares the mode's instruction
+    ///   set (`Tag_ARM_ISA_use` not 0 on a core other than 'M' for A32,
+    ///   `Tag_THUMB_ISA_use` not 0 for T32);
+    /// - `address` is aligned for the mode and lies in an executable
+    ///   section;
+    /// - no symbol, mapping symbol or interworking pointer names code of
+    ///   the other mode, and the entry point is not in it.
+    ///
+    /// This is no evidence of the mode by itself. A one-function command
+    /// with an assumed entry pairs it with a function index that found
+    /// starts of this mode only (`onecall::uniform_index_arm_mode`), and
+    /// reports the mode as inferred.
+    pub(crate) fn arm32_admits_uniform_mode(&self, mode: ArmMode, address: u64) -> bool {
+        if self.info.format != "elf" || !self.elf_metadata.arm32 {
+            return false;
+        }
+        let Ok(index) = self.arm32_mode_index() else {
+            return false;
+        };
+        let Some(attributes) = index.attributes else {
+            return false;
+        };
+        let (declared, aligned, other, other_pointers) = match mode {
+            ArmMode::Arm => (
+                attributes.arm_isa_use != 0 && attributes.cpu_arch_profile != u64::from(b'M'),
+                address.is_multiple_of(4),
+                ArmMode::Thumb,
+                &index.thumb_pointers,
+            ),
+            ArmMode::Thumb => (
+                attributes.thumb_isa_use != 0,
+                address.is_multiple_of(2),
+                ArmMode::Arm,
+                &index.arm_pointers,
+            ),
+        };
+        declared
+            && aligned
+            && self.arm32_code_section(address).is_some()
+            && other_pointers.is_empty()
+            && !index.symbols.values().any(|named| *named == Some(other))
+            && !index
+                .ranges
+                .iter()
+                .any(|range| range.location == ArmLocation::Code(other))
+            && self.arm32_entry_mode() != Some(other)
+    }
+
     /// The starts [`Image::arm32_relocated_pointer_mode`] gives a mode, in
     /// address order, with the lowest slot naming each: function seeds of
     /// v134 discovery.
@@ -3305,13 +4051,21 @@ impl Image {
         if self.elf_metadata.arm32 {
             self.elf_metadata
                 .arm32_modes
-                .get_or_init(|| cache.get_or_init(|| self.open_arm32_modes()).clone());
+                .modes
+                .get_or_init(|| cache.modes.get_or_init(|| self.open_arm32_modes()).clone());
+            self.elf_metadata.arm32_modes.unapplied.get_or_init(|| {
+                cache
+                    .unapplied
+                    .get_or_init(|| Arc::new(self.read_arm32_unapplied()))
+                    .clone()
+            });
         }
     }
 
     fn arm32_mode_index(&self) -> Result<&ArmModeIndex, &str> {
         self.elf_metadata
             .arm32_modes
+            .modes
             .get_or_init(|| self.open_arm32_modes())
             .as_deref()
             .map_err(String::as_str)
@@ -3338,6 +4092,123 @@ impl Image {
         let object = object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(&bounded)
             .context("reading linked ARM ELF sections and symbol tables")?;
         arm32_mode_index(&object, &self.info.segments, file_len)
+    }
+
+    fn arm32_unapplied(&self) -> &ArmUnapplied {
+        self.elf_metadata
+            .arm32_modes
+            .unapplied
+            .get_or_init(|| Arc::new(self.read_arm32_unapplied()))
+    }
+
+    /// The unapplied relocation sites of the layout of a relocatable ARM
+    /// object, from the section the layout lists them in. The section is
+    /// the one of its name, and the layout gives that name to nothing of
+    /// the object (`elf_rel`, reserved names); a file that has it twice, or
+    /// in another shape than the layout writes, or that cannot be read, is
+    /// not a list to go by: its sites count as not listed, which makes
+    /// every function partial.
+    fn read_arm32_unapplied(&self) -> ArmUnapplied {
+        let mut unapplied = ArmUnapplied::default();
+        if !self.elf_metadata.arm32 || !self.elf_metadata.laid_out_object {
+            return unapplied;
+        }
+        match self.arm32_unapplied_rows() {
+            Ok(Some(rows)) => {
+                for row in rows.chunks_exact(8) {
+                    let address = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+                    let kind = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+                    if address == u32::MAX {
+                        unapplied.unlisted = true;
+                    } else {
+                        unapplied.sites.push((address, kind));
+                    }
+                }
+                if !unapplied.sites.is_sorted() {
+                    unapplied.unlisted = true;
+                    unapplied.sites.sort_unstable();
+                }
+            }
+            Ok(None) => {}
+            Err(_) => unapplied.unlisted = true,
+        }
+        unapplied
+    }
+
+    /// The rows of the one section that lists unapplied sites; `None` when
+    /// the image has no such section, an error when it has more than one or
+    /// one that the layout did not write.
+    fn arm32_unapplied_rows(&self) -> Result<Option<Vec<u8>>> {
+        use object::read::elf::SectionHeader as _;
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?
+            .try_clone()?;
+        let cache = object::read::ReadCache::new(file);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(&bounded)
+            .context("reading the sections of a laid-out ARM object")?;
+        let name = crate::elf_rel::ARM_UNAPPLIED_SECTION;
+        let mut found = None;
+        for section in object.sections() {
+            if section.name_bytes().ok() != Some(name.as_bytes()) {
+                continue;
+            }
+            ensure!(found.is_none(), "two sections named {name}");
+            found = Some(section);
+        }
+        let Some(section) = found else {
+            return Ok(None);
+        };
+        let endian = object::LittleEndian;
+        let header = section.elf_section_header();
+        // Rows of two little-endian words in address order; a last row of
+        // all ones says there were more sites than rows.
+        let limit = 8 * (crate::elf_rel::ARM_MAX_UNAPPLIED_SITES as u64 + 1);
+        ensure!(
+            header.sh_type(endian) == elf::SHT_PROGBITS
+                && header.sh_flags(endian) == elf::SectionFlags(0)
+                && header.sh_addr(endian) == 0
+                && header.sh_entsize(endian) == 8
+                && section.size() != 0
+                && section.size() <= limit
+                && section.size() % 8 == 0,
+            "{name} is not as a layout writes it"
+        );
+        let rows = section.data().context("reading unapplied sites")?;
+        ensure!(rows.len() as u64 == section.size(), "{name} is cut short");
+        Ok(Some(rows.to_vec()))
+    }
+
+    /// The first relocation site in `start..end` that the layout of this
+    /// relocatable ARM object left unapplied: (address, relocation type).
+    /// `None` for a linked image and for a layout that applied everything
+    /// there.
+    pub(crate) fn arm32_unapplied_relocation(&self, start: u64, end: u64) -> Option<(u64, u32)> {
+        let sites = &self.arm32_unapplied().sites;
+        let start = u32::try_from(start).ok()?;
+        let first = sites.partition_point(|&(address, _)| address < start);
+        sites
+            .get(first)
+            .filter(|&&(address, _)| u64::from(address) < end)
+            .map(|&(address, kind)| (u64::from(address), kind))
+    }
+
+    /// Whether the layout of this relocatable ARM object left relocation
+    /// sites unapplied: (any, some that it does not list).
+    pub(crate) fn arm32_unapplied_relocations(&self) -> (bool, bool) {
+        let unapplied = self.arm32_unapplied();
+        (
+            !unapplied.sites.is_empty() || unapplied.unlisted,
+            unapplied.unlisted,
+        )
+    }
+
+    /// Whether this image is the layout zword made of a relocatable ELF
+    /// object.
+    pub(crate) fn is_laid_out_object(&self) -> bool {
+        self.elf_metadata.laid_out_object
     }
 
     /// Verified runtime function boundaries and call-target metadata.
@@ -6071,7 +6942,12 @@ impl Image {
         }
     }
 
-    fn read_source(&self, source_index: u32, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_source(
+        &self,
+        source_index: u32,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<()> {
         if let Some(slice) = &self.macho_slice
             && (offset < slice.start
                 || offset
@@ -9429,8 +10305,8 @@ where
 }
 
 /// Layout warnings an image's trailer may add to its open warnings, and the
-/// longest one kept (a layout writes at most five, each a few hundred bytes
-/// plus at most 16 unapplied-relocation examples).
+/// longest one kept (a layout writes at most this many, the summaries first,
+/// each a few hundred bytes plus at most 16 unapplied-relocation examples).
 const MAX_LAYOUT_WARNINGS: usize = 8;
 const MAX_LAYOUT_WARNING_BYTES: usize = 8192;
 
@@ -9470,8 +10346,21 @@ fn raw_relocatable_warning(source: &mut ImageInput) -> Result<Option<String>> {
     if let Some(reason) = crate::elf_rel::unsupported_reason(&head) {
         return Ok(Some(reason));
     }
-    Ok(crate::elf_rel::relocatable_architecture(&head)
-        .map(|_| RAW_OBJECT_WARNING.replace("{format}", "relocatable ELF object (ET_REL)")))
+    Ok(
+        crate::elf_rel::relocatable_architecture(&head).map(|architecture| {
+            let warning = RAW_OBJECT_WARNING.replace("{format}", "relocatable ELF object (ET_REL)");
+            if architecture == "arm" {
+                // The text every other object has always had names two
+                // architectures; an ARM object is told about its own.
+                warning.replace(
+                    "x86-64 and AArch64 objects (ELF and COFF)",
+                    "ELF32 ARM objects, like x86-64 and AArch64 ones (ELF and COFF),",
+                )
+            } else {
+                warning
+            }
+        }),
+    )
 }
 
 /// The file in a stored object's directory that holds the binary ID of the
@@ -9678,7 +10567,7 @@ fn snapshot_store_root(path: &Path) -> Option<(PathBuf, String)> {
     Some((objects.parent()?.to_path_buf(), id.to_ascii_lowercase()))
 }
 
-/// For a stored relocatable object (ELF `ET_REL` x86-64/AArch64, COFF
+/// For a stored relocatable object (ELF `ET_REL` x86-64/AArch64/ARM32, COFF
 /// AMD64/ARM64), the verified snapshot of its laid-out image (see
 /// [`crate::elf_rel`] and [`crate::coff_obj`]), made and stored on first
 /// use. `None` for every other input, and for an object that is not in a
@@ -10674,6 +11563,7 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             && machine == elf::EM_X86_64.0
             && section_offset == 0,
         arm32,
+        arm32_static_executable: arm32 && file_type == elf::ET_EXEC,
         r5900_elf_flags: r5900.then(|| u32::from_le_bytes(header[36..40].try_into().unwrap())),
         os_abi: header[7],
         cell_isa,
@@ -10708,6 +11598,9 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
+        if type_ == elf::PT_DYNAMIC.0 || type_ == elf::PT_INTERP.0 {
+            elf_metadata.arm32_static_executable = false;
+        }
         // PT_OPENBSD_MUTABLE (0x65a3dbe5) to PT_OPENBSD_BOOTDATA (0x65a41be6).
         elf_metadata.openbsd_program_header |= (0x65a3_dbe5..=0x65a4_1be6).contains(&type_);
         if let Some(regions) = regions {
@@ -11028,6 +11921,28 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn fileset_reverification_keeps_a_separate_table_hash_limit() -> Result<()> {
+        let scratch = crate::strings::fixtures::Scratch::new("fileset-hash-limit");
+        let bytes = fileset_starts::tests::kernel();
+        // A plain path has no verification record, so both calls hash it.
+        let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+        let parent = crate::strings::import_fixture(&scratch.0, &bytes);
+        let id = crate::fileset_view::view_id(&parent, 0, false)?;
+        let image = Image::open_fileset_image(&path, 0)?;
+        let limit = bytes.len() as u64 - 1;
+        let error = image
+            .verified_fileset_read(&id, false, Some(limit), |_| Ok((0, ())))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("input grew above configured limit")
+        );
+        image.verify_fileset_view(&id)?;
+        Ok(())
+    }
+
     /// A PE32+ x64 image whose `.rdata` holds a load configuration with a
     /// one-row control-flow guard table, `.rdata` being `rdata_size` bytes
     /// of file data; the data directory gives `directory_size` and the
@@ -11127,6 +12042,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(elf64.arm32_code_section(elf64.info.entry.unwrap()), None);
+    }
+
+    #[test]
+    fn arm32_inline_tables_require_an_immutable_fixed_mapping() {
+        let image = arm32_fixture("static", CORTEX_A);
+        let address = image.info.entry.unwrap();
+        let mut word = [0; 4];
+        image
+            .read_static_arm32_dispatch(address, &mut word)
+            .unwrap();
+        assert_eq!(word.as_slice(), image.read_code(address, 4).unwrap());
+        assert!(
+            image
+                .read_static_arm32_dispatch(u64::MAX - 1, &mut word)
+                .is_none()
+        );
+        // The first of three program headers maps executable code, the
+        // third is a GNU_STACK header that can stand in for PT_DYNAMIC.
+        for (offset, replacement) in [
+            (52 + 24, 7u32),
+            (52 + 64, 2),
+            (52 + 64, 3),
+            (16, 0x0028_0003),
+        ] {
+            let mut bytes = CORTEX_A.to_vec();
+            bytes[offset..offset + 4].copy_from_slice(&replacement.to_le_bytes());
+            let image = arm32_fixture("not-static", &bytes);
+            assert!(
+                image
+                    .read_static_arm32_dispatch(address, &mut word)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn arm32_go_section_reads_share_the_file_position_with_code_reads() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/arm32_modes/cortex-a.elf");
+        let image = Image::open(&path).unwrap();
+        let entry = image.info.entry.unwrap();
+        let code = image.read_code(entry, 16).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..32 {
+                    assert!(!image.arm32_go_sections().unwrap());
+                }
+            });
+            for _ in 0..128 {
+                assert_eq!(image.read_code(entry, 16).unwrap(), code);
+            }
+        });
     }
 
     /// The hard-float AAPCS32 as `readelf -h -A` reports it: the GCC

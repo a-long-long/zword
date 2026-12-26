@@ -106,6 +106,10 @@ pub struct GraphSideInfo {
     /// for the build at hand, and not stored.
     #[serde(skip)]
     pub(crate) float_sites: super::xmm_results::Sites,
+    /// This body shares the pseudocode limits with the unwind header and
+    /// any landing pad routines. Recomputed from the report on replay.
+    #[serde(skip)]
+    pub(super) in_unwind_report: bool,
     /// An ARM32 ELF graph decompiled under semantic row 85 whose image
     /// declares the hard-float AAPCS32 (`CalleeSource::arm32_vfp_arguments`):
     /// its parameters, its result and its calls use the VFP registers too.
@@ -123,7 +127,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 16] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -143,6 +147,10 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 16] = [
     crate::analysis::SLOT_CALL_WARNING_PREFIX,
     // Evidence about the function's language handler, not a gap.
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
+    // Evidence about a call's target (the profiling entry of `-pg`).
+    crate::analysis::PROFILING_CALL_WARNING_PREFIX,
+    // Which text a one-function request prints the returns in, not a gap.
+    crate::analysis::BARE_RETURNS_WARNING,
 ];
 
 fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
@@ -247,6 +255,7 @@ impl GraphSideInfo {
                 .collect(),
             slot_calls: profile::slot_calls_of(graph),
             float_sites: Default::default(),
+            in_unwind_report: false,
             arm32_vfp_arguments: false,
         }
     }
@@ -597,19 +606,25 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
         };
+        // Bit 98 decodes the Itanium names the table leaves mangled.
+        let spelled = super::itanium_names::ItaniumNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &spelled {
+            Some(spelled) => spelled,
+            None => callees,
+        };
         let ir = lift_function_for_profile(graph, profile);
-        let side = GraphSideInfo::for_semantics(graph, profile, callees);
+        let mut side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(graph);
         let recovery = recovery_document(graph, profile, expected);
         let cleanup = cleanup_document(graph, profile);
         let continuations = exception_continuations(graph, profile);
-        let parts = super::unwind_parts::report(graph, profile, callees);
+        let parts = unwind_report(graph, profile, callees, &mut side);
         with_unwind_parts(
             with_detached_documents(
                 with_exception_continuations(
@@ -671,6 +686,35 @@ fn check_pad_live_ins(owner: &mut Decompilation, address: u64, routine: &Output,
     }
 }
 
+/// A chained or split entry can look like a complete scalar function until
+/// the outer layers identify its inputs as the owning function's state.
+fn finish_parameters(mut output: Output) -> Output {
+    if let Some(emitted) = output.emitted.as_mut()
+        && let Some(types) = emitted.types.as_mut()
+    {
+        types
+            .scalar_inputs
+            .finish(&mut output.decompilation, &emitted.summary);
+    }
+    output
+}
+
+/// Keep the body compact whenever a header or pad can follow printing.
+/// A replay can reconstruct the report from the graph and callee log,
+/// even when it cannot decode the pads. Its token counts must still match.
+fn unwind_report(
+    graph: &FunctionGraph,
+    profile: &SemanticProfile,
+    callees: &dyn CalleeSource,
+    side: &mut Option<GraphSideInfo>,
+) -> Option<super::unwind_parts::Report> {
+    let parts = super::unwind_parts::report(graph, profile, callees);
+    if let Some(side) = side {
+        side.in_unwind_report = parts.is_some();
+    }
+    parts
+}
+
 /// The unwind-parts layer (`unwind_parts`), put into the finished output:
 /// each landing pad of the function's exception table decompiled as a
 /// routine of its own after the body, the header, and the reasons for what
@@ -687,7 +731,7 @@ fn with_unwind_parts(
     callees: &dyn CalleeSource,
 ) -> Output {
     let Some(parts) = parts else {
-        return output;
+        return finish_parameters(output);
     };
     output.before_unwind_parts = Some((
         output.decompilation.status,
@@ -723,7 +767,10 @@ fn with_unwind_parts(
                             ))
                         } else {
                             let ir = lift_function_for_profile(&graph, profile);
-                            let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            if let Some(side) = &mut side {
+                                side.in_unwind_report = true;
+                            }
                             drop(graph);
                             let routine = run_lifted(ir, side, profile, callees);
                             if routine.fallback.is_some()
@@ -750,7 +797,7 @@ fn with_unwind_parts(
         }
     }
     super::unwind_parts::apply(&mut output.decompilation, parts, routines);
-    output
+    finish_parameters(output)
 }
 
 /// As `run`, releasing the graph before SSA construction.
@@ -779,19 +826,25 @@ pub fn run_owned_with(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
         };
+        // Bit 98 decodes the Itanium names the table leaves mangled.
+        let spelled = super::itanium_names::ItaniumNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &spelled {
+            Some(spelled) => spelled,
+            None => callees,
+        };
         let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
         let recovery = recovery_document(&graph, profile, expected);
         let cleanup = cleanup_document(&graph, profile);
         let continuations = exception_continuations(&graph, profile);
-        let parts = super::unwind_parts::report(&graph, profile, callees);
+        let parts = unwind_report(&graph, profile, callees, &mut side);
         drop(graph);
         with_unwind_parts(
             with_detached_documents(
@@ -956,19 +1009,25 @@ pub(crate) fn run_owned_selected_with_signature(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
         };
+        // Bit 98 decodes the Itanium names the table leaves mangled.
+        let spelled = super::itanium_names::ItaniumNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &spelled {
+            Some(spelled) => spelled,
+            None => callees,
+        };
         let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
         let recovery = recovery_document(&graph, profile, expected);
         let cleanup = cleanup_document(&graph, profile);
         let continuations = exception_continuations(&graph, profile);
-        let parts = super::unwind_parts::report(&graph, profile, callees);
+        let parts = unwind_report(&graph, profile, callees, &mut side);
         // A read sees the fork's own source. Under the
         // current-signature-reads layer the read analyzes the function as
         // the run did, so its graph names the same PLT stubs of the image's
@@ -979,7 +1038,7 @@ pub(crate) fn run_owned_selected_with_signature(
         let fork = fork.as_deref_mut().filter(|fork| {
             profile.has_callee_types()
                 && !profile.is_legacy()
-                && fork.profile.id == profile::without_callee_types(profile).id
+                && fork.profile.id == profile::callee_reader(profile).id
                 && facts
                     .select_with_callees(fork.profile, &graph, fork.callees)
                     .id
@@ -1001,11 +1060,32 @@ pub(crate) fn run_owned_selected_with_signature(
         });
         let fork_exports = fork
             .as_ref()
-            .map(|fork| fork.callees)
             .filter(|_| exports.is_some())
-            .and_then(|inner| super::elf_plt_exports::ElfPltExports::for_graph(&graph, inner));
+            .and_then(|fork| {
+                super::elf_plt_exports::ElfPltExports::for_profile(
+                    &graph,
+                    fork.callees,
+                    fork.profile,
+                )
+            });
         drop(graph);
-        let output = match (fork, fork_exports.as_ref()) {
+        // The fork's text takes its names as the run's does: the graph's
+        // PLT export names, and under bit 98 the decoded Itanium names.
+        let fork_named: Option<&dyn CalleeSource> = match (&fork, fork_exports.as_ref()) {
+            (Some(_), Some(named)) => Some(named),
+            _ => None,
+        };
+        let fork_spelled = fork.as_ref().and_then(|fork| {
+            super::itanium_names::ItaniumNames::for_profile(
+                fork.profile,
+                fork_named.unwrap_or(fork.callees),
+            )
+        });
+        let fork_named: Option<&dyn CalleeSource> = match &fork_spelled {
+            Some(spelled) => Some(spelled),
+            None => fork_named,
+        };
+        let output = match (fork, fork_named) {
             (Some(fork), Some(named)) => {
                 let mut named_fork = fork.with_callees(named);
                 let output = run_lifted_forked(ir, side, profile, callees, Some(&mut named_fork));
@@ -1070,9 +1150,15 @@ pub(crate) fn read_signature(
         }
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25), as in `run_owned_with`.
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
+            None => callees,
+        };
+        // Bit 98 decodes the Itanium names the table leaves mangled.
+        let spelled = super::itanium_names::ItaniumNames::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &spelled {
+            Some(spelled) => spelled,
             None => callees,
         };
         let mut fork = SignatureFork {
@@ -1519,6 +1605,9 @@ thread_local! {
 #[path = "pipeline_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod frame_declaration_tests;
+
 /// The starts of other functions Go's function table lists among those a
 /// tail call may enter: the starts left out of `ir` and the destinations of
 /// the graph's tail jumps.
@@ -1567,6 +1656,7 @@ fn call_shapes(
     tail_pointers: bool,
     repeated_tail_jumps: bool,
     mixed_tail_jumps: bool,
+    apcs_frames: bool,
     schema: u32,
 ) {
     // The variables the builder named: `calls::prepare` names more.
@@ -1597,6 +1687,7 @@ fn call_shapes(
         schema,
         repeated_tail_jumps,
         mixed_tail_jumps,
+        apcs_frames,
     );
     super::structure_tail::restore_constant_jumps(function, constant);
     super::structure_tail::indirect_tail_calls_after(
@@ -1690,6 +1781,8 @@ fn native_forked(
     // its lift under the layer (`callee_reads::thumb_coprocessor_reads`).
     let _thumb_coprocessor_reads =
         super::callee_reads::thumb_coprocessor_reads(profile.has_thumb_coprocessors());
+    let _pe_zeroed_arguments =
+        super::callee_reads::pe_zeroed_arguments(profile.has_pe_zeroed_arguments());
     // The valid-C layer: the x87 register-clearing runs change no tracked
     // state (`x87`). Before everything else, so the stored IR is the one
     // the HIR was built from.
@@ -1881,6 +1974,7 @@ fn native_forked(
             profile.has_tail_pointers(),
             profile.has_repeated_tail_jumps(),
             profile.has_mixed_tail_jumps(),
+            profile.has_arm32_apcs_frames(),
             ir.schema_version,
         );
         // A start left out whose jump is not in tail position is no tail
@@ -1993,6 +2087,7 @@ fn native_forked(
                     profile.has_tail_pointers(),
                     profile.has_repeated_tail_jumps(),
                     profile.has_mixed_tail_jumps(),
+                    profile.has_arm32_apcs_frames(),
                     again.schema_version,
                 );
                 discarded_work = earlier;
@@ -2258,6 +2353,13 @@ fn native_forked(
                 decompilation.unknown(None, MIXED_PARAMETERS);
                 if function.status == Status::Complete {
                     function.status = Status::Partial;
+                    // The emitter built provenance before this diagnostic.
+                    // Earlier profiles replay the status it recorded then.
+                    if profile.has_ssa_provenance()
+                        && let Some(document) = &mut provenance
+                    {
+                        document.status = SsaStatus::Partial;
+                    }
                 }
             }
             let ssa = PrunedSsa {
@@ -2516,14 +2618,20 @@ fn typed_text(
                 profile.has_readable_structure(),
             )
         } else {
-            super::literals::resolve_with(function, callees, profile.has_readable_structure())
+            super::literals::resolve_layered(
+                function,
+                callees,
+                profile.has_readable_structure(),
+                None,
+                Some(profile),
+            )
         };
     }
     // The callee-types layer reads each callee of the image
     // under the profile without it (`PassSet::CALLEE_TYPES`).
     let callee_types = profile
         .has_callee_types()
-        .then(|| profile::without_callee_types(profile));
+        .then(|| profile::callee_reader(profile));
     // The readable-declarations layer: a `void` callee's
     // leftover register that only reaches returns is no result.
     let forgotten = match side {
@@ -2560,6 +2668,15 @@ fn typed_text(
     if let Some(plan) = pair_plan {
         super::pair_results::unsettle(function, plan);
     }
+    // The explicit-returns layer: a function some of whose returns show
+    // the integer return register states it at every return. One whose
+    // result the layers above dropped shows none. The layer is one of the
+    // printed text alone: a read of the signature (`Purpose::Signature`)
+    // answers as it did, so the callee answers do not depend on it. The
+    // summary is read before the layer is set: a register the function
+    // reads nowhere but hands back at such a return is no parameter of
+    // it, and the callers that read the signature pass none.
+    super::explicit_returns::settle(function, false, false, callees);
     let convention = calls::function_convention(ir, side);
     let mut summary = summary::summarize(
         function,
@@ -2577,6 +2694,16 @@ fn typed_text(
             profile.has_call_boundaries(),
         );
     }
+    let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
+    super::explicit_returns::settle(
+        function,
+        explicit,
+        explicit
+            && convention.is_some_and(|convention| {
+                super::explicit_returns::result_is_argument(function, convention)
+            }),
+        callees,
+    );
     if unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
@@ -2584,6 +2711,13 @@ fn typed_text(
     summary.name = callees
         .name(function.entry)
         .map(|name| super::callees::c_identifier(&name));
+    let mut stack_words = profile.has_elf_i386_stack_words()
+        && side.is_some_and(|side| {
+            side.format == "elf" && side.architecture == "i386" && !side.graph_partial
+        })
+        && ir.boundary_confidence == BoundaryConfidence::Verified
+        && callees.elf_i386_stack_entry(function.entry)
+        && super::elf_i386_words::infer(ir, function, &table, &mut summary);
     // The floats-and-saves layer: what the unwind codes of a Microsoft x64
     // function that saves one of XMM6-XMM15 say it saves (`float_calls`).
     if profile.has_floats_and_saves()
@@ -2664,9 +2798,13 @@ fn typed_text(
             profile.has_slot_types(),
             profile.has_byte_access(),
             profile.has_named_objects(),
+            profile.has_caller_structs() && profile.has_call_pointers(),
+            profile.has_pointer_evidence(),
+            profile.has_forwarded_pointers(),
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());
+        typing.share_struct_pointees(profile.has_wrapper_struct_pointers());
         typing
     });
     if purpose == Purpose::Signature
@@ -2716,23 +2854,67 @@ fn typed_text(
     // the same facts. A signature answered without printing never asks.
     if profile.has_call_pointers()
         && profile.has_inferred_types()
-        && let Some(abi @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)) = convention
+        && (!profile.has_arm_call_arguments() || super::return_uses::call_pointers::arm::fits(ir))
+        && let Some(abi) = convention
+        && calls::call_evidence_bits(abi).is_some()
         && let Some(typing) = &mut types
         && summary.params.iter().any(|param| {
             matches!(param.place, summary::ParamPlace::Register(_))
-                && param.confidence != Confidence::Low
+                && calls::call_evidence_types(abi, param.confidence)
                 && calls::argument_registers(abi).contains(&param.name.as_str())
         })
     {
-        typing.call_pointers = callees.call_pointers(function.entry);
-        if profile.has_call_widths() && profile.has_use_types() {
-            typing.call_widths = callees.call_widths(function.entry);
+        // An ARM32 start also says which instruction set it is in.
+        let thumb = side.and_then(|side| side.arm_mode) == Some(ArmMode::Thumb);
+        let start = function.entry | u64::from(thumb);
+        typing.call_pointers = callees.call_pointers(start);
+        if profile.has_string_slots() && abi == CallConvention::SysvAmd64 {
+            let slots = callees.string_slots(function.entry);
+            // A normal ABI call is a partial lift. Require the graph to
+            // be closed and each other instruction to be exact.
+            let translated = if !mixed_parameters
+                && side.is_some_and(|side| side.format == "elf" && side.architecture == "x86_64")
+            {
+                super::library_types::translated::parameters(function, &table, callees)
+            } else {
+                0
+            };
+            if (slots | translated) != 0 && only_assumed_calls_are_inexact(ir, side) {
+                // A weaker message hint never replaces existing pointer evidence.
+                typing.translated_strings = translated & !(slots | typing.call_pointers as u8);
+                typing.string_slots = slots;
+            }
         }
+        if profile.has_call_widths() && profile.has_use_types() {
+            typing.call_widths = callees.call_widths(start);
+            if profile.has_arm32_caller_widths() && thumb {
+                typing.caller_widths = callees.caller_widths(start);
+            }
+        }
+    }
+    // A verified ELF forwarding pair can name the width of an argument
+    // that reaches a PLT stub unmodified. Keep the complete register in
+    // the call and the HIR, even when its declaration is narrower.
+    if super::elf_plt_exports::prints_parameters(profile, ir, summary.convention)
+        && let Some(typing) = &mut types
+    {
+        typing.plt_parameters(function, &table, &summary, callees);
     }
     table.aarch64 = side.is_some_and(|side| crate::aarch64::is_aarch64(&side.architecture));
     table.arm32 = side.is_some_and(|side| side.architecture == "arm");
+    // A signature reads no local declarations. Both its fork and its
+    // standalone read can keep them compact without asking about unwind.
+    table.compact_frame_declarations =
+        purpose == Purpose::Signature || side.is_some_and(|side| side.in_unwind_report);
+    // The VFP flag is already recorded. A positive image-layout check
+    // is separate evidence, asked only for possible local stores.
+    table.arm32_output_layout = table.arm32
+        && super::callees::arm32_output_profile(profile)
+        && side.is_some_and(|side| side.format == "elf" && side.arm32_vfp_arguments)
+        && emit_text::arm32_output::candidate(ir, function, &summary)
+        && callees.arm32_output_layout();
     // The second printing, when there is one, starts from the same budget.
-    let mut printed = emit_text::emit_typed(
+    let mut printed = emit_text::emit_pending(
         ir,
         function,
         &table,
@@ -2742,10 +2924,30 @@ fn typed_text(
         budget.clone(),
         types.as_ref(),
     );
+    // A word is only a parameter when the finished body reads it by
+    // name. Keep the original summary and print on any incomplete proof.
+    if stack_words
+        && !printed.as_ref().is_ok_and(|(result, _)| {
+            super::elf_i386_words::printed(&result.decompilation, &summary)
+        })
+    {
+        stack_words = false;
+        summary.params.clear();
+        printed = emit_text::emit_pending(
+            ir,
+            function,
+            &table,
+            &summary,
+            profile,
+            jump_tables,
+            budget.clone(),
+            types.as_ref(),
+        );
+    }
     // Bit 123 never types a parameter the text then converts back to an
     // integer: that use costs the cast the local pointer rule also counts,
     // and changes the C. Print again without it.
-    if let (Ok(first), Some(typing), Some(abi)) = (&printed, &mut types, convention)
+    if let (Ok((first, _)), Some(typing), Some(abi)) = (&printed, &mut types, convention)
         && first.call_pointers != 0
     {
         let lines = &first.decompilation.lines;
@@ -2753,10 +2955,18 @@ fn typed_text(
             lines.iter().map(|line| line.text.as_str()),
             calls::argument_registers(abi),
             first.call_pointers,
-        ) | (typing.call_pointers & !first.call_pointers);
-        if kept != typing.call_pointers {
-            typing.call_pointers = kept;
-            printed = emit_text::emit_typed(
+        );
+        // Unknown operands and output limits can first surface in the
+        // emitted text. Drop only translation evidence on a partial print.
+        let mut vetoed = first.call_pointers & !kept;
+        if first.decompilation.status != DecompilationStatus::Complete {
+            vetoed |= first.call_pointers & u16::from(typing.translated_strings);
+        }
+        if vetoed != 0 {
+            typing.call_pointers &= !vetoed;
+            typing.string_slots &= !(vetoed as u8);
+            typing.translated_strings &= !(vetoed as u8);
+            printed = emit_text::emit_pending(
                 ir,
                 function,
                 &table,
@@ -2769,7 +2979,10 @@ fn typed_text(
         }
     }
     let decompilation = match printed {
-        Ok(result) => {
+        Ok((result, inputs)) => {
+            if let Some(types) = &mut types {
+                types.scalar_inputs = inputs;
+            }
             let mut decompilation = result.decompilation;
             if profile.renders_objc_messages() {
                 super::objc_messages::annotate(function, &table, callees, &mut decompilation);
@@ -2793,7 +3006,10 @@ fn typed_text(
                 DecompilationStatus::Unsupported => Status::Unsupported,
                 DecompilationStatus::Failed => Status::Failed,
             };
-            let assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            let mut assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            if stack_words {
+                assumed.min = Confidence::Low;
+            }
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(

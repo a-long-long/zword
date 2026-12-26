@@ -33,11 +33,28 @@
 //! relocation of an unsupported type, against a symbol that has no address,
 //! or whose value does not fit its field is not applied: its site keeps the
 //! object's bytes and the report counts it, which makes the image partial.
+//!
+//! Little-endian ELF32 ARM objects (32-bit ARM Linux kernel modules among
+//! them) are laid out by the same rules as an ELF32 image, with the `SHT_REL`
+//! relocations, Thumb bits and mapping symbols of the ARM ELF ABI: see
+//! [`arm`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+#[path = "elf_rel_arm.rs"]
+mod arm;
+
+pub use arm::{
+    MAX_UNAPPLIED_SITES as ARM_MAX_UNAPPLIED_SITES, RELOCATION_TYPES as ARM_RELOCATION_TYPES,
+    RESERVED_SECTIONS as ARM_RESERVED_SECTIONS, Treatment as ArmRelocationTreatment,
+    UNAPPLIED_SECTION as ARM_UNAPPLIED_SECTION,
+};
+pub(crate) use arm::{
+    is_mapping_name as is_arm_mapping_name, relocation_name as arm_relocation_name,
+};
 
 /// Version of the layout rules. A change of addresses or written bytes needs
 /// a new version, because derived images are cached by it.
@@ -45,6 +62,28 @@ use serde::{Deserialize, Serialize};
 /// v2: the synthesized stubs, import slots, marker page and data cells come
 /// right after the code instead of after zero-fill; a branch that still
 /// cannot be pointed at the marker is replaced by a trap instruction.
+///
+/// Still 2 after 0.2.3, although two things are written that 0.2.3 did not
+/// write. A relocation section whose `sh_link` is not the object's symbol
+/// table was skipped with a warning; its branch sites are now pointed at
+/// the marker or trapped, which changes the bytes laid out for an object
+/// that has such a section (no assembler writes one). And ELF32 ARM
+/// objects are laid out, which 0.2.3 refused, so no store holds a layout
+/// of one. A v2 image that 0.2.3 stored is not misread for it: an image is
+/// read by what it holds (its sections and symbols, and the report in its
+/// trailer, with the warnings 0.2.3 wrote for the sections it skipped),
+/// and no reader does anything that depends on which of the two
+/// treatments made it. The one structure a reader takes from a layout on
+/// trust, the ARM list of unapplied sites, is only in images no released
+/// version wrote. A new version would lay out again every stored object
+/// of every architecture and format, and give each a new derived image
+/// (the id is of its bytes, which hold the version), to change nothing for
+/// the objects compilers write: their layouts are the bytes of 0.2.3
+/// (tests/relocatable_objects.rs pins them). What staying at 2 costs: a
+/// store keeps the layout 0.2.3 made of an object with such a section,
+/// where a call at one of those sites keeps its stored displacement as
+/// that layout's warnings say, until the object is imported into a new
+/// store.
 pub const LAYOUT_VERSION: u32 = 2;
 /// Largest object laid out. Bigger inputs are an explicit unsupported state.
 pub const MAX_OBJECT_BYTES: u64 = 256 << 20;
@@ -201,9 +240,13 @@ pub struct ObjectLayout {
     pub report: LayoutReport,
 }
 
-/// The architecture of a little-endian ELF64 relocatable object this module
-/// lays out, from its header bytes (at least 20). `None` for anything else.
+/// The architecture of a relocatable object this module lays out
+/// (little-endian ELF64 x86-64 and AArch64, little-endian ELF32 ARM), from
+/// its header bytes (at least 20). `None` for anything else.
 pub fn relocatable_architecture(header: &[u8]) -> Option<&'static str> {
+    if arm::is_arm_object(header) {
+        return Some("arm");
+    }
     if header.len() < 20 || &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
         return None;
     }
@@ -247,8 +290,9 @@ pub fn unsupported_reason(header: &[u8]) -> Option<String> {
     let order = if little { "little" } else { "big" };
     Some(format!(
         "relocatable ELF object (ET_REL) for {machine} ({class}, {order}-endian): zword lays out \
-         and relocates little-endian ELF64 x86-64 and AArch64 objects only, so this object's \
-         sections have no addresses and its code is not analyzed"
+         and relocates little-endian ELF64 x86-64 and AArch64 objects and little-endian ELF32 \
+         ARM objects only, so this object's sections have no addresses and its code is not \
+         analyzed"
     ))
 }
 
@@ -316,6 +360,26 @@ fn name_at(table: &[u8], offset: u32) -> String {
     String::from_utf8_lossy(&rest[..end]).into_owned()
 }
 
+/// Name every section from the section-name string table. Each header may
+/// name the same 4 KiB string, so the names are counted against
+/// [`name_budget`] as they are copied, like symbol names. Returns their
+/// total length.
+fn name_sections(sections: &mut [Section], names: &[u8], object_bytes: usize) -> Result<u64> {
+    let budget = name_budget(object_bytes);
+    let mut total = 0u64;
+    for section in sections {
+        let offset: u32 = section.name.parse().unwrap_or(u32::MAX);
+        section.name = name_at(names, offset);
+        total += section.name.len() as u64;
+        ensure!(
+            total <= budget,
+            "section names add up to more than {budget} bytes (twice the object plus 16 MiB): \
+             headers share long names, so the object is not laid out"
+        );
+    }
+    Ok(total)
+}
+
 fn align_up(value: u64, align: u64) -> Result<u64> {
     let align = align.clamp(1, MAX_ALIGN);
     let align = if align.is_power_of_two() {
@@ -353,8 +417,46 @@ impl Unapplied<'_> {
     }
 }
 
-/// Lay out a little-endian ELF64 x86-64 or AArch64 relocatable object.
+/// The rows of relocation sections whose `sh_link` is not the object's
+/// symbol table ("foreign" tables), counted apart from the object's own
+/// relocations: 0.2.3 skipped such a section without reading it, so its rows
+/// never counted toward [`MAX_RELOCATIONS`] or the bytes the tables may
+/// take, and an object must not be refused now for rows that were not a
+/// reason then. Each visited row is examined (its site is marked), so the
+/// visited ones have the same two limits of their own; a table past them is
+/// counted as unapplied without being read, as every such table was.
+#[derive(Default)]
+pub(crate) struct ForeignRows {
+    pub(crate) rows: usize,
+    bytes: usize,
+    pub(crate) unvisited_tables: u64,
+    pub(crate) unvisited_rows: u64,
+}
+
+impl ForeignRows {
+    /// Whether the `rows` of one more foreign table, `width` bytes each,
+    /// are visited.
+    pub(crate) fn admit(&mut self, rows: usize, width: usize, object_bytes: usize) -> bool {
+        let total = self.rows.saturating_add(rows);
+        let bytes = self.bytes.saturating_add(rows.saturating_mul(width));
+        if total > MAX_RELOCATIONS || bytes > object_bytes {
+            self.unvisited_tables += 1;
+            self.unvisited_rows += rows as u64;
+            false
+        } else {
+            self.rows = total;
+            self.bytes = bytes;
+            true
+        }
+    }
+}
+
+/// Lay out a little-endian ELF64 x86-64 or AArch64 relocatable object, or
+/// a little-endian ELF32 ARM one ([`arm`]).
 pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
+    if arm::is_arm_object(bytes) {
+        return arm::layout(bytes, source_sha256);
+    }
     ensure!(
         bytes.len() as u64 <= MAX_OBJECT_BYTES,
         "object exceeds the {} MiB layout limit",
@@ -418,10 +520,7 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
         .map(|table| section_bytes(bytes, table))
         .transpose()?
         .unwrap_or_default();
-    for section in &mut sections {
-        let offset: u32 = section.name.parse().unwrap_or(u32::MAX);
-        section.name = name_at(names, offset);
-    }
+    name_sections(&mut sections, names, bytes.len())?;
 
     let mut report = LayoutReport {
         format: "elf_relocatable".to_owned(),
@@ -533,10 +632,19 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
         rows: usize,
         offset: usize,
         rela: bool,
+        /// Its `sh_link` is not the object's symbol table: the symbols its
+        /// rows name are unknown, so none is applied, and every row is an
+        /// unapplied relocation of its site like any other (a branch there
+        /// is pointed at the marker).
+        foreign: bool,
     }
     let mut tables = Vec::new();
     let mut total_rows = 0usize;
     let mut table_bytes = 0usize;
+    // (tables, rows, the first table's name and index, where the warning
+    // that counts them goes).
+    let mut foreign_tables: (u64, u64, Option<(String, usize, usize)>) = (0, 0, None);
+    let mut foreign_rows = ForeignRows::default();
     for (index, section) in sections.iter().enumerate() {
         if !matches!(section.kind, SHT_RELA | SHT_REL) {
             continue;
@@ -549,13 +657,30 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
             report.relocations_skipped += rows as u64;
             continue;
         }
-        if Some(section.link as usize) != symtab_index {
-            report.warnings.push(format!(
-                "relocation section {} (index {index}) names another symbol table; its {rows} \
-                 relocations were not applied",
-                section.name
-            ));
-            report.relocations_unapplied += rows as u64;
+        let foreign = Some(section.link as usize) != symtab_index;
+        if foreign {
+            foreign_tables.0 += 1;
+            foreign_tables.1 += rows as u64;
+            foreign_tables.2.get_or_insert_with(|| {
+                (
+                    section.name.chars().take(64).collect(),
+                    index,
+                    report.warnings.len(),
+                )
+            });
+            // Counted apart from the object's own relocations, and visited
+            // only within their own limits (see `ForeignRows`).
+            if foreign_rows.admit(rows, width as usize, bytes.len()) {
+                tables.push(Table {
+                    target,
+                    rows,
+                    offset: usize::try_from(section.offset)?,
+                    rela,
+                    foreign,
+                });
+            } else {
+                report.relocations_unapplied += rows as u64;
+            }
             continue;
         }
         total_rows = total_rows.saturating_add(rows);
@@ -578,7 +703,25 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
             rows,
             offset: usize::try_from(section.offset)?,
             rela,
+            foreign,
         });
+    }
+    // One warning for all of them, where the first was met: a warning per
+    // section would push the summaries out of the warnings a reader keeps.
+    if let (count, rows, Some((name, index, at))) = &foreign_tables {
+        let mut text = format!(
+            "{count} relocation sections name a symbol table other than the object's \
+             (first: {name}, index {index}); their {rows} relocations were not applied"
+        );
+        if foreign_rows.unvisited_rows != 0 {
+            text.push_str(&format!(
+                "; {} of those rows, in {} of the sections, are past what is read of them (as \
+                 many rows as the object has bytes for, {MAX_RELOCATIONS} at most): their \
+                 sites were not visited, so a branch there keeps its stored displacement",
+                foreign_rows.unvisited_rows, foreign_rows.unvisited_tables
+            ));
+        }
+        report.warnings.insert(*at, text);
     }
     let row_of = |table: &Table, row: usize| -> Result<(u64, u32, u32, i64)> {
         let width = if table.rela { 24 } else { 16 };
@@ -611,7 +754,7 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
     // otherwise. Its largest positive addend sizes its data cell.
     let mut extern_code: Vec<bool> = Vec::new();
     let mut extern_reach: Vec<u64> = Vec::new();
-    for table in &tables {
+    for table in tables.iter().filter(|table| !table.foreign) {
         let target = &sections[table.target];
         let code_section = target.flags & SHF_EXECINSTR != 0 && target.kind != SHT_NOBITS;
         for row in 0..table.rows {
@@ -893,6 +1036,7 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
     // branch to a real address (`call` to the next instruction), so they are
     // pointed at a synthesized marker instead (below).
     let mut unresolved: Vec<(usize, u64, BranchField)> = Vec::new();
+    let mut unresolved_sites: HashSet<usize> = HashSet::new();
     {
         let mut unapplied = Unapplied {
             report: &mut report,
@@ -911,25 +1055,30 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
                 if none {
                     continue;
                 }
-                let site = || format!("{}+0x{offset:x}", sections[table.target].name);
-                let failure: Option<String> = 'apply: {
+                // Why the row was not applied. The text is made only for the
+                // examples the report keeps: a table may hold millions of
+                // failing rows, each naming a 4 KiB symbol.
+                enum Failure {
+                    ForeignTable,
+                    ZeroFill,
+                    RelTable,
+                    NoSymbol,
+                    Unsupported,
+                    Outside,
+                    Apply(String),
+                }
+                let failure: Option<Failure> = 'apply: {
+                    if table.foreign {
+                        break 'apply Some(Failure::ForeignTable);
+                    }
                     if nobits {
-                        break 'apply Some(format!("type {kind} at {}: zero-fill section", site()));
+                        break 'apply Some(Failure::ZeroFill);
                     }
                     if !table.rela {
-                        break 'apply Some(format!(
-                            "type {kind} at {}: REL (implicit addend) table",
-                            site()
-                        ));
+                        break 'apply Some(Failure::RelTable);
                     }
                     let Some(value) = symbol_address(symbol as usize) else {
-                        break 'apply Some(format!(
-                            "type {kind} at {}: symbol {} has no laid-out address",
-                            site(),
-                            symbols
-                                .get(symbol as usize)
-                                .map_or("?", |symbol| symbol.name.as_str())
-                        ));
+                        break 'apply Some(Failure::NoSymbol);
                     };
                     let place = base.wrapping_add(offset);
                     let size_value = symbols.get(symbol as usize).map_or(0, |symbol| symbol.size);
@@ -948,13 +1097,10 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
                         aarch64_width(kind)
                     };
                     let Some(width) = width else {
-                        break 'apply Some(format!("type {kind} at {}: unsupported type", site()));
+                        break 'apply Some(Failure::Unsupported);
                     };
                     if offset.checked_add(width).is_none_or(|end| end > size) {
-                        break 'apply Some(format!(
-                            "type {kind} at {}: outside its section",
-                            site()
-                        ));
+                        break 'apply Some(Failure::Outside);
                     }
                     let at = usize::try_from(file_offset + offset)?;
                     let field = &mut out[at..at + width as usize];
@@ -968,14 +1114,38 @@ pub fn layout(bytes: &[u8], source_sha256: &str) -> Result<ObjectLayout> {
                             applied += 1;
                             None
                         }
-                        Err(why) => Some(format!("type {kind} at {}: {why}", site())),
+                        Err(why) => Some(Failure::Apply(why)),
                     }
                 };
-                let Some(text) = failure else { continue };
-                unapplied.record(|| text);
+                let Some(failure) = failure else { continue };
+                unapplied.record(|| {
+                    let site = format!("{}+0x{offset:x}", sections[table.target].name);
+                    match failure {
+                        Failure::ForeignTable => format!(
+                            "type {kind} at {site}: its relocation section names another \
+                             symbol table"
+                        ),
+                        Failure::ZeroFill => format!("type {kind} at {site}: zero-fill section"),
+                        Failure::RelTable => {
+                            format!("type {kind} at {site}: REL (implicit addend) table")
+                        }
+                        Failure::NoSymbol => format!(
+                            "type {kind} at {site}: symbol {} has no laid-out address",
+                            symbols
+                                .get(symbol as usize)
+                                .map_or("?", |symbol| symbol.name.as_str())
+                        ),
+                        Failure::Unsupported => format!("type {kind} at {site}: unsupported type"),
+                        Failure::Outside => format!("type {kind} at {site}: outside its section"),
+                        Failure::Apply(why) => format!("type {kind} at {site}: {why}"),
+                    }
+                });
                 if code && !nobits {
                     let section = &out[file_offset as usize..(file_offset + size) as usize];
-                    if let Some(field) = branch_field(section, offset, x86) {
+                    // One entry per site, however many rows name it.
+                    if let Some(field) = branch_field(section, offset, x86)
+                        && unresolved_sites.insert(file_offset as usize + offset as usize)
+                    {
                         unresolved.push((
                             file_offset as usize + offset as usize,
                             base.wrapping_add(offset),
@@ -1471,21 +1641,34 @@ pub(crate) fn trapped_warning(count: u64) -> String {
 /// counts the rest, with a warning; the object's own section and symbol
 /// tables still hold every one.
 pub(crate) fn bounded_report_json(report: &LayoutReport) -> Result<Vec<u8>> {
+    bounded_report_json_with(report, &mut |warnings, note| warnings.push(note))
+}
+
+/// Cut a warning of a stored report to 8 KiB.
+fn cut_warning(warning: &mut String) {
+    if warning.len() > 8192 {
+        let mut end = 8192;
+        while !warning.is_char_boundary(end) {
+            end -= 1;
+        }
+        warning.truncate(end);
+    }
+}
+
+/// [`bounded_report_json`], with `add` putting the note that counts the
+/// rows left out among the warnings: a layout whose warnings are held to
+/// the number a reader keeps folds it in there instead of appending it.
+pub(crate) fn bounded_report_json_with(
+    report: &LayoutReport,
+    add: &mut dyn FnMut(&mut Vec<String>, String),
+) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(report)?;
     if json.len() as u64 <= MAX_REPORT_BYTES {
         return Ok(json);
     }
     let mut kept = report.clone();
     kept.unapplied_examples.truncate(MAX_EXAMPLES);
-    for warning in &mut kept.warnings {
-        if warning.len() > 8192 {
-            let mut end = 8192;
-            while !warning.is_char_boundary(end) {
-                end -= 1;
-            }
-            warning.truncate(end);
-        }
-    }
+    kept.warnings.iter_mut().for_each(cut_warning);
     kept.warnings.truncate(32);
     let (sections, externs) = (report.sections.len(), report.externs.len());
     let mut keep = sections.max(externs);
@@ -1495,13 +1678,17 @@ pub(crate) fn bounded_report_json(report: &LayoutReport) -> Result<Vec<u8>> {
         kept.sections_omitted = (sections - kept.sections.len()) as u64;
         kept.externs_omitted = (externs - kept.externs.len()) as u64;
         let mut trimmed = kept.clone();
-        trimmed.warnings.push(format!(
-            "the layout report lists the first {} of {sections} laid-out sections and the first \
-             {} of {externs} externs, to stay within {MAX_REPORT_BYTES} bytes; the object's own \
-             section and symbol tables list them all",
-            kept.sections.len(),
-            kept.externs.len()
-        ));
+        add(
+            &mut trimmed.warnings,
+            format!(
+                "the layout report lists the first {} of {sections} laid-out sections and the \
+                 first {} of {externs} externs, to stay within {MAX_REPORT_BYTES} bytes; the \
+                 object's own section and symbol tables list them all",
+                kept.sections.len(),
+                kept.externs.len()
+            ),
+        );
+        trimmed.warnings.iter_mut().for_each(cut_warning);
         let json = serde_json::to_vec(&trimmed)?;
         if json.len() as u64 <= MAX_REPORT_BYTES {
             return Ok(json);

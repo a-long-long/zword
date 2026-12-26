@@ -541,6 +541,26 @@ ZW_FAMILIES = [
     (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_repeat({m.group(1)}, {m.group(2)}, (a))"),
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
+# AArch64 effects without an architecture prefix (src/aarch64_system_ir.rs).
+# Match the emitted register names and barrier options so unrelated symbols
+# beginning with __mrs_, __msr_, __dmb_, etc. still name callees.
+ZW_A64_REGISTER = (
+    r"(?:s[23]_[0-7]_c(?:[0-9]|1[0-5])_c(?:[0-9]|1[0-5])_[0-7]"
+    r"|spsel|currentel|pan|uao|allint|daif|ssbs|tco|tindex"
+    r"|(?:sp|ctr|dczid|pmcr|pmccntr|pmuserenr|tpidr|tpidrro|tpidr2|cntfrq|cnt[pv]ct(?:ss)?"
+    r"|cnt[pv]_(?:tval|ctl|cval))_el0"
+    r"|(?:midr|mpidr|revidr|id_aa64(?:pfr[01]|zfr0|smfr0|dfr[01]|afr[01]|isar[012]|mmfr[012])"
+    r"|sctlr|actlr|cpacr|rgsr|gcr|ttbr[01]|tcr|ap(?:ia|ib|da|db|ga)key(?:lo|hi)|spsr|elr|sp"
+    r"|icc_(?:pmr|iar1|eoir1|ctlr|sre|igrpen1|sgi1r)|afsr[01]|esr|tfsr|tfsre0|far|par|mair|amair"
+    r"|vbar|isr|contextidr|tpidr|cntkctl|ccsidr|clidr|gmid|aidr|csselr|mdscr|oslar|oslsr|osdlr)_el1"
+    r"|(?:hcr|spsr|elr|esr|far|vbar|tpidr|cntvoff|cnthctl)_el2)")
+ZW_A64_X = r"x(?:[12]?[0-9]|30)"
+ZW_A64_NO_INPUT = re.compile(
+    rf"__(?:mrs_{ZW_A64_REGISTER}(?:__{ZW_A64_X})?"
+    r"|msr_(?:(?:uao|pan|ssbs|tco|daifset|daifclr)_(?:[0-9]|1[0-5])|allint_[01])"
+    r"|clrex|ssbb|pssbb|isb|sb|dsb_(?:osh|nsh|ish|sy)nxs|dmb_option[04]"
+    r"|d[ms]b_(?:[oni]sh(?:ld|st)?|ld|st|sy|option8|option12))")
+ZW_A64_MSR = re.compile(rf"__msr_(?!spsel|sp_el0){ZW_A64_REGISTER}")
 ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__trap", "__no_fallthrough",
             "__function_end",
             "__switch", "__unrecovered_call", "__int2c", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
@@ -568,6 +588,28 @@ ZW_SELF_NAME = "zw_self_function"
 # which are no registers and did not compile).
 ZW_VALUE_OPS = re.compile(r"__(byte_swap|count_leading_zeros|multiply_high|repeat_lane|packed_shift_left|"
                           r"arm32_add8_ge|arm32_select8|packed_binary|load_lanes|store_memory_lanes)\w*$")
+
+
+def zword_a64_system_inputs(name, args):
+    """The inputs of an AArch64 register or barrier effect, or None for a call."""
+    if not args and ZW_A64_NO_INPUT.fullmatch(name):
+        return args
+    if not ZW_A64_MSR.fullmatch(name):
+        return None
+    if name == "__msr_tindex":
+        # TCHANGE gives a 7-bit immediate (including zero for XZR) or
+        # the low 7 bits of an X register.
+        if len(args) != 1:
+            return None
+        value = args[0].strip()
+        if re.fullmatch(r"[0-9]|0x(?:[a-f]|[1-7][0-9a-f])", value):
+            return ["src=" + value]
+        if not value.endswith(" & 0x7f"):
+            return None
+    # MSR from XZR has no register operand.
+    if not args or (len(args) == 1 and re.match(rf"\s*{ZW_A64_X}\s*=(?!=)", args[0])):
+        return args
+    return None
 
 
 def zword_is_effect(name):
@@ -908,6 +950,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         text = VECTOR_ARGUMENT.sub(lambda m: f"{m.group(1)} {VECTOR} ", text)
     text = text.replace("/*?*/", f" {UNCERTAIN} ")
     rtype, function, plist = ZW_HEADER.match(head).groups()
+    printed_function = function
     rtype = rtype.strip()
     if not re.fullmatch(r"sub_[0-9a-f]+", function):
         # A named definition. Only the definition is renamed: a call the
@@ -985,6 +1028,13 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     def call(name, args):
         if name in C_KEYWORDS or name in TYPE_WORDS:
             return None  # `return (*p)(...)`, `sizeof (x)`: not a call
+        # An image symbol can have the same spelling as a barrier, e.g. __isb().
+        if abi == L.ABI_A64 and name.startswith("__") and name != printed_function and name not in spelled:
+            inputs = zword_a64_system_inputs(name, args)
+            if inputs is not None:
+                target = resolve(name)
+                if isinstance(target, str) and target.startswith("unresolved:"):
+                    return effect(name, inputs)
         if zword_is_effect(name):
             return effect(name, args)
         if zword_is_intrinsic(name):

@@ -3,7 +3,12 @@
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result, ensure};
+use object::{
+    LittleEndian as LE, macho,
+    read::macho::{MachHeader, Section, Segment},
+};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::img4::{Img4CompressionSignature, Img4Payload, inspect_range};
 
@@ -28,6 +33,30 @@ pub struct DecodedPayload {
     pub compressed_length: u64,
     pub expanded_length: u64,
     pub adler32: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_payload: Option<SecondaryPayload>,
+}
+
+/// A separate image in the original octet string. Its digest identifies
+/// observed bytes only. The decoder neither authenticates nor expands them.
+#[derive(Debug, Clone, Serialize)]
+pub struct SecondaryPayload {
+    pub format: &'static str,
+    pub architecture: &'static str,
+    /// Absolute source offset, in the same coordinate system as compressed_offset.
+    pub source_offset: u64,
+    /// Offset in the child returned by materialize_img4_payload.
+    pub payload_offset: u64,
+    pub length: u64,
+    pub sha256: String,
+    #[serde(serialize_with = "hex_address")]
+    pub entry: u64,
+    pub included_in_output: bool,
+    pub covered_by_adler32: bool,
+}
+
+fn hex_address<S: serde::Serializer>(address: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("0x{address:x}"))
 }
 
 /// Expand the payload from an exact IMG4 or IM4P source range. The writer may
@@ -81,7 +110,8 @@ pub fn declared_expanded_length(
 
 /// Expand a compressed payload already held in memory, such as one that
 /// `img4_crypt` decrypted with a user-supplied key. The DER compression
-/// metadata of the enclosing IM4P is passed in. Same checks as `decode_range`.
+/// metadata of the enclosing IM4P is passed in. Without a wrapper type this
+/// entry point requires a single stream consuming the entire byte slice.
 pub fn decode_plaintext<W: Write>(
     bytes: &[u8],
     declared_compression_version: Option<u64>,
@@ -169,6 +199,7 @@ fn decode_lzfse<R: Read + Seek, W: Write>(
         compressed_length,
         expanded_length,
         adler32: None,
+        secondary_payload: None,
     }))
 }
 
@@ -218,11 +249,25 @@ fn decode_complzss<R: Read + Seek, W: Write>(
         compressed_length <= available,
         "IM4P complzss stream exceeds payload range"
     );
-    if compressed_length != available {
-        return Ok(DecodeOutcome::Unsupported {
-            reason: "im4p_complzss_payload_suffix",
-        });
-    }
+    let compressed_offset = payload
+        .offset
+        .checked_add(LZSS_HEADER_LENGTH)
+        .context("IM4P complzss offset overflows")?;
+    let secondary_payload = if compressed_length == available {
+        None
+    } else {
+        let offset = compressed_offset
+            .checked_add(compressed_length)
+            .context("IM4P complzss end overflows")?;
+        let Some(image) = secondary_image(source, payload, offset, available - compressed_length)?
+        else {
+            return Ok(DecodeOutcome::Unsupported {
+                reason: "im4p_complzss_payload_suffix",
+            });
+        };
+        source.seek(SeekFrom::Start(compressed_offset))?;
+        Some(image)
+    };
     if let Some(declared) = payload.declared_uncompressed_length {
         ensure!(
             declared == expanded_length,
@@ -234,27 +279,207 @@ fn decode_complzss<R: Read + Seek, W: Write>(
             reason: "im4p_expanded_length_exceeds_limit",
         });
     }
-    let compressed_offset = payload
-        .offset
-        .checked_add(LZSS_HEADER_LENGTH)
-        .context("IM4P complzss offset overflows")?;
     let mut input = BufReader::new(source.take(compressed_length));
-    let adler32 = decode_lzss(&mut input, expanded_length, expected_adler, output)?;
+    let Some(adler32) = decode_lzss(
+        &mut input,
+        expanded_length,
+        expected_adler,
+        secondary_payload.is_some(),
+        output,
+    )?
+    else {
+        return Ok(DecodeOutcome::Unsupported {
+            reason: "im4p_complzss_payload_suffix",
+        });
+    };
     Ok(DecodeOutcome::Decoded(DecodedPayload {
         codec: Img4CompressionSignature::Complzss,
         compressed_offset,
         compressed_length,
         expanded_length,
         adler32: Some(adler32),
+        secondary_payload,
     }))
 }
 
+const IMAGE_PAGE: u64 = 16 * 1024;
+
+fn secondary_image<R: Read + Seek>(
+    source: &mut R,
+    payload: &Img4Payload,
+    offset: u64,
+    length: u64,
+) -> Result<Option<SecondaryPayload>> {
+    // Only the plaintext kernel wrapper has evidence for this layout.
+    if payload.component_type != "krnl"
+        || !(2 * IMAGE_PAGE..=1024 * 1024).contains(&length)
+        || !length.is_multiple_of(IMAGE_PAGE)
+    {
+        return Ok(None);
+    }
+    source.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; length as usize];
+    source.read_exact(&mut bytes)?;
+    Ok(secondary_entry(&bytes).map(|entry| SecondaryPayload {
+        format: "mach_o",
+        architecture: "arm64",
+        source_offset: offset,
+        payload_offset: offset - payload.offset,
+        length,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        entry,
+        included_in_output: false,
+        covered_by_adler32: false,
+    }))
+}
+
+/// Only the primary's first output buffer is available here. Check the
+/// header and initial __TEXT mapping. The kernel reader parses its commands.
+fn arm64_executable(prefix: &[u8], size: u64) -> Option<&macho::MachHeader64<LE>> {
+    use object::ReadRef;
+
+    let header = macho::MachHeader64::parse(prefix, 0).ok()?;
+    let first = prefix.read_at::<macho::SegmentCommand64<LE>>(32).ok()?;
+    let table_size = u64::from(header.sizeofcmds(LE));
+    (header.is_little_endian()
+        && header.cputype(LE) == macho::CPU_TYPE_ARM64
+        && header.filetype(LE) == macho::MH_EXECUTE
+        && header.ncmds(LE) != 0
+        && table_size.is_multiple_of(8)
+        && first.cmd(LE) == macho::LC_SEGMENT_64
+        && first.name() == b"__TEXT"
+        && u64::from(first.cmdsize(LE)) == 72 + 80 * u64::from(first.nsects(LE))
+        && u64::from(first.cmdsize(LE)) + 8 * u64::from(header.ncmds(LE) - 1) <= table_size
+        && first.fileoff(LE) == 0
+        && 32 + table_size <= first.filesize(LE)
+        && first.filesize(LE) <= size)
+        .then_some(header)
+}
+
+/// Recognize the secondary executable layout observed on iOS 12.5.7.
+/// __TEXT is the sole file-backed segment. A zero page follows it, with
+/// both __IMAGEEND and __LINKEDIT pointing at the exact end of the payload.
+fn secondary_entry(bytes: &[u8]) -> Option<u64> {
+    let len = bytes.len() as u64;
+    let header = arm64_executable(bytes, len)?;
+    if header.cpusubtype(LE).0 != macho::CPU_SUBTYPE_ARM64_ALL.0 || header.ncmds(LE) != 8 {
+        return None;
+    }
+    let mut commands = header.load_commands(LE, bytes, 0).ok()?;
+    let text_size = len.checked_sub(IMAGE_PAGE)?;
+    let commands_end = 32 + u64::from(header.sizeofcmds(LE));
+    let mut used = commands_end;
+    let mut code = None;
+    let mut next_vm = None;
+    for (name, file_range) in [
+        (b"__TEXT".as_slice(), (0, text_size)),
+        (b"__DATA", (text_size, 0)),
+        (b"__IMAGEEND", (len, 0)),
+        (b"__LINKEDIT", (len, 0)),
+    ] {
+        let (seg, table) = commands.next().ok()??.segment_64().ok()??;
+        let sections = seg.sections(LE, table).ok()?;
+        let vm = seg.vmaddr(LE);
+        let size = seg.vmsize(LE);
+        let text = name == b"__TEXT";
+        if seg.name() != name
+            || seg.file_range(LE) != file_range
+            || next_vm.is_some_and(|expected| vm != expected)
+            || (name != b"__DATA" && size != file_range.1)
+            || seg.initprot(LE).contains(macho::VM_PROT_EXECUTE) != text
+            || std::mem::size_of_val(sections) != table.len()
+        {
+            return None;
+        }
+        let end = vm.checked_add(size)?;
+        next_vm = Some(end);
+        let mut previous = vm;
+        for section in sections {
+            let start = section.addr(LE);
+            let stop = start.checked_add(section.size(LE))?;
+            if section.segment_name() != name
+                || start < previous
+                || stop > end
+                || section.nreloc(LE) != 0
+            {
+                return None;
+            }
+            previous = stop;
+            let offset = u64::from(section.offset(LE));
+            if text {
+                if section.file_size(LE).is_none()
+                    || offset != start - vm
+                    || bytes
+                        .get(used as usize..offset as usize)?
+                        .iter()
+                        .any(|&b| b != 0)
+                {
+                    return None;
+                }
+                used = stop - vm;
+                if section.name() == b"__text"
+                    && (section.section_type(LE) != macho::S_REGULAR
+                        || code.replace(start..stop).is_some())
+                {
+                    return None;
+                }
+            } else if name == b"__DATA" {
+                if section.section_type(LE) != macho::S_ZEROFILL || offset != 0 {
+                    return None;
+                }
+            } else if offset != len || section.size(LE) != 0 {
+                return None;
+            }
+        }
+    }
+    if bytes.get(used as usize..)?.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let symbols = commands.next().ok()??;
+    let uuid = commands.next().ok()??;
+    let version = commands.next().ok()??;
+    let thread = commands.next().ok()??;
+    if symbols.cmd() != macho::LC_SYMTAB
+        || symbols.raw_data().get(8..)? != [0; 16]
+        || uuid.cmd() != macho::LC_UUID
+        || uuid.cmdsize() != 24
+        || version.cmd() != macho::LC_SOURCE_VERSION
+        || version.cmdsize() != 16
+        || thread.offset() + u64::from(thread.cmdsize()) != commands_end
+    {
+        return None;
+    }
+    // ARM_THREAD_STATE64, 68 words. PC follows 32 64-bit registers.
+    let (_, state) = thread.unix_thread().ok()??;
+    if state.len() != 8 + 68 * 4 || state[..8] != [6, 0, 0, 0, 68, 0, 0, 0] {
+        return None;
+    }
+    let pc = u64::from_le_bytes(state[264..272].try_into().ok()?);
+    let code = code?;
+    (pc.is_multiple_of(4) && code.start <= pc && pc.checked_add(4)? <= code.end).then_some(pc)
+}
+
+/// None means the primary's subtype does not support the secondary layout.
 fn decode_lzss<R: Read, W: Write>(
     input: &mut BufReader<std::io::Take<R>>,
     expanded_length: u64,
     expected_adler: u32,
+    mut require_kernel_header: bool,
     output: &mut W,
-) -> Result<u32> {
+) -> Result<Option<u32>> {
+    let mut write = |chunk: &[u8]| -> Result<bool> {
+        if require_kernel_header {
+            let header = arm64_executable(chunk, expanded_length).context(
+                "IM4P secondary image without a primary arm64 executable header and __TEXT mapping",
+            )?;
+            if header.cpusubtype(LE).0 != macho::CPU_SUBTYPE_ARM64_ALL.0 {
+                return Ok(false);
+            }
+            require_kernel_header = false;
+        }
+        output.write_all(chunk)?;
+        Ok(true)
+    };
     // Okumura LZSS initializes only the history before the initial cursor.
     // Reject references to uninitialized history, including mid-token reads.
     let mut history = [b' '; WINDOW_LENGTH];
@@ -305,7 +530,9 @@ fn decode_lzss<R: Read, W: Write>(
             pending_length += 1;
             if pending_length == pending.len() {
                 update_adler(&mut adler, &pending);
-                output.write_all(&pending)?;
+                if !write(&pending)? {
+                    return Ok(None);
+                }
                 pending_length = 0;
             }
         }
@@ -317,8 +544,7 @@ fn decode_lzss<R: Read, W: Write>(
     update_adler(&mut adler, &pending[..pending_length]);
     let adler32 = (adler.1 << 16) | adler.0;
     ensure!(adler32 == expected_adler, "IM4P complzss Adler-32 mismatch");
-    output.write_all(&pending[..pending_length])?;
-    Ok(adler32)
+    Ok(write(&pending[..pending_length])?.then_some(adler32))
 }
 
 fn update_adler(adler: &mut (u32, u32), bytes: &[u8]) {

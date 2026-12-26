@@ -218,6 +218,7 @@ impl Pass<'_> {
                 continue;
             }
             let Some((signature, mapping)) = self.object_signature(call) else {
+                self.body_objects(call, &mut claims);
                 continue;
             };
             let (types, _, _) = self.types(signature);
@@ -299,6 +300,40 @@ impl Pass<'_> {
                 })
             })
             .collect()
+    }
+
+    /// The wrapper-pointer layer: the claims of a call no prototype types
+    /// whose callee's own text reads a built-in structure pointer in an
+    /// argument register (`library_types::BodySignature`), where the call
+    /// passes a frame address.
+    fn body_objects(&self, call: &RecoveredCall, claims: &mut BTreeMap<i64, Claims>) {
+        if !self.wrapper_structs {
+            return;
+        }
+        let Some(body) = self.body_of(call) else {
+            return;
+        };
+        for (index, ty) in body.params.iter().enumerate() {
+            let Some(tag) = ty.as_ref().and_then(|ty| ty.struct_tag()) else {
+                continue;
+            };
+            let Some(offset) = self
+                .argument(call, Mapping::ByPlace, index)
+                .and_then(|value| self.stack_offset(value))
+            else {
+                continue;
+            };
+            let here = claims.entry(offset).or_default();
+            let claim = here.object.get_or_insert_with(|| Claim {
+                tag,
+                via: Vec::new(),
+                role: format!("argument {index}"),
+            });
+            here.conflict |= claim.tag != tag;
+            if !claim.via.iter().any(|known| *known == body.name) {
+                claim.via.push(body.name.clone());
+            }
+        }
     }
 
     /// Keep the objects every use of whose bytes and addresses agrees with

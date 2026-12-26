@@ -37,7 +37,7 @@ use super::hir::{
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
     RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
 };
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, InputMap};
 use super::limits::{
     Budget, LimitHit, MAX_BLOCKS, MAX_EFFECTS, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     MAX_INSTRUCTIONS, MAX_VALUES, MAX_VARIABLES, Stage, WORK_BUDGET,
@@ -272,7 +272,8 @@ impl From<LimitHit> for Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unknowns {
     None,
-    /// Only the state its bounded opaque effects list.
+    /// Unknowns are confined to the listed opaque clobbers or to a
+    /// validated partial intrinsic's own result.
     Bounded,
     /// What the convention does not preserve.
     Call(CallConvention),
@@ -332,14 +333,46 @@ fn control_of(instruction: &InstructionIr) -> Control {
     control
 }
 
+/// The bounded effect of a profiling call of ARM32 code compiled with
+/// `-pg` (`ir::ARM32_PROFILING_CLOBBER`, semantic profile bit 97): the
+/// registers it lists are unknown after the call as a rule of the call,
+/// which is modeled, so it is no opaque statement and no issue.
+fn profiling_clobber(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::BoundedOpaque {
+            reason,
+            segment_bases,
+            flags: false,
+            direction_flag: false,
+            memory: false,
+            ..
+        } if reason == crate::ir::ARM32_PROFILING_CLOBBER && segment_bases.is_empty()
+    )
+}
+
 fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     if crate::ir::mips_o32_delay_call(instruction) {
         return Unknowns::Call(CallConvention::MipsO32);
     }
     let effects = instruction.effects.as_slice();
     let any = |test: fn(&Effect) -> bool| effects.iter().any(test);
-    if any(|effect| matches!(effect, Effect::Opaque { .. } | Effect::Call { .. })) {
-        return Unknowns::All;
+    if any(|effect| {
+        matches!(
+            effect,
+            Effect::Opaque { .. } | Effect::Call { .. } | Effect::Aarch64LoadTag { .. }
+        )
+    }) {
+        // Only a matching, singleton, partial LDG has an explicit result
+        // and no extra clobbers. Reject mixed lists here, before the call
+        // and bounded clobber rules, regardless of the order of effects.
+        return if schema_version >= crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            && crate::ir::aarch64_ldg_partial(instruction)
+        {
+            Unknowns::Bounded
+        } else {
+            Unknowns::All
+        };
     }
     if let [Effect::AbiCall { convention, .. }] = effects {
         return if *convention == CallConvention::MipsO32 {
@@ -417,6 +450,79 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     Unknowns::None
 }
 
+#[test]
+fn only_a_matching_partial_ldg_bounds_the_unknown_tag() {
+    let x = |n| RegisterSlice {
+        root: crate::ir::aarch64_x(n),
+        low_bit: 0,
+        bits: 64,
+    };
+    let tag = Effect::Aarch64LoadTag {
+        base: x(1),
+        offset: 16,
+        destination: Some(x(0)),
+    };
+    let valid = InstructionIr {
+        address: 0x1000,
+        size: 4,
+        bytes: "201060d9".into(), // ldg x0, [x1, #16]
+        status: LiftStatus::Partial,
+        effects: vec![tag.clone()],
+        pe_import: None,
+    };
+    assert_eq!(
+        unknowns_of(&valid, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION),
+        Unknowns::Bounded
+    );
+    let bounded = Effect::BoundedOpaque {
+        reason: "unrelated clobber".into(),
+        registers: vec!["x2".into()],
+        segment_bases: vec![],
+        flags: false,
+        direction_flag: false,
+        memory: false,
+    };
+    let mut other = valid.clone();
+    other.effects = vec![bounded.clone()];
+    assert_eq!(
+        unknowns_of(&other, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION),
+        Unknowns::Bounded
+    );
+    for neighbor in [bounded, Effect::Nop, tag.clone()] {
+        for status in [LiftStatus::Partial, LiftStatus::Exact] {
+            other.status = status;
+            other.effects = vec![neighbor.clone(), tag.clone()];
+            assert_eq!(
+                unknowns_of(&other, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION),
+                Unknowns::All
+            );
+            other.effects.reverse();
+            assert_eq!(
+                unknowns_of(&other, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION),
+                Unknowns::All
+            );
+        }
+    }
+    for mutate in [
+        (|i: &mut InstructionIr| i.status = LiftStatus::Exact) as fn(&mut InstructionIr),
+        |i| i.status = LiftStatus::Opaque,
+        |i| i.address += 1,
+        |i| i.size = 8,
+        |i| i.bytes = "201060".into(),
+        |i| i.bytes = "201460d9".into(), // neighboring opcode
+        |i| i.bytes = "200060d9".into(), // different displacement
+        |i| i.bytes = "401060d9".into(), // different base
+        |i| i.bytes = "3f1060d9".into(), // discarded result
+    ] {
+        let mut malformed = valid.clone();
+        mutate(&mut malformed);
+        assert_eq!(
+            unknowns_of(&malformed, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION),
+            Unknowns::All
+        );
+    }
+}
+
 /// A run of instructions of one IR block that ends at its first
 /// instruction with a control effect, or at the end of the block.
 #[derive(Debug, Clone)]
@@ -479,7 +585,8 @@ impl Cfg {
         if ir.blocks.len() > MAX_BLOCKS {
             return Err(budget.limit().into());
         }
-        let mut starts = HashMap::with_capacity(ir.blocks.len());
+        // Block addresses come from the input: a randomly seeded hasher.
+        let mut starts = InputMap::with_capacity_and_hasher(ir.blocks.len(), Default::default());
         let mut segments = Vec::new();
         let mut instructions = 0usize;
         let mut effects = 0usize;
@@ -2285,6 +2392,7 @@ impl<S: Sink> Lower<'_, S> {
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
+                | Effect::Aarch64LoadTag { .. }
                 | Effect::Arm32System { .. }
         );
         let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
@@ -2294,6 +2402,11 @@ impl<S: Sink> Lower<'_, S> {
             side_effect,
         });
         self.sink.note_intrinsic_effect();
+        let basis = if matches!(effect, Effect::Aarch64LoadTag { .. }) {
+            Basis::Unknown
+        } else {
+            Basis::Derived
+        };
         let tuple = self.sink.emit(
             Op::Intrinsic {
                 name,
@@ -2301,7 +2414,7 @@ impl<S: Sink> Lower<'_, S> {
             },
             0,
             Class::Tuple,
-            Basis::Derived,
+            basis,
         )?;
         for (index, (var, variable)) in write_vars.into_iter().zip(&writes).enumerate() {
             let (bits, class) = var_type(variable);
@@ -2312,7 +2425,7 @@ impl<S: Sink> Lower<'_, S> {
                 },
                 bits,
                 class,
-                Basis::Derived,
+                basis,
             )?;
             self.sink.write(var, result)?;
         }
@@ -2566,6 +2679,9 @@ impl<S: Sink> Lower<'_, S> {
                     self.intrinsic_effect(effect)
                 }
             }
+            // A profiling call's clobbers are a rule of the call, in the
+            // plan's bounded unknowns: nothing is run for them.
+            effect if profiling_clobber(effect) => Ok(()),
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
                 let memory = match effect {
                     Effect::BoundedOpaque { memory, .. } => *memory,
@@ -3504,6 +3620,19 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             | X86SystemOp::Halt
             | X86SystemOp::FastFail => {}
         },
+        Effect::Aarch64LoadTag {
+            base, destination, ..
+        } => {
+            // Both operands are sampled before the write. The set keeps one
+            // input for LDG Xt, [Xt]. Sequence this external tag read with
+            // memory without modeling the tag as a load of ordinary bytes.
+            reads.insert(register(&base.root));
+            reads.insert(Variable::Memory);
+            if let Some(old) = destination {
+                reads.insert(register(&old.root));
+                writes.push(register(&old.root));
+            }
+        }
         Effect::Aarch64PointerAuth {
             pointer,
             modifier,
@@ -3892,22 +4021,48 @@ type VarList = smallvec::SmallVec<[VarId; 8]>;
 
 const VECTOR_REGISTER_START: usize = 31;
 const STACK_POINTER_REGISTER: usize = VECTOR_REGISTER_START + 32;
+const X64_INTEGER_START: usize = STACK_POINTER_REGISTER + 1;
+const REGISTER_SLOTS: usize = X64_INTEGER_START + 16;
 const NO_VAR: VarId = VarId::MAX;
 const _: () = assert!(MAX_VARIABLES <= NO_VAR as usize);
 
-fn aarch64_register_slot(root: &str) -> Option<usize> {
+fn register_slot(root: &str) -> Option<usize> {
     match root.as_bytes().first() {
         Some(b'x') => aarch64_integer_index(root).map(usize::from),
         Some(b'v') => {
             aarch64_vector_index(root).map(|index| VECTOR_REGISTER_START + usize::from(index))
         }
         Some(b's') if root == "sp" => Some(STACK_POINTER_REGISTER),
+        // Only exact roots share these slots. The register's encoding
+        // indexes the lookup table, never the first-seen variable list.
+        Some(b'r') => {
+            let index = match root {
+                "rax" => 0,
+                "rcx" => 1,
+                "rdx" => 2,
+                "rbx" => 3,
+                "rsp" => 4,
+                "rbp" => 5,
+                "rsi" => 6,
+                "rdi" => 7,
+                "r8" => 8,
+                "r9" => 9,
+                "r10" => 10,
+                "r11" => 11,
+                "r12" => 12,
+                "r13" => 13,
+                "r14" => 14,
+                "r15" => 15,
+                _ => return None,
+            };
+            Some(X64_INTEGER_START + index)
+        }
         _ => None,
     }
 }
 
 struct Vars {
-    aarch64_registers: [VarId; STACK_POINTER_REGISTER + 1],
+    register_slots: [VarId; REGISTER_SLOTS],
     /// Keyed by the shared register name: no string is made per variable.
     registers: BTreeMap<crate::ir::RegisterName, VarId>,
     other: BTreeMap<Variable, VarId>,
@@ -3919,7 +4074,7 @@ struct Vars {
 impl Vars {
     fn new(intern_segment_bases: bool) -> Self {
         Self {
-            aarch64_registers: [NO_VAR; STACK_POINTER_REGISTER + 1],
+            register_slots: [NO_VAR; REGISTER_SLOTS],
             registers: BTreeMap::new(),
             other: BTreeMap::new(),
             list: Vec::new(),
@@ -3938,7 +4093,7 @@ impl Vars {
     fn lookup_register_slot(&self, root: &str, slot: Option<usize>) -> Option<VarId> {
         match slot {
             Some(slot) => {
-                let id = self.aarch64_registers[slot];
+                let id = self.register_slots[slot];
                 (id != NO_VAR).then_some(id)
             }
             None => self.registers.get(root).copied(),
@@ -3949,7 +4104,7 @@ impl Vars {
         if segment_base_root(root).is_some() {
             return self.lookup(&register(root));
         }
-        self.lookup_register_slot(root, aarch64_register_slot(root))
+        self.lookup_register_slot(root, register_slot(root))
     }
 
     fn lookup(&self, variable: &Variable) -> Option<VarId> {
@@ -3976,10 +4131,10 @@ impl Vars {
         let slot = if segment_base {
             None
         } else {
-            aarch64_register_slot(root)
+            register_slot(root)
         };
         let bits = if let Some(slot) = slot {
-            self.aarch64_registers[slot] = id;
+            self.register_slots[slot] = id;
             if (VECTOR_REGISTER_START..STACK_POINTER_REGISTER).contains(&slot) {
                 128
             } else {
@@ -4235,8 +4390,8 @@ struct Builder<'a> {
     needed_scratch: Vec<u64>,
     changed_scratch: Vec<usize>,
     /// Unknown values created so far, by cause and variable.
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    unknown_values: HashMap<(InsnIx, VarId), ValueId>,
+    // Pairs the input chooses: a randomly seeded keyed hasher (`id_hash`).
+    unknown_values: InputMap<(InsnIx, VarId), ValueId>,
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
@@ -4294,6 +4449,9 @@ impl<'a> Builder<'a> {
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
                 function_ends: Vec::new(),
+                explicit_returns: false,
+                explicit_entry_returns: false,
+                void_leftovers: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: Default::default(),
@@ -5013,6 +5171,13 @@ impl<'a> Builder<'a> {
                     return Ok(id);
                 }
                 let info = &self.var_list()[index];
+                // The word a store of the PC writes is no entry value:
+                // an unknown of the instruction that stores it.
+                if matches!(&info.variable, Variable::Register { root }
+                    if root.as_str() == crate::ir::ARM32_PC_STORE)
+                {
+                    return self.unknown_value(self.current, var);
+                }
                 let (bits, class) = (info.bits, info.class);
                 let id =
                     self.new_value(Op::LiveIn(var), bits, class, EMPTY_ORIGIN, Basis::Derived)?;
@@ -5314,7 +5479,7 @@ impl<'a> Builder<'a> {
         let schema_version = self.ir.schema_version;
         let mut control = ControlValues::default();
         let mut control_failed = false;
-        self.body = Vec::new();
+        self.body.clear();
         for (offset, instruction) in instructions.iter().enumerate() {
             self.current = first + offset as InsnIx;
             self.origin = self.function.origins.single(self.current);
@@ -5415,12 +5580,27 @@ impl<'a> Builder<'a> {
                     };
                     self.add_issue(kind, Some(instruction.address));
                 }
+                // Bounded unknowns that are the rule of a modeled
+                // instruction are no gap of its model.
+                Unknowns::Bounded
+                    if instruction.status == LiftStatus::Exact
+                        && instruction
+                            .effects
+                            .iter()
+                            .filter(|effect| matches!(effect, Effect::BoundedOpaque { .. }))
+                            .all(profiling_clobber) => {}
                 Unknowns::Bounded => {
                     self.add_issue(IssueKind::UnmodeledInstruction, Some(instruction.address));
                 }
                 _ => {}
             }
-            if let Some(import) = &instruction.pe_import {
+            // A tag read cannot be an import transfer, even in externally supplied IR.
+            if let Some(import) = &instruction.pe_import
+                && !instruction
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Aarch64LoadTag { .. }))
+            {
                 let index = self.function.imports.len() as u32;
                 self.function.imports.push(import.as_ref().clone());
                 self.insns[self.current as usize].import = Some(index);
@@ -5541,7 +5721,10 @@ impl<'a> Builder<'a> {
             NodeExit::Trap => Terminator::NoReturn,
         };
         let (start, kind) = (self.cfg.nodes[block].start, self.cfg.nodes[block].kind);
-        let body = std::mem::take(&mut self.body);
+        // The block keeps a copy at its final length; the scratch list
+        // keeps its capacity for the next block instead of growing anew.
+        let body = self.body.as_slice().to_vec();
+        self.body.clear();
         // Phi inputs of successors read the state at the end of this block.
         let successors = self.cfg.successors[block].to_vec();
         for successor in &successors {
@@ -5608,7 +5791,7 @@ impl<'a> Builder<'a> {
         frames.push((0, 0, mark));
         while let Some((block, child, mark)) = frames.last().copied() {
             self.budget.spend(1)?;
-            if let Some(&next) = self.cfg.tree.children[block].get(child) {
+            if let Some(&next) = self.cfg.tree.children(block).get(child) {
                 frames.last_mut().expect("frame exists").1 += 1;
                 let mark = self.pushed.len();
                 self.rename_block(next as usize)?;
@@ -5730,7 +5913,9 @@ impl<'a> Builder<'a> {
         }
         // The remaining phis get their inputs in predecessor order.
         for block in 0..self.function.blocks.len() {
-            let preds = self.function.blocks[block].preds.clone();
+            // Read in place: a limit hit ends the build (`finish` takes the
+            // builder), so the list is put back only on success.
+            let preds = std::mem::take(&mut self.function.blocks[block].preds);
             let listed = std::mem::take(&mut self.function.blocks[block].phis);
             let mut kept = Vec::with_capacity(listed.len());
             for phi in listed {
@@ -5772,6 +5957,7 @@ impl<'a> Builder<'a> {
                 }
             }
             self.function.blocks[block].phis = kept;
+            self.function.blocks[block].preds = preds;
         }
         Ok(())
     }
@@ -6058,10 +6244,10 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
 }
 
 /// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
+/// by them keeps a randomly seeded keyed hasher (`id_hash`).
 #[cfg(test)]
 #[test]
-fn unknown_values_keep_the_default_hasher() {
+fn unknown_values_keep_a_randomly_seeded_hasher() {
     fn check(builder: &Builder<'_>) {
         super::id_hash::randomly_keyed_map(&builder.unknown_values);
     }

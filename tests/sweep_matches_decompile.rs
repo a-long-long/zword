@@ -1,0 +1,449 @@
+//! A new sweep's rows and one-function commands give the same answer.
+//!
+//! For every candidate of a freshly planned sweep, the status and the
+//! pseudocode of its row are compared with what `decompile` returns for
+//! the same address in the same store. Mach-O arm64 sweeps (v201, v202),
+//! raw ARM32 sweeps (v203), sweeps of PE AArch64 images and AArch64 COFF
+//! objects (v204), of x86-64 COFF objects (v205) and of thin Mach-O x86-64
+//! images (v206) select from the dispatcher one-function commands use, so
+//! they must agree on every function; the last test holds the same
+//! comparison over one fixture of each other format.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde_json::Value;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+fn zword(state: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(args)
+        .env("ZWORD_STATE_DIR", state)
+        .output()
+        .expect("running zword");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+        panic!(
+            "zword {args:?}: {error}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+struct Store {
+    root: PathBuf,
+    store: String,
+}
+
+impl Store {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("zword-sweep-matches-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("state")).unwrap();
+        let store = root.join("store").to_str().unwrap().to_owned();
+        Self { root, store }
+    }
+
+    fn run(&self, args: &[&str]) -> Value {
+        let mut args = args.to_vec();
+        args.extend(["--store", &self.store]);
+        zword(&self.root.join("state"), &args)
+    }
+
+    /// The whole text of a pinned decompilation.
+    fn text(&self, id: &str, address: &str, artifact: &str) -> String {
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        loop {
+            let offset_text = offset.to_string();
+            let page = self.run(&[
+                "read-decompilation",
+                id,
+                address,
+                artifact,
+                "--offset",
+                &offset_text,
+                "--limit",
+                "128",
+            ]);
+            let rows = page["lines"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{address} {artifact}: {page}"));
+            lines.extend(
+                rows.iter()
+                    .map(|line| line["text"].as_str().unwrap().to_owned()),
+            );
+            match page["next_offset"].as_u64() {
+                Some(next) => offset = next,
+                None => return lines.join("\n"),
+            }
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    status: String,
+    text: Option<String>,
+}
+
+/// One row of a comparison: the address, the sweep's answer and the
+/// one-function answer.
+struct Compared {
+    profile: String,
+    rows: Vec<(String, Answer, Answer)>,
+}
+
+impl Compared {
+    fn differences(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|(_, sweep, one)| sweep != one)
+            .map(|(address, sweep, one)| {
+                format!(
+                    "{address}: sweep {} / one-function {}\n--- sweep\n{}\n--- one-function\n{}",
+                    sweep.status,
+                    one.status,
+                    sweep.text.as_deref().unwrap_or("<none>"),
+                    one.text.as_deref().unwrap_or("<none>"),
+                )
+            })
+            .collect()
+    }
+
+    fn statuses(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for (_, sweep, _) in &self.rows {
+            *counts.entry(sweep.status.as_str()).or_default() += 1;
+        }
+        counts
+    }
+}
+
+/// Sweep the binary `id` under the profile new plans take and ask for each
+/// candidate again with `decompile`.
+fn compare(store: &Store, id: &str) -> Compared {
+    let plan = store.run(&["sweep-prepare", id]);
+    // A universal file is swept through one slice, under the slice's id.
+    let id = plan["binary_id"].as_str().unwrap_or(id);
+    let sweep = plan["sweep_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{plan}"))
+        .to_owned();
+    let manifest = Path::new(&store.store)
+        .join("sweeps")
+        .join(id)
+        .join(&sweep)
+        .join("manifest.json");
+    let manifest = fs::read_to_string(manifest).unwrap();
+    let (_, body) = manifest.split_once('\n').unwrap();
+    let stored: Value = serde_json::from_str(body).unwrap();
+    let profile = stored["profile_version"].as_str().unwrap().to_owned();
+    let done = store.run(&["sweep-run", id, &sweep, "--all", "--workers", "2"]);
+    assert_eq!(done["progress"]["pending"], 0, "{done}");
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let offset_text = offset.to_string();
+        let page = store.run(&[
+            "sweep-page",
+            id,
+            &sweep,
+            "--offset",
+            &offset_text,
+            "--limit",
+            "128",
+        ]);
+        let entries = page["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"));
+        for entry in entries {
+            let row = &entry["result"];
+            let address = match &row["address"] {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => format!("{:#x}", number.as_u64().unwrap()),
+                other => panic!("row without an address: {other} in {entry}"),
+            };
+            let status = row["status"].as_str().unwrap().to_owned();
+            let text = row["decompilation_artifact_id"]
+                .as_str()
+                .map(|artifact| store.text(id, &address, artifact));
+            rows.push((address, Answer { status, text }));
+        }
+        match page["next_offset"].as_u64() {
+            Some(next) if !entries.is_empty() => offset = next,
+            _ => break,
+        }
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(address, swept)| {
+            let ask = |assume: bool| {
+                let mut args = vec![
+                    "decompile",
+                    id,
+                    address.as_str(),
+                    "--detail",
+                    "full",
+                    "--budget-ms",
+                    "600000",
+                ];
+                if assume {
+                    args.push("--assume-entry");
+                }
+                store.run(&args)
+            };
+            // A start nothing calls is the entry of no known function: ask
+            // for it as the sweep analyzed it.
+            let mut answer = ask(false);
+            if answer["address"].as_str() != Some(address.as_str())
+                || answer["decompilation"]["artifact_id"].is_null()
+            {
+                let assumed = ask(true);
+                if assumed["address"].as_str() == Some(address.as_str()) {
+                    answer = assumed;
+                }
+            }
+            let status = answer["status"].as_str().unwrap_or("none").to_owned();
+            let text = answer["decompilation"]["artifact_id"]
+                .as_str()
+                .map(|artifact| store.text(id, &address, artifact));
+            (address, swept, Answer { status, text })
+        })
+        .collect();
+    Compared { profile, rows }
+}
+
+fn import(store: &Store, fixture: &str) -> String {
+    let path = format!("{FIXTURES}/{fixture}");
+    let imported = store.run(&["import", &path]);
+    imported["binary_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{fixture}: {imported}"))
+        .to_owned()
+}
+
+fn select(store: &Store, fixture: &str, view: &[&str]) -> Value {
+    let path = format!("{FIXTURES}/{fixture}");
+    let mut args = vec!["firmware", "select", path.as_str()];
+    args.extend(view);
+    let selected = store.run(&args);
+    assert!(selected["binary_id"].is_string(), "{fixture}: {selected}");
+    selected
+}
+
+fn flash(store: &Store, fixture: &str) -> String {
+    let selected = select(
+        store,
+        fixture,
+        &["--arch", "cortex-m", "--base", "0x08000000"],
+    );
+    assert_eq!(selected["view"]["entry_mode"], "thumb", "{selected}");
+    selected["binary_id"].as_str().unwrap().to_owned()
+}
+
+fn assert_same(name: &str, compared: &Compared) {
+    let differences = compared.differences();
+    assert!(
+        differences.is_empty(),
+        "{name} ({}): {} of {} rows differ\n{}",
+        compared.profile,
+        differences.len(),
+        compared.rows.len(),
+        differences.join("\n\n")
+    );
+}
+
+/// New Mach-O arm64 sweeps plan v201: the row-83 dispatcher, which checks
+/// the floating-point registers as a one-function command does.
+#[test]
+fn macho_arm64_sweep_rows_equal_one_function_answers() {
+    for (fixture, rows, partial) in [
+        ("classes/hier-macho-O2.dylib", 49, 17),
+        ("function_definitions/hidden.macho", 2, 0),
+        ("macho_catch/lld-arm64-catch", 14, 2),
+        ("macho_fixups/lld-arm64-chained.dylib", 3, 0),
+    ] {
+        let store = Store::new("macho");
+        let id = import(&store, fixture);
+        let compared = compare(&store, &id);
+        assert!(compared.profile.ends_with("+image-sweep-v201"), "{fixture}");
+        assert_eq!(compared.rows.len(), rows, "{fixture}");
+        assert_same(fixture, &compared);
+        // v183 called every one of these `complete`: the functions whose
+        // text does not account for a floating-point register.
+        assert_eq!(
+            compared.statuses().get("partial").copied().unwrap_or(0),
+            partial,
+            "{fixture}"
+        );
+    }
+}
+
+/// New raw ARM32 sweeps plan v203: the row-85 dispatcher (IR schema 61)
+/// with the ARM32 layers of a one-function command.
+#[test]
+fn raw_arm32_sweep_rows_equal_one_function_answers() {
+    for fixture in ["O0", "O2", "gcc-O0", "system-O2"] {
+        let store = Store::new("flash");
+        let id = flash(&store, &format!("arm32_semantics/cortexm-{fixture}.bin"));
+        let compared = compare(&store, &id);
+        assert!(compared.profile.ends_with("+image-sweep-v203"), "{fixture}");
+        assert!(!compared.rows.is_empty(), "{fixture}");
+        assert_same(fixture, &compared);
+    }
+    // `classify` at -O2 reads its argument from r0 and returns in r0: a
+    // v192 row declared `uint64_t sub_8000104()` over a body reading r0.
+    let store = Store::new("flash-classify");
+    let id = flash(&store, "arm32_semantics/cortexm-O2.bin");
+    let compared = compare(&store, &id);
+    let (_, classify, _) = compared
+        .rows
+        .iter()
+        .find(|(address, ..)| address == "0x8000104")
+        .expect("classify");
+    let text = classify.text.as_deref().unwrap();
+    assert!(
+        text.contains("uint32_t sub_8000104(uint32_t arm_r0)"),
+        "{text}"
+    );
+}
+
+/// New sweeps of PE AArch64 images and AArch64 COFF objects plan v204:
+/// the row-83 dispatcher and the status layer over the key of v121, so a
+/// function that leaves a `double` in `v0` is `partial` in the sweep as it
+/// is for a one-function command.
+#[test]
+fn pe_aarch64_sweep_rows_equal_one_function_answers() {
+    for (fixture, rows, partial) in [
+        ("types/pdb/ta64.exe", 4, 2),
+        ("relocatable/demo-msvc-arm64.obj", 10, 1),
+    ] {
+        let store = Store::new("pe-a64");
+        let id = import(&store, fixture);
+        let compared = compare(&store, &id);
+        assert!(compared.profile.ends_with("+image-sweep-v204"), "{fixture}");
+        assert_eq!(compared.rows.len(), rows, "{fixture}");
+        assert_same(fixture, &compared);
+        assert_eq!(
+            compared.statuses().get("partial").copied().unwrap_or(0),
+            partial,
+            "{fixture}"
+        );
+    }
+}
+
+/// New sweeps of x86-64 COFF objects plan v205: the graphs and the key of
+/// a one-function command, which resolves the jump table of `apply`.
+#[test]
+fn coff_x64_object_sweep_rows_equal_one_function_answers() {
+    for fixture in [
+        "relocatable/demo-msvc-x86_64.obj",
+        "relocatable/demo-mingw-x86_64.obj",
+    ] {
+        let store = Store::new("coff-x64");
+        let id = import(&store, fixture);
+        let compared = compare(&store, &id);
+        assert!(compared.profile.ends_with("+image-sweep-v205"), "{fixture}");
+        assert_eq!(compared.rows.len(), 10, "{fixture}");
+        assert_same(fixture, &compared);
+        assert_eq!(compared.statuses().get("partial"), None, "{fixture}");
+        let (_, apply, _) = compared
+            .rows
+            .iter()
+            .find(|(address, ..)| address == "0x10001050")
+            .expect("apply");
+        let text = apply.text.as_deref().unwrap();
+        assert!(text.contains("switch (rcx & 1) {"), "{text}");
+    }
+}
+
+/// New sweeps of thin Mach-O x86-64 images plan v206: every function is
+/// selected from the dispatcher of a one-function command.
+#[test]
+fn macho_x64_sweep_rows_equal_one_function_answers() {
+    let fixture = "macho_scalar/stack.macho";
+    let store = Store::new("macho-x64");
+    let id = import(&store, fixture);
+    let compared = compare(&store, &id);
+    assert!(compared.profile.ends_with("+image-sweep-v206"), "{fixture}");
+    assert_eq!(compared.rows.len(), 4, "{fixture}");
+    assert_same(fixture, &compared);
+}
+
+/// A raw 68000 view (v189) is compared like every other input.
+#[test]
+fn m68k_sweep_rows_equal_one_function_answers() {
+    let store = Store::new("m68k");
+    let selected = select(
+        &store,
+        "m68k/rom.bin",
+        &["--arch", "m68k", "--base", "0", "--vectors"],
+    );
+    let compared = compare(&store, selected["binary_id"].as_str().unwrap());
+    assert!(compared.profile.ends_with("+image-sweep-v189"));
+    assert_eq!(compared.rows.len(), 8);
+    assert_same("m68k/rom.bin", &compared);
+}
+
+/// The same comparison over one fixture of each other format the tests
+/// cover. A format listed with `false` still differs somewhere (its sweep
+/// plans an earlier dispatcher than a one-function command uses); the
+/// entry fails when it starts to agree, so that it is then held to it.
+#[test]
+fn new_sweep_rows_equal_one_function_answers_by_format() {
+    let mut wrong = Vec::new();
+    for (fixture, agrees) in GUARDED {
+        let store = Store::new("guard");
+        let id = import(&store, fixture);
+        let compared = compare(&store, &id);
+        assert!(!compared.rows.is_empty(), "{fixture}");
+        let differences = compared.differences();
+        if differences.is_empty() != *agrees {
+            wrong.push(format!(
+                "{fixture} ({}): expected agreement {agrees}, {} of {} rows differ\n{}",
+                compared.profile,
+                differences.len(),
+                compared.rows.len(),
+                differences.join("\n\n")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+const GUARDED: &[(&str, bool)] = &[
+    ("classes/hier-gcc-O2", true),
+    ("explicit_returns/returns-clang-O2.a64", true),
+    ("arm32_gcc/m4-hard-O2.elf", true),
+    ("arm32_apcs/apcs-O2.elf", true),
+    ("classes/hier-mingw-O2.exe", true),
+    ("classes/hier-mingw-i686-O2.exe", true),
+    ("classes/hier-msvc-O0.exe", true),
+    ("classes/hier-msvc-i686-O2.exe", true),
+    ("arm32_kmod/kmod-thumb.ko", true),
+    ("relocatable/demo-x86_64.o", true),
+    ("relocatable/demo-aarch64.o", true),
+    ("universal/x1-universal.macho", true),
+    // Big-endian ELF AArch64 (v84), an A32 ELF image, a PE x64 DLL with
+    // floating-point saves, ELF x86-64 with floating-point calls and a
+    // PE i386 image with a PDB.
+    ("explicit_returns/returns-clang-O2.a64be", true),
+    ("arm32_modes/cortex-a.elf", true),
+    ("float_calls/saves_win.dll", true),
+    ("float_calls/floats.so", true),
+    ("types/pdb/t32.exe", true),
+    // No format with a code fixture is known to differ.
+];

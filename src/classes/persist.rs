@@ -79,9 +79,29 @@ fn hex_digest(parts: &[&str]) -> String {
 }
 
 fn directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBuf>> {
+    cache_directory(
+        root,
+        binary_id,
+        ["classes", "v1"],
+        &["calls", "tmp"],
+        create,
+    )
+}
+
+/// A binary's directory `objects/<aa>/<binary id>/<leaf>` for cache files
+/// of one kind, with the directories `children` in it: opened, or with
+/// `create` made for a binary of this store. `Ok(None)` where it is not
+/// there and is not to be made.
+pub(crate) fn cache_directory(
+    root: &Path,
+    binary_id: &str,
+    leaf: [&str; 2],
+    children: &[&str],
+    create: bool,
+) -> Result<Option<PathBuf>> {
     store::validate_binary_id(binary_id)?;
     let id = binary_id.to_ascii_lowercase();
-    let names = ["objects", &id[..2], id.as_str(), "classes", "v1"];
+    let names = ["objects", &id[..2], id.as_str(), leaf[0], leaf[1]];
     if !create {
         let mut path = root.to_owned();
         for name in names {
@@ -89,21 +109,21 @@ fn directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBu
         }
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("opening the stored class model"),
+            Err(error) => return Err(error).context("opening a stored cache directory"),
             Ok(_) => {}
         }
         return Ok(Some(store::store_directory(root, &names, false)?));
     }
-    // Only a binary of this store gets a class directory.
+    // Only a binary of this store gets a cache directory.
     let object = store::object_directory(root, &id, false)?;
     ensure!(object.is_dir(), "binary {id} is not in this store");
     let directory = store::store_directory(root, &names, true)?;
-    for child in ["calls", "tmp"] {
+    for child in children {
         let path = directory.join(child);
         match fs::create_dir(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("creating the class model directory"),
+            Err(error) => return Err(error).context("creating a cache directory"),
         }
         #[cfg(windows)]
         store::ensure_store_directory(root, &path)?;
@@ -113,7 +133,7 @@ fn directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<PathBu
 
 /// Read a framed file; `Ok(None)` when it does not exist or is damaged
 /// (a cache file that fails its digest is rebuilt).
-fn read_framed(root: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_framed(root: &Path, path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -165,7 +185,7 @@ fn staging_path(directory: &Path) -> PathBuf {
 }
 
 /// Remove staging files a crashed writer left (older than an hour).
-fn sweep_staging(directory: &Path) {
+pub(crate) fn sweep_staging(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory.join("tmp")) else {
         return;
     };
@@ -184,7 +204,7 @@ fn sweep_staging(directory: &Path) {
 }
 
 /// Stage `body` with its digest and rename it over `target`.
-fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
+pub(crate) fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
     let staged = staging_path(directory);
     let write = || -> Result<()> {
         #[cfg(windows)]
@@ -204,7 +224,7 @@ fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
     };
     if let Err(error) = write() {
         let _ = fs::remove_file(&staged);
-        return Err(error).context("staging a class model file");
+        return Err(error).context("staging a cache file");
     }
     if let Err(error) = fs::rename(&staged, target) {
         let _ = fs::remove_file(&staged);

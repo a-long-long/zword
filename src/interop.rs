@@ -865,6 +865,10 @@ struct Plan {
     promoted: u64,
     /// Typedefs of the file written for them.
     typedefs: u64,
+    /// Earlier imported signatures still present where a new prototype
+    /// could only be kept as text. Count addresses once and bound examples.
+    retained_imports: u64,
+    retained_addresses: Vec<String>,
     /// Names another address already has, stored with a suffix: address
     /// key, the file's name, the name stored.
     renamed: BTreeMap<String, (String, String)>,
@@ -879,11 +883,19 @@ fn suffixed(name: &str, blocked: impl Fn(&str) -> bool) -> String {
 }
 
 /// What the file and the binary's earlier imports say about type names.
-fn file_types(parsed: &Parsed, current: &annotations::AnnotationSet) -> FileTypes {
+fn file_types(
+    parsed: &Parsed,
+    current: &annotations::AnnotationSet,
+    overwrite_from: Option<Format>,
+) -> (FileTypes, HashSet<String>) {
     let mut file = FileTypes {
         typedefs: parsed.typedefs.clone(),
         ..FileTypes::default()
     };
+    // A bare name cannot choose between a struct and a union in different
+    // namespaces. Remove conflicts only after both sources have been read,
+    // so a later declaration cannot silently restore one of the choices.
+    let mut conflicts = HashSet::new();
     let mut aggregate = |name: &str, value: &Value| {
         // Ghidra names a type by its last path component.
         let name = name.rsplit('/').next().unwrap_or(name);
@@ -893,18 +905,41 @@ fn file_types(parsed: &Parsed, current: &annotations::AnnotationSet) -> FileType
             DefKind::Struct
         };
         if !name.is_empty() {
-            file.aggregates.entry(name.to_owned()).or_insert(kind);
+            let known = file.aggregates.entry(name.to_owned()).or_insert(kind);
+            if *known != kind {
+                conflicts.insert(name.to_owned());
+            }
         }
     };
+    // A valid replacement of the same qualified key removes that old
+    // declaration in this revision. A different namespace, a kept entry
+    // or an edit the store will refuse still competes for the bare name.
+    let mut replaced = HashSet::new();
     for item in &parsed.items {
         if let Item::Struct { name, value } = item {
             aggregate(name, value);
+            if let Some(from) = overwrite_from
+                && current
+                    .get(STRUCT, name)
+                    .is_some_and(|old| old.value["kind"] != value["kind"])
+            {
+                let mut next = value.clone();
+                next["from"] = json!(from.id());
+                if annotations::validate_edit(&Edit::set(STRUCT, name.as_str(), next)).is_ok() {
+                    replaced.insert(name.as_str());
+                }
+            }
         }
     }
     for (name, entry) in current.kind(STRUCT) {
-        aggregate(name, &entry.value);
+        if !replaced.contains(name) {
+            aggregate(name, &entry.value);
+        }
     }
-    file
+    for name in &conflicts {
+        file.aggregates.remove(name);
+    }
+    (file, conflicts)
 }
 
 struct Placement {
@@ -1248,11 +1283,15 @@ pub fn import_parsed(
         }));
     }
     let current = annotations::load(root, &binary_id)?;
-    let file_types = file_types(&parsed, &current);
-    let promoter = target
-        .as_ref()
-        .ok()
-        .map(|target| Promoter::new(&current, target, &file_types, origin.format, &origin.sha256));
+    let (file_types, conflicts) = file_types(
+        &parsed,
+        &current,
+        options.overwrite.then_some(origin.format),
+    );
+    let promoter = target.as_ref().ok().map(|target| {
+        Promoter::new(&current, target, &file_types, origin.format, &origin.sha256)
+            .with_tag_conflicts(&conflicts)
+    });
     let plan = plan(
         &parsed,
         &placement,
@@ -1316,6 +1355,14 @@ pub fn import_parsed(
         "warnings": parsed.warnings,
         "author": origin.author(),
     });
+    if plan.retained_imports > 0 {
+        answer["types"]["retained_imported_signatures"] = json!({
+            "count": plan.retained_imports,
+            "addresses": plan.retained_addresses,
+            "note": "Earlier imported signatures remain stored at these addresses. \
+                     The new prototypes were considered as text only. Addresses are examples.",
+        });
+    }
     if !plan.renamed.is_empty() {
         answer["renamed_duplicates"] = renamed_json(&plan.renamed);
     }
@@ -1669,7 +1716,29 @@ fn plan(
             entry.value["source"] != type_store::IMPORTED && entry.value["name_only"] != true
         })
     };
-    for (address, item) in &placed_items {
+    // The last usable row supplies interop.prototype at each address.
+    // Select that same row before staging a signature or any of its aliases.
+    // Only a repeat needs cleaning here. The normal pass below reports all
+    // invalid and generated rows in file order, including the first one.
+    let mut last_prototype = HashMap::new();
+    if origin.format == Format::GhidraXml && options.types == TypesMode::Apply && promoter.is_some()
+    {
+        for (slot, (address, item)) in placed_items.iter().enumerate() {
+            if let Item::Type { c, .. } = item
+                && is_function(*address)
+            {
+                let last = last_prototype.entry(*address).or_insert(slot);
+                if *last != slot
+                    && (index.is_none() || zword_function(*address))
+                    && !stated_here(type_store::SIGNATURE, &address_key(*address))
+                    && clean_type(c).is_some_and(|text| !is_generated_prototype(&text))
+                {
+                    *last = slot;
+                }
+            }
+        }
+    }
+    for (slot, (address, item)) in placed_items.iter().enumerate() {
         let Item::Type { c, .. } = item else {
             continue;
         };
@@ -1683,6 +1752,16 @@ fn plan(
                     "generated",
                     || json!({"address": hex(*address), "prototype": text}),
                 );
+                continue;
+            }
+            if last_prototype.get(address).is_some_and(|last| *last > slot) {
+                skipped.add("type_duplicate", || {
+                    json!({
+                        "address": hex(*address),
+                        "prototype": text,
+                        "why": "a later prototype supplies the text at this address",
+                    })
+                });
                 continue;
             }
             prototypes += 1;
@@ -1712,6 +1791,30 @@ fn plan(
                     });
                 } else {
                     match promoter.promote(&text) {
+                        // The raw text and signature can come from different
+                        // imports. Check both before staging any new aliases.
+                        Ok(_)
+                            if !options.overwrite
+                                && last_prototype.contains_key(address)
+                                && (current
+                                    .get(PROTOTYPE, &key)
+                                    .is_some_and(|entry| entry.value["c"] != text.as_str())
+                                    || current.get(type_store::SIGNATURE, &key).is_some_and(
+                                        |entry| {
+                                            entry.value["source"] == type_store::IMPORTED
+                                                && entry.value["name_only"] != true
+                                                && entry.value["stated"] != text.as_str()
+                                        },
+                                    )) =>
+                        {
+                            skipped.add("type_kept", || {
+                                json!({
+                                    "address": hex(*address),
+                                    "prototype": text,
+                                    "why": "keeping a different saved prototype or signature",
+                                })
+                            });
+                        }
                         Ok(read) => {
                             promoted += 1;
                             for (name, value) in read.typedefs {
@@ -1744,6 +1847,7 @@ fn plan(
             );
         }
     }
+    drop(last_prototype);
     for item in structs {
         let Item::Struct { name, value } = item else {
             continue;
@@ -1806,7 +1910,23 @@ fn plan(
         })
         .collect();
     let mut renamed = renamed;
+    let mut retained_imports = 0;
+    let mut retained_addresses = Vec::new();
     for ((kind, key), value) in &desired {
+        if *kind == PROTOTYPE
+            && current
+                .get(type_store::SIGNATURE, key)
+                .is_some_and(|entry| {
+                    entry.value["source"] == type_store::IMPORTED
+                        && entry.value["name_only"] != true
+                })
+            && !desired.contains_key(&(type_store::SIGNATURE, key.clone()))
+        {
+            retained_imports += 1;
+            if retained_addresses.len() < model::MAX_EXAMPLES {
+                retained_addresses.push(key.clone());
+            }
+        }
         // A name another address has in the set is stored with a suffix.
         let taken = |name: &str| {
             set_names.get(name).is_some_and(|&(owner_kind, owner_key)| {
@@ -1895,6 +2015,8 @@ fn plan(
         prototypes,
         promoted,
         typedefs,
+        retained_imports,
+        retained_addresses,
         renamed,
     }
 }

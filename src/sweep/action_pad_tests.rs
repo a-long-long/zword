@@ -493,17 +493,26 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         let store = Store::import(&bytes);
         let old = store.prepare_as(system)?;
         let default = prepare_sweep(&store.root, &store.binary_id, limits)?;
-        // Both plan v183 now (v181 and earlier sweeps before), with the
+        // Both plan v201 now (v183 and earlier sweeps before), with the
         // discovery of v143; those keep their ids.
+        let before_dispatch =
+            with_aarch64_call_arguments(with_slot_types(with_tail_jumps(with_arm_operands(
+                with_expressions(newest_key(profile(MACHO_FLOAT_CHECKS_SWEEP_PROFILE))),
+            ))));
         assert_eq!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                    newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE))
-                ))))
+                &with_ssa_provenance(macho_arm64_float_dispatch(&before_dispatch).unwrap())
             )?
         );
+        let mut v183 = before_dispatch;
+        v183.name = MACHO_BRANCH_PROOFS_SWEEP_PROFILE.to_owned();
+        assert_eq!(
+            v183,
+            SnapshotCpu::Other.rendering_key(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)
+        );
+        assert_ne!(default.sweep_id, profile_id_for(limits, &v183)?);
         assert_ne!(
             default.sweep_id,
             profile_id_for(limits, &latest_semantic_key(current_key))?

@@ -2,3 +2,4 @@
 *.py text eol=lf
 LICENSE text eol=lf
 build-commit.txt export-subst
+tests/fixtures/arm32_kmod/store-before-layout/* -text

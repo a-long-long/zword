@@ -20,6 +20,7 @@ use serde::Serialize;
 /// The most slots one decode will visit, across all chains.
 pub const MAX_THREADED_SLOTS: usize = 16 * 1024 * 1024;
 const MAX_STARTS: usize = 4 * 1024 * 1024;
+const MAX_WARNINGS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AuthInfo {
@@ -126,15 +127,24 @@ pub struct ChainWalk {
     #[serde(skip)]
     pub locations: Vec<u32>,
     pub slot_count: usize,
+    /// Number of distinct authenticated slot offsets.
     pub auth_count: usize,
     pub bind_count: usize,
     pub chains_cut: usize,
     pub warnings: Vec<String>,
 }
 
+impl ChainWalk {
+    /// Overlaps make the index partial even if every chain reached its end.
+    pub fn is_complete(&self) -> bool {
+        self.chains_cut == 0 && self.warnings.is_empty()
+    }
+}
+
 /// Walk all chains. `read_u64` reads the 64-bit slot at a virtual address
 /// (`None` when unmapped). A chain ends at a zero delta, a bind, an unmapped
-/// slot, a slot already visited (a cycle or overlap), or the global bound.
+/// slot or the global visit bound. Exact repeats are counted once. Distinct
+/// slots sharing bytes leave no trusted index.
 pub fn walk(
     starts: &ThreadStarts,
     header_address: u64,
@@ -145,8 +155,10 @@ pub fn walk(
         let mut address = header_address.wrapping_add(u64::from(start));
         loop {
             if walk.slot_count >= MAX_THREADED_SLOTS {
-                walk.warnings
-                    .push(format!("stopped after {MAX_THREADED_SLOTS} threaded slots"));
+                walk.warnings.insert(
+                    0,
+                    format!("stopped after {MAX_THREADED_SLOTS} threaded slots"),
+                );
                 walk.chains_cut += 1;
                 break 'chains;
             }
@@ -155,8 +167,10 @@ pub fn walk(
                 .and_then(|offset| u32::try_from(offset).ok())
             else {
                 walk.chains_cut += 1;
-                walk.warnings
-                    .push(format!("threaded chain leaves the image at 0x{address:x}"));
+                if walk.warnings.len() < MAX_WARNINGS {
+                    walk.warnings
+                        .push(format!("threaded chain leaves the image at 0x{address:x}"));
+                }
                 break;
             };
             // A nonzero delta always moves forward, so one chain cannot
@@ -164,8 +178,10 @@ pub fn walk(
             // global slot bound limits the repeated work.
             let Some(raw) = read_u64(address) else {
                 walk.chains_cut += 1;
-                walk.warnings
-                    .push(format!("threaded chain reaches unmapped 0x{address:x}"));
+                if walk.warnings.len() < MAX_WARNINGS {
+                    walk.warnings
+                        .push(format!("threaded chain reaches unmapped 0x{address:x}"));
+                }
                 break;
             };
             let Some(pointer) = decode_slot(raw, header_address, starts.stride) else {
@@ -173,20 +189,51 @@ pub fn walk(
                 walk.chains_cut += 1;
                 break;
             };
-            walk.slot_count += 1;
-            walk.auth_count += usize::from(pointer.auth.is_some());
             walk.locations.push(offset);
+            // Keep authenticated offsets together without borrowing an
+            // alignment bit, allocating a second index or rereading slots.
+            if pointer.auth.is_some() {
+                walk.locations.swap(walk.auth_count, walk.slot_count);
+                walk.auth_count += 1;
+            }
+            walk.slot_count += 1;
             if pointer.next_delta == 0 {
                 break;
             }
             address = address.wrapping_add(pointer.next_delta);
         }
-        if walk.warnings.len() > 64 {
-            walk.warnings.truncate(64);
-        }
     }
+    let authenticated = &mut walk.locations[..walk.auth_count];
+    authenticated.sort_unstable();
+    walk.auth_count = authenticated.chunk_by(|a, b| a == b).count();
     walk.locations.sort_unstable();
+    // A shared tail has one value per address. Remove exact repeats
+    // before checking for conflicting interpretations of the same bytes.
     walk.locations.dedup();
+    if let Some(pair) = walk
+        .locations
+        .windows(2)
+        .find(|pair| pair[0].abs_diff(pair[1]) < 8)
+    {
+        walk.warnings.insert(
+            0,
+            format!(
+                "overlapping threaded slots at offsets 0x{:x} and 0x{:x}, no slots retained",
+                pair[0], pair[1]
+            ),
+        );
+        walk.locations = Vec::new();
+        walk.auth_count = 0;
+    } else if walk.slot_count != walk.locations.len() {
+        walk.warnings.insert(
+            0,
+            format!(
+                "overlapping threaded chains, {} repeated slot visits",
+                walk.slot_count - walk.locations.len()
+            ),
+        );
+    }
+    walk.warnings.truncate(MAX_WARNINGS);
     walk.slot_count = walk.locations.len();
     walk
 }
@@ -194,6 +241,123 @@ pub fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AUTH: u64 = 1 << 63;
+
+    #[test]
+    fn repeated_starts_count_each_authenticated_slot_once() {
+        let starts = ThreadStarts {
+            stride: 8,
+            starts: vec![1, 1, 1],
+        };
+        let mut reads = 0;
+        let walk = walk(&starts, 0x1000, |address| {
+            reads += 1;
+            Some(match address {
+                0x1001 => AUTH | (1 << 51),
+                0x1009 => AUTH,
+                _ => panic!("unexpected address {address:x}"),
+            })
+        });
+        assert!(reads <= 6);
+        assert_eq!(walk.locations, [1, 9]);
+        assert_eq!((walk.slot_count, walk.auth_count), (2, 2));
+        assert_eq!(walk.chains_cut, 0);
+        assert!(!walk.is_complete());
+        assert_eq!(walk.warnings.len(), 1);
+        assert!(walk.warnings[0].contains("overlap"));
+    }
+
+    #[test]
+    fn converging_chains_keep_both_prefixes_and_one_shared_tail() {
+        let starts = ThreadStarts {
+            stride: 4,
+            starts: vec![8, 0],
+        };
+        let walk = walk(&starts, 0, |address| {
+            Some(match address {
+                0 => AUTH | (4 << 51),
+                8 => 2 << 51,
+                16 => 2 << 51,
+                24 => AUTH,
+                _ => panic!("unexpected address {address:x}"),
+            })
+        });
+        assert_eq!(walk.locations, [0, 8, 16, 24]);
+        assert_eq!((walk.slot_count, walk.auth_count), (4, 2));
+        assert!(!walk.is_complete());
+        assert_eq!(walk.warnings.len(), 1);
+    }
+
+    #[test]
+    fn interleaved_chains_with_disjoint_slots_are_complete() {
+        let starts = ThreadStarts {
+            stride: 8,
+            starts: vec![11, 3],
+        };
+        let walk = walk(&starts, 0, |address| {
+            Some(match address {
+                3 => 2 << 51,
+                11 => AUTH | (2 << 51),
+                19 => AUTH,
+                27 => 0,
+                _ => panic!("unexpected address {address:x}"),
+            })
+        });
+        assert_eq!(walk.locations, [3, 11, 19, 27]);
+        assert_eq!((walk.slot_count, walk.auth_count), (4, 2));
+        assert_eq!(walk.chains_cut, 0);
+        assert!(walk.is_complete());
+        assert!(walk.warnings.is_empty());
+    }
+
+    #[test]
+    fn overlapping_byte_ranges_withhold_the_index_near_u32_max() {
+        let starts = ThreadStarts {
+            stride: 4,
+            starts: vec![u32::MAX - 5, u32::MAX - 1],
+        };
+        let walk = walk(&starts, 0, |_| Some(0));
+        assert!(walk.locations.is_empty());
+        assert_eq!((walk.slot_count, walk.auth_count), (0, 0));
+        assert!(!walk.is_complete());
+        assert!(walk.warnings[0].contains("0xfffffffa and 0xfffffffe"));
+        assert!(walk.warnings[0].contains("no slots retained"));
+    }
+
+    #[test]
+    fn exact_repeat_cannot_hide_a_later_byte_overlap() {
+        let starts = ThreadStarts {
+            stride: 4,
+            starts: vec![0, 0, 24, 20],
+        };
+        let walk = walk(&starts, 0, |address| {
+            Some(if address == 0 { AUTH } else { 0 })
+        });
+        assert!(walk.locations.is_empty());
+        assert_eq!(
+            (walk.slot_count, walk.auth_count, walk.chains_cut),
+            (0, 0, 0)
+        );
+        assert!(!walk.is_complete());
+        assert_eq!(walk.warnings.len(), 1);
+        assert!(walk.warnings[0].contains("0x14 and 0x18"));
+    }
+
+    #[test]
+    fn overlap_warning_survives_earlier_unmapped_slots() {
+        let mut starts = ThreadStarts {
+            stride: 8,
+            starts: vec![0; 100],
+        };
+        starts.starts.extend([8, 8]);
+        let walk = walk(&starts, 0, |address| (address == 8).then_some(0));
+        assert_eq!(walk.locations, [8]);
+        assert_eq!((walk.slot_count, walk.auth_count), (1, 0));
+        assert_eq!(walk.chains_cut, 100);
+        assert_eq!(walk.warnings.len(), 64);
+        assert!(walk.warnings[0].contains("overlap"));
+    }
 
     #[test]
     fn decodes_auth_and_plain_slots_by_hand() {

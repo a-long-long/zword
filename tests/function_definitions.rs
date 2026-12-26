@@ -229,6 +229,62 @@ fn a_defined_start_becomes_a_function_and_survives_new_processes() {
 }
 
 #[test]
+fn a_seeded_sweep_can_finish_by_id_after_the_definition_is_removed() {
+    for case in CASES {
+        let scratch = fixtures::Scratch::new(&format!("define-sweep-{}", case.name));
+        let path = fixtures::write(&scratch.0, case.bytes);
+        let path = path.to_str().unwrap();
+        let store = scratch.0.join("store");
+        let plain = ok(&store, &["sweep-prepare", path]);
+        assert!(plain.get("user_definitions").is_none());
+        ok(&store, &["define-function", path, "--address", case.hidden]);
+        let prepared = ok(&store, &["sweep-prepare", path]);
+        let id = prepared["binary_id"].as_str().unwrap();
+        let sweep = prepared["sweep_id"].as_str().unwrap();
+        assert_ne!(plain["sweep_id"], sweep);
+        let digest = prepared["user_definitions"].as_str().unwrap();
+        let count = prepared["candidate_count"].as_u64().unwrap();
+        assert_eq!(plain["candidate_count"], count - 1);
+
+        let slice = ok(&store, &["sweep-run", id, sweep, "--max-candidates", "1"]);
+        assert_eq!(slice["processed_this_call"], 1);
+        assert_eq!(slice["pending"], count - 1);
+        assert_eq!(slice["user_definitions"], digest);
+        ok(
+            &store,
+            &["remove-function-definition", id, "--address", case.hidden],
+        );
+        assert_eq!(ok(&store, &["sweep-prepare", id]), plain);
+        let finished = ok(&store, &["sweep-run", id, sweep, "--all", "--workers", "1"]);
+        assert_eq!(finished["stop_reason"], "finished", "{finished}");
+        assert_eq!(finished["published"], count - 1);
+        let progress = ok(&store, &["sweep-progress", id, sweep]);
+        assert_eq!(progress["sweep_id"], sweep);
+        assert_eq!(progress["user_definitions"], digest);
+        assert_eq!(progress["pending"], 0);
+        assert_eq!(progress["failed"], 0);
+        assert_eq!(progress["unsupported"], 0);
+
+        let page = ok(&store, &["sweep-page", id, sweep]);
+        let hidden = u64::from_str_radix(&case.hidden[2..], 16).unwrap();
+        let entry = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["candidate"]["address"] == hidden)
+            .unwrap();
+        assert_eq!(entry["candidate"]["confidence"], "user");
+        assert_eq!(entry["candidate"]["evidence"][0]["kind"], "user_definition");
+        assert_eq!(entry["result"]["address"], hidden);
+        assert!(entry["result"]["graph_artifact_id"].is_string(), "{entry}");
+        assert!(
+            entry["result"]["decompilation_artifact_id"].is_string(),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
 fn invalid_starts_are_refused_one_by_one_and_the_batch_keeps_the_rest() {
     for case in CASES {
         let scratch = fixtures::Scratch::new(&format!("define-invalid-{}", case.name));

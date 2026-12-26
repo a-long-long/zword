@@ -50,6 +50,14 @@
 #                   loader reads about 0.5 MiB less relocation table at every start
 #                   (benchmarks/results/speed-batch11-floor). Needs binutils 2.38 or lld 15 to link
 #                   and glibc 2.36 to run; 0 leaves it out. Other targets are not affected
+#   PGO_PAGE_ALIGN  1 (default) links Linux GNU targets with -z max-page-size=65536, so every
+#                   segment's addresses and file offsets agree modulo 64 KiB. Linux maps code
+#                   around a fault 64 KiB at a time (fault-around), aligned by address, and keeps
+#                   the file in the page cache in folios aligned by offset: with the 4 KiB default
+#                   the two disagree and each fault maps the two folios a window overlaps. The
+#                   file is the same size and the code the same; the load address becomes a
+#                   multiple of 64 KiB. 0 leaves the linker's default (AArch64 linkers already
+#                   use 64 KiB). Other targets are not affected
 #   PGO_ORDER_CODE  native Linux x86-64 GNU dist builds group the functions used in training with
 #                   the pinned toolchain's lld: first what sweep-run uses, last what only the
 #                   commands around it use. Set to 0 when using a different linker.
@@ -73,7 +81,12 @@ jobs=()
 features=${PGO_FEATURES:-}
 linkflags=""
 case "$target" in
-  *-linux-gnu*) [ "${PGO_PACK_RELOCS:-1}" = 1 ] && linkflags="-Clink-arg=-Wl,-z,pack-relative-relocs" ;;
+  *-linux-gnu*)
+    [ "${PGO_PACK_RELOCS:-1}" = 1 ] && linkflags="-Clink-arg=-Wl,-z,pack-relative-relocs"
+    if [ "${PGO_PAGE_ALIGN:-1}" = 1 ]; then
+      linkflags="${linkflags:+$linkflags }-Clink-arg=-Wl,-z,max-page-size=65536"
+    fi
+    ;;
 esac
 [ -n "$features" ] && jobs+=(--features "$features")
 exe=""
@@ -88,7 +101,8 @@ if [ -z "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
   done
 fi
 if [ -n "$linkflags" ]; then
-  base_flags="${base_flags:+$base_flags$flag_separator}$linkflags"
+  # One argument per flag; build-info.json lists them separated by spaces.
+  base_flags="${base_flags:+$base_flags$flag_separator}${linkflags// /$flag_separator}"
 fi
 if [ "${PGO_REMAP_PATHS:-0}" = 1 ]; then
   path_flags=$("${PGO_PYTHON:-python3}" scripts/release-build-paths.py flags)
@@ -222,8 +236,9 @@ sweep() { # zword, input, store, extra prepare args...
     return 0
   fi
   if [ "$order" = 1 ]; then
-    # What the sweep itself runs is kept apart, for the function order.
-    LLVM_PROFILE_FILE="$work/raw-run/%m-%p.profraw" \
+    # What the sweep itself runs is kept apart, for the function order, one
+    # file per training input (numbered like its store).
+    LLVM_PROFILE_FILE="$work/raw-run/$(printf %04d "${store##*/s}")-%m-%p.profraw" \
       zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
   else
     zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
@@ -263,9 +278,17 @@ if [ "$order" = 1 ]; then
   #   2. never run in training, but part of analysis and decompilation or
   #      of the arm64 and Mach-O paths: a real binary uses some of them;
   #   3. what only the other commands use (import, planning, the parser).
-  # Each group is ordered by symbol, so small variations in counts do not
-  # reshuffle it. LLVM prefixes local names with the compilation unit and
-  # a semicolon.
+  # Group 1 is ordered by the training inputs whose sweep ran each function,
+  # then by symbol: code that only some inputs run (one image format, one
+  # architecture, one compiler's idioms) lies together, and an input of
+  # another kind leaves those pages alone. Group 3 is ordered by symbol.
+  # Neither depends on counts, so small variations in them do not reshuffle
+  # the order. Group 2 is ordered by the kind of input its code serves (PE,
+  # then arm64, Mach-O and Go, then the x86 decoder, then the rest) and
+  # inside a kind by module path: an input uses a few of these functions,
+  # and by symbol they lay spread over the whole group, each one bringing in
+  # the pages around it. LLVM prefixes local names with the compilation unit
+  # and a semicolon.
   used() {
     "$profdata" show --all-functions --value-cutoff=1 "$1" |
       sed -nE 's/^  ([^;]*;)?([^ :]+):$/\2/p' | LC_ALL=C sort -u
@@ -273,12 +296,35 @@ if [ "$order" = 1 ]; then
   used "$work/run.profdata" > "$work/sweep-run.txt"
   used "$work/zword.profdata" > "$work/trained.txt"
   test -s "$work/sweep-run.txt"
+  # Each function's signature: the numbers of the training inputs whose
+  # sweep-run used it, in training order.
+  : > "$work/sweep-run-inputs.txt"
+  last=""
+  for raw in "$work"/raw-run/*.profraw; do
+    input=${raw##*/}
+    input=${input%%-*}
+    [ "$input" = "$last" ] && continue
+    last=$input
+    "$profdata" merge -o "$work/input.profdata" "$work/raw-run/$input"-*.profraw
+    used "$work/input.profdata" | sed "s/\$/ $input/" >> "$work/sweep-run-inputs.txt"
+  done
+  rm -f "$work/input.profdata"
+  LC_ALL=C awk 'NR == FNR { inputs[$1] = inputs[$1] " " $2; next }
+    { print (($0 in inputs) ? inputs[$0] : "~") "\t" $0 }' \
+    "$work/sweep-run-inputs.txt" "$work/sweep-run.txt" |
+    LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2 | cut -f2 > "$work/sweep-run-order.txt"
   "$profdata" show --list-below-cutoff --value-cutoff=1 "$work/zword.profdata" |
     sed -nE 's/^  ([^;]*;)?([^ :]+): \(Max = 0 .*$/\2/p' |
     LC_ALL=C awk 'tolower($0) ~ /aarch64|arm64|yaxpeax|macho|darwin|pe_eh|go_recovery|iced_x86/ ||
       /decompile|8analysis|5image|2ir|3ssa|decomp_store|5sweep|callee/' |
-    LC_ALL=C sort -u > "$work/untrained.txt"
-  LC_ALL=C awk '!seen[$0]++' "$work/sweep-run.txt" "$work/untrained.txt" "$work/trained.txt" \
+    LC_ALL=C sort -u |
+    LC_ALL=C awk '{ lower = tolower($0)
+      kind = lower ~ /pe_|coff|seh|fh4/ ? 0 :
+        lower ~ /aarch64|arm64|yaxpeax|macho|darwin|objc|go_|5go/ ? 1 : lower ~ /iced/ ? 2 : 3
+      path = index($0, "5zword")
+      print kind "\t" (path ? substr($0, path) : "~" $0) "\t" $0 }' |
+    LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2 -k3,3 | cut -f3 > "$work/untrained.txt"
+  LC_ALL=C awk '!seen[$0]++' "$work/sweep-run-order.txt" "$work/untrained.txt" "$work/trained.txt" \
     > "$work/symbols.txt"
   order_digest=$(sha256sum < "$work/symbols.txt" | cut -d' ' -f1)
   order_file="$work/$order_digest.order"

@@ -744,9 +744,15 @@ fn arm32_handlers(image: &Image) -> Option<Arm32Handlers> {
 /// code spans less than 4 GiB a row is kept as two 32-bit offsets from its
 /// lowest address: an image holds about one jump row for every 13 to 20
 /// bytes of code, most of them bytes that only look like a short jump.
+/// Dense tables with 24-bit offsets can shrink further after sorting.
 #[derive(Debug)]
 enum Sites {
-    Narrow { base: u64, rows: Vec<(u32, u32)> },
+    Packed(PackedSites),
+    Narrow {
+        base: u64,
+        span: u32,
+        rows: Vec<[u32; 2]>,
+    },
     Wide(Vec<(u64, u64)>),
 }
 
@@ -759,12 +765,13 @@ impl Default for Sites {
 impl Sites {
     /// Empty rows for code from `lowest` up to `highest`.
     fn for_code(lowest: u64, highest: u64) -> Self {
-        if highest
+        if let Some(span) = highest
             .checked_sub(lowest)
-            .is_some_and(|span| span <= u64::from(u32::MAX))
+            .and_then(|span| u32::try_from(span).ok())
         {
             Self::Narrow {
                 base: lowest,
+                span,
                 rows: Vec::new(),
             }
         } else {
@@ -773,29 +780,28 @@ impl Sites {
     }
 
     fn push(&mut self, target: u64, address: u64) {
-        if let Self::Narrow { base, rows } = self {
+        if let Self::Narrow { base, rows, .. } = self {
             let offset = |value: u64| u32::try_from(value.checked_sub(*base)?).ok();
             if let (Some(target), Some(address)) = (offset(target), offset(address)) {
-                rows.push((target, address));
+                rows.push([target, address]);
                 return;
             }
-            // A row outside the code it was made for (a wrapped address):
-            // every row is kept whole from here on.
-            let base = *base;
-            *self = Self::Wide(
-                rows.iter()
-                    .map(|&(target, address)| (base + u64::from(target), base + u64::from(address)))
-                    .collect(),
-            );
-        }
-        if let Self::Wide(rows) = self {
+        } else if let Self::Wide(rows) = self {
             rows.push((target, address));
+            return;
         }
+        // A wrapped address can be outside the range of the offsets.
+        // Keep every row whole from here on.
+        let mut rows = Vec::with_capacity(self.all().len() + 1);
+        rows.extend(self.all().iter());
+        rows.push((target, address));
+        *self = Self::Wide(rows);
     }
 
     /// Sort the rows, and give back what their growth left unused.
     fn finish(&mut self) {
         match self {
+            Self::Packed(_) => {}
             Self::Narrow { rows, .. } => {
                 rows.sort_unstable();
                 rows.shrink_to_fit();
@@ -807,9 +813,50 @@ impl Sites {
         }
     }
 
+    /// Pack the sorted rows only if the directory costs less than the
+    /// word saved per row. Check the actual offsets too, including the
+    /// return address one past the last byte of a 16 MiB segment.
+    fn pack(&mut self) {
+        let Self::Narrow { base, span, rows } = self else {
+            return;
+        };
+        let Some(&[last, _]) = rows.last() else {
+            return;
+        };
+        let windows = (last >> 8) as usize + 1;
+        let len = rows.len();
+        if *span > 1 << 24
+            || windows + 1 >= len
+            || u32::try_from(len).is_err()
+            || last > SITE_MASK
+            || rows.iter().any(|&[_, site]| site > SITE_MASK)
+        {
+            return;
+        }
+        // Overwrite each pair with one word in the same allocation.
+        // Only the directory (at most 65,537 words) is new.
+        let mut words = std::mem::take(rows).into_flattened();
+        let mut starts = Vec::with_capacity(windows + 1);
+        for i in 0..len {
+            let target = words[2 * i];
+            while starts.len() <= (target >> 8) as usize {
+                starts.push(i as u32);
+            }
+            words[i] = (target << 24) | words[2 * i + 1];
+        }
+        starts.push(len as u32);
+        words.truncate(len);
+        *self = Self::Packed(PackedSites {
+            base: *base,
+            starts: starts.into_boxed_slice(),
+            rows: words.into_boxed_slice(),
+        });
+    }
+
     fn all(&self) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows } => Rows::Narrow(*base, rows),
+            Self::Packed(table) => Rows::Packed(table, 0, 0, table.rows.len()),
+            Self::Narrow { base, rows, .. } => Rows::Narrow(*base, rows),
             Self::Wide(rows) => Rows::Wide(rows),
         }
     }
@@ -817,15 +864,24 @@ impl Sites {
     /// The rows whose target is `entry`.
     fn targeting(&self, entry: u64) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows } => {
+            Self::Packed(table) => {
+                let Some((window, range, key)) = table.window(entry) else {
+                    return Rows::Wide(&[]);
+                };
+                let rows = &table.rows[range.clone()];
+                let from = rows.partition_point(|&row| row < key);
+                let to = rows.partition_point(|&row| row <= (key | SITE_MASK));
+                Rows::Packed(table, window, range.start + from, range.start + to)
+            }
+            Self::Narrow { base, rows, .. } => {
                 let Some(entry) = entry
                     .checked_sub(*base)
                     .and_then(|offset| u32::try_from(offset).ok())
                 else {
                     return Rows::Narrow(*base, &[]);
                 };
-                let from = rows.partition_point(|&(target, _)| target < entry);
-                let to = rows.partition_point(|&(target, _)| target <= entry);
+                let from = rows.partition_point(|&[target, _]| target < entry);
+                let to = rows.partition_point(|&[target, _]| target <= entry);
                 Rows::Narrow(*base, &rows[from..to])
             }
             Self::Wide(rows) => Rows::Wide(targeted(rows, entry)),
@@ -845,9 +901,23 @@ impl Sites {
             low + rows[low..rows.len().min(low + step)].partition_point(below)
         }
         match self {
-            Self::Narrow { base, rows } => {
+            Self::Packed(table) => {
+                assert!(from <= table.rows.len());
+                if target <= table.base {
+                    return from;
+                }
+                let Some((_, range, key)) = table.window(target) else {
+                    return table.rows.len();
+                };
+                if from >= range.end {
+                    return from;
+                }
+                let start = from.max(range.start);
+                start + gallop(&table.rows[start..range.end], |&row| row < key)
+            }
+            Self::Narrow { base, rows, .. } => {
                 let target = target.saturating_sub(*base);
-                from + gallop(&rows[from..], |row| u64::from(row.0) < target)
+                from + gallop(&rows[from..], |row| u64::from(row[0]) < target)
             }
             Self::Wide(rows) => from + gallop(&rows[from..], |row| row.0 < target),
         }
@@ -855,22 +925,60 @@ impl Sites {
 
     fn slice(&self, rows: Range<usize>) -> Rows<'_> {
         match self {
-            Self::Narrow { base, rows: all } => Rows::Narrow(*base, &all[rows]),
+            Self::Packed(table) => {
+                assert!(rows.start <= rows.end && rows.end <= table.rows.len());
+                let window = table.window_of(rows.start);
+                Rows::Packed(table, window, rows.start, rows.end)
+            }
+            Self::Narrow {
+                base, rows: all, ..
+            } => Rows::Narrow(*base, &all[rows]),
             Self::Wide(all) => Rows::Wide(&all[rows]),
         }
+    }
+}
+
+/// One directory entry per 256-byte target window, then the row count.
+/// In a window the high byte of a row is the target's low byte and the
+/// remaining bits hold the site offset. Word order is still pair order.
+#[derive(Debug)]
+struct PackedSites {
+    base: u64,
+    starts: Box<[u32]>,
+    rows: Box<[u32]>,
+}
+
+const SITE_MASK: u32 = (1 << 24) - 1;
+
+impl PackedSites {
+    /// Window index, row bounds and the first possible word for a target.
+    fn window(&self, target: u64) -> Option<(usize, Range<usize>, u32)> {
+        let offset = u32::try_from(target.checked_sub(self.base)?).ok()?;
+        let window = (offset >> 8) as usize;
+        let end = *self.starts.get(window + 1)? as usize;
+        Some((window, self.starts[window] as usize..end, offset << 24))
+    }
+
+    /// At most 16 target bits index windows. A slice can start anywhere,
+    /// even across a long run of empty windows with identical starts.
+    fn window_of(&self, row: usize) -> usize {
+        self.starts.partition_point(|&start| start as usize <= row) - 1
     }
 }
 
 /// Some rows of [`Sites`].
 #[derive(Clone, Copy)]
 enum Rows<'a> {
-    Narrow(u64, &'a [(u32, u32)]),
+    /// Table, current window, first row and exclusive end.
+    Packed(&'a PackedSites, usize, usize, usize),
+    Narrow(u64, &'a [[u32; 2]]),
     Wide(&'a [(u64, u64)]),
 }
 
 impl<'a> Rows<'a> {
     fn len(self) -> usize {
         match self {
+            Self::Packed(_, _, from, end) => end - from,
             Self::Narrow(_, rows) => rows.len(),
             Self::Wide(rows) => rows.len(),
         }
@@ -883,8 +991,9 @@ impl<'a> Rows<'a> {
     /// `f` of the `(target, address)` of each row, in order.
     fn each(self, mut f: impl FnMut(u64, u64)) {
         match self {
+            Self::Packed(..) => self.iter().for_each(|(target, address)| f(target, address)),
             Self::Narrow(base, rows) => {
-                for &(target, address) in rows {
+                for &[target, address] in rows {
                     f(base + u64::from(target), base + u64::from(address));
                 }
             }
@@ -895,21 +1004,34 @@ impl<'a> Rows<'a> {
     }
 
     /// `(target, address)` of each row, in order.
-    fn iter(self) -> impl Iterator<Item = (u64, u64)> + 'a {
-        let (narrow, wide) = match self {
-            Self::Narrow(base, rows) => (Some((base, rows)), None),
-            Self::Wide(rows) => (None, Some(rows)),
-        };
-        narrow
-            .into_iter()
-            .flat_map(|(base, rows)| {
-                rows.iter().map(move |&(target, address)| {
-                    (base + u64::from(target), base + u64::from(address))
-                })
-            })
-            .chain(wide.into_iter().flatten().copied())
+    fn iter(mut self) -> impl Iterator<Item = (u64, u64)> + 'a {
+        std::iter::from_fn(move || match &mut self {
+            Self::Packed(table, window, from, end) => {
+                if *from == *end {
+                    return None;
+                }
+                if *from == table.starts[*window + 1] as usize {
+                    *window += 1;
+                    if *from == table.starts[*window + 1] as usize {
+                        *window = table.window_of(*from);
+                    }
+                }
+                let row = table.rows[*from];
+                *from += 1;
+                let target = (*window as u64) << 8 | u64::from(row >> 24);
+                Some((table.base + target, table.base + u64::from(row & SITE_MASK)))
+            }
+            Self::Narrow(base, rows) => {
+                let &[target, address] = rows.split_off_first()?;
+                Some((*base + u64::from(target), *base + u64::from(address)))
+            }
+            Self::Wide(rows) => rows.split_off_first().copied(),
+        })
     }
 }
+
+#[cfg(test)]
+mod site_tests;
 
 /// What the direct calls and jumps of an image say of the order in which a
 /// sweep analyzes its candidates: a rank under which a function comes after
@@ -2417,8 +2539,7 @@ impl CallerIndex {
     /// The instruction at `address`, when its bytes decode.
     fn decode_at(&self, address: u64) -> Option<Instruction> {
         let (bytes, length) = self.code.window(address)?;
-        let mut decoder = Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
-        let instruction = decoder.decode();
+        let instruction = crate::analysis::decode_x86(64, &bytes[..length], address);
         (instruction.code() != iced_x86::Code::INVALID).then_some(instruction)
     }
 
@@ -2516,9 +2637,7 @@ impl CallerIndex {
                     };
                 }
                 let (bytes, length) = self.code.window(address)?;
-                let mut decoder =
-                    Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
-                let instruction = decoder.decode();
+                let instruction = crate::analysis::decode_x86(64, &bytes[..length], address);
                 if instruction.code() == iced_x86::Code::INVALID {
                     return None;
                 }
@@ -2893,6 +3012,8 @@ impl CodeScan {
             }
         }
         drop(tail_jumps);
+        calls.pack();
+        jumps.pack();
         CallerIndex {
             code,
             calls,
@@ -3691,8 +3812,7 @@ fn cleared_before_returns(ir: &FunctionIr) -> ClearingRuns {
         .flat_map(|block| &block.instructions)
         .filter_map(|insn| {
             let bytes = crate::ir::decode_hex(insn.bytes.as_str())?;
-            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
-            let instruction = decoder.decode();
+            let instruction = crate::analysis::decode_x86(64, &bytes, insn.address);
             (instruction.code() != iced_x86::Code::INVALID).then_some((insn.address, instruction))
         })
         .collect();
@@ -3823,8 +3943,7 @@ pub(crate) fn writes_float_result(ir: &FunctionIr) -> bool {
 /// YMM0, ZMM0) or an x87 register, or push or pop the x87 stack; bytes
 /// that do not decode count.
 pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
-    let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
-    let instruction = decoder.decode();
+    let instruction = crate::analysis::decode_x86(64, bytes, address);
     if instruction.code() == iced_x86::Code::INVALID {
         return true;
     }

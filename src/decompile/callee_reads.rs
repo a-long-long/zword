@@ -508,7 +508,9 @@ pub(crate) fn pinned_analysis_profile(image: &Image) -> crate::analysis::Analysi
     } else if image.info.format == "pe" && image.info.architecture == "i386" {
         crate::analysis::AnalysisProfile::I386Abi
     } else if image.info.format == "elf" && image.info.architecture == "arm" {
-        crate::analysis::AnalysisProfile::Current
+        // `Current` as it was before the APCS analyzer: the answers of the
+        // plans made before it stay as they were recorded.
+        crate::analysis::AnalysisProfile::PreArm32ApcsFrames
     } else {
         crate::analysis::AnalysisProfile::PrePeUnwindInCode
     }
@@ -546,6 +548,21 @@ thread_local! {
     /// Whether the function this thread is decompiling has the Thumb
     /// coprocessor layer ([`thumb_coprocessor_reads`]).
     static THUMB_COPROCESSORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PE_ZEROED_ARGUMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope the closed reads of nested signature queries to their own
+/// profile. An old plan may share a worker and a reader with a new one.
+pub(crate) fn pe_zeroed_arguments(enabled: bool) -> PeZeroedArguments {
+    PeZeroedArguments(PE_ZEROED_ARGUMENTS.with(|layer| layer.replace(enabled)))
+}
+
+pub(crate) struct PeZeroedArguments(bool);
+
+impl Drop for PeZeroedArguments {
+    fn drop(&mut self) {
+        PE_ZEROED_ARGUMENTS.with(|layer| layer.set(self.0));
+    }
 }
 
 /// While the returned guard lives, a callee body's reads on this thread
@@ -896,8 +913,11 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     )
     .ok()?;
     let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
-    let ir =
-        crate::ir::lift_function_for_schema_x1(&graph, profile.ir_schema, image.is_arm64e_x1());
+    let ir = crate::ir::lift_function_for_schema_x1(
+        &graph,
+        profile.ir_schema,
+        image.uses_arm64e_x1_decoder(),
+    );
     let layered = thumb_coprocessor_ir(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
@@ -906,9 +926,11 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         call_results: true,
         ..BuildOptions::default()
     };
-    let mut reads = plain_reads(&ir, complete, convention, &tail_jumps, &options)?;
+    let mut reads = plain_reads(&ir, complete, convention, &tail_jumps, &options, None)?;
     reads.thumb_coprocessors = layered
-        .map(|ir| plain_reads(&ir, complete, convention, &tail_jumps, &options).unwrap_or_default())
+        .map(|ir| {
+            plain_reads(&ir, complete, convention, &tail_jumps, &options, None).unwrap_or_default()
+        })
         .filter(|layered| *layered != reads)
         .map(Box::new);
     Some(reads)
@@ -925,6 +947,178 @@ fn thumb_coprocessor_ir(
         .then(|| crate::ir::lift_function_for_schema_thumb_coprocessors(graph, schema))
 }
 
+/// Registers whose only uses are the low 32 bits read twice for a
+/// self-zeroing XOR or SUB, including its corresponding flag computation.
+/// The ordinary summary skips the binary operation but counts each
+/// extract as a read. Construction counts all operands and terminators,
+/// including duplicate operands. Require every use of the incoming value
+/// to be one of these extracts and every use of an extract to be one of
+/// these pairs. A store, another slice, a join or a forwarded register
+/// therefore keeps the original answer.
+fn zeroed_pe_arguments(function: &Function, reads: &BodyReads) -> u32 {
+    use crate::ir::FlagRule;
+
+    #[derive(Default, Copy, Clone)]
+    struct Uses {
+        incoming: u64,
+        extracts: u64,
+        low: u64,
+        paired: u64,
+        zeroed: bool,
+    }
+    let mut uses = [Uses::default(); 4];
+    let index = |id| {
+        let Op::LiveIn(var) = function.value(id).op else {
+            return None;
+        };
+        let Variable::Register { root } = &function.vars[usize::from(var)].variable else {
+            return None;
+        };
+        argument_registers(CallConvention::MicrosoftX64)
+            .iter()
+            .position(|reg| *reg == root)
+    };
+    let low = |id| match function.value(id).op {
+        Op::Extract { lo: 0, v } if function.value(id).bits == 32 => Some(v),
+        _ => None,
+    };
+    for (id, value) in function.values.iter().enumerate() {
+        let (a, b, zeroed) = match value.op {
+            Op::LiveIn(_) => {
+                if let Some(i) = index(id as ValueId) {
+                    uses[i].incoming += u64::from(value.uses);
+                }
+                continue;
+            }
+            Op::Extract { lo: 0, v } if value.bits == 32 => {
+                if let Some(i) = index(v) {
+                    uses[i].extracts += 1;
+                    // An unused extraction might be a standalone read.
+                    uses[i].low += u64::from(value.uses.max(1));
+                }
+                continue;
+            }
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) => (a, b, true),
+            Op::Flags {
+                rule: FlagRule::X86Logic,
+                op: BinaryOp::Xor,
+                a,
+                b,
+                prev: None,
+            }
+            | Op::Flags {
+                rule: FlagRule::X86Subtract,
+                op: BinaryOp::Subtract,
+                a,
+                b,
+                prev: None,
+            } => (a, b, false),
+            _ => continue,
+        };
+        if let Some(input) = low(a)
+            && low(b) == Some(input)
+            && let Some(i) = index(input)
+        {
+            uses[i].paired += 2;
+            uses[i].zeroed |= zeroed;
+        }
+    }
+    let mut mask = 0;
+    for (i, counts) in uses.iter().enumerate() {
+        // Removing a high position can hide lower positions too. A
+        // whole-register return alias, for example, is absent from
+        // body_reads but is still counted by the SSA return terminator.
+        if counts.incoming != 0 && reads.direct & (1 << i) == 0 {
+            return 0;
+        }
+        if counts.zeroed && counts.incoming == counts.extracts && counts.low == counts.paired {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// Shortening a forwarded call could also hide a lower argument of a
+/// wrapper. Follow just one direct Microsoft x64 call, with no alternate
+/// exits or unknown uses. Each register the wrapper does not already
+/// count must be unused or passed exactly once, unchanged as itself.
+fn transparent_pe_wrapper(function: &Function, reads: &BodyReads) -> bool {
+    let [(destination, _)] = reads.forwarded.as_slice() else {
+        return false;
+    };
+    let mut calls = function.values.iter().filter_map(|value| match &value.op {
+        Op::Call(site) => Some(site),
+        _ => None,
+    });
+    let Some(site) = calls.next() else {
+        return false;
+    };
+    if calls.next().is_some()
+        || site.convention != Some(CallConvention::MicrosoftX64)
+        || site.target
+            != (Target::Direct {
+                address: *destination,
+            })
+    {
+        return false;
+    }
+    let registers = argument_registers(CallConvention::MicrosoftX64);
+    for (id, value) in function.values.iter().enumerate() {
+        let Op::LiveIn(var) = value.op else { continue };
+        if value.uses == 0 {
+            continue;
+        }
+        let Some(i) = registers.iter().position(|root| function.var_is(var, root)) else {
+            continue;
+        };
+        if reads.direct & (1 << i) == 0
+            && (value.uses != 1
+                || !site
+                    .args
+                    .iter()
+                    .any(|arg| arg.loc == ArgLoc::Register(var) && arg.value == id as ValueId))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// An integer mask cannot establish the last position when floating
+/// registers or incoming stack slots participate. The stack summary is
+/// a lower bound. Keep the old count for accesses in a stack-using
+/// function even beyond its tracked range or through an unresolved alias.
+fn pe_register_arguments_only(function: &Function, reads: &BodyReads) -> bool {
+    if reads.stack != 0
+        || !reads.stack_forwarded.is_empty()
+        || reads.stack_widths.bytes.iter().any(|&width| width != 0)
+    {
+        return false;
+    }
+    let mut stack = false;
+    for var in &function.vars {
+        if let Variable::Register { root } = &var.variable {
+            if ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()) {
+                return false;
+            }
+            stack |= root == "rsp";
+        }
+    }
+    !stack
+        || !function.values.iter().any(|value| {
+            matches!(
+                value.op,
+                Op::Load { .. } | Op::Store { .. } | Op::Intrinsic { .. }
+            )
+        })
+}
+
+#[derive(Default)]
+struct PeProof {
+    zeroed: u32,
+    transparent: bool,
+}
+
 /// The reads of one lift of a body and their exactness ([`analyze`]);
 /// `None` when the function cannot be built.
 fn plain_reads(
@@ -933,6 +1127,7 @@ fn plain_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
     options: &BuildOptions,
+    proof: Option<&mut PeProof>,
 ) -> Option<BodyReads> {
     let lifted = ir
         .blocks
@@ -942,6 +1137,50 @@ fn plain_reads(
     let build = ssa_build::build(ir, options).ok()?;
     let mut reads = body_reads(&build.function, convention, tail_jumps);
     reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, tail_jumps);
+    if let Some(proof) = proof
+        && convention == CallConvention::MicrosoftX64
+        && pe_register_arguments_only(&build.function, &reads)
+        && build.function.unknown_count() == 0
+        && build.function.blocks.iter().all(|block| {
+            matches!(
+                block.term,
+                Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return { .. }
+            )
+        })
+    {
+        if reads.exact
+            && reads.direct != 0
+            && reads.forwarded.is_empty()
+            && build.function.issues.is_empty()
+        {
+            proof.zeroed = zeroed_pe_arguments(&build.function, &reads);
+        } else if !reads.forwarded.is_empty()
+            && build.function.issues.iter().all(|issue| {
+                matches!(
+                    issue.kind,
+                    IssueKind::SourcePartial | IssueKind::InferredCallAbi
+                )
+            })
+            && ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .all(|insn| {
+                    insn.status == crate::ir::LiftStatus::Exact
+                        || matches!(
+                            insn.effects.as_slice(),
+                            [Effect::AbiCall {
+                                convention: CallConvention::MicrosoftX64,
+                                target: crate::ir::ControlTarget::Direct { .. },
+                                go_evidence: None,
+                                ..
+                            }]
+                        )
+                })
+        {
+            proof.transparent = transparent_pe_wrapper(&build.function, &reads);
+        }
+    }
     Some(reads)
 }
 
@@ -953,7 +1192,9 @@ fn plain_reads(
 /// argument register, and a traversal cut short may miss a read. Asked
 /// only by the valid-C layer (`closed_argument_reads`).
 pub fn analyze_closed(image: &Image, entry: u64, convention: CallConvention) -> Option<ClosedBody> {
-    analyze_pair(image, entry, convention).1
+    analyze_pair(image, entry, convention, false)
+        .1
+        .map(CachedBody::original)
 }
 
 /// A closed body ([`analyze_closed`]): the reads of a body of the image's
@@ -964,6 +1205,24 @@ pub enum ClosedBody {
     Thunk,
 }
 
+/// The PE proof distinguishes a wrapper from a terminal answer. The
+/// public, unlayered summary is identical for both kinds of body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedBody {
+    Body(BodyReads),
+    Wrapper(BodyReads),
+    Thunk,
+}
+
+impl CachedBody {
+    fn original(self) -> ClosedBody {
+        match self {
+            Self::Body(reads) | Self::Wrapper(reads) => ClosedBody::Body(reads),
+            Self::Thunk => ClosedBody::Thunk,
+        }
+    }
+}
+
 /// [`analyze`] and [`analyze_closed`] of one function from one traversal
 /// and lift: the closed answer is the plain one when nothing needed
 /// modeling, and is built again only over a modeled x87 clearing run.
@@ -971,7 +1230,8 @@ fn analyze_pair(
     image: &Image,
     entry: u64,
     convention: CallConvention,
-) -> (Option<BodyReads>, Option<ClosedBody>) {
+    pe_zeroed: bool,
+) -> (Option<BodyReads>, Option<CachedBody>) {
     let Some(profile) = super::profile::profile(super::profile::NATIVE_HIR_PROFILE) else {
         return (None, None);
     };
@@ -989,8 +1249,11 @@ fn analyze_pair(
     // image's code (its traversal stops at its jump): the walk asks the
     // import's prototype (`resolve_closed`).
     let thunk = !complete && is_import_thunk(&graph);
-    let ir =
-        crate::ir::lift_function_for_schema_x1(&graph, profile.ir_schema, image.is_arm64e_x1());
+    let ir = crate::ir::lift_function_for_schema_x1(
+        &graph,
+        profile.ir_schema,
+        image.uses_arm64e_x1_decoder(),
+    );
     let layered = thumb_coprocessor_ir(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     let x86 = super::x87::is_x86(&graph.architecture);
@@ -1009,17 +1272,32 @@ fn analyze_pair(
     // `StoredReads::closed_body` keeps it for `StoredReads::body`, so an
     // AAPCS32 caller's question (`argument_reads`) gets the same answer
     // whichever question about the callee came first.
-    let plain = plain_reads(&ir, complete, convention, &tail_jumps, &options).map(|mut reads| {
+    let mut proof = PeProof::default();
+    let plain = plain_reads(
+        &ir,
+        complete,
+        convention,
+        &tail_jumps,
+        &options,
+        (complete
+            && pe_zeroed
+            && image.info.format == "pe"
+            && image.info.architecture == "x86_64"
+            && matches!(image.pe_hybrid_status(), Ok(None)))
+        .then_some(&mut proof),
+    )
+    .map(|mut reads| {
         reads.thumb_coprocessors = layered
             .map(|ir| {
-                plain_reads(&ir, complete, convention, &tail_jumps, &options).unwrap_or_default()
+                plain_reads(&ir, complete, convention, &tail_jumps, &options, None)
+                    .unwrap_or_default()
             })
             .filter(|layered| *layered != reads)
             .map(Box::new);
         reads
     });
     if thunk {
-        return (plain, Some(ClosedBody::Thunk));
+        return (plain, Some(CachedBody::Thunk));
     }
     if !complete {
         return (plain, None);
@@ -1034,7 +1312,15 @@ fn analyze_pair(
         })
     };
     if !unmodeled(&ir) {
-        let closed = plain.clone().map(ClosedBody::Body);
+        // Keep the lower bound and all older profiles unchanged.
+        let closed = plain.clone().map(|mut reads| {
+            reads.direct &= !proof.zeroed;
+            if proof.transparent {
+                CachedBody::Wrapper(reads)
+            } else {
+                CachedBody::Body(reads)
+            }
+        });
         return (plain, closed);
     }
     if !x86 {
@@ -1044,7 +1330,7 @@ fn analyze_pair(
     if super::x87::model_clearing(&mut modeled) == 0 || unmodeled(&modeled) {
         return (plain, None);
     }
-    let closed = read(&modeled).map(ClosedBody::Body);
+    let closed = read(&modeled).map(CachedBody::Body);
     (plain, closed)
 }
 
@@ -1093,8 +1379,8 @@ pub struct StoredReads {
     /// Second-result answers (the pair-results layer), by entry.
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
-    /// convention.
-    closed: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<ClosedBody>>>,
+    /// convention and the PE x64 zeroing rule used by the querying plan.
+    closed: Mutex<HashMap<(u64, Discriminant<CallConvention>, bool), Option<CachedBody>>>,
     /// The same answers where a caller may hand the result on (the
     /// source-structure layer), by entry.
     unread_handed_on: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
@@ -1103,6 +1389,9 @@ pub struct StoredReads {
     /// The image's ARM32 direct-call index (the called-starts layer),
     /// built on first use; `Some(None)` when the image has none.
     arm32_calls: Mutex<Option<Option<Arc<super::arm32_calls::Arm32Calls>>>>,
+    /// What the direct callers of the image's Thumb functions put in their
+    /// argument registers (the caller-widths layer), built on first use.
+    arm32_caller_widths: Mutex<Option<Option<Arc<super::arm32_caller_widths::CallerWidths>>>>,
     /// Starts inferred by the ARM32 ELF discovery from direct tail jumps,
     /// sorted by address. The query is used only by the tail-entry layer.
     arm32_tail_entries: Mutex<Option<Vec<(u64, crate::arm32::ArmMode)>>>,
@@ -1256,6 +1545,7 @@ impl StoredReads {
             unread_handed_on: Mutex::new(HashMap::new()),
             asked: Mutex::new(Vec::new()),
             arm32_calls: Mutex::new(None),
+            arm32_caller_widths: Mutex::new(None),
             arm32_tail_entries: Mutex::new(None),
             unwind: Mutex::new(None),
             exports: Mutex::new(None),
@@ -1466,29 +1756,75 @@ impl StoredReads {
     /// (the called-starts layer, see `arm32_calls`), from the image's
     /// direct-call index, built once; `false` when the image has none.
     pub fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
-        let index = {
-            let mut calls = self
-                .arm32_calls
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            match &*calls {
-                Some(known) => known.clone(),
-                None => {
-                    let Some(image) = self.image() else {
-                        return false;
-                    };
-                    let built = super::arm32_calls::Arm32Calls::build(image).map(Arc::new);
-                    if image.capture_failure().is_some() {
-                        // An index cut short by a failed read of the
-                        // verified capture is not kept.
-                        return false;
-                    }
-                    *calls = Some(built.clone());
-                    built
-                }
+        self.image()
+            .is_some_and(|image| image.info.architecture == "arm")
+            && self
+                .arm_calls(&[])
+                .is_some_and(|index| index.called(address, mode))
+    }
+
+    /// The direct-call index of the ARM32 or AArch64 image, when it has one.
+    /// `starts` are the functions the image lists, if it does; every call for
+    /// one image gives the same.
+    pub(super) fn arm_calls(&self, starts: &[u64]) -> Option<Arc<super::arm32_calls::Arm32Calls>> {
+        use super::arm32_calls::Arm32Calls;
+        let mut calls = self
+            .arm32_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(known) = &*calls {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let a64 = crate::aarch64::is_aarch64(&image.info.architecture);
+        let built = if a64 {
+            if starts.is_empty() {
+                Arm32Calls::of_aarch64(image)
+            } else if starts.len() <= Arm32Calls::MAX_ARGUMENT_STARTS {
+                Some(Arm32Calls::of_aarch64_starts(starts))
+            } else {
+                None
             }
-        };
-        index.is_some_and(|index| index.called(address, mode))
+        } else {
+            Arm32Calls::build(image)
+        }
+        .map(Arc::new);
+        if image.capture_failure().is_some() || a64 && super::cancel::requested() {
+            // Never publish a cancelled scan or a failed capture read.
+            return None;
+        }
+        *calls = Some(built.clone());
+        built
+    }
+
+    /// A reader of `image` alone (tests).
+    #[cfg(test)]
+    pub(crate) fn of_image(image: Image) -> Self {
+        let reads = Self::new(PathBuf::new(), String::new());
+        assert!(reads.image.set(Some(Box::new(image))).is_ok());
+        reads
+    }
+
+    /// The caller-widths index of an ARM32 ELF executable, built once.
+    pub(super) fn arm32_caller_widths(
+        &self,
+    ) -> Option<Arc<super::arm32_caller_widths::CallerWidths>> {
+        let calls = self.arm_calls(&[])?;
+        let mut widths = self
+            .arm32_caller_widths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(known) = &*widths {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let built = super::arm32_caller_widths::CallerWidths::build(image, &calls).map(Arc::new);
+        if image.capture_failure().is_some() || super::cancel::requested() {
+            // Never publish a cancelled scan or a failed capture read.
+            return None;
+        }
+        *widths = Some(built.clone());
+        built
     }
 
     pub fn discovered_arm32_tail_entry(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
@@ -1985,7 +2321,12 @@ impl StoredReads {
         Some(mask)
     }
 
-    fn closed_body(&self, entry: u64, convention: CallConvention) -> Option<ClosedBody> {
+    fn closed_body(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        pe_zeroed: bool,
+    ) -> Option<CachedBody> {
         // A body the Thumb coprocessor layer reads differently is not
         // closed for a caller under the layer: the earlier lift modeled a
         // word of the coprocessor space as an operation it is not.
@@ -1996,7 +2337,7 @@ impl StoredReads {
         {
             return None;
         }
-        let key = (entry, std::mem::discriminant(&convention));
+        let key = (entry, std::mem::discriminant(&convention), pe_zeroed);
         if let Some(known) = self
             .closed
             .lock()
@@ -2006,7 +2347,7 @@ impl StoredReads {
             return known.clone();
         }
         let image = self.image()?;
-        let (plain, found) = analyze_pair(image, entry, convention);
+        let (plain, found) = analyze_pair(image, entry, convention, pe_zeroed);
         if image.capture_failure().is_some() {
             // As for `body`: an answer a failed read cut short is not kept.
             return found;
@@ -2018,7 +2359,7 @@ impl StoredReads {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if bodies.len() < MAX_CACHED {
-                bodies.entry(key).or_insert(plain);
+                bodies.entry((key.0, key.1)).or_insert(plain);
             }
         }
         let mut closed = self
@@ -2042,9 +2383,17 @@ impl StoredReads {
         convention: CallConvention,
         import_reads: impl FnMut(u64) -> Option<u32>,
     ) -> Option<u32> {
+        let mut eligible = convention == CallConvention::MicrosoftX64
+            && PE_ZEROED_ARGUMENTS.with(std::cell::Cell::get);
         resolve_closed(
             entry,
-            |address| self.closed_body(address, convention),
+            |address| {
+                let body = self.closed_body(address, convention, eligible)?;
+                // A wrapper has one destination. At the first other body,
+                // every remaining path uses the original summaries.
+                eligible &= matches!(body, CachedBody::Wrapper(_));
+                Some(body.original())
+            },
             import_reads,
         )
     }

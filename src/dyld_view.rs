@@ -26,7 +26,7 @@ use crate::{
     dyld_reader::{self, DyldFiles, FileRole, ImportRoot},
     dyld_sparse::{self, RangeRecord, SourceRole, SparseManifest, SparseSource},
     image::Image,
-    native_view, onecall, store,
+    native_view, onecall, snapshot_verify, store,
 };
 
 const MAGIC: &[u8; 8] = b"ZWDYV001";
@@ -462,67 +462,88 @@ pub fn select_cache_aware(
     ))
 }
 
-type ResolvedKey = (PathBuf, PathBuf, u64, Option<std::time::SystemTime>);
-/// Size and modification time of a pinned file when it was verified.
-type FileStamp = (u64, Option<std::time::SystemTime>);
-type ResolvedView = (
-    PathBuf,
-    u64,
-    Vec<PathBuf>,
-    DyldOpenOptions,
-    Vec<Option<FileStamp>>,
-);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    (metadata.is_file() && !metadata.file_type().is_symlink())
-        .then(|| (metadata.len(), metadata.modified().ok()))
+struct ResolvedView {
+    root: PathBuf,
+    descriptor: PathBuf,
+    descriptor_stamp: snapshot_verify::Stamp,
+    parent: PathBuf,
+    image_index: u64,
+    companions: Vec<PathBuf>,
+    options: DyldOpenOptions,
+    stamps: Vec<snapshot_verify::Stamp>,
 }
 
-fn pinned_files<'a>(
-    parent: &'a PathBuf,
+/// A replacement can preserve the file size, UUID and modification time.
+/// Include the file object and change time in both the resolution and
+/// decoded view caches.
+fn file_stamp(path: &Path) -> Option<snapshot_verify::Stamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || store::is_redirect(&metadata) {
+        return None;
+    }
+    snapshot_verify::stamp_path(path).ok()
+}
+
+/// The files in the order DyldFiles::open_explicit opens them.
+pub(crate) fn full_sources<'a>(
+    parent: &'a Path,
     companions: &'a [PathBuf],
-    options: &'a DyldOpenOptions,
-) -> impl Iterator<Item = &'a PathBuf> {
-    std::iter::once(parent)
-        .chain(companions)
-        .chain(options.symbols.as_ref())
+    symbols: Option<&'a Path>,
+) -> impl Iterator<Item = (FileRole, &'a Path)> {
+    std::iter::once((FileRole::Main, parent))
+        .chain(
+            companions
+                .iter()
+                .map(|path| (FileRole::Subcache, path.as_path())),
+        )
+        .chain(symbols.map(|path| (FileRole::Symbols, path)))
+}
+
+pub(crate) fn source_stamps(
+    parent: &Path,
+    companions: &[PathBuf],
+    symbols: Option<&Path>,
+) -> Option<Vec<snapshot_verify::Stamp>> {
+    // Both lookups and insertions require these stamps. Full verification
+    // must bypass even a memo populated before it was requested.
+    if std::env::var_os("ZWORD_FULL_VERIFY").is_some_and(|value| value == "1") {
+        return None;
+    }
+    full_sources(parent, companions, symbols)
+        .map(|(_, path)| file_stamp(path))
+        .collect()
 }
 
 /// Store-verified dyld views of this process, by descriptor.
-fn resolved_views() -> &'static std::sync::Mutex<Vec<(ResolvedKey, ResolvedView)>> {
-    static VIEWS: std::sync::OnceLock<std::sync::Mutex<Vec<(ResolvedKey, ResolvedView)>>> =
+fn resolved_views() -> &'static std::sync::Mutex<Vec<Arc<ResolvedView>>> {
+    static VIEWS: std::sync::OnceLock<std::sync::Mutex<Vec<Arc<ResolvedView>>>> =
         std::sync::OnceLock::new();
     VIEWS.get_or_init(Default::default)
 }
 
-fn resolved_key(root: &Path, descriptor: &Path) -> Option<ResolvedKey> {
-    let metadata = std::fs::metadata(descriptor).ok()?;
-    Some((
-        root.to_owned(),
-        descriptor.to_owned(),
-        metadata.len(),
-        metadata.modified().ok(),
-    ))
-}
-
 /// A dyld view this process already resolved and verified in `root`.
 pub(crate) fn resolved(root: &Path, descriptor: &Path) -> Option<native_view::ImageSource> {
-    let key = resolved_key(root, descriptor)?;
-    let views = resolved_views().lock().ok()?;
-    let (_, (parent, image_index, companions, options, stamps)) =
-        views.iter().find(|(cached, _)| *cached == key)?;
-    // Each pinned file must still be the file verification hashed: same
-    // size and modification time. A rewritten or replaced store object
-    // falls back to full verification, so a long-lived server notices it.
-    let unchanged = pinned_files(parent, companions, options)
-        .zip(stamps)
-        .all(|(path, stamp)| stamp.is_some() && file_stamp(path) == *stamp);
-    unchanged.then(|| native_view::ImageSource::Dyld {
-        parent: parent.clone(),
-        image_index: *image_index,
-        companions: companions.clone(),
-        options: options.clone(),
+    // A native input misses without opening any files. Release the lock
+    // before checking the descriptor and each of its verified dependencies.
+    let view = resolved_views()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|view| view.root == root && view.descriptor == descriptor)
+        .cloned()?;
+    if file_stamp(descriptor)? != view.descriptor_stamp {
+        return None;
+    }
+    let current = source_stamps(
+        &view.parent,
+        &view.companions,
+        view.options.symbols.as_deref(),
+    )?;
+    (current == view.stamps).then(|| native_view::ImageSource::Dyld {
+        parent: view.parent.clone(),
+        image_index: view.image_index,
+        companions: view.companions.clone(),
+        options: view.options.clone(),
     })
 }
 
@@ -537,27 +558,27 @@ pub(crate) fn remember_resolved(root: &Path, descriptor: &Path, source: &native_
     else {
         return;
     };
-    let Some(key) = resolved_key(root, descriptor) else {
+    let Some(descriptor_stamp) = file_stamp(descriptor) else {
         return;
     };
-    let stamps = pinned_files(parent, companions, options)
-        .map(|path| file_stamp(path))
-        .collect();
+    let Some(stamps) = source_stamps(parent, companions, options.symbols.as_deref()) else {
+        return;
+    };
     if let Ok(mut views) = resolved_views().lock() {
-        views.retain(|(cached, _)| *cached != key);
+        views.retain(|view| view.root != root || view.descriptor != descriptor);
         if views.len() >= 16 {
             views.remove(0);
         }
-        views.push((
-            key,
-            (
-                parent.clone(),
-                *image_index,
-                companions.clone(),
-                options.clone(),
-                stamps,
-            ),
-        ));
+        views.push(Arc::new(ResolvedView {
+            root: root.to_owned(),
+            descriptor: descriptor.to_owned(),
+            descriptor_stamp,
+            parent: parent.clone(),
+            image_index: *image_index,
+            companions: companions.clone(),
+            options: options.clone(),
+            stamps,
+        }));
     }
 }
 
@@ -1750,6 +1771,42 @@ pub(crate) fn v2_pinned_companions(
     Ok((companions, full_family_fallback))
 }
 
+pub(crate) fn v2_selection_warnings(
+    warnings: &mut Vec<String>,
+    files: &DyldFiles,
+    full_family_fallback: bool,
+    omitted_files: usize,
+) {
+    if files.architecture == dyld_cache::ARM64E_X1 {
+        // The descriptor reopens only pinned sources. For x1, report
+        // intentional omissions separately from actual family issues.
+        if omitted_files != 0 {
+            warnings.retain(|issue| issue != dyld_reader::INCOMPLETE_COMPANIONS);
+        }
+        let view: BTreeSet<_> = warnings.iter().map(String::as_str).collect();
+        let additional: Vec<_> = files
+            .issues
+            .iter()
+            .filter(|issue| !view.contains(issue.as_str()))
+            .cloned()
+            .collect();
+        warnings.extend(additional);
+    } else {
+        warnings.extend(files.issues.iter().cloned());
+    }
+    if full_family_fallback {
+        warnings.push(
+            "selected image backing metadata was incomplete; pinned the full available cache family"
+                .to_owned(),
+        );
+    }
+    if omitted_files != 0 {
+        warnings.push(format!(
+            "{omitted_files} cache family files are not pinned: cache-wide names, cross-image targets, or pointers into them may be unavailable"
+        ));
+    }
+}
+
 pub(crate) fn open_cache_image_from_files(
     root: &Path,
     files: &DyldFiles,
@@ -1829,19 +1886,8 @@ pub(crate) fn open_cache_image_from_files(
         &companions,
         symbols,
     )?;
-    warnings.extend(files.issues.iter().cloned());
-    if full_family_fallback {
-        warnings.push(
-            "selected image backing metadata was incomplete; pinned the full available cache family"
-                .to_owned(),
-        );
-    }
     let omitted_files = family.files.saturating_sub(cache_files);
-    if omitted_files != 0 {
-        warnings.push(format!(
-            "{omitted_files} cache family files are not pinned: cache-wide names, cross-image targets, or pointers into them may be unavailable"
-        ));
-    }
+    v2_selection_warnings(&mut warnings, files, full_family_fallback, omitted_files);
     Ok(OpenedCacheImage {
         binary_id: snapshot.binary_id,
         snapshot: snapshot.path,

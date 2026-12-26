@@ -1955,10 +1955,12 @@ pub(crate) fn encode_batch(
     // first attempt rejected a bounded row, use the JSON just written.
     let compact = bounded_compact
         || (compressed && !bounded_json && encode_compact_rows(rows, &mut compact_rows));
-    let level = crate::capsule::draft_deflate_level(results, 9);
     let (destination, sha256) = if compact {
+        // Compact rows are mostly raw SHA-256 pins, which deflate does not
+        // shrink: level 9 left them at 100.2% of their size. Stored deflate
+        // blocks keep the format and every reader, and cost a copy.
         let mut deflater =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
         deflater.write_all(&compact_rows)?;
         body = deflater.finish()?;
         let digest = body_digest(&body);
@@ -1967,6 +1969,7 @@ pub(crate) fn encode_batch(
             digest,
         )
     } else if compressed {
+        let level = crate::capsule::draft_deflate_level(results, 9);
         let mut deflater =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
         deflater.write_all(&body)?;

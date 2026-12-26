@@ -1295,3 +1295,227 @@ fn dyld_cache_reader_survives_hostile_mutation() {
         Ok(outcome)
     });
 }
+
+/// Mutated ELF32 ARM relocatable objects (header, section headers, symbol
+/// and relocation tables) through the object layout and the image reader
+/// that opens its result: no panic, a bounded report, and an image no
+/// larger than the layout budget (four times the object plus 64 MiB) and
+/// the report. Two built seeds lean on that bound: section headers that
+/// share one 4 KiB name, and imports with 4 KiB names that Thumb code
+/// jumps to and A32 code calls (three copies of each name).
+#[test]
+fn arm32_relocatable_objects_survive_hostile_mutation() {
+    let mut seeds = Vec::new();
+    for name in [
+        "arm32_kmod/kmod-arm.ko",
+        "arm32_kmod/kmod-thumb.ko",
+        "arm32_apcs/apcs-O0.o",
+        "arm32_apcs/apcs-O2.o",
+        "arm32_apcs/pg-O0.o",
+        "arm32_apcs/pg-O2.o",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let bytes = std::fs::read(path).unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let table = word(32);
+        let count = usize::from(u16::from_le_bytes([bytes[48], bytes[49]]));
+        let length = bytes.len();
+        let mut seed = common::Seed::new(name, bytes.clone())
+            .words(16..24, 2, false)
+            .words(24..40, 4, false)
+            .words(40..52, 2, false)
+            .words(table..table + count * 40, 4, false)
+            .cuts(&[16, 51, 52, table, table + 40, table + 79, length - 1]);
+        for index in 0..count {
+            let header = table + index * 40;
+            let (kind, offset, size) = (word(header + 4), word(header + 16), word(header + 20));
+            match kind {
+                // SHT_SYMTAB: name, value, size; then info, other, shndx.
+                2 => {
+                    seed = seed.words(offset..offset + size, 4, false).words(
+                        offset..offset + size,
+                        2,
+                        false,
+                    );
+                }
+                // SHT_REL, SHT_RELA.
+                9 | 4 => seed = seed.words(offset..offset + size, 4, false),
+                _ => {}
+            }
+            seed = seed.cuts(&[offset, offset + size / 2]);
+        }
+        seeds.push(seed);
+    }
+    // 400 one-byte sections named by one 4 KiB string (the section-name
+    // table is section 1).
+    {
+        let count = 401usize;
+        let mut bytes = vec![0u8; 52];
+        bytes[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+        bytes[16] = 1;
+        bytes[18] = 40;
+        bytes[20] = 1;
+        bytes[40] = 52;
+        bytes[46] = 40;
+        bytes[48..50].copy_from_slice(&(count as u16 + 1).to_le_bytes());
+        bytes[50] = 1;
+        bytes.extend_from_slice(&[b'n'; 4096]);
+        let table = bytes.len();
+        bytes[32..36].copy_from_slice(&(table as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 40]);
+        for index in 0..count {
+            let (kind, flags) = if index == 0 { (3u32, 0u32) } else { (1, 2) };
+            let size: u32 = if index == 0 { 4096 } else { 1 };
+            let mut header = [0u8; 40];
+            header[4..8].copy_from_slice(&kind.to_le_bytes());
+            header[8..12].copy_from_slice(&flags.to_le_bytes());
+            header[16..20].copy_from_slice(&52u32.to_le_bytes());
+            header[20..24].copy_from_slice(&size.to_le_bytes());
+            header[32..36].copy_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&header);
+        }
+        let length = bytes.len();
+        seeds.push(
+            common::Seed::new("shared_section_names", bytes)
+                .words(24..52, 2, false)
+                .words(table..table + 40 * 8, 4, false)
+                .words(length - 80..length, 4, false)
+                .cuts(&[table, table + 40, length - 1]),
+        );
+    }
+    // 200 undefined symbols with distinct 4 KiB names, each called from
+    // A32 code and jumped to from Thumb code. Sections: A32 code, T32
+    // code, their REL tables, .symtab, .strtab.
+    {
+        let count = 200u32;
+        let mut state = 0x2545_f491u32;
+        let mut strings: Vec<u8> = (0..16 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                b'a' + (state % 26) as u8
+            })
+            .collect();
+        strings[0] = 0;
+        strings[1..7].copy_from_slice(b"$a\0$t\0");
+        let mut symbols = vec![0u8; 16 * 3];
+        symbols[16..20].copy_from_slice(&1u32.to_le_bytes());
+        symbols[16 + 14] = 1;
+        symbols[32..36].copy_from_slice(&4u32.to_le_bytes());
+        symbols[32 + 14] = 2;
+        for index in 0..count {
+            let mut row = [0u8; 16];
+            row[0..4].copy_from_slice(&(8 + index * 32).to_le_bytes());
+            row[12] = 0x10;
+            symbols.extend_from_slice(&row);
+        }
+        let arm: Vec<u8> = 0xebff_fffeu32.to_le_bytes().repeat(count as usize);
+        let thumb: Vec<u8> = [0xff, 0xf7, 0xfe, 0xbf].repeat(count as usize);
+        let rel = |kind: u32| -> Vec<u8> {
+            (0..count)
+                .flat_map(|index| {
+                    let mut row = [0u8; 8];
+                    row[0..4].copy_from_slice(&(index * 4).to_le_bytes());
+                    row[4..8].copy_from_slice(&(((index + 3) << 8) | kind).to_le_bytes());
+                    row
+                })
+                .collect()
+        };
+        // (type, flags, bytes, link, info, align, entry size)
+        let parts: [(u32, u32, Vec<u8>, u32, u32, u32, u32); 6] = [
+            (1, 6, arm, 0, 0, 4, 0),
+            (1, 6, thumb, 0, 0, 2, 0),
+            (9, 0, rel(28), 5, 1, 4, 8),
+            (9, 0, rel(30), 5, 2, 4, 8),
+            (2, 0, symbols, 6, 3, 4, 16),
+            (3, 0, strings, 0, 0, 1, 0),
+        ];
+        let mut bytes = vec![0u8; 52];
+        bytes[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+        bytes[16] = 1;
+        bytes[18] = 40;
+        bytes[20] = 1;
+        bytes[40] = 52;
+        bytes[46] = 40;
+        bytes[48] = 7;
+        let mut headers = vec![0u8; 40];
+        let mut fields = Vec::new();
+        for (kind, flags, data, link, info, align, entry) in parts {
+            if kind != 1 && kind != 3 {
+                fields.push(bytes.len()..bytes.len() + data.len().min(1024));
+            }
+            for value in [
+                0,
+                kind,
+                flags,
+                0,
+                bytes.len() as u32,
+                data.len() as u32,
+                link,
+                info,
+                align,
+                entry,
+            ] {
+                headers.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&data);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+        }
+        let table = bytes.len();
+        bytes[32..36].copy_from_slice(&(table as u32).to_le_bytes());
+        bytes.extend_from_slice(&headers);
+        let mut seed = common::Seed::new("long_import_names", bytes)
+            .words(table..table + headers.len(), 4, false)
+            .cuts(&[table, table + 40]);
+        for range in fields {
+            seed = seed.words(range, 4, false);
+        }
+        seeds.push(seed);
+    }
+    let scratch = Scratch::new("arm32_objects");
+    let target = common::Target::new("arm32_relocatable_objects", seeds, 1_500);
+    common::run_target(target, move |input| {
+        let layout = match zword::elf_rel::layout(input, "hostile") {
+            Ok(layout) => layout,
+            Err(_) => return Ok(common::Outcome::Rejected),
+        };
+        common::bounded(&layout.report)?;
+        // The image is the object's header, what the layout budget counts
+        // (the laid-out sections and every table zword adds) and the
+        // report in its trailer.
+        let budget =
+            zword::elf_rel::layout_budget(input.len()) + zword::elf_rel::MAX_REPORT_BYTES + 4096;
+        if layout.bytes.len() as u64 > budget {
+            return Err(format!(
+                "{} bytes laid out from {}",
+                layout.bytes.len(),
+                input.len()
+            ));
+        }
+        if layout
+            .report
+            .sections
+            .iter()
+            .any(|section| section.address.saturating_add(section.size) > 1 << 32)
+        {
+            return Err("a section is laid out past 4 GiB".to_owned());
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            "object-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = scratch.file(&name, &layout.bytes);
+        let opened = Image::open(&path).map(|image| {
+            let _ = image.is_executable_address(0x10000);
+            let _ = image.read_mapped_bytes(0x10000, 64);
+        });
+        let _ = std::fs::remove_file(&path);
+        // What zword lays out, its own reader opens.
+        opened.map_err(|error| format!("the laid-out image does not open: {error:#}"))?;
+        Ok(common::Outcome::Accepted)
+    });
+}

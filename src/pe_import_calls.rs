@@ -1,7 +1,7 @@
 //! Recognize byte-backed references to PE import slots. The slot identifies a
 //! loader-managed pointer, not its runtime value.
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, OpKind, Register};
+use iced_x86::{Code, Instruction, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{Block, InstructionRecord, InstructionSet};
@@ -87,7 +87,7 @@ fn x86_record(record: &InstructionRecord, opcode: u8) -> Option<(Instruction, Ve
     if bytes.get(opcode_index).copied()? != opcode {
         return None;
     }
-    let instruction = Decoder::with_ip(64, &bytes, record.address, DecoderOptions::NONE).decode();
+    let instruction = crate::analysis::decode_x86(64, &bytes, record.address);
     (!instruction.is_invalid()
         && instruction.len() == bytes.len()
         && instruction.next_ip() == record.address.checked_add(u64::from(record.size))?)

@@ -258,6 +258,18 @@ pub(super) fn objc_arc_calls(
     targets
 }
 
+/// The answer of [`CalleeSource::caller_structs`]: for each integer argument
+/// position, the prototype row and parameter index of a known prototype
+/// parameter whose pointee names the structure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallerStructs(pub [Option<(u32, u8)>; 6]);
+
+impl CallerStructs {
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+}
+
 /// The seam through which facts from outside the function reach call
 /// recovery: symbol names and declared prototypes. The default knows
 /// nothing, so a function decompiled without any index gets the same
@@ -267,6 +279,12 @@ pub trait CalleeSource {
     /// (`Image::arm32_vfp_arguments`): its ARM32 functions pass and return
     /// floating-point values in VFP registers (semantic row 85 only).
     fn arm32_vfp_arguments(&self) -> bool {
+        false
+    }
+
+    /// A separate positive check of the ARM32 ELF argument layout for
+    /// local output pointers. A VFP declaration alone cannot exclude Go.
+    fn arm32_output_layout(&self) -> bool {
         false
     }
 
@@ -331,7 +349,9 @@ pub trait CalleeSource {
     /// What an inferred name of the function at `address`
     /// ([`inferred_name`](Self::inferred_name)) rests on: `vtable_slot`,
     /// `entry_argument`, or `libid:<rule>` for a routine identified from
-    /// its code.
+    /// its code. Bit 103 additionally asks for evidence of an observed,
+    /// unaliased ELF export or its PLT slot (callees::EXACT_ELF_EXPORT
+    /// and callees::plt_slot_evidence).
     fn name_evidence(&self, _address: u64) -> Option<String> {
         None
     }
@@ -369,6 +389,23 @@ pub trait CalleeSource {
         None
     }
 
+    /// A signature solely for a register-forwarding tail jump. A matching
+    /// pair of ELF declarations can supply this without promoting a
+    /// symbol-name match to a library binding.
+    fn forwarding_prototype(&self, entry: u64, _target: Option<u64>) -> Option<Prototype> {
+        self.prototype(&Callee::Address(entry))
+    }
+
+    /// A declaration pair proved by an ELF export and its PLT binding.
+    /// Unlike a forwarding prototype alone this describes both endpoints.
+    fn plt_forwarded_rows(
+        &self,
+        _entry: u64,
+        _stub: u64,
+    ) -> Option<(super::protos::RowId, super::protos::RowId)> {
+        None
+    }
+
     /// A documented void result of an exactly bound runtime import. The
     /// caller's return register is still clobbered, but it is not a value
     /// returned by the callee.
@@ -386,6 +423,13 @@ pub trait CalleeSource {
     /// named start is a function under the image's convention.
     fn start(&self, address: u64) -> Option<Start> {
         self.name(address).map(|_| Start::Function)
+    }
+
+    /// Is this an ordinary, sized ELF i386 function definition, distinct
+    /// from the process entry? Only the incoming stack-word layer asks,
+    /// for the graph's own verified entry. This says nothing about an ABI.
+    fn elf_i386_stack_entry(&self, _entry: u64) -> bool {
+        false
     }
 
     /// Whether a direct call of the ARM32 image (`BL`, or `BLX` with an
@@ -563,12 +607,45 @@ pub trait CalleeSource {
         0
     }
 
+    /// Bit 113. Arguments addressing byte-string pointers, one bit per
+    /// SysV x86-64 integer register. Independent of the two earlier masks.
+    fn string_slots(&self, _address: u64) -> u8 {
+        0
+    }
+
     /// How much of each integer argument register the function at
     /// `address` and the functions it hands the register to read (bit 124):
     /// two bits per x86-64 argument position, 1, 2 and 3 for at most the
     /// low 8, 16 and 32 bits. Zero makes no claim.
     fn call_widths(&self, _address: u64) -> u16 {
         0
+    }
+
+    /// Bit 95. What every direct caller of the ARM32 Thumb function at
+    /// `address` (bit 0 set) puts in its argument registers
+    /// (`arm32_caller_widths`): two bits per position from R0 up, 1 and 2
+    /// for a value of at most the low 8 and 16 bits with zeros above. Zero
+    /// makes no claim.
+    fn caller_widths(&self, _address: u64) -> u16 {
+        0
+    }
+
+    /// Bit 108. The structure each x86-64 integer argument position of the
+    /// function at `address` points at, as its uses and every possible
+    /// caller agree (`return_uses::call_pointers::structs`). Empty makes
+    /// no claim.
+    fn caller_structs(&self, _address: u64) -> CallerStructs {
+        CallerStructs::default()
+    }
+
+    /// Bit 96. The pointer type each x86-64 integer argument position of
+    /// the function at `address` takes from the prototypes the value is
+    /// handed on to unchanged, through any number of local functions, or
+    /// from what every possible caller hands it
+    /// (`return_uses::call_pointers::pointees`): the prototype row and
+    /// parameter index naming it. Empty makes no claim.
+    fn forwarded_pointers(&self, _address: u64) -> CallerStructs {
+        CallerStructs::default()
     }
 
     /// The signature the text of the function of the image at `address`
@@ -699,6 +776,98 @@ pub trait CalleeSource {
     /// image facts it needs (`resource_calls`; `query` packs kind and IDs).
     fn resource_note(&self, _query: u64) -> Option<String> {
         None
+    }
+
+    /// Semantic row 98 only (`itanium_names`). `shown` is the name this
+    /// source printed for `which` and it is still a mangled Itanium name:
+    /// the answer is the decoded spelling of the table's own name
+    /// (`itanium_names::identifier`).
+    ///
+    /// Only the source can give it. The printed name is the table's name
+    /// cut at the name bound and with every byte that is not an
+    /// identifier's written `_`, so decoding the printed name can read
+    /// another name than the table holds. `None` when `shown` is not what
+    /// the source prints there, when the table's name is not kept or was
+    /// changed for printing and cannot be told from one that was not, and
+    /// when the decoder refuses it: the printed name then stays.
+    fn itanium_name(&self, _which: TableName, _shown: &str) -> Option<String> {
+        None
+    }
+
+    /// Semantic row 98 only (`itanium_names`). An instruction transfers
+    /// through the import slot `slot`, and the import is printed under
+    /// `symbol`, the name the slot's relocation gives, which is a mangled
+    /// Itanium name: the answer is the name the tables print for that
+    /// symbol, as [`Self::itanium_name`] gives it for the slot. `None`
+    /// from every source but the layer's own: the symbol's name stays.
+    fn imported_name(&self, _slot: u64, _symbol: &str) -> Option<String> {
+        None
+    }
+
+    /// Semantic row 98 only (`itanium_names`). `address` has no name of
+    /// the tables or the code and would print as `sub_<address>`: the
+    /// answer is the name of its own that the tables give it as a PLT
+    /// stub (`run_all_plt`), as [`Self::itanium_name`] gives it for the
+    /// generated name. `None` from every source but the layer's own.
+    fn stub_name(&self, _address: u64) -> Option<String> {
+        None
+    }
+
+    /// Semantic row 98 only (`itanium_names`). What the source says once
+    /// of the names [`Self::itanium_name`] has an answer for, so that the
+    /// layer need not ask about every name. A source that does not know
+    /// says nothing, and is asked.
+    fn itanium_questions(&self) -> ItaniumQuestions<'_> {
+        ItaniumQuestions::default()
+    }
+}
+
+/// The names [`CalleeSource::itanium_name`] may have an answer for beside
+/// the names printed mangled, as far as a source knows it of its tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItaniumQuestions<'a> {
+    /// Whether a name the tables print decoded already may have an
+    /// answer. False: only a mangled name and the generated name of a
+    /// function have one.
+    pub released: bool,
+    /// The PLT stubs (entry and slot, ascending) where the source knows
+    /// them: the generated name of no other address has an answer.
+    pub stubs: Option<&'a [(u64, u64)]>,
+}
+
+impl Default for ItaniumQuestions<'_> {
+    fn default() -> Self {
+        Self {
+            released: true,
+            stubs: None,
+        }
+    }
+}
+
+/// A name of the callee table, by the question that prints it
+/// ([`CalleeSource::itanium_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableName {
+    /// [`CalleeSource::name`], `defined_name`, `function_start` and the
+    /// import thunk of `address_name`, by address.
+    Function(u64),
+    /// [`CalleeSource::slot_name`] and `delay_target` (by its row).
+    Slot(u64),
+    /// [`CalleeSource::data_name`] and the literals' `data_symbol`.
+    Data(u64),
+    /// [`CalleeSource::data_slot_name`].
+    DataSlot(u64),
+}
+
+impl TableName {
+    /// The kind as the callee log stores it, and the key.
+    pub(crate) fn parts(self) -> (u8, u64) {
+        match self {
+            Self::Function(key) => (0, key),
+            Self::Slot(key) => (1, key),
+            Self::Data(key) => (2, key),
+            Self::DataSlot(key) => (3, key),
+        }
     }
 }
 
@@ -1244,6 +1413,29 @@ pub fn keep_go_runtime_registers(function: &mut Function, callees: &dyn CalleeSo
     }
     function.recount();
     calls.len() as u32
+}
+
+/// The bits of an argument register, for the conventions whose calls say
+/// what the parameters are (semantic bits 116, 117, 123 and 124).
+pub(super) fn call_evidence_bits(convention: CallConvention) -> Option<u16> {
+    match convention {
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64 | CallConvention::Aapcs64 => {
+            Some(64)
+        }
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(32),
+        _ => None,
+    }
+}
+
+/// Whether what the calls say of a parameter may type it. A register the
+/// function only hands on is a parameter of low confidence. ARM evidence
+/// (bits 116 and 117) comes from a callee that reads the register it is
+/// handed on in, which settles that.
+pub(super) fn call_evidence_types(convention: CallConvention, confidence: Confidence) -> bool {
+    match convention {
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp | CallConvention::Aapcs64 => true,
+        _ => confidence != Confidence::Low,
+    }
 }
 
 /// Integer argument registers of a C convention, in parameter order.
@@ -2013,6 +2205,11 @@ pub struct CallTable {
     pub(super) aarch64: bool,
     /// The graph is ARM32: its SDIV and UDIV are that same effect.
     pub(super) arm32: bool,
+    /// Layout evidence in addition to the hard-float argument convention.
+    pub(super) arm32_output_layout: bool,
+    /// Keep the same grouped frame slots on every printing, including a
+    /// recorded reprint of a body that shares its text limit with pads.
+    pub(super) compact_frame_declarations: bool,
     /// The function's own name as the name source gives it for its entry,
     /// and whether it is inferred (a vtable slot) rather than read from a
     /// table. Printed above the definition unless the definition carries
@@ -2202,7 +2399,7 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// `schema` is the IR schema of the function's lift: from schema 61 an
 /// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
 pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
-    prepare_with(function, side, schema, false, false)
+    prepare_with(function, side, schema, false, false, false)
 }
 
 /// [`prepare`], and with `repeated` (semantic profile bit 100,
@@ -2228,12 +2425,17 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
 /// reads or writes memory (`mov rax, rdi; mov edi, esi; jmp rax`) lists no
 /// memory state, and is given the memory as it was at entry
 /// ([`memory_as_at_entry`]), as a direct jump of such a function is.
+///
+/// With `frames` (semantic profile bit 97) a jump whose stack pointer is
+/// the entry value reloaded from the frame is in tail position too
+/// ([`in_tail_position`]).
 pub fn prepare_with(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     schema: u32,
     repeated: bool,
     mixed: bool,
+    frames: bool,
 ) -> u32 {
     let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
         return 0;
@@ -2308,7 +2510,7 @@ pub fn prepare_with(
                         *target,
                         image_convention,
                     ))
-                && in_tail_position(function, values, image_convention, built) =>
+                && in_tail_position(function, values, image_convention, built, frames) =>
             {
                 (
                     Target::Indirect { value: *target },
@@ -2326,7 +2528,7 @@ pub fn prepare_with(
                 values,
             } if targets.is_empty()
                 && (tail_jumps.contains(&insn.address) || tail_targets.contains(destination))
-                && in_tail_position(function, values, image_convention, built) =>
+                && in_tail_position(function, values, image_convention, built, frames) =>
             {
                 (
                     Target::Direct {
@@ -2713,12 +2915,16 @@ pub(crate) fn unnamed_may_change(function: &Function, index: usize) -> bool {
 /// (`structure_tail::joined_entry_offset`), when every register the
 /// convention preserves is proven to hold its entry value there, and the
 /// link register must hold its entry value, not merely something that is
-/// no constant and no call result (`tail_entry`).
+/// no constant and no call result (`tail_entry`). With `frames` as well
+/// (semantic profile bit 97) the stack pointer may be the entry value
+/// reloaded from the function's own frame, as the frame restore of the ARM
+/// Procedure Call Standard leaves it (`EntryState::stack_reloaded`).
 pub(crate) fn in_tail_position(
     function: &Function,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     built: Option<usize>,
+    frames: bool,
 ) -> bool {
     let sp = stack_pointer(convention)
         .and_then(|root| register(function, root))
@@ -2749,6 +2955,9 @@ pub(crate) fn in_tail_position(
                 || (at_jump.is_some_and(|&(_, value)| {
                     super::structure_tail::joined_entry_offset(function, value, sp) == Some(0)
                 }) && state.preserved_kept(values, convention))
+                || (frames
+                    && at_jump.is_some_and(|&(_, value)| state.stack_reloaded(value))
+                    && state.preserved_kept(values, convention))
         }
     };
     stack && state.link_kept(values)
@@ -3544,10 +3753,17 @@ fn closed_arguments(
 /// left unknown breaks the forwarding, and no argument is claimed.
 fn forwarded_arguments(
     function: &Function,
+    site: &CallSite,
     state: &[Option<(&Arg, Held)>],
     callees: &dyn CalleeSource,
 ) -> Option<Vec<RecoveredArg>> {
-    let prototype = callees.prototype(&Callee::Address(function.entry))?;
+    let target = match site.target {
+        Target::Direct { address } if site.convention == Some(CallConvention::SysvAmd64) => {
+            Some(address)
+        }
+        _ => None,
+    };
+    let prototype = callees.forwarding_prototype(function.entry, target)?;
     // Only rows every profile reads are used here. The reserved ARC
     // contract rows are read by the profiles that enable those contracts
     // (the filter `describe` applies), and the libid-identified row counts
@@ -4280,7 +4496,7 @@ fn arguments(
         && source == Source::Heuristic
         && tail
         && !is_go_register_convention(convention)
-        && let Some(args) = forwarded_arguments(function, &state, callees)
+        && let Some(args) = forwarded_arguments(function, site, &state, callees)
     {
         return (args, Source::Heuristic);
     }
@@ -5148,9 +5364,18 @@ fn describe(
         // through it, so it names an indirect target and nothing else.
         (Target::Indirect { .. }, Some(transfer)) => {
             let target = &transfer.target;
+            let shown = import_display_name(target);
+            // Bit 98: the import's symbol under the name the tables print
+            // for it. No other source answers.
+            let shown = match &target.name {
+                Some(symbol) if shown.starts_with("_Z") => callees
+                    .imported_name(target.slot_address, &symbol.text)
+                    .unwrap_or(shown),
+                _ => shown,
+            };
             (
                 CalleeKind::Import,
-                Some(import_display_name(target)),
+                Some(shown),
                 None,
                 Some(Callee::Import {
                     library: &target.library.text,
@@ -5230,9 +5455,15 @@ fn describe(
                         Some(Callee::Address(address)),
                     )
                 }
+                // Bit 98: a PLT stub under the name its own text
+                // carries. No other source answers.
                 None => (
                     CalleeKind::Address,
-                    Some(format!("sub_{address:x}")),
+                    Some(
+                        callees
+                            .stub_name(address)
+                            .unwrap_or_else(|| format!("sub_{address:x}")),
+                    ),
                     Some(address),
                     Some(Callee::Address(address)),
                 ),

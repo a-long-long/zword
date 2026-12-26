@@ -509,7 +509,7 @@ fn explicit_destination(
     };
     match convention {
         PairConvention::SysVAmd64 => {
-            use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+            use iced_x86::{Mnemonic, OpKind, Register};
             let whole = match root {
                 "rdx" => [Register::RDX, Register::EDX],
                 "rdi" => [Register::RDI, Register::EDI],
@@ -519,9 +519,7 @@ fn explicit_destination(
                 "r9" => [Register::R9, Register::R9D],
                 _ => return false,
             };
-            let mut decoder =
-                Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE);
-            let decoded = decoder.decode();
+            let decoded = crate::analysis::decode_x86(64, &bytes, instruction.address);
             !decoded.is_invalid()
                 && decoded.mnemonic() != Mnemonic::Pop
                 && decoded.op_count() > 0

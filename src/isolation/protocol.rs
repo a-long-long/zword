@@ -40,6 +40,9 @@ pub enum ToWorker {
     /// jobs included. Answered with `Retiring`; the parent closes stdin
     /// after an acceptance and sends nothing else.
     Retire,
+    /// Whether anything runs in the worker, background jobs included.
+    /// Answered with `Status`; changes nothing.
+    Status,
 }
 
 /// Worker to parent.
@@ -57,6 +60,9 @@ pub enum FromWorker {
     /// The answer to `Retire`: `accepted` when the worker will exit at the
     /// end of its stdin, refused while a call or a background job runs.
     Retiring { accepted: bool },
+    /// The answer to `Status`: `quiescent` when no call and no background
+    /// job runs.
+    Status { quiescent: bool },
 }
 
 #[derive(Debug)]

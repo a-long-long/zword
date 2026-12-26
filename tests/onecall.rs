@@ -4,6 +4,18 @@
 //! Expected addresses, sizes, and call sites are the literals documented in
 //! `common/onecall_fixtures.rs` and `common/native_fixtures.rs`. They are
 //! derived from the hand-assembled bytes, not from the tool's output.
+//!
+//! Load. A call made with the default budget (2,000 ms) is expected to
+//! answer within it. When a reply says the budget ended instead (`status:
+//! "preparing"`, or `refinement` on a decompile answer), the test FAILS
+//! and the message gives `budget_ms` and `elapsed_ms`: the machine was
+//! loaded, and the fix is to run the test again, not to accept less.
+//! `ZWORD_TEST_TOLERATE_LOAD=1` is for a machine that is known to be busy
+//! (a developer running other builds): the tests then check that such a
+//! reply is the explicit budget signal and repeat the call a bounded
+//! number of times, and every other assertion stays as it is. It must not
+//! be set in CI or in the release checks. Calls that set a 1 ms budget on
+//! purpose assert the signal either way.
 
 use std::{
     fs,
@@ -102,12 +114,74 @@ impl Cold {
         assert!(!store.exists(), "the store must be cold");
         let mut all = vec![command, self.path.as_str()];
         all.extend_from_slice(args);
-        let result = ok(&store, &all);
+        let mut result = ok(&store, &all);
         assert_eq!(result["binary_id"], self.binary_id.as_str(), "{result}");
         assert_eq!(result["input"]["imported"], true, "{result}");
         assert_eq!(result["input"]["path_check"], "full_digest");
+        if result["status"] == "preparing" {
+            result = past_the_budget(&store, &all, result);
+            assert_eq!(result["binary_id"], self.binary_id.as_str(), "{result}");
+            assert_eq!(result["input"]["imported"], false, "{result}");
+        }
         result
     }
+}
+
+/// The answer to `args` on `store`, whose first reply was `result`. A
+/// `preparing` reply fails the test ([`default_budget_ended`]). With
+/// `ZWORD_TEST_TOLERATE_LOAD=1` it must be the explicit budget signal
+/// (never an answer with less in it), and the repeat it names continues
+/// from the saved work on the same store. Only such a reply is repeated:
+/// anything else goes to the caller's assertions as it is.
+fn past_the_budget(store: &Path, args: &[&str], mut result: Value) -> Value {
+    let mut repeats = 0;
+    while result["status"] == "preparing" {
+        default_budget_ended(&result["preparing"], &result);
+        assert_eq!(result["retryable"], true, "{result}");
+        assert!(result["retry"]["command"].is_array(), "{result}");
+        repeats += 1;
+        assert!(
+            repeats <= MAX_BUDGET_REPEATS,
+            "{args:?} is still preparing after {MAX_BUDGET_REPEATS} repeats: {result}"
+        );
+        result = ok(store, args);
+    }
+    result
+}
+
+/// Repeats of one call that a test allows while each reply says the call's
+/// budget ended. The work is saved between calls, so it finishes in few.
+const MAX_BUDGET_REPEATS: usize = 16;
+
+/// Whether a call that ran out of its default budget is repeated instead
+/// of failing its test (see the file header).
+fn tolerate_load() -> bool {
+    std::env::var_os("ZWORD_TEST_TOLERATE_LOAD").is_some_and(|value| value == "1")
+}
+
+/// A call made with the default budget answered with `signal`, a reply's
+/// statement that the budget ended before the work did: the `preparing`
+/// block of a `preparing` reply, or the `refinement` block of a decompile
+/// answer whose second pass did not run. That fails the test, with the
+/// budget and the time taken. With `ZWORD_TEST_TOLERATE_LOAD=1` it passes
+/// when the signal is truthful: it names the bound, a budget of at most the
+/// default (the MCP server takes a wait for another call's index build off
+/// it), and a time that is not under that budget.
+fn default_budget_ended(signal: &Value, reply: &Value) {
+    assert_eq!(signal["bounded_by"], "budget_ms", "{reply}");
+    let budget = signal["budget_ms"].as_u64().expect("budget_ms");
+    let elapsed = signal["elapsed_ms"].as_u64().expect("elapsed_ms");
+    assert!(
+        budget <= 2_000 && elapsed >= budget,
+        "the budget had not ended: {reply}"
+    );
+    assert!(
+        tolerate_load(),
+        "a call with the default budget did not finish within it (budget_ms {budget}, \
+         elapsed_ms {elapsed}): the machine was likely loaded while this test ran. Run the \
+         test again. ZWORD_TEST_TOLERATE_LOAD=1 repeats such a call instead of failing.\n\
+         reply: {reply}"
+    );
 }
 
 #[test]
@@ -254,18 +328,17 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_elf() {
     let mut paged = String::new();
     let mut offset = 0;
     loop {
-        let page = ok(
-            &store,
-            &[
-                "decompile",
-                &cold.path,
-                "main",
-                "--max-bytes",
-                "1",
-                "--offset",
-                &offset.to_string(),
-            ],
-        );
+        let offset_text = offset.to_string();
+        let args = [
+            "decompile",
+            &cold.path,
+            "main",
+            "--max-bytes",
+            "1",
+            "--offset",
+            &offset_text,
+        ];
+        let page = past_the_budget(&store, &args, ok(&store, &args));
         assert_eq!(page["lines_returned"], 1);
         assert_eq!(page["complete_text"], false);
         paged.push_str(page["pseudocode"].as_str().unwrap());
@@ -1422,6 +1495,119 @@ impl Drop for Server {
     }
 }
 
+/// A linked ARM ELF with a Thumb entry and a separate Thumb function
+/// that the entry never reaches. Its ELF symbol value has bit 0 set.
+fn thumb_symbol() -> Vec<u8> {
+    let mut bytes = fixtures::elf32();
+    bytes[18..20].copy_from_slice(&40_u16.to_le_bytes()); // EM_ARM
+    bytes[24..28].copy_from_slice(&0x0804_8101_u32.to_le_bytes());
+    bytes[0x23c..0x240].copy_from_slice(&16_u32.to_le_bytes()); // .text size
+    bytes[0x100..0x104].copy_from_slice(&[1, 0x20, 0x70, 0x47]); // movs r0, #1; bx lr
+    bytes[0x108..0x10c].copy_from_slice(&[42, 0x20, 0x70, 0x47]); // movs r0, #42; bx lr
+    bytes[0x154..0x158].copy_from_slice(&0x0804_8109_u32.to_le_bytes());
+    bytes[0x158..0x15c].copy_from_slice(&4_u32.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn decompile_recognizes_an_exact_thumb_symbol_value_on_cli_and_mcp() {
+    let cold = Cold::new("onecall-thumb-symbol", &thumb_symbol());
+    let store = cold.store("cli");
+    let tagged = ["decompile", &cold.path, "0x8048109"];
+    let check = |answer: &Value| {
+        assert_eq!(answer["address"], "0x8048108", "{answer}");
+        assert_eq!(answer["address_match"], "elf_symbol", "{answer}");
+        assert_eq!(answer["function"]["name"], "start", "{answer}");
+        assert!(
+            answer["pseudocode"]
+                .as_str()
+                .is_some_and(|s| s.contains("0x2a")),
+            "{answer}"
+        );
+    };
+    let brief = ok(
+        &store,
+        &["decompile", &cold.path, "0x8048109", "--detail", "brief"],
+    );
+    check(&brief);
+    let first = ok(&store, &tagged);
+    check(&first);
+    assert_brief_of(&brief, &first, "");
+    let page = ok(
+        &store,
+        &["decompile", &cold.path, "0x8048109", "--max-bytes", "1"],
+    );
+    assert_eq!(page["next_call"]["arguments"]["address"], "0x8048108");
+    assert!(page["next_call"]["arguments"].get("assume_entry").is_none());
+    let canonical = ok(&store, &["decompile", &cold.path, "0x8048108"]);
+    assert_eq!(canonical["address_match"], "entry");
+    assert_eq!(canonical["function"]["evidence"], json!(["symbol"]));
+    assert_eq!(
+        canonical["decompilation"]["artifact_id"],
+        first["decompilation"]["artifact_id"]
+    );
+    let interior = ok(&store, &["decompile", &cold.path, "0x804810b"]);
+    assert_eq!(interior["address_match"], "body");
+    assert_eq!(interior["address"], "0x8048108");
+
+    let inputs = cold.store("inputs");
+    fs::create_dir(&inputs).unwrap();
+    fs::write(inputs.join("thumb.elf"), thumb_symbol()).unwrap();
+    let mut server = Server::start(&cold.store("mcp"), &inputs, &[]);
+    let imported = text_payload(&server.call("import_artifact", json!({"path": "thumb.elf"})));
+    assert_eq!(imported["binary_id"], cold.binary_id);
+    let args = json!({"binary_id": cold.binary_id, "address": "0x8048109"});
+    check(&text_payload(&server.call("decompile", args.clone())));
+    let full = text_payload(&server.call(
+        "decompile",
+        json!({
+            "binary_id": cold.binary_id, "address": "0x8048109", "detail": "full",
+        }),
+    ));
+    check(&full);
+    assert_eq!(full["function"]["address"], "0x8048108");
+    check(&text_payload(&server.call("decompile", args)));
+}
+
+#[test]
+fn an_odd_byte_alone_does_not_declare_a_thumb_start() {
+    // Remove both symbol tables, leaving only the program header and code.
+    let mut stripped = thumb_symbol();
+    stripped[32..36].fill(0);
+    stripped[46..52].fill(0);
+    let cold = Cold::new("onecall-thumb-stripped", &stripped);
+    let result = cold.cold("decompile", &["0x8048109"]);
+    assert_eq!(result["address_match"], "unresolved", "{result}");
+    assert!(result["pseudocode"].is_null());
+    assert!(result["next"].as_str().unwrap().contains("--assume-entry"));
+    let inputs = cold.store("inputs");
+    fs::create_dir(&inputs).unwrap();
+    fs::write(inputs.join("stripped.elf"), stripped).unwrap();
+    let mut server = Server::start(&cold.store("mcp"), &inputs, &[]);
+    let brief = text_payload(&server.call(
+        "decompile",
+        json!({"path": "stripped.elf", "address": "0x8048108"}),
+    ));
+    assert_eq!(brief["address_match"], "unresolved", "{brief}");
+    assert!(brief["pseudocode"].is_null());
+    assert!(
+        brief["next"]
+            .as_str()
+            .unwrap()
+            .contains("assume_entry: true")
+    );
+    drop(server);
+
+    // The dynamic and regular function symbols disagree on the mode.
+    let mut conflict = thumb_symbol();
+    conflict[0x184..0x188].copy_from_slice(&0x0804_8108_u32.to_le_bytes());
+    conflict[0x188..0x18c].copy_from_slice(&4_u32.to_le_bytes());
+    conflict[0x18e..0x190].copy_from_slice(&1_u16.to_le_bytes());
+    let cold = Cold::new("onecall-thumb-mode-conflict", &conflict);
+    let result = cold.cold("decompile", &["0x8048109"]);
+    assert_eq!(result["address_match"], "body", "{result}");
+}
+
 /// The first MCP decompile by address in a fresh store answers from the
 /// symbol table's start without the function index, and its virtual calls
 /// build the index. Every later call resolves the address in that index and
@@ -1454,7 +1640,41 @@ fn the_first_mcp_decompile_of_a_fresh_store_answers_as_later_ones() {
     let state = scratch.0.join("state");
     let mut server = Server::start_with_state(&store, &import_root, &[], Some(&state));
     let arguments = json!({"path": "hier.dylib", "address": address});
-    let first = text_payload(&server.call("decompile", arguments.clone()));
+    let mut first = text_payload(&server.call("decompile", arguments.clone()));
+    // The first answer is the later ones: one that says its budget ended
+    // before the second pass (`refinement`) fails the test here. With
+    // ZWORD_TEST_TOLERATE_LOAD=1 such an answer must say so truthfully and
+    // have none of the pending detail, and the repeat it asks for is held
+    // to every assertion below, as an answer without `refinement` is.
+    let mut repeats = 0;
+    while let Some(refinement) = first.get("refinement") {
+        assert_eq!(first["status"], "complete", "{first}");
+        assert_eq!(refinement["state"], "pending", "{first}");
+        default_budget_ended(refinement, &first);
+        assert_eq!(
+            refinement["pending"],
+            json!(["function", "index", "declaration_types"]),
+            "{first}"
+        );
+        assert_eq!(refinement["retryable"], true, "{first}");
+        assert_eq!(refinement["retry"]["tool"], "decompile", "{first}");
+        assert!(first.get("function").is_none(), "{first}");
+        assert!(first["classes"]["signature"].is_null(), "{first}");
+        assert!(
+            first["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("\nuint64_t use_shape(uint64_t *x0) {\n"),
+            "{first}"
+        );
+        repeats += 1;
+        assert!(
+            repeats <= MAX_BUDGET_REPEATS,
+            "still pending after {MAX_BUDGET_REPEATS} repeats: {first}"
+        );
+        first = text_payload(&server.call("decompile", arguments.clone()));
+    }
+    assert_eq!(first["status"], "complete", "{first}");
     assert_eq!(first["function"]["named_by"], json!(["symbol"]), "{first}");
     assert_eq!(
         first["classes"]["signature"]["basis"], "mangled_symbol",
@@ -1474,6 +1694,200 @@ fn the_first_mcp_decompile_of_a_fresh_store_answers_as_later_ones() {
     let mut server = Server::start_with_state(&store, &import_root, &[], Some(&state));
     let later = text_payload(&server.call("decompile", arguments));
     assert_eq!(later, first);
+}
+
+/// A first MCP decompile whose budget ends before the second pass returns
+/// the first answer and says so in the answer: `refinement` names what is
+/// pending, the budget and the time taken, and the call to repeat. The
+/// repeat has the detail and no `refinement`.
+#[test]
+fn a_spent_budget_marks_the_first_mcp_decompile_answer() {
+    let scratch = fixtures::Scratch::new("onecall-mcp-first-answer-budget");
+    let import_root = scratch.0.join("inputs");
+    std::fs::create_dir_all(&import_root).unwrap();
+    let file = import_root.join("hier.dylib");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes/hier-macho-O2.dylib"),
+        &file,
+    )
+    .unwrap();
+    let (found, answer) = zword(
+        &scratch.0.join("lookup"),
+        &["find-function", file.to_str().unwrap(), "use_shape"],
+    );
+    assert!(found, "{answer}");
+    let address = answer["matches"][0]["address"].as_str().unwrap().to_owned();
+
+    let mut server = Server::start_with_state(
+        &scratch.0.join("store"),
+        &import_root,
+        &[],
+        Some(&scratch.0.join("state")),
+    );
+    let first = text_payload(&server.call(
+        "decompile",
+        json!({"path": "hier.dylib", "address": address, "budget_ms": 1}),
+    ));
+    assert_eq!(first["status"], "complete", "{first}");
+    assert!(first.get("function").is_none(), "{first}");
+    assert!(
+        first["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("\nuint64_t use_shape(uint64_t *x0) {\n"),
+        "{first}"
+    );
+    let refinement = &first["refinement"];
+    assert_eq!(refinement["state"], "pending", "{first}");
+    assert_eq!(refinement["bounded_by"], "budget_ms", "{first}");
+    assert_eq!(refinement["budget_ms"], 1, "{first}");
+    assert!(refinement["elapsed_ms"].as_u64().unwrap() >= 1, "{first}");
+    assert_eq!(
+        refinement["pending"],
+        json!(["function", "index", "declaration_types"]),
+        "{first}"
+    );
+    assert_eq!(refinement["retryable"], true, "{first}");
+    assert!(
+        refinement["message"]
+            .as_str()
+            .unwrap()
+            .contains("Repeat the same call"),
+        "{first}"
+    );
+    // The call to repeat is this one, by the binary's ID.
+    let retry = &refinement["retry"];
+    assert_eq!(retry["tool"], "decompile", "{first}");
+    assert_eq!(retry["arguments"]["address"], address.as_str(), "{first}");
+    assert_eq!(
+        retry["arguments"]["binary_id"], first["binary_id"],
+        "{first}"
+    );
+
+    assert_eq!(refinement["index_stored"], true, "{first}");
+
+    // Repeated with the default budget, it answers with the detail. The
+    // function index is stored by now, so the repeat has no second pass to
+    // lose: a `refinement` here is the default budget ending.
+    // The retry leaves out the 1 ms budget that just ended.
+    let arguments = retry["arguments"].clone();
+    assert!(arguments.get("budget_ms").is_none(), "{first}");
+    let mut later = text_payload(&server.call("decompile", arguments.clone()));
+    let mut repeats = 0;
+    while let Some(refinement) = later.get("refinement") {
+        assert_eq!(refinement["state"], "pending", "{later}");
+        default_budget_ended(refinement, &later);
+        repeats += 1;
+        assert!(repeats <= MAX_BUDGET_REPEATS, "still pending: {later}");
+        later = text_payload(&server.call("decompile", arguments.clone()));
+    }
+    assert_eq!(later["status"], "complete", "{later}");
+    assert_eq!(later["function"]["named_by"], json!(["symbol"]), "{later}");
+    assert!(
+        later["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("\nuint64_t use_shape(Shape const* x0) {\n"),
+        "{later}"
+    );
+}
+
+/// A first answer that carries `refinement` is not kept in the server's
+/// result cache. A decompile by binary ID is answered from that cache when
+/// the same call finished before, so a kept pending answer would be served
+/// to every repeat of the call and the detail would never arrive. The
+/// retry the answer names runs with the default budget and has the detail
+/// at once.
+#[test]
+fn the_retry_of_a_pending_mcp_decompile_answer_is_answered_anew() {
+    let scratch = fixtures::Scratch::new("onecall-mcp-pending-retry");
+    let import_root = scratch.0.join("inputs");
+    std::fs::create_dir_all(&import_root).unwrap();
+    let file = import_root.join("hier.dylib");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes/hier-macho-O2.dylib"),
+        &file,
+    )
+    .unwrap();
+    let (found, answer) = zword(
+        &scratch.0.join("lookup"),
+        &["find-function", file.to_str().unwrap(), "use_shape"],
+    );
+    assert!(found, "{answer}");
+    let address = answer["matches"][0]["address"].as_str().unwrap().to_owned();
+
+    // Imported and nothing else: the store has no function index.
+    let store = scratch.0.join("store");
+    let id = ok(&store, &["import", file.to_str().unwrap()])["binary_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut server =
+        Server::start_with_state(&store, &import_root, &[], Some(&scratch.0.join("state")));
+    let first = text_payload(&server.call(
+        "decompile",
+        json!({"binary_id": id, "address": address, "budget_ms": 1}),
+    ));
+    assert_eq!(first["status"], "complete", "{first}");
+    assert_eq!(first["refinement"]["state"], "pending", "{first}");
+    assert!(first.get("function").is_none(), "{first}");
+    let retry = first["refinement"]["retry"].clone();
+    assert_eq!(retry["tool"], "decompile", "{first}");
+    assert_eq!(retry["arguments"]["binary_id"], id.as_str(), "{first}");
+    assert_eq!(retry["arguments"]["address"], address.as_str(), "{first}");
+    // The budget that just ended is not repeated: the retry runs with the
+    // default.
+    assert!(retry["arguments"].get("budget_ms").is_none(), "{first}");
+
+    // The retry, verbatim, delivers the detail on the first repeat. It runs
+    // with the default budget, so a reply that says the budget ended fails
+    // the test as in every other default-budget call (and is repeated only
+    // with ZWORD_TEST_TOLERATE_LOAD=1).
+    let mut later = text_payload(&server.call("decompile", retry["arguments"].clone()));
+    let mut repeats = 0;
+    while later["status"] == "preparing" || later.get("refinement").is_some() {
+        let signal = if later["status"] == "preparing" {
+            &later["preparing"]
+        } else {
+            assert_eq!(later["refinement"]["state"], "pending", "{later}");
+            &later["refinement"]
+        };
+        default_budget_ended(signal, &later);
+        repeats += 1;
+        assert!(
+            repeats <= MAX_BUDGET_REPEATS,
+            "the retry of a pending answer never answers with the detail: {later}"
+        );
+        later = text_payload(&server.call("decompile", retry["arguments"].clone()));
+    }
+    // The first call itself, repeated with its 1 ms budget, is the call the
+    // result cache would have kept the pending answer for: it is answered
+    // anew too (from the index now stored, or `preparing` when 1 ms ends
+    // before that), never with the pending answer again.
+    let same = text_payload(&server.call(
+        "decompile",
+        json!({"binary_id": id, "address": address, "budget_ms": 1}),
+    ));
+    assert!(same.get("refinement").is_none(), "{same}");
+    assert_ne!(same, first);
+    assert_eq!(later["status"], "complete", "{later}");
+    assert_eq!(later["function"]["named_by"], json!(["symbol"]), "{later}");
+    assert_eq!(
+        later["classes"]["signature"]["basis"], "mangled_symbol",
+        "{later}"
+    );
+    assert!(
+        later["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("\nuint64_t use_shape(Shape const* x0) {\n"),
+        "{later}"
+    );
+    // The answer with the detail is the one served from then on.
+    assert_eq!(
+        text_payload(&server.call("decompile", retry["arguments"].clone())),
+        later
+    );
 }
 
 #[test]

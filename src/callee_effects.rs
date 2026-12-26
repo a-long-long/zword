@@ -88,6 +88,7 @@ fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
 
 /// The names under which an instruction's text may mention a register of
 /// [`candidates`]: its whole-register and narrower names.
+#[cfg(test)]
 pub(crate) fn text_names(root: &str) -> Vec<String> {
     match root {
         "rcx" => ["rcx", "ecx", "cx", "cl", "ch"].map(str::to_owned).to_vec(),
@@ -225,9 +226,9 @@ fn fingerprint_bytes(fingerprint: &Fingerprint) -> usize {
         .sum()
 }
 
-/// What identifies an image for the cache: its layout and the bytes at its
-/// entry, so that every handle a sweep opens on one binary shares the
-/// summaries. Two binaries can share a key (a patched copy of a binary has
+/// What identifies an image for the cache: its layout, entry bytes and
+/// decoder policy. Every handle a sweep opens on one binary
+/// shares the key. Two binaries can share a key (a patched copy has
 /// its layout and usually its entry bytes): a summary is therefore reused
 /// only after every byte of the callee code it was computed from is read
 /// again and found equal ([`Fingerprint`]).
@@ -257,6 +258,16 @@ fn image_key_uncached(image: &crate::image::Image) -> u64 {
             segment.executable,
         )
             .hash(&mut hasher);
+    }
+    // The same instruction bytes may decode differently. Separate both
+    // sources of x1 decoding from the original unextended layout key.
+    if image.uses_arm64e_x1_decoder() {
+        let policy = if image.is_arm64e_x1() {
+            "arm64e.x1"
+        } else {
+            "fileset-arm64e-x1-v2"
+        };
+        policy.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -308,9 +319,9 @@ const MAX_NESTED_CALLEES: usize = 4;
 const MAX_NESTING_INSTRUCTIONS: usize = 32;
 
 /// The [`Summary`] of `target`, or an empty one when the callee is not
-/// understood completely. The summary is a function of the image's bytes
-/// alone; handles of one capture reuse it for later callers of the same
-/// callee.
+/// understood completely. The summary depends on the image's bytes and
+/// decoder policy. Handles of one capture reuse it for later callers of
+/// the same callee.
 /// `key` is the image's [`image_key`].
 pub(crate) fn summarize(image: &crate::image::Image, key: u64, target: u64) -> Summary {
     summarize_at(image, key, target, NESTED_DEPTH).0
@@ -464,10 +475,12 @@ fn summarize_uncached_at(
     };
     let mut fingerprint = fingerprint(&graph, image.verified_capture_id().is_none());
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
+    // Both lifts must interpret the same words as the callee traversal.
+    let arm64e_x1 = image.uses_arm64e_x1_decoder();
     if graph.status != AnalysisStatus::Complete {
         let summary = Summary {
             preserved_writes: if check_preserved {
-                return_suffix_writes(&graph, image.is_arm64e_x1())
+                return_suffix_writes(&graph, arm64e_x1)
             } else {
                 Vec::new()
             },
@@ -475,16 +488,14 @@ fn summarize_uncached_at(
         };
         return (summary, fingerprint, true);
     }
-    // An arm64e.x1 callee is lifted with the words only its traversal
-    // decodes (`crate::aarch64_ext`); with barriers modeled where the
-    // setting says so.
+    // Model barriers where the setting says so.
     let native = crate::decompile::profile::native().ir_schema;
     let schema = if setting.is_some_and(|setting| setting.system_summaries) {
         native.max(crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
     } else {
         native
     };
-    let mut ir = crate::ir::lift_function_for_schema_x1(&graph, schema, image.is_arm64e_x1());
+    let mut ir = crate::ir::lift_function_for_schema_x1(&graph, schema, arm64e_x1);
     // Blocks no path from which reaches a return, for a graph whose calls
     // that do not return end their paths.
     let ends = if returning_only {
@@ -1271,3 +1282,87 @@ pub(crate) fn keep_registers_across(
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]
 mod tests;
+
+#[test]
+fn mixed_fileset_callee_proofs_follow_the_view_decoder() -> anyhow::Result<()> {
+    use crate::decompile::callee_reads::{ClosedBody, analyze, analyze_closed};
+    use crate::image::Image;
+    use crate::image::fileset_starts::tests::cssc_kernel;
+    use crate::native_view::ImageSource;
+    use crate::strings::fixtures::{Scratch, write};
+
+    let scratch = Scratch::new("mixed-callee");
+    let (mut bytes, entry) = cssc_kernel(0xc000_000c);
+    // UMAX W9, W1, W2; RET. The summary sees the write to X9 and both
+    // argument readers see the reads of X1 and X2.
+    bytes[0x4000..0x4004].copy_from_slice(&0x1ac2_6429_u32.to_le_bytes());
+    let parent = write(&scratch.0, &bytes);
+    let original = ImageSource::Fileset {
+        parent: parent.clone(),
+        ordinal: 0,
+    }
+    .open()?;
+    let mixed = ImageSource::FilesetX1 {
+        parent: parent.clone(),
+        ordinal: 0,
+    }
+    .open()?;
+    assert_eq!(
+        original.info.architecture_variant,
+        mixed.info.architecture_variant
+    );
+    assert_eq!(original.read_code(entry, 8)?, mixed.read_code(entry, 8)?);
+    assert_ne!(image_key(&original), image_key(&mixed));
+
+    // The observed subtype differs in a separate copy of the parent,
+    // with the callee at the same address and the same bytes.
+    bytes[0x1008..0x100c].copy_from_slice(&0xc000_000c_u32.to_le_bytes());
+    let observed_parent = write(&scratch.0, &bytes);
+    assert_ne!(parent, observed_parent);
+    let observed = ImageSource::Fileset {
+        parent: observed_parent,
+        ordinal: 0,
+    }
+    .open()?;
+    assert!(observed.is_arm64e_x1());
+    assert_eq!(original.read_code(entry, 8)?, observed.read_code(entry, 8)?);
+    assert_ne!(image_key(&observed), image_key(&original));
+    assert_ne!(image_key(&observed), image_key(&mixed));
+
+    // Fileset handles normally have independent caches. Transfer a real
+    // cached answer to exercise key rejection in both directions when
+    // the instruction fingerprint alone would admit it.
+    let transfer = |from: &Image, to: &Image| {
+        let cache = std::mem::take(&mut *from.callee_summaries().lock().unwrap());
+        let (fingerprint, _) = cache.held(entry, NESTED_DEPTH).expect("cached summary");
+        assert!(!fingerprint.is_empty());
+        assert!(still_holds(to, &fingerprint));
+        *to.callee_summaries().lock().unwrap() = cache;
+    };
+
+    let abi = CallConvention::Aapcs64;
+    let original_summary = summarize(&original, image_key(&original), entry);
+    assert_eq!(original_summary, Summary::default());
+    assert!(!analyze(&original, entry, abi).is_some_and(|body| body.exact));
+    assert!(analyze_closed(&original, entry, abi).is_none());
+    for image in [&observed, &mixed] {
+        transfer(&original, image);
+        let summary = summarize(image, image_key(image), entry);
+        assert!(summary.written.iter().any(|name| name == "x9"));
+        assert!(!summary.kept.contains(&"x9"));
+        let body = analyze(image, entry, abi).expect("fully decoded UMAX and RET");
+        assert!(body.exact);
+        assert_eq!(body.direct, 0b110);
+        assert_eq!(
+            analyze_closed(image, entry, abi),
+            Some(ClosedBody::Body(body))
+        );
+        assert_eq!(summarize(image, image_key(image), entry), summary);
+        transfer(image, &original);
+        assert_eq!(
+            summarize(&original, image_key(&original), entry),
+            original_summary
+        );
+    }
+    Ok(())
+}

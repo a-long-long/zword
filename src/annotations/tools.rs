@@ -231,6 +231,15 @@ fn pseudocode(
                 if matches!(token.kind, TokenKind::Local | TokenKind::Param) {
                     let start = token.start as usize;
                     if let Some(text) = line.text.get(start..start + usize::from(token.len)) {
+                        // A loop counter is named by the name it printed as
+                        // before (and prints as when the set gives its name
+                        // another meaning) as well.
+                        if token.kind == TokenKind::Local
+                            && let Some(generated) =
+                                super::present::counter_generated_name(text, token.entity)
+                        {
+                            identifiers.insert(generated);
+                        }
                         identifiers.insert(text.to_owned());
                     }
                 }

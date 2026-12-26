@@ -24,7 +24,11 @@ use crate::decompile::id_hash::IdMap;
 use crate::image::Segment;
 use iced_x86::InstructionInfoFactory;
 
+pub(in crate::decompile) mod arm;
 mod flow;
+mod pointees;
+mod string_slots;
+mod structs;
 mod tables;
 mod widths;
 
@@ -111,6 +115,11 @@ struct Summary {
     expected: u32,
     taken: bool,
     unsettled: bool,
+    /// A prefilter for an independent proof, never a fact of the solver.
+    slot_candidates: u8,
+    /// The positions the body uses as numbers by its own instructions
+    /// (`pointees`): no fact of this solver either.
+    silent: u8,
 }
 
 /// One call site's argument set, between rows.
@@ -169,7 +178,12 @@ impl Summary {
 
 /// The pointer mask and the widths of each entry that has either.
 #[derive(Debug, Default)]
-pub(in crate::decompile) struct Answers(Box<[(u64, u16, u16)]>);
+pub(in crate::decompile) struct Answers(
+    Box<[(u64, u16, u16)]>,
+    string_slots::Candidates,
+    structs::Structs,
+    pointees::Pointees,
+);
 
 impl Answers {
     fn row(&self, entry: u64) -> (u16, u16) {
@@ -187,6 +201,22 @@ impl Answers {
     pub(in crate::decompile) fn widths(&self, entry: u64) -> u16 {
         self.row(entry).1
     }
+
+    /// `CalleeSource::caller_structs`.
+    pub(in crate::decompile) fn structs(
+        &self,
+        entry: u64,
+    ) -> crate::decompile::calls::CallerStructs {
+        self.2.of(entry)
+    }
+
+    /// `CalleeSource::forwarded_pointers`.
+    pub(in crate::decompile) fn forwarded(
+        &self,
+        entry: u64,
+    ) -> crate::decompile::calls::CallerStructs {
+        self.3.of(entry)
+    }
 }
 
 // Each edge is resolved to an index once, then visited again only in a
@@ -202,6 +232,9 @@ fn solve(
     mut calls: Vec<Call>,
     targets: Vec<u64>,
     silent: &[(u64, u8)],
+    possible: &[u32],
+    structs: structs::Input,
+    types: pointees::Found,
 ) -> Answers {
     // The row of each target, or else what `silent` says of it.
     let targets: Vec<Result<u32, Option<u8>>> = targets
@@ -417,6 +450,9 @@ fn solve(
     if !changed.is_empty() {
         discard_unsettled(&mut rows, &edges, &changed);
     }
+    let slots = string_slots::candidates(possible, &rows, &edges, &into, &to);
+    let structs = structs::solve(&rows, &edges, &into, &to, structs);
+    let types = pointees::solve(&mut rows, &edges, &from, &into, &to, types);
     let answers = Answers(
         rows.drain(..)
             .filter_map(|row| {
@@ -424,6 +460,9 @@ fn solve(
                 (pointers != 0 || widths != 0).then_some((row.entry, pointers, widths))
             })
             .collect(),
+        slots,
+        structs,
+        types,
     );
     release(calls);
     release(edges);
@@ -505,6 +544,8 @@ struct Scan<'a> {
     data: (u64, u64),
     absolute: bool,
     windows: bool,
+    /// Only the string-slot prefilter requires little-endian x86-64 ELF64.
+    elf: bool,
     factory: InstructionInfoFactory,
     positions: widths::Positions,
     /// Mapped bytes of the image, for a jump table.
@@ -523,14 +564,31 @@ struct Scan<'a> {
     answers: Vec<flow::Known>,
     /// The addresses of the targets without a prototype.
     locals: Vec<u64>,
+    /// The structures prototypes name, by id from 1, with the first
+    /// prototype row and parameter naming each (`structs`).
+    structs: Vec<((bool, &'static str), u32, u8)>,
+    /// The frame addresses of the body at hand that prototypes take as a
+    /// structure, with its id, and whether there were too many to keep.
+    frame_tags: Vec<(i16, u8)>,
+    frame_overflow: bool,
+    /// The structure prototypes take each parameter of the body at hand as,
+    /// when the body hands it on unchanged.
+    row_tags: [u8; ARGS],
+    /// The same of the rows read so far, by row, where any is known.
+    found: structs::Input,
+    /// The pointer types prototypes take the parameters as (`pointees`).
+    types: pointees::Found,
 }
 
 impl CallerIndex {
+    /// The answers of the image's call evidence; the forwarded pointer
+    /// types (`pointees`, profile bit 96) only when `forwarded`.
     pub(in crate::decompile) fn pointer_arguments(
         &self,
         callees: &dyn CalleeSource,
         runtime: &[u64],
         image: &Image,
+        forwarded: bool,
     ) -> Answers {
         let windows = image.info.format == "pe";
         let mut scan = Scan {
@@ -539,6 +597,7 @@ impl CallerIndex {
             data: data_range(&image.info.segments),
             absolute: Self::lowest_address(image) >= 0x10000,
             windows,
+            elf: image.x86_64_string_slot_layout(),
             factory: InstructionInfoFactory::new(),
             positions: widths::Positions::new(flow::registers(windows)),
             read: &|address, len| Some(image.read_mapped_bytes(address, len).ok()?.bytes),
@@ -549,6 +608,12 @@ impl CallerIndex {
             known: Default::default(),
             answers: Vec::new(),
             locals: Vec::new(),
+            structs: Vec::new(),
+            frame_tags: Vec::new(),
+            frame_overflow: false,
+            row_tags: [0; ARGS],
+            found: Default::default(),
+            types: pointees::Found::new(forwarded),
         };
         let answers = self.summarize(&mut scan, runtime);
         release(std::mem::take(&mut scan.answers));
@@ -568,6 +633,7 @@ impl CallerIndex {
             return Answers::default();
         }
         let mut rows: Vec<Summary> = Vec::new();
+        let mut possible = smallvec::SmallVec::<[u32; 8]>::new();
         let mut silent = Vec::new();
         let mut spurious = Vec::new();
         let mut buf = vec![0u8; MAX_BYTES];
@@ -620,6 +686,7 @@ impl CallerIndex {
             let first = scan.calls.len();
             let Some(mut row) = scan.read(entry, bytes) else {
                 scan.calls.truncate(first);
+                scan.types.drop_row();
                 continue;
             };
             spurious.extend(
@@ -632,14 +699,29 @@ impl CallerIndex {
             let calls = &mut scan.calls[first..];
             if calls.is_empty() && row.facts == [0; ARGS] && row.reads.low == [0; ARGS] {
                 silent.push((entry, row.reads.kept));
+                scan.types.drop_row();
                 continue;
             }
             calls.sort_by_key(|call| call.site);
             for call in calls {
                 call.caller = rows.len() as u32;
             }
+            scan.keep_structs(rows.len() as u32);
+            row.silent = scan.types.keep(rows.len() as u32, &row.facts);
             row.expected = expected as u32;
             row.taken = self.taken.binary_search(&entry).is_ok();
+            // Piggyback on the existing scan. Keep one sentinel past
+            // the cap to veto the whole shortlist if it overflowed.
+            if scan.elf && (bytes.len() != size || size > string_slots::BYTES) {
+                // The earlier summaries can use a prefix ending in a
+                // return. A slot proof needs its entire declared extent.
+                row.slot_candidates = string_slots::EXCLUDED;
+            } else if row.slot_candidates & string_slots::PROTOTYPE != 0
+                && row.slot_candidates.count_ones() == 2
+                && possible.len() <= string_slots::LIMIT
+            {
+                possible.push(rows.len() as u32);
+            }
             rows.push(row);
         }
         // Entries are ascending in both orders.
@@ -656,7 +738,21 @@ impl CallerIndex {
         }
         drop(spurious);
         let (calls, locals) = (&mut scan.calls, &mut scan.locals);
-        solve(rows, std::mem::take(calls), std::mem::take(locals), &silent)
+        let mut answers = solve(
+            rows,
+            std::mem::take(calls),
+            std::mem::take(locals),
+            &silent,
+            &possible,
+            std::mem::take(&mut scan.found),
+            std::mem::take(&mut scan.types),
+        );
+        release(std::mem::take(&mut scan.frame_tags));
+        let structs = std::mem::take(&mut scan.structs);
+        if !answers.2.is_empty() {
+            answers.2.table = structs.iter().map(|known| (known.1, known.2)).collect();
+        }
+        answers
     }
 }
 
@@ -789,6 +885,57 @@ impl Code {
             }
         }
     }
+}
+
+#[test]
+fn string_slots_require_little_endian_x86_64_elf64() {
+    use crate::decompile::calls::{Callee, Prototype};
+    use crate::decompile::{callees, protos};
+    use std::sync::Arc;
+
+    struct Library;
+    impl CalleeSource for Library {
+        fn prototype(&self, target: &Callee<'_>) -> Option<Prototype> {
+            let Callee::Address(0x3000) = target else {
+                return None;
+            };
+            let found = protos::lookup(protos::Family::Posix, None, "strdup")?;
+            callees::convert(found.prototype, "elf", "x86_64")
+        }
+    }
+
+    // One forwarding call and a complete *slot = strdup(*slot) proof.
+    let caller = vec![0x89, 0xf0, 0xe8, 0xf9, 0x0f, 0, 0, 0xc3]; // mov eax,esi; call; ret
+    let body = vec![
+        0x53, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x3f, // push rbx; rbx = rdi; rdi = *rdi
+        0xe8, 0xf4, 0x0f, 0, 0, // call strdup
+        0x48, 0x89, 0x03, 0x5b, 0xc3, // *rbx = rax; pop rbx; ret
+    ];
+    let code = vec![(0x1000, caller), (0x2000, body), (0x3000, vec![0xc3])];
+    let mut index = CallerIndex::scan(code, &[], None, 0x1000);
+    index.set_functions(vec![(0x1000, 0x1008), (0x2000, 0x2011)]);
+    let index = Arc::new(index);
+
+    let slots = [
+        (2, 1, 62),  // little-endian ELF64
+        (1, 1, 62),  // x32 also declares EM_X86_64
+        (2, 2, 62),  // big-endian ELF64
+        (2, 1, 183), // AArch64
+    ]
+    .map(|(class, endian, machine)| {
+        let mut header = [0u8; 64];
+        header[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, endian, 1]);
+        let low = usize::from(endian == 2);
+        header[16 + low] = 2; // ET_EXEC
+        header[18 + low] = machine;
+        let image = Image::open_snapshot_bytes("test.elf".as_ref(), header.into()).unwrap();
+        let answers = index.pointer_arguments(&Library, &[], &image, false);
+        // The earlier pointer and width masks are independent of this proof.
+        assert_eq!(answers.row(0x1000), (1, 3 << 2));
+        [0x2000, 0x1000]
+            .map(|entry| answers.string_slots(entry, &Library, || Some(index.clone()), || true))
+    });
+    assert_eq!(slots, [[1, 1], [0, 0], [0, 0], [0, 0]]);
 }
 
 #[cfg(test)]

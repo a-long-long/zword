@@ -12,11 +12,11 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-Keep your store when upgrading from 0.2.2. You must [prepare sweeps again](release-0.2.3.md#upgrading-a-store) to use them with 0.2.3.
+Keep your store when upgrading from 0.2.3. You must [prepare sweeps again](release-0.2.4.md#upgrading-a-store) to use them with 0.2.4.
 
 The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
-- `zword`, the command-line tool. Every command prints one JSON document on stdout.
+- `zword`, the command-line tool. Commands print one JSON document on stdout by default. `decompile --text` prints the pseudocode alone, and with `decompile --emit-c` stdout carries only C.
 - `zword-mcp`, the MCP server for agents (stdio or Streamable HTTP on loopback).
 
 The executables run locally and share an on-disk store (`.zword` in the current directory unless `--store` says otherwise). On Windows, use a new empty store root under a trusted owner-controlled parent, such as your `%LOCALAPPDATA%` tree, or an existing store with a verified private ACL. Zword checks the store before use and can refuse a path it cannot make private safely. A short path at a drive root may inherit read access for other users. A preexisting nonempty custom store or state directory with a public ACL is not repaired in place: use a fresh private store and reimport, or have the owner migrate and verify the ACLs of the full tree.
@@ -130,9 +130,9 @@ and extraction commands work for both public and private builds.
 
 ## Desktop preview
 
-`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.3 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.4 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
 
-**Windows.** Download the separate desktop preview from the 0.2.3 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the separate desktop preview from the 0.2.4 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
 
@@ -187,7 +187,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.3 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.4 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 

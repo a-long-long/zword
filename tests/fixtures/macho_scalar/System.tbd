@@ -1,0 +1,8 @@
+--- !tapi-tbd-v3
+archs:           [ x86_64 ]
+platform:        macosx
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - archs:           [ x86_64 ]
+    symbols:         [ ___stack_chk_fail, dyld_stub_binder ]
+...

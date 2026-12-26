@@ -31,3 +31,8 @@ arm-linux-gnueabihf-gcc -march=armv7-a+fp -nostdlib -static -Wl,--build-id=none 
 llvm-readelf -h -S -s -A cortex-a-branches.elf > cortex-a-branches.elf.readelf.txt
 llvm-objdump -d --triple=armv7a cortex-a-branches.elf > cortex-a-branches.elf.objdump.txt
 llvm-strip --strip-all cortex-a-branches.elf
+arm-linux-gnueabihf-gcc -march=armv7-a+fp -marm -O1 -ffreestanding -nostdlib -static -fno-pic -mword-relocations \
+    -fno-asynchronous-unwind-tables -Wl,--build-id=none -Wl,-e,_start -o cortex-a-uniform.elf cortex_a_uniform.c
+llvm-readelf -h -S -s -A cortex-a-uniform.elf > cortex-a-uniform.elf.readelf.txt
+llvm-objdump -d --triple=armv7a cortex-a-uniform.elf > cortex-a-uniform.elf.objdump.txt
+llvm-strip --strip-all cortex-a-uniform.elf

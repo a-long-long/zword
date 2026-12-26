@@ -1,0 +1,212 @@
+There are 34 section headers, starting at offset 0x1018:
+
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        00000000 000034 0000cc 00  AX  0   0  4
+  [ 2] .rel.text         REL             00000000 000cc4 0000a8 08   I 31   1  4
+  [ 3] .init.text        PROGBITS        00000000 000100 00006c 00  AX  0   0  4
+  [ 4] .rel.init.text    REL             00000000 000d6c 000068 08   I 31   3  4
+  [ 5] .exit.text        PROGBITS        00000000 00016c 00004c 00  AX  0   0  4
+  [ 6] .rel.exit.text    REL             00000000 000dd4 000050 08   I 31   5  4
+  [ 7] .rodata           PROGBITS        00000000 0001b8 000008 00   A  0   0  4
+  [ 8] .rel.rodata       REL             00000000 000e24 000010 08   I 31   7  4
+  [ 9] .rodata.str1.4    PROGBITS        00000000 0001c0 000040 01 AMS  0   0  4
+  [10] .ARM.extab.init.text PROGBITS        00000000 000200 000000 00   A  0   0  1
+  [11] .ARM.exidx.init.text ARM_EXIDX       00000000 000200 000008 00  AL  3   0  4
+  [12] .rel.ARM.exidx.init.text REL             00000000 000e34 000010 08   I 31  11  4
+  [13] .ARM.extab.exit.text PROGBITS        00000000 000208 000000 00   A  0   0  1
+  [14] .ARM.exidx.exit.text ARM_EXIDX       00000000 000208 000008 00  AL  5   0  4
+  [15] .rel.ARM.exidx.exit.text REL             00000000 000e44 000010 08   I 31  14  4
+  [16] .modinfo          PROGBITS        00000000 000210 00007e 00   A  0   0  1
+  [17] ___ksymtab+zw_sum PROGBITS        00000000 000290 000008 00   A  0   0  4
+  [18] .rel___ksymtab+zw_sum REL             00000000 000e54 000010 08   I 31  17  4
+  [19] __ksymtab_strings PROGBITS        00000000 000298 000007 00   A  0   0  1
+  [20] __versions        PROGBITS        00000000 0002a0 0000c0 00   A  0   0  4
+  [21] .ARM.extab        PROGBITS        00000000 000360 00000c 00   A  0   0  4
+  [22] .ARM.exidx        ARM_EXIDX       00000000 00036c 000028 00  AL  1   0  4
+  [23] .rel.ARM.exidx    REL             00000000 000e64 000040 08   I 31  22  4
+  [24] .data             PROGBITS        00000000 000394 000000 00  WA  0   0  1
+  [25] .gnu.linkonce.this_module PROGBITS        00000000 000394 000214 00  WA  0   0  4
+  [26] .rel.gnu.linkonce.this_module REL             00000000 000ea4 000010 08   I 31  25  4
+  [27] .bss              NOBITS          00000000 0005a8 00000c 00  WA  0   0  4
+  [28] .comment          PROGBITS        00000000 0005a8 00005c 01  MS  0   0  1
+  [29] .note.GNU-stack   PROGBITS        00000000 000604 000000 00      0   0  1
+  [30] .ARM.attributes   ARM_ATTRIBUTES  00000000 000604 00002f 00      0   0  1
+  [31] .symtab           SYMTAB          00000000 000634 0004d0 10     32  61  4
+  [32] .strtab           STRTAB          00000000 000b04 0001bd 00      0   0  1
+  [33] .shstrtab         STRTAB          00000000 000eb4 000162 00      0   0  1
+Key to Flags:
+  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),
+  L (link order), O (extra OS processing required), G (group), T (TLS),
+  C (compressed), x (unknown), o (OS specific), E (exclude),
+  D (mbind), y (purecode), p (processor specific)
+
+Relocation section '.rel.text' at offset 0xcc4 contains 21 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000002  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+00000028  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+0000002c  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+00000030  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+00000034  00001a2f R_ARM_THM_MOVW_ABS_NC  00000000   .LC0
+00000038  00001a30 R_ARM_THM_MOVT_ABS     00000000   .LC0
+00000042  0000450a R_ARM_THM_CALL         00000000   printk
+0000004e  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+0000005e  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+00000062  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+00000074  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+00000078  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+0000007c  0000462f R_ARM_THM_MOVW_ABS_NC  00000000   jiffies
+00000080  00004630 R_ARM_THM_MOVT_ABS     00000000   jiffies
+00000096  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+0000009a  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+0000009e  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+000000ba  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+000000be  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+000000c2  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+000000c8  0000411e R_ARM_THM_JUMP24       00000000   kfree
+
+Relocation section '.rel.init.text' at offset 0xd6c contains 13 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000006  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+0000000a  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+0000000e  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+0000001a  00004b0a R_ARM_THM_CALL         00000000   __kmalloc
+00000024  0000232f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR1
+00000028  00002330 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR1
+00000034  00001f2f R_ARM_THM_MOVW_ABS_NC  00000014   .LC1
+00000038  00001f30 R_ARM_THM_MOVT_ABS     00000014   .LC1
+0000003c  0000480a R_ARM_THM_CALL         00000000   __register_chrdev
+00000048  0000202f R_ARM_THM_MOVW_ABS_NC  0000001c   .LC2
+0000004c  00002030 R_ARM_THM_MOVT_ABS     0000001c   .LC2
+00000050  0000450a R_ARM_THM_CALL         00000000   printk
+0000005c  0000410a R_ARM_THM_CALL         00000000   kfree
+
+Relocation section '.rel.exit.text' at offset 0xdd4 contains 10 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000004  0000470a R_ARM_THM_CALL         00000000   __gnu_mcount_nc
+00000008  00001c2f R_ARM_THM_MOVW_ABS_NC  00000000   .LANCHOR0
+0000000c  00001c30 R_ARM_THM_MOVT_ABS     00000000   .LANCHOR0
+00000016  00001f2f R_ARM_THM_MOVW_ABS_NC  00000014   .LC1
+0000001a  00001f30 R_ARM_THM_MOVT_ABS     00000014   .LC1
+00000020  00004c0a R_ARM_THM_CALL         00000000   __unregister_chrdev
+00000026  0000410a R_ARM_THM_CALL         00000000   kfree
+0000003c  0000252f R_ARM_THM_MOVW_ABS_NC  00000030   .LC3
+00000040  00002530 R_ARM_THM_MOVT_ABS     00000030   .LC3
+00000048  0000451e R_ARM_THM_JUMP24       00000000   printk
+
+Relocation section '.rel.rodata' at offset 0xe24 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000000  00001b02 R_ARM_ABS32            00000025   dev_open
+00000004  00001e02 R_ARM_ABS32            0000004d   dev_ioctl
+
+Relocation section '.rel.ARM.exidx.init.text' at offset 0xe34 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000000  0000022a R_ARM_PREL31           00000000   .init.text
+00000000  00003f00 R_ARM_NONE             00000000   __aeabi_unwind_cpp_pr0
+
+Relocation section '.rel.ARM.exidx.exit.text' at offset 0xe44 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000000  0000032a R_ARM_PREL31           00000000   .exit.text
+00000000  00003f00 R_ARM_NONE             00000000   __aeabi_unwind_cpp_pr0
+
+Relocation section '.rel___ksymtab+zw_sum' at offset 0xe54 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000000  00004402 R_ARM_ABS32            00000001   zw_sum
+00000004  00000c02 R_ARM_ABS32            00000000   __ksymtab_strings
+
+Relocation section '.rel.ARM.exidx' at offset 0xe64 contains 8 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+00000000  0000012a R_ARM_PREL31           00000000   .text
+00000000  00003f00 R_ARM_NONE             00000000   __aeabi_unwind_cpp_pr0
+00000008  0000012a R_ARM_PREL31           00000000   .text
+00000008  00004a00 R_ARM_NONE             00000000   __aeabi_unwind_cpp_pr1
+0000000c  00000e2a R_ARM_PREL31           00000000   .ARM.extab
+00000010  0000012a R_ARM_PREL31           00000000   .text
+00000018  0000012a R_ARM_PREL31           00000000   .text
+00000020  0000012a R_ARM_PREL31           00000000   .text
+
+Relocation section '.rel.gnu.linkonce.this_module' at offset 0xea4 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name
+000000ec  00004202 R_ARM_ABS32            00000001   init_module
+000001f0  00004002 R_ARM_ABS32            00000001   cleanup_module
+
+Symbol table '.symtab' contains 77 entries:
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+     0: 00000000     0 NOTYPE  LOCAL  DEFAULT  UND 
+     1: 00000000     0 SECTION LOCAL  DEFAULT    1 .text
+     2: 00000000     0 SECTION LOCAL  DEFAULT    3 .init.text
+     3: 00000000     0 SECTION LOCAL  DEFAULT    5 .exit.text
+     4: 00000000     0 SECTION LOCAL  DEFAULT    7 .rodata
+     5: 00000000     0 SECTION LOCAL  DEFAULT    9 .rodata.str1.4
+     6: 00000000     0 SECTION LOCAL  DEFAULT   10 .ARM.extab.init.text
+     7: 00000000     0 SECTION LOCAL  DEFAULT   11 .ARM.exidx.init.text
+     8: 00000000     0 SECTION LOCAL  DEFAULT   13 .ARM.extab.exit.text
+     9: 00000000     0 SECTION LOCAL  DEFAULT   14 .ARM.exidx.exit.text
+    10: 00000000     0 SECTION LOCAL  DEFAULT   16 .modinfo
+    11: 00000000     0 SECTION LOCAL  DEFAULT   17 ___ksymtab+zw_sum
+    12: 00000000     0 SECTION LOCAL  DEFAULT   19 __ksymtab_strings
+    13: 00000000     0 SECTION LOCAL  DEFAULT   20 __versions
+    14: 00000000     0 SECTION LOCAL  DEFAULT   21 .ARM.extab
+    15: 00000000     0 SECTION LOCAL  DEFAULT   22 .ARM.exidx
+    16: 00000000     0 SECTION LOCAL  DEFAULT   24 .data
+    17: 00000000     0 SECTION LOCAL  DEFAULT   25 .gnu.linkonce.this_module
+    18: 00000000     0 SECTION LOCAL  DEFAULT   27 .bss
+    19: 00000000     0 SECTION LOCAL  DEFAULT   28 .comment
+    20: 00000000     0 SECTION LOCAL  DEFAULT   29 .note.GNU-stack
+    21: 00000000     0 SECTION LOCAL  DEFAULT   30 .ARM.attributes
+    22: 00000000     0 FILE    LOCAL  DEFAULT  ABS kmod.c
+    23: 00000000     0 NOTYPE  LOCAL  DEFAULT    1 $t
+    24: 00000000     0 NOTYPE  LOCAL  DEFAULT   22 $d
+    25: 00000000     0 NOTYPE  LOCAL  DEFAULT    9 $d
+    26: 00000000     0 NOTYPE  LOCAL  DEFAULT    9 .LC0
+    27: 00000025    38 FUNC    LOCAL  DEFAULT    1 dev_open
+    28: 00000000     0 NOTYPE  LOCAL  DEFAULT   27 .LANCHOR0
+    29: 00000000     0 NOTYPE  LOCAL  DEFAULT   21 $d
+    30: 0000004d    72 FUNC    LOCAL  DEFAULT    1 dev_ioctl
+    31: 00000014     0 NOTYPE  LOCAL  DEFAULT    9 .LC1
+    32: 0000001c     0 NOTYPE  LOCAL  DEFAULT    9 .LC2
+    33: 00000000     0 NOTYPE  LOCAL  DEFAULT    3 $t
+    34: 00000001   108 FUNC    LOCAL  DEFAULT    3 zw_init
+    35: 00000000     0 NOTYPE  LOCAL  DEFAULT    7 .LANCHOR1
+    36: 00000000     0 NOTYPE  LOCAL  DEFAULT   11 $d
+    37: 00000030     0 NOTYPE  LOCAL  DEFAULT    9 .LC3
+    38: 00000000     0 NOTYPE  LOCAL  DEFAULT    5 $t
+    39: 00000001    76 FUNC    LOCAL  DEFAULT    5 zw_exit
+    40: 00000000     0 NOTYPE  LOCAL  DEFAULT   14 $d
+    41: 00000000     0 NOTYPE  LOCAL  DEFAULT    7 $d
+    42: 00000000     8 OBJECT  LOCAL  DEFAULT    7 zw_fops
+    43: 00000000     0 NOTYPE  LOCAL  DEFAULT   27 $d
+    44: 00000004     4 OBJECT  LOCAL  DEFAULT   27 g_buf
+    45: 00000008     4 OBJECT  LOCAL  DEFAULT   27 g_major
+    46: 00000000    51 OBJECT  LOCAL  DEFAULT   16 __mod_description
+    47: 00000033    12 OBJECT  LOCAL  DEFAULT   16 __mod_license
+    48: 00000000     0 NOTYPE  LOCAL  DEFAULT   17 $d
+    49: 00000000     8 OBJECT  LOCAL  DEFAULT   17 __ksymtab_zw_sum
+    50: 00000000     7 OBJECT  LOCAL  DEFAULT   19 __kstrtab_zw_sum
+    51: 00000000     0 FILE    LOCAL  DEFAULT  ABS kmod.mod.c
+    52: 00000000     0 NOTYPE  LOCAL  DEFAULT   25 $d
+    53: 0000003f     9 OBJECT  LOCAL  DEFAULT   16 __module_depends
+    54: 00000048    12 OBJECT  LOCAL  DEFAULT   16 __mod_name
+    55: 00000054    42 OBJECT  LOCAL  DEFAULT   16 __mod_vermagic
+    56: 00000000     0 NOTYPE  LOCAL  DEFAULT   20 $d
+    57: 00000000   192 OBJECT  LOCAL  DEFAULT   20 ____versions
+    58: 00000000     0 NOTYPE  LOCAL  DEFAULT   16 $d
+    59: 00000000     0 NOTYPE  LOCAL  DEFAULT   19 $d
+    60: 0000003f     0 NOTYPE  LOCAL  DEFAULT   16 $d
+    61: 00000095    34 FUNC    GLOBAL DEFAULT    1 zw_sum16
+    62: 00000000   532 OBJECT  GLOBAL DEFAULT   25 __this_module
+    63: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __aeabi_unwind_cpp_pr0
+    64: 00000001    76 FUNC    GLOBAL DEFAULT    5 cleanup_module
+    65: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND kfree
+    66: 00000001   108 FUNC    GLOBAL DEFAULT    3 init_module
+    67: 000000b9    20 FUNC    GLOBAL DEFAULT    1 zw_release
+    68: 00000001    34 FUNC    GLOBAL DEFAULT    1 zw_sum
+    69: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND printk
+    70: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND jiffies
+    71: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __gnu_mcount_nc
+    72: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __register_chrdev
+    73: 00000000     4 OBJECT  GLOBAL DEFAULT   27 zw_opens
+    74: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __aeabi_unwind_cpp_pr1
+    75: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __kmalloc
+    76: 00000000     0 NOTYPE  GLOBAL DEFAULT  UND __unregister_chrdev

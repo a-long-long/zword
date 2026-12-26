@@ -351,3 +351,32 @@ fn a_pdb_is_matched_by_guid_and_age() {
     assert_eq!(global_row["address"], "0x140003000", "{global}");
     assert_eq!(global_row["source"], "debug_info", "{global}");
 }
+
+/// The PDB beside the input is found with a relative --store (the default
+/// `.zword` under the working directory is relative).
+#[test]
+fn a_pdb_beside_the_input_is_found_with_a_relative_store() {
+    let scratch = fixtures::Scratch::new("types-pdb-relative-store");
+    fixture("pdb/t64.exe", &scratch.0.join("in"));
+    fixture("pdb/t64.pdb", &scratch.0.join("in"));
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .current_dir(&scratch.0)
+        .args([
+            "decompile",
+            "in/t64.exe",
+            "helper",
+            "--store",
+            "relative-store",
+        ])
+        .output()
+        .expect("running zword");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let helper: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(helper["pdb"]["state"], "loaded", "{}", helper["pdb"]);
+    assert!(scratch.0.join("relative-store").is_dir());
+}

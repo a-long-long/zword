@@ -1022,21 +1022,23 @@ fn a_store_of_zero_across_two_taken_slots_is_a_store_to_each() {
     // mov eax, [rsp + 0x10]; add eax, [rsp + 0x14]; add rsp, 0x28; ret.
     // The objects at entry offsets -0x18 and -0x14 are four bytes each,
     // and one 64-bit store of 0 initializes both: it writes 0 to each.
-    let (before, after) = texts(
+    let instructions: &[&[u8]] = &[
+        &[0x48, 0x83, 0xec, 0x28],
+        &[0x48, 0xc7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0x8d, 0x7c, 0x24, 0x10],
+        &[0x48, 0x8d, 0x74, 0x24, 0x14],
+        &[0x48, 0x8d, 0x54, 0x24, 0x18],
+        &[0xe8, 0],
+        &[0x8b, 0x44, 0x24, 0x10],
+        &[0x03, 0x44, 0x24, 0x14],
+        &[0x48, 0x83, 0xc4, 0x28],
+        &[0xc3],
+    ];
+    let (before, after) = texts_under(
+        profile::before_individual_frame_declarations(),
         "elf",
         &[],
-        &[
-            &[0x48, 0x83, 0xec, 0x28],
-            &[0x48, 0xc7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x8d, 0x7c, 0x24, 0x10],
-            &[0x48, 0x8d, 0x74, 0x24, 0x14],
-            &[0x48, 0x8d, 0x54, 0x24, 0x18],
-            &[0xe8, 0],
-            &[0x8b, 0x44, 0x24, 0x10],
-            &[0x03, 0x44, 0x24, 0x14],
-            &[0x48, 0x83, 0xc4, 0x28],
-            &[0xc3],
-        ],
+        instructions,
     );
     has(&before, "*(uint64_t*)(rsp - 0x18) = 0;");
     has(&after, "uint32_t local_18, local_14;");
@@ -1046,6 +1048,20 @@ fn a_store_of_zero_across_two_taken_slots_is_a_store_to_each() {
         "{after}"
     );
     has(&after, "return local_18 + local_14;");
+    // Spelling out each frame object keeps the shared zero store, the
+    // addresses passed to the callee and the subsequent reads intact.
+    let (old, current) = texts("elf", &[], instructions);
+    assert_eq!(old, before);
+    has(&current, "uint32_t local_18;");
+    has(&current, "uint32_t local_14;");
+    assert_eq!(
+        current,
+        after.replacen(
+            "uint32_t local_18, local_14;",
+            "uint32_t local_18;\n    uint32_t local_14;",
+            1,
+        )
+    );
 }
 
 #[test]

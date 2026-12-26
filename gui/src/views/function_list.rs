@@ -74,10 +74,33 @@ pub fn show_with(
             ui.add_space(tokens::S1);
             ui.label(text::caption(empty_list_line(binary)));
         }
+        if let Some(note) = bounded_search_note(state) {
+            ui.add(egui::Label::new(text::caption(note).color(DARK.warn)).wrap());
+        }
         return action;
     }
     table(ui, state, scroll, &mut action);
     action
+}
+
+/// What to say under an empty result when the engine looked the filter
+/// text up as a name and could not look at every decoded C++ name
+/// (`decoded_names.state: bounded`).
+fn bounded_search_note(state: &AppState) -> Option<String> {
+    state
+        .binary
+        .as_ref()?
+        .name_answer(state.filter.trim())?
+        .decoded_names
+        .as_ref()
+        .filter(|names| names.is_bounded())
+        .map(|_| {
+            format!(
+                "{} The engine searched decoded C++ names only up to its bound, so no match \
+                 is not evidence of none. Try the mangled name or a part of it.",
+                text::WARN_GLYPH
+            )
+        })
 }
 
 /// The line in a list with no functions: still listing, or none.
@@ -134,32 +157,157 @@ fn tooltip_items(items: &[String]) -> String {
     text::display_label(&joined)
 }
 
-pub(crate) fn index_tip(binary: &BinaryState) -> String {
+/// Warnings the index tooltip shows before it points at Details.
+const TIP_WARNINGS: usize = 2;
+/// Characters of one warning in the tooltip.
+const TIP_WARNING_CHARS: usize = 180;
+
+/// The index badge's tooltip: short. The status in a sentence, the first
+/// warnings cut to a line or two, and how many more Details lists whole.
+pub fn index_tip(binary: &BinaryState) -> String {
     let mut lines = Vec::new();
-    if binary.list_status == Status::Partial {
-        lines.push("The index is incomplete. Some functions may be missing.".to_owned());
+    match binary.index_status() {
+        Status::Partial => {
+            lines.push("The index is incomplete. Some functions may be missing.".to_owned());
+        }
+        Status::Unsupported => lines.push(
+            "The engine cannot index this file's functions. The names it read are listed; \
+             functions were not discovered."
+                .to_owned(),
+        ),
+        Status::Failed => lines.push("The index could not be built.".to_owned()),
+        _ => {}
     }
+    let stated = lines.len();
     if let Some(bytes) = binary.unexplored_bytes.filter(|n| *n > 0) {
         lines.push(format!(
             "Unexplored executable bytes · {}",
             text::grouped(bytes)
         ));
     }
-    for reason in binary.partial_reasons.iter().take(4) {
-        lines.push(text::display_label(reason).replace('_', " "));
+    // The index's own warnings, whole in Details; older engines give only
+    // the flattened reasons.
+    let structured = !binary.index.warnings.is_empty();
+    let warnings: Vec<String> = if structured {
+        binary.index.warnings.clone()
+    } else {
+        binary
+            .partial_reasons
+            .iter()
+            .map(|reason| text::display_label(reason).replace('_', " "))
+            .collect()
+    };
+    let mut cut = false;
+    for warning in warnings.iter().take(TIP_WARNINGS) {
+        let short = crate::mcp::states::short(warning, TIP_WARNING_CHARS);
+        cut |= short.len() < warning.len();
+        lines.push(short);
+    }
+    let mut more = warnings.len().saturating_sub(TIP_WARNINGS);
+    if binary
+        .index
+        .name_details
+        .as_ref()
+        .is_some_and(|details| details.is_bounded())
+    {
+        lines.push("C++ name details were decoded only up to the engine's bound.".into());
     }
     if !binary.not_read.is_empty() {
         lines.push(format!(
             "Unread tables include {}.",
             tooltip_items(&binary.not_read)
         ));
+        more += binary.not_read.len().saturating_sub(4);
+    }
+    if more > 0 {
+        lines.push(format!("+{more} more — see Details"));
+    } else if cut {
+        lines.push("See Details for each warning in full.".into());
     }
     if lines.is_empty() {
         lines.push("The engine provided no further detail about the index.".into());
-    } else if lines.len() == 1 && binary.list_status == Status::Partial {
+    } else if lines.len() == stated && binary.index_status() == &Status::Partial {
         lines.push("The engine reported no specific cause.".into());
     }
     lines.join("\n")
+}
+
+/// The Index section of the Details window: the index's status word and
+/// every warning and reason the engine gave for it, each whole.
+pub fn index_details(ui: &mut Ui, binary: &BinaryState) {
+    let status = binary.index_status();
+    let named = binary
+        .index
+        .name_details
+        .as_ref()
+        .filter(|details| details.is_bounded() || details.note.is_some());
+    if matches!(status, Status::Missing | Status::Complete)
+        && binary.index.warnings.is_empty()
+        && named.is_none()
+        && binary.not_read.is_empty()
+    {
+        return;
+    }
+    ui.horizontal(|ui| {
+        widgets::subheader(ui, "Index");
+        let mut label = text::sentence_case(status.label());
+        if theme::status_warns(status) {
+            label = format!("{} {label}", text::WARN_GLYPH);
+        }
+        ui.label(text::caption(label).color(theme::status_color(status)));
+        if !binary.index.warnings.is_empty() {
+            ui.label(text::caption(text::counted(
+                binary.index.warnings.len(),
+                "warning",
+                "warnings",
+            )));
+        }
+    });
+    if binary.index.status != Status::Missing && binary.index.status != binary.list_status {
+        ui.label(text::caption(format!(
+            "The function list answer is {}; the index behind it is {}.",
+            binary.list_status.label(),
+            binary.index.status.label()
+        )));
+    }
+    let wrapped = |ui: &mut Ui, body: String, color: egui::Color32| {
+        ui.add(egui::Label::new(text::caption(body).color(color)).wrap());
+    };
+    for (number, warning) in binary.index.warnings.iter().enumerate() {
+        if number > 0 {
+            ui.add_space(tokens::S1);
+        }
+        wrapped(
+            ui,
+            format!("{} {}. {warning}", text::WARN_GLYPH, number + 1),
+            DARK.warn,
+        );
+    }
+    if binary.index.warnings.is_empty() {
+        for reason in &binary.partial_reasons {
+            wrapped(ui, format!("{} {reason}", text::WARN_GLYPH), DARK.warn);
+        }
+    }
+    if let Some(details) = named {
+        let state = details.state.replace('_', " ");
+        wrapped(
+            ui,
+            format!("{} C++ name details · {state}", text::WARN_GLYPH),
+            DARK.warn,
+        );
+        if let Some(note) = &details.note
+            && !binary.index.warnings.contains(note)
+        {
+            wrapped(ui, note.clone(), DARK.text_muted);
+        }
+    }
+    if !binary.not_read.is_empty() {
+        wrapped(
+            ui,
+            format!("Tables not read · {}", binary.not_read.join("; ")),
+            DARK.text_muted,
+        );
+    }
 }
 
 /// "Functions", the count, and the index status and filter badges, over
@@ -188,7 +336,7 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
             None => text::counted(loaded, "function", "functions"),
         }
     };
-    let status = binary.list_status.clone();
+    let status = binary.index_status().clone();
     let loading = binary.loading;
     let restored = state.filter_restored();
     // Keep the coverage badge visible when zoom or a narrow pane leaves
@@ -196,6 +344,7 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
     let show_count = ui.available_width() >= 260.0
         || (matches!(status, Status::Missing | Status::Complete) && !restored);
     let meta = if show_count { &meta } else { "" };
+    let mut details = false;
     let (_, clear) = widgets::pane_header_with(ui, "Functions", meta, focused, |ui| {
         let mut clear = false;
         if restored {
@@ -208,10 +357,16 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
             if theme::status_warns(&status) {
                 label = format!("{} {label}", text::WARN_GLYPH);
             }
-            ui.label(text::caption(label).color(theme::status_color(&status)))
+            // The badge opens Details, where every warning is whole.
+            let badge = ui
+                .add(
+                    egui::Label::new(text::caption(label).color(theme::status_color(&status)))
+                        .sense(Sense::click()),
+                )
                 .on_hover_ui(|ui| {
                     ui.label(text::ui(index_tip(binary)));
                 });
+            details = badge.clicked();
         }
         if loading {
             ui.spinner();
@@ -221,6 +376,7 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
     if clear {
         state.clear_filter();
     }
+    state.open_details |= details;
 }
 
 /// A CAPTION word in a 1px frame; clickable.
@@ -595,6 +751,17 @@ fn name_cell(ui: &mut Ui, binary: &BinaryState, index: usize) {
     let mut tip = shown.to_string();
     if let Some(raw) = f.name.as_deref().filter(|raw| *raw != shown) {
         tip.push_str(&format!("\nSymbol {}", text::display_label(raw)));
+    }
+    // Our own full demangling, when the shown name is the engine's
+    // shorter one: the parameter types tell overloads apart.
+    if let Some(full) = f.local_demangled.as_deref().filter(|full| *full != shown) {
+        tip.push_str(&format!("\nSignature {}", text::display_label(full)));
+    }
+    if binary.name_answer(shown).is_none()
+        && f.name.is_some()
+        && shown != f.name.as_deref().unwrap_or_default()
+    {
+        tip.push_str("\nPseudocode may print the symbol or a decoded spelling; filter by either");
     }
     tip.push('\n');
     tip.push_str(source.describe());
@@ -1219,6 +1386,147 @@ mod tests {
                 .collect();
         }
         texts
+    }
+
+    /// Texts painted by `add` in a Details-sized window.
+    fn painted(ui: &Harness, mut add: impl FnMut(&mut Ui)) -> Vec<String> {
+        let mut output = ui.context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(510.0, 540.0),
+                )),
+                ..Default::default()
+            },
+            |ui| add(ui),
+        );
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_badge_names_the_index_status_and_details_lists_every_warning_whole() {
+        let ui = Harness::new();
+        let mut state = wide_addresses();
+        let long = format!(
+            "relocatable object {} end of the first warning",
+            "x ".repeat(400)
+        );
+        {
+            let binary = state.binary.as_mut().unwrap();
+            // The list answer is partial; the index behind it is unsupported.
+            binary.list_status = Status::Partial;
+            binary.index.status = Status::Unsupported;
+            binary.index.warnings = vec![
+                long.clone(),
+                "2 relocations were not applied".into(),
+                "third".into(),
+                "fourth".into(),
+            ];
+            binary.index.name_details = Some(crate::mcp::states::StateNote {
+                state: "bounded".into(),
+                note: Some("decoded until the bound".into()),
+            });
+        }
+        for width in [218.0, 420.0] {
+            let headers = rail_headers(&ui, &mut state, width);
+            assert!(
+                headers.iter().any(|t| t.contains("Unsupported index")),
+                "{headers:?}"
+            );
+            assert!(!headers.iter().any(|t| t.contains("Partial index")));
+        }
+        let binary = state.binary.as_ref().unwrap();
+        // The tooltip stays short and says where the rest is.
+        let tip = index_tip(binary);
+        assert!(tip.contains("+2 more — see Details"), "{tip}");
+        assert!(!tip.contains("end of the first warning"));
+        assert!(tip.lines().all(|line| line.chars().count() <= 200), "{tip}");
+        // Details has each warning whole, numbered, and the name details.
+        let texts = painted(&ui, |ui| index_details(ui, binary));
+        assert!(texts.iter().any(|t| t == "Unsupported"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "4 warnings"));
+        assert!(texts.iter().any(|t| t.ends_with(&format!("1. {long}"))));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("2. 2 relocations were not applied"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("C++ name details · bounded"))
+        );
+        assert!(texts.iter().any(|t| t == "decoded until the bound"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("list answer is partial; the index behind it is unsupported"))
+        );
+        // Nothing to say about a complete index.
+        let complete = named(1);
+        let binary = complete.binary.as_ref().unwrap();
+        assert!(painted(&ui, |ui| index_details(ui, binary)).is_empty());
+    }
+
+    #[test]
+    fn a_bounded_name_search_is_said_under_the_empty_list() {
+        let ui = Harness::new();
+        let mut state = named(2);
+        state.filter = "zzz_int::bar".into();
+        state.refresh_filter();
+        assert!(bounded_search_note(&state).is_none());
+        state.apply(Event::NameLookup {
+            generation: 1,
+            query: "zzz_int::bar".into(),
+            result: Ok(crate::worker::refine::NameAnswer {
+                decoded_names: Some(crate::mcp::states::StateNote {
+                    state: "bounded".into(),
+                    note: None,
+                }),
+                ..Default::default()
+            }),
+        });
+        let (_, texts) = ui.frame(&mut state, Vec::new(), false);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("only up to its bound") && t.contains("mangled name")),
+            "{texts:?}"
+        );
+        // Another filter text has no such answer.
+        state.filter = "zzz".into();
+        state.refresh_filter();
+        assert!(bounded_search_note(&state).is_none());
+    }
+
+    #[test]
+    fn the_name_tooltip_and_filter_keep_the_raw_symbol_and_full_signature() {
+        let row = FunctionRow::parse(&serde_json::json!({
+            "address": "0x3120", "name": "_ZdlPvm@plt", "demangled": "operator delete",
+            "import_thunk": true
+        }))
+        .unwrap();
+        let mut state = loaded(vec![row]);
+        let binary = state.binary.as_ref().unwrap();
+        assert_eq!(binary.shown_name(0), "operator delete@plt");
+        for query in [
+            "_ZdlPvm",
+            "operator delete@plt",
+            "(void*, unsigned long)",
+            "3120",
+        ] {
+            state.filter = query.into();
+            state.refresh_filter();
+            assert_eq!(state.filtered, [0], "{query}");
+        }
     }
 
     #[test]

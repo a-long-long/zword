@@ -969,6 +969,8 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     }
     let macho = image.info.format == "macho";
     let symbols = Symbols::read(index, macho);
+    // What decoding the image's C++ names may cost this model in all.
+    let names = itanium::Names::new();
     let mut data = Data::read(image);
     if !data.complete {
         model.reason(format!(
@@ -1009,13 +1011,16 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
         if model.classes.is_empty() {
             itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));
             model.vtables.clear();
-            itanium::read(image, &data, &symbols, &mut model);
+            itanium::read(image, &data, &symbols, &mut model, &names);
         }
     } else {
-        itanium::read(image, &data, &symbols, &mut model);
+        itanium::read(image, &data, &symbols, &mut model, &names);
     }
     model.finish();
-    itanium::symbol_members(&symbols, &mut model);
+    itanium::symbol_members(&symbols, &mut model, &names);
+    if names.limited() {
+        model.reason(itanium::Names::LIMITED);
+    }
     if let Some(refs) = refs {
         stores(image, &data, refs, index, &mut model);
         model.finish();

@@ -1,6 +1,4 @@
-use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
-};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{FunctionGraph, InstructionRecord};
@@ -189,6 +187,9 @@ pub(crate) fn infer_all(
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
     }
+    if !may_have_dispatch(graph) {
+        return Vec::new();
+    }
     let unoptimized = forms.unoptimized;
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
     let pe_profile = if image.info.format == "pe" {
@@ -293,6 +294,28 @@ pub(crate) fn infer_all(
         }
     }
     found
+}
+
+/// Every form in `infer_all` requires a block ending in JMP r/m64 (FF /4).
+/// Check that necessary condition before computing register facts over the
+/// whole graph. Revisit this check if a new form can end any other way.
+/// Some readers use only the bytes, so a flow label cannot rule a jump out.
+/// Look anywhere in the record to admit every prefix and addressing mode.
+/// An incidental match in a displacement just leaves the readers to decide.
+fn may_have_dispatch(graph: &FunctionGraph) -> bool {
+    graph
+        .blocks
+        .iter()
+        .filter_map(|block| block.instructions.last())
+        .any(|record| {
+            let bytes = record.bytes.as_slice();
+            if !(1..=15).contains(&bytes.len()) || bytes.len() != record.size as usize {
+                return true;
+            }
+            bytes
+                .windows(2)
+                .any(|pair| pair[0] == 0xff && pair[1] & 0x38 == 0x20)
+        })
 }
 
 /// The dispatch forms that only some analysis profiles read, besides the
@@ -591,7 +614,7 @@ fn plain_prefixes(bytes: &[u8]) -> bool {
 }
 
 fn decode_bytes(record: &InstructionRecord, bytes: &[u8]) -> Option<Instruction> {
-    let instruction = Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+    let instruction = crate::analysis::decode_x86(64, bytes, record.address);
     (!instruction.is_invalid()
         && instruction.len() == bytes.len()
         && record.address.checked_add(bytes.len() as u64).is_some())
@@ -618,4 +641,84 @@ fn decode_jump(record: &InstructionRecord) -> Option<Instruction> {
 fn decode_any(record: &InstructionRecord) -> Option<Instruction> {
     let (bytes, size) = record_bytes(record)?;
     decode_bytes(record, &bytes[..size])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::{Limits, RecordBytes, analyze_function, test_x64_graph};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    #[test]
+    fn dispatch_check_agrees_with_the_decoder_for_every_ff_modrm() {
+        // Keep the return's flow label to exercise readers that rely on bytes alone.
+        let mut graph = test_x64_graph(&[0xc3], 0x1000, 0x1000);
+        for prefix in [&[][..], &[0x41], &[0x3e], &[0x3e, 0x4f], &[0x67]] {
+            let mut jumps = 0;
+            for modrm in 0..=u8::MAX {
+                // Zero padding supplies any SIB and displacement the decoder consumes.
+                let mut bytes = [0u8; 15];
+                bytes[..prefix.len()].copy_from_slice(prefix);
+                bytes[prefix.len()..prefix.len() + 2].copy_from_slice(&[0xff, modrm]);
+                let record = &mut graph.blocks[0].instructions[0];
+                let instruction =
+                    Decoder::with_ip(64, &bytes, record.address, DecoderOptions::NONE).decode();
+                record.bytes = RecordBytes::new(&bytes[..instruction.len()]);
+                record.size = instruction.len() as u32;
+                let jump = decode_any(record).is_some_and(|op| op.code() == Code::Jmp_rm64);
+                assert_eq!(
+                    may_have_dispatch(&graph),
+                    jump,
+                    "{prefix:x?} ff {modrm:02x}"
+                );
+                jumps += usize::from(jump);
+            }
+            assert_eq!(jumps, 32);
+        }
+    }
+
+    #[test]
+    fn dispatch_check_keeps_a_masked_table_and_its_resolved_jump() -> anyhow::Result<()> {
+        let image =
+            Image::open_snapshot_bytes("switch.elf".as_ref(), unguarded_elf_fixture().into())?;
+        let graph = analyze_function(
+            &image,
+            0x40_1000,
+            Limits {
+                max_instructions: 256,
+                max_blocks: 64,
+            },
+        )?;
+        let jump = graph
+            .blocks
+            .iter()
+            .filter_map(|block| block.instructions.last())
+            .find(|record| record.address == 0x40_1013)
+            .expect("jump through the table");
+        assert_eq!(jump.jump_table.as_ref().unwrap().entries.len(), 4);
+        assert!(may_have_dispatch(&graph));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_check_uses_only_block_ends_and_defers_uncertain_records() {
+        // jz ret; mov eax, 0xe0ff; ret; ret. Only the interior mov contains FF /4.
+        let code = [0x74, 6, 0xb8, 0xff, 0xe0, 0, 0, 0xc3, 0xc3];
+        let mut graph = test_x64_graph(&code, 0x1000, 0x1000);
+        assert!(graph.blocks.len() > 1);
+        assert!(!may_have_dispatch(&graph));
+        for (bytes, size) in [(&code[2..7], 5), (&[0xc3], 2), (&[0; 16], 16), (&[], 0)] {
+            let last = graph
+                .blocks
+                .last_mut()
+                .unwrap()
+                .instructions
+                .last_mut()
+                .unwrap();
+            last.bytes = RecordBytes::new(bytes);
+            last.size = size;
+            assert!(decode_any(last).is_none_or(|op| op.code() != Code::Jmp_rm64));
+            assert!(may_have_dispatch(&graph));
+        }
+    }
 }

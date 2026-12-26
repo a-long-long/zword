@@ -934,15 +934,8 @@ pub fn apply(
     if matches!(status, "applied" | "unchanged") {
         let after = load(session.root, session.binary_id)?;
         if let Some((entry, artifact, lines, whole)) = signature_check {
-            let (shown_by_types, reason) = signature_shown(
-                &after,
-                session.binary_id,
-                entry,
-                &artifact,
-                &lines,
-                whole,
-                budgets,
-            );
+            let (shown_by_types, reason) =
+                signature_shown(&after, session, entry, &artifact, &lines, whole, budgets);
             if !shown_by_types {
                 hidden = Some((
                     format!("the signature of the function at {}", onecall::hex(entry)),
@@ -951,14 +944,7 @@ pub fn apply(
             }
         } else if let Some((entry, artifact, lines, variable, whole)) = variable_check {
             let (shown_by_types, reason) = variable_shown(
-                &after,
-                session.binary_id,
-                entry,
-                &artifact,
-                &lines,
-                &variable,
-                whole,
-                budgets,
+                &after, session, entry, &artifact, &lines, &variable, whole, budgets,
             );
             if !shown_by_types {
                 hidden = Some((
@@ -1019,9 +1005,9 @@ pub fn apply(
 /// have the prototype's parameter count, and the read-time layer must not
 /// have withheld it because the body's field accesses do not fit its types.
 #[allow(clippy::too_many_arguments)]
-fn signature_shown(
+pub(crate) fn signature_shown(
     set: &AnnotationSet,
-    binary_id: &str,
+    session: &Session<'_>,
     entry: u64,
     artifact: &str,
     lines: &[crate::decompile::SourceLine],
@@ -1031,7 +1017,12 @@ fn signature_shown(
     use crate::types::present;
     let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
     let whole = all_lines && stored <= budgets.decompile_bytes;
-    let applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
+    let pinned =
+        match present::PinnedTypes::stored(session.root, session.binary_id, set, entry, artifact) {
+            Ok(view) => view,
+            Err(reason) => return (false, reason.to_owned()),
+        };
+    let applied = pinned.apply(lines, &[], whole);
     if let Some(reason) = applied.as_ref().and_then(|applied| {
         applied.summary["signature"]["withheld"]
             .as_str()
@@ -1093,7 +1084,7 @@ fn signature_shown(
 #[allow(clippy::too_many_arguments)]
 fn variable_shown(
     set: &AnnotationSet,
-    binary_id: &str,
+    session: &Session<'_>,
     entry: u64,
     artifact: &str,
     lines: &[crate::decompile::SourceLine],
@@ -1105,7 +1096,12 @@ fn variable_shown(
     let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
     let answer_bytes = budgets.answer_bytes();
     let whole = all_lines && stored <= budgets.decompile_bytes;
-    let mut applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
+    let pinned =
+        match present::PinnedTypes::stored(session.root, session.binary_id, set, entry, artifact) {
+            Ok(view) => view,
+            Err(reason) => return (false, reason.to_owned()),
+        };
+    let mut applied = pinned.apply(lines, &[], whole);
     let mut budget = None;
     if !all_lines {
         budget = Some(format!(
@@ -1125,7 +1121,7 @@ fn variable_shown(
         budget = Some(format!(
             "the whole rewritten function text does not fit the {answer_bytes}-byte answer budget of this interface; a decompile with a larger max_reply_bytes or max_bytes can show it"
         ));
-        applied = present::apply(set, binary_id, entry, artifact, lines, &[], false);
+        applied = pinned.apply(lines, &[], false);
     }
     let unresolved = applied.as_ref().and_then(|applied| {
         applied.summary["variables_unresolved"]
@@ -1240,6 +1236,7 @@ fn global_shown(
     let key = address_key(address);
     let mut decompiled = 0usize;
     let mut over_budget = 0usize;
+    let mut unavailable = None;
     for &entry in &entries {
         let code = match pseudocode(session, entry)? {
             Ok(code) => code,
@@ -1251,15 +1248,20 @@ fn global_shown(
             over_budget += 1;
             continue;
         }
-        let Some(applied) = present::apply(
-            set,
+        let pinned = match present::PinnedTypes::stored(
+            session.root,
             session.binary_id,
+            set,
             code.entry,
             &code.artifact,
-            &code.lines,
-            &[],
-            false,
-        ) else {
+        ) {
+            Ok(view) => view,
+            Err(reason) => {
+                unavailable = Some(reason);
+                continue;
+            }
+        };
+        let Some(applied) = pinned.apply(&code.lines, &[], false) else {
             continue;
         };
         if applied.summary["globals_used"]
@@ -1271,6 +1273,9 @@ fn global_shown(
         {
             return Ok((true, String::new()));
         }
+    }
+    if let Some(reason) = unavailable {
+        return Ok((false, reason.to_owned()));
     }
     let mut reason = if entries.len() >= MAX_GLOBAL_FUNCTIONS {
         format!(

@@ -447,7 +447,8 @@ pub enum ValueOp {
     },
 }
 
-/// An exact operation without a first-class `Op`.
+/// An operation without a first-class `Op`. LDG retains its known input
+/// and output registers even though the external allocation tag is unknown.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IntrinsicDef {
@@ -1053,6 +1054,32 @@ pub struct Function {
     /// without a successor, and the text says what is not known there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_ends: Vec<u64>,
+    /// The explicit-returns layer (`explicit_returns`, semantic profile bit
+    /// 99): some return of the function shows the integer return register's
+    /// value and another shows none, so the function is declared with a
+    /// result and every return states what the register holds there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit_returns: bool,
+    /// With `explicit_returns`: the integer return register is also one of
+    /// the convention's argument registers (R0 under AAPCS32, X0 under
+    /// AAPCS64), so its entry value is one a caller passed and a return
+    /// that leaves the register alone hands that value back. Unset where
+    /// the register is none (RAX): its entry value is nothing a caller
+    /// set, and such a return stays `return;`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit_entry_returns: bool,
+    /// The call instructions of callees declared without a result whose
+    /// leftover in the integer return register was made an unknown
+    /// (`readable_declarations::forget_void_results`,
+    /// `calls::forget_void_results`). Nothing set a result there: the
+    /// explicit-returns layer leaves a return that such an unknown reaches
+    /// as `return;`. Kept while the text is printed, never stored.
+    #[serde(skip)]
+    pub void_leftovers: Vec<InsnIx>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1082,6 +1109,54 @@ impl Function {
             },
             _ => None,
         }
+    }
+
+    /// The integer `id` stands for when its operands are constants: a
+    /// constant, an operation on two of them (the address `g_10000 + 0x30`
+    /// is one), or a load from such an address of bytes that `stored`
+    /// gives (the little-endian integer of this many bytes at an address
+    /// the file maps: a literal-pool word, an address in a table).
+    fn constant_with(
+        &self,
+        id: ValueId,
+        stored: &dyn Fn(u64, u16) -> Option<u128>,
+        depth: u32,
+    ) -> Option<u128> {
+        let value = self.value(id);
+        let mask = super::eval::mask(value.bits);
+        let depth = depth.checked_sub(1)?;
+        match &value.op {
+            Op::Const(constant) => Some(u128::from(*constant) & mask),
+            Op::Bin(op, left, right) => {
+                let left = self.constant_with(*left, stored, depth)?;
+                let right = self.constant_with(*right, stored, depth)?;
+                Some(super::eval::binary(*op, left, right, value.bits) & mask)
+            }
+            Op::Ext { signed: false, v } => self.constant_with(*v, stored, depth),
+            Op::Load { addr, .. } if value.bits % 8 == 0 && value.bits <= 64 => {
+                let address = u64::try_from(self.constant_with(*addr, stored, depth)?).ok()?;
+                stored(address, value.bits / 8)
+            }
+            _ => None,
+        }
+    }
+
+    /// The memory the function reads at an address its own values make a
+    /// constant, whatever instructions formed it: (address, bytes), in
+    /// value order. `stored` is as for a loaded address
+    /// ([`Self::constant_with`]). A read that no statement uses is listed
+    /// too.
+    pub(crate) fn constant_reads(
+        &self,
+        stored: &dyn Fn(u64, u16) -> Option<u128>,
+    ) -> Vec<(u64, u64)> {
+        (0..self.values.len())
+            .filter_map(|id| {
+                let (address, bytes) = self.memory_read(ValueId::try_from(id).ok()?, true)?;
+                let address = u64::try_from(self.constant_with(address, stored, 16)?).ok()?;
+                Some((address, u64::try_from(bytes).ok()?))
+            })
+            .collect()
     }
 
     /// Drop the instructions, blocks, values and tables. The entry, the

@@ -114,10 +114,11 @@ fn open_companion(
     }))
 }
 
-/// The longest header this reader interprets (through `tproMappingsCount`).
+/// Header limit for ordinary caches. Only verified x1 files use the extension.
 pub const HEADER_BYTES: usize = 552;
 /// Bytes one VM read may request. Larger callers page.
 pub const MAX_VM_READ: usize = 64 << 20;
+pub(crate) const INCOMPLETE_COMPANIONS: &str = "not every referenced subcache was supplied";
 const MAX_CSTRING: usize = 4096;
 /// Bytes of image install names the inventory keeps for the life of an
 /// opened cache. A path may be 4,095 bytes and the table a million rows,
@@ -340,11 +341,25 @@ fn inspect_sparse(source: &Arc<SparseSource>) -> Result<DyldCacheInspection> {
     dyld_cache::inspect_input(&mut input, 0, 0)
 }
 
-fn read_sparse_header(source: &SparseSource, mapping_offset: u32) -> Result<Vec<u8>> {
-    let length = (mapping_offset as usize)
-        .min(HEADER_BYTES)
-        .min(source.manifest().source_size as usize);
-    let mut header = vec![0; HEADER_BYTES];
+fn header_buffer(inspection: &DyldCacheInspection) -> Result<(Vec<u8>, usize)> {
+    let limit = if inspection.architecture.as_deref() == Some(dyld_cache::ARM64E_X1) {
+        dyld_cache::X1_HEADER_BYTES
+    } else {
+        HEADER_BYTES
+    };
+    let offset = inspection
+        .header
+        .as_ref()
+        .context("missing header")?
+        .mapping_offset;
+    let length = u64::from(offset)
+        .min(inspection.file_size)
+        .min(limit as u64);
+    Ok((vec![0; limit], length as usize))
+}
+
+fn read_sparse_header(source: &SparseSource, inspection: &DyldCacheInspection) -> Result<Vec<u8>> {
+    let (mut header, length) = header_buffer(inspection)?;
     source.read_exact_at(0, &mut header[..length])?;
     Ok(header)
 }
@@ -411,7 +426,7 @@ impl DyldFiles {
             .as_ref()
             .context("dyld cache header is unavailable")?;
         verify_sparse_uuid(&main_source, main_header.uuid.as_deref())?;
-        let header = read_sparse_header(&main_source, main_header.mapping_offset)?;
+        let header = read_sparse_header(&main_source, &inspection)?;
         let mut reader = Self {
             architecture,
             files: vec![CacheFile {
@@ -510,9 +525,12 @@ impl DyldFiles {
                         first.address == vm_base && first.file_offset == 0,
                         "sparse subcache VM base disagrees with the main-cache reference"
                     );
-                    let raw = read_sparse_header(&source, header.mapping_offset)?;
+                    let raw = read_sparse_header(&source, &inspected)?;
                     let size = inspected.file_size;
                     let index = reader.files.len();
+                    reader
+                        .main
+                        .match_tpro_subcache(&inspected, &raw, source_index);
                     reader.files.push(CacheFile {
                         path: sparse_path(source_index),
                         file: None,
@@ -541,7 +559,7 @@ impl DyldFiles {
                         header.uuid.as_deref() == Some(expected),
                         "sparse symbols UUID differs from symbolFileUUID"
                     );
-                    let raw = read_sparse_header(&source, header.mapping_offset)?;
+                    let raw = read_sparse_header(&source, &inspected)?;
                     reader.symbols_file = Some(reader.files.len());
                     reader.files.push(CacheFile {
                         path: sparse_path(u32::MAX),
@@ -591,6 +609,7 @@ impl DyldFiles {
                 .any(|pair| pair[0].address + pair[0].size > pair[1].address),
             "sparse dyld cache has overlapping VM mappings"
         );
+        reader.note_x1_limits();
         Ok(reader)
     }
 
@@ -736,7 +755,7 @@ impl DyldFiles {
             .header
             .as_ref()
             .context("dyld cache header is unavailable")?;
-        let main_header = read_header(&main_file, inspection.file_size, header.mapping_offset)?;
+        let main_header = read_header(&main_file, &inspection)?;
         let mut reader = Self {
             architecture,
             files: vec![CacheFile {
@@ -846,10 +865,7 @@ impl DyldFiles {
                     reader.add_subcache(path, file, position as u32 + 1, &uuid, vm_offset)?;
                 }
                 if reader.files.len() - 1 != subcaches.len() {
-                    reader.issue(
-                        DyldCacheStatus::Partial,
-                        "not every referenced subcache was supplied",
-                    );
+                    reader.issue(DyldCacheStatus::Partial, INCOMPLETE_COMPANIONS);
                 }
             }
         }
@@ -893,7 +909,71 @@ impl DyldFiles {
         {
             bail!("dyld cache files have overlapping VM mappings");
         }
+        reader.note_x1_limits();
         Ok(reader)
+    }
+
+    pub(crate) fn x1_inventory_issue(&self) -> Option<&'static str> {
+        if self.architecture != dyld_cache::ARM64E_X1 {
+            return None;
+        }
+        match self.image_count() {
+            0 => Some("no image inventory in this cache file"),
+            n if n > dyld_cache::MAX_IMAGES => Some("image count exceeds the inventory limit"),
+            _ => None,
+        }
+    }
+
+    // Supplying all the companions resolves missing-file diagnostics,
+    // but not the metadata the x1 reader does not interpret.
+    fn note_x1_limits(&mut self) {
+        if self.architecture != dyld_cache::ARM64E_X1 {
+            return;
+        }
+        if let Some(issue) = self.x1_inventory_issue() {
+            self.issue(DyldCacheStatus::Partial, issue);
+        }
+        if self.files[1..].iter().any(|file| {
+            le_u32(&file.header, dyld_cache::TPRO_MAPPINGS_COUNT_OFFSET)
+                .is_some_and(|count| count != 0)
+        }) {
+            self.issue(
+                DyldCacheStatus::Partial,
+                "TPRO tables outside the main cache are unsupported",
+            );
+        }
+        if let Some(table) = &mut self.main.tpro_mappings {
+            for source in self.files.iter().filter_map(|file| file.sparse.as_deref()) {
+                table.check_sparse_backing(source);
+            }
+            if let Some(issue) = table.coverage_issue() {
+                self.issue(DyldCacheStatus::Partial, issue);
+            }
+        } else if self
+            .mappings
+            .iter()
+            .any(|m| m.flags & dyld_cache::CONST_TPRO_DATA != 0)
+        {
+            self.issue(
+                DyldCacheStatus::Partial,
+                "TPRO mapping without a main TPRO table",
+            );
+        }
+        if self
+            .mappings
+            .iter()
+            .any(|mapping| mapping.flags & !dyld_cache::KNOWN_SLIDE_MAPPING_FLAGS != 0)
+        {
+            self.issue(
+                DyldCacheStatus::Partial,
+                "unrecognized mapping-with-slide flags",
+            );
+        }
+    }
+
+    /// The main file's x1 TPRO table, matched against admitted sources only.
+    pub fn tpro_mappings(&self) -> Option<&dyld_cache::DyldTproMappings> {
+        self.main.tpro_mappings.as_deref()
     }
 
     fn issue(&mut self, status: DyldCacheStatus, message: impl Into<String>) {
@@ -952,7 +1032,7 @@ impl DyldFiles {
                 .any(|file| file.uuid.as_deref() == Some(uuid)),
             "duplicate subcache"
         );
-        let raw = read_header(&file, inspection.file_size, header.mapping_offset)?;
+        let raw = read_header(&file, &inspection)?;
         self.files.push(CacheFile {
             path: path.to_owned(),
             file: Some(file),
@@ -970,6 +1050,8 @@ impl DyldFiles {
             &self.files[index].header,
             self.files[index].size,
         )?;
+        self.main
+            .match_tpro_subcache(&inspection, &self.files[index].header, source_index);
         self.mappings.extend(added);
         Ok(())
     }
@@ -989,7 +1071,7 @@ impl DyldFiles {
             header.uuid.as_deref() == Some(uuid),
             "symbols file UUID differs from symbolFileUUID"
         );
-        let raw = read_header(&file, inspection.file_size, header.mapping_offset)?;
+        let raw = read_header(&file, &inspection)?;
         self.files.push(CacheFile {
             path: path.to_owned(),
             file: Some(file),
@@ -1096,7 +1178,10 @@ impl DyldFiles {
     }
 
     pub fn is_arm64(&self) -> bool {
-        matches!(self.architecture.as_str(), "arm64" | "arm64e" | "arm64_32")
+        matches!(
+            self.architecture.as_str(),
+            "arm64" | "arm64e" | "arm64_32" | dyld_cache::ARM64E_X1
+        )
     }
 
     pub fn mapping_offset(&self) -> u32 {
@@ -1141,7 +1226,7 @@ impl DyldFiles {
                     let header = self.main.header.as_ref().context("missing header")?;
                     let count = u64::from(header.image_count);
                     ensure!(
-                        count <= 1_000_000,
+                        count <= dyld_cache::MAX_IMAGES,
                         "image count exceeds the inventory limit"
                     );
                     let mut table = vec![0; (count * 32) as usize];
@@ -1529,11 +1614,8 @@ fn mappings_of(
     Ok(added)
 }
 
-fn read_header(file: &File, size: u64, mapping_offset: u32) -> Result<Vec<u8>> {
-    let length = (mapping_offset as usize)
-        .min(HEADER_BYTES)
-        .min(size as usize);
-    let mut header = vec![0; HEADER_BYTES];
+fn read_header(file: &File, inspection: &DyldCacheInspection) -> Result<Vec<u8>> {
+    let (mut header, length) = header_buffer(inspection)?;
     read_exact_at(file, 0, &mut header[..length])?;
     // Fields beyond the declared header stay zero and are never read as present.
     Ok(header)
@@ -1546,6 +1628,9 @@ pub(crate) fn format_uuid(bytes: &[u8]) -> String {
 #[cfg(test)]
 #[path = "../tests/dyld_builder/mod.rs"]
 mod sparse_builder;
+
+#[cfg(test)]
+mod tpro_tests;
 
 #[cfg(test)]
 mod sparse_tests {
@@ -1602,7 +1687,7 @@ mod sparse_tests {
         Ok(())
     }
 
-    fn source(
+    pub(super) fn source(
         bytes: &[u8],
         index: u32,
         role: SourceRole,

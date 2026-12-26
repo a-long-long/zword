@@ -107,6 +107,24 @@ const RAW_FLAG: u32 = 1 << 31;
 /// Level 6, zlib's default. Deflating only what a sweep keeps leaves this
 /// within its former compression time at a level 5 that deflated far more.
 const DEFLATE_LEVEL: u32 = 6;
+
+/// The level each column is deflated at when the writer uses
+/// [`DEFLATE_LEVEL`]. Manifests keep it: below it their hex digests stop
+/// matching and the column grows faster than the work falls. Origins,
+/// values, source spans, instruction bytes and general payload deflate
+/// about as well with the short searches of levels 2 and 4; text and the
+/// structure streams lose about 2% of their compression at level 5. On the
+/// eight-binary corpus this took about 0.9% of all instructions off a
+/// sweep and added about 0.6% to the store. Readers do not depend on the
+/// level.
+fn column_level(column: u8) -> u32 {
+    match column {
+        COLUMN_ORIGINS => 2,
+        COLUMN_GENERAL | COLUMN_VALUES | COLUMN_SOURCE | COLUMN_BYTES => 4,
+        COLUMN_TEXT | COLUMN_STRUCTURE | COLUMN_EXTRA | COLUMN_GRAPH_STRUCTURE => 5,
+        _ => DEFLATE_LEVEL,
+    }
+}
 const DIRECTORY: &str = "packs";
 const EXTENSION: &str = ".zwb";
 const STAGE_PREFIX: &str = ".stage-";
@@ -310,12 +328,26 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 /// Append `input` to `out`, deflated when that is smaller.
 fn store_bytes(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) -> Result<Section> {
+    store_bytes_at(compressor, None, input, out)
+}
+
+/// [`store_bytes`], first switching the compressor to `level` if given.
+fn store_bytes_at(
+    compressor: &mut Compress,
+    level: Option<u32>,
+    input: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Section> {
     ensure!(
         input.len() < RAW_FLAG as usize,
         "batch container section is too large"
     );
     let start = out.len();
     compressor.reset();
+    if let Some(level) = level {
+        // A reset stream holds no input, so the switch flushes nothing.
+        compressor.set_level(Compression::new(level))?;
+    }
     let mut consumed = 0;
     let mut finished = false;
     while out.len() - start < input.len() {
@@ -484,13 +516,28 @@ impl EntryEncoder {
     }
 
     /// Close the payload and attach the manifest that describes it.
+    #[cfg(test)]
     pub(crate) fn finish(self, address: u64, kind: Kind, manifest: Vec<u8>) -> Result<Staged> {
+        let artifact_id = Sha256::digest(&manifest).into();
+        self.finish_hashed(address, kind, manifest, artifact_id)
+    }
+
+    /// [`EntryEncoder::finish`] for a caller that already hashed the
+    /// manifest: `artifact_id` is the SHA-256 of `manifest`.
+    pub(crate) fn finish_hashed(
+        self,
+        address: u64,
+        kind: Kind,
+        manifest: Vec<u8>,
+        artifact_id: [u8; 32],
+    ) -> Result<Staged> {
         ensure!(!manifest.is_empty(), "batch container manifest is empty");
+        debug_assert_eq!(<[u8; 32]>::from(Sha256::digest(&manifest)), artifact_id);
         Ok(Staged {
             address,
             kind,
             flags: 0,
-            artifact_id: Sha256::digest(&manifest).into(),
+            artifact_id,
             manifest,
             columns: self.columns,
             parts: self.parts,
@@ -701,7 +748,11 @@ impl std::error::Error for BatchPacksDiscarded {
 
 enum SegmentEncoding {
     Raw,
+    /// One compressor at one level for every column.
     Deflate(Compress),
+    /// One compressor, switched to each column's [`column_level`]; the
+    /// level it is at now.
+    ByColumn(Compress, u32),
 }
 
 struct RetainedPackBytes {
@@ -967,6 +1018,10 @@ impl BatchWriter {
         );
         let encoding = self.encoding.get_or_insert_with(|| {
             match crate::capsule::draft_pack_deflate_level(&self.root, DEFLATE_LEVEL) {
+                Some(DEFLATE_LEVEL) => SegmentEncoding::ByColumn(
+                    Compress::new(Compression::new(DEFLATE_LEVEL), false),
+                    DEFLATE_LEVEL,
+                ),
                 Some(level) => {
                     SegmentEncoding::Deflate(Compress::new(Compression::new(level), false))
                 }
@@ -978,6 +1033,14 @@ impl BatchWriter {
             SegmentEncoding::Deflate(compressor) => {
                 self.scratch.clear();
                 let section = store_bytes(compressor, raw, &mut self.scratch)?;
+                (section, self.scratch.as_slice())
+            }
+            SegmentEncoding::ByColumn(compressor, current) => {
+                let level = column_level(column);
+                let switch = (level != *current).then_some(level);
+                self.scratch.clear();
+                let section = store_bytes_at(compressor, switch, raw, &mut self.scratch)?;
+                *current = level;
                 (section, self.scratch.as_slice())
             }
         };
@@ -3499,6 +3562,30 @@ mod tests {
         let mut damaged = stored.clone();
         damaged[stored.len() / 2] ^= 4;
         assert!(load_prefix(&mut inflater, section, &damaged, &mut [0; 10]).is_err());
+    }
+
+    #[test]
+    fn a_compressor_switched_between_column_levels_writes_each_segment_whole() {
+        // Every column level, in an order that switches the level and the
+        // match function (fast, medium) before each segment.
+        let mut levels: Vec<u32> = (0..COLUMNS as u8).map(column_level).collect();
+        levels.extend([2, 6, 2, 4, 5, 4]);
+        let mut compressor = Compress::new(Compression::new(DEFLATE_LEVEL), false);
+        let mut inflater = Decompress::new(false);
+        for (index, level) in levels.into_iter().enumerate() {
+            let raw = if index % 3 == 2 {
+                noise(index as u64, 9000)
+            } else {
+                text(30_000 + index)
+            };
+            let mut stored = b"previous".to_vec();
+            let section = store_bytes_at(&mut compressor, Some(level), &raw, &mut stored).unwrap();
+            assert_eq!(&stored[..8], b"previous", "the bytes before are kept");
+            assert_eq!(section.stored_len(), stored.len() - 8);
+            let mut back = vec![0; raw.len()];
+            load_bytes(&mut inflater, section, &stored[8..], &mut back).unwrap();
+            assert_eq!(back, raw, "segment {index} at level {level}");
+        }
     }
 
     #[test]

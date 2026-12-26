@@ -2018,6 +2018,9 @@ impl Machine {
                     self.stage_register(staged, index, slice, None, false)?;
                 }
             }
+            Effect::Aarch64LoadTag { .. } => {
+                return unmodeled("allocation tag memory is unavailable");
+            }
             Effect::Aarch64Trap { .. } => staged.controls.push(Control::Trap),
             Effect::Aarch64Divide {
                 destination,

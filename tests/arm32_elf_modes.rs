@@ -18,6 +18,7 @@ const CORTEX_A: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a.elf");
 const CORTEX_A_PIE: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a-pie.elf");
 const CORTEX_A_VECTORS: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a-vectors.elf");
 const CORTEX_A_BRANCHES: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a-branches.elf");
+const CORTEX_A_UNIFORM: &[u8] = include_bytes!("fixtures/arm32_modes/cortex-a-uniform.elf");
 
 fn scratch(name: &str) -> PathBuf {
     let path =
@@ -384,6 +385,107 @@ fn a_cortex_a_vector_table_image_reaches_its_functions_in_a32() {
         "{via_table}"
     );
     unverified(&decompile(&fresh, &input, "0x268", true), "0x268");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A start of a stripped all-A32 image that no call, symbol or relocation
+/// reaches (see the fixture README), asserted as an entry: every start
+/// the function index found has the A32 mode, and the image's attributes
+/// and symbols name no T32 code, so it decodes as A32 and the answer says
+/// the mode is inferred. A core that declares no A32 code keeps the start
+/// unverified.
+#[test]
+fn an_unreached_start_of_an_all_a32_image_takes_the_index_mode() {
+    let root = scratch("cortex-a-uniform");
+    let input = write(&root, "cortex-a-uniform.elf", CORTEX_A_UNIFORM);
+    // pointed: eor r0, r0, #0x5a0; eor r0, r0, #5; add r0, r0, #0x77.
+    for store in ["fresh", "indexed"] {
+        let store = root.join(store);
+        if store.ends_with("indexed") {
+            let leaf = decompile(&store, &input, "0x100a4", false);
+            assert_eq!(leaf["status"], "complete", "{leaf}");
+            assert!(leaf.get("arm_mode").is_none(), "{leaf}");
+        }
+        let pointed = decompile(&store, &input, "0x10094", true);
+        assert_eq!(pointed["status"], "complete", "{pointed}");
+        assert_eq!(pointed["address_match"], "assumed_entry", "{pointed}");
+        assert_eq!(pointed["arm_mode"]["mode"], "arm", "{pointed}");
+        assert_eq!(pointed["arm_mode"]["confidence"], "inferred", "{pointed}");
+        assert!(
+            pointed["arm_mode"]["indexed_starts"].as_u64() >= Some(16),
+            "{pointed}"
+        );
+        assert!(pseudocode(&pointed).contains("+ 0x77"), "{pointed}");
+    }
+    // Tag_CPU_arch_profile (7) 'A', Tag_ARM_ISA_use (8) 1 -> 0.
+    let mut bytes = CORTEX_A_UNIFORM.to_vec();
+    patch(&mut bytes, &[7, b'A', 8, 1], &[7, b'A', 8, 0]);
+    let input = write(&root, "no-a32.elf", &bytes);
+    unverified(
+        &decompile(&root.join("no-a32"), &input, "0x10094", true),
+        "0x10094",
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The A32 answer of an assumed `pointed` (see the fixture README), with
+/// its mode reported as inferred from the function index.
+fn assert_inferred_a32(reply: &Value) {
+    assert_eq!(reply["status"], "complete", "{reply}");
+    assert_eq!(reply["address_match"], "assumed_entry", "{reply}");
+    assert_eq!(reply["arm_mode"]["mode"], "arm", "{reply}");
+    assert_eq!(reply["arm_mode"]["confidence"], "inferred", "{reply}");
+    assert!(pseudocode(reply).contains("+ 0x77"), "{reply}");
+}
+
+/// Requests on one store answer the same whatever came first: the graph an
+/// assumed entry decodes in the mode inferred from the index is saved
+/// apart, and a plain request never reuses it (it still refuses the start,
+/// which nothing gives a mode), while an assumed request still reports the
+/// mode as inferred after a plain one.
+#[test]
+fn an_inferred_index_mode_does_not_depend_on_request_order() {
+    let root = scratch("cortex-a-uniform-order");
+    let input = write(&root, "cortex-a-uniform.elf", CORTEX_A_UNIFORM);
+    let plain =
+        |store: &PathBuf| unverified(&decompile(store, &input, "0x10094", false), "0x10094");
+    let assumed = |store: &PathBuf| assert_inferred_a32(&decompile(store, &input, "0x10094", true));
+
+    let store = root.join("plain-first");
+    plain(&store);
+    assumed(&store);
+    plain(&store);
+    assumed(&store);
+
+    let store = root.join("assumed-first");
+    assumed(&store);
+    plain(&store);
+    assumed(&store);
+    plain(&store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Thumb evidence anywhere in the image keeps the unreached start
+/// unverified: with one `bl` turned into a `blx` to the same leaf, the
+/// index finds a T32 start among the A32 ones, so no one mode is inferred
+/// for an assumed entry, plain or assumed, in either order.
+#[test]
+fn an_image_with_t32_evidence_gives_no_index_mode() {
+    let root = scratch("cortex-a-uniform-blx");
+    // 0x10230: bl 0x10108 <leaf8> -> blx 0x10108 (A2, H = 0, same target).
+    let mut bytes = CORTEX_A_UNIFORM.to_vec();
+    patch(
+        &mut bytes,
+        &[0xb4, 0xff, 0xff, 0xeb],
+        &[0xb4, 0xff, 0xff, 0xfa],
+    );
+    let input = write(&root, "blx.elf", &bytes);
+    let store = root.join("store");
+    for assume_entry in [true, false, true] {
+        let reply = decompile(&store, &input, "0x10094", assume_entry);
+        unverified(&reply, "0x10094");
+        assert!(reply.get("arm_mode").is_none(), "{reply}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

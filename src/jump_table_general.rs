@@ -167,16 +167,24 @@ impl BlockIndex {
     }
 }
 
-/// Entry states of the blocks reached so far, by block-start slot. Only a
-/// reached block holds a state, so a large graph whose dispatch is not yet
-/// resolved keeps little more than a word per block.
+/// Entry states by block-start slot. A reached block starts with shared
+/// storage if nothing is known yet. Once allocated, its own state is kept
+/// even if a meet or the visit bound loses the last fact.
 struct EntryStates {
-    /// Position in `states` of each slot's state, or `u32::MAX`.
+    /// Position in `states`, `u32::MAX` for unseen, or `SHARED_UNKNOWN`.
     of_slot: Vec<u32>,
     states: Vec<State>,
 }
 
 impl EntryStates {
+    const SHARED_UNKNOWN: u32 = u32::MAX - 1;
+
+    // Each slot allocates at most once. Use the marker only when it is
+    // beyond every possible index, even if all slots acquire storage.
+    fn can_share(slots: usize) -> bool {
+        slots <= Self::SHARED_UNKNOWN as usize
+    }
+
     fn new(slots: usize) -> Self {
         Self {
             of_slot: vec![u32::MAX; slots],
@@ -185,20 +193,22 @@ impl EntryStates {
     }
 
     fn get(&self, slot: usize) -> Option<&State> {
-        self.states.get(self.of_slot[slot] as usize)
-    }
-
-    fn get_mut(&mut self, slot: usize) -> Option<&mut State> {
-        self.states.get_mut(self.of_slot[slot] as usize)
+        let index = self.of_slot[slot];
+        if index == Self::SHARED_UNKNOWN && Self::can_share(self.of_slot.len()) {
+            Some(&[Fact::Unknown; 16])
+        } else {
+            self.states.get(index as usize)
+        }
     }
 
     fn set(&mut self, slot: usize, state: State) {
-        match self.get_mut(slot) {
-            Some(known) => *known = state,
-            None => {
-                self.of_slot[slot] = self.states.len() as u32;
-                self.states.push(state);
-            }
+        if let Some(known) = self.states.get_mut(self.of_slot[slot] as usize) {
+            *known = state;
+        } else if Self::can_share(self.of_slot.len()) && state == [Fact::Unknown; 16] {
+            self.of_slot[slot] = Self::SHARED_UNKNOWN;
+        } else {
+            self.of_slot[slot] = self.states.len() as u32;
+            self.states.push(state);
         }
     }
 }
@@ -301,14 +311,14 @@ impl Facts {
         }
         // A block reached by an edge from outside the graph, such as the
         // entry of a loop that is also the function entry, keeps the meet.
-        if let Some(state) = index.slot(graph.entry).and_then(|slot| entry.get_mut(slot))
+        if let Some(slot) = index.slot(graph.entry)
             && graph
                 .blocks
                 .iter()
                 .any(|block| block.successors.contains(&graph.entry))
         {
             // The entry also has unknown incoming state from the caller.
-            *state = [Fact::Unknown; 16];
+            entry.set(slot, [Fact::Unknown; 16]);
         }
         // An interior call can enter a block without executing instructions
         // that established its incoming register or flag facts. Only paths
@@ -1832,6 +1842,127 @@ mod tests {
         bytes.extend_from_slice(opcode);
         bytes.push(0xc0 | ((n & 7) << 3) | (n & 7));
         bytes
+    }
+
+    #[test]
+    fn an_unknown_entry_is_reached_without_allocating_register_states() {
+        let unknown = [Fact::Unknown; 16];
+        let mut entries = EntryStates::new(3);
+        entries.set(0, unknown);
+        entries.set(1, unknown);
+        entries.set(0, unknown);
+        assert_eq!(entries.get(0), Some(&unknown));
+        assert_eq!(entries.get(1), Some(&unknown));
+        assert_eq!(entries.get(2), None);
+        assert_eq!(entries.states.capacity(), 0);
+
+        let mut known = unknown;
+        known[15] = Fact::Address {
+            address: 0,
+            assumed: true,
+        };
+        entries.set(1, known);
+        assert_eq!(entries.get(0), Some(&unknown));
+        assert_eq!(entries.get(1), Some(&known));
+        entries.set(1, unknown);
+        assert_eq!(entries.get(1), Some(&unknown));
+        entries.set(1, known);
+        assert_eq!(entries.get(1), Some(&known));
+        assert_eq!(entries.states.len(), 1);
+        assert_eq!(entries.get(2), None);
+    }
+
+    #[test]
+    fn sharing_requires_a_spare_state_index() {
+        let marker = EntryStates::SHARED_UNKNOWN as usize;
+        assert!(EntryStates::can_share(marker));
+        assert!(!EntryStates::can_share(marker + 1));
+        assert!(!EntryStates::can_share(usize::MAX));
+    }
+
+    #[test]
+    fn an_unknown_loop_still_visits_its_successors() {
+        // test edi, edi; jnz entry; jmp [rip]
+        let code = [0x85, 0xff, 0x75, 0xfc, 0xff, 0x25, 0, 0, 0, 0];
+        let graph = crate::analysis::test_x64_graph(&code, 0x1000, 0x1000);
+        let facts = Facts::compute_for("pe", &graph, false, PeSwitchProfile::Bounds);
+        assert_eq!(facts.entry_at(0x1000), Some([Fact::Unknown; 16]));
+        assert_eq!(facts.entry_at(0x1004), Some([Fact::Unknown; 16]));
+        assert_eq!(facts.entry.states.capacity(), 0);
+    }
+
+    #[test]
+    fn a_loop_keeps_dominating_and_merged_facts_but_starts_with_unknown_registers() {
+        let code = [
+            0x0f, 0xb6, 0xd2, // movzx edx, dl
+            0x85, 0xff, 0x75, 5, // test edi, edi; jnz word
+            0x0f, 0xb6, 0xc0, 0xeb, 3, // movzx eax, al; jmp join
+            0x0f, 0xb7, 0xc0, // word: movzx eax, ax
+            0xeb, 0xef, // join: jmp entry
+        ];
+        let mut graph = crate::analysis::test_x64_graph(&code, 0x1000, 0x1000);
+        assert_eq!(graph.blocks[0].successors.len(), 2);
+        for _ in 0..2 {
+            let facts = Facts::compute_for("elf", &graph, false, PeSwitchProfile::Original);
+            assert_eq!(facts.entry_at(0x1000), Some([Fact::Unknown; 16]));
+            let mut merged = [Fact::Unknown; 16];
+            merged[0] = Fact::Narrow {
+                bits: 16,
+                assumed: false,
+            };
+            merged[2] = Fact::Narrow {
+                bits: 8,
+                assumed: false,
+            };
+            assert_eq!(facts.entry_at(0x100f), Some(merged));
+            graph.blocks[0].successors.reverse();
+        }
+    }
+
+    #[test]
+    fn the_first_visit_past_the_bound_forgets_even_an_unchanged_register() {
+        // The direct edge reaches the join first. Each subsequent path
+        // weakens one register from 8 to 16 to 32 bits, never touching R10.
+        let registers = [0, 1, 2, 3, 6, 7, 8, 9];
+        for visits in [MAX_VISITS_PER_BLOCK, MAX_VISITS_PER_BLOCK + 1] {
+            let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x1000, 0x1000);
+            let mut instructions = Vec::new();
+            for n in registers.into_iter().chain([10]) {
+                let address = 0x1000 + instructions.len() as u64 * 4;
+                instructions.push(record(address, &same_register(n, false, &[0x0f, 0xb6])));
+            }
+            graph.blocks[0].instructions = instructions;
+            for i in 0..visits - 1 {
+                let start = 0x2000 + i as u64 * 16;
+                let opcode: &[u8] = if i % 2 == 0 { &[0x0f, 0xb7] } else { &[0x89] };
+                let bytes = same_register(registers[i / 2], false, opcode);
+                graph.blocks[0].successors.insert(0, start);
+                graph.blocks.push(Block {
+                    start,
+                    instructions: vec![record(start, &bytes)],
+                    successors: smallvec::smallvec![0x3000],
+                });
+            }
+            graph.blocks[0].successors.push(0x3000);
+            graph.blocks.push(Block {
+                start: 0x3000,
+                instructions: vec![record(0x3000, &[0xc3])],
+                successors: Default::default(),
+            });
+            let facts = Facts::compute_for("elf", &graph, false, PeSwitchProfile::Original);
+            let joined = facts.entry_at(0x3000).unwrap();
+            if visits == MAX_VISITS_PER_BLOCK {
+                assert_eq!(
+                    joined[10],
+                    Fact::Narrow {
+                        bits: 8,
+                        assumed: false
+                    }
+                );
+            } else {
+                assert_eq!(joined, [Fact::Unknown; 16]);
+            }
+        }
     }
 
     /// Across a call, System V AMD64 keeps RBX, RBP, RSP and R12 to R15

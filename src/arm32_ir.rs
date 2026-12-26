@@ -16,6 +16,8 @@ use crate::thumb_it::{ThumbItSlot, is_thumb_it_start};
 
 #[path = "arm32_a32_memory_ir.rs"]
 mod a32_memory;
+#[path = "arm32_apcs_ir.rs"]
+mod apcs;
 #[path = "arm32_bit_ir.rs"]
 mod bit;
 #[path = "arm32_bitfield_ir.rs"]
@@ -57,7 +59,28 @@ pub(super) fn lift_record(
     mode: ArmMode,
     schema_version: u32,
 ) -> InstructionIr {
-    lift_record_with(record, mode, schema_version, false)
+    lift_record_with(record, mode, schema_version, false, false)
+}
+
+/// Whether the APCS frame layer (semantic profile bit 97) lifts the A32
+/// word `word` otherwise than a lift without it (see `apcs::word_of_layer`).
+pub(super) fn apcs_frame_word(word: u32) -> bool {
+    apcs::word_of_layer(word)
+}
+
+/// Whether `record` is the A32 frame restore that continues (`LDM sp,
+/// {..., fp, sp, lr}`), which the layer lifts only in a function that
+/// opens with an APCS frame push.
+pub(super) fn apcs_frame_restore(record: &InstructionRecord) -> bool {
+    let mut bytes = [0; 4];
+    super::decode_hex_into(&record.bytes, &mut bytes) == Some(4)
+        && arm32::a32_apcs_restore(u32::from_le_bytes(bytes)).is_some_and(|load| load.base == 13)
+}
+
+/// The effects of a call the graph names a profiling call, under the APCS
+/// frame layer (see `apcs::profiling_call`).
+pub(super) fn profiling_call(entry: crate::analysis::ProfilingEntry) -> Lifted {
+    apcs::profiling_call(entry)
 }
 
 /// `thumb_coprocessors` is the Thumb coprocessor layer (semantic profile
@@ -67,11 +90,17 @@ pub(super) fn lift_record(
 /// `CDP` on a coprocessor other than 10 and 11 are the effects the A32
 /// forms are (`system::lift_thumb_coprocessor`). Every lift without the
 /// layer keeps its effects.
+///
+/// `apcs_frames` is the APCS frame layer (semantic profile bit 97): the
+/// A32 frame words of `arm32_apcs_ir` are lifted where the graph recorded
+/// them as the APCS analyzer does. Every lift without the layer, and every
+/// other word, keeps its effects.
 pub(super) fn lift_record_with(
     record: &InstructionRecord,
     mode: ArmMode,
     schema_version: u32,
     thumb_coprocessors: bool,
+    apcs_frames: bool,
 ) -> InstructionIr {
     let loose_families = !thumb_coprocessors;
     let mut bytes = [0; 4];
@@ -88,11 +117,31 @@ pub(super) fn lift_record_with(
     // a T32 `LDR PC, [SP], #imm` (`POP.W {pc}`) that its graph recorded as
     // a return (`arm32::t32_stack_return_adjustment`), and a VFP word of
     // either set that its graph says continues (`float::modeled`).
-    let profile = if schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
+    let apcs_frames = apcs_frames
+        && schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
+        && mode == ArmMode::Arm
+        && length == 4;
+    // The APCS analyzer's graph says a frame return returns, or with a
+    // condition branches to one; an earlier graph's record is read as
+    // before.
+    let frame_return = apcs_frames
+        && arm32::a32_apcs_return(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .is_some_and(|load| {
+                record.flow
+                    == if load.condition == 14 {
+                        "return"
+                    } else {
+                        "conditional_branch"
+                    }
+            });
+    let profile = if frame_return {
+        DecodeProfile::Frames
+    } else if schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
         && match mode {
             ArmMode::Arm => matches!(record.flow.as_str(), "next" | "conditional_branch"),
             ArmMode::Thumb => matches!(record.flow.as_str(), "next" | "return"),
-        } {
+        }
+    {
         DecodeProfile::System
     } else if enable_parallel {
         DecodeProfile::Parallel
@@ -110,6 +159,16 @@ pub(super) fn lift_record_with(
         "thumb_it_invalid" | "thumb_it_conflict"
     ) {
         return opaque(record, "invalid or ambiguous Thumb IT predication");
+    }
+    if apcs_frames && let Some((status, effects)) = apcs::lift(mode, bytes, record) {
+        return InstructionIr {
+            address: record.address,
+            size: record.size,
+            bytes: record.bytes.as_str().into(),
+            status,
+            effects,
+            pe_import: None,
+        };
     }
     let thumb_it = (record.thumb_it.is_some() || record.flow == "thumb_it").then(|| {
         if schema_version < THUMB_IT_IR_SCHEMA_VERSION || mode != ArmMode::Thumb {
@@ -2047,6 +2106,7 @@ mod tests {
             ArmMode::Thumb,
             ARM32_INDIRECT_IR_SCHEMA_VERSION,
             thumb_coprocessors,
+            false,
         )
     }
 
@@ -2252,6 +2312,7 @@ mod tests {
                 ArmMode::Arm,
                 ARM32_INDIRECT_IR_SCHEMA_VERSION,
                 true,
+                false,
             );
             assert_eq!(
                 a32.effects,

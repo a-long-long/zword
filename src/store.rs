@@ -22,6 +22,9 @@ use crate::batch_pack::{self, PackSource};
 use crate::io_stats::{self, Op};
 use crate::semantic_pack;
 
+#[path = "store/block_json.rs"]
+mod block_json;
+
 #[path = "store/import_paths.rs"]
 mod import_paths;
 
@@ -31,6 +34,9 @@ pub(crate) use import_paths::open_windows_import_child;
 
 #[path = "store/indexed_graph.rs"]
 mod indexed_graph;
+
+#[path = "store/pseudo_fs.rs"]
+pub mod pseudo_fs;
 
 #[path = "store/trust.rs"]
 pub mod trust;
@@ -222,6 +228,19 @@ const ELF_X64_UNGUARDED_TABLES_ANALYZER: &str = concat!(
 const ARM32_ELF_CORE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-arm32-elf-core-v1"
+);
+/// Linked ARM32 ELF under `AnalysisProfile::Current` itself (one-function
+/// commands, and sweep v134 keys with semantic layer bit 97): the rules of
+/// `ARM32_ELF_CORE_ANALYZER`, with the frame loads of the ARM Procedure
+/// Call Standard read as the returns they are and calls to the compiler's
+/// profiling entry named (`analysis::arm32_apcs`). Earlier v134 plans
+/// arrive as `AnalysisProfile::PreArm32ApcsFrames` and keep
+/// `ARM32_ELF_CORE_ANALYZER`. Keep this id, semantic layer bit 97
+/// (`decompile::profile`) and the sweep key rule
+/// (`sweep::takes_arm32_apcs_frames`) together when renumbering.
+const ARM32_ELF_APCS_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-arm32-elf-apcs-v1"
 );
 
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
@@ -501,7 +520,7 @@ const MACHO_DYLINKER_TABLES_ANALYZER: &str = concat!(
     "+reachable-disassembly-dylinker-tables-v1"
 );
 
-/// Mach-O arm64 under `Current` (sweeps v183 and v184, and one-function
+/// Mach-O arm64 under `Current` (sweeps from v183 and v184, and one-function
 /// commands). A constant register branch must be proved within its
 /// function, and the proof must still hold in the published graph.
 const MACHO_BRANCH_PROOFS_ANALYZER: &str = concat!(
@@ -515,6 +534,16 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    // Sweep v134 plans without semantic bit 97 arrive as
+    // `PreArm32ApcsFrames` and keep the ARM32 ELF core analyzer's name;
+    // the profile is `Current` everywhere else.
+    let profile = match profile {
+        AnalysisProfile::PreArm32ApcsFrames if format == "elf" && architecture == "arm" => {
+            return ARM32_ELF_CORE_ANALYZER;
+        }
+        AnalysisProfile::PreArm32ApcsFrames => AnalysisProfile::Current,
+        profile => profile,
+    };
     let profile = match profile {
         AnalysisProfile::PreSignedDispatch => match (format, architecture) {
             ("pe", "x86_64") => return PE_NORETURN_CLOSURE_ANALYZER,
@@ -629,13 +658,15 @@ fn analyzer_version(
         profile => profile,
     };
     // Only `Current` itself reads an ARM32 ELF's declared Thumb-only core
-    // (sweep v134, one-function commands); every other profile keeps the
+    // and its APCS frames (one-function commands, sweep v134 keys with
+    // semantic bit 97; `PreArm32ApcsFrames`, above, is the core alone);
+    // every other profile keeps the
     // name its ARM32 ELF graphs were saved under, those that are `Current`
     // only outside their own images (`PrePeUnwindInCode`,
     // `PrePeAnySizeDirectory`, `PeAnySizeDirectory`, `PreElfPltExports`)
     // included, so this reads the profile as it is asked.
     if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "arm" {
-        return ARM32_ELF_CORE_ANALYZER;
+        return ARM32_ELF_APCS_ANALYZER;
     }
     let profile = match (
         profile,
@@ -971,6 +1002,9 @@ pub struct ImportRootAnchor {
     file: File,
     path: PathBuf,
     private_state: Option<PathBuf>,
+    /// A path open (`ImportRootAnchor::for_path_open`): no walk crosses a
+    /// directory of a pseudo or device file system.
+    path_open: bool,
 }
 
 /// Hold exclusions for the whole operation, including recursive snapshots.
@@ -982,6 +1016,9 @@ pub(crate) struct ImportExclusions<'a> {
     path: Option<&'a Path>,
     state: Option<File>,
     key: Option<(u64, u64)>,
+    /// Refuse directories of pseudo and device file systems; the device
+    /// file system's identity when `/dev` is a mount of its own.
+    pseudo: Option<Option<u64>>,
 }
 
 impl ImportExclusions<'_> {
@@ -1062,6 +1099,7 @@ impl ImportRootAnchor {
             file,
             path: path.to_owned(),
             private_state: None,
+            path_open: false,
         })
     }
 
@@ -1070,6 +1108,17 @@ impl ImportRootAnchor {
     pub fn for_mcp(path: &Path) -> Result<Self> {
         let mut anchor = Self::new(path)?;
         anchor.private_state = trust::state_directory();
+        Ok(anchor)
+    }
+
+    /// [`Self::for_mcp`] for the root of a volume a path open walks from
+    /// (`--allow-path-open`): a walk through it also refuses to cross a
+    /// directory on the device file system mounted at `/dev` or on a
+    /// kernel pseudo file system ([`pseudo_fs`]), however the path spells
+    /// it (`/DEV` on a case-insensitive volume included).
+    pub fn for_path_open(path: &Path) -> Result<Self> {
+        let mut anchor = Self::for_mcp(path)?;
+        anchor.path_open = true;
         Ok(anchor)
     }
 
@@ -1082,6 +1131,13 @@ impl ImportRootAnchor {
             path: self.private_state.as_deref(),
             ..Default::default()
         };
+        if self.path_open {
+            #[cfg(unix)]
+            let device = pseudo_fs::device_mount();
+            #[cfg(not(unix))]
+            let device = None;
+            excluded.pseudo = Some(device);
+        }
         if let Some(path) = excluded.path {
             match path.canonicalize() {
                 Ok(state) => {
@@ -1142,6 +1198,15 @@ impl ImportRootAnchor {
         store_root: &Path,
         mut at_step: F,
     ) -> Result<(PathBuf, File)> {
+        // The store is compared by its open directory, which needs an
+        // absolute path: a relative one (the CLI's default `.zword`) is
+        // resolved against the working directory first. macOS checks the
+        // spelling it was given, then canonicalizes it itself.
+        #[cfg(not(target_os = "macos"))]
+        let store_root = &store_root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(store_root))
+            .unwrap_or_else(|_| store_root.to_owned());
         #[cfg(target_os = "macos")]
         {
             use crate::macos_path_trust::{self, ObjectKind};
@@ -2950,7 +3015,9 @@ pub fn open_snapshot(root: &Path, binary_id: &str) -> Result<PathBuf> {
     open_snapshot_with_max_bytes(root, binary_id, None)
 }
 
-pub(crate) fn open_snapshot_with_max_bytes(
+/// Like [`open_snapshot`], skipping every candidate above the supplied
+/// size limit before verification, including alternate repair snapshots.
+pub fn open_snapshot_with_max_bytes(
     root: &Path,
     binary_id: &str,
     max_bytes: Option<u64>,
@@ -3007,6 +3074,15 @@ pub(crate) fn open_snapshot_with_max_bytes(
         }
         regular.push((path, metadata));
     }
+    verify_snapshot_candidates(binary_id, max_bytes, regular, oversized)
+}
+
+fn verify_snapshot_candidates(
+    binary_id: &str,
+    max_bytes: Option<u64>,
+    regular: Vec<(PathBuf, fs::Metadata)>,
+    oversized: usize,
+) -> Result<PathBuf> {
     // What is left is hashed in full. A file that failed is not hashed
     // again by this process while its size and times stay as they were:
     // without that, every request for the ID would hash every such file.
@@ -3017,10 +3093,19 @@ pub(crate) fn open_snapshot_with_max_bytes(
             refused += 1;
             continue;
         }
-        if snapshot_matches(&path, binary_id, None)? {
+        // A bounded candidate may have grown or been replaced while the
+        // other paths were checked. Recheck its admitted size before hashing.
+        let expected_size = max_bytes.map(|_| stamp.size);
+        if snapshot_matches(&path, binary_id, expected_size)? {
             return Ok(path);
         }
-        remember_mismatch(path, binary_id, stamp);
+        // A changed size was rejected without hashing the admitted file.
+        // Do not mark that file as a mismatch if it later reappears.
+        if max_bytes.is_none()
+            || fs::symlink_metadata(&path).is_ok_and(|now| MismatchStamp::of(&now) == stamp)
+        {
+            remember_mismatch(path, binary_id, stamp);
+        }
         refused += 1;
     }
     if oversized > 0 {
@@ -3101,6 +3186,12 @@ struct Manifest {
     architecture: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     arm_mode: Option<crate::arm32::ArmMode>,
+    /// `arm_mode` came from the function index alone, for an assumed entry
+    /// with no mode evidence of its own (`onecall::uniform_index_arm_mode`).
+    /// Only a lookup that asks for that inference reuses the graph, so a
+    /// lookup without it answers as if the graph were never saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    uniform_index_mode: bool,
     entry: u64,
     status: serde_json::Value,
     boundary_confidence: serde_json::Value,
@@ -3207,6 +3298,10 @@ pub struct SavedFunction {
     pub status: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_reason: Option<String>,
+    /// The graph warning that names the relocation sites of this function
+    /// that an object layout left unapplied, when the graph has one.
+    #[serde(skip)]
+    pub unapplied_relocations: Option<String>,
     pub block_count: usize,
     pub instruction_count: usize,
     pub manifest_path: String,
@@ -3267,6 +3362,16 @@ pub(crate) fn hash_open_file(file: &mut File) -> Result<String> {
 /// check to turn a bounded import into an unbounded read. Read at most one
 /// byte beyond the cap so an oversized stream is rejected before reuse.
 pub(crate) fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<String> {
+    hash_open_file_bounded_with(file, max_bytes, |_, _| Ok(()))
+}
+
+/// As `hash_open_file_bounded`, checking previously observed bytes against
+/// each chunk at its file offset without a second read of the input.
+pub(crate) fn hash_open_file_bounded_with(
+    file: &mut File,
+    max_bytes: u64,
+    mut check: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = FastSha256::new();
     let mut total = 0_u64;
@@ -3287,6 +3392,7 @@ pub(crate) fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<
             total <= max_bytes,
             "input grew above configured limit {max_bytes}"
         );
+        check(total - count as u64, &buffer[..count])?;
         hasher.update(&buffer[..count]);
     }
     Ok(fast_sha256_hex(hasher))
@@ -3454,7 +3560,7 @@ fn best_batch_manifest(
     address: u64,
     requested: Option<Limits>,
     profile: Option<AnalysisProfile>,
-    exact_limits: bool,
+    filter: GraphFilter,
     directory_alike: bool,
 ) -> Result<Option<StoredGraph>> {
     let Some(directory) = batch_directory(dir) else {
@@ -3472,7 +3578,7 @@ fn best_batch_manifest(
             address,
             profile,
             directory_alike,
-        ) && satisfies_budget(&saved.manifest, requested, exact_limits)
+        ) && filter.accepts(&saved.manifest, requested)
             && best
                 .as_ref()
                 .is_none_or(|old| quality(&saved.manifest) > quality(&old.manifest))
@@ -3774,7 +3880,15 @@ fn quality(manifest: &Manifest) -> (u8, u8, usize, usize, u8) {
 }
 
 fn best_manifest(dir: &Path, binary_id: &str, address: u64) -> Result<Option<StoredGraph>> {
-    best_manifest_with_limits(dir, binary_id, address, None, None, false, false)
+    best_manifest_with_limits(
+        dir,
+        binary_id,
+        address,
+        None,
+        None,
+        GraphFilter::default(),
+        false,
+    )
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -3844,7 +3958,7 @@ fn lookup_stamp(dir: &Path, lookup: &Path) -> Result<LookupStamp> {
     })
 }
 
-fn replace_record_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace_record_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let temporary = unique_temp_path(dir, name)?;
     let result = write_bytes_sync(&temporary, bytes).and_then(|()| {
         #[cfg(target_os = "macos")]
@@ -3870,13 +3984,30 @@ fn graph_stage(manifest: &Manifest) -> bool {
     )
 }
 
-fn satisfies_budget(manifest: &Manifest, requested: Option<Limits>, exact_limits: bool) -> bool {
-    requested.is_none_or(|limits| {
-        graph_stage(manifest)
-            && manifest.instruction_count <= limits.max_instructions
-            && manifest.block_count <= limits.max_blocks
-            && (manifest.limits == limits || !exact_limits && manifest.status == "complete")
-    })
+#[derive(Clone, Copy, Default)]
+struct GraphFilter {
+    exact_limits: bool,
+    arm_mode: Option<crate::arm32::ArmMode>,
+    /// Also accept a graph whose mode the function index alone gave
+    /// (`Manifest::uniform_index_mode`).
+    uniform_index_mode: bool,
+}
+
+impl GraphFilter {
+    // One address can have ARM and Thumb graphs. Filter before ranking
+    // so a graph of the other mode cannot hide a usable one.
+    fn accepts(self, manifest: &Manifest, requested: Option<Limits>) -> bool {
+        self.arm_mode
+            .is_none_or(|mode| manifest.arm_mode == Some(mode))
+            && (self.uniform_index_mode || !manifest.uniform_index_mode)
+            && requested.is_none_or(|limits| {
+                graph_stage(manifest)
+                    && manifest.instruction_count <= limits.max_instructions
+                    && manifest.block_count <= limits.max_blocks
+                    && (manifest.limits == limits
+                        || !self.exact_limits && manifest.status == "complete")
+            })
+    }
 }
 
 fn current_manifest(
@@ -3956,6 +4087,7 @@ fn current_manifest(
                     | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
+                    | ARM32_ELF_APCS_ANALYZER
                     | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
@@ -4067,7 +4199,7 @@ fn best_manifest_with_limits(
     address: u64,
     requested: Option<Limits>,
     profile: Option<AnalysisProfile>,
-    exact_limits: bool,
+    filter: GraphFilter,
     directory_alike: bool,
 ) -> Result<Option<StoredGraph>> {
     let legacy = best_function_dir_manifest(
@@ -4076,7 +4208,7 @@ fn best_manifest_with_limits(
         address,
         requested,
         profile,
-        exact_limits,
+        filter,
         directory_alike,
     )?;
     let batch = best_batch_manifest(
@@ -4085,7 +4217,7 @@ fn best_manifest_with_limits(
         address,
         requested,
         profile,
-        exact_limits,
+        filter,
         directory_alike,
     )?;
     Ok(match (legacy, batch) {
@@ -4107,7 +4239,7 @@ fn best_function_dir_manifest(
     address: u64,
     requested: Option<Limits>,
     profile: Option<AnalysisProfile>,
-    exact_limits: bool,
+    filter: GraphFilter,
     directory_alike: bool,
 ) -> Result<Option<StoredGraph>> {
     if !dir.exists() {
@@ -4162,6 +4294,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreSignedDispatch
             | AnalysisProfile::PreUnguardedTables
             | AnalysisProfile::PreLinuxSyscalls
+            | AnalysisProfile::PreArm32ApcsFrames
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
             | AnalysisProfile::PreClampedTables
@@ -4187,7 +4320,7 @@ fn best_function_dir_manifest(
             let mut key = Sha256::new();
             key.update(limits.max_instructions.to_le_bytes());
             key.update(limits.max_blocks.to_le_bytes());
-            let prefix = if exact_limits {
+            let prefix = if filter.exact_limits {
                 "exact-budget"
             } else {
                 "budget"
@@ -4224,7 +4357,7 @@ fn best_function_dir_manifest(
                     profile,
                     directory_alike,
                 )
-                && satisfies_budget(&saved.manifest, requested, exact_limits)
+                && filter.accepts(&saved.manifest, requested)
                 && saved.contains_blocks(dir)
             {
                 return Ok(Some(saved));
@@ -4270,10 +4403,13 @@ fn best_function_dir_manifest(
         }
         current_manifests += 1;
         let rank = quality(manifest);
-        if graph_stage(manifest) && preferred_graph.as_ref().is_none_or(|(old, _)| rank > *old) {
+        if graph_stage(manifest)
+            && !manifest.uniform_index_mode
+            && preferred_graph.as_ref().is_none_or(|(old, _)| rank > *old)
+        {
             preferred_graph = Some((rank, artifact_id));
         }
-        if satisfies_budget(manifest, requested, exact_limits)
+        if filter.accepts(manifest, requested)
             && best
                 .as_ref()
                 .is_none_or(|old: &StoredGraph| rank > quality(&old.manifest))
@@ -4283,7 +4419,10 @@ fn best_function_dir_manifest(
     }
     // With a single current manifest, an index still has to open and verify
     // that same manifest. Skip the durable hint writes for this common case.
+    // Hint keys do not include the mode. Never publish a mode-specific
+    // winner as the best graph for an unconstrained lookup.
     if current_manifests > 1
+        && filter.arm_mode.is_none()
         && verified
         && let Some((lookup_dir, stamp)) = lookup_dir.zip(stamp)
         && lookup_stamp(dir, lookup_dir).is_ok_and(|end| end == stamp)
@@ -4323,9 +4462,35 @@ pub fn cached_function(
     address: u64,
     limits: Limits,
 ) -> Result<Option<SavedFunction>> {
-    cached_graph_with_profile(root, binary_id, address, limits, AnalysisProfile::Current)?
-        .map(|saved| saved_from_manifest(&saved.manifest, &saved.artifact_id, &saved.path))
-        .transpose()
+    cached_function_in_mode(root, binary_id, address, limits, None, false)
+}
+
+/// [`cached_function`] of one ARM32 mode when `arm_mode` is set. A graph
+/// whose mode the function index alone gave an assumed entry is reused
+/// only when `uniform_index_mode` asks for it.
+pub(crate) fn cached_function_in_mode(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limits: Limits,
+    arm_mode: Option<crate::arm32::ArmMode>,
+    uniform_index_mode: bool,
+) -> Result<Option<SavedFunction>> {
+    let filter = GraphFilter {
+        exact_limits: false,
+        arm_mode,
+        uniform_index_mode,
+    };
+    cached_graph(
+        root,
+        binary_id,
+        address,
+        limits,
+        AnalysisProfile::Current,
+        filter,
+    )?
+    .map(|saved| saved_from_manifest(&saved.manifest, &saved.artifact_id, &saved.path))
+    .transpose()
 }
 
 pub(crate) fn cached_graph_with_profile(
@@ -4334,6 +4499,24 @@ pub(crate) fn cached_graph_with_profile(
     address: u64,
     limits: Limits,
     profile: AnalysisProfile,
+) -> Result<Option<StoredGraph>> {
+    cached_graph(
+        root,
+        binary_id,
+        address,
+        limits,
+        profile,
+        GraphFilter::default(),
+    )
+}
+
+fn cached_graph(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    filter: GraphFilter,
 ) -> Result<Option<StoredGraph>> {
     let profile = resolved_profile(root, binary_id, profile);
     let dir = function_dir(root, binary_id, address)?;
@@ -4344,7 +4527,7 @@ pub(crate) fn cached_graph_with_profile(
         address,
         Some(limits),
         Some(profile),
-        false,
+        filter,
         alike,
     )?
     .filter(|found| trust::admits(root, &found.artifact_id)))
@@ -4383,7 +4566,11 @@ pub(crate) fn cached_batch_graph(
         address,
         Some(limits),
         Some(profile),
-        exact_limits,
+        GraphFilter {
+            exact_limits,
+            arm_mode: None,
+            uniform_index_mode: false,
+        },
         alike,
     )?
     .filter(|found| trust::admits(root, &found.artifact_id)))
@@ -4416,7 +4603,11 @@ pub(crate) fn cached_graph_with_exact_limits(
         address,
         Some(limits),
         Some(profile),
-        true,
+        GraphFilter {
+            exact_limits: true,
+            arm_mode: None,
+            uniform_index_mode: false,
+        },
         alike,
     )?
     .filter(|found| trust::admits(root, &found.artifact_id)))
@@ -4437,6 +4628,13 @@ fn saved_from_manifest(
         partial_reason: manifest
             .call_targets_truncated
             .then(call_target_limit_reason),
+        unapplied_relocations: manifest
+            .warnings
+            .iter()
+            .find(|warning| {
+                warning.starts_with(crate::analysis::UNAPPLIED_RELOCATION_WARNING_PREFIX)
+            })
+            .cloned(),
         block_count: manifest.block_count,
         instruction_count: manifest.instruction_count,
         manifest_path: path.display().to_string(),
@@ -4611,6 +4809,24 @@ pub(crate) fn stage_function_unflushed(
     graph: &FunctionGraph,
     profile: AnalysisProfile,
 ) -> Result<UnflushedFunction> {
+    stage_function_unflushed_with(root, binary_id, graph, profile, false)
+}
+
+/// [`stage_function_unflushed`] that records, with `uniform_index_mode`,
+/// that the graph's ARM32 mode came from the function index alone
+/// (`Manifest::uniform_index_mode`): a distinct artifact that only a lookup
+/// asking for that inference reuses.
+pub(crate) fn stage_function_unflushed_with(
+    root: &Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+    uniform_index_mode: bool,
+) -> Result<UnflushedFunction> {
+    ensure!(
+        !uniform_index_mode || graph.arm_mode.is_some(),
+        "a graph without an ARM32 mode cannot record an inferred one"
+    );
     let profile = resolved_profile(root, binary_id, profile);
     validate_analysis_metadata(graph)?;
     let dir = function_dir(root, binary_id, graph.entry)?;
@@ -4624,7 +4840,7 @@ pub(crate) fn stage_function_unflushed(
     mac_private_created_file(&file)?;
 
     let mut writer = BufWriter::new(file);
-    let encoded = encode_graph(&mut writer, binary_id, graph, profile)?;
+    let encoded = encode_graph_with(&mut writer, binary_id, graph, profile, uniform_index_mode)?;
     // This process computed the graph, so its ID authenticates the pack.
     trust::attest(&encoded.manifest_digest);
     semantic_pack::append_graph_manifest(
@@ -4706,10 +4922,11 @@ pub(crate) fn stage_function_in_batch(
         // A graph the encoding does not reproduce is stored as its pack.
         encode_graph(&mut encoder, binary_id, graph, profile)?;
     }
-    let staged = encoder.finish(
+    let staged = encoder.finish_hashed(
         graph.entry,
         batch_pack::Kind::Graph,
         encoded.encoded_manifest,
+        encoded.manifest_sha256,
     )?;
     Ok((encoded.manifest_digest, Some(staged)))
 }
@@ -4776,6 +4993,8 @@ struct EncodedGraph {
     manifest: Manifest,
     encoded_manifest: Vec<u8>,
     manifest_digest: String,
+    /// `manifest_digest` as bytes.
+    manifest_sha256: [u8; 32],
     block_digest: String,
     payload_bytes: u64,
 }
@@ -4786,6 +5005,16 @@ fn encode_graph(
     binary_id: &str,
     graph: &FunctionGraph,
     profile: AnalysisProfile,
+) -> Result<EncodedGraph> {
+    encode_graph_with(writer, binary_id, graph, profile, false)
+}
+
+fn encode_graph_with(
+    writer: &mut impl Write,
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+    uniform_index_mode: bool,
 ) -> Result<EncodedGraph> {
     let call_targets_truncated = graph.call_targets.len() > MAX_GRAPH_CALL_TARGETS;
     let mut warnings = graph.warnings.clone();
@@ -4798,7 +5027,7 @@ fn encode_graph(
     let mut encoded = Vec::new();
     for block in graph.all_blocks() {
         encoded.clear();
-        serde_json::to_writer(&mut encoded, block)?;
+        block_json::append(&mut encoded, block)?;
         let length = u64::try_from(encoded.len()).context("block size exceeds u64")?;
         let next_offset = offset
             .checked_add(length)
@@ -4815,11 +5044,11 @@ fn encode_graph(
             start: block.start,
             offset,
             length,
-            sha256: format!("{:x}", Sha256::digest(&encoded)),
+            sha256: crate::analysis::hex(&Sha256::digest(&encoded)),
         });
         offset = next_offset;
     }
-    let block_digest = format!("{:x}", hasher.finalize());
+    let block_digest = crate::analysis::hex(&hasher.finalize());
     let block_file = format!("blocks-{block_digest}.jsonl");
     let manifest = Manifest {
         store_version: STORE_VERSION,
@@ -4838,6 +5067,7 @@ fn encode_graph(
         format: graph.format.clone(),
         architecture: graph.architecture.clone(),
         arm_mode: graph.arm_mode,
+        uniform_index_mode,
         entry: graph.entry,
         status: serde_json::to_value(status)?,
         boundary_confidence: serde_json::to_value(&graph.boundary_confidence)?,
@@ -4859,11 +5089,13 @@ fn encode_graph(
     if encoded_manifest.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
     }
-    let manifest_digest = format!("{:x}", Sha256::digest(&encoded_manifest));
+    let manifest_sha256: [u8; 32] = Sha256::digest(&encoded_manifest).into();
+    let manifest_digest = crate::analysis::hex(&manifest_sha256);
     Ok(EncodedGraph {
         manifest,
         encoded_manifest,
         manifest_digest,
+        manifest_sha256,
         block_digest,
         payload_bytes: offset,
     })
@@ -5147,6 +5379,100 @@ pub fn read_function_page_at_offsets(
         exception_cleanup: manifest.exception_cleanup.clone(),
         next_offset: (end < manifest.block_count).then_some(end),
     })
+}
+
+/// A bounded snapshot of the compact graph bytes the search stream saw.
+/// The digest can identify an earlier verified decode, but does not verify
+/// the pin itself. On a miss, load() verifies exactly these bytes.
+pub(crate) struct CompactSearchGraph<'a> {
+    located: batch_pack::Located,
+    binary_id: &'a str,
+    pin: &'a str,
+    header: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl<'a> CompactSearchGraph<'a> {
+    /// Only handle unambiguous compact sweep records. All other layouts,
+    /// including standalone packs which take precedence over a container,
+    /// go through requested_graph as usual.
+    pub(crate) fn open(
+        root: &Path,
+        binary_id: &'a str,
+        address: u64,
+        pin: &'a str,
+    ) -> Result<Option<Self>> {
+        trust::require(root, pin, "graph")?;
+        let dir = function_dir(root, binary_id, address)?;
+        let path = pinned_graph_path(&dir, pin)?;
+        if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) {
+            return Ok(None);
+        }
+        let directory = batch_directory(&dir).context("missing batch directory")?;
+        let mut found = batch_pack::find(&directory, address, batch_pack::Kind::Graph, Some(pin))?;
+        if found.len() != 1 {
+            return Ok(None);
+        }
+        let located = found.pop().expect("one compact graph");
+        if !located.is_derived() || located.payload_bytes() > 64 * 1024 {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        trust::admit_local_cached_file(
+            root,
+            located.container(),
+            &File::open(located.container())?,
+        )?;
+        // Adjacent candidates share compressed columns. A paged lookup
+        // only reuses an inflated segment after re-reading its stored bytes.
+        let (header, mut reader) = located.open(64, true)?;
+        if header.first() == Some(&indexed_graph::VERSION) {
+            return Ok(None);
+        }
+        let mut payload = vec![0; located.payload_bytes() as usize];
+        reader.read_exact(&mut payload)?;
+        Ok(Some(Self {
+            located,
+            binary_id,
+            pin,
+            header,
+            payload,
+        }))
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(self.binary_id);
+        hash.update(self.located.address().to_le_bytes());
+        hash.update(self.pin);
+        hash.update([self.header.len() as u8]);
+        hash.update(&self.header);
+        hash.update(&self.payload);
+        hash.finalize().into()
+    }
+
+    pub(crate) fn load(self, max_instructions: usize, max_blocks: usize) -> Result<FunctionGraph> {
+        let (manifest, pack) = derived::rebuild(
+            &self.located,
+            self.binary_id,
+            self.pin,
+            &self.header,
+            &mut &self.payload[..],
+        )?;
+        let length = pack.len() as u64;
+        let graph = StoredGraph {
+            path: self.located.container().to_owned(),
+            artifact_id: self.pin.to_owned(),
+            manifest: Arc::new(manifest),
+            packed: Some((
+                GraphPayload::Bytes(PackSource::Memory(batch_pack::MemorySource::new(Arc::new(
+                    pack,
+                )))),
+                length,
+            )),
+        };
+        graph.load(max_instructions, max_blocks).map(|(g, _)| g)
+    }
 }
 
 /// Load a pinned graph for deeper semantic analysis. Explicit caller caps keep
@@ -5627,12 +5953,12 @@ mod derived {
     }
 
     /// Decode the graph a container entry holds and write its pack again.
-    fn rebuild(
+    pub(super) fn rebuild(
         located: &batch_pack::Located,
         binary_id: &str,
         artifact_id: &str,
         header: &[u8],
-        mut payload: batch_pack::PayloadReader,
+        mut payload: &mut dyn Read,
     ) -> Result<(Manifest, Vec<u8>)> {
         let address = located.address();
         ensure!(
@@ -5763,12 +6089,16 @@ mod derived {
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
-                // `Current` names an ARM32 ELF graph with its own analyzer;
-                // a v70 graph of it keeps the function-bounds name.
+                // `Current` names an ARM32 ELF graph with the APCS analyzer;
+                // a graph of a v134 plan without semantic bit 97 keeps the
+                // core analyzer's name (`PreArm32ApcsFrames`), and a v70
+                // graph the function-bounds name.
                 | ARM32_ELF_CORE_ANALYZER
+                | ARM32_ELF_APCS_ANALYZER
                 // PE i386 defaults to v188. Reproduce v187 with `I386Returns`,
                 // v120 and v128 with `I386Abi`, and v70 with the bounds name.
                 | PE_I386_CALLER_CLEANUP_ANALYZER => &[
+                    AnalysisProfile::PreArm32ApcsFrames,
                     AnalysisProfile::PreLinuxSyscalls,
                     AnalysisProfile::PreBranchProofs,
                     AnalysisProfile::PreDylinkerTables,
@@ -5888,7 +6218,7 @@ mod derived {
                     });
                 }
                 let (manifest, payload) =
-                    rebuild(located, binary_id, &artifact_id, &header, payload)?;
+                    rebuild(located, binary_id, &artifact_id, &header, &mut payload)?;
                 let (manifest, payload) = (Arc::new(manifest), Arc::new(payload));
                 if payload.len() <= MAX_CACHED_GRAPH_BYTES
                     && let Ok(mut graphs) = GRAPHS.lock()
@@ -7077,8 +7407,14 @@ mod tests {
         use crate::strings::{fixtures, import_fixture};
         const ENTRY: u64 = 0x0800_0038;
         for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
+            // The APCS analyzer is the current one; the analysis before
+            // it keeps the name its graphs were stored under.
             assert_eq!(
                 analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
+                ARM32_ELF_APCS_ANALYZER
+            );
+            assert_eq!(
+                analyzer_version(AnalysisProfile::PreArm32ApcsFrames, "elf", "arm", mode),
                 ARM32_ELF_CORE_ANALYZER
             );
             for profile in [
@@ -7105,9 +7441,19 @@ mod tests {
             ("macho", "aarch64"),
             ("macho", "arm"),
         ] {
-            assert_ne!(
-                analyzer_version(AnalysisProfile::Current, format, architecture, None),
-                ARM32_ELF_CORE_ANALYZER
+            let current = analyzer_version(AnalysisProfile::Current, format, architecture, None);
+            assert_ne!(current, ARM32_ELF_CORE_ANALYZER);
+            assert_ne!(current, ARM32_ELF_APCS_ANALYZER);
+            // Only an ARM32 ELF image has an analysis before the APCS
+            // analyzer that differs from the current one.
+            assert_eq!(
+                analyzer_version(
+                    AnalysisProfile::PreArm32ApcsFrames,
+                    format,
+                    architecture,
+                    None
+                ),
+                current
             );
         }
 
@@ -7134,7 +7480,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, ARM32_ELF_CORE_ANALYZER),
+            (AnalysisProfile::Current, ARM32_ELF_APCS_ANALYZER),
+            (AnalysisProfile::PreArm32ApcsFrames, ARM32_ELF_CORE_ANALYZER),
             (
                 AnalysisProfile::PreXbeKernelImports,
                 FUNCTION_BOUNDS_ANALYZER,
@@ -8356,6 +8703,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_graph_retry_preserves_canonical_blocks_and_pin() -> Result<()> {
+        let mut graph = small_graph(0x1000, 0x2000);
+        graph.status = AnalysisStatus::Partial;
+        graph.warnings.push("truncated instruction".to_owned());
+        graph.instruction_count = 1;
+        graph.blocks[1]
+            .instructions
+            .push(serde_json::from_value(serde_json::json!({
+                "address": 0x1001, "size": 1, "bytes": "0f", "text": "truncated\n\"",
+                "flow": "invalid", "successors": []
+            }))?);
+        let mut expected = Vec::new();
+        for block in graph.all_blocks() {
+            serde_json::to_writer(&mut expected, block)?;
+            expected.push(b'\n');
+        }
+        let id = "d".repeat(64);
+        let profile = AnalysisProfile::Current;
+        let mut short = vec![0; expected.len() / 2];
+        let failed = encode_graph(&mut short.as_mut_slice(), &id, &graph, profile);
+        assert!(failed.is_err());
+        assert_eq!(short, expected[..short.len()]);
+
+        let mut retry = Vec::new();
+        let encoded = encode_graph(&mut retry, &id, &graph, profile)?;
+        assert_eq!(retry, expected);
+        assert_eq!(encoded.manifest.status, "partial");
+        assert_eq!(
+            encoded.block_digest,
+            format!("{:x}", Sha256::digest(&expected))
+        );
+        let mut offset = 0;
+        for (block, row) in graph.all_blocks().zip(&encoded.manifest.block_index) {
+            let bytes = serde_json::to_vec(block)?;
+            assert_eq!(row.offset, offset);
+            assert_eq!(row.length, bytes.len() as u64);
+            assert_eq!(row.sha256, format!("{:x}", Sha256::digest(&bytes)));
+            offset += row.length + 1;
+        }
+        assert_eq!(offset, expected.len() as u64);
+        let repeated = encode_graph(&mut std::io::sink(), &id, &graph, profile)?;
+        assert_eq!(encoded.manifest_digest, repeated.manifest_digest);
+        Ok(())
+    }
+
     /// A graph past the 1,024 call targets earlier releases kept is
     /// saved and loaded whole up to the graph bound. A page lists the
     /// first 1,024. Decoded graphs must still satisfy the graph bound.
@@ -8977,6 +9370,34 @@ mod tests {
         add_inherited_read_acl(&directory)?;
         ensure!(save_function(&root, &snapshot.binary_id, &graph).is_err());
         ensure!(fs::read_dir(&directory)?.next().is_none());
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_candidates_recheck_the_admitted_size_before_hashing() -> Result<()> {
+        let scratch = trust::tests::scratch("snapshot-candidate-grew");
+        private_directory_builder(true).create(&scratch)?;
+        let candidate = scratch.join("input.bin");
+        let mut file = private_file_options().open(&candidate)?;
+        file.write_all(b"small")?;
+        let admitted = file.metadata()?;
+        file.write_all(b" and then larger")?;
+        drop(file);
+        // The new bytes really do match the requested ID. Unbounded opens
+        // accept them, but the original size check no longer covers them.
+        let id = hash_file(&candidate)?;
+        let candidates = || vec![(candidate.clone(), admitted.clone())];
+        assert_eq!(
+            verify_snapshot_candidates(&id, None, candidates(), 0)?,
+            candidate
+        );
+        assert!(verify_snapshot_candidates(&id, Some(admitted.len()), candidates(), 0).is_err());
+        assert!(!known_mismatch(
+            &candidate,
+            &id,
+            &MismatchStamp::of(&admitted)
+        ));
         fs::remove_dir_all(scratch)?;
         Ok(())
     }

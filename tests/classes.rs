@@ -2,6 +2,16 @@
 //! `tests/fixtures/classes/hier.cpp` built by GCC (ELF), clang with the
 //! MSVC ABI (PE), clang for arm64 macOS (Mach-O) and MinGW GCC (PE with
 //! Itanium RTTI); see `build.sh` there.
+//!
+//! Load. A call made with the default budget (2,000 ms) is expected to
+//! answer within it. A first decompile that says its budget ended before
+//! the second pass (`refinement` in JSON, a warning beside `--text`) FAILS
+//! its test, with the budget and the time taken: the machine was loaded,
+//! and the fix is to run the test again. `ZWORD_TEST_TOLERATE_LOAD=1` is
+//! for a machine known to be busy: the test then checks that the signal is
+//! truthful and repeats the call a bounded number of times. It must not be
+//! set in CI or in the release checks. Calls that set a 1 ms budget on
+//! purpose assert the signal either way.
 
 use std::{
     path::{Path, PathBuf},
@@ -259,12 +269,14 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
         // floating-point argument. The text says so: it shows the call's
         // arguments as unknown (`use_animal(/* unknown arguments */)`), claiming none of them, so
         // semantic row 83 does not report XMM0 as an argument left out
-        // (`xmm_results::excuse`) and the answer is complete.
+        // (`xmm_results::excuse`) and the answer is complete. The symbol
+        // of the stub's slot prints as its definition does (profile bit
+        // 98; 0.2.3 prints `_Z10use_animalPK6Animal`).
         assert_eq!(thunk["status"], "complete", "{thunk}");
         assert!(
-            thunk["pseudocode"].as_str().is_some_and(
-                |text| text.contains("_Z10use_animalPK6Animal(/* unknown arguments */)")
-            ),
+            thunk["pseudocode"].as_str().is_some_and(|text| text
+                .contains("    return use_animal(/* unknown arguments */);")
+                && !text.contains("_Z10use_animalPK6Animal")),
             "{thunk}"
         );
     }
@@ -323,10 +335,11 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
             "uint32_t Animal::describe(Animal const* rdi, int rsi) {",
             "uint32_t Animal::describe(Animal const* x0, int x1) {",
         ),
-        // void *operator new(zw_size n)
+        // void *operator new(zw_size n). An ELF x86-64 function prints its
+        // decoded name (profile bit 98); other images keep the table's.
         (
             "_Znwm",
-            "uint64_t _Znwm(unsigned long rdi) {",
+            "uint64_t operator_new(unsigned long rdi) {",
             "uint64_t _Znwm(unsigned long x0) {",
         ),
     ];
@@ -373,9 +386,11 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
         assert!(signature.is_null(), "{signature}");
     }
     // A deleting destructor is a member function: its object comes first.
+    // Its name carries a tag here, where the image holds the complete
+    // destructor too.
     let path = fixture("hier-gcc-O2");
     let (header, signature) = declaration(&store, path.to_str().unwrap(), "_ZN3DogD0Ev");
-    assert_eq!(header, "uint64_t Dog::~Dog(Dog* rdi) {");
+    assert_eq!(header, "uint64_t Dog::~Dog_65790a7c(Dog* rdi) {");
     assert_eq!(
         signature["parameters"],
         serde_json::json!([{
@@ -947,13 +962,71 @@ fn the_first_decompile_of_a_fresh_store_answers_as_later_ones() {
             }
             let output = command.output().expect("running zword");
             assert!(output.status.success(), "{file} {name}: {output:?}");
-            String::from_utf8(output.stdout).unwrap()
+            (
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        // Whether an answer says its budget ended before the second pass
+        // (`refinement` in JSON, a warning beside the text). These calls
+        // use the default budget, so that fails the test, with the budget
+        // and the time taken. With ZWORD_TEST_TOLERATE_LOAD=1 the signal
+        // must be truthful, and the repeat it asks for is held to the
+        // assertions below. An answer that says nothing is held to them
+        // as it is.
+        let tolerate =
+            std::env::var_os("ZWORD_TEST_TOLERATE_LOAD").is_some_and(|value| value == "1");
+        const LOADED: &str = "the machine was likely loaded while this test ran. Run the test \
+                              again. ZWORD_TEST_TOLERATE_LOAD=1 repeats such a call instead of \
+                              failing.";
+        let unrefined = |text: bool, (printed, warnings): &(String, String)| {
+            if text {
+                let ended = warnings.contains("warning: This call's budget ended");
+                assert!(
+                    !ended || tolerate,
+                    "{file} {name}: a --text decompile with the default budget (2000 ms) did \
+                     not finish within it: {LOADED}\n{warnings}"
+                );
+                return ended;
+            }
+            let answer: Value = serde_json::from_str(printed.trim()).unwrap();
+            let Some(refinement) = answer.get("refinement") else {
+                return false;
+            };
+            assert_eq!(refinement["state"], "pending", "{file} {name}: {answer}");
+            assert_eq!(refinement["bounded_by"], "budget_ms", "{answer}");
+            let budget = refinement["budget_ms"].as_u64().unwrap();
+            let elapsed = refinement["elapsed_ms"].as_u64().unwrap();
+            assert!(
+                budget == 2_000 && elapsed >= budget,
+                "{file} {name}: {answer}"
+            );
+            assert!(answer.get("function").is_none(), "{file} {name}: {answer}");
+            assert!(
+                tolerate,
+                "{file} {name}: a decompile with the default budget did not finish within it \
+                 (budget_ms {budget}, elapsed_ms {elapsed}): {LOADED}\n{answer}"
+            );
+            true
         };
         for text in [false, true] {
             std::fs::remove_dir_all(&store).unwrap();
-            let first = run(text);
+            let mut first = run(text);
+            let mut repeats = 0;
+            while unrefined(text, &first) {
+                assert!(
+                    !first.0.lines().any(|line| line == declaration),
+                    "{file} {name}: {first:?}"
+                );
+                repeats += 1;
+                assert!(repeats <= 16, "{file} {name}: still pending: {first:?}");
+                first = run(text);
+            }
+            let first = first.0;
             for _ in 0..2 {
-                assert_eq!(run(text), first, "{file} {name} text {text}");
+                let later = run(text);
+                assert!(!unrefined(text, &later), "{file} {name}: {later:?}");
+                assert_eq!(later.0, first, "{file} {name} text {text}");
             }
             if text {
                 assert!(
@@ -980,7 +1053,10 @@ fn the_first_decompile_of_a_fresh_store_answers_as_later_ones() {
 /// budget spent before it can start, the call returns its first answer
 /// (from the symbol table's start, without the function row), as before the
 /// second pass existed; the index its layers built and stored gives the
-/// next call the row.
+/// next call the row. The first answer says what it lacks and why: its
+/// status is the decompilation's, so `refinement` names the pending detail,
+/// the budget that ended and the call to repeat, and the text form says it
+/// on standard error.
 #[test]
 fn a_spent_budget_keeps_the_first_decompile_answer() {
     let scratch = fixtures::Scratch::new("classes-first-answer-budget");
@@ -1001,7 +1077,42 @@ fn a_spent_budget_keeps_the_first_decompile_answer() {
             .any(|line| line == "uint64_t use_shape(uint64_t *x0) {"),
         "{first}"
     );
+    // The answer is explicit about the pass it left out.
+    let refinement = &first["refinement"];
+    assert_eq!(refinement["state"], "pending", "{first}");
+    assert_eq!(refinement["bounded_by"], "budget_ms", "{first}");
+    assert_eq!(refinement["budget_ms"], 1, "{first}");
+    assert!(refinement["elapsed_ms"].as_u64().unwrap() >= 1, "{first}");
+    assert_eq!(
+        refinement["pending"],
+        serde_json::json!(["function", "index", "declaration_types"]),
+        "{first}"
+    );
+    assert_eq!(refinement["retryable"], true, "{first}");
+    // The class layer built and stored the index before the budget was
+    // looked at again: a repeat answers from it.
+    assert_eq!(refinement["index_stored"], true, "{first}");
+    let command: Vec<&str> = refinement["retry"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|argument| argument.as_str().unwrap())
+        .collect();
+    assert_eq!(command[1..3], ["decompile", path], "{first}");
+    assert!(command.contains(&address.as_str()), "{first}");
+    // The 1 ms budget that just ended is not part of the repeat.
+    assert!(
+        !command.iter().any(|word| word.starts_with("--budget-ms")) && !command.contains(&"1"),
+        "{first}"
+    );
+    let message = refinement["message"].as_str().unwrap();
+    assert!(
+        message.contains("Repeat the same call") && message.contains("budget_ms"),
+        "{first}"
+    );
     let later = zword(&store, &["decompile", path, &address]);
+    assert!(later.get("refinement").is_none(), "{later}");
+    assert_eq!(later["status"], "complete", "{later}");
     assert_eq!(later["function"]["named_by"], serde_json::json!(["symbol"]));
     assert!(
         later["pseudocode"]
@@ -1011,6 +1122,67 @@ fn a_spent_budget_keeps_the_first_decompile_answer() {
             .any(|line| line == "uint64_t use_shape(Shape const* x0) {"),
         "{later}"
     );
+    // The pseudocode is the same decompilation: here the two texts differ
+    // in the declaration line alone, as docs/agent-workflow.md says of
+    // this function.
+    let later_text = later["pseudocode"].as_str().unwrap();
+    assert_eq!(text.lines().count(), later_text.lines().count(), "{later}");
+    let differing: Vec<(&str, &str)> = text
+        .lines()
+        .zip(later_text.lines())
+        .filter(|(first, later)| first != later)
+        .collect();
+    assert_eq!(
+        differing,
+        [(
+            "uint64_t use_shape(uint64_t *x0) {",
+            "uint64_t use_shape(Shape const* x0) {"
+        )],
+        "{first}\n{later}"
+    );
+    // Every answer of the first call is one a later call makes too, apart
+    // from the detail the signal names and the text that reads it.
+    for (key, value) in first.as_object().unwrap() {
+        if !matches!(
+            key.as_str(),
+            "refinement" | "classes" | "pseudocode" | "lines" | "decompilation" | "inferred"
+        ) {
+            assert_eq!(&later[key], value, "{key}: {first}\n{later}");
+        }
+    }
+
+    // The text form prints the pseudocode only, so the same sentence goes
+    // to standard error; an answer with the detail has no such warning.
+    let text_of = |store: &std::path::Path, budget: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(["decompile", path, &address, "--text"])
+            .args(budget)
+            .arg("--store")
+            .arg(store)
+            .output()
+            .expect("running zword");
+        assert!(output.status.success());
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let cold = scratch.0.join("store-text");
+    let (printed, warnings) = text_of(&cold, &["--budget-ms", "1"]);
+    assert!(
+        printed.contains("uint64_t use_shape(uint64_t *x0) {"),
+        "{printed}"
+    );
+    assert!(
+        warnings.contains(&format!("warning: {message}")),
+        "{warnings}"
+    );
+    let (printed, warnings) = text_of(&cold, &[]);
+    assert!(
+        printed.contains("uint64_t use_shape(Shape const* x0) {"),
+        "{printed}"
+    );
+    assert!(!warnings.contains("budget ended"), "{warnings}");
 }
 
 /// Corrupted copies of every fixture: the class tools and a decompile

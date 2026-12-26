@@ -218,9 +218,40 @@ jobs:
         with:
           key: test-generic-unix
           cache-on-failure: "true"
+      - name: Add swap for the unit-test compile
+        # The same build as the test job (below): see its swap step.
+        shell: bash
+        run: |
+          free -m
+          swap=/mnt/zword-swap
+          sudo mkdir -p /mnt
+          # 8 GiB, leaving at least 6 GiB of the disk for the build.
+          free_gib=$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')
+          size=$(( free_gib - 6 < 8 ? free_gib - 6 : 8 ))
+          if (( size < 2 )); then echo "only ${free_gib} GiB free: no swap added" >&2; exit 0; fi
+          sudo fallocate -l "${size}G" "$swap" || sudo dd if=/dev/zero of="$swap" bs=1M count=$(( size * 1024 )) status=none
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
       - run: cargo build --release --locked --all-targets -j 1
       - run: cargo test --release --locked --no-fail-fast -j 1
-      - run: cargo test --locked --test worker_isolation -j 1
+      - name: Give the swap's disk back before the debug build
+        # The release compile needed the swap; the debug build of the worker
+        # test needs the disk it occupies (an earlier run's linker died with
+        # SIGBUS when the disk filled).
+        shell: bash
+        run: |
+          if [ -f /mnt/zword-swap ]; then sudo swapoff /mnt/zword-swap && sudo rm -f /mnt/zword-swap; fi
+          free -m
+          df -h / "$GITHUB_WORKSPACE"
+      - name: Worker isolation hooks (debug)
+        # Line tables only: the step checks debug-build behaviour, and full
+        # debug info needed 7.8 GB of disk against 4.4 GB (measured).
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
+        run: cargo test --locked --test worker_isolation -j 1
 
   musl:
     # Static musl executables (issue #62): a source build, not a release
@@ -256,9 +287,40 @@ jobs:
         with:
           key: test-${{ matrix.target }}
           cache-on-failure: "true"
+      - name: Add swap for the unit-test compile
+        # The same build as the test job (below): see its swap step.
+        shell: bash
+        run: |
+          free -m
+          swap=/mnt/zword-swap
+          sudo mkdir -p /mnt
+          # 8 GiB, leaving at least 6 GiB of the disk for the build.
+          free_gib=$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')
+          size=$(( free_gib - 6 < 8 ? free_gib - 6 : 8 ))
+          if (( size < 2 )); then echo "only ${free_gib} GiB free: no swap added" >&2; exit 0; fi
+          sudo fallocate -l "${size}G" "$swap" || sudo dd if=/dev/zero of="$swap" bs=1M count=$(( size * 1024 )) status=none
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
       - run: cargo build --release --locked --all-targets --target ${{ matrix.target }} -j 1
       - run: cargo test --release --locked --no-fail-fast --target ${{ matrix.target }} -j 1
-      - run: cargo test --locked --test worker_isolation --target ${{ matrix.target }} -j 1
+      - name: Give the swap's disk back before the debug build
+        # The release compile needed the swap; the debug build of the worker
+        # test needs the disk it occupies (an earlier run's linker died with
+        # SIGBUS when the disk filled).
+        shell: bash
+        run: |
+          if [ -f /mnt/zword-swap ]; then sudo swapoff /mnt/zword-swap && sudo rm -f /mnt/zword-swap; fi
+          free -m
+          df -h / "$GITHUB_WORKSPACE"
+      - name: Worker isolation hooks (debug)
+        # Line tables only: the step checks debug-build behaviour, and full
+        # debug info needed 7.8 GB of disk against 4.4 GB (measured).
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
+        run: cargo test --locked --test worker_isolation --target ${{ matrix.target }} -j 1
       - name: Verify static linking on both musl targets
         shell: bash
         run: |
@@ -319,19 +381,69 @@ jobs:
           nproc
           free -h
           df -h / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - name: Add swap for the unit-test compile
+        # Measured for the build below (cargo build --release --all-targets
+        # -j 1, Rust 1.98.1, the 0.2.4 tree): rustc peaks at 9.4 GB resident
+        # compiling the library's unit-test harness, 6.2 GB for the library.
+        # The ubuntu-latest runner (2 CPUs) has 7.6 GiB of memory, of which
+        # the build gets about 6.3, and 3 GiB of swap: the compile runs out
+        # and the job ends with exit code 143. In a cgroup of that size the
+        # build ends the same way with 3 GiB of swap and finishes with 11.
+        # Swap changes build time, not the output.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          free -m
+          swap=/mnt/zword-swap
+          sudo mkdir -p /mnt
+          # 8 GiB, leaving at least 6 GiB of the disk for the build.
+          free_gib=$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')
+          size=$(( free_gib - 6 < 8 ? free_gib - 6 : 8 ))
+          if (( size < 2 )); then echo "only ${free_gib} GiB free: no swap added" >&2; exit 0; fi
+          sudo fallocate -l "${size}G" "$swap" || sudo dd if=/dev/zero of="$swap" bs=1M count=$(( size * 1024 )) status=none
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: cargo build --release --locked --all-targets -j 1
+      # The library and its unit-test harness are the two largest compiles
+      # (6.2 and 9.4 GB resident; Linux, Rust 1.98.1, the 0.2.4 tree). With
+      # the default job count they ran side by side, 14.9 GB summed, and
+      # rustc ran out of memory on the 16 GB windows-latest runner. The
+      # example needs the library as --all-targets builds it (with the
+      # dev-dependency features), so building it first leaves only the
+      # harness and the smaller targets, and two jobs keep the harness
+      # beside one other compile: 11.5 GB summed, measured the same way.
+      - name: Build the library first (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --examples
       - name: Build (Windows/macOS)
         if: runner.os != 'Linux'
-        run: cargo build --release --locked --all-targets
+        run: cargo build --release --locked --all-targets -j 2
       - name: Test (Linux)
         if: runner.os == 'Linux'
         run: cargo test --release --locked --no-fail-fast -j 1
       - name: Test (Windows/macOS)
         if: runner.os != 'Linux'
         run: cargo test --release --locked --no-fail-fast
+      - name: Give the swap's disk back before the debug build
+        # The release compile needed the swap; the debug build of the worker
+        # test needs the disk it occupies (an earlier run's linker died with
+        # SIGBUS when the disk filled).
+        shell: bash
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /mnt/zword-swap ]; then sudo swapoff /mnt/zword-swap && sudo rm -f /mnt/zword-swap; fi
+          free -m
+          df -h / "$GITHUB_WORKSPACE"
       - name: Worker isolation hooks (debug Linux)
+        # Line tables only: the step checks debug-build behaviour, and full
+        # debug info needed 7.8 GB of disk against 4.4 GB (measured).
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
         if: runner.os == 'Linux'
         run: cargo test --locked --test worker_isolation -j 1
       - name: Worker isolation hooks (debug Windows/macOS)

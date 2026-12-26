@@ -18,7 +18,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -559,6 +559,24 @@ pub(super) struct Session {
     registry: Registry,
     next_client_id: AtomicU64,
     members: Mutex<Members>,
+    /// Attached clients whose connection is being served.
+    attached: AtomicUsize,
+}
+
+/// One attached connection being served (see [`Session::attached`]).
+struct Attached(Arc<Session>);
+
+impl Attached {
+    fn new(session: &Arc<Session>) -> Self {
+        session.attached.fetch_add(1, Ordering::SeqCst);
+        Self(session.clone())
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.0.attached.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Session {
@@ -568,6 +586,7 @@ impl Session {
             registry,
             next_client_id: AtomicU64::new(1),
             members: Mutex::default(),
+            attached: AtomicUsize::new(0),
         });
         let shared = session.clone();
         let service = service.clone();
@@ -585,7 +604,9 @@ impl Session {
                 }
                 let client = shared.connection(Some(role));
                 service.local_client = Some(client.clone());
+                let attached = Attached::new(&shared);
                 async move {
+                    let _attached = attached;
                     let initialize = service.serve(tokio::io::split(stream));
                     if let Ok(Ok(running)) = timeout(INITIALIZE_TIMEOUT, initialize).await {
                         client.initialized(running.peer().clone());
@@ -626,6 +647,12 @@ impl Session {
 
     pub fn id(&self) -> &str {
         self.registry.id()
+    }
+
+    /// Owner-local clients attached to this session now (the stdio client
+    /// that started it is not one).
+    pub fn attached(&self) -> usize {
+        self.attached.load(Ordering::SeqCst)
     }
 
     pub fn info(&self) -> Value {

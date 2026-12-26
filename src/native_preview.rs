@@ -287,7 +287,21 @@ pub fn preview_verified_native_function(
     artifact_sha256: &str,
     address: u64,
     limits: PreviewLimits,
-    resolve: impl FnMut(&str) -> Result<PathBuf>,
+    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<EntryPreview> {
+    preview_verified_native_function_with_limits(path, artifact_sha256, address, limits, |id, _| {
+        resolve(id)
+    })
+}
+
+/// Like [`preview_verified_native_function`], passing the per-object byte limit
+/// to the snapshot resolver before it verifies a dependency.
+pub fn preview_verified_native_function_with_limits(
+    path: &Path,
+    artifact_sha256: &str,
+    address: u64,
+    limits: PreviewLimits,
+    resolve: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
 ) -> Result<EntryPreview> {
     limits.validate()?;
     store::validate_binary_id(artifact_sha256)?;
@@ -319,7 +333,25 @@ pub fn preview_verified_native_functions(
     artifact_sha256: &str,
     addresses: &[u64],
     limits: PreviewLimits,
-    resolve: impl FnMut(&str) -> Result<PathBuf>,
+    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<FunctionPreviews> {
+    preview_verified_native_functions_with_limits(
+        path,
+        artifact_sha256,
+        addresses,
+        limits,
+        |id, _| resolve(id),
+    )
+}
+
+/// Like [`preview_verified_native_functions`], passing the per-object byte limit
+/// to the snapshot resolver before it verifies a dependency.
+pub fn preview_verified_native_functions_with_limits(
+    path: &Path,
+    artifact_sha256: &str,
+    addresses: &[u64],
+    limits: PreviewLimits,
+    resolve: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
 ) -> Result<FunctionPreviews> {
     let first = first_address(addresses, limits)?;
     store::validate_binary_id(artifact_sha256)?;
@@ -350,7 +382,7 @@ fn first_address(addresses: &[u64], limits: PreviewLimits) -> Result<u64> {
 fn open_verified_preview(
     path: &Path,
     artifact_sha256: &str,
-    resolve: impl FnMut(&str) -> Result<PathBuf>,
+    resolve: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
     preview: &mut EntryPreview,
 ) -> Result<Option<Image>> {
     let kind = artifact::kind(path)?;
@@ -369,7 +401,8 @@ fn open_verified_preview(
         );
         return Ok(None);
     }
-    let (image, sources, selection) = ImageSource::open_verified(path, artifact_sha256, resolve)?;
+    let (image, sources, selection) =
+        ImageSource::open_verified_with_limits(path, artifact_sha256, resolve)?;
     preview.sources = sources;
     preview.selection = selection;
     Ok(Some(image))
@@ -519,7 +552,7 @@ fn open_local_preview(
             preview.message = Some("A fileset ordinal requires a Mach-O fileset input.".to_owned());
             return Ok(None);
         }
-        let image = Image::open_fileset_image(path, ordinal)?;
+        let image = Image::open_fileset(path, ordinal, true)?;
         preview.selection = Some(ViewSelection::MachoFileset { ordinal });
         preview.sources.push(SourceIdentity {
             source_index: 0,

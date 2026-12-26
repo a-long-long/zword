@@ -484,13 +484,18 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     assert!(!elf.renders_objc_messages());
     let previous = profile::for_graph(profile::before_code_addresses(), &graph);
     // An AArch64 graph: the ARM operand layers apply over bits 77 to 79,
-    // the tail jump bits over them, and the slot types over those.
+    // the tail jump bits over them, the slot types over those, and what the
+    // calls say of the parameters (bit 117) before the SSA status layer.
+    let prior = profile::for_graph(profile::before_ssa_provenance(), &graph);
+    let released = profile::for_graph(profile::before_arm32_call_arguments(), &graph);
     assert_eq!(
-        elf,
+        released,
         profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
             profile::with_expressions(previous)
         )))
     );
+    assert_eq!(prior, profile::with_aarch64_call_arguments(released));
+    profile::assert_status_layer(prior, elf);
     // The other lazy twins of `current()` (constant literals, library
     // types, readable text, inferred types, readable structure, readable
     // declarations, named types, exact casts, struct types, propagated

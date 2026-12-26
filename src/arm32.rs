@@ -28,12 +28,131 @@ pub(crate) enum DecodeProfile {
     /// sweep v134) and v134 discovery only, so earlier graphs and plans stay
     /// as they were saved.
     System,
+    /// `System`, and the A32 returns of an APCS frame ([`a32_apcs_return`]):
+    /// `LDM sp, {..., fp, sp, pc}` and `LDMDB fp, {..., fp, sp, pc}` return,
+    /// and with a condition they are conditional returns, as `POPcc
+    /// {..., pc}` is under `System`. ARM32 ELF analysis under the current
+    /// profile from the APCS analyzer on (one-function commands, sweep v134
+    /// keys with semantic bit 97), for a function that opens with an APCS
+    /// frame push ([`a32_apcs_prologue`]); every earlier graph keeps
+    /// `System`.
+    Frames,
+    /// `System`, and the A32 `NOP` hint ([`A32_NOP`]) continues. The APCS
+    /// analyzer's profile for a function without an APCS frame push at its
+    /// entry, where a frame load of the PC stays the indirect branch it
+    /// was; `Frames` has the hint too.
+    Hints,
 }
 
 impl DecodeProfile {
     fn parallel(self) -> bool {
-        matches!(self, Self::Parallel | Self::System)
+        matches!(
+            self,
+            Self::Parallel | Self::System | Self::Frames | Self::Hints
+        )
     }
+
+    /// The A32 system encodings, the T32 stack return and the VFP words
+    /// of `System`.
+    fn system(self) -> bool {
+        matches!(self, Self::System | Self::Frames | Self::Hints)
+    }
+
+    /// The A32 `NOP` hint continues.
+    fn hints(self) -> bool {
+        matches!(self, Self::Frames | Self::Hints)
+    }
+}
+
+/// A32 instructions from a function's entry that are read for its APCS
+/// frame push: `mov ip, sp`, an optional push of the argument registers of
+/// a variadic function, the push itself; with room for a profiling call
+/// before them.
+pub(crate) const APCS_PROLOGUE_WORDS: usize = 8;
+
+/// The frame push of the ARM Procedure Call Standard: `PUSH {..., fp, ip,
+/// lr[, pc]}` with the condition always and without SP in its list.
+/// `Some(true)` when the PC is listed.
+pub(crate) fn a32_apcs_push(word: u32) -> Option<bool> {
+    let list = word as u16;
+    (word & 0xffff_0000 == 0xe92d_0000 && list & 0x7800 == 0x5800).then_some(list & 0x8000 != 0)
+}
+
+/// Whether the A32 code `bytes`, from a function's entry, opens with an
+/// APCS frame push among its first instructions ([`a32_apcs_push`]); with
+/// `with_pc`, one that lists the PC, as a frame the function returns from
+/// by loading FP, SP and the PC has.
+pub(crate) fn a32_apcs_prologue(bytes: &[u8], with_pc: bool) -> bool {
+    bytes
+        .chunks_exact(4)
+        .take(APCS_PROLOGUE_WORDS)
+        .filter_map(|word| a32_apcs_push(u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+        .any(|pc| pc || !with_pc)
+}
+
+/// The A32 `NOP` hint with the condition always, which GCC emits to align
+/// and in unoptimized code. The instruction decoder rejects it; under
+/// `DecodeProfile::Frames` and `DecodeProfile::Hints` it continues at the
+/// next instruction.
+pub(crate) const A32_NOP: u32 = 0xe320_f000;
+
+/// A load of the frame of the ARM Procedure Call Standard (APCS,
+/// `-mapcs-frame`: the Linux kernel built with frame pointers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ApcsLoad {
+    /// 13 (`LDM sp, {...}`, increment after) or 11 (`LDMDB fp, {...}`).
+    pub(crate) base: u32,
+    pub(crate) list: u16,
+    /// The condition field: 14 is always.
+    pub(crate) condition: u8,
+}
+
+impl ApcsLoad {
+    /// The displacement from the base of the word the lowest listed
+    /// register is loaded from.
+    pub(crate) fn start(self) -> i64 {
+        if self.base == 13 {
+            0
+        } else {
+            -4 * i64::from(self.list.count_ones())
+        }
+    }
+}
+
+/// The load of an APCS frame, `LDM sp, {..., fp, sp, ...}` or `LDMDB fp,
+/// {..., fp, sp, ...}`: an A32 load multiple without write-back and without
+/// the user-register bit whose list holds FP and SP and not IP. The frame
+/// `MOV ip, sp; PUSH {..., fp, ip, lr, pc}` saved the caller's FP and SP
+/// (as IP) in those words, so the load unwinds it whatever SP was
+/// subtracted since. The PC or LR in the list says how it leaves: see
+/// [`a32_apcs_return`] and [`a32_apcs_restore`].
+fn a32_apcs_load(word: u32) -> Option<ApcsLoad> {
+    let base = match word & 0x0fff_0000 {
+        0x089d_0000 => 13,
+        0x091b_0000 => 11,
+        _ => return None,
+    };
+    let list = word as u16;
+    let condition = (word >> 28) as u8;
+    (condition != 15 && list & 0x3800 == 0x2800).then_some(ApcsLoad {
+        base,
+        list,
+        condition,
+    })
+}
+
+/// An APCS frame return: [`a32_apcs_load`] with the PC and without LR in
+/// its list. It restores the callee-saved registers the frame holds, the
+/// caller's FP and SP, and returns to the saved LR.
+pub(crate) fn a32_apcs_return(word: u32) -> Option<ApcsLoad> {
+    a32_apcs_load(word).filter(|load| load.list & 0xc000 == 0x8000)
+}
+
+/// An APCS frame restore that continues: [`a32_apcs_load`] with LR and
+/// without the PC in its list, with the condition always, as GCC emits
+/// before a tail call (`LDM sp, {fp, sp, lr}; B target`).
+pub(crate) fn a32_apcs_restore(word: u32) -> Option<ApcsLoad> {
+    a32_apcs_load(word).filter(|load| load.list & 0xc000 == 0x4000 && load.condition == 14)
 }
 
 #[path = "arm32_a32_system.rs"]
@@ -128,10 +247,7 @@ impl Decoded {
     }
 
     pub(crate) fn direct_target(&self, address: u64) -> Option<u64> {
-        let branch = self.direct?;
-        let pc = (u32::try_from(address).ok()?.wrapping_add(branch.pc_bias))
-            & !(branch.pc_alignment - 1);
-        Some(u64::from(pc.wrapping_add_signed(branch.displacement)))
+        self.direct?.target(address)
     }
 
     pub(crate) fn target_mode(&self) -> Option<ArmMode> {
@@ -261,12 +377,33 @@ pub(crate) fn direct_call(mode: ArmMode, bytes: &[u8], address: u64) -> Option<(
     if direct.flow != FlowControl::Call {
         return None;
     }
-    let pc =
-        (u32::try_from(address).ok()?.wrapping_add(direct.pc_bias)) & !(direct.pc_alignment - 1);
-    Some((
-        u64::from(pc.wrapping_add_signed(direct.displacement)),
-        direct.mode,
-    ))
+    Some((direct.target(address)?, direct.mode))
+}
+
+/// The destination, its instruction set and the kind of the branch or call
+/// to a fixed address that `bytes`, one whole instruction, encode at
+/// `address` in `mode`.
+pub(crate) fn direct(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: u64,
+) -> Option<(u64, ArmMode, FlowControl)> {
+    let direct = match (mode, bytes) {
+        (ArmMode::Arm, &[b0, b1, b2, b3]) => direct_a32(u32::from_le_bytes([b0, b1, b2, b3])),
+        (ArmMode::Thumb, &[b0, b1]) => direct_t16(u16::from_le_bytes([b0, b1])),
+        (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
+            direct_t32(u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3]))
+        }
+        _ => None,
+    }?;
+    Some((direct.target(address)?, direct.mode, direct.flow))
+}
+
+impl Direct {
+    fn target(self, address: u64) -> Option<u64> {
+        let pc = u32::try_from(address).ok()?.wrapping_add(self.pc_bias) & !(self.pc_alignment - 1);
+        Some(u64::from(pc.wrapping_add_signed(self.displacement)))
+    }
 }
 
 #[cfg(test)]
@@ -335,9 +472,17 @@ pub(crate) fn decode_with_profile(
                 if mode == ArmMode::Arm && a32_stack_return_adjustment(bytes).is_some() {
                     return Some(FlowControl::Return);
                 }
-                if profile == DecodeProfile::System
+                if profile.system()
                     && mode == ArmMode::Thumb
                     && t32_stack_return_adjustment(bytes).is_some()
+                {
+                    return Some(FlowControl::Return);
+                }
+                if profile == DecodeProfile::Frames
+                    && mode == ArmMode::Arm
+                    && let [b0, b1, b2, b3] = *bytes
+                    && a32_apcs_return(u32::from_le_bytes([b0, b1, b2, b3]))
+                        .is_some_and(|load| load.condition == 14)
                 {
                     return Some(FlowControl::Return);
                 }
@@ -371,7 +516,24 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         return Some(hint);
     }
     if word & 0x0c00_0e00 != 0x0c00_0a00 {
-        if profile == DecodeProfile::System && mode == ArmMode::Arm {
+        if profile.hints() && mode == ArmMode::Arm && word == A32_NOP {
+            return Some(Extension::A32System(
+                a32_system::Kind::Nop,
+                word,
+                FlowControl::Next,
+            ));
+        }
+        if profile == DecodeProfile::Frames
+            && mode == ArmMode::Arm
+            && a32_apcs_return(word).is_some_and(|load| load.condition != 14)
+        {
+            return Some(Extension::A32System(
+                a32_system::Kind::ConditionalReturn,
+                word,
+                FlowControl::ConditionalBranch,
+            ));
+        }
+        if profile.system() && mode == ArmMode::Arm {
             return a32_system::decode(word);
         }
         return None;
@@ -390,7 +552,7 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         // arithmetic, comparisons, conversions and register transfers.
         _ => {
             return decode_vfp(word, condition).or_else(|| {
-                (profile == DecodeProfile::System && crate::ir::arm32_vfp_modeled(mode, word))
+                (profile.system() && crate::ir::arm32_vfp_modeled(mode, word))
                     .then_some(Extension::Vfp(VfpOperation::Lifted, word, condition))
             });
         }
@@ -1565,5 +1727,171 @@ mod tests {
                 decode_with_profile(ArmMode::Thumb, &[0x5d, 0xf8, 0x04, 0xfb], 0x800, profile);
             assert_eq!(decoded.flow(), Some(FlowControl::IndirectBranch));
         }
+    }
+
+    /// The returns of an APCS frame (`ldm sp, {..., fp, sp, pc}`, `ldmdb
+    /// fp, {..., fp, sp, pc}`) return under `DecodeProfile::Frames` only,
+    /// with a condition as a conditional branch; the `NOP` hint continues.
+    /// Every earlier profile keeps the flow its graphs were saved with, and
+    /// every other word decodes under `Frames` as under `System`.
+    #[test]
+    fn apcs_frame_returns_are_returns_under_the_frames_profile() {
+        let flow = |word: u32, profile| {
+            decode_with_profile(ArmMode::Arm, &word.to_le_bytes(), 0x8000, profile).flow()
+        };
+        let earlier = [
+            DecodeProfile::Legacy,
+            DecodeProfile::Transfers,
+            DecodeProfile::Parallel,
+            DecodeProfile::System,
+        ];
+        for word in [
+            0xe89d_a800_u32, // ldm sp, {fp, sp, pc}
+            0xe89d_a8f0,     // ldm sp, {r4-r7, fp, sp, pc}
+            0xe91b_a800,     // ldmdb fp, {fp, sp, pc}
+            0xe91b_aff0,     // ldmdb fp, {r4-r9, sl, fp, sp, pc}
+        ] {
+            assert_eq!(
+                flow(word, DecodeProfile::Frames),
+                Some(FlowControl::Return),
+                "{word:08x}"
+            );
+            let load = a32_apcs_return(word).unwrap();
+            assert_eq!(load.condition, 14);
+            for profile in earlier {
+                assert_ne!(flow(word, profile), Some(FlowControl::Return), "{word:08x}");
+            }
+            // With a condition: a branch to the return, or the next
+            // instruction.
+            let conditional = (word & 0x0fff_ffff) | 0xd000_0000;
+            assert_eq!(
+                flow(conditional, DecodeProfile::Frames),
+                Some(FlowControl::ConditionalBranch),
+                "{conditional:08x}"
+            );
+            assert_eq!(a32_apcs_return(conditional).unwrap().condition, 13);
+            for profile in earlier {
+                assert_eq!(flow(conditional, profile), None, "{conditional:08x}");
+            }
+        }
+        // The frame restore before a tail call is no return.
+        for word in [0xe89d_6800_u32, 0xe91b_6800] {
+            assert!(a32_apcs_return(word).is_none());
+            assert!(a32_apcs_restore(word).is_some());
+            assert_eq!(
+                flow(word, DecodeProfile::Frames),
+                flow(word, DecodeProfile::System),
+                "{word:08x}"
+            );
+        }
+        // Loads that are no frame load: write-back, another base, a list
+        // without SP or FP, the other addressing modes, the user-mode form.
+        for word in [
+            0xe8bd_a800_u32, // pop {fp, sp, pc}
+            0xe894_a800,     // ldm r4, {fp, sp, pc}
+            0xe89d_8800,     // ldm sp, {fp, pc}
+            0xe89d_a000,     // ldm sp, {sp, pc}
+            0xe99d_a800,     // ldmib sp, {fp, sp, pc}
+            0xe81d_a800,     // ldmda sp, {fp, sp, pc}
+            0xe89b_a800,     // ldm fp, {fp, sp, pc}
+            0xe91d_a800,     // ldmdb sp, {fp, sp, pc}
+            0xe8dd_a800,     // ldm sp, {fp, sp, pc}^
+            0xf89d_a800,     // condition 15
+        ] {
+            assert!(a32_apcs_return(word).is_none(), "{word:08x}");
+            assert!(a32_apcs_restore(word).is_none(), "{word:08x}");
+            assert_eq!(
+                flow(word, DecodeProfile::Frames),
+                flow(word, DecodeProfile::System),
+                "{word:08x}"
+            );
+        }
+        // The hint, with or without the frame returns.
+        for profile in [DecodeProfile::Frames, DecodeProfile::Hints] {
+            assert_eq!(flow(A32_NOP, profile), Some(FlowControl::Next));
+        }
+        // Without a frame push at the function's entry (`Hints`) a frame
+        // load of the PC is what it was under `System`.
+        for word in [
+            0xe89d_a800_u32,
+            0xd89d_a800,
+            0xe91b_a800,
+            0x191b_a810,
+            0xe89d_6800,
+        ] {
+            assert_eq!(
+                flow(word, DecodeProfile::Hints),
+                flow(word, DecodeProfile::System),
+                "{word:08x}"
+            );
+        }
+        for profile in earlier {
+            assert_eq!(flow(A32_NOP, profile), None);
+        }
+        assert_eq!(
+            decode_with_profile(
+                ArmMode::Arm,
+                &A32_NOP.to_le_bytes(),
+                0x8000,
+                DecodeProfile::Frames
+            )
+            .text(),
+            "nop"
+        );
+        // A hint with a condition, and the other hints, are as before.
+        for word in [0x1320_f000_u32, 0xe320_f001, 0xe320_f003] {
+            assert_eq!(
+                flow(word, DecodeProfile::Frames),
+                flow(word, DecodeProfile::System),
+                "{word:08x}"
+            );
+        }
+    }
+
+    /// The frame push of the APCS lists FP, IP and LR, with or without the
+    /// PC, and a function opens with one when it is among its first words.
+    #[test]
+    fn an_apcs_prologue_is_a_frame_push_among_the_first_words() {
+        assert_eq!(a32_apcs_push(0xe92d_d800), Some(true)); // push {fp, ip, lr, pc}
+        assert_eq!(a32_apcs_push(0xe92d_dff0), Some(true)); // push {r4-sl, fp, ip, lr, pc}
+        assert_eq!(a32_apcs_push(0xe92d_5800), Some(false)); // push {fp, ip, lr}
+        for word in [
+            0xe92d_4800_u32, // push {fp, lr}
+            0xe92d_c800,     // push {fp, lr, pc}
+            0xe92d_d000,     // push {ip, lr, pc}
+            0xe92d_9800,     // push {fp, ip, pc}
+            0xe92d_f800,     // push {fp, ip, sp, lr, pc}
+            0x192d_d800,     // pushne {fp, ip, lr, pc}
+            0xe90d_d800,     // stmdb sp, {fp, ip, lr, pc}
+            0xe8bd_d800,     // pop {fp, ip, lr, pc}
+        ] {
+            assert_eq!(a32_apcs_push(word), None, "{word:08x}");
+        }
+        let code = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        const MOV_IP_SP: u32 = 0xe1a0_c00d;
+        // mov ip, sp; push {fp, ip, lr, pc}
+        let framed = code(&[MOV_IP_SP, 0xe92d_d800, 0xe24c_b004]);
+        assert!(a32_apcs_prologue(&framed, true));
+        assert!(a32_apcs_prologue(&framed, false));
+        // A variadic function pushes its argument registers first.
+        assert!(a32_apcs_prologue(
+            &code(&[MOV_IP_SP, 0xe92d_000f, 0xe92d_d800]),
+            true
+        ));
+        // Without the PC the frame is none a load of the PC returns from.
+        let unlisted = code(&[MOV_IP_SP, 0xe92d_5800]);
+        assert!(!a32_apcs_prologue(&unlisted, true));
+        assert!(a32_apcs_prologue(&unlisted, false));
+        // No push, a push beyond the first words, or part of a word.
+        assert!(!a32_apcs_prologue(&code(&[MOV_IP_SP, 0xe92d_4800]), false));
+        let mut late = vec![A32_NOP; APCS_PROLOGUE_WORDS];
+        late.push(0xe92d_d800);
+        assert!(!a32_apcs_prologue(&code(&late), false));
+        late.remove(0);
+        assert!(a32_apcs_prologue(&code(&late), true));
+        assert!(!a32_apcs_prologue(&code(&[0xe92d_d800])[..3], false));
+        assert!(!a32_apcs_prologue(&[], false));
     }
 }

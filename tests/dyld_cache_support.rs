@@ -183,6 +183,43 @@ fn slide_info_v4_follows_extras_and_keeps_small_constants() {
 }
 
 #[test]
+fn pointer_page_status_tracks_unmapped_slots_and_incomplete_chains() {
+    let mut built = build(&Spec::new(Arch::Arm64e, Slide::V5));
+    let path = built.write(&scratch("pointer-status"), "cache");
+    let files = DyldFiles::open(&path).unwrap();
+    let last = DATA + DATA_SIZE - 8;
+    let good = dyld_query::pointers(&files, last, 1).unwrap();
+    assert_eq!(good["status"], "complete");
+    let mixed = dyld_query::pointers(&files, last, 3).unwrap();
+    assert_eq!(mixed["status"], "partial");
+    assert_eq!(mixed["pointers"].as_array().unwrap().len(), 2);
+    assert_eq!(mixed["pointers"][0], good["pointers"][0]);
+    let failed = dyld_query::pointers(&files, last + 8, 2).unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["pointers"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["pointers"][0], mixed["pointers"][1]);
+    assert_eq!(failed["pointers"][0]["address"], format!("{:#x}", last + 8));
+    assert_eq!(failed["pointers"][0]["status"], "failed");
+    assert!(failed["pointers"][0]["error"].is_string());
+    assert_eq!(
+        dyld_query::pointers(&files, u64::MAX, 2).unwrap()["status"],
+        "failed"
+    );
+
+    // The slot itself is readable, but this v5 chain leaves its page.
+    let (_, mapping) = files.mapping(GOT).unwrap();
+    let offset = (mapping.file_offset + GOT - mapping.address) as usize;
+    let raw = 0x7ff_u64 << 52;
+    built.files[0].1[offset..offset + 8].copy_from_slice(&raw.to_le_bytes());
+    let path = built.write(&scratch("pointer-chain"), "cache");
+    let files = DyldFiles::open(&path).unwrap();
+    let page = dyld_query::pointers(&files, GOT, 1).unwrap();
+    assert_eq!(page["pointers"][0]["raw"], raw);
+    assert!(page["pointers"][0]["issue"].is_string());
+    assert_eq!(page["status"], "partial");
+}
+
+#[test]
 fn slide_info_rejects_and_bounds_hostile_tables() {
     // v2 with a page start whose chain leaves the page: failed page.
     let mut info = Vec::new();

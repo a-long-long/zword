@@ -692,3 +692,130 @@ fn unsupported_and_partial_states_are_explicit_from_the_cli() {
         "{error}"
     );
 }
+
+/// Issue #89: an index that stops at a bound names the bound and the option
+/// that raises it, and the build with that option raised holds the whole
+/// sweep.
+#[test]
+fn xref_build_names_the_bound_it_stopped_at_and_completes_when_raised() {
+    let scratch = fixtures::Scratch::new("cli-xref-budget");
+    let store = &scratch.0;
+    // A sectionless x86-64 ELF with one executable LOAD at 0x1000:
+    // 0x1000: call 0x1010; ret    0x1010: call 0x1020; ret    0x1020: ret
+    let mut code = [0xcc_u8; 0x21];
+    code[..6].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+    code[0x10..0x16].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+    code[0x20] = 0xc3;
+    let mut bytes = vec![0_u8; 0x100 + code.len()];
+    bytes[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    bytes[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&62_u16.to_le_bytes());
+    bytes[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    bytes[64..68].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&5_u32.to_le_bytes());
+    bytes[72..80].copy_from_slice(&0x100_u64.to_le_bytes());
+    bytes[80..88].copy_from_slice(&0x1000_u64.to_le_bytes());
+    bytes[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    bytes[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    bytes[0x100..].copy_from_slice(&code);
+    let id = import(store, &bytes);
+    let prepared = ok(store, &["sweep-prepare", &id]);
+    let sweep_id = prepared["sweep_id"].as_str().unwrap().to_owned();
+    while ok(store, &["sweep-run", &id, &sweep_id])["pending"] != 0 {}
+    let build = |options: &[&str]| {
+        let mut args = vec!["xref-build", &id, &sweep_id, "--include-data"];
+        args.extend(options);
+        zword(store, &args)
+    };
+
+    // Without an option the build holds every graph and names no bound.
+    let (success, whole) = build(&[]);
+    assert!(success, "{whole}");
+    let coverage = &whole["coverage"];
+    assert_eq!(coverage["budget_limited"], false);
+    assert!(coverage.get("limit_hit").is_none(), "{whole}");
+    let graphs = coverage["graphs_indexed"].as_u64().unwrap();
+    let instructions = coverage["instructions_indexed"].as_u64().unwrap();
+    let references = coverage["references"].as_u64().unwrap();
+    assert_eq!(graphs, prepared["candidate_count"].as_u64().unwrap());
+    assert_eq!((graphs, instructions, references), (3, 5, 2), "{whole}");
+
+    for (option, parameter, limit, cap, needed) in [
+        ("--max-graphs", "max_graphs", "graphs", 1_048_576, graphs),
+        (
+            "--max-instructions",
+            "max_instructions",
+            "instructions",
+            256_000_000,
+            instructions,
+        ),
+        (
+            "--max-references",
+            "max_references",
+            "references",
+            33_554_432_u64,
+            references,
+        ),
+    ] {
+        // A bound of one stops the build, which says which bound it was.
+        let (success, limited) = build(&[option, "1"]);
+        assert!(success, "{limited}");
+        assert_eq!(limited["status"], "partial");
+        let coverage = &limited["coverage"];
+        assert_eq!(coverage["budget_limited"], true);
+        assert_eq!(
+            coverage["limit_hit"],
+            serde_json::json!({
+                "limit": limit,
+                "value": 1,
+                "hard_cap": cap,
+                "cli_option": option,
+                "mcp_parameter": parameter,
+            })
+        );
+        assert!(coverage["graphs_indexed"].as_u64().unwrap() < graphs);
+        assert_eq!(coverage["partial_graphs"], 0, "{limited}");
+        assert_ne!(limited["index_id"], whole["index_id"]);
+        // A query of the stopped index repeats the bound and the option.
+        let page = ok(
+            store,
+            &[
+                "xref-to",
+                &id,
+                limited["index_id"].as_str().unwrap(),
+                "0x1000",
+            ],
+        );
+        let reasons = page["incomplete"].to_string();
+        assert!(
+            reasons.contains(&format!("the index reached its bound of 1 {limit}:"))
+                && reasons.contains(&format!("build it again with a higher {option}")),
+            "{reasons}"
+        );
+
+        // Raised to what the sweep needs, the build is the whole index.
+        let (success, raised) = build(&[option, &needed.to_string()]);
+        assert!(success, "{raised}");
+        assert_eq!(raised, whole);
+        // So is a build at the hard cap.
+        let (success, capped) = build(&[option, &cap.to_string()]);
+        assert!(success, "{capped}");
+        assert_eq!(capped, whole);
+
+        // Zero and a value above the hard cap are refused with the range.
+        for refused in ["0".to_owned(), (cap + 1).to_string()] {
+            let (success, error) = build(&[option, &refused]);
+            assert!(!success, "{error}");
+            assert_eq!(error["status"], "error");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{option} ({parameter}) must be 1..={cap}")),
+                "{error}"
+            );
+        }
+    }
+}

@@ -23,8 +23,8 @@
 //! changing the operand; if nothing else cites its instruction, the
 //! instruction is recorded as eliminated with the reason.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use crate::ir::{BinaryOp, FlagRule};
@@ -35,7 +35,7 @@ use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
     MAX_ISSUES, Op, Pred, Status, Terminator, Value, ValueId, ValueOp, VarId,
 };
-use super::id_hash::{IdMap, IdSet};
+use super::id_hash::{IdMap, IdSet, InputMap};
 use super::limits::{
     Budget, LimitHit, MAX_FIXPOINT_ROUNDS, MAX_REWRITES_PER_VALUE, MAX_VALUES, Stage, WORK_BUDGET,
 };
@@ -240,14 +240,14 @@ pub struct Cx<'a> {
     queue: VecDeque<ValueId>,
     queued: Vec<bool>,
     rewrites: Vec<u8>,
-    // Keys derive from untrusted input and keep the randomly keyed hasher; dense pipeline ids use `IdMap`.
-    table: HashMap<Key, Slot>,
+    // Keys derive from untrusted input and use a randomly seeded keyed hasher; dense pipeline ids use `IdMap`.
+    table: InputMap<Key, Slot>,
     /// Candidate lists of more than one value (`Slot::spill`).
     spilled: Vec<Candidates>,
     /// Operand lists of intrinsic keys, numbered in the order first seen.
-    // Keys derive from untrusted input and keep the randomly keyed hasher; dense pipeline ids use `IdMap`.
-    arg_lists: HashMap<Box<[Operand]>, u32>,
-    constants: HashMap<(u128, u16), ValueId>,
+    // Keys derive from untrusted input and use a randomly seeded keyed hasher; dense pipeline ids use `IdMap`.
+    arg_lists: InputMap<Box<[Operand]>, u32>,
+    constants: InputMap<(u128, u16), ValueId>,
     by_kind: &'static RuleBuckets,
     /// The value being rewritten, and what the rule in progress consumed
     /// and created.
@@ -394,12 +394,33 @@ impl<'a> Cx<'a> {
             }
         }
         // Dominator-tree intervals, by an explicit-stack walk.
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); blocks];
-        for (index, block) in function.blocks.iter().enumerate().skip(1) {
-            if (block.idom as usize) < blocks && block.idom as usize != index {
-                children[block.idom as usize].push(index as u32);
+        // Each block's children, in block order, in one list: `child_start`
+        // has one more entry than blocks.
+        let parent = |index: usize, block: &super::hir::Block| {
+            (index > 0 && (block.idom as usize) < blocks && block.idom as usize != index)
+                .then_some(block.idom as usize)
+        };
+        let mut child_start = vec![0u32; blocks + 1];
+        for (index, block) in function.blocks.iter().enumerate() {
+            if let Some(parent) = parent(index, block) {
+                child_start[parent + 1] += 1;
             }
         }
+        for index in 0..blocks {
+            child_start[index + 1] += child_start[index];
+        }
+        let mut child_list = vec![0u32; child_start[blocks] as usize];
+        let mut child_cursor = child_start.clone();
+        for (index, block) in function.blocks.iter().enumerate() {
+            if let Some(parent) = parent(index, block) {
+                child_list[child_cursor[parent] as usize] = index as u32;
+                child_cursor[parent] += 1;
+            }
+        }
+        drop(child_cursor);
+        let children = |block: usize| {
+            &child_list[child_start[block] as usize..child_start[block + 1] as usize]
+        };
         let mut dom_enter = vec![NONE; blocks];
         let mut dom_leave = vec![0u32; blocks];
         let mut clock = 0u32;
@@ -409,7 +430,7 @@ impl<'a> Cx<'a> {
             stack.push((0, 0));
         }
         while let Some((block, child)) = stack.last_mut() {
-            if let Some(&next) = children[*block as usize].get(*child) {
+            if let Some(&next) = children(*block as usize).get(*child) {
                 *child += 1;
                 clock += 1;
                 dom_enter[next as usize] = clock;
@@ -464,10 +485,10 @@ impl<'a> Cx<'a> {
             // made at once, where growing to it would hash every key
             // again at each doubling. It is rarely more than the table
             // comes to hold.
-            table: HashMap::with_capacity(count / 5),
+            table: InputMap::with_capacity_and_hasher(count / 5, Default::default()),
             spilled: Vec::new(),
-            arg_lists: HashMap::new(),
-            constants: HashMap::new(),
+            arg_lists: InputMap::default(),
+            constants: InputMap::default(),
             by_kind: rule_buckets(options),
             current: 0,
             consumed: Vec::new(),
@@ -918,7 +939,7 @@ impl<'a> Cx<'a> {
         };
         // One lookup finds the key's list and the place to store it again.
         // The table is set aside meanwhile: nothing below reads it.
-        let aside = HashMap::with_hasher(self.table.hasher().clone());
+        let aside = InputMap::with_hasher(self.table.hasher().clone());
         let mut table = std::mem::replace(&mut self.table, aside);
         let entry = table.entry(key);
         let mut candidates = listed_at(&self.spilled, &entry).unwrap_or_default();
@@ -1549,11 +1570,11 @@ mod table_size_tests {
     use super::*;
 
     /// The tables keyed by what the analysed binary shapes (expressions,
-    /// operand lists, constants) keep the randomly keyed default hasher: a
+    /// operand lists, constants) use a randomly seeded keyed hasher: a
     /// crafted function cannot aim their keys at one bucket.
     #[test]
-    fn input_shaped_tables_keep_the_default_hasher() {
-        fn randomly_keyed<K, V>(_: &HashMap<K, V, std::collections::hash_map::RandomState>) {}
+    fn input_shaped_tables_keep_a_randomly_seeded_hasher() {
+        use super::super::id_hash::randomly_keyed_map as randomly_keyed;
         fn check(cx: &Cx<'_>) {
             randomly_keyed(&cx.table);
             randomly_keyed(&cx.arg_lists);

@@ -1,0 +1,203 @@
+
+kmod-thumb.ko:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <zw_sum>:
+   0:	b500      	push	{lr}
+   2:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			2: R_ARM_THM_CALL	__gnu_mcount_nc
+   6:	2900      	cmp	r1, #0
+   8:	dd09      	ble.n	1e <zw_sum+0x1e>
+   a:	4603      	mov	r3, r0
+   c:	2000      	movs	r0, #0
+   e:	eb03 0181 	add.w	r1, r3, r1, lsl #2
+  12:	f853 2b04 	ldr.w	r2, [r3], #4
+  16:	4410      	add	r0, r2
+  18:	428b      	cmp	r3, r1
+  1a:	d1fa      	bne.n	12 <zw_sum+0x12>
+  1c:	4770      	bx	lr
+  1e:	2000      	movs	r0, #0
+  20:	4770      	bx	lr
+  22:	bf00      	nop
+
+00000024 <dev_open>:
+  24:	b508      	push	{r3, lr}
+  26:	b500      	push	{lr}
+  28:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			28: R_ARM_THM_CALL	__gnu_mcount_nc
+  2c:	f240 0300 	movw	r3, #0
+			2c: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+  30:	f2c0 0300 	movt	r3, #0
+			30: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  34:	f240 0000 	movw	r0, #0
+			34: R_ARM_THM_MOVW_ABS_NC	.LC0
+  38:	f2c0 0000 	movt	r0, #0
+			38: R_ARM_THM_MOVT_ABS	.LC0
+  3c:	6819      	ldr	r1, [r3, #0]
+  3e:	3101      	adds	r1, #1
+  40:	6019      	str	r1, [r3, #0]
+  42:	f7ff fffe 	bl	0 <printk>
+			42: R_ARM_THM_CALL	printk
+  46:	2000      	movs	r0, #0
+  48:	bd08      	pop	{r3, pc}
+  4a:	bf00      	nop
+
+0000004c <dev_ioctl>:
+  4c:	b500      	push	{lr}
+  4e:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			4e: R_ARM_THM_CALL	__gnu_mcount_nc
+  52:	2901      	cmp	r1, #1
+  54:	d00e      	beq.n	74 <dev_ioctl+0x28>
+  56:	2902      	cmp	r1, #2
+  58:	bf01      	itttt	eq
+  5a:	f002 020f 	andeq.w	r2, r2, #15
+  5e:	f240 0300 	movweq	r3, #0
+			5e: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+  62:	f2c0 0300 	movteq	r3, #0
+			62: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  66:	685b      	ldreq	r3, [r3, #4]
+  68:	bf0c      	ite	eq
+  6a:	f853 0022 	ldreq.w	r0, [r3, r2, lsl #2]
+  6e:	f06f 0018 	mvnne.w	r0, #24
+  72:	4770      	bx	lr
+  74:	f240 0100 	movw	r1, #0
+			74: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+  78:	f2c0 0100 	movt	r1, #0
+			78: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  7c:	f240 0300 	movw	r3, #0
+			7c: R_ARM_THM_MOVW_ABS_NC	jiffies
+  80:	f2c0 0300 	movt	r3, #0
+			80: R_ARM_THM_MOVT_ABS	jiffies
+  84:	f002 020f 	and.w	r2, r2, #15
+  88:	2000      	movs	r0, #0
+  8a:	6849      	ldr	r1, [r1, #4]
+  8c:	681b      	ldr	r3, [r3, #0]
+  8e:	f841 3022 	str.w	r3, [r1, r2, lsl #2]
+  92:	4770      	bx	lr
+
+00000094 <zw_sum16>:
+  94:	b500      	push	{lr}
+  96:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			96: R_ARM_THM_CALL	__gnu_mcount_nc
+  9a:	f240 0300 	movw	r3, #0
+			9a: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+  9e:	f2c0 0300 	movt	r3, #0
+			9e: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  a2:	2000      	movs	r0, #0
+  a4:	6859      	ldr	r1, [r3, #4]
+  a6:	1f0b      	subs	r3, r1, #4
+  a8:	313c      	adds	r1, #60	@ 0x3c
+  aa:	f853 2f04 	ldr.w	r2, [r3, #4]!
+  ae:	4410      	add	r0, r2
+  b0:	428b      	cmp	r3, r1
+  b2:	d1fa      	bne.n	aa <zw_sum16+0x16>
+  b4:	4770      	bx	lr
+  b6:	bf00      	nop
+
+000000b8 <zw_release>:
+  b8:	b500      	push	{lr}
+  ba:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			ba: R_ARM_THM_CALL	__gnu_mcount_nc
+  be:	f240 0300 	movw	r3, #0
+			be: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+  c2:	f2c0 0300 	movt	r3, #0
+			c2: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  c6:	6858      	ldr	r0, [r3, #4]
+  c8:	f7ff bffe 	b.w	0 <kfree>
+			c8: R_ARM_THM_JUMP24	kfree
+
+Disassembly of section .init.text:
+
+00000000 <init_module>:
+   0:	b510      	push	{r4, lr}
+   2:	b082      	sub	sp, #8
+   4:	b500      	push	{lr}
+   6:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			6: R_ARM_THM_CALL	__gnu_mcount_nc
+   a:	f240 0400 	movw	r4, #0
+			a: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+   e:	f2c0 0400 	movt	r4, #0
+			e: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  12:	21c0      	movs	r1, #192	@ 0xc0
+  14:	f2c0 2140 	movt	r1, #576	@ 0x240
+  18:	2040      	movs	r0, #64	@ 0x40
+  1a:	f7ff fffe 	bl	0 <__kmalloc>
+			1a: R_ARM_THM_CALL	__kmalloc
+  1e:	6060      	str	r0, [r4, #4]
+  20:	b308      	cbz	r0, 66 <init_module+0x66>
+  22:	2100      	movs	r1, #0
+  24:	f240 0300 	movw	r3, #0
+			24: R_ARM_THM_MOVW_ABS_NC	.LANCHOR1
+  28:	f2c0 0300 	movt	r3, #0
+			28: R_ARM_THM_MOVT_ABS	.LANCHOR1
+  2c:	4608      	mov	r0, r1
+  2e:	9300      	str	r3, [sp, #0]
+  30:	f44f 7280 	mov.w	r2, #256	@ 0x100
+  34:	f240 0300 	movw	r3, #0
+			34: R_ARM_THM_MOVW_ABS_NC	.LC1
+  38:	f2c0 0300 	movt	r3, #0
+			38: R_ARM_THM_MOVT_ABS	.LC1
+  3c:	f7ff fffe 	bl	0 <__register_chrdev>
+			3c: R_ARM_THM_CALL	__register_chrdev
+  40:	4601      	mov	r1, r0
+  42:	2800      	cmp	r0, #0
+  44:	60a0      	str	r0, [r4, #8]
+  46:	db08      	blt.n	5a <init_module+0x5a>
+  48:	f240 0000 	movw	r0, #0
+			48: R_ARM_THM_MOVW_ABS_NC	.LC2
+  4c:	f2c0 0000 	movt	r0, #0
+			4c: R_ARM_THM_MOVT_ABS	.LC2
+  50:	f7ff fffe 	bl	0 <printk>
+			50: R_ARM_THM_CALL	printk
+  54:	2000      	movs	r0, #0
+  56:	b002      	add	sp, #8
+  58:	bd10      	pop	{r4, pc}
+  5a:	6860      	ldr	r0, [r4, #4]
+  5c:	f7ff fffe 	bl	0 <kfree>
+			5c: R_ARM_THM_CALL	kfree
+  60:	68a0      	ldr	r0, [r4, #8]
+  62:	b002      	add	sp, #8
+  64:	bd10      	pop	{r4, pc}
+  66:	f06f 000b 	mvn.w	r0, #11
+  6a:	e7f4      	b.n	56 <init_module+0x56>
+
+Disassembly of section .exit.text:
+
+00000000 <cleanup_module>:
+   0:	b510      	push	{r4, lr}
+   2:	b500      	push	{lr}
+   4:	f7ff fffe 	bl	0 <__gnu_mcount_nc>
+			4: R_ARM_THM_CALL	__gnu_mcount_nc
+   8:	f240 0400 	movw	r4, #0
+			8: R_ARM_THM_MOVW_ABS_NC	.LANCHOR0
+   c:	f2c0 0400 	movt	r4, #0
+			c: R_ARM_THM_MOVT_ABS	.LANCHOR0
+  10:	2100      	movs	r1, #0
+  12:	f44f 7280 	mov.w	r2, #256	@ 0x100
+  16:	f240 0300 	movw	r3, #0
+			16: R_ARM_THM_MOVW_ABS_NC	.LC1
+  1a:	f2c0 0300 	movt	r3, #0
+			1a: R_ARM_THM_MOVT_ABS	.LC1
+  1e:	68a0      	ldr	r0, [r4, #8]
+  20:	f7ff fffe 	bl	0 <__unregister_chrdev>
+			20: R_ARM_THM_CALL	__unregister_chrdev
+  24:	6860      	ldr	r0, [r4, #4]
+  26:	f7ff fffe 	bl	0 <kfree>
+			26: R_ARM_THM_CALL	kfree
+  2a:	6860      	ldr	r0, [r4, #4]
+  2c:	2100      	movs	r1, #0
+  2e:	1f03      	subs	r3, r0, #4
+  30:	303c      	adds	r0, #60	@ 0x3c
+  32:	f853 2f04 	ldr.w	r2, [r3, #4]!
+  36:	4411      	add	r1, r2
+  38:	4283      	cmp	r3, r0
+  3a:	d1fa      	bne.n	32 <cleanup_module+0x32>
+  3c:	f240 0000 	movw	r0, #0
+			3c: R_ARM_THM_MOVW_ABS_NC	.LC3
+  40:	f2c0 0000 	movt	r0, #0
+			40: R_ARM_THM_MOVT_ABS	.LC3
+  44:	e8bd 4010 	ldmia.w	sp!, {r4, lr}
+  48:	f7ff bffe 	b.w	0 <printk>
+			48: R_ARM_THM_JUMP24	printk

@@ -1,0 +1,197 @@
+
+cortex-a-uniform.elf:	file format elf32-littlearm
+
+Disassembly of section .text:
+
+00010094 <pointed>:
+   10094: e2200e5a     	eor	r0, r0, #1440
+   10098: e2200005     	eor	r0, r0, #5
+   1009c: e2800077     	add	r0, r0, #119
+   100a0: e12fff1e     	bx	lr
+
+000100a4 <leaf0>:
+   100a4: e0800080     	add	r0, r0, r0, lsl #1
+   100a8: e12fff1e     	bx	lr
+
+000100ac <leaf1>:
+   100ac: e1a00100     	lsl	r0, r0, #2
+   100b0: e2800001     	add	r0, r0, #1
+   100b4: e12fff1e     	bx	lr
+
+000100b8 <leaf2>:
+   100b8: e0800100     	add	r0, r0, r0, lsl #2
+   100bc: e2800002     	add	r0, r0, #2
+   100c0: e12fff1e     	bx	lr
+
+000100c4 <leaf3>:
+   100c4: e3a03006     	mov	r3, #6
+   100c8: e0000093     	mul	r0, r3, r0
+   100cc: e2800003     	add	r0, r0, #3
+   100d0: e12fff1e     	bx	lr
+
+000100d4 <leaf4>:
+   100d4: e0600180     	rsb	r0, r0, r0, lsl #3
+   100d8: e2800004     	add	r0, r0, #4
+   100dc: e12fff1e     	bx	lr
+
+000100e0 <leaf5>:
+   100e0: e1a00180     	lsl	r0, r0, #3
+   100e4: e2800005     	add	r0, r0, #5
+   100e8: e12fff1e     	bx	lr
+
+000100ec <leaf6>:
+   100ec: e0800180     	add	r0, r0, r0, lsl #3
+   100f0: e2800006     	add	r0, r0, #6
+   100f4: e12fff1e     	bx	lr
+
+000100f8 <leaf7>:
+   100f8: e3a0300a     	mov	r3, #10
+   100fc: e0000093     	mul	r0, r3, r0
+   10100: e2800007     	add	r0, r0, #7
+   10104: e12fff1e     	bx	lr
+
+00010108 <leaf8>:
+   10108: e3a0300b     	mov	r3, #11
+   1010c: e0000093     	mul	r0, r3, r0
+   10110: e2800008     	add	r0, r0, #8
+   10114: e12fff1e     	bx	lr
+
+00010118 <leaf9>:
+   10118: e3a0300c     	mov	r3, #12
+   1011c: e0000093     	mul	r0, r3, r0
+   10120: e2800009     	add	r0, r0, #9
+   10124: e12fff1e     	bx	lr
+
+00010128 <leaf10>:
+   10128: e3a0300d     	mov	r3, #13
+   1012c: e0000093     	mul	r0, r3, r0
+   10130: e280000a     	add	r0, r0, #10
+   10134: e12fff1e     	bx	lr
+
+00010138 <leaf11>:
+   10138: e3a0300e     	mov	r3, #14
+   1013c: e0000093     	mul	r0, r3, r0
+   10140: e280000b     	add	r0, r0, #11
+   10144: e12fff1e     	bx	lr
+
+00010148 <leaf12>:
+   10148: e0600200     	rsb	r0, r0, r0, lsl #4
+   1014c: e280000c     	add	r0, r0, #12
+   10150: e12fff1e     	bx	lr
+
+00010154 <leaf13>:
+   10154: e1a00200     	lsl	r0, r0, #4
+   10158: e280000d     	add	r0, r0, #13
+   1015c: e12fff1e     	bx	lr
+
+00010160 <leaf14>:
+   10160: e0800200     	add	r0, r0, r0, lsl #4
+   10164: e280000e     	add	r0, r0, #14
+   10168: e12fff1e     	bx	lr
+
+0001016c <leaf15>:
+   1016c: e3a03012     	mov	r3, #18
+   10170: e0000093     	mul	r0, r3, r0
+   10174: e280000f     	add	r0, r0, #15
+   10178: e12fff1e     	bx	lr
+
+0001017c <leaf16>:
+   1017c: e3a03013     	mov	r3, #19
+   10180: e0000093     	mul	r0, r3, r0
+   10184: e2800010     	add	r0, r0, #16
+   10188: e12fff1e     	bx	lr
+
+0001018c <leaf17>:
+   1018c: e3a03014     	mov	r3, #20
+   10190: e0000093     	mul	r0, r3, r0
+   10194: e2800011     	add	r0, r0, #17
+   10198: e12fff1e     	bx	lr
+
+0001019c <leaf18>:
+   1019c: e3a03015     	mov	r3, #21
+   101a0: e0000093     	mul	r0, r3, r0
+   101a4: e2800012     	add	r0, r0, #18
+   101a8: e12fff1e     	bx	lr
+
+000101ac <leaf19>:
+   101ac: e3a03016     	mov	r3, #22
+   101b0: e0000093     	mul	r0, r3, r0
+   101b4: e2800013     	add	r0, r0, #19
+   101b8: e12fff1e     	bx	lr
+
+000101bc <_start>:
+   101bc: e92d4010     	push	{r4, lr}
+   101c0: e59f4118     	ldr	r4, [pc, #0x118]        @ 0x102e0 <_start+0x124>
+   101c4: e59f3118     	ldr	r3, [pc, #0x118]        @ 0x102e4 <_start+0x128>
+   101c8: e5843000     	str	r3, [r4]
+   101cc: e5940004     	ldr	r0, [r4, #0x4]
+   101d0: ebffffb3     	bl	0x100a4 <leaf0>         @ imm = #-0x134
+   101d4: e1a06000     	mov	r6, r0
+   101d8: e5940004     	ldr	r0, [r4, #0x4]
+   101dc: ebffffb2     	bl	0x100ac <leaf1>         @ imm = #-0x138
+   101e0: e0866000     	add	r6, r6, r0
+   101e4: e5940004     	ldr	r0, [r4, #0x4]
+   101e8: ebffffb2     	bl	0x100b8 <leaf2>         @ imm = #-0x138
+   101ec: e0866000     	add	r6, r6, r0
+   101f0: e5940004     	ldr	r0, [r4, #0x4]
+   101f4: ebffffb2     	bl	0x100c4 <leaf3>         @ imm = #-0x138
+   101f8: e0866000     	add	r6, r6, r0
+   101fc: e5940004     	ldr	r0, [r4, #0x4]
+   10200: ebffffb3     	bl	0x100d4 <leaf4>         @ imm = #-0x134
+   10204: e0866000     	add	r6, r6, r0
+   10208: e5940004     	ldr	r0, [r4, #0x4]
+   1020c: ebffffb3     	bl	0x100e0 <leaf5>         @ imm = #-0x134
+   10210: e1a05000     	mov	r5, r0
+   10214: e5940004     	ldr	r0, [r4, #0x4]
+   10218: ebffffb3     	bl	0x100ec <leaf6>         @ imm = #-0x134
+   1021c: e0855000     	add	r5, r5, r0
+   10220: e5940004     	ldr	r0, [r4, #0x4]
+   10224: ebffffb3     	bl	0x100f8 <leaf7>         @ imm = #-0x134
+   10228: e0855000     	add	r5, r5, r0
+   1022c: e5940004     	ldr	r0, [r4, #0x4]
+   10230: ebffffb4     	bl	0x10108 <leaf8>         @ imm = #-0x130
+   10234: e0855000     	add	r5, r5, r0
+   10238: e5940004     	ldr	r0, [r4, #0x4]
+   1023c: ebffffb5     	bl	0x10118 <leaf9>         @ imm = #-0x12c
+   10240: e0855000     	add	r5, r5, r0
+   10244: e0855006     	add	r5, r5, r6
+   10248: e5940004     	ldr	r0, [r4, #0x4]
+   1024c: ebffffb5     	bl	0x10128 <leaf10>        @ imm = #-0x12c
+   10250: e1a06000     	mov	r6, r0
+   10254: e5940004     	ldr	r0, [r4, #0x4]
+   10258: ebffffb6     	bl	0x10138 <leaf11>        @ imm = #-0x128
+   1025c: e0866000     	add	r6, r6, r0
+   10260: e5940004     	ldr	r0, [r4, #0x4]
+   10264: ebffffb7     	bl	0x10148 <leaf12>        @ imm = #-0x124
+   10268: e0866000     	add	r6, r6, r0
+   1026c: e5940004     	ldr	r0, [r4, #0x4]
+   10270: ebffffb7     	bl	0x10154 <leaf13>        @ imm = #-0x124
+   10274: e0866000     	add	r6, r6, r0
+   10278: e5940004     	ldr	r0, [r4, #0x4]
+   1027c: ebffffb7     	bl	0x10160 <leaf14>        @ imm = #-0x124
+   10280: e0866000     	add	r6, r6, r0
+   10284: e0866005     	add	r6, r6, r5
+   10288: e5940004     	ldr	r0, [r4, #0x4]
+   1028c: ebffffb6     	bl	0x1016c <leaf15>        @ imm = #-0x128
+   10290: e1a05000     	mov	r5, r0
+   10294: e5940004     	ldr	r0, [r4, #0x4]
+   10298: ebffffb7     	bl	0x1017c <leaf16>        @ imm = #-0x124
+   1029c: e0855000     	add	r5, r5, r0
+   102a0: e5940004     	ldr	r0, [r4, #0x4]
+   102a4: ebffffb8     	bl	0x1018c <leaf17>        @ imm = #-0x120
+   102a8: e0855000     	add	r5, r5, r0
+   102ac: e5940004     	ldr	r0, [r4, #0x4]
+   102b0: ebffffb9     	bl	0x1019c <leaf18>        @ imm = #-0x11c
+   102b4: e0855000     	add	r5, r5, r0
+   102b8: e5940004     	ldr	r0, [r4, #0x4]
+   102bc: ebffffba     	bl	0x101ac <leaf19>        @ imm = #-0x118
+   102c0: e0855000     	add	r5, r5, r0
+   102c4: e0855006     	add	r5, r5, r6
+   102c8: e5943000     	ldr	r3, [r4]
+   102cc: e5940004     	ldr	r0, [r4, #0x4]
+   102d0: e12fff33     	blx	r3
+   102d4: e0803005     	add	r3, r0, r5
+   102d8: e5843004     	str	r3, [r4, #0x4]
+   102dc: eafffffe     	b	0x102dc <_start+0x120>  @ imm = #-0x8
+   102e0: e8 12 01 00  	.word	0x000112e8
+   102e4: 94 00 01 00  	.word	0x00010094

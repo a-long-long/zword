@@ -1216,6 +1216,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     self.write_slice(destination, pointer);
                 }
             }
+            Effect::Aarch64LoadTag { .. } => {
+                return Err(Stop::Unmodeled(
+                    "allocation tag memory is unavailable".to_owned(),
+                ));
+            }
             Effect::Aarch64Trap { trap, immediate } => {
                 return Err(Stop::Trap(format!("{trap:?} #{immediate:#x}")));
             }

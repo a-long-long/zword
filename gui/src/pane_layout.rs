@@ -403,7 +403,18 @@ pub fn side_panel(ui: &mut Ui, rail: Rail, fit: Fit, add_contents: impl FnOnce(&
     let response = panel(salt)
         .resizable(true)
         .size_range(min.min(max)..=max)
-        .show_collapsible(ui, &mut shown, add_contents);
+        .show_collapsible(ui, &mut shown, |ui| {
+            // The contents get the panel's rect and never widen it: a row
+            // wider than the panel is cut at its far edge. Widened, the
+            // inspector (a right panel) would keep its right edge and move
+            // its left one under the code pane, which then drew over the
+            // first letters of its tabs and headings.
+            let rect = ui.max_rect();
+            ui.expand_to_include_rect(rect);
+            let mut contents =
+                ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+            add_contents(&mut contents);
+        });
     if let Some(response) = response {
         let resize = ctx.read_response(id.with("__resize"));
         if resize.is_some_and(|resize| resize.dragged() || resize.drag_stopped()) && shown {

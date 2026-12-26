@@ -3973,14 +3973,20 @@ mod tests {
                 .join("claims");
             for index in 0..self.candidates {
                 let claim = open_lock(&claims.join(format!("{index}.lock"))).unwrap();
-                assert!(claim.try_lock().is_ok(), "claim {index} is still held");
+                claim
+                    .try_lock()
+                    .unwrap_or_else(|error| panic!("claim {index} is still held: {error}"));
+                // A child between fork and exec can also inherit the probe.
+                #[cfg(unix)]
+                claim.unlock().unwrap();
             }
             for chunk in 0..self.candidates.div_ceil(CLAIM_CHUNK) {
                 let claim = open_lock(&claims.join(format!("chunk-{chunk}.lock"))).unwrap();
-                assert!(
-                    claim.try_lock().is_ok(),
-                    "claim chunk {chunk} is still held"
-                );
+                claim
+                    .try_lock()
+                    .unwrap_or_else(|error| panic!("claim chunk {chunk} is still held: {error}"));
+                #[cfg(unix)]
+                claim.unlock().unwrap();
             }
         }
 

@@ -13,8 +13,9 @@ use anyhow::Result;
 use super::{
     insn::{self, Arch, Insn, Op, Pattern},
     pattern::BytePattern,
+    stream_cache,
 };
-use crate::{nav_format::Source, store, sweep};
+use crate::{nav_format::Source, onecall::Session, store, sweep};
 
 /// Bytes read from the file at a time.
 pub const CHUNK: usize = 1024 * 1024;
@@ -23,7 +24,7 @@ pub const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_DECODED: u64 = 64_000_000;
 pub const MAX_GRAPHS: u64 = 262_144;
 /// Bounds of one stored graph read for search.
-const GRAPH_MAX_INSTRUCTIONS: usize = 100_000;
+pub(super) const GRAPH_MAX_INSTRUCTIONS: usize = 100_000;
 const GRAPH_MAX_BLOCKS: usize = 10_000;
 /// Instructions a constant search looks back to assemble a value.
 const LOOKBACK: usize = 3;
@@ -72,6 +73,17 @@ impl Work {
         }
     }
 
+    fn timed_out(&mut self) -> bool {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.stopped = Some("time_budget");
+            return true;
+        }
+        false
+    }
+
     /// True when a bound is reached. Checks the clock every 256 calls.
     pub fn spent(&mut self) -> bool {
         if self.stopped.is_some() {
@@ -85,14 +97,7 @@ impl Work {
             return true;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % 256 == 0
-            && let Some(deadline) = self.deadline
-            && Instant::now() >= deadline
-        {
-            self.stopped = Some("time_budget");
-            return true;
-        }
-        false
+        self.ticks % 256 == 0 && self.timed_out()
     }
 }
 
@@ -545,6 +550,10 @@ pub struct GraphStream<'a> {
     candidates: usize,
     arch: Arch,
     phase: u32,
+    complete: bool,
+    pages: Option<sweep::SweepPages>,
+    cache: bool,
+    cached: Option<stream_cache::Page>,
     candidate: usize,
     page: Vec<sweep::SweepEntry>,
     page_offset: usize,
@@ -559,21 +568,25 @@ pub struct GraphStream<'a> {
 
 impl<'a> GraphStream<'a> {
     pub fn new(
-        root: &'a Path,
-        binary_id: &'a str,
+        session: &Session<'a>,
         sweep_id: &'a str,
         candidates: usize,
+        complete: bool,
         arch: Arch,
-        phase: u32,
+        index: super::index::IndexUse,
         stats: Rc<RefCell<GraphStats>>,
     ) -> Self {
         Self {
-            root,
-            binary_id,
+            root: session.root,
+            binary_id: session.binary_id,
             sweep_id,
             candidates,
             arch,
-            phase,
+            phase: 0, // Code is the first phase of both searches.
+            complete,
+            pages: None,
+            cache: complete && index != super::index::IndexUse::Off,
+            cached: None,
             candidate: 0,
             page: Vec::new(),
             page_offset: usize::MAX,
@@ -587,18 +600,45 @@ impl<'a> GraphStream<'a> {
         }
     }
 
-    fn entry_at(&mut self, candidate: usize) -> Result<&sweep::SweepEntry> {
+    fn entry_at(&mut self, candidate: usize, work: &mut Work) -> Result<&sweep::SweepEntry> {
         let page_size = sweep::MAX_SWEEP_PAGE_ENTRIES;
         let offset = candidate / page_size * page_size;
         if offset != self.page_offset {
-            self.page = sweep::read_sweep_page(
-                self.root,
-                self.binary_id,
-                self.sweep_id,
-                offset,
-                page_size,
-            )?
+            // Once all results are published the listing can serve every
+            // page of this call. Keep the live per-page view while a sweep
+            // can still publish new results.
+            if self.complete && self.pages.is_none() {
+                self.pages = Some(sweep::SweepPages::open(
+                    self.root,
+                    self.binary_id,
+                    self.sweep_id,
+                )?);
+            }
+            self.page = match &self.pages {
+                Some(pages) => pages.page(offset, page_size)?,
+                None => sweep::read_sweep_page(
+                    self.root,
+                    self.binary_id,
+                    self.sweep_id,
+                    offset,
+                    page_size,
+                )?,
+            }
             .entries;
+            if self.cache {
+                // Flush the previous page before checking the time left
+                // for another. Never retain two pages while publishing.
+                self.cached = None;
+                if !work.timed_out() {
+                    self.cached = stream_cache::Page::open(
+                        self.root,
+                        self.binary_id,
+                        self.sweep_id,
+                        offset,
+                        work.deadline,
+                    );
+                }
+            }
             self.page_offset = offset;
         }
         self.page
@@ -611,7 +651,10 @@ impl<'a> GraphStream<'a> {
         self.loaded = Some(candidate);
         self.insns.clear();
         self.entry = None;
-        let entry = self.entry_at(candidate)?;
+        let entry = self.entry_at(candidate, work)?;
+        if work.timed_out() {
+            return Ok(false);
+        }
         let address = entry.candidate.address;
         let name = entry.candidate.name.clone();
         let result = entry
@@ -631,19 +674,44 @@ impl<'a> GraphStream<'a> {
         };
         work.graphs_read += 1;
         self.stats.borrow_mut().graphs += 1;
-        let graph = match store::load_function_graph(
-            self.root,
-            self.binary_id,
+        if self
+            .read_instructions(candidate, address, &graph_id)
+            .is_err()
+        {
+            self.stats.borrow_mut().unreadable += 1;
+            return Ok(false);
+        }
+        self.entry = Some(Rc::new(GraphEntry {
             address,
-            Some(&graph_id),
-            GRAPH_MAX_INSTRUCTIONS,
-            GRAPH_MAX_BLOCKS,
-        ) {
-            Ok((graph, _)) => graph,
-            Err(_) => {
-                self.stats.borrow_mut().unreadable += 1;
-                return Ok(false);
+            name,
+            graph_artifact_id: graph_id,
+        }));
+        Ok(true)
+    }
+
+    fn read_instructions(&mut self, candidate: usize, address: u64, graph_id: &str) -> Result<()> {
+        let mut source = None;
+        let graph = if let Some(page) = &self.cached
+            && let Some(compact) =
+                store::CompactSearchGraph::open(self.root, self.binary_id, address, graph_id)?
+        {
+            let digest = compact.digest();
+            if let Some(insns) = page.get(candidate, &digest) {
+                self.insns = insns;
+                return Ok(());
             }
+            source = Some(digest);
+            compact.load(GRAPH_MAX_INSTRUCTIONS, GRAPH_MAX_BLOCKS)?
+        } else {
+            store::load_function_graph(
+                self.root,
+                self.binary_id,
+                address,
+                Some(graph_id),
+                GRAPH_MAX_INSTRUCTIONS,
+                GRAPH_MAX_BLOCKS,
+            )?
+            .0
         };
         let mut insns: Vec<(u64, Vec<u8>)> = graph
             .blocks
@@ -653,13 +721,11 @@ impl<'a> GraphStream<'a> {
             .collect();
         insns.sort_unstable_by_key(|(address, _)| *address);
         insns.dedup_by_key(|(address, _)| *address);
+        if let (Some(page), Some(digest)) = (&mut self.cached, source) {
+            page.put(candidate, &digest, &insns);
+        }
         self.insns = insns;
-        self.entry = Some(Rc::new(GraphEntry {
-            address,
-            name,
-            graph_artifact_id: graph_id,
-        }));
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -696,10 +762,16 @@ impl InsnStream for GraphStream<'_> {
                 return Ok(None);
             }
             if self.loaded != Some(self.candidate) {
-                if work.spent() {
+                // A graph read can cost far more than an instruction.
+                // Stop at the current cursor, including an expired first
+                // call or a seek during the count after a full page.
+                if work.spent() || work.timed_out() {
                     return Ok(None);
                 }
                 self.load(self.candidate, work)?;
+                if work.stopped.is_some() {
+                    return Ok(None);
+                }
                 self.previous_end = None;
             }
             let Some((address, bytes)) = self.insns.get(self.ordinal) else {

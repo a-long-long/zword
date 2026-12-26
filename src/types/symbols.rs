@@ -378,6 +378,12 @@ fn candidate_identity(file: &mut File) -> std::result::Result<([u8; 16], u32), (
 /// Search for the PDB `record` names. Reads at most [`MAX_CANDIDATES`]
 /// files within [`SEARCH_BUDGET`].
 pub fn locate(record: &CodeView, search: &Search<'_>) -> Located {
+    locate_outside(record, search, None)
+}
+
+/// [`locate`] that never reads a candidate inside the store at `store`:
+/// a link beside the input that leads into the store is not followed.
+fn locate_outside(record: &CodeView, search: &Search<'_>, store: Option<&Path>) -> Located {
     let started = Instant::now();
     let mut located = Located {
         state: State::NotFound,
@@ -474,7 +480,13 @@ pub fn locate(record: &CodeView, search: &Search<'_>) -> Located {
             "path": display(&candidate.path).display().to_string(),
             "via": candidate.via,
         });
-        let (resolved, mut file) = match candidate.anchor.resolve_file(&candidate.path) {
+        let opened = match store {
+            Some(store) => candidate
+                .anchor
+                .resolve_file_outside_store(&candidate.path, store),
+            None => candidate.anchor.resolve_file(&candidate.path),
+        };
+        let (resolved, mut file) = match opened {
             Ok(opened) => opened,
             Err(_) => {
                 row["result"] = json!("absent");
@@ -660,7 +672,9 @@ fn try_auto_load(
         None => {}
     }
     drop(set);
-    let mut located = locate(&record, search);
+    // The PDB is pinned into this store: one of its own files is never
+    // the PDB.
+    let mut located = locate_outside(&record, search, Some(store_root));
     let Some(found) = located.found.take() else {
         let mut value = block(&record, located.state.as_str());
         add_located(&mut value, &located);
@@ -1051,6 +1065,36 @@ mod tests {
         assert_eq!(located.state, State::Matched, "{:?}", located.searched);
         assert_eq!(located.searched.last().unwrap()["via"], "original_path");
         assert_eq!(located.searched.last().unwrap()["result"], "matched");
+    }
+
+    /// A PDB name beside the input that links into the store is not read:
+    /// the store's own files are never the PDB. The real file is.
+    #[cfg(unix)]
+    #[test]
+    fn auto_load_never_reads_a_pdb_through_a_link_into_the_store() {
+        let scratch = Scratch::new("symbols-store-link");
+        let store_root = scratch.0.join("store");
+        let input = scratch.0.join("in");
+        let anchor = anchored(&input);
+        fs::copy(fixture("t64.exe"), input.join("t64.exe")).unwrap();
+        let snapshot = store::snapshot_input(&input.join("t64.exe"), &store_root, 1 << 24).unwrap();
+        fs::copy(fixture("t64.pdb"), store_root.join("planted.pdb")).unwrap();
+        std::os::unix::fs::symlink(store_root.join("planted.pdb"), input.join("t64.pdb")).unwrap();
+        let open = || {
+            let image = lookup::open_image_in_store(&store_root, &snapshot.binary_id)?;
+            Ok((snapshot.path.clone(), image))
+        };
+        let session = Session::new(&store_root, &snapshot.binary_id, &open);
+        let search = Search {
+            input_dir: Some((anchor.path().to_owned(), &anchor)),
+            ..Default::default()
+        };
+        let refused = auto_load(&session, &search, &store_root).unwrap();
+        assert_eq!(refused["state"], "not_found", "{refused}");
+        fs::remove_file(input.join("t64.pdb")).unwrap();
+        fs::copy(fixture("t64.pdb"), input.join("t64.pdb")).unwrap();
+        let loaded = auto_load(&session, &search, &store_root).unwrap();
+        assert_eq!(loaded["state"], "loaded", "{loaded}");
     }
 
     #[test]

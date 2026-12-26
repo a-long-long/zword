@@ -1650,6 +1650,130 @@ fn a_callee_whose_text_is_void_leaves_no_result() {
     assert_eq!(returns.via, ["sub_7000"]);
 }
 
+// The wrapper-pointer layer (`PassSet::WRAPPER_STRUCT_POINTERS`), over
+// callee types.
+
+/// The signature of a callee that passes its RDI and RSI unchanged to
+/// `clock_gettime`, read as the callee-types layer of `caller` reads it:
+/// under `caller` without that layer.
+fn clock_wrapper(
+    source: &Library,
+    caller: &'static profile::SemanticProfile,
+) -> Option<BodySignature> {
+    let mut program = Program::new();
+    program.direct_call(0x9000, CallConvention::SysvAmd64).ret();
+    let output = decompile(&program.ir(), source, profile::without_callee_types(caller));
+    crate::decompile::callee_reads::signature_of_output(
+        &output,
+        0x7000,
+        source.format,
+        source.architecture,
+    )
+}
+
+#[test]
+fn a_wrapper_passes_a_structure_pointer_to_its_callers_only_under_the_layer() {
+    let mut source = Library::new("elf", "x86_64");
+    source.symbols = vec![(0x9000, "clock_gettime", true)];
+    let prior = profile::before_wrapper_struct_pointers();
+    let current = profile::before_caller_structs();
+    assert!(!prior.has_wrapper_struct_pointers());
+    assert!(current.has_wrapper_struct_pointers());
+    assert_eq!(current.id ^ prior.id, 1 << 107);
+
+    let old = clock_wrapper(&source, prior).expect("the old wrapper signature");
+    let new = clock_wrapper(&source, current).expect("the new wrapper signature");
+    assert_eq!(old.params[1], None, "{old:?}");
+    assert_eq!(
+        new.params[1].as_ref().map(SharedType::spelling),
+        Some("struct timespec *"),
+        "{new:?}"
+    );
+    // Only the structure pointer changes; the rest of the signature is the
+    // one the profile before reads.
+    let mut same = new.clone();
+    same.params[1] = None;
+    assert_eq!(same, old);
+    // The callee log keeps the layout by its tag and size.
+    let json = serde_json::to_string(&new).unwrap();
+    assert!(json.contains(r#"{"tag":"timespec","size":16}"#), "{json}");
+    assert_eq!(serde_json::from_str::<BodySignature>(&json).unwrap(), new);
+    let unknown = json.replace(r#""size":16"#, r#""size":17"#);
+    assert!(serde_json::from_str::<BodySignature>(&unknown).is_err());
+
+    // `sub_7000(1, rdi)`: the caller moves its RDI to RSI and sets EDI,
+    // as the linked wrapper fixture's callers do.
+    let mut program = Program::new();
+    program
+        .copy("rsi", "rdi")
+        .set("rdi", 1)
+        .direct_call(0x7000, CallConvention::SysvAmd64)
+        .ret();
+    let ir = program.ir();
+    let mut old_source = Library::new("elf", "x86_64");
+    old_source.symbols = source.symbols.clone();
+    old_source.bodies = vec![(0x7000, old)];
+    source.bodies = vec![(0x7000, new)];
+    let before = decompile(&ir, &old_source, prior);
+    let after = decompile(&ir, &source, current);
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    check_citations("wrapper structure pointer", &after);
+    let old_text = before.decompilation.text();
+    let text = after.decompilation.text();
+    assert!(!old_text.contains("struct timespec"), "{old_text}");
+    assert!(text.contains("struct timespec *rdi"), "{text}");
+    let rdi = typed_name(report(&after), "rdi").expect("rdi typed");
+    assert_eq!(rdi.source, "callee_body");
+    assert_eq!(rdi.via, ["sub_7000"]);
+    // The prior profile reads the same text from the new signature too:
+    // the layer decides what a callee's signature says, not what its
+    // callers take from one.
+    assert_eq!(
+        decompile(&ir, &old_source, current).decompilation.text(),
+        decompile(&ir, &old_source, prior).decompilation.text()
+    );
+}
+
+#[test]
+fn a_frame_object_passed_to_a_wrapper_takes_the_structure_its_callee_reads() {
+    let mut source = Library::new("elf", "x86_64");
+    source.symbols = vec![(0x9000, "clock_gettime", true)];
+    let prior = profile::before_wrapper_struct_pointers();
+    let current = profile::current();
+    // The wrapper reads its timespec pointer in RSI.
+    let old = clock_wrapper(&source, prior).unwrap();
+    let new = clock_wrapper(&source, current).unwrap();
+    // `sub_7000(1, &object); return object.tv_sec;`
+    let mut program = Program::new();
+    program
+        .adjust("rsp", -0x28)
+        .address("rsi", "rsp", 0x10)
+        .set("rdi", 1)
+        .direct_call(0x7000, CallConvention::SysvAmd64)
+        .load32("rax", "rsp", 0x10)
+        .adjust("rsp", 0x28)
+        .ret();
+    let ir = program.ir();
+    let mut old_source = Library::new("elf", "x86_64");
+    old_source.symbols = source.symbols.clone();
+    old_source.bodies = vec![(0x7000, old)];
+    source.bodies = vec![(0x7000, new)];
+    let before = decompile(&ir, &old_source, prior);
+    let after = decompile(&ir, &source, current);
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    check_citations("wrapper frame object", &after);
+    let old_text = before.decompilation.text();
+    let text = after.decompilation.text();
+    assert!(!old_text.contains("struct timespec"), "{old_text}");
+    assert!(text.contains("struct timespec "), "{text}");
+    assert!(text.contains(".tv_sec"), "{text}");
+    // A signature without the structure leaves the object as it was.
+    assert_eq!(
+        decompile(&ir, &old_source, current).decompilation.text(),
+        old_text
+    );
+}
+
 // The array-types layer (`PassSet::ARRAY_TYPES`), over callee types.
 
 #[test]

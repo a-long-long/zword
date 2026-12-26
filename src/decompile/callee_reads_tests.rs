@@ -119,6 +119,214 @@ fn zeroing_a_register_with_itself_is_not_a_read() {
 }
 
 #[test]
+fn pe_zeroed_arguments_prove_all_entry_uses_and_keep_the_shared_lower_bound() {
+    use crate::strings::fixtures;
+    let check = |code: &[u8], before, after| {
+        let scratch = fixtures::Scratch::new("pe-zeroed");
+        let path = fixtures::write(&scratch.0, &fixtures::pe64_sections(code, &[0; 16]));
+        let image = Image::open(&path).unwrap();
+        let entry = image.info.entry.unwrap();
+        let convention = CallConvention::MicrosoftX64;
+        let old = analyze(&image, entry, convention).unwrap();
+        assert_eq!(old.direct, before, "{code:x?}");
+        for enabled in [true, false] {
+            let (plain, closed) = analyze_pair(&image, entry, convention, enabled);
+            assert_eq!(plain.as_ref(), Some(&old), "{code:x?}");
+            let Some(CachedBody::Body(reads)) = closed else {
+                panic!("{code:x?}")
+            };
+            assert_eq!(
+                reads.direct,
+                if enabled { after } else { before },
+                "{code:x?}"
+            );
+            assert_eq!(reads.forwarded, old.forwarded);
+        }
+    };
+    // xor r8d,r8d; mov rax,[rcx]; ret and sub r9d,r9d; ret.
+    check(&[0x45, 0x33, 0xc0, 0x48, 0x8b, 1, 0xc3], 5, 1);
+    check(&[0x45, 0x2b, 0xc9, 0xc3], 8, 0);
+    // The old mask misses a return alias. Dropping R9 would hide R8 too.
+    check(&[0x4c, 0x89, 0xc0, 0x45, 0x33, 0xc9, 0xc3], 8, 8);
+    // A branch consumes ZF, which is independent of incoming EDX.
+    check(&[0x33, 0xd2, 0x74, 1, 0xc3, 0xc3], 2, 0);
+    // Different operands, a partial write and genuine low reads.
+    check(&[0x45, 0x33, 0xc1, 0xc3], 12, 12);
+    check(&[0x66, 0x45, 0x33, 0xc0, 0xc3], 4, 4);
+    check(&[0x41, 0x8b, 0xc0, 0x45, 0x33, 0xc0, 0xc3], 4, 4);
+    check(&[0x41, 0x0f, 0xb6, 0xc0, 0x45, 0x33, 0xc0, 0xc3], 4, 4);
+    // A home-space spill or a load using R8 as its base precedes the clear.
+    check(
+        &[0x44, 0x89, 0x44, 0x24, 0x18, 0x45, 0x33, 0xc0, 0xc3],
+        4,
+        4,
+    );
+    check(&[0x41, 0x8a, 0, 0x45, 0x33, 0xc0, 0xc3], 4, 4);
+    // mov r8b,[rcx] keeps the upper portion of the incoming register.
+    check(&[0x44, 0x8a, 1, 0x41, 0x8b, 0xc0, 0xc3], 5, 5);
+    // A conditional clear leaves the original value on one side of a join.
+    check(
+        &[
+            0x85, 0xc9, 0x74, 3, 0x45, 0x33, 0xc0, 0x41, 0x8b, 0xc0, 0xc3,
+        ],
+        5,
+        5,
+    );
+
+    // The pinned lift leaves 0f 01 fa opaque. Its summary stays open.
+    let bytes = fixtures::pe64_sections(&[0x45, 0x33, 0xc0, 0x0f, 1, 0xfa, 0xc3], &[0; 16]);
+    let scratch = fixtures::Scratch::new("pe-zeroed-opaque");
+    let image = Image::open(&fixtures::write(&scratch.0, &bytes)).unwrap();
+    let entry = image.info.entry.unwrap();
+    let abi = CallConvention::MicrosoftX64;
+    assert_eq!(analyze_pair(&image, entry, abi, false).1, None);
+    assert_eq!(analyze_pair(&image, entry, abi, true).1, None);
+}
+
+#[test]
+fn pe_zeroed_arguments_keep_lower_inputs_across_calls_and_joins() {
+    use crate::decompile::{callees, calls::CalleeSource, pipeline, profile};
+    use crate::strings::fixtures;
+
+    let root = fixtures::Scratch::new("pe-handoff");
+    let check = |wrapper: &[u8], leaf: &[u8], expected| {
+        let mut text = [0xcc; 0x90];
+        // The entry passes its incoming registers to an unnamed wrapper.
+        text[..14].copy_from_slice(&[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        text[0x20..0x20 + wrapper.len()].copy_from_slice(wrapper);
+        text[0x80..0x80 + leaf.len()].copy_from_slice(leaf);
+        let path = fixtures::write(&root.0, &fixtures::pe64_sections(&text, &[0; 16]));
+        let snapshot = crate::store::snapshot_input(&path, &root.0, 4096).unwrap();
+        let image = Image::open(&snapshot.path).unwrap();
+        let names = callees::for_binary(&root.0, &snapshot.binary_id, Some(&image));
+        let graph =
+            crate::analysis::analyze_function(&image, image.info.entry.unwrap(), LIMITS).unwrap();
+        let run = |profile| {
+            pipeline::run_with(
+                &graph,
+                &pipeline::Context::for_profile(profile),
+                names.as_ref(),
+            )
+            .decompilation
+            .text()
+        };
+        let old = run(profile::before_pe_zeroed_arguments());
+        let now = run(profile::current());
+        let call = |text: &str| {
+            text.lines()
+                .find(|line| line.contains("sub_140001020("))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(call(&old).contains("r9)"), "{old}");
+        if expected == 9 {
+            assert_eq!(call(&now), call(&old));
+        } else {
+            assert!(call(&now).contains("sub_140001020(rcx)"), "{now}");
+        }
+        let abi = CallConvention::MicrosoftX64;
+        let answer = || names.closed_argument_reads(0x1_4000_1020, abi);
+        assert_eq!(answer(), Some(9));
+        let _new = pe_zeroed_arguments(true);
+        assert_eq!(answer(), Some(expected));
+        assert_eq!(names.argument_reads(0x1_4000_1020, abi), Some(9));
+        {
+            let _old = pe_zeroed_arguments(false);
+            assert_eq!(answer(), Some(9));
+        }
+        assert_eq!(answer(), Some(expected));
+    };
+    let clear = [0x45, 0x33, 0xc9, 0xc3]; // xor r9d,r9d; ret
+    // A single transparent wrapper reads RCX and can drop R9.
+    let mut straight = vec![
+        0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc1, 8, 0xe8, 0x53, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28,
+        0xc3,
+    ];
+    check(&straight, &clear, 1);
+    // A helper may preserve a volatile register which the wrapper
+    // returns by copying it into RAX after the call.
+    straight.splice(13..13, [0x4c, 0x89, 0xc0]);
+    check(&straight, &clear, 9);
+    // test rcx,rcx; jz return_r8; call leaf; ret; return_r8: mov rax,r8; ret.
+    let alternative = [
+        0x48, 0x85, 0xc9, 0x74, 14, 0x48, 0x83, 0xec, 0x28, 0xe8, 0x52, 0, 0, 0, 0x48, 0x83, 0xc4,
+        0x28, 0xc3, 0x4c, 0x89, 0xc0, 0xc3,
+    ];
+    check(&alternative, &clear, 9);
+    // A join that conditionally clears R9 can still hand it on. Preserve
+    // the call even if another summary would miss the helper's uses.
+    let joined = [
+        0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 3, 0x45, 0x33, 0xc9, 0x8b, 0xd1, 0x44,
+        0x8b, 0xc1, 0xe8, 0x4a, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ];
+    check(&joined, &[0x4c, 0x89, 0xc8, 0xc3], 9);
+    check(&joined, &[0xff, 0xe0], 9);
+    check(&joined, &[0x0f, 1, 0xfa, 0xc3], 9);
+    check(
+        &joined,
+        &[0xe8, 4, 0, 0, 0, 0x4c, 0x89, 0xc8, 0xc3, 0xc3],
+        9,
+    );
+}
+
+#[test]
+fn pe_zeroed_arguments_preserve_floating_and_stack_positions_at_the_call() {
+    use crate::decompile::{callees, calls::CalleeSource, pipeline, profile};
+    use crate::strings::fixtures;
+
+    let root = fixtures::Scratch::new("pe-other");
+    for leaf in [
+        // movd eax,xmm1; xor r9d,r9d; ret
+        &[0x66, 0x0f, 0x7e, 0xc8, 0x45, 0x33, 0xc9, 0xc3][..],
+        // The fifth argument, a load crossing into it, and one beyond
+        // the stack summary's slot mask.
+        &[0x48, 0x8b, 0x44, 0x24, 0x28, 0x45, 0x33, 0xc9, 0xc3],
+        &[0x48, 0x8b, 0x44, 0x24, 0x24, 0x45, 0x33, 0xc9, 0xc3],
+        &[
+            0x48, 0x8b, 0x84, 0x24, 0x30, 0x01, 0, 0, 0x45, 0x33, 0xc9, 0xc3,
+        ],
+    ] {
+        let mut text = [0xcc; 0x50];
+        text[..14].copy_from_slice(&[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        text[0x20..0x20 + leaf.len()].copy_from_slice(leaf);
+        let path = fixtures::write(&root.0, &fixtures::pe64_sections(&text, &[0; 16]));
+        let snapshot = crate::store::snapshot_input(&path, &root.0, 4096).unwrap();
+        let image = Image::open(&snapshot.path).unwrap();
+        let names = callees::for_binary(&root.0, &snapshot.binary_id, Some(&image));
+        let graph =
+            crate::analysis::analyze_function(&image, image.info.entry.unwrap(), LIMITS).unwrap();
+        let call = |profile| {
+            let text = pipeline::run_with(
+                &graph,
+                &pipeline::Context::for_profile(profile),
+                names.as_ref(),
+            )
+            .decompilation
+            .text();
+            let line = text
+                .lines()
+                .find(|line| line.contains("sub_140001020("))
+                .unwrap();
+            assert!(line.contains("r9)"), "{leaf:x?} {text}");
+            line.to_owned()
+        };
+        assert_eq!(
+            call(profile::current()),
+            call(profile::before_pe_zeroed_arguments())
+        );
+        let _new = pe_zeroed_arguments(true);
+        assert_eq!(
+            names.closed_argument_reads(0x1_4000_1020, CallConvention::MicrosoftX64),
+            Some(8)
+        );
+    }
+}
+
+#[test]
 fn a_variadic_prologue_saving_every_register_is_not_a_read_of_each() {
     // The System V variadic prologue: the register save area receives
     // RSI, RDX, RCX, R8 and R9, and AL (the vector register count) is

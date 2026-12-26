@@ -17,8 +17,8 @@ pub use crate::dalvik_pseudocode::DalvikPseudocodeLine;
 use crate::{
     dalvik_pseudocode,
     dex::{
-        DalvikReferences, DexCodeItem, DexDefinedMethod, DexIssue, DexMethodLocator, DexStatus,
-        method_inventory, visit_located_method, visit_method,
+        ArrayWidthCheck, DalvikReferences, DexCodeItem, DexDefinedMethod, DexIssue,
+        DexMethodLocator, DexStatus, method_inventory, visit_located_method, visit_method,
     },
     dex_store::{checked_file, digest},
     semantic_pack,
@@ -48,10 +48,11 @@ pub(crate) enum Profile {
     V2,
     V3,
     V4,
+    V5,
 }
 
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V4;
+    pub(crate) const CURRENT: Self = Self::V5;
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -59,6 +60,7 @@ impl Profile {
             Self::V2 => "dalvik_pseudocode-v2",
             Self::V3 => "dalvik_pseudocode-v3",
             Self::V4 => "dalvik_pseudocode-v4",
+            Self::V5 => "dalvik_pseudocode-v5",
         }
     }
 
@@ -68,6 +70,7 @@ impl Profile {
             "dalvik_pseudocode-v2" => Ok(Self::V2),
             "dalvik_pseudocode-v3" => Ok(Self::V3),
             "dalvik_pseudocode-v4" => Ok(Self::V4),
+            "dalvik_pseudocode-v5" => Ok(Self::V5),
             _ => anyhow::bail!("unsupported DEX sweep profile"),
         }
     }
@@ -78,6 +81,7 @@ impl Profile {
             Self::V2 => 2,
             Self::V3 => 3,
             Self::V4 => 4,
+            Self::V5 => 5,
         }
     }
 
@@ -89,13 +93,23 @@ impl Profile {
             Self::V4 => {
                 "Inferred instruction-level Dalvik pseudocode v4 with bounded array payloads"
             }
+            Self::V5 => {
+                "Inferred instruction-level Dalvik pseudocode v5 with array widths checked at use"
+            }
+        }
+    }
+
+    fn width_check(self) -> ArrayWidthCheck {
+        match self {
+            Self::V1 | Self::V2 | Self::V3 | Self::V4 => ArrayWidthCheck::Payload,
+            Self::V5 => ArrayWidthCheck::Reference,
         }
     }
 
     fn max_row_bytes(self) -> usize {
         match self {
             Self::V1 | Self::V2 => MAX_ROW_BYTES,
-            Self::V3 | Self::V4 => 16 * 1024,
+            Self::V3 | Self::V4 | Self::V5 => 16 * 1024,
         }
     }
 }
@@ -844,11 +858,14 @@ fn render(
         Ok::<_, anyhow::Error>(())
     };
     let (result, decoded) = match locator {
-        Some(locator) => visit_located_method(bytes, locator, MAX_LINES, visit)?,
+        Some(locator) => {
+            visit_located_method(bytes, locator, profile.width_check(), MAX_LINES, visit)?
+        }
         None => visit_method(
             bytes,
             metadata.class_index,
             metadata.method_index,
+            profile.width_check(),
             MAX_LINES,
             visit,
         )?,
@@ -886,7 +903,7 @@ fn render(
     let complete = result.issue.is_none() && decoded == item.instruction_code_units;
     let references = match profile {
         Profile::V1 => None,
-        Profile::V2 | Profile::V3 | Profile::V4 => {
+        Profile::V2 | Profile::V3 | Profile::V4 | Profile::V5 => {
             Some(DalvikReferences::parse(bytes).map_err(anyhow::Error::msg)?)
         }
     };
@@ -897,8 +914,8 @@ fn render(
         &rows,
         complete,
         references.as_ref(),
-        matches!(profile, Profile::V3 | Profile::V4).then_some(bytes),
-        profile == Profile::V4,
+        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5).then_some(bytes),
+        matches!(profile, Profile::V4 | Profile::V5),
     );
     metadata.status = if result.status == DexStatus::Failed {
         "failed".into()
@@ -1102,7 +1119,7 @@ pub fn page(
             profile,
         )
     };
-    let mut profiles = [Profile::V4, Profile::V3, Profile::V2].into_iter();
+    let mut profiles = [Profile::V5, Profile::V4, Profile::V3, Profile::V2].into_iter();
     let (mut input, manifest, payload_start, profile) = loop {
         let Some(profile) = profiles.next() else {
             let (input, manifest, payload_start) = open(Profile::V1)?;
@@ -1176,9 +1193,10 @@ pub fn page(
             );
             ensure!(
                 (!line.handler_reachable
-                    || (matches!(profile, Profile::V3 | Profile::V4) && item.tries_size != 0))
+                    || (matches!(profile, Profile::V3 | Profile::V4 | Profile::V5)
+                        && item.tries_size != 0))
                     && line.exception_region.as_ref().is_none_or(|region| {
-                        matches!(profile, Profile::V3 | Profile::V4)
+                        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5)
                             && region.valid_saved_region(
                                 item,
                                 manifest.metadata.input_size,
@@ -1390,7 +1408,101 @@ mod tests {
     }
 
     #[test]
-    fn v4_rebuilds_array_pseudocode_and_old_v3_pin_stays_readable() -> Result<()> {
+    fn targeted_and_sweep_decoders_agree_on_array_errors() -> Result<()> {
+        // The payload begins at 0xfc. The released profiles diagnose bad
+        // widths there, while v5 diagnoses them at the fill-array-data use.
+        for (payload, current_error, old_error) in [
+            (
+                &[0x0300u16, 3, 1, 0, 0x0201, 3][..],
+                "fill-array-data targets an invalid Dalvik array element width at file offset 0xf4",
+                "invalid Dalvik array element width at file offset 0xfc",
+            ),
+            (
+                &[0x0300][..],
+                "truncated Dalvik payload header at file offset 0xfc",
+                "truncated Dalvik payload header at file offset 0xfc",
+            ),
+            (
+                &[0x0300, 8, 1, 0][..],
+                "truncated Dalvik payload body at file offset 0xfc",
+                "truncated Dalvik payload body at file offset 0xfc",
+            ),
+        ] {
+            let mut bytes = fixture(4 + payload.len());
+            bytes[228] = 1;
+            let units = [0x26u16, 4, 0, 0x0e]
+                .into_iter()
+                .chain(payload.iter().copied());
+            for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+                chunk.copy_from_slice(&unit.to_le_bytes());
+            }
+            let inventory = method_inventory(&bytes).unwrap();
+            for profile in [
+                Profile::V1,
+                Profile::V2,
+                Profile::V3,
+                Profile::V4,
+                Profile::V5,
+            ] {
+                let expected = if profile == Profile::V5 {
+                    current_error
+                } else {
+                    old_error
+                };
+                for locator in [None, Some(&inventory[0])] {
+                    let mut metadata = new_metadata(&digest(&bytes), (0, 0), profile);
+                    let lines = render(&bytes, &mut metadata, locator, profile)?;
+                    assert_eq!(metadata.status, "failed");
+                    assert_eq!(metadata.diagnostics[0], expected);
+                    let error_at_use = profile == Profile::V5 && payload.get(1) == Some(&3);
+                    assert_eq!(
+                        metadata.decoded_code_units,
+                        if error_at_use { 0 } else { 4 }
+                    );
+                    assert_eq!(lines.len(), if error_at_use { 0 } else { 2 });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Legal array payloads must retain v4's rendering and budgets. Build
+    // the v4 pin independently so a v5 cache hit cannot mask a regression.
+    fn check_v4_array_pin(
+        root: &Path,
+        source: &Path,
+        current: &DexPseudocodeArtifact,
+    ) -> Result<()> {
+        let id = &current.metadata.binary_id;
+        let v4 = build_sweep_batch_with_snapshot(
+            &DexInputCache::default(),
+            root,
+            id,
+            &[(0, 0)],
+            source,
+            Profile::V4,
+            None,
+        )?
+        .pop()
+        .context("missing v4 sweep artifact")??;
+        assert_eq!(v4.metadata.schema_version, 4);
+        assert_ne!(v4.artifact_id, current.artifact_id);
+        assert_eq!(v4.metadata.status, current.metadata.status);
+        assert_eq!(v4.metadata.diagnostics, current.metadata.diagnostics);
+        let v4 = page(root, id, 0, 0, &v4.artifact_id, 0, 64)?;
+        let v5 = page(root, id, 0, 0, &current.artifact_id, 0, 64)?;
+        assert_eq!(v4.artifact.metadata.schema_version, 4);
+        assert_eq!(v4.next_offset, None);
+        assert_eq!(v5.next_offset, None);
+        assert_eq!(
+            serde_json::to_value(v4.lines)?,
+            serde_json::to_value(v5.lines)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v5_rebuilds_array_pseudocode_and_old_v3_pin_stays_readable() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-pseudocode"))?;
         let root = staging.directory();
         let path = root.join("sample.dex");
@@ -1418,7 +1530,8 @@ mod tests {
         assert_eq!(old.metadata.status, "partial");
 
         let current = build_with_snapshot(root, binary_id, 0, 0, &snapshot.path)?;
-        assert_eq!(current.metadata.schema_version, 4);
+        check_v4_array_pin(root, &snapshot.path, &current)?;
+        assert_eq!(current.metadata.schema_version, 5);
         assert_eq!(current.metadata.status, "complete");
         assert_ne!(old.artifact_id, current.artifact_id);
         fs::remove_file(&snapshot.path)?;
@@ -1427,7 +1540,7 @@ mod tests {
         let current_page = page(root, binary_id, 0, 0, &current.artifact_id, 0, 64)?;
         assert_eq!(old_page.artifact.metadata.schema_version, 3);
         assert_eq!(old_page.lines[0].text, "opaque fill-array-data;");
-        assert_eq!(current_page.artifact.metadata.schema_version, 4);
+        assert_eq!(current_page.artifact.metadata.schema_version, 5);
         assert_eq!(current_page.lines.len(), 3);
         assert_eq!(current_page.next_offset, None);
         assert!(
@@ -1447,7 +1560,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_wide_array_at_inline_budget_stays_within_row_and_page_caps() -> Result<()> {
+    fn v5_wide_array_at_inline_budget_stays_within_row_and_page_caps() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-pseudocode"))?;
         let root = staging.directory();
         let path = root.join("sample.dex");
@@ -1461,7 +1574,8 @@ mod tests {
         fs::write(&path, bytes)?;
         let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
         let artifact = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path)?;
-        assert_eq!(artifact.metadata.schema_version, 4);
+        check_v4_array_pin(root, &snapshot.path, &artifact)?;
+        assert_eq!(artifact.metadata.schema_version, 5);
         assert_eq!(artifact.metadata.status, "complete");
         let page = page(
             root,
@@ -1485,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_array_above_inline_budget_stays_partial_and_paged() -> Result<()> {
+    fn v5_array_above_inline_budget_stays_partial_and_paged() -> Result<()> {
         for (width, count, budget) in [(1_u16, 1537_u16, 1536_usize), (8, 257, 2048)] {
             let staging =
                 Materialization::new(&crate::store::trust::tests::scratch("dex-pseudocode"))?;
@@ -1505,7 +1619,8 @@ mod tests {
             fs::write(&path, bytes)?;
             let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
             let artifact = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path)?;
-            assert_eq!(artifact.metadata.schema_version, 4);
+            check_v4_array_pin(root, &snapshot.path, &artifact)?;
+            assert_eq!(artifact.metadata.schema_version, 5);
             assert_eq!(artifact.metadata.status, "partial");
             assert!(artifact.metadata.diagnostics.iter().any(|note| {
                 note.contains("array payload exceeds the bounded pseudocode representation")

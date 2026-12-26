@@ -639,6 +639,7 @@ impl Worker {
             whole.lines.extend(page.lines);
         }
         whole.next_offset = None;
+        self.read_unknowns(&client, &mut whole, current);
         Ok(Box::new(whole))
     }
 }

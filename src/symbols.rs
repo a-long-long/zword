@@ -14,6 +14,12 @@ use crate::{
     store::{open_snapshot, validate_binary_id},
 };
 
+#[cfg(test)]
+mod itanium_table_tests;
+/// Mangled names and what `c++filt` prints for each, for other modules'
+/// tests.
+#[cfg(test)]
+pub(crate) use itanium_table_tests::PAIRS as ITANIUM_TABLE;
 mod macho_linkage;
 
 pub const MAX_SYMBOL_PAGE: usize = 256;
@@ -397,6 +403,8 @@ pub(crate) fn collect_from_source(
         max_rows.max(1),
         MAX_CALL_TABLE_BYTES,
         max_text_bytes,
+        // The callee table's names are those of the released profiles.
+        None,
     )? {
         SymbolOutcome::Page(page) => Ok(Some(Collected {
             partial: page.status == SymbolStatus::Partial,
@@ -815,6 +823,7 @@ fn page_from_source(
         limit,
         budget,
         usize::MAX,
+        Some(NameWork::for_listing()),
     )
 }
 
@@ -831,6 +840,7 @@ fn page_from_source_bounded(
     limit: usize,
     budget: u64,
     keep_bytes: usize,
+    full: Option<NameWork>,
 ) -> Result<SymbolOutcome> {
     let Some(layout) = nav_format::parse(source)? else {
         return Ok(unsupported(
@@ -858,6 +868,8 @@ fn page_from_source_bounded(
         budget,
         budget_spent: false,
         keep_bytes,
+        full,
+        underscored: false,
     };
     let mut address_kind = "virtual_address";
     let not_read: &'static [&'static str] = match &layout.details {
@@ -888,6 +900,7 @@ fn page_from_source_bounded(
         Details::Mach(mach) => {
             // Every Mach-O layout warning reports a damaged load command.
             reader.partial |= !layout.warnings.is_empty();
+            reader.underscored = true;
             match query.view {
                 SymbolView::Imports => {
                     macho_linkage::read(&mut reader, &layout, mach)?;
@@ -904,6 +917,17 @@ fn page_from_source_bounded(
             }
         }
     };
+    if reader.full.as_ref().is_some_and(NameWork::limited) {
+        // Rows are all counted; what the bound cost is said, not hidden.
+        reader.partial = true;
+        reader.warnings.insert(
+            0,
+            "Itanium C++ names were decoded in full only until this call reached its bound \
+             on decoding work: the other rows show the name-only decoding or the raw name, \
+             and a name_contains match against their full decoding was not looked for."
+                .to_owned(),
+        );
+    }
     let total = reader.matched;
     ensure!(offset <= total, "symbol offset exceeds total {total}");
     let next = offset + reader.rows.len();
@@ -949,6 +973,17 @@ struct Reader<'a> {
     budget_spent: bool,
     /// Name bytes the kept rows may still hold.
     keep_bytes: usize,
+    /// The work a listing may spend decoding Itanium names in full
+    /// ([`demangle_within`]); `None` for the rows the callee table is built
+    /// from, which keep [`demangle_name_only`].
+    ///
+    /// Every row is first given the name-only decoding, as before the full
+    /// decoder. A row is decoded in full only when it lands in the page, or
+    /// when a `name_contains` text is in neither its raw name nor its
+    /// name-only decoding and its full decoding is the last place to look.
+    full: Option<NameWork>,
+    /// Mach-O: a C or C++ symbol carries one extra leading underscore.
+    underscored: bool,
 }
 
 /// The name at `index` of a string table, cut to `MAX_NAME_CHARS`.
@@ -983,21 +1018,53 @@ fn table_name_bytes(bytes: &[u8], index: u64) -> Option<&[u8]> {
 }
 
 impl Reader<'_> {
+    /// The full decoding of a row's Itanium name, within the call's work.
+    fn full_name(&mut self, row: &SymbolRow) -> Option<(String, &'static str)> {
+        let work = self.full.as_mut()?;
+        let mangled = if self.underscored {
+            row.name.strip_prefix('_')?
+        } else {
+            &row.name
+        };
+        if row.demangle_scheme == Some("rust_legacy") {
+            return None;
+        }
+        full_itanium_name(mangled, work)
+    }
+
     /// Count a matching row and keep it when it falls inside the page.
-    fn offer(&mut self, row: SymbolRow) {
-        if let Some(needle) = &self.needle {
+    fn offer(&mut self, mut row: SymbolRow) {
+        // The full decoding, once it was asked for.
+        let mut full = None;
+        if let Some(needle) = self.needle.take() {
+            let ignore_case = self.query.ignore_case;
             let hit = |text: &str| {
-                if self.query.ignore_case {
-                    text.to_lowercase().contains(needle)
+                if ignore_case {
+                    text.to_lowercase().contains(&needle)
                 } else {
-                    text.contains(needle)
+                    text.contains(&needle)
                 }
             };
-            if !hit(&row.name) && !row.demangled.as_deref().is_some_and(hit) {
+            let mut found = hit(&row.name) || row.demangled.as_deref().is_some_and(hit);
+            if !found {
+                let decoded = self.full_name(&row);
+                found = decoded.as_ref().is_some_and(|(text, _)| hit(text));
+                full = Some(decoded);
+            }
+            self.needle = Some(needle);
+            if !found {
                 return;
             }
         }
         if self.matched >= self.offset && self.rows.len() < self.limit {
+            let decoded = match full {
+                Some(decoded) => decoded,
+                None => self.full_name(&row),
+            };
+            if let Some((text, scheme)) = decoded {
+                row.demangled = Some(text);
+                row.demangle_scheme = Some(scheme);
+            }
             let text = row.name.len() + row.demangled.as_ref().map_or(0, String::len);
             if text <= self.keep_bytes {
                 self.keep_bytes -= text;
@@ -1193,7 +1260,7 @@ impl Reader<'_> {
                     if !keep {
                         continue;
                     }
-                    let demangled = demangle(&name);
+                    let demangled = demangle_name_only(&name);
                     self.offer(SymbolRow {
                         table,
                         index: index as u32,
@@ -1499,7 +1566,7 @@ impl Reader<'_> {
             }
             let name = table_name(&names, u64::from(name_at)).unwrap_or_default();
             // Mach-O C symbols carry one extra leading underscore.
-            let demangled = name.strip_prefix('_').and_then(demangle);
+            let demangled = name.strip_prefix('_').and_then(demangle_name_only);
             let ordinal = (desc >> 8) as u8;
             let two_level = undefined && external && mach.flags & MH_TWOLEVEL != 0;
             self.offer(SymbolRow {
@@ -1600,7 +1667,214 @@ fn rust_legacy_component(component: &str) -> Option<String> {
     Some(out)
 }
 
-/// Demangle the name of an Itanium C++ or legacy Rust symbol.
+/// Longest text [`demangle`] gives; a longer decoding is not given.
+pub const MAX_DEMANGLED_BYTES: usize = 1024;
+
+/// Demangle the name of an Itanium C++, legacy Rust or Swift symbol.
+///
+/// Returns the text and the scheme that produced it:
+/// - `rust_legacy`: a `_ZN..17h<16 hex>E` path with the hash removed. The
+///   check comes first, so a Rust path is never read as C++.
+/// - `itanium_name_only`: the qualified name of a function or object, as
+///   `c++filt` spells it without the parameter list: template arguments,
+///   substitutions, operators, ABI tags, lambdas and local names are
+///   decoded (`crate::classes::demangle`). A compiler's clone suffix is
+///   kept as `c++filt` prints it (`foo [clone .cold]`).
+/// - `itanium`: the whole text of a special name (`vtable for Foo`,
+///   `typeinfo name for Foo`, `non-virtual thunk to Foo::bar()`,
+///   `guard variable for f()::x`).
+/// - `swift`: a Swift symbol decoded by [`crate::demangle_swift`].
+///
+/// An `@plt` or symbol-version suffix is not part of the mangled name and
+/// is left out. A name the full decoder refuses (malformed, a construct it
+/// does not decode, or a bound reached) keeps what [`demangle_name_only`]
+/// gives it, which for most such names is nothing: the raw name is shown.
+/// Rust v0 (`_R`) names are not decoded.
+pub fn demangle(name: &str) -> Option<(String, &'static str)> {
+    demangle_within(name, &mut NameWork::one_name())
+}
+
+/// [`demangle`] for one of many names: `work` bounds what the full decoder
+/// spends on all of them. A name it no longer covers keeps what
+/// [`demangle_name_only`] gives, and [`NameWork::limited`] says so.
+pub fn demangle_within(name: &str, work: &mut NameWork) -> Option<(String, &'static str)> {
+    let legacy = demangle_name_only(name);
+    if matches!(legacy, Some((_, "rust_legacy"))) {
+        return legacy;
+    }
+    if !name.starts_with("_Z") {
+        return legacy;
+    }
+    full_itanium_name(name, work)
+        .or(legacy)
+        .filter(|(text, _)| text.len() <= MAX_DEMANGLED_BYTES)
+}
+
+/// Decoding work for the names of one call: a symbol page, a name search,
+/// the class model, or the build of a function index. One unit is one
+/// byte, parser unit or printer step of the full decoder
+/// (`classes::demangle::Work`); a name compilers emit costs a few hundred.
+///
+/// The work is a hard bound: the decoder stops inside the name that
+/// spends the last unit, a name it stops or does not start takes what it
+/// did, and after [`Self::MAX_CUTS`] such names no name is read at all.
+/// What a call can spend is therefore its starting units and its grants,
+/// and the grants end at [`Self::INDEX_GRANTS`]: no table of names,
+/// however long or costly, takes more.
+#[derive(Debug)]
+pub struct NameWork {
+    work: crate::classes::demangle::Work,
+    /// Units every name adds before it is decoded.
+    per_name: u64,
+    /// Units still to be added that way.
+    grants_left: u64,
+}
+
+impl NameWork {
+    /// What one symbol page may spend: its rows, and the rows a
+    /// `name_contains` text has to be looked for in.
+    pub(crate) const LISTING: u64 = 50_000_000;
+    /// What an index build may spend besides [`Self::INDEX_NAME`] a name.
+    pub(crate) const INDEX: u64 = 4_000_000;
+    pub(crate) const INDEX_NAME: u64 = 1_000;
+    /// The most an index build is granted name by name: the allowance of
+    /// its first million names. An image with more C++ names than that
+    /// decodes them from what the earlier ones left (a name compilers emit
+    /// takes a third of its allowance).
+    pub(crate) const INDEX_GRANTS: u64 = 1_000_000 * Self::INDEX_NAME;
+    /// What one name search may spend on the names it has to decode
+    /// (`find_function` by a spelling pseudocode prints).
+    pub(crate) const SEARCH: u64 = 20_000_000;
+    /// What the class model of one image may spend on a name besides
+    /// [`Self::INDEX`]: it prints a symbol's text, its scope and each of
+    /// its parameters, about twice the work of a name's detail.
+    pub(crate) const CLASS_NAME: u64 = 2 * Self::INDEX_NAME;
+    /// The names the work may stop before the rest are not asked for: a
+    /// table of names that each need more than is left is then not parsed
+    /// name by name.
+    pub(crate) const MAX_CUTS: u32 = 64;
+
+    /// For one name: only the bounds every name has.
+    pub fn one_name() -> Self {
+        Self::new(u64::MAX, 0, 0)
+    }
+
+    /// For the rows of one symbol page.
+    pub fn for_listing() -> Self {
+        Self::new(Self::LISTING, 0, 0)
+    }
+
+    /// For the names of one function index: linear in their number up to
+    /// [`Self::INDEX_GRANTS`], and no more than that whatever their number.
+    pub fn for_index() -> Self {
+        Self::new(Self::INDEX, Self::INDEX_NAME, Self::INDEX_GRANTS)
+    }
+
+    /// For the names one search decodes.
+    pub fn for_search() -> Self {
+        Self::new(Self::SEARCH, 0, 0)
+    }
+
+    /// For the symbols the class model of one image reads: linear in
+    /// their number up to the first million, like an index build.
+    pub fn for_classes() -> Self {
+        Self::new(Self::INDEX, Self::CLASS_NAME, 2 * Self::INDEX_GRANTS)
+    }
+
+    /// `units` and no grants.
+    #[cfg(test)]
+    pub(crate) fn of(units: u64) -> Self {
+        Self::new(units, 0, 0)
+    }
+
+    fn new(units: u64, per_name: u64, grants: u64) -> Self {
+        Self {
+            work: crate::classes::demangle::Work::new(units),
+            per_name,
+            grants_left: grants,
+        }
+    }
+
+    /// The decoder's own work, for a caller that asks it directly
+    /// (`classes`): None once the names are no longer asked for, which
+    /// counts the name as one the work did not cover.
+    pub(crate) fn decoder(&mut self) -> Option<&mut crate::classes::demangle::Work> {
+        self.begin_name().then_some(&mut self.work)
+    }
+
+    /// Start a name: its grant, and whether it is still asked for.
+    fn begin_name(&mut self) -> bool {
+        let grant = self.per_name.min(self.grants_left);
+        self.grants_left -= grant;
+        self.work.grant(grant);
+        if self.work.cuts() >= Self::MAX_CUTS {
+            self.work.cut();
+            return false;
+        }
+        true
+    }
+
+    /// Whether a name kept the name-only decoding because the work ran out
+    /// (and not because the decoder refuses it).
+    pub fn limited(&self) -> bool {
+        self.work.cut_short()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> u64 {
+        self.work.left()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The names this thread asked the full decoder for.
+    static FULL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The full decoding of an Itanium name ([`demangle`]'s `itanium` and
+/// `itanium_name_only` texts). None for any other name, for one the decoder
+/// refuses and for one `work` does not cover.
+fn full_itanium_name(name: &str, work: &mut NameWork) -> Option<(String, &'static str)> {
+    use crate::classes::demangle::itanium_shown_name;
+    if !name.starts_with("_Z") {
+        return None;
+    }
+    #[cfg(test)]
+    FULL_DECODES.with(|count| count.set(count.get() + 1));
+    if !work.begin_name() {
+        return None;
+    }
+    let (mangled, _) = split_version(name);
+    let shown = itanium_shown_name(mangled, &mut work.work).ok()?;
+    let mut text = shown.text;
+    // Clone suffixes end the text as `c++filt` prints them:
+    // ` [clone .isra.0] [clone .cold]`. They come from the parsed symbol.
+    for clone in &shown.clones {
+        text.push_str(" [clone ");
+        text.push_str(clone);
+        text.push(']');
+    }
+    let scheme = if shown.special {
+        "itanium"
+    } else {
+        "itanium_name_only"
+    };
+    // The text is kept (a page row, an index detail): without the room the
+    // printer left for a longer one.
+    text.shrink_to_fit();
+    (text.len() <= MAX_DEMANGLED_BYTES).then_some((text, scheme))
+}
+
+/// A symbol and what follows its first `@` (`@plt`, `@@GLIBCXX_3.4`).
+fn split_version(name: &str) -> (&str, &str) {
+    match name.find('@') {
+        Some(at) => name.split_at(at),
+        None => (name, ""),
+    }
+}
+
+/// Demangle the name of a plain Itanium C++ or legacy Rust symbol.
 ///
 /// Returns the text and the scheme that produced it:
 /// - `rust_legacy`: a `_ZN..17h<16 hex>E` path with the hash removed.
@@ -1611,7 +1885,12 @@ fn rust_legacy_component(component: &str) -> Option<String> {
 /// - `swift`: a Swift symbol decoded by [`crate::demangle_swift`].
 ///
 /// Rust v0 (`_R`) names are not decoded.
-pub fn demangle(name: &str) -> Option<(String, &'static str)> {
+///
+/// This is the decoder every released semantic profile printed callee
+/// names with: the callee table (`decompile::callees`) and the rows it is
+/// built from keep it, so their text stays byte for byte. [`demangle`]
+/// decodes every Itanium name.
+pub fn demangle_name_only(name: &str) -> Option<(String, &'static str)> {
     // Swift names (`$s`, `_$s`, `$S`, `_T0`): a partially decoded name
     // keeps its raw form (objc-swift track: see `crate::demangle_swift`).
     if crate::demangle_swift::is_swift_symbol(name) {
@@ -1681,7 +1960,7 @@ pub fn demangle(name: &str) -> Option<(String, &'static str)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::strings::{fixtures, import_fixture};
 
@@ -2367,7 +2646,8 @@ mod tests {
             demangle("_ZN3FooD1Ev"),
             Some(("Foo::~Foo".to_owned(), "itanium_name_only"))
         );
-        // Not decoded: C names, substitutions, templates, operators, Rust v0.
+        // Not decoded by the name-only decoder of the released profiles: C
+        // names, substitutions, templates, operators, Rust v0.
         for name in [
             "main",
             "_ZSt4cout",
@@ -2378,7 +2658,35 @@ mod tests {
             "_ZN3fo",
             "_Z0",
         ] {
+            assert_eq!(demangle_name_only(name), None, "{name}");
+        }
+        // The names above it decodes, it decodes as `demangle` does.
+        for name in [
+            fixtures::RUST_LEGACY_SYMBOL,
+            "_ZN3foo3barE",
+            "_ZN3foo3barEv",
+            "_ZNK3foo3barEv",
+            "_Z3bazi",
+            "_ZN3FooC1Ev",
+            "_ZN3FooD1Ev",
+        ] {
+            assert_eq!(demangle_name_only(name), demangle(name), "{name}");
+        }
+        // Not decoded by either: C names, Rust v0, malformed names.
+        for name in ["main", "_RNvCs1234_7mycrate3foo", "_ZN", "_ZN3fo", "_Z0"] {
             assert_eq!(demangle(name), None, "{name}");
+        }
+        // The full decoder reads substitutions, templates and operators.
+        for (name, text) in [
+            ("_ZSt4cout", "std::cout"),
+            ("_ZN3fooIiE3barEv", "foo<int>::bar"),
+            ("_ZN3fooplERKS_", "foo::operator+"),
+        ] {
+            assert_eq!(
+                demangle(name),
+                Some((text.to_owned(), "itanium_name_only")),
+                "{name}"
+            );
         }
     }
 
@@ -2785,6 +3093,260 @@ mod tests {
         )
     }
 
+    /// An ELF whose `.symtab` defines one function of each name.
+    pub(crate) fn elf_of_names(names: &[String]) -> Vec<u8> {
+        use fixtures::Section;
+        let mut strings = vec![0_u8];
+        let mut symbols = vec![0_u8; 24];
+        for (index, name) in names.iter().enumerate() {
+            // A global function, defined (SHN_ABS).
+            symbols.extend_from_slice(&fixtures::elf64_symbol(
+                strings.len() as u32,
+                0x12,
+                0xfff1,
+                0x1000 + 16 * index as u64,
+                16,
+            ));
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let strings_at = 0x100 + symbols.len();
+        let sections = [
+            Section::default(),
+            Section {
+                kind: 3, // SHT_STRTAB
+                offset: strings_at as u64,
+                size: strings.len() as u64,
+                ..Section::default()
+            },
+            Section {
+                kind: 2, // SHT_SYMTAB
+                offset: 0x100,
+                size: symbols.len() as u64,
+                link: 1,
+                info: 1,
+                entry_size: 24,
+                ..Section::default()
+            },
+        ];
+        fixtures::elf64_custom(
+            2,
+            (strings_at + strings.len()).next_multiple_of(16),
+            &[(0x100, &symbols), (strings_at, &strings)],
+            &sections,
+            0,
+        )
+    }
+
+    /// A page of `bytes`' symbols and the names the full decoder was asked
+    /// for to make it.
+    fn page_of(
+        bytes: &[u8],
+        needle: Option<&str>,
+        ignore_case: bool,
+        offset: usize,
+        limit: usize,
+    ) -> (SymbolPage, usize) {
+        let mut source = Source::from_bytes(bytes.to_vec());
+        let query = SymbolQuery {
+            name_contains: needle.map(str::to_owned),
+            ignore_case,
+            ..SymbolQuery::default()
+        };
+        let id = "0".repeat(64);
+        let before = FULL_DECODES.with(std::cell::Cell::get);
+        let page = page_from_source(
+            &mut source,
+            ViewOrigin::Binary,
+            &id,
+            &query,
+            offset,
+            limit,
+            MAX_CALL_TABLE_BYTES,
+        )
+        .unwrap();
+        let asked = FULL_DECODES.with(std::cell::Cell::get) - before;
+        match page {
+            SymbolOutcome::Page(page) => (*page, asked),
+            SymbolOutcome::Unsupported { message, .. } => panic!("unsupported: {message}"),
+        }
+    }
+
+    #[test]
+    fn a_page_decodes_only_the_rows_it_needs_in_full() {
+        let mut names: Vec<String> = [
+            "main",
+            "_ZN3fooIiE3barEv",
+            "_ZNSt6vectorIiSaIiEE9push_backEOi",
+            "_ZN3foo3bazEv",
+            "_ZTV3Foo",
+            "_ZN3fooIiE3barEv.cold",
+            "_ZN4core3fmt5write17h0123456789abcdefE",
+        ]
+        .map(str::to_owned)
+        .into();
+        names.extend((0..1000).map(|index| format!("_ZN3quxIcE1fILi{index}EEEvv")));
+        let image = elf_of_names(&names);
+        // The rows of the page are decoded in full, and no other.
+        let (page, asked) = page_of(&image, None, false, 0, 7);
+        assert_eq!(page.status, SymbolStatus::Complete);
+        assert_eq!(page.total, 1007);
+        // `main` and the Rust path are not Itanium names.
+        assert_eq!(asked, 5);
+        let shown: Vec<_> = page
+            .symbols
+            .iter()
+            .map(|row| (row.demangled.as_deref(), row.demangle_scheme))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (None, None),
+                (Some("foo<int>::bar"), Some("itanium_name_only")),
+                (
+                    Some("std::vector<int, std::allocator<int> >::push_back"),
+                    Some("itanium_name_only")
+                ),
+                (Some("foo::baz"), Some("itanium_name_only")),
+                (Some("vtable for Foo"), Some("itanium")),
+                (
+                    Some("foo<int>::bar [clone .cold]"),
+                    Some("itanium_name_only")
+                ),
+                (Some("core::fmt::write"), Some("rust_legacy")),
+            ]
+        );
+        let (page, asked) = page_of(&image, None, false, 500, 3);
+        assert_eq!((page.symbols.len(), asked), (3, 3));
+        assert_eq!(
+            page.symbols[0].demangled.as_deref(),
+            Some("qux<char>::f<493>")
+        );
+        // A row whose raw name or name-only decoding holds the text is
+        // matched without the full decoder, which is asked only for the
+        // rows of the page and for the Itanium names the cheaper two did
+        // not match (five here, before the thousand that match).
+        let (page, asked) = page_of(&image, Some("3qux"), false, 0, 2);
+        assert_eq!((page.total, asked), (1000, 5 + 2));
+        assert_eq!(page.status, SymbolStatus::Complete);
+        for needle in ["foo::baz", "fmt::write"] {
+            let (page, asked) = page_of(&image, Some(needle), false, 0, 2);
+            assert_eq!((page.total, asked), (1, 1005), "{needle}");
+            assert_eq!(page.status, SymbolStatus::Complete);
+        }
+        // A text only the full decoding holds is looked for in the names
+        // the cheaper two did not match.
+        for (needle, ignore_case, total) in [
+            ("foo<int>", false, 2),
+            ("vector<int, std::allocator", false, 1),
+            ("vtable for", false, 1),
+            ("VTABLE FOR", true, 1),
+            ("[clone .cold]", false, 1),
+            ("qux<char>::f<99", false, 11),
+            ("no such text", false, 0),
+        ] {
+            let (page, asked) = page_of(&image, Some(needle), ignore_case, 0, 64);
+            assert_eq!(page.total, total, "{needle}");
+            assert_eq!(page.symbols.len(), total, "{needle}");
+            // Every Itanium name, once.
+            assert_eq!(asked, 1005, "{needle}");
+            assert_eq!(page.status, SymbolStatus::Complete);
+            assert!(page.symbols.iter().all(|row| {
+                let text = row.demangled.as_deref().unwrap();
+                if ignore_case {
+                    text.to_lowercase().contains(&needle.to_lowercase())
+                } else {
+                    text.contains(needle)
+                }
+            }));
+        }
+    }
+
+    #[test]
+    fn a_page_says_when_its_decoding_bound_was_reached() {
+        // A pack expansion over arguments that each hold the one before
+        // twice (`C<A, A>`, `C<C<A, A>, C<A, A> >`, ...): the decoder gives
+        // each name up at its own bound, after more work than a thousand
+        // ordinary names.
+        let mut bomb = "_Z1fDp1CI1A".to_owned();
+        for level in 0..40_u32 {
+            let digit = |value| char::from_digit(value, 36).unwrap().to_ascii_uppercase();
+            let earlier = if level < 36 {
+                format!("S{}_", digit(level))
+            } else {
+                format!("S{}{}_", digit(level / 36), digit(level % 36))
+            };
+            bomb.push_str(&format!("S_I{earlier}{earlier}E"));
+        }
+        bomb.push('E');
+        let mut names = vec![bomb; 3000];
+        names.push("_ZN3fooIiE3barEv".to_owned());
+        let image = elf_of_names(&names);
+        // A page of them: each row is tried and keeps what the name-only
+        // reader makes of it; nothing is cut.
+        let name_only = demangle_name_only(&names[0]).map(|(text, _)| text);
+        let (page, asked) = page_of(&image, None, false, 0, 16);
+        assert_eq!((page.total, asked), (3001, 16));
+        assert_eq!(page.status, SymbolStatus::Complete);
+        assert!(page.symbols.iter().all(|row| row.demangled == name_only));
+        // A text that sends every name to the full decoder: the call's
+        // work is spent before the last name, and the page says so.
+        let started = std::time::Instant::now();
+        let (page, asked) = page_of(&image, Some("foo<int>"), false, 0, 16);
+        assert_eq!(asked, 3001);
+        assert_eq!(page.status, SymbolStatus::Partial);
+        assert!(
+            page.warnings[0].contains("bound on decoding work"),
+            "{:?}",
+            page.warnings
+        );
+        // The name after the bound was not decoded, so it is not found.
+        assert_eq!(page.total, 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(120));
+        // Few such names leave the bound unreached.
+        let mut few = names[..50].to_vec();
+        few.push("_ZN3fooIiE3barEv".to_owned());
+        let (page, _) = page_of(&elf_of_names(&few), Some("foo<int>"), false, 0, 16);
+        assert_eq!((page.total, page.status), (1, SymbolStatus::Complete));
+    }
+
+    #[test]
+    fn a_clone_suffix_is_the_parsed_one_not_a_text_found_in_the_name() {
+        // `c++filt` 2.42: `a [clone (long long, void)`.
+        assert_eq!(
+            crate::classes::demangle::itanium_symbol("_Z9a [clone xv").map(|symbol| symbol.text),
+            Some("a [clone (long long, void)".to_owned())
+        );
+        // The source name holds the text ` [clone `: it is no suffix.
+        assert_eq!(
+            demangle("_Z9a [clone xv"),
+            Some(("a [clone ".to_owned(), "itanium_name_only"))
+        );
+        assert_eq!(
+            demangle("_Z9a [clone xv.cold"),
+            Some(("a [clone  [clone .cold]".to_owned(), "itanium_name_only"))
+        );
+        for (name, shown) in [
+            ("_ZN3foo3barEv.cold", "foo::bar [clone .cold]"),
+            (
+                "_ZN3foo3barEv.isra.0.cold",
+                "foo::bar [clone .isra.0] [clone .cold]",
+            ),
+            (
+                "_ZN3foo3barEv.constprop.0.isra.0",
+                "foo::bar [clone .constprop.0] [clone .isra.0]",
+            ),
+            ("_ZTV3Foo.localalias", "vtable for Foo [clone .localalias]"),
+        ] {
+            let scheme = if shown.starts_with("vtable") {
+                "itanium"
+            } else {
+                "itanium_name_only"
+            };
+            assert_eq!(demangle(name), Some((shown.to_owned(), scheme)), "{name}");
+        }
+    }
+
     #[test]
     fn repeated_tables_relocation_sections_and_table_bytes_are_bounded() {
         // Six symbol tables over the same bytes: four are read, and the
@@ -2852,13 +3414,25 @@ mod tests {
     fn itanium_template_and_tagged_names_are_left_raw() {
         // `void foo<int>(int)` and an ABI-tagged name: the source name alone
         // would hide the template arguments or the tag.
+        // The name-only decoder of the released profiles leaves them raw.
         for name in ["_Z3fooIiEvT_", "_Z3fooB5cxx11v"] {
-            assert_eq!(demangle(name), None, "{name}");
+            assert_eq!(demangle_name_only(name), None, "{name}");
         }
+        // The full decoder shows the arguments and the tag.
         assert_eq!(
-            demangle("_Z3foov"),
-            Some(("foo".to_owned(), "itanium_name_only"))
+            demangle("_Z3fooIiEvT_"),
+            Some(("foo<int>".to_owned(), "itanium_name_only"))
         );
+        assert_eq!(
+            demangle("_Z3fooB5cxx11v"),
+            Some(("foo[abi:cxx11]".to_owned(), "itanium_name_only"))
+        );
+        for decode in [demangle, demangle_name_only] {
+            assert_eq!(
+                decode("_Z3foov"),
+                Some(("foo".to_owned(), "itanium_name_only"))
+            );
+        }
     }
 
     #[test]

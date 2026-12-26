@@ -23,7 +23,8 @@
 //! and the address-diversity flag are observations. That a target is a
 //! function, or that a bound import resolves to a particular definition, is
 //! not: callers that use a rebase target as a function start record that as
-//! inference.
+//! inference. Intel fileset pointers encode a level and offset. Resolving
+//! them locally also requires inferring the collection's level.
 //!
 //! Every walk is bounded: the bytes read, the rows kept, the chain length
 //! (chains only move forward and must stay inside their segment's file
@@ -55,6 +56,10 @@ const MAX_METADATA_BYTES: u64 = 64 << 20;
 const MAX_SYMBOL_POOL_BYTES: u64 = 64 << 20;
 /// Bytes of load commands read.
 const MAX_LOAD_COMMAND_BYTES: u64 = 16 << 20;
+/// Match the kernelcache reader's per-header command and fileset image limits.
+const MAX_FILESET_COMMANDS: u32 = 65_536;
+const MAX_FILESET_MEMBERS: usize = 16_384;
+const MAX_FILESET_SECTIONS_PER_SEGMENT: usize = 4096;
 /// Bytes the whole decode may read from the image, metadata and pages.
 const MAX_READ_BYTES: u64 = 256 << 20;
 /// Longest import name kept, in bytes.
@@ -86,6 +91,7 @@ const DYLIB_USE_MARKER: u32 = 0x1a74_1800;
 const LC_DYLD_INFO: u32 = 0x22;
 const LC_DYLD_INFO_ONLY: u32 = 0x22 | LC_REQ_DYLD;
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
+const LC_FILESET_ENTRY: u32 = 0x35 | LC_REQ_DYLD;
 
 /// `CPU_TYPE_ARM64`.
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -327,8 +333,8 @@ pub enum FixupTarget {
     /// The slot receives the address of import `import` plus `addend`
     /// (the pointer's own addend; the import row may add its own).
     Bind { import: u32, addend: i64 },
-    /// A kernel collection pointer into another image of the collection
-    /// (`cacheLevel` != 0), at `offset` from that image's base.
+    /// A kernel collection pointer whose `level` is external or could not
+    /// be established as local, at `offset` from that collection's base.
     OtherImage { level: u8, offset: u64 },
     /// A `DYLD_CHAINED_PTR_32` element above `max_valid_pointer`: the slot
     /// receives the plain integer `value`, not a pointer.
@@ -399,8 +405,8 @@ pub struct FixupTable {
     pub status: FixupStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<FixupSource>,
-    /// Virtual address of the Mach-O header (`__TEXT`): runtime offsets are
-    /// relative to it.
+    /// Virtual address of the Mach-O header (`__TEXT`). This anchors chain
+    /// starts even when an Intel collection's targets use a lower base.
     pub image_base: u64,
     /// Pointer formats the chains use, ascending.
     pub pointer_formats: Vec<u16>,
@@ -473,13 +479,13 @@ impl FixupTable {
         true
     }
 
-    /// Count one chain walk against [`MAX_CHAIN_WALKS`].
-    fn start_walk(&mut self) -> Result<()> {
-        ensure!(
-            self.walks < MAX_CHAIN_WALKS,
-            "more than {MAX_CHAIN_WALKS} chain starts; the rest were not walked"
-        );
-        self.walks += 1;
+    /// Count attempted walks, including starts in a rejected overflow list.
+    fn charge_walks(&mut self, count: usize) -> Result<()> {
+        if count > MAX_CHAIN_WALKS - self.walks {
+            self.walks = MAX_CHAIN_WALKS;
+            bail!("more than {MAX_CHAIN_WALKS} chain starts; the rest were not walked");
+        }
+        self.walks += count;
         Ok(())
     }
 
@@ -619,9 +625,35 @@ struct SectionCommand {
     flags: u32,
 }
 
+struct FilesetMember {
+    address: u64,
+    offset: u64,
+    kernel: bool,
+}
+
+impl FilesetMember {
+    fn read(body: &[u8]) -> Option<Self> {
+        let name = u32_at(body, 24)? as usize;
+        if name < 32 || *body.get(name)? == 0 {
+            return None;
+        }
+        Some(Self {
+            address: u64_at(body, 8)?,
+            offset: u64_at(body, 16)?,
+            kernel: c_name(body, name)? == "com.apple.kernel",
+        })
+    }
+}
+
 /// What the load commands say about fixups.
+#[derive(Default)]
 struct Commands {
     is_64: bool,
+    file_type: u32,
+    command_bytes: u64,
+    fileset_tail_format: Option<u16>,
+    /// None outside Intel filesets or if any member declaration was lost.
+    intel_members: Option<Vec<FilesetMember>>,
     segments: Vec<SegmentCommand>,
     sections: Vec<SectionCommand>,
     libraries: Vec<String>,
@@ -709,7 +741,7 @@ pub(crate) fn decode_with_read_budget(
         spent: Cell::new(0),
         max_read_bytes: max_read_bytes.min(MAX_READ_BYTES),
     };
-    let commands = match read_commands(&source) {
+    let commands = match read_commands(&source, 0, MAX_LOAD_COMMAND_BYTES) {
         Ok(commands) => commands,
         Err(error) => return FixupTable::failed(format!("Mach-O load commands: {error:#}")),
     };
@@ -743,6 +775,10 @@ pub(crate) fn decode_with_read_budget(
             table.status = FixupStatus::Failed;
             table.warn(format!("LC_DYLD_CHAINED_FIXUPS: {error:#}"));
         }
+    } else if commands.fileset_tail_format == Some(format::X86_64_KERNEL_CACHE)
+        && intel_boot_level(&source, &commands).is_none()
+    {
+        table.warn("Intel fileset has no outer fixup table. Member fixups may be present and were not decoded.");
     } else if let Some(section) = commands
         .sections
         .iter()
@@ -1002,8 +1038,8 @@ fn image_base(segments: &[SegmentCommand]) -> u64 {
         .map_or(0, |segment| segment.vmaddr)
 }
 
-fn read_commands(source: &Source<'_>) -> Result<Commands> {
-    let header = source.bytes(0, 28.min(source.len))?;
+fn read_commands(source: &Source<'_>, offset: u64, budget: u64) -> Result<Commands> {
+    let header = source.bytes(offset, 28.min(source.len.saturating_sub(offset)))?;
     let magic = u32_at(&header, 0).context("truncated Mach-O header")?;
     let is_64 = match magic {
         MH_MAGIC_64 => true,
@@ -1011,23 +1047,38 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
         _ => bail!("not a little-endian thin Mach-O image (magic 0x{magic:08x})"),
     };
     let header_size: u64 = if is_64 { 32 } else { 28 };
-    let header = source.bytes(0, header_size)?;
+    let header = source.bytes(offset, header_size)?;
 
+    let file_type = u32_at(&header, 12).context("header")?;
     let ncmds = u32_at(&header, 16).context("header")?;
     let sizeofcmds = u64::from(u32_at(&header, 20).context("header")?);
     ensure!(
         sizeofcmds <= MAX_LOAD_COMMAND_BYTES,
         "load commands exceed {MAX_LOAD_COMMAND_BYTES} bytes"
     );
-    let bytes = source.bytes(header_size, sizeofcmds)?;
+    if offset != 0 {
+        ensure!(
+            is_64
+                && u32_at(&header, 4) == Some(crate::kernelcache::CPU_TYPE_X86_64)
+                && ncmds <= MAX_FILESET_COMMANDS,
+            "invalid member header"
+        );
+        ensure!(sizeofcmds <= budget, "member load command budget exhausted");
+    }
+    let bytes = source.bytes(offset + header_size, sizeofcmds)?;
+    let fileset_tail_format = if is_64 && file_type == crate::kernelcache::MH_FILESET {
+        u32_at(&header, 4).and_then(crate::kernel_fixups::fileset_tail_format)
+    } else {
+        None
+    };
+    let intel = fileset_tail_format == Some(format::X86_64_KERNEL_CACHE);
     let mut commands = Commands {
         is_64,
-        segments: Vec::new(),
-        sections: Vec::new(),
-        libraries: Vec::new(),
-        regular_library_loads: Vec::new(),
-        chained: None,
-        dyld_info: None,
+        file_type,
+        command_bytes: sizeofcmds,
+        fileset_tail_format,
+        intel_members: (intel && ncmds <= MAX_FILESET_COMMANDS).then(Vec::new),
+        ..Commands::default()
     };
     let mut at = 0_usize;
     for index in 0..ncmds {
@@ -1038,7 +1089,26 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
             "load command {index} has an invalid size {size}"
         );
         let body = &bytes[at..at + size];
+        if (offset != 0 || intel)
+            && (size % 4 != 0
+                || cmd == LC_SEGMENT
+                || (cmd == LC_DYLD_CHAINED_FIXUPS && size != 16)
+                || (offset != 0 && cmd == LC_FILESET_ENTRY))
+        {
+            commands.intel_members = None;
+            ensure!(offset == 0, "invalid member load command");
+        }
         match cmd {
+            LC_FILESET_ENTRY if intel => {
+                if let Some(members) = &mut commands.intel_members
+                    && members.len() < MAX_FILESET_MEMBERS
+                    && let Some(member) = FilesetMember::read(body)
+                {
+                    members.push(member);
+                } else {
+                    commands.intel_members = None;
+                }
+            }
             LC_SEGMENT_64 | LC_SEGMENT => {
                 let wide = cmd == LC_SEGMENT_64;
                 let (fields, section_size) = if wide { (72, 80) } else { (56, 68) };
@@ -1059,6 +1129,10 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
                     filesize: word(24 + 3 * step),
                 };
                 let nsects = u32_at(body, fields - 8).unwrap_or(0) as usize;
+                if (offset != 0 || intel) && nsects > MAX_FILESET_SECTIONS_PER_SEGMENT {
+                    commands.intel_members = None;
+                    ensure!(offset == 0, "too many sections in member segment");
+                }
                 ensure!(
                     nsects
                         .checked_mul(section_size)
@@ -1110,6 +1184,10 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
                 );
             }
             LC_DYLD_CHAINED_FIXUPS => {
+                ensure!(
+                    fileset_tail_format.is_none() || size == 16,
+                    "invalid fileset LC_DYLD_CHAINED_FIXUPS length"
+                );
                 ensure!(commands.chained.is_none(), "two LC_DYLD_CHAINED_FIXUPS");
                 commands.chained = Some((
                     u32_at(body, 8).context("LC_DYLD_CHAINED_FIXUPS truncated")?,
@@ -1131,13 +1209,106 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
         }
         at += size;
     }
+    if at != bytes.len() {
+        commands.intel_members = None;
+        ensure!(offset == 0, "trailing member load command bytes");
+        ensure!(
+            fileset_tail_format.is_none(),
+            "trailing fileset load command bytes"
+        );
+    }
     Ok(commands)
+}
+
+/// Only the outer table is walked here. A BootKC must have one kernel
+/// executable, no member chains and no dependency on another collection.
+/// Leave SystemKC and nested tables to the full kernelcache reader.
+fn intel_boot_level(source: &Source<'_>, commands: &Commands) -> Option<u8> {
+    let members = commands.intel_members.as_ref()?;
+    if members.iter().filter(|m| m.kernel).count() != 1 {
+        return None;
+    }
+    // Require disjoint mappings. Index once so every member probe needs
+    // just a binary search, even at both the member and segment limits.
+    let mut mappings: Vec<_> = commands.segments.iter().filter(|s| s.vmsize != 0).collect();
+    mappings.sort_unstable_by_key(|s| s.vmaddr);
+    let mut previous_end = 0;
+    for segment in &mappings {
+        if segment.vmaddr < previous_end {
+            return None;
+        }
+        previous_end = segment.vmaddr.checked_add(segment.vmsize)?;
+    }
+    let mapped = |address: u64, size: u64, offset: u64| {
+        let index = mappings
+            .partition_point(|s| s.vmaddr <= address)
+            .checked_sub(1)?;
+        (file_offset(mappings[index], address, size)? == offset).then_some(())
+    };
+    let mut text = commands.segments.iter().filter(|s| s.name == "__TEXT");
+    let header_bytes = 32 + commands.command_bytes;
+    mapped(text.next()?.vmaddr, header_bytes, 0)?;
+    if text.next().is_some() {
+        return None;
+    }
+    let mut remaining = crate::kernelcache::MAX_TOTAL_IMAGE_COMMAND_BYTES;
+    for member in members {
+        if member.offset < header_bytes {
+            return None;
+        }
+        let image = read_commands(source, member.offset, remaining).ok()?;
+        remaining = remaining.checked_sub(image.command_bytes)?;
+        mapped(member.address, 32 + image.command_bytes, member.offset)?;
+        let expected = if member.kernel {
+            crate::kernelcache::MH_EXECUTE
+        } else {
+            crate::kernelcache::MH_KEXT_BUNDLE
+        };
+        if image.file_type != expected || image.chained.is_some() {
+            return None;
+        }
+    }
+
+    // A primary entry cannot override a declaration of a different level.
+    let mut infos = commands
+        .segments
+        .iter()
+        .filter(|s| s.name == "__PRELINK_INFO");
+    let mut sections = commands
+        .sections
+        .iter()
+        .filter(|s| s.segment == "__PRELINK_INFO" && s.name == "__info");
+    if let Some(info) = infos.next() {
+        let (addr, offset, size) = match sections.next() {
+            Some(s) => (s.addr, u64::from(s.offset), s.size),
+            None => (info.vmaddr, info.fileoff, info.filesize),
+        };
+        if file_offset(info, addr, size)? != offset
+            || size > crate::xnu_plist::MAX_PLIST_BYTES as u64
+        {
+            return None;
+        }
+        mapped(addr, size, offset)?;
+        let root = crate::xnu_plist::parse(&source.bytes(offset, size).ok()?).ok()?;
+        if !matches!(root, crate::xnu_plist::PlistValue::Dict(_))
+            || root.get("_BootKCID").is_some()
+            || root.get("_PageableKCID").is_some()
+        {
+            return None;
+        }
+    }
+    if infos.next().is_some() || sections.next().is_some() {
+        return None;
+    }
+    Some(0)
 }
 
 /// Where a chain element sits: its unslid address and file offset.
 struct ChainContext<'a> {
     commands: &'a Commands,
     image_base: u64,
+    intel: Option<crate::kernel_fixups::IntelCollection>,
+    ambiguous: &'a [Range<u64>],
     imports: u32,
     max_valid_pointer: u32,
 }
@@ -1284,15 +1455,23 @@ fn decode_element(
             let offset = bits(0, 30);
             let level = bits(30, 2) as u8;
             let auth = (bits(63, 1) == 1).then(|| auth(32));
-            let target = if level == 0 {
-                FixupTarget::Rebase {
-                    target: base
-                        .checked_add(offset)
+            let resolved = if pointer_format == format::X86_64_KERNEL_CACHE
+                && context.intel.is_some()
+            {
+                crate::kernel_fixups::decode_in_collection(pointer_format, raw, base, context.intel)
+                    .context("rebase target overflows")?
+                    .target
+            } else if level == 0 {
+                Some(
+                    base.checked_add(offset)
                         .context("rebase target overflows")?,
-                    high8: 0,
-                }
+                )
             } else {
-                FixupTarget::OtherImage { level, offset }
+                None
+            };
+            let target = match resolved {
+                Some(target) => FixupTarget::Rebase { target, high8: 0 },
+                None => FixupTarget::OtherImage { level, offset },
             };
             (target, auth, next)
         }
@@ -1345,16 +1524,13 @@ pub(crate) fn decode_shared_cache_pointer(
 ) -> Result<(FixupTarget, Option<PointerAuth>, u64)> {
     let commands = Commands {
         is_64: true,
-        segments: Vec::new(),
-        sections: Vec::new(),
-        libraries: Vec::new(),
-        regular_library_loads: Vec::new(),
-        chained: None,
-        dyld_info: None,
+        ..Commands::default()
     };
     let context = ChainContext {
         commands: &commands,
         image_base: base,
+        intel: None,
+        ambiguous: &[],
         imports: 0,
         max_valid_pointer: 0,
     };
@@ -1377,9 +1553,9 @@ struct Window {
 }
 
 /// Walk one chain from `start` (unslid address) inside `segment`. Every
-/// element must lie in `bounds` (its page, or its segment for firmware
-/// chains) and in the segment's file bytes. `next` only moves forward, so
-/// the walk ends.
+/// element starts in `bounds` and fits in the segment's file bytes. Only a
+/// terminal fileset slot may span two pages (see `page_tail_bytes`).
+/// `next` only moves forward, so the walk ends.
 #[allow(clippy::too_many_arguments)]
 fn walk_chain(
     source: &Source<'_>,
@@ -1387,6 +1563,7 @@ fn walk_chain(
     pointer_format: u16,
     start: u64,
     bounds: Range<u64>,
+    tail_bytes: u64,
     context: &ChainContext<'_>,
     window: &mut Option<Window>,
     table: &mut FixupTable,
@@ -1395,27 +1572,42 @@ fn walk_chain(
     let (stride, width) =
         format_stride_and_width(pointer_format).context("undefined pointer format")?;
     let width64 = u64::from(width);
-    table.start_walk()?;
+    table.charge_walks(1)?;
     let backed_end = segment
         .vmaddr
         .checked_add(segment.filesize.min(segment.vmsize))
         .context("segment end overflows")?;
     let end = bounds.end.min(backed_end);
+    let limit = bounds.end.saturating_add(tail_bytes).min(backed_end);
     let mut location = start;
     loop {
+        let tail = location.saturating_add(width64) > bounds.end;
         ensure!(
             location >= bounds.start
                 && location
                     .checked_add(width64)
-                    .is_some_and(|slot_end| slot_end <= end),
+                    .is_some_and(|slot_end| slot_end <= limit)
+                && (!tail
+                    || table
+                        .fixups
+                        .last()
+                        .is_some_and(|prev| prev.end() <= location)),
             "chain element at 0x{location:x} leaves its page or the segment's file bytes"
+        );
+        ensure!(
+            !ambiguous_mapping(context.ambiguous, location..location + width64),
+            "ambiguous fileset slot mapping at 0x{location:x}"
         );
         let inside = window.as_ref().is_some_and(|window| {
             location >= window.address
                 && location + width64 <= window.address + window.bytes.len() as u64
         });
         if !inside {
-            let length = (end - location).min(WINDOW_BYTES);
+            let length = if tail {
+                width64
+            } else {
+                (end - location).min(WINDOW_BYTES)
+            };
             let offset = file_offset(segment, location, length)
                 .with_context(|| format!("chain element at 0x{location:x} has no file bytes"))?;
             *window = Some(Window {
@@ -1433,6 +1625,10 @@ fn walk_chain(
         .context("chain element read")?;
         let (target, auth, next) = decode_element(pointer_format, raw, context)
             .with_context(|| format!("chain element at 0x{location:x}"))?;
+        ensure!(
+            !tail || next == 0,
+            "page-ending slot at 0x{location:x} is not terminal"
+        );
         ensure!(
             table.fixups.len() < MAX_FIXUPS,
             "more than {MAX_FIXUPS} fixups; the rest were not read"
@@ -1452,6 +1648,77 @@ fn walk_chain(
             .context("chain address overflows")?;
     }
 }
+
+/// Merge the intersections of file-backed VM ranges once per fileset.
+/// Each slot then needs at most a binary search over MAX_SEGMENTS spans.
+fn ambiguous_ranges(commands: &Commands, file_size: u64) -> Vec<Range<u64>> {
+    let mut backed: Vec<_> = commands
+        .segments
+        .iter()
+        .filter_map(|s| {
+            let len = s
+                .filesize
+                .min(s.vmsize)
+                .min(file_size.saturating_sub(s.fileoff));
+            (len != 0).then(|| s.vmaddr..s.vmaddr.saturating_add(len))
+        })
+        .collect();
+    backed.sort_unstable_by_key(|s| s.start);
+    let mut high = 0;
+    let mut overlaps: Vec<Range<u64>> = Vec::new();
+    for span in backed {
+        if span.start < high {
+            let end = high.min(span.end);
+            if let Some(last) = overlaps.last_mut()
+                && last.end >= span.start
+            {
+                last.end = last.end.max(end);
+            } else {
+                overlaps.push(span.start..end);
+            }
+        }
+        high = high.max(span.end);
+    }
+    overlaps
+}
+
+fn ambiguous_mapping(overlaps: &[Range<u64>], span: Range<u64>) -> bool {
+    let index = overlaps.partition_point(|r| r.end <= span.start);
+    overlaps.get(index).is_some_and(|r| r.start < span.end)
+}
+
+/// A collection's outer fixups belong to its declared __LINKEDIT. The
+/// containing segment must be the sole mapping of the whole payload.
+fn check_fileset_payload(
+    commands: &Commands,
+    offset: u64,
+    size: u64,
+    overlaps: &[Range<u64>],
+) -> Result<()> {
+    let mut links = commands.segments.iter().filter(|s| s.name == "__LINKEDIT");
+    let Some(link) = links.next() else {
+        ensure!(
+            commands.fileset_tail_format != Some(format::X86_64_KERNEL_CACHE),
+            "missing Intel collection __LINKEDIT"
+        );
+        return Ok(());
+    };
+    let address = offset
+        .checked_sub(link.fileoff)
+        .and_then(|delta| link.vmaddr.checked_add(delta))
+        .context("fixup payload lies outside collection __LINKEDIT")?;
+    let end = address
+        .checked_add(size)
+        .context("fixup payload end overflows")?;
+    ensure!(
+        links.next().is_none()
+            && file_offset(link, address, size) == Some(offset)
+            && !ambiguous_mapping(overlaps, address..end),
+        "fixup payload is not uniquely mapped in collection __LINKEDIT"
+    );
+    Ok(())
+}
+
 fn chained(
     source: &Source<'_>,
     commands: &Commands,
@@ -1463,11 +1730,23 @@ fn chained(
         u64::from(size) <= MAX_METADATA_BYTES,
         "payload exceeds {MAX_METADATA_BYTES} bytes"
     );
+    let fileset = commands.fileset_tail_format.is_some();
+    let ambiguous = if fileset {
+        let spans = ambiguous_ranges(commands, source.len);
+        check_fileset_payload(commands, u64::from(offset), u64::from(size), &spans)?;
+        spans
+    } else {
+        Vec::new()
+    };
     let blob = source.bytes(u64::from(offset), u64::from(size))?;
     let header = |at: usize| u32_at(&blob, at).context("header truncated");
     let version = header(0)?;
     ensure!(version == 0, "fixups_version {version} is not 0");
     let starts_offset = header(4)? as usize;
+    ensure!(
+        !fileset || starts_offset >= 28,
+        "fileset starts overlap the header"
+    );
     let imports_offset = header(8)? as usize;
     let symbols_offset = header(12)? as usize;
     let imports_count = header(16)?;
@@ -1490,12 +1769,34 @@ fn chained(
         seg_count <= MAX_SEGMENTS,
         "starts_in_image declares {seg_count} segments"
     );
+    ensure!(
+        !fileset || seg_count <= commands.segments.len(),
+        "fileset starts exceed the segment count"
+    );
     if seg_count != commands.segments.len() {
         table.warn(format!(
             "starts_in_image declares {seg_count} segments, the load commands {}",
             commands.segments.len()
         ));
     }
+    // A member table can exist even if the outer directory has no starts.
+    let intel = if commands.fileset_tail_format == Some(format::X86_64_KERNEL_CACHE) {
+        let level = intel_boot_level(source, commands);
+        if level.is_none() {
+            table.warn("Intel fileset level could not be established. Member tables were not walked and collection levels and offsets remain unresolved.");
+        }
+        Some(crate::kernel_fixups::IntelCollection {
+            base: commands
+                .segments
+                .iter()
+                .map(|s| s.vmaddr)
+                .min()
+                .context("missing Intel collection segments")?,
+            level,
+        })
+    } else {
+        None
+    };
     for index in 0..seg_count {
         let info = u32_at(&blob, starts_offset + 4 + index * 4)
             .context("seg_info_offset truncated")? as usize;
@@ -1503,10 +1804,18 @@ fn chained(
             continue;
         }
         let result = (|| -> Result<()> {
+            ensure!(
+                !fileset || info >= 4 + seg_count * 4,
+                "fileset starts overlap the segment directory"
+            );
             let at = starts_offset
                 .checked_add(info)
                 .context("starts_in_segment offset overflows")?;
             let size = u32_at(&blob, at).context("starts_in_segment truncated")? as usize;
+            ensure!(
+                !fileset || size.is_multiple_of(2),
+                "incomplete fileset page-start word"
+            );
             ensure!(
                 size >= 22 && at.checked_add(size).is_some_and(|end| end <= blob.len()),
                 "starts_in_segment size {size} is outside the payload"
@@ -1523,15 +1832,38 @@ fn chained(
                 page_count <= slots,
                 "page_count {page_count} exceeds the {slots} page_start entries"
             );
-            let (stride, _) = format_stride_and_width(pointer_format)
+            let (stride, width) = format_stride_and_width(pointer_format)
                 .with_context(|| format!("pointer_format {pointer_format} is not defined"))?;
             let segment = commands.segments.get(index).with_context(|| {
                 format!("chained starts name segment {index}, which has no load command")
             })?;
-            let segment_start = table
-                .image_base
-                .checked_add(segment_offset)
-                .context("segment_offset overflows")?;
+            if intel.is_some() {
+                ensure!(
+                    pointer_format == format::X86_64_KERNEL_CACHE && page_size == 0x1000,
+                    "unsupported Intel fileset pointer format {pointer_format} or page size {page_size}"
+                );
+                ensure!(
+                    page_count as u64 <= segment.vmsize.div_ceil(page_size),
+                    "Intel fileset page count exceeds the segment"
+                );
+            } else if fileset {
+                ensure!(
+                    pointer_format != format::X86_64_KERNEL_CACHE,
+                    "unsupported ARM64 fileset pointer format {pointer_format}"
+                );
+            }
+            // __HIB may precede the header. Compare its encoded displacement
+            // against two observed addresses before accepting a negative one.
+            let segment_start = if intel.is_some()
+                && segment.vmaddr.wrapping_sub(table.image_base) == segment_offset
+            {
+                segment.vmaddr
+            } else {
+                table
+                    .image_base
+                    .checked_add(segment_offset)
+                    .context("segment_offset overflows")?
+            };
             if segment_start != segment.vmaddr {
                 bail!(
                     "segment_offset 0x{segment_offset:x} disagrees with {} at 0x{:x}",
@@ -1542,11 +1874,21 @@ fn chained(
             let context = ChainContext {
                 commands,
                 image_base: table.image_base,
+                intel,
+                ambiguous: &ambiguous,
                 imports: context_imports,
                 max_valid_pointer,
             };
             let entry = |slot: usize| u16_at(record, 22 + slot * 2).unwrap_or(START_NONE);
             let mut window = None;
+            // Preserve the per-page stride bound and the compact reader's
+            // 4,096-entry fileset limit.
+            let capacity = page_size.div_ceil(stride) as usize;
+            let limit = if fileset {
+                capacity.min(4096)
+            } else {
+                capacity
+            };
             for page in 0..page_count {
                 let start = entry(page);
                 if start == START_NONE {
@@ -1559,34 +1901,66 @@ fn chained(
                 let mut starts = Vec::new();
                 if start & START_MULTI != 0 {
                     let mut overflow = usize::from(start & !START_MULTI);
-                    loop {
-                        ensure!(
-                            overflow < slots,
-                            "multi-start index {overflow} is outside the page_start array"
-                        );
-                        // Distinct chains start at distinct slots of the
-                        // page: more starts than slots is a damaged list.
-                        ensure!(
-                            (starts.len() as u64) < page_size.div_ceil(stride),
-                            "page {page} lists more chain starts than the page holds slots"
-                        );
+                    let complete = loop {
+                        if overflow >= slots
+                            || starts.len() >= limit
+                            || (fileset && overflow < page_count)
+                        {
+                            break false;
+                        }
                         let value = entry(overflow);
-                        starts.push(u64::from(value & !START_MULTI));
+                        let offset = u64::from(value & !START_MULTI);
+                        starts.push(offset);
+                        if fileset && offset + u64::from(width) > page_size {
+                            break false;
+                        }
                         if value & START_MULTI != 0 {
-                            break;
+                            break true;
                         }
                         overflow += 1;
+                    };
+                    if !complete {
+                        if !fileset {
+                            ensure!(
+                                overflow < slots,
+                                "multi-start index {overflow} is outside the page_start array"
+                            );
+                            bail!("page {page} lists more chain starts than the page holds slots");
+                        }
+                        // Withhold even a readable prefix, but keep unrelated
+                        // pages. Repeated bad lists still consume walk budget.
+                        table.charge_walks(starts.len().max(1))?;
+                        if table.warnings.len() < MAX_WARNINGS {
+                            table.warn(format!(
+                                "{} page {page}: invalid or incomplete multi-start list",
+                                segment.name
+                            ));
+                        }
+                        continue;
                     }
                 } else {
                     starts.push(u64::from(start));
                 }
+                let tail_bytes = if commands.fileset_tail_format == Some(pointer_format) {
+                    crate::kernel_fixups::page_tail_bytes(
+                        pointer_format,
+                        page_size,
+                        start,
+                        (page + 1 < page_count).then(|| entry(page + 1)),
+                    )
+                } else {
+                    0
+                };
                 for offset in starts {
                     let result = walk_chain(
                         source,
                         segment,
                         pointer_format,
-                        page_address + offset,
+                        page_address
+                            .checked_add(offset)
+                            .context("chain start overflows")?,
                         page_address..page_end,
+                        tail_bytes,
                         &context,
                         &mut window,
                         table,
@@ -1602,6 +1976,9 @@ fn chained(
             Ok(())
         })();
         if let Err(error) = result {
+            if fileset && exhausted(table) {
+                table.warnings.truncate(MAX_WARNINGS - 1);
+            }
             table.warn(format!("chained starts of segment {index}: {error:#}"));
             if exhausted(table) {
                 break;
@@ -1780,6 +2157,8 @@ fn firmware(
     let context = ChainContext {
         commands,
         image_base: table.image_base,
+        intel: None,
+        ambiguous: &[],
         imports: 0,
         max_valid_pointer: u32::MAX,
     };
@@ -1806,6 +2185,7 @@ fn firmware(
                 pointer_format,
                 start,
                 segment.vmaddr..end,
+                0,
                 &context,
                 &mut window,
                 table,
@@ -2279,6 +2659,31 @@ mod tests {
     use crate::image::Image;
 
     const BASE: u64 = 0x1_0000_0000;
+
+    #[test]
+    fn repeated_incomplete_fileset_lists_consume_walk_budget() {
+        let pages = 513u16;
+        let mut page_starts = vec![super::START_MULTI | pages; usize::from(pages)];
+        page_starts.extend(std::iter::repeat_n(0u16, 4096)); // no LAST
+        let record = SegmentStarts {
+            page_size: 0x4000,
+            pointer_format: super::format::PTR_64_KERNEL_CACHE,
+            segment_offset: builder::DATA,
+            max_valid_pointer: 0,
+            page_count: pages,
+            page_starts,
+        };
+        let blob = builder::chained(&[None, Some(record), None], 1, &[], 0, b"\0");
+        let mut bytes =
+            builder::image(builder::CPU_TYPE_ARM64, 0, BASE, Fixups::Chained(blob), &[]);
+        bytes[12..16].copy_from_slice(&crate::kernelcache::MH_FILESET.to_le_bytes());
+        let table = super::decode_bytes(&bytes);
+        assert_eq!(table.status, super::FixupStatus::Partial);
+        assert_eq!(table.walks, super::MAX_CHAIN_WALKS);
+        assert_eq!(table.warnings.len(), super::MAX_WARNINGS);
+        assert!(table.warnings.last().unwrap().contains("chain starts"));
+        assert!(table.fixups.is_empty());
+    }
 
     /// The static table reads of the image module: the legacy read keeps
     /// refusing every image with chained fixups; the read of unreleased

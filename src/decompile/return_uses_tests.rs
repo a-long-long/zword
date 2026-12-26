@@ -1265,7 +1265,13 @@ fn a_float_result_passed_straight_into_a_call_is_kept() {
         assert!(old.contains("overwrites the result registers"), "{old}");
         // From bit 91 the call that XMM0 reaches may read it: the result
         // is not dropped.
-        let after = decompile_callee(format, SQUARE, &then_a_call(&[]), h, profile::current());
+        let after = decompile_callee(
+            format,
+            SQUARE,
+            &then_a_call(&[]),
+            h,
+            profile::before_scalar_floats(),
+        );
         let text = after.decompilation.text();
         assert_eq!(
             after.decompilation.status,
@@ -1281,6 +1287,16 @@ fn a_float_result_passed_straight_into_a_call_is_kept() {
             "{text}"
         );
         assert!(!text.contains("void sub_1100"), "{text}");
+        assert!(!text.contains("overwrites the result registers"), "{text}");
+        let scalar = decompile_callee(format, SQUARE, &then_a_call(&[]), h, profile::current());
+        assert_eq!(scalar.decompilation.status, after.decompilation.status);
+        let text = scalar.decompilation.text();
+        assert!(
+            text.contains(
+                "double sub_1100(double xmm0) {\n    return zw_mulsd(mxcsr, xmm0, xmm0);\n}"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("overwrites the result registers"), "{text}");
         // A caller that makes both registers its own before the next call
         // leaves the result unread under either profile.
@@ -1307,17 +1323,20 @@ fn an_import_that_a_float_result_reaches_is_judged_by_its_prototype() {
     // `printf("%f\n", f(x))`: a variadic callee may take XMM0.
     let old = run(Some("printf"), profile::before_float_result_calls());
     assert!(old.contains("void sub_1100() {\n}"), "{old}");
-    let text = run(Some("printf"), profile::current());
-    assert!(
-        text.contains("/*double*/ uint64_t sub_1100(uint128_t xmm0)"),
-        "{text}"
-    );
     // So may an import nothing declares.
-    let text = run(None, profile::current());
-    assert!(
-        text.contains("/*double*/ uint64_t sub_1100(uint128_t xmm0)"),
-        "{text}"
-    );
+    for import in [Some("printf"), None] {
+        let text = run(import, profile::before_scalar_floats());
+        assert!(
+            text.contains("/*double*/ uint64_t sub_1100(uint128_t xmm0)"),
+            "{text}"
+        );
+        let scalar = run(import, profile::current());
+        assert!(scalar.contains("double sub_1100(double xmm0)"), "{scalar}");
+        assert!(
+            scalar.contains("return zw_mulsd(mxcsr, xmm0, xmm0);"),
+            "{scalar}"
+        );
+    }
     // `size_t strlen(const char *)` takes no floating-point argument: the
     // call is no reader, and the result stays unread as before.
     let text = run(Some("strlen"), profile::current());

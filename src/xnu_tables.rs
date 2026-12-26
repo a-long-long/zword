@@ -6,7 +6,7 @@
 //! * Mach trap numbers, names and argument counts: `osfmk/kern/syscall_sw.c`;
 //! * MIG subsystem base message IDs: the `subsystem` statements of the
 //!   kernel-served `.defs` files under `osfmk/mach`, `osfmk/device` and
-//!   `osfmk/mach_debug`, with routine order taken from the same files.
+//!   `osfmk/UserNotification`, with routine order taken from the same files.
 //!
 //! A name taken from these tables is an inference: the kernel binary does not
 //! contain the names. Numbers that are reserved (`enosys`, `nosys`,
@@ -674,6 +674,7 @@ pub const MIG_SUBSYSTEMS: &[(u32, &str)] = &[
     (600, "host_security"),
     (1000, "clock"),
     (1200, "clock_priv"),
+    (2000, "memory_object_control"),
     (2800, "iokit"),
     (3000, "processor"),
     (3200, "mach_port"),
@@ -684,7 +685,9 @@ pub const MIG_SUBSYSTEMS: &[(u32, &str)] = &[
     (4800, "mach_vm"),
     (4900, "memory_entry"),
     (5400, "mach_voucher"),
+    (5600, "mach_voucher_attr_control"),
     (6200, "UNDReply"),
+    (8000, "task_restartable"),
     (617000, "lock_set"),
     (716200, "mach_eventlink"),
 ];
@@ -762,6 +765,282 @@ const MACH_VM_ROUTINES: &[&str] = &[
     "mach_vm_remap_new",
 ];
 
+/// Additional (subsystem base, message ID, kernel routine) triples, sorted by
+/// the first two fields. Keep the IDs explicit so a skip or a missing name
+/// cannot shift the rest of a subsystem.
+///
+/// Checked [Apple XNU](https://github.com/apple-oss-distributions/xnu/tree/xnu-12377.121.6/osfmk)
+/// and the same paths in xnu-4570.71.2, xnu-4903.270.47, xnu-6153.141.1,
+/// xnu-7195.141.2, xnu-8020.140.41, xnu-8796.141.3, xnu-10063.141.1,
+/// xnu-11215.1.10 and xnu-11417.140.69. Read `mach/<subsystem>.defs` except
+/// `device/device.defs` (iokit), `UserNotification/UNDReply.defs` and
+/// `mach/restartable.defs` (task_restartable).
+///
+/// Count routine, simpleroutine and skip in the KERNEL_SERVER interface.
+/// Use the routine identifier before any serverprefix. Omit slots with
+/// differing identifiers or skips across the checked definitions, including
+/// private and Rosetta variants. In particular, 3800 has both vm_map and
+/// vm32_map definitions. A table match does not identify an XNU version.
+const MIG_ROUTINE_IDS: &[(u32, u32, &str)] = &[
+    // mach_host
+    (200, 200, "host_info"),
+    (200, 201, "host_kernel_version"),
+    (200, 202, "host_page_size"),
+    (200, 203, "mach_memory_object_memory_entry"),
+    (200, 204, "host_processor_info"),
+    (200, 206, "host_get_clock_service"),
+    (200, 207, "kmod_get_info"),
+    (200, 209, "host_virtual_physical_table_info"),
+    (200, 213, "processor_set_default"),
+    (200, 215, "mach_memory_object_memory_entry_64"),
+    (200, 216, "host_statistics_from_user"),
+    (200, 217, "host_request_notification"),
+    (200, 218, "host_lockgroup_info"),
+    (200, 219, "host_statistics64_from_user"),
+    (200, 220, "mach_zone_info"),
+    (200, 222, "host_create_mach_voucher"),
+    (200, 225, "host_set_atm_diagnostic_flag"),
+    (200, 227, "mach_memory_info"),
+    (200, 228, "host_set_multiuser_config_flags"),
+    (200, 231, "mach_zone_info_for_zone"),
+    (200, 235, "mach_memory_info_redacted"),
+    // host_priv
+    (400, 400, "host_get_boot_info"),
+    (400, 401, "host_reboot"),
+    (400, 402, "host_priv_statistics"),
+    (400, 403, "host_default_memory_manager"),
+    (400, 404, "vm_wire"),
+    (400, 405, "thread_wire"),
+    (400, 407, "host_processors"),
+    (400, 414, "host_set_exception_ports"),
+    (400, 415, "host_get_exception_ports"),
+    (400, 416, "host_swap_exception_ports"),
+    (400, 418, "mach_vm_wire_external"),
+    (400, 419, "host_processor_sets"),
+    (400, 420, "host_processor_set_priv"),
+    (400, 423, "host_set_UNDServer"),
+    (400, 424, "host_get_UNDServer"),
+    (400, 425, "kext_request"),
+    // host_security
+    (600, 600, "host_security_create_task_token"),
+    (600, 601, "host_security_set_task_token"),
+    // clock
+    (1000, 1000, "clock_get_time"),
+    (1000, 1001, "clock_get_attributes"),
+    (1000, 1002, "clock_alarm"),
+    // clock_priv
+    (1200, 1200, "clock_set_time"),
+    (1200, 1201, "clock_set_attributes"),
+    // memory_object_control
+    (2000, 2000, "memory_object_get_attributes"),
+    (2000, 2001, "memory_object_change_attributes"),
+    (2000, 2002, "memory_object_synchronize_completed"),
+    (2000, 2003, "memory_object_lock_request"),
+    (2000, 2004, "memory_object_destroy"),
+    (2000, 2005, "memory_object_upl_request"),
+    (2000, 2006, "memory_object_super_upl_request"),
+    (2000, 2007, "memory_object_cluster_size"),
+    (2000, 2008, "memory_object_page_op"),
+    (2000, 2009, "memory_object_recover_named"),
+    (2000, 2010, "memory_object_release_name"),
+    (2000, 2011, "memory_object_range_op"),
+    // iokit
+    (2800, 2800, "io_object_get_class"),
+    (2800, 2801, "io_object_conforms_to"),
+    (2800, 2802, "io_iterator_next"),
+    (2800, 2803, "io_iterator_reset"),
+    (2800, 2804, "io_service_get_matching_services"),
+    (2800, 2805, "io_registry_entry_get_property"),
+    (2800, 2806, "io_registry_create_iterator"),
+    (2800, 2807, "io_registry_iterator_enter_entry"),
+    (2800, 2808, "io_registry_iterator_exit_entry"),
+    (2800, 2809, "io_registry_entry_from_path"),
+    (2800, 2810, "io_registry_entry_get_name"),
+    (2800, 2811, "io_registry_entry_get_properties"),
+    (2800, 2812, "io_registry_entry_get_property_bytes"),
+    (2800, 2813, "io_registry_entry_get_child_iterator"),
+    (2800, 2814, "io_registry_entry_get_parent_iterator"),
+    (2800, 2816, "io_service_close"),
+    (2800, 2817, "io_connect_get_service"),
+    (2800, 2818, "io_connect_set_notification_port"),
+    (2800, 2819, "io_connect_map_memory"),
+    (2800, 2820, "io_connect_add_client"),
+    (2800, 2821, "io_connect_set_properties"),
+    (2800, 2822, "io_connect_method_scalarI_scalarO"),
+    (2800, 2823, "io_connect_method_scalarI_structureO"),
+    (2800, 2824, "io_connect_method_scalarI_structureI"),
+    (2800, 2825, "io_connect_method_structureI_structureO"),
+    (2800, 2826, "io_registry_entry_get_path"),
+    (2800, 2827, "io_registry_get_root_entry"),
+    (2800, 2828, "io_registry_entry_set_properties"),
+    (2800, 2829, "io_registry_entry_in_plane"),
+    (2800, 2830, "io_object_get_retain_count"),
+    (2800, 2831, "io_service_get_busy_state"),
+    (2800, 2832, "io_service_wait_quiet"),
+    (2800, 2833, "io_registry_entry_create_iterator"),
+    (2800, 2834, "io_iterator_is_valid"),
+    (2800, 2836, "io_catalog_send_data"),
+    (2800, 2837, "io_catalog_terminate"),
+    (2800, 2838, "io_catalog_get_data"),
+    (2800, 2839, "io_catalog_get_gen_count"),
+    (2800, 2840, "io_catalog_module_loaded"),
+    (2800, 2841, "io_catalog_reset"),
+    (2800, 2842, "io_service_request_probe"),
+    (2800, 2843, "io_registry_entry_get_name_in_plane"),
+    (2800, 2844, "io_service_match_property_table"),
+    (2800, 2845, "io_async_method_scalarI_scalarO"),
+    (2800, 2846, "io_async_method_scalarI_structureO"),
+    (2800, 2847, "io_async_method_scalarI_structureI"),
+    (2800, 2848, "io_async_method_structureI_structureO"),
+    (2800, 2849, "io_service_add_notification"),
+    (2800, 2850, "io_service_add_interest_notification"),
+    (2800, 2851, "io_service_acknowledge_notification"),
+    (2800, 2852, "io_connect_get_notification_semaphore"),
+    (2800, 2853, "io_connect_unmap_memory"),
+    (2800, 2854, "io_registry_entry_get_location_in_plane"),
+    (2800, 2855, "io_registry_entry_get_property_recursively"),
+    (2800, 2856, "io_service_get_state"),
+    (2800, 2857, "io_service_get_matching_services_ool"),
+    (2800, 2858, "io_service_match_property_table_ool"),
+    (2800, 2859, "io_service_add_notification_ool"),
+    (2800, 2860, "io_object_get_superclass"),
+    (2800, 2861, "io_object_get_bundle_identifier"),
+    (2800, 2862, "io_service_open_extended"),
+    (2800, 2863, "io_connect_map_memory_into_task"),
+    (2800, 2864, "io_connect_unmap_memory_from_task"),
+    (2800, 2865, "io_connect_method"),
+    (2800, 2866, "io_connect_async_method"),
+    (2800, 2867, "io_connect_set_notification_port_64"),
+    (2800, 2868, "io_service_add_notification_64"),
+    (2800, 2869, "io_service_add_interest_notification_64"),
+    (2800, 2870, "io_service_add_notification_ool_64"),
+    (2800, 2871, "io_registry_entry_get_registry_entry_id"),
+    (2800, 2872, "io_connect_method_var_output"),
+    (2800, 2873, "io_service_get_matching_service"),
+    (2800, 2874, "io_service_get_matching_service_ool"),
+    (2800, 2875, "io_service_get_authorization_id"),
+    (2800, 2876, "io_service_set_authorization_id"),
+    (2800, 2877, "io_server_version"),
+    (2800, 2878, "io_registry_entry_get_properties_bin"),
+    (2800, 2879, "io_registry_entry_get_property_bin"),
+    (2800, 2880, "io_service_get_matching_service_bin"),
+    (2800, 2881, "io_service_get_matching_services_bin"),
+    (2800, 2882, "io_service_match_property_table_bin"),
+    (2800, 2883, "io_service_add_notification_bin"),
+    (2800, 2884, "io_service_add_notification_bin_64"),
+    (2800, 2885, "io_registry_entry_get_path_ool"),
+    (2800, 2886, "io_registry_entry_from_path_ool"),
+    (2800, 2887, "io_device_tree_entry_exists_with_name"),
+    (2800, 2888, "io_registry_entry_get_properties_bin_buf"),
+    (2800, 2889, "io_registry_entry_get_property_bin_buf"),
+    (2800, 2890, "io_service_wait_quiet_with_options"),
+    // processor
+    (3000, 3002, "processor_info"),
+    (3000, 3003, "processor_control"),
+    (3000, 3004, "processor_assign"),
+    (3000, 3005, "processor_get_assignment"),
+    // task
+    (3400, 3401, "task_terminate"),
+    (3400, 3405, "task_info_from_user"),
+    (3400, 3406, "task_set_info"),
+    (3400, 3407, "task_suspend"),
+    (3400, 3408, "task_resume"),
+    (3400, 3411, "thread_create_from_user"),
+    (3400, 3412, "thread_create_running_from_user"),
+    (3400, 3413, "task_set_exception_ports"),
+    (3400, 3415, "task_swap_exception_ports"),
+    (3400, 3418, "semaphore_create"),
+    (3400, 3419, "semaphore_destroy"),
+    (3400, 3420, "task_policy_set"),
+    (3400, 3421, "task_policy_get"),
+    (3400, 3433, "task_get_state"),
+    (3400, 3434, "task_set_state"),
+    (3400, 3435, "task_set_phys_footprint_limit"),
+    (3400, 3438, "task_purgable_info"),
+    (3400, 3439, "task_get_mach_voucher"),
+    (3400, 3440, "task_set_mach_voucher"),
+    (3400, 3441, "task_swap_mach_voucher"),
+    (3400, 3442, "task_generate_corpse"),
+    (3400, 3443, "task_map_corpse_info"),
+    (3400, 3444, "task_register_dyld_image_infos"),
+    (3400, 3445, "task_unregister_dyld_image_infos"),
+    (3400, 3446, "task_get_dyld_image_infos"),
+    (3400, 3447, "task_register_dyld_shared_cache_image_info"),
+    (3400, 3448, "task_register_dyld_set_dyld_state"),
+    (3400, 3449, "task_register_dyld_get_process_state"),
+    (3400, 3450, "task_map_corpse_info_64"),
+    (3400, 3451, "task_inspect"),
+    (3400, 3452, "task_get_exc_guard_behavior"),
+    (3400, 3453, "task_set_exc_guard_behavior"),
+    (3400, 3455, "mach_task_is_self"),
+    (3400, 3456, "task_dyld_process_info_notify_register"),
+    (3400, 3457, "task_create_identity_token"),
+    (3400, 3458, "task_identity_token_get_task_port"),
+    (3400, 3459, "task_dyld_process_info_notify_deregister"),
+    (3400, 3460, "task_get_exception_ports_info"),
+    (3400, 3461, "task_test_sync_upcall"),
+    (3400, 3462, "task_set_corpse_forking_behavior"),
+    (3400, 3463, "task_test_async_upcall_propagation"),
+    (3400, 3464, "task_map_kcdata_object_64"),
+    (3400, 3465, "task_register_hardened_exception_handler"),
+    // thread_act
+    (3600, 3602, "act_set_state_from_user"),
+    (3600, 3604, "thread_set_state_from_user"),
+    (3600, 3605, "thread_suspend"),
+    (3600, 3606, "thread_resume"),
+    (3600, 3607, "thread_abort"),
+    (3600, 3608, "thread_abort_safely"),
+    (3600, 3611, "thread_set_special_port"),
+    (3600, 3612, "thread_info"),
+    (3600, 3613, "thread_set_exception_ports"),
+    (3600, 3615, "thread_swap_exception_ports"),
+    (3600, 3616, "thread_policy"),
+    (3600, 3617, "thread_policy_set"),
+    (3600, 3618, "thread_policy_get"),
+    (3600, 3624, "thread_set_policy"),
+    (3600, 3625, "thread_get_mach_voucher"),
+    (3600, 3626, "thread_set_mach_voucher"),
+    (3600, 3627, "thread_swap_mach_voucher"),
+    (3600, 3628, "thread_convert_thread_state"),
+    (3600, 3630, "thread_get_exception_ports_info"),
+    (3600, 3631, "thread_adopt_exception_handler"),
+    (3600, 3632, "thread_suspend2"),
+    (3600, 3633, "thread_resume2"),
+    // processor_set
+    (4000, 4000, "processor_set_statistics"),
+    (4000, 4005, "processor_set_tasks"),
+    (4000, 4009, "processor_set_info"),
+    (4000, 4010, "processor_set_tasks_with_flavor"),
+    // memory_entry
+    (4900, 4900, "mach_memory_entry_purgable_control"),
+    (4900, 4901, "mach_memory_entry_access_tracking"),
+    (4900, 4903, "mach_memory_entry_get_page_counts"),
+    // mach_voucher
+    (5400, 5400, "mach_voucher_extract_attr_content"),
+    (5400, 5401, "mach_voucher_extract_attr_recipe"),
+    (5400, 5402, "mach_voucher_extract_all_attr_recipes"),
+    (5400, 5403, "mach_voucher_attr_command"),
+    (5400, 5404, "mach_voucher_debug_info"),
+    // UNDReply
+    (6200, 6200, "UNDAlertCompletedWithResult_rpc"),
+    (6200, 6201, "UNDNotificationCreated_rpc"),
+    // task_restartable
+    (8000, 8000, "task_restartable_ranges_register"),
+    (8000, 8001, "task_restartable_ranges_synchronize"),
+    // lock_set
+    (617000, 617000, "lock_acquire"),
+    (617000, 617001, "lock_release"),
+    (617000, 617002, "lock_try"),
+    (617000, 617003, "lock_make_stable"),
+    (617000, 617004, "lock_handoff"),
+    (617000, 617005, "lock_handoff_accept"),
+    // mach_eventlink
+    (716200, 716200, "mach_eventlink_create"),
+    (716200, 716201, "mach_eventlink_destroy"),
+    (716200, 716202, "mach_eventlink_associate"),
+    (716200, 716203, "mach_eventlink_disassociate"),
+];
+
 pub fn mig_subsystem_name(start: u32) -> Option<&'static str> {
     MIG_SUBSYSTEMS
         .iter()
@@ -776,7 +1055,10 @@ pub fn mig_routine_name(start: u32, id: u32) -> Option<&'static str> {
     match start {
         3200 => MACH_PORT_ROUTINES.get(index).copied(),
         4800 => MACH_VM_ROUTINES.get(index).copied(),
-        _ => None,
+        _ => MIG_ROUTINE_IDS
+            .binary_search_by_key(&(start, id), |&(base, message, _)| (base, message))
+            .ok()
+            .map(|i| MIG_ROUTINE_IDS[i].2),
     }
 }
 
@@ -842,6 +1124,51 @@ fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mig_message_ids_are_unique_within_their_subsystem() {
+        assert!(MIG_SUBSYSTEMS.windows(2).all(|w| w[0].0 < w[1].0));
+        let ids = MIG_ROUTINE_IDS.iter().map(|&(base, id, _)| (base, id));
+        assert!(ids.is_sorted_by(|a, b| a < b));
+        for &(base, id, name) in MIG_ROUTINE_IDS {
+            assert!(mig_subsystem_name(base).is_some());
+            assert!(id >= base);
+            assert_eq!(mig_routine_name(base, id), Some(name));
+        }
+    }
+
+    #[test]
+    fn mig_skips_and_version_dependent_names_do_not_shift_later_ids() {
+        // host_get_io_master became host_get_io_main. Slot 208 is a skip.
+        assert_eq!(mig_routine_name(200, 205), None);
+        assert_eq!(mig_routine_name(200, 206), Some("host_get_clock_service"));
+        assert_eq!(mig_routine_name(200, 208), None);
+        assert_eq!(mig_routine_name(2800, 2835), None);
+        assert_eq!(mig_routine_name(2800, 2836), Some("io_catalog_send_data"));
+        assert_eq!(
+            mig_routine_name(2800, 2867),
+            Some("io_connect_set_notification_port_64")
+        );
+        assert_eq!(mig_routine_name(3400, 3422), None);
+        assert_eq!(mig_routine_name(3400, 3433), Some("task_get_state"));
+        assert_eq!(mig_routine_name(3600, 3629), None);
+        assert_eq!(
+            mig_routine_name(3600, 3630),
+            Some("thread_get_exception_ports_info")
+        );
+        assert_eq!(mig_routine_name(3800, 3801), None);
+        assert_eq!(mig_subsystem_name(8000), Some("task_restartable"));
+        assert_eq!(
+            mig_routine_name(8000, 8001),
+            Some("task_restartable_ranges_synchronize")
+        );
+        // An ID alone cannot identify a routine in another subsystem.
+        assert_eq!(mig_routine_name(3400, 3605), None);
+        assert_eq!(mig_routine_name(3600, 3401), None);
+        assert_eq!(mig_routine_name(0, 3401), None);
+        assert_eq!(mig_routine_name(2800, 2891), None);
+        assert_eq!(mig_routine_name(716200, u32::MAX), None);
+    }
 
     #[test]
     fn siphash_matches_the_reference_vector() {

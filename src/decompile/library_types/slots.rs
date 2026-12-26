@@ -770,7 +770,15 @@ impl Pass<'_> {
         if !documented && !reads_bytes {
             return None;
         }
-        if !reads_bytes && !self.reaches(slots, seeds, filled) {
+        // Profile bit 94: the comparisons that may carry a pointer type
+        // from one side to the other.
+        let compares = self.pointer_compares();
+        let words = self.word_accesses();
+        // What the layer types without bit 111. Where that is nothing, the
+        // groups change only where a comparison or a pointer array types
+        // something new.
+        let reached = reads_bytes || self.reaches(slots, seeds, filled);
+        if !reached && compares.is_empty() && words.is_none() {
             return None;
         }
         let wide = self.pointer_bits();
@@ -821,7 +829,9 @@ impl Pass<'_> {
         let mut open: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
         self.read_uses(slots, &mut joined, &mut marks, &mut steps, &mut open);
         self.resolve_steps(&mut joined, &roots, &mut marks, &mut steps, open);
-        if !reads_bytes && !self.flows(slots, &mut joined, &mut former, &roots, &steps) {
+        let flowing =
+            reached && (reads_bytes || self.flows(slots, &mut joined, &mut former, &roots, &steps));
+        if !flowing && !Self::compared_flows(&compares, &mut joined, &roots) && words.is_none() {
             return None;
         }
         // Groups joined through byte steps as well.
@@ -830,7 +840,20 @@ impl Pass<'_> {
             union(&mut bytes, step.x, step.p);
         }
         let shapes = self.shapes(slots, &steps, &mut joined, &mut bytes);
-        let chosen = self.choose(&mut joined, &mut bytes, &roots, &mut marks, &shapes, slots);
+        let mut chosen = self.choose(&mut joined, &mut bytes, &roots, &mut marks, &shapes, slots);
+        let former_choice: Vec<u32> = chosen.keys().copied().collect();
+        Self::compare_types(&compares, &mut joined, &roots, &marks, &mut chosen);
+        if let Some(words) = &words {
+            self.pointer_depth(words, &mut joined, &roots, &marks, &mut chosen);
+        }
+        if !flowing {
+            // Without bit 94 the layer typed nothing here: apply only what
+            // the comparisons and the pointer arrays add.
+            chosen.retain(|root, _| former_choice.binary_search(root).is_err());
+            if chosen.is_empty() {
+                return None;
+            }
+        }
         if chosen.is_empty() {
             return None;
         }
@@ -847,6 +870,362 @@ impl Pass<'_> {
             chosen,
         )?;
         Some((parent, extension))
+    }
+
+    /// Profile bit 94: the pointer-wide comparisons of two values that
+    /// may carry a type, neither a constant. C compares a pointer only with
+    /// a pointer of its own type (or `void *`, or null); a pointer compared
+    /// with an integer needs a conversion the source rarely writes. A
+    /// signed comparison is no comparison of pointers.
+    fn pointer_compares(&self) -> Vec<(ValueId, ValueId)> {
+        if !self.pointer_evidence {
+            return Vec::new();
+        }
+        let wide = self.pointer_bits();
+        let mut compares = Vec::new();
+        for &id in &self.live {
+            if let Op::Cmp { pred, a, b } = self.value(id).op
+                && matches!(
+                    pred,
+                    Pred::Eq | Pred::Ne | Pred::Ult | Pred::Ule | Pred::Ugt | Pred::Uge
+                )
+                && self.value(a).bits == wide
+                && self.value(b).bits == wide
+                && a != b
+                && [a, b].into_iter().all(|side| {
+                    self.small_constant(side).is_none()
+                        && self.carries(side)
+                        && !self.integer_result(side)
+                })
+            {
+                compares.push((a, b));
+            }
+        }
+        compares
+    }
+
+    /// Whether a comparison joins a value of a documented pointer type to
+    /// one whose group no fact types.
+    fn compared_flows(
+        compares: &[(ValueId, ValueId)],
+        joined: &mut [u32],
+        roots: &BTreeMap<u32, Root>,
+    ) -> bool {
+        let typed = |root: u32| roots.get(&root).is_some_and(|root| root.pointer.is_some());
+        compares.iter().any(|&(a, b)| {
+            let (ra, rb) = (find(joined, a), find(joined, b));
+            ra != rb && typed(ra) != typed(rb)
+        })
+    }
+
+    /// Gives a group compared with a chosen pointer the same type, where
+    /// nothing says it is an integer or another pointer: no fact of its
+    /// own, no integer operation and no comparison with a number. A group
+    /// compared with pointers of two types takes neither. The type crosses
+    /// as many comparisons as it may, a few rounds at most.
+    fn compare_types(
+        compares: &[(ValueId, ValueId)],
+        joined: &mut [u32],
+        roots: &BTreeMap<u32, Root>,
+        marks: &Marks,
+        chosen: &mut BTreeMap<u32, Fact>,
+    ) {
+        if compares.is_empty() || chosen.is_empty() {
+            return;
+        }
+        let open = |root: u32| {
+            marks[root as usize] & (INTEGER | NUMBER | ARGUMENT) == 0
+                && roots.get(&root).is_none_or(|known| {
+                    known.pointer.is_none() && !known.integer && !known.weak_integer && !known.mixed
+                })
+        };
+        let mut conflicted: BTreeSet<u32> = BTreeSet::new();
+        for _ in 0..MAX_STEPS {
+            // What each open group is compared with this round: one type,
+            // or `None` for two.
+            let mut proposed: BTreeMap<u32, Option<Fact>> = BTreeMap::new();
+            for &(a, b) in compares {
+                let (ra, rb) = (find(joined, a), find(joined, b));
+                if ra == rb {
+                    continue;
+                }
+                for (from, to) in [(ra, rb), (rb, ra)] {
+                    if chosen.contains_key(&to) || conflicted.contains(&to) || !open(to) {
+                        continue;
+                    }
+                    let Some(fact) = chosen.get(&from) else {
+                        continue;
+                    };
+                    match proposed.get(&to) {
+                        None => {
+                            proposed.insert(to, Some(fact.clone()));
+                        }
+                        Some(Some(known)) if known.ty.canon == fact.ty.canon => {}
+                        Some(_) => {
+                            proposed.insert(to, None);
+                        }
+                    }
+                }
+            }
+            let mut grew = false;
+            for (to, fact) in proposed {
+                let Some(fact) = fact else {
+                    conflicted.insert(to);
+                    continue;
+                };
+                chosen.insert(
+                    to,
+                    Fact {
+                        source: ProtoSource::Use,
+                        role: "it is compared with a pointer of this type".into(),
+                        ..fact
+                    },
+                );
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    /// Profile bit 94: the base of every memory access the text reads
+    /// through a pointer-wide value, with the access's width in bits and the
+    /// value loaded, where it is a pointer-wide load: the address itself,
+    /// the address plus a constant multiple of the pointer's size, or plus
+    /// an index times that size. An access at any other place gives its
+    /// base `None`, which no element is read through. `None` when no
+    /// pointer-wide value is loaded at all.
+    fn word_accesses(&self) -> Option<Vec<(Option<ValueId>, u16, Option<ValueId>)>> {
+        if !self.pointer_evidence {
+            return None;
+        }
+        let wide = self.pointer_bits();
+        let size = i64::from(wide / 8);
+        let mut accesses = Vec::new();
+        let mut loaded = false;
+        for &id in &self.memory {
+            let (address, width, value) = match self.value(id).op {
+                Op::Load { addr, .. } => (addr, self.value(id).bits, Some(id)),
+                Op::Store { addr, v, .. } => (addr, self.value(v).bits, None),
+                _ => continue,
+            };
+            if self.frame_address(address) {
+                continue;
+            }
+            let element = |by: ValueId| match self.value(by).op {
+                Op::Const(_) => self
+                    .small_constant(by)
+                    .is_some_and(|by| by >= 0 && by < MAX_STEP && by % size == 0),
+                Op::Bin(BinaryOp::Multiply, a, b) => [a, b]
+                    .into_iter()
+                    .any(|side| self.small_constant(side) == Some(size)),
+                Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, _, by) => {
+                    self.small_constant(by) == Some(i64::from(size.trailing_zeros()))
+                }
+                _ => false,
+            };
+            let base = match self.value(address).op {
+                Op::Bin(BinaryOp::Add, a, b) if self.value(address).bits == wide => {
+                    if element(b) && self.carries(a) && self.small_constant(a).is_none() {
+                        Some(a)
+                    } else if element(a) && self.carries(b) && self.small_constant(b).is_none() {
+                        Some(b)
+                    } else {
+                        // Another place past either: neither is an array
+                        // of pointers.
+                        for side in [a, b] {
+                            if self.carries(side) {
+                                accesses.push((Some(side), 0, None));
+                            }
+                        }
+                        None
+                    }
+                }
+                Op::Bin(..) | Op::Const(_) => None,
+                _ => self.carries(address).then_some(address),
+            };
+            let word = width == wide && self.value(id).class == super::super::hir::Class::Int
+                || value.is_none();
+            loaded |= base.is_some() && value.is_some() && width == wide;
+            accesses.push((
+                base,
+                if word { width } else { 0 },
+                value.filter(|_| width == wide),
+            ));
+        }
+        loaded.then_some(accesses)
+    }
+
+    /// Gives `T **` to a group through which every access reads or writes
+    /// one pointer-wide word at an element's place, where a value it loads
+    /// is a chosen `T *` and no value it loads has another type: an array
+    /// of pointers, as `char **argv` is. The group must be open as
+    /// `compare_types` requires.
+    fn pointer_depth(
+        &self,
+        words: &[(Option<ValueId>, u16, Option<ValueId>)],
+        joined: &mut [u32],
+        roots: &BTreeMap<u32, Root>,
+        marks: &Marks,
+        chosen: &mut BTreeMap<u32, Fact>,
+    ) {
+        let wide = self.pointer_bits();
+        // The roots memory is accessed through: a word loaded through an
+        // array of strings is no pointer to anything wider than a byte.
+        let mut through: Vec<u32> = (words.iter())
+            .filter_map(|&(base, _, _)| Some(find(joined, base?)))
+            .collect();
+        through.sort_unstable();
+        through.dedup();
+        // Per base root: every access a word, and the element types seen.
+        let mut bases: BTreeMap<u32, (bool, Option<Fact>, bool)> = BTreeMap::new();
+        for &(base, width, loaded) in words {
+            let Some(base) = base else {
+                continue;
+            };
+            let root = find(joined, base);
+            let entry = bases.entry(root).or_insert((true, None, false));
+            if width != wide {
+                entry.0 = false;
+                continue;
+            }
+            let Some(loaded) = loaded else {
+                continue;
+            };
+            let element_root = find(joined, loaded);
+            // A structure that links to another, as a list's next field
+            // does, holds a pointer to more than one byte.
+            if element_root == root
+                || !chosen.contains_key(&element_root)
+                    && through.binary_search(&element_root).is_ok()
+            {
+                entry.2 = true;
+                continue;
+            }
+            match chosen.get(&element_root) {
+                Some(fact) if fact.ty.is_pointer() && fact.ty.canon != "ptr(void)" => {
+                    match &entry.1 {
+                        None => entry.1 = Some(fact.clone()),
+                        Some(known) if known.ty.canon == fact.ty.canon => {}
+                        Some(_) => entry.2 = true,
+                    }
+                }
+                Some(_) => entry.2 = true,
+                // A word read as an integer is a field of a structure
+                // beside the pointer, as a length or a count is.
+                None => {
+                    entry.2 |= marks[element_root as usize] & (INTEGER | NUMBER) != 0
+                        || roots
+                            .get(&element_root)
+                            .is_some_and(|known| known.integer || known.weak_integer)
+                }
+            }
+        }
+        // The string-slot answer (semantic bit 113) declares a parameter
+        // `char **` already and prints its loads as elements: keep it.
+        let mut answered: Vec<u32> = Vec::new();
+        if !bases.is_empty() {
+            let slots = self.callees.string_slots(self.function.entry);
+            for (index, name) in self.slot_registers.iter().enumerate().take(8) {
+                if slots & (1 << index) == 0 {
+                    continue;
+                }
+                for &id in self.parameters() {
+                    if let Op::LiveIn(var) = self.value(id).op
+                        && self.function.var_is(var, name)
+                    {
+                        answered.push(find(joined, id));
+                    }
+                }
+            }
+        }
+        // An array is walked: a cursor the code steps by whole elements and
+        // keeps (the sum joins the pointer it steps, through a phi or a
+        // slot), or an index times the element's size. A constant offset
+        // alone is as likely a field of a structure, `s->name` as `argv[1]`.
+        let size = i64::from(wide / 8);
+        let mut stepped: Vec<u32> = Vec::new();
+        if !bases.is_empty() {
+            for &id in &self.live {
+                let Op::Bin(BinaryOp::Add, a, b) = self.value(id).op else {
+                    continue;
+                };
+                if self.value(id).bits != wide {
+                    continue;
+                }
+                for (base, by) in [(a, b), (b, a)] {
+                    if !self.carries(base) || self.small_constant(base).is_some() {
+                        continue;
+                    }
+                    let walks = match self.value(by).op {
+                        Op::Const(_) => {
+                            self.small_constant(by)
+                                .is_some_and(|by| by > 0 && by < MAX_STEP && by % size == 0)
+                                && find(joined, id) == find(joined, base)
+                        }
+                        Op::Bin(BinaryOp::Multiply, x, y) => {
+                            [(x, y), (y, x)].into_iter().any(|(index, scale)| {
+                                self.small_constant(scale) == Some(size)
+                                    && self.small_constant(index).is_none()
+                            })
+                        }
+                        Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, index, by) => {
+                            self.small_constant(by) == Some(i64::from(size.trailing_zeros()))
+                                && self.small_constant(index).is_none()
+                        }
+                        _ => false,
+                    };
+                    if walks {
+                        stepped.push(find(joined, base));
+                    }
+                }
+            }
+            stepped.sort_unstable();
+            stepped.dedup();
+        }
+        for (root, (words_only, element, mixed)) in bases {
+            let Some(element) = element else {
+                continue;
+            };
+            if answered.contains(&root) || stepped.binary_search(&root).is_err() {
+                continue;
+            }
+            if !words_only
+                || mixed
+                || chosen.contains_key(&root)
+                || marks[root as usize] & (INTEGER | NUMBER | ARGUMENT) != 0
+                || roots.get(&root).is_some_and(|known| {
+                    known.pointer.is_some() || known.integer || known.weak_integer || known.mixed
+                })
+            {
+                continue;
+            }
+            let inner = &element.ty;
+            let ty = Rc::new(LibType::pointer(
+                &format!(
+                    "{}*",
+                    if inner.spelling.ends_with('*') {
+                        inner.spelling.clone()
+                    } else {
+                        format!("{} ", inner.spelling)
+                    }
+                ),
+                self.model.pointer_bytes(),
+                Pointee::Type(inner.clone()),
+                &inner.canon,
+                &inner.c_type,
+            ));
+            chosen.insert(
+                root,
+                Fact {
+                    ty,
+                    source: ProtoSource::Use,
+                    via: element.via.clone(),
+                    role: "every access through it reads or writes one pointer of this type".into(),
+                },
+            );
+        }
     }
 
     /// Whether a fact's type can reach anything but the values the pass

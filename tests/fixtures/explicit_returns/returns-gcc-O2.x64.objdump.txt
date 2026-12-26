@@ -1,0 +1,332 @@
+
+returns-gcc-O2.x64:     file format elf64-x86-64
+
+
+Disassembly of section .plt:
+
+0000000000001000 <.plt>:
+    1000:	push   0x2fca(%rip)        # 3fd0 <_GLOBAL_OFFSET_TABLE_+0x8>
+    1006:	jmp    *0x2fcc(%rip)        # 3fd8 <_GLOBAL_OFFSET_TABLE_+0x10>
+    100c:	nopl   0x0(%rax)
+    1010:	endbr64
+    1014:	push   $0x0
+    1019:	jmp    1000 <note@plt-0x50>
+    101e:	xchg   %ax,%ax
+    1020:	endbr64
+    1024:	push   $0x1
+    1029:	jmp    1000 <note@plt-0x50>
+    102e:	xchg   %ax,%ax
+    1030:	endbr64
+    1034:	push   $0x2
+    1039:	jmp    1000 <note@plt-0x50>
+    103e:	xchg   %ax,%ax
+    1040:	endbr64
+    1044:	push   $0x3
+    1049:	jmp    1000 <note@plt-0x50>
+    104e:	xchg   %ax,%ax
+
+Disassembly of section .plt.sec:
+
+0000000000001050 <note@plt>:
+    1050:	endbr64
+    1054:	jmp    *0x2f86(%rip)        # 3fe0 <note>
+    105a:	nopw   0x0(%rax,%rax,1)
+
+0000000000001060 <strlen@plt>:
+    1060:	endbr64
+    1064:	jmp    *0x2f7e(%rip)        # 3fe8 <strlen>
+    106a:	nopw   0x0(%rax,%rax,1)
+
+0000000000001070 <strchr@plt>:
+    1070:	endbr64
+    1074:	jmp    *0x2f76(%rip)        # 3ff0 <strchr>
+    107a:	nopw   0x0(%rax,%rax,1)
+
+0000000000001080 <free@plt>:
+    1080:	endbr64
+    1084:	jmp    *0x2f6e(%rip)        # 3ff8 <free>
+    108a:	nopw   0x0(%rax,%rax,1)
+
+Disassembly of section .text:
+
+0000000000001090 <sum_list>:
+    1090:	endbr64
+    1094:	test   %rdi,%rdi
+    1097:	je     10d0 <sum_list+0x40>
+    1099:	test   %rsi,%rsi
+    109c:	jle    10d3 <sum_list+0x43>
+    109e:	sub    $0x1,%rsi
+    10a2:	xor    %eax,%eax
+    10a4:	jmp    10b6 <sum_list+0x26>
+    10a6:	cs nopw 0x0(%rax,%rax,1)
+    10b0:	sub    $0x1,%rsi
+    10b4:	jb     10c8 <sum_list+0x38>
+    10b6:	add    (%rdi),%rax
+    10b9:	mov    0x8(%rdi),%rdi
+    10bd:	test   %rdi,%rdi
+    10c0:	jne    10b0 <sum_list+0x20>
+    10c2:	ret
+    10c3:	nopl   0x0(%rax,%rax,1)
+    10c8:	ret
+    10c9:	nopl   0x0(%rax)
+    10d0:	xor    %eax,%eax
+    10d2:	ret
+    10d3:	mov    $0xffffffffffffffff,%rax
+    10da:	ret
+    10db:	nopl   0x0(%rax,%rax,1)
+
+00000000000010e0 <scale_or_keep>:
+    10e0:	endbr64
+    10e4:	test   %rsi,%rsi
+    10e7:	je     10f8 <scale_or_keep+0x18>
+    10e9:	mov    (%rsi),%rax
+    10ec:	lea    (%rax,%rax,2),%rax
+    10f0:	ret
+    10f1:	nopl   0x0(%rax)
+    10f8:	subq   $0x1,0x2f18(%rip)        # 4018 <counter>
+    1100:	mov    %rdi,%rax
+    1103:	ret
+    1104:	data16 cs nopw 0x0(%rax,%rax,1)
+    110f:	nop
+
+0000000000001110 <report>:
+    1110:	endbr64
+    1114:	test   %rdi,%rdi
+    1117:	je     1138 <report+0x28>
+    1119:	sub    $0x8,%rsp
+    111d:	mov    (%rdi),%rdi
+    1120:	call   1050 <note@plt>
+    1125:	addq   $0x1,0x2eeb(%rip)        # 4018 <counter>
+    112d:	add    $0x8,%rsp
+    1131:	ret
+    1132:	nopw   0x0(%rax,%rax,1)
+    1138:	ret
+    1139:	nopl   0x0(%rax)
+
+0000000000001140 <report_twice>:
+    1140:	endbr64
+    1144:	test   %rdi,%rdi
+    1147:	je     1180 <report_twice+0x40>
+    1149:	push   %rbx
+    114a:	mov    %rsi,%rbx
+    114d:	test   %rsi,%rsi
+    1150:	je     1170 <report_twice+0x30>
+    1152:	mov    (%rdi),%rdi
+    1155:	call   1050 <note@plt>
+    115a:	mov    (%rbx),%rdi
+    115d:	call   1050 <note@plt>
+    1162:	addq   $0x1,0x2eae(%rip)        # 4018 <counter>
+    116a:	pop    %rbx
+    116b:	ret
+    116c:	nopl   0x0(%rax)
+    1170:	subq   $0x1,0x2ea0(%rip)        # 4018 <counter>
+    1178:	pop    %rbx
+    1179:	ret
+    117a:	nopw   0x0(%rax,%rax,1)
+    1180:	ret
+    1181:	data16 cs nopw 0x0(%rax,%rax,1)
+    118c:	nopl   0x0(%rax)
+
+0000000000001190 <release>:
+    1190:	endbr64
+    1194:	sub    $0x8,%rsp
+    1198:	test   %rdi,%rdi
+    119b:	je     11c0 <release+0x30>
+    119d:	mov    (%rdi),%rdi
+    11a0:	call   1050 <note@plt>
+    11a5:	mov    0x2e6c(%rip),%rax        # 4018 <counter>
+    11ac:	add    $0x1,%rax
+    11b0:	mov    %rax,0x2e61(%rip)        # 4018 <counter>
+    11b7:	add    $0x8,%rsp
+    11bb:	ret
+    11bc:	nopl   0x0(%rax)
+    11c0:	mov    %rsi,%rdi
+    11c3:	call   1080 <free@plt>
+    11c8:	mov    0x2e49(%rip),%rax        # 4018 <counter>
+    11cf:	sub    $0x1,%rax
+    11d3:	mov    %rax,0x2e3e(%rip)        # 4018 <counter>
+    11da:	add    $0x8,%rsp
+    11de:	ret
+    11df:	nop
+
+00000000000011e0 <pick>:
+    11e0:	endbr64
+    11e4:	test   %rdi,%rdi
+    11e7:	je     1208 <pick+0x28>
+    11e9:	mov    (%rdi),%rdi
+    11ec:	test   %rdi,%rdi
+    11ef:	js     1200 <pick+0x20>
+    11f1:	jmp    1050 <note@plt>
+    11f6:	cs nopw 0x0(%rax,%rax,1)
+    1200:	xor    %eax,%eax
+    1202:	ret
+    1203:	nopl   0x0(%rax,%rax,1)
+    1208:	mov    %rsi,%rax
+    120b:	ret
+    120c:	nopl   0x0(%rax)
+
+0000000000001210 <bump>:
+    1210:	endbr64
+    1214:	test   %rdi,%rdi
+    1217:	je     1239 <bump+0x29>
+    1219:	mov    (%rdi),%rdx
+    121c:	mov    0x2df5(%rip),%rax        # 4018 <counter>
+    1223:	lea    (%rdx,%rax,1),%rcx
+    1227:	sub    $0x1,%rax
+    122b:	test   %rdx,%rdx
+    122e:	cmovns %rcx,%rax
+    1232:	mov    %rax,0x2ddf(%rip)        # 4018 <counter>
+    1239:	ret
+    123a:	nopw   0x0(%rax,%rax,1)
+
+0000000000001240 <hand_back>:
+    1240:	endbr64
+    1244:	mov    0x2dcd(%rip),%rax        # 4018 <counter>
+    124b:	test   %rax,%rax
+    124e:	je     1260 <hand_back+0x20>
+    1250:	sub    $0x1,%rax
+    1254:	mov    %rax,0x2dbd(%rip)        # 4018 <counter>
+    125b:	mov    %rdi,%rax
+    125e:	ret
+    125f:	nop
+    1260:	sub    $0x8,%rsp
+    1264:	mov    $0x7,%edi
+    1269:	call   1050 <note@plt>
+    126e:	add    $0x8,%rsp
+    1272:	add    $0x1,%rax
+    1276:	ret
+    1277:	nopw   0x0(%rax,%rax,1)
+
+0000000000001280 <hand_join>:
+    1280:	endbr64
+    1284:	cmpq   $0x0,0x2d8c(%rip)        # 4018 <counter>
+    128c:	js     12d8 <hand_join+0x58>
+    128e:	cmpq   $0x0,0x2d7a(%rip)        # 4010 <other>
+    1296:	push   %rbx
+    1297:	jne    12b8 <hand_join+0x38>
+    1299:	mov    $0x7,%edi
+    129e:	call   1050 <note@plt>
+    12a3:	addq   $0x1,0x2d65(%rip)        # 4010 <other>
+    12ab:	pop    %rbx
+    12ac:	add    $0x1,%rax
+    12b0:	ret
+    12b1:	nopl   0x0(%rax)
+    12b8:	mov    %rdi,%rbx
+    12bb:	lea    0x2d4e(%rip),%rdi        # 4010 <other>
+    12c2:	call   1080 <free@plt>
+    12c7:	mov    %rbx,%rax
+    12ca:	addq   $0x1,0x2d3e(%rip)        # 4010 <other>
+    12d2:	pop    %rbx
+    12d3:	ret
+    12d4:	nopl   0x0(%rax)
+    12d8:	movq   $0x0,0x2d35(%rip)        # 4018 <counter>
+    12e3:	mov    $0x5,%eax
+    12e8:	ret
+    12e9:	nopl   0x0(%rax)
+
+00000000000012f0 <settle_slot>:
+    12f0:	endbr64
+    12f4:	push   %rbx
+    12f5:	mov    %rdx,%rbx
+    12f8:	test   %rdi,%rdi
+    12fb:	je     1310 <settle_slot+0x20>
+    12fd:	mov    (%rdi),%rdi
+    1300:	call   1050 <note@plt>
+    1305:	mov    %rbx,0x8(%rbx)
+    1309:	pop    %rbx
+    130a:	ret
+    130b:	nopl   0x0(%rax,%rax,1)
+    1310:	mov    %rsi,%rdi
+    1313:	call   1080 <free@plt>
+    1318:	mov    %rbx,(%rbx)
+    131b:	pop    %rbx
+    131c:	ret
+    131d:	nopl   (%rax)
+
+0000000000001320 <skip>:
+    1320:	endbr64
+    1324:	push   %rbp
+    1325:	push   %rbx
+    1326:	mov    %rdi,%rbx
+    1329:	sub    $0x8,%rsp
+    132d:	test   %rsi,%rsi
+    1330:	je     1360 <skip+0x40>
+    1332:	mov    %rsi,%rbp
+    1335:	call   1060 <strlen@plt>
+    133a:	mov    %rbx,%rdi
+    133d:	mov    $0x61,%esi
+    1342:	mov    %rax,0x0(%rbp)
+    1346:	call   1070 <strchr@plt>
+    134b:	mov    %rbp,0x8(%rbp)
+    134f:	add    $0x8,%rsp
+    1353:	pop    %rbx
+    1354:	pop    %rbp
+    1355:	ret
+    1356:	cs nopw 0x0(%rax,%rax,1)
+    1360:	subq   $0x1,0x2cb0(%rip)        # 4018 <counter>
+    1368:	add    $0x8,%rsp
+    136c:	mov    %rdi,%rax
+    136f:	pop    %rbx
+    1370:	pop    %rbp
+    1371:	ret
+    1372:	data16 cs nopw 0x0(%rax,%rax,1)
+    137d:	nopl   (%rax)
+
+0000000000001380 <feature_bits>:
+    1380:	endbr64
+    1384:	mov    0x2c8d(%rip),%rsi        # 4018 <counter>
+    138b:	test   %rdi,%rdi
+    138e:	je     13a8 <feature_bits+0x28>
+    1390:	xor    %ecx,%ecx
+    1392:	xgetbv
+    1395:	add    $0x1,%rsi
+    1399:	mov    %rsi,0x2c78(%rip)        # 4018 <counter>
+    13a0:	ret
+    13a1:	nopl   0x0(%rax)
+    13a8:	sub    $0x1,%rsi
+    13ac:	mov    $0x3,%eax
+    13b1:	mov    %rsi,0x2c60(%rip)        # 4018 <counter>
+    13b8:	ret
+    13b9:	nopl   0x0(%rax)
+
+00000000000013c0 <main>:
+    13c0:	endbr64
+    13c4:	push   %r12
+    13c6:	lea    0x2c33(%rip),%rdi        # 4000 <buffer>
+    13cd:	push   %rbp
+    13ce:	push   %rbx
+    13cf:	sub    $0x30,%rsp
+    13d3:	lea    0x8(%rsp),%rbp
+    13d8:	lea    0x10(%rsp),%rbx
+    13dd:	movq   $0x2,0x10(%rsp)
+    13e6:	mov    %rbp,%rsi
+    13e9:	mov    %rbx,0x28(%rsp)
+    13ee:	movq   $0x0,0x18(%rsp)
+    13f7:	movq   $0x1,0x20(%rsp)
+    1400:	movq   $0x0,0x8(%rsp)
+    1409:	call   1320 <skip>
+    140e:	mov    %rbx,%rsi
+    1411:	mov    %rbp,%rdi
+    1414:	mov    %rax,%r12
+    1417:	call   1190 <release>
+    141c:	mov    %rbp,%rdi
+    141f:	mov    $0x2,%esi
+    1424:	call   1210 <bump>
+    1429:	lea    0x20(%rsp),%rdi
+    142e:	call   1090 <sum_list>
+    1433:	mov    %rbp,%rsi
+    1436:	mov    $0x1,%edi
+    143b:	mov    %rax,%rbx
+    143e:	call   10e0 <scale_or_keep>
+    1443:	mov    %rbp,%rdi
+    1446:	mov    $0x3,%esi
+    144b:	add    %eax,%ebx
+    144d:	call   11e0 <pick>
+    1452:	movsbl (%r12),%edx
+    1457:	add    $0x30,%rsp
+    145b:	add    %ebx,%eax
+    145d:	pop    %rbx
+    145e:	pop    %rbp
+    145f:	add    %edx,%eax
+    1461:	pop    %r12
+    1463:	ret

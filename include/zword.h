@@ -1,7 +1,7 @@
 /* zword.h: zword's C-like pseudocode as compilable C.
  *
  * zword prints C with fixed-width semantics (docs/pseudocode-semantics.md):
- * every value is an N-bit unsigned integer `uintN_t` (`bool` for one bit),
+ * integer values use fixed widths, scalar SSE lanes use float or double,
  * infix operators appear only where C computes the exact N-bit result, and
  * every other operation is an intrinsic whose name carries the operation and
  * the widths. A register name stands for that register's value at function
@@ -478,9 +478,12 @@ typedef struct {
     uint64_t fpcr, fpsr;
     zw_u128 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20,
         v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31;
-    /* The value an operation reads that is no register of its own: the
-     * source of an x86 bit count (`src=(uint32_t)v4`, `src=*(uint16_t*)(rcx + 8)`). */
+    /* The value an operation reads that is no register of its own: an AArch64
+     * TIndex immediate or the source of an x86 bit count (`src=(uint32_t)v4`,
+     * `src=*(uint16_t*)(rcx + 8)`). */
     uint64_t src;
+    /* AArch64 PAC-LR with a constant second modifier, including zero. */
+    uint64_t pc_modifier;
     /* The operands of an ARM effect whose roles its registers do not show,
      * in the instruction's order (`src1=v1, src2=v2, fpcr=fpcr` for
      * `fdiv d0, d1, d2`; `src1=x0, src2=5` for `ccmp x0, #5, ...`), each the
@@ -505,7 +508,7 @@ enum { ZW_rax, ZW_rcx, ZW_rdx, ZW_rbx, ZW_rsp, ZW_rbp, ZW_rsi, ZW_rdi, ZW_r8, ZW
        ZW_v27, ZW_v28, ZW_v29, ZW_v30, ZW_v31, ZW_src, ZW_src1, ZW_src2, ZW_src3, ZW_src4, ZW_value, ZW_address,
        ZW_xmm0, ZW_xmm1, ZW_xmm2, ZW_xmm3, ZW_xmm4, ZW_xmm5,
        ZW_xmm6, ZW_xmm7, ZW_xmm8, ZW_xmm9, ZW_xmm10, ZW_xmm11, ZW_xmm12, ZW_xmm13, ZW_xmm14, ZW_xmm15, ZW_mxcsr,
-       ZW_mxcsr_status };
+       ZW_mxcsr_status, ZW_pc_modifier };
 #define ZW_HAS(reg) ((zw_u128)1 << ZW_##reg)
 
 static int zw_starts(const char *s, const char *prefix) {
@@ -590,6 +593,9 @@ static int zw_a64_pac_checked(int key, int op, uint64_t pointer, uint64_t modifi
     return 1;
 }
 static zw_state zw_a64_pointer_auth(const char *name, zw_state s) {
+    /* zw_a64_pac takes at most one modifier. Never discard the signing PC
+     * and sign or authenticate with just SP. */
+    if (s.set & ZW_HAS(pc_modifier)) zr_stop("pointer authentication with PC modifier");
     const char *rest = name + sizeof("aarch64_pointer_auth_") - 1;
     int key = zw_starts(rest, "ia_") ? 0 : zw_starts(rest, "ib_") ? 1 : zw_starts(rest, "da_") ? 2
             : zw_starts(rest, "db_") ? 3 : -1;
@@ -691,6 +697,13 @@ static zw_state zw_x86_bit_count(const char *name, int bits, zw_state s) {
     zw_state o = zw_one_result(s, r);
     o.flags = f;
     return o;
+}
+
+/* Single-precision VFP and SSE inputs retain their representation. */
+static inline uint32_t zw_bits32(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return bits;
 }
 
 #if defined(__x86_64__)
@@ -806,6 +819,42 @@ static zw_state zw_x86_float(const char *name, zw_state s) {
     }
     return o;
 }
+
+/* The same SSE operations when only the scalar lane is used. Copy the
+ * representation at integer boundaries, including signed zeros and NaNs.
+ * The operation still runs under the supplied MXCSR. Its status flags
+ * and the high lanes do not reach a reader in the scalar rendering. */
+static inline float zw_as_float(uint32_t bits) {
+    float x;
+    memcpy(&x, &bits, sizeof(x));
+    return x;
+}
+static inline double zw_as_double(uint64_t bits) {
+    double x;
+    memcpy(&x, &bits, sizeof(x));
+    return x;
+}
+static inline uint64_t zw_bits64(double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+#define ZW_SCALAR_SSE(name, op, type, bits)                                          \
+    static inline type name(uint64_t control, type a, type b) {                      \
+        zw_state in = {.mxcsr = control, .xmm0 = zw_bits##bits(a),                   \
+                       .src = zw_bits##bits(b),                                      \
+                       .set = ZW_HAS(mxcsr) | ZW_HAS(xmm0) | ZW_HAS(src)};           \
+        return zw_as_##type(zw_x86_float("x86_float_bits" #bits "_" #op, in).xmm0); \
+    }
+ZW_SCALAR_SSE(zw_addss, add, float, 32)
+ZW_SCALAR_SSE(zw_subss, subtract, float, 32)
+ZW_SCALAR_SSE(zw_mulss, multiply, float, 32)
+ZW_SCALAR_SSE(zw_divss, divide, float, 32)
+ZW_SCALAR_SSE(zw_addsd, add, double, 64)
+ZW_SCALAR_SSE(zw_subsd, subtract, double, 64)
+ZW_SCALAR_SSE(zw_mulsd, multiply, double, 64)
+ZW_SCALAR_SSE(zw_divsd, divide, double, 64)
+#undef ZW_SCALAR_SSE
 #endif
 
 /* The explicit operand of an x86 one-operand multiply or divide
@@ -828,8 +877,9 @@ static uint64_t zw_explicit_operand(zw_state s, int divide) {
 /* X86WideMultiply and X86Divide at 32 and 64 bits on the operand `src`
  * gives, or a register operand of the text before it (above), x86 string
  * stores and moves (direction flag clear), CPUID and RDTSC on an x86-64
- * host, AArch64 RBIT and the x86 bit counts above. Everything else stops:
- * its operands are not all in the text. */
+ * host, AArch64 RBIT and the x86 bit counts above. AArch64 MRS, MSR and
+ * barriers also use this interface. The final zr_stop(name) reports them
+ * because replay has no model of system registers or memory ordering. */
 static zw_state zw_effect(const char *name, zw_state s) {
     zw_state o = s;
     int bits = zw_bits_of(name);

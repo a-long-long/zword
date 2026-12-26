@@ -1,0 +1,179 @@
+{
+ "rules": {
+  "decbench": "14e14b8",
+  "rust_joern": "9fd97f5",
+  "evidence": "C only"
+ },
+ "from": "Zword 0.2.3 (recorded run, 15 December 2026)",
+ "to": "Zword 0.2.4 build 64b25df59 (21 December 2026)",
+ "note": "functions_without_0_2_3_output: eligible functions with a decompilation in this run and none in the 0.2.3 run. scripts_only: the two of them that have output only because the DecBench scripts changed after 0.2.3.",
+ "sets": {
+  "sample-set": {
+   "functions_without_0_2_3_output": 0,
+   "functions_without_0_2_4_output_that_0_2_3_had": 0,
+   "metrics": {
+    "Union": {
+     "gained": 1,
+     "lost": 0,
+     "net": 1,
+     "gained_on_functions_without_0_2_3_output": 0,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {
+      "x86-64": 1
+     },
+     "lost_by_arch": {}
+    },
+    "GED": {
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_on_functions_without_0_2_3_output": 0,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {}
+    },
+    "Type": {
+     "gained": 4,
+     "lost": 0,
+     "net": 4,
+     "gained_on_functions_without_0_2_3_output": 0,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {
+      "x86-64": 3,
+      "arm": 1
+     },
+     "lost_by_arch": {}
+    },
+    "Byte": {
+     "gained": 0,
+     "lost": 0,
+     "net": 0,
+     "gained_on_functions_without_0_2_3_output": 0,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {},
+     "lost_by_arch": {}
+    }
+   }
+  },
+  "unoptimized": {
+   "functions_without_0_2_3_output": 2,
+   "functions_without_0_2_4_output_that_0_2_3_had": 0,
+   "metrics": {
+    "Union": {
+     "gained": 414,
+     "lost": 1,
+     "net": 413,
+     "gained_on_functions_without_0_2_3_output": 2,
+     "gained_on_scripts_only": 2,
+     "gained_by_arch": {
+      "x86-64": 400,
+      "arm": 14
+     },
+     "lost_by_arch": {
+      "x86-64": 1
+     }
+    },
+    "GED": {
+     "gained": 2,
+     "lost": 0,
+     "net": 2,
+     "gained_on_functions_without_0_2_3_output": 2,
+     "gained_on_scripts_only": 2,
+     "gained_by_arch": {
+      "x86-64": 2
+     },
+     "lost_by_arch": {}
+    },
+    "Type": {
+     "gained": 822,
+     "lost": 8,
+     "net": 814,
+     "gained_on_functions_without_0_2_3_output": 0,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {
+      "x86-64": 754,
+      "arm": 68
+     },
+     "lost_by_arch": {
+      "arm": 7,
+      "x86-64": 1
+     }
+    },
+    "Byte": {
+     "gained": 13,
+     "lost": 0,
+     "net": 13,
+     "gained_on_functions_without_0_2_3_output": 1,
+     "gained_on_scripts_only": 1,
+     "gained_by_arch": {
+      "x86-64": 13
+     },
+     "lost_by_arch": {}
+    }
+   },
+   "scripts_only": [
+    "O0::libbsd::libbsd.so.0.11::strnunvis_openbsd",
+    "O0::libbsd::libbsd.so.0.11::strnvis_openbsd"
+   ]
+  },
+  "optimized": {
+   "functions_without_0_2_3_output": 291,
+   "functions_without_0_2_4_output_that_0_2_3_had": 0,
+   "metrics": {
+    "Union": {
+     "gained": 140,
+     "lost": 0,
+     "net": 140,
+     "gained_on_functions_without_0_2_3_output": 57,
+     "gained_on_scripts_only": 2,
+     "gained_by_arch": {
+      "arm": 76,
+      "x86-64": 64
+     },
+     "lost_by_arch": {}
+    },
+    "GED": {
+     "gained": 55,
+     "lost": 0,
+     "net": 55,
+     "gained_on_functions_without_0_2_3_output": 53,
+     "gained_on_scripts_only": 2,
+     "gained_by_arch": {
+      "arm": 53,
+      "x86-64": 2
+     },
+     "lost_by_arch": {}
+    },
+    "Type": {
+     "gained": 156,
+     "lost": 9,
+     "net": 147,
+     "gained_on_functions_without_0_2_3_output": 4,
+     "gained_on_scripts_only": 0,
+     "gained_by_arch": {
+      "arm": 84,
+      "x86-64": 72
+     },
+     "lost_by_arch": {
+      "arm": 9
+     }
+    },
+    "Byte": {
+     "gained": 17,
+     "lost": 0,
+     "net": 17,
+     "gained_on_functions_without_0_2_3_output": 1,
+     "gained_on_scripts_only": 1,
+     "gained_by_arch": {
+      "x86-64": 17
+     },
+     "lost_by_arch": {}
+    }
+   },
+   "scripts_only": [
+    "O2-noinline::libbsd::libbsd.so.0.11::strnunvis_openbsd",
+    "O2-noinline::libbsd::libbsd.so.0.11::strnvis_openbsd"
+   ]
+  }
+ }
+}

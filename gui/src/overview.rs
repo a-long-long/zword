@@ -274,12 +274,26 @@ pub struct SymbolRow {
     /// Set for a data slot (a PE IAT entry): `address` opens as this many
     /// bytes rather than as code.
     pub bytes: Option<u64>,
+    /// The symbol as the file spells it, when `name` is its demangling:
+    /// the spelling to match against pseudocode and other tools.
+    pub raw_name: Option<String>,
+    /// How the engine demangled `name` (`demangle_scheme`), when it says.
+    pub demangle_scheme: Option<String>,
 }
 
 impl SymbolRow {
     /// The hover text for the name: where the row comes from.
     pub fn provenance(&self) -> String {
         let mut lines = Vec::new();
+        if let Some(raw) = &self.raw_name {
+            lines.push(format!("Symbol {raw}"));
+        }
+        if let Some(scheme) = &self.demangle_scheme {
+            lines.push(format!(
+                "Demangled as {}",
+                crate::mcp::states::demangle_scheme_label(scheme)
+            ));
+        }
         if let (Some(detail), Some(_)) = (&self.detail, self.address) {
             lines.push(detail.clone());
         }
@@ -529,12 +543,17 @@ fn parse_symbol(symbol: &Value) -> SymbolRow {
             None => format!("-> {library}"),
         }
     });
+    let demangled = symbol["demangled"].as_str().filter(|name| !name.is_empty());
     let mut row = SymbolRow {
-        name: symbol["demangled"]
-            .as_str()
+        name: demangled
             .or(symbol["name"].as_str())
             .map(text::display_label)
             .unwrap_or_default(),
+        raw_name: demangled
+            .and(symbol["name"].as_str())
+            .filter(|raw| Some(*raw) != demangled)
+            .map(text::display_label),
+        demangle_scheme: symbol["demangle_scheme"].as_str().map(text::display_label),
         library: text(&symbol["library"]),
         resolver: parse_address(&symbol["resolver_address"]).filter(|_| navigable),
         sources: symbol["sources"]
@@ -1896,6 +1915,39 @@ mod tests {
             .join("tests/fixtures/overview")
             .join(name);
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A recorded `read_symbols` exports page (hier-gcc-O2): the shown name
+    /// is the engine's `demangled`, the raw symbol and the scheme are kept
+    /// for the hover, and a row without them reads as before.
+    #[test]
+    fn exports_keep_the_raw_symbol_and_the_demangle_scheme() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/states/exports-schemes.json");
+        let reply: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let page = SymbolPage::parse_symbols(&reply).unwrap();
+        let row = &page.rows[0];
+        assert_eq!(row.name, "use_animal");
+        assert_eq!(row.raw_name.as_deref(), Some("_Z10use_animalPK6Animal"));
+        assert_eq!(row.demangle_scheme.as_deref(), Some("itanium_name_only"));
+        let hover = row.provenance();
+        assert!(
+            hover.starts_with("Symbol _Z10use_animalPK6Animal\n"),
+            "{hover}"
+        );
+        assert!(
+            hover.contains("Demangled as Itanium C++, name only"),
+            "{hover}"
+        );
+        let full = page.rows.iter().find(|row| row.name == "vtable for Right");
+        assert_eq!(full.unwrap().demangle_scheme.as_deref(), Some("itanium"));
+        // An older engine, or a plain C symbol: no scheme, no second name.
+        let plain = json!({"symbols": [{"name": "puts", "address": "0x10"},
+            {"name": "_Z1fv", "demangled": "f", "demangle_scheme": "klingon"}]});
+        let page = SymbolPage::parse_symbols(&plain).unwrap();
+        assert!(page.rows[0].raw_name.is_none() && page.rows[0].demangle_scheme.is_none());
+        assert!(!page.rows[0].provenance().contains("Symbol"));
+        assert!(page.rows[1].provenance().contains("Demangled as klingon"));
     }
 
     #[test]

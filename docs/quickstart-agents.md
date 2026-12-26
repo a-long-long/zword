@@ -85,6 +85,8 @@ Setup keeps every other server and setting in a file. An entry of the same name 
 
 For a per-user configuration managed with a symlink, setup checks that you own the link and its regular-file target and that other users cannot redirect the update. It keeps the symlink, writes the backup beside it, and atomically replaces the target in its own directory. Setup refuses links at a project's `.mcp.json` (which a checkout can supply), the backup file and the staging file.
 
+**Agent skill.** The repository's [`skills/zword`](../skills/zword/SKILL.md) folder is an agent skill that condenses this page and the [agent workflow](agent-workflow.md): the tool for each job, what to do on each status, paging, and citing original bytes, with the command line for agents without MCP. Copy the folder into your client's skills folder. Claude Code reads `~/.claude/skills/` for every project and `.claude/skills/` in a project.
+
 The rest of this page configures clients by hand.
 
 ## 1. Choose a transport
@@ -103,6 +105,8 @@ Two options matter for both:
 Other options: `--tools LIST` (offer fewer tools, see below), `--jobs N` (shared analysis workers, default 4), `--sweep-jobs N`, `--jobs-per-binary N`, `--max-input-bytes N` (largest importable file) and `--structured-content` (also send results as MCP `structuredContent`). `zword-mcp --help` describes them. `initialize` reports the build in `serverInfo.version` (package version, commit and target, as `--version` prints them).
 
 The HTTP listener accepts only loopback addresses (`127.0.0.1`, `::1`) and requires a bearer token on every request: the one in `ZWORD_MCP_HTTP_TOKEN`, the one in `--http-token-file` (Unix only), or a token generated and printed at start-up. Do not put it behind a proxy.
+
+Requests from web pages are refused by default. For a browser-based agent (an extension or a local page), name its exact origin with `--cors-origin ORIGIN` (repeatable; for example `--cors-origin moz-extension://ID`). Plain `http://` is accepted for `localhost`, `127.0.0.1` and `[::1]` only, and `http://localhost:PORT` trusts whatever local process binds that port. There is no wildcard, the page still needs the token, and every script of a named origin can then use the whole server: see [Browser clients](cli-reference.md#browser-clients-cors).
 
 ## 2. Configure your client
 
@@ -264,6 +268,23 @@ The debugger tools and `patch_write` are off by default. The operator turns them
 
 See the [MCP configuration examples](../examples/mcp/README.md).
 
+### Running under a host application
+
+An application that starts `zword-mcp` as its own stdio MCP server, to let its agent analyse the files its user opens, can launch it like this (one line):
+
+```text
+zword-mcp --store /abs/app-data/zword-store --tools compact --allow-path-open --call-budget-ms 5000 --max-output-bytes 65536 --idle-shutdown-secs 600
+```
+
+- `--allow-path-open` lets tools take an absolute path to any file the application's user can read, so no import root has to be set up first; `import_artifact` imports one and returns its `binary_id` (with `size`, `observed.kind` and `next`) for later calls. Use it only where the agent may read what that user may read: it is refused with `--listen`, it turns local session attachment off, and the store and Zword's private state stay unreadable (see `SECURITY.md`). On Windows a path through a reparse point is refused, so files in OneDrive or iCloud Drive folders cannot be opened by path; copy them elsewhere first. Without it, give `--import-root DIR` as above.
+- `--tools compact` keeps the definitions sent at connect small. Measured with this build (`benchmarks/results/agent-reply-sizes/`): `compact` sends 22 tools in 32,254 bytes of JSON, `core` 36 tools in 114,005 bytes, and `all` (the default) 171 tools in 344,531 bytes; with `--allow-path-open` each tool that takes a path carries one more sentence (compact 33,983 bytes).
+- `--call-budget-ms 5000` is the `budget_ms` of a call that passes none: it waits up to five seconds for index preparation before it answers `preparing` (default 2000). It is not a hard timeout; a call that has its indexes, or a decompilation, can take longer.
+- `--max-output-bytes 65536` bounds the result text of one answer; longer answers page with `next_offset` or `next_call`, or are refused with `output_limit_reached` when the tool cannot page.
+- `--idle-shutdown-secs 600` ends the server ten minutes after its last `tools/call` or `tools/list` when no sweep or index build runs; a call that arrives while it is closing is answered `server_closing`, retryable after `retry_after_ms`. The server also ends cleanly when the application closes its stdin.
+- With `--allow-path-open` no other same-user client (the Zword desktop app included) can attach to the session. Without it, `--no-local-session` keeps them out.
+
+Each option has an environment variable (`ZWORD_MCP_ALLOW_PATH_OPEN=1`, `ZWORD_MCP_CALL_BUDGET_MS`, `ZWORD_MCP_MAX_OUTPUT_BYTES`, `ZWORD_MCP_IDLE_SHUTDOWN_SECS`), and `initialize` reports the effective values under `_meta["zword/launch"]`. See the [option table](cli-reference.md#mcp-headless-mode).
+
 ## Verify two calls in a Mach-O function
 
 From a source checkout, copy `tests/fixtures/macho_fixups/lld-arm64-chained.dylib` into the server's import root. Use the `compact` catalog and give your agent this task.
@@ -349,7 +370,7 @@ The answer's `binary_id` is then the member's, and `image_selection` records wha
 
 An explicit `dyld_cache` request with `action: "select"` defaults to V2 and imports whole backing files needed by the image. Use `action: "info"` for a conservative full-family estimate. To cap captured range bytes, select with `sparse: true` and `max_cache_bytes`, then pass the returned `binary_id` to one-call tools. `budget_ms` bounds index building after selection. [Storage of a dyld cache](dyld-shared-cache.md#storage)
 
-**System calls and other kernel names.** The kernel of an Apple kernelcache has no symbol table. zword names its system call handlers from the `sysent` table as `_<name>` (`_open`, `_read`, `_mmap`), Mach traps, MIG routines and IOKit methods from their tables, and marks every such name: `name_inferred_from` says which table (`sysent`, …) and `name_confidence` how strong the inference is. Ask for a handler like any function: `decompile {"path":"iPhone.ipsw","image":"kernelcache.release!com.apple.kernel","name":"_open","budget_ms":60000}`, or list candidates with `find_function` and `"contains":true`. The pseudocode of a function with an inferred name is headed `sub_<address>`; the answer's `function` carries the name and its mark.
+**System calls and other kernel names.** Some Apple kernelcaches have a symbol table. Where names are missing, Zword can infer system call names such as `_open`, `_read` and `_mmap` from `sysent`. It can also identify Mach traps, MIG routines and IOKit methods from their tables. Check `name_inferred_from` for the source and `name_confidence` for the strength of the inference. To look up a handler, use `decompile {"path":"iPhone.ipsw","image":"kernelcache.release!com.apple.kernel","name":"_open","budget_ms":60000}`. To list candidates, use `find_function` with `"contains":true`. Pseudocode keeps the `sub_<address>` heading when the name is inferred. The answer's `function` field carries the name and its source.
 
 Containers can also be expanded step by step: `inspect_artifact` (archive members, with `name_contains` to filter), `materialize_member`, `decode_img4_payload`, `select_macho_slice`, `select_fileset_image`, `kernelcache_select_kext`, `dyld_cache` with `"action":"select"`. Bytecode (.NET, DEX, JVM, WebAssembly) has its own `*_cil_*`, `*_dex_*`, `*_jvm_*` and `*_wasm_*` tools.
 
@@ -368,6 +389,10 @@ Materialize the selected ELF member and decompile the candidate address. Pass it
 ## 4. Working rules for agents
 
 **Use saved pins first.** Pass the binary ID, function entry, and decompilation artifact ID to `read_decompilation`. Its `lines[].source` can provide a representative instruction span. When present, `lines[].call_sites` gives exact bytes for each call on the line. For exact instruction evidence from a saved graph, pass the binary ID, entry, and graph artifact ID to `read_pinned_function`. With the core catalog, select `--tools core,read_pinned_function` to include this reader. Both readers work after the input snapshot has been withdrawn. With only a file and a question, start by importing and inspecting the artifact. A client may require approval for live previews and mapped reads that prepare layouts. [Verify original bytes](agent-workflow.md#navigation-by-task)
+
+**Start at an ELF function symbol.** Pass the address directly to `decompile`. A defined function symbol in executable bytes can establish a start even if a partial index places it inside another function. When that symbol resolves the request, `address_match` is `elf_symbol`. On 32-bit ARM, a verified Thumb symbol can have an odd value. The returned address is the even instruction address. An exact indexed entry keeps its usual `entry` match in full detail.
+
+A stripped file may lack the declaration. If you know the start from a separate source, use `zword decompile <file> <address> --assume-entry` or pass `"assume_entry": true` over MCP. Check for `entry_warning` and verify the instruction set before relying on the result.
 
 **Check address ownership.** An unresolved address match means the proposed function's recovered graph has no instruction covering that address. You can still request references to the exact address. The address may also hold data, such as a table, which often decodes as plausible instructions. Check what refers to it with `xrefs` and read its bytes with `read_native_bytes`. If they show that it starts a function, pass `"assume_entry": true` to `decompile`. An `entry_warning` in that answer means that no known code reaches the address, or that the decoded code calls addresses that hold no code. `status` describes how much of the bytes decoded, not whether they are code.
 
@@ -398,6 +423,8 @@ Each index summary (`index`, `reference_index`, `function_index`) carries `compl
 A call's own time bound is never reported as `partial`: it is `status: "preparing"`.
 
 A native `decompile` answer reports pseudocode coverage in `decompilation.status`, the graph in `graph.status` and the lifted instructions in `decompilation.ir_status`. It includes `decompilation.confidence` when the saved result carries it. Check `abi_assumed_calls` and `heuristic_arity_calls` before relying on calling conventions or argument counts, even when pseudocode coverage is `complete`. Full detail adds `decompilation.ssa_status` and the counts of instructions rendered exactly, partially or opaquely.
+
+For the final SSA status, use `decompilation.ssa_status` in a full reply or `ssa_status` on a pinned `read_decompilation` page. When Zword cannot order integer and floating-point parameters, the final SSA and pseudocode statuses say `partial`. The schema 9 SSA provenance document says `partial` too under semantic bit 105 (0.2.4 profiles); a document saved under an earlier profile can still record `complete`. Check `read_decompilation_diagnostics` with the same artifact ID before relying on the printed argument order.
 
 An instruction whose semantics are not modeled prints as an `__opaque("…")` line, and every register it may write is unknown from there on (`unknown_x8_<address>`), which can hide the function's parameters. The answer names the instructions: `decompilation.unmodeled_instructions` lists the first four by address with their disassembly (`{"address":"0xfffffe000ae1c9c4","text":"mrs x8, s3_0_c13_c0_4"}`), and `unmodeled_instruction_count` is present with the list and counts the unmodeled-instruction diagnostics the decompilation kept (a decompilation keeps at most 1,024 unknown diagnostics; its diagnostics page reports `unknown_count` and `omitted_unknowns` when the text has more). On Apple code the usual one is `mrs` of the thread register (`s3_0_c13_c0_4` is `TPIDR_EL1` in the kernel, `s3_3_c13_c0_3` is `TPIDRRO_EL0` in user code): the register it writes then holds the current thread. An `mrs` writes only its destination register, so every other `unknown_<register>_<address>` is what that register held just before the instruction, and at the start of a function that is its argument.
 

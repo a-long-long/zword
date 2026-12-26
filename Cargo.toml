@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
@@ -84,7 +84,12 @@ axum = "0.8"
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive"] }
 ctr = "0.9"
-flate2 = "1.1"
+# The zlib-rs backend (zip enables it too): batch containers switch one
+# compressor between levels, which needs `Compress::set_level`.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
+# The hasher of maps keyed by what an input shapes, seeded from the
+# standard library's random keys (src/decompile/id_hash.rs).
+foldhash = { version = "0.2", default-features = false }
 hkdf = "0.12"
 hmac = "0.12"
 # Decoder, the MASM formatter, instruction info, and the encoder with its

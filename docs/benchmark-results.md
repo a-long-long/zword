@@ -2,12 +2,12 @@
 
 ## Current result: pseudocode readability against Ghidra 12.2
 
-The [pseudocode scorecard](../benchmarks/scorecard/README.md) compares Zword with a frozen Ghidra 12.2 reference. The set is 105 functions from five binaries: GNU tar, Python 3.12, notepad.exe, ntdll.dll and an Apple arm64 Mach-O. On the release-candidate build (Linux, 32 CPUs, metrics v4), Zword wins 53 functions, Ghidra wins 33 and 18 tie.
+The [pseudocode scorecard](../benchmarks/scorecard/README.md) compares Zword with a frozen Ghidra 12.2 reference. The set is 105 functions from five binaries: GNU tar, Python 3.12, notepad.exe, ntdll.dll and an Apple arm64 Mach-O. On the 0.2.4 release build (`1ba4e3e21`, Linux, 32 CPUs, metrics v4, recorded in [baseline-1ba4e3e21-m4.json](../benchmarks/scorecard/baseline-1ba4e3e21-m4.json)), Zword wins 66 functions, Ghidra wins 17 and 21 tie.
 
 The same run checks correctness:
 - All five task oracles pass.
 - Whole-binary sweeps of all five inputs decompile 34,063 functions with none failed.
-- Executed replay of decompiled tar and notepad functions passes 311 functions.
+- Executed replay of decompiled tar and notepad functions passes 339 functions.
 
 The scorecard README has the metric definitions and the command to reproduce the run.
 

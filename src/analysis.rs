@@ -16,6 +16,9 @@ use crate::pe_import_calls::{self, PeImportTransfer};
 pub use crate::thumb_it::ThumbItSlot;
 use crate::thumb_it::{ThumbItState, ThumbItStep};
 
+#[path = "analysis_arm_unapplied.rs"]
+mod arm_unapplied;
+
 const READ_CHUNK: usize = 16 * 1024;
 const MAX_CACHED_WINDOWS: usize = 4;
 const MAX_X86_INSTRUCTION_BYTES: u64 = 15;
@@ -42,6 +45,21 @@ pub const TAIL_JUMP_WARNING_PREFIX: &str = "tail jump: ";
 /// call either does not return there or control continues outside this
 /// function, and the graph is partial for it (issue #24).
 pub const FUNCTION_END_WARNING_PREFIX: &str = "function end: ";
+/// Starts the graph warning that names the relocation sites of a function
+/// that the layout of a relocatable ARM object left unapplied (see
+/// `arm32_unapplied_relocations`). The graph is partial for it.
+pub const UNAPPLIED_RELOCATION_WARNING_PREFIX: &str = "unapplied relocations: ";
+/// The graph warning of a function with two return instructions in an ELF
+/// AArch64 or ARM32 image whose sweep plans a key without the
+/// explicit-returns layer (a big-endian image, an ELF32 AArch64 one: see
+/// `Image::elf_sweep_states_returns`). A graph does not say which byte order
+/// or ELF class its image has, so this warning is what tells the profile
+/// selection of a one-function request to leave the layer out as the
+/// image's sweep does (`decompile::profile::select_rendering`).
+pub const BARE_RETURNS_WARNING: &str = "returns: a path that leaves the result register as the \
+     function received it prints `return;`, as in a sweep of this image: the text that states \
+     the register at every return is made for little-endian ELF64 AArch64 and little-endian \
+     ELF32 ARM images only";
 /// Bounds of the traversal that looks for a return path in a callee.
 const NORETURN_PROOF_LIMITS: Limits = Limits {
     max_instructions: 256,
@@ -731,7 +749,7 @@ pub(crate) enum InstructionDecoder<'a> {
         ip: u64,
         position: usize,
         /// arm64e.x1 code: decode `crate::aarch64_ext` first.
-        extensions: bool,
+        extensions: Option<aarch64::X1Decoder>,
         /// Decode TCHANGEF and TCHANGEB first ([`tindex_changes`]).
         tindex_changes: bool,
     },
@@ -797,6 +815,18 @@ pub(crate) enum InstructionDecoder<'a> {
     },
 }
 
+/// The first instruction iced decodes from `bytes` at `ip` in `bitness`-bit
+/// mode, as `Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE)
+/// .decode()` gives it. The decoder decodes where it is made: moving it out
+/// of the constructor's result first copies all of its several hundred
+/// bytes, more than the decode itself writes.
+pub(crate) fn decode_x86(bitness: u32, bytes: &[u8], ip: u64) -> iced_x86::Instruction {
+    match &mut Decoder::try_with_ip(bitness, bytes, ip, DecoderOptions::NONE) {
+        Ok(decoder) => decoder.decode(),
+        Err(error) => panic!("x86 decoder for {bitness}-bit code: {error}"),
+    }
+}
+
 impl<'a> InstructionDecoder<'a> {
     pub(crate) fn new(isa: InstructionSet, bytes: &'a [u8], ip: u64) -> Self {
         Self::with_arm32_profile(isa, bytes, ip, DecodeProfile::Parallel)
@@ -805,21 +835,32 @@ impl<'a> InstructionDecoder<'a> {
     /// The same decoder, reading the arm64e.x1 encodings of
     /// `crate::aarch64_ext` when `arm64e_x1` is set and the instruction set
     /// is A64; any other decoder is returned as it is.
-    pub(crate) fn with_arm64e_x1(mut self, arm64e_x1: bool) -> Self {
+    pub(crate) fn with_arm64e_x1(self, arm64e_x1: bool) -> Self {
+        self.with_x1_decoder(arm64e_x1.then_some(aarch64::X1Decoder::Original))
+    }
+
+    pub(crate) fn with_x1_decoder(mut self, decoder: Option<aarch64::X1Decoder>) -> Self {
         if let Self::Aarch64 { extensions, .. } = &mut self {
-            *extensions = arm64e_x1;
+            *extensions = decoder;
         }
         self
     }
 
-    /// The same decoder, reading TCHANGEF and TCHANGEB
-    /// (`aarch64_ext::decode_tindex_change`) when `active` is set and the
-    /// instruction set is A64; any other decoder is returned as it is.
-    pub(crate) fn with_tindex_changes(mut self, active: bool) -> Self {
-        if let Self::Aarch64 { tindex_changes, .. } = &mut self {
-            *tindex_changes = active;
+    /// Sets, for an A64 decoder, the extension encodings it reads (see
+    /// [`Self::with_x1_decoder`]) and whether it reads TCHANGEF and TCHANGEB
+    /// (`aarch64_ext::decode_tindex_change`); any other decoder is left as
+    /// it is. In place: an x86 decoder is several hundred bytes, which
+    /// passing it through a builder by value would copy.
+    fn set_aarch64_extensions(&mut self, x1: Option<aarch64::X1Decoder>, tindex: bool) {
+        if let Self::Aarch64 {
+            extensions,
+            tindex_changes,
+            ..
+        } = self
+        {
+            *extensions = x1;
+            *tindex_changes = tindex;
         }
-        self
     }
 
     pub(crate) fn with_arm32_profile(
@@ -840,7 +881,7 @@ impl<'a> InstructionDecoder<'a> {
                 remaining: bytes,
                 ip,
                 position: 0,
-                extensions: false,
+                extensions: None,
                 tindex_changes: false,
             },
             InstructionSet::MipsI | InstructionSet::R5900 => Self::Mips {
@@ -978,8 +1019,8 @@ impl<'a> InstructionDecoder<'a> {
                         crate::aarch64_ext::decode_tindex_change(u32::from_le_bytes(word))
                 {
                     DecodedInstruction::Aarch64Ext(instruction)
-                } else if *extensions {
-                    aarch64::decode_x1(bytes)
+                } else if let Some(decoder) = *extensions {
+                    decoder.decode(bytes)
                 } else {
                     DecodedInstruction::Aarch64(aarch64::decode(bytes), len)
                 }
@@ -1378,6 +1419,225 @@ mod arm32_elf_current {
             (InstructionSet::Arm32(ArmMode::Arm), [_, _, _, 0xef]) => true,
             _ => false,
         }
+    }
+}
+
+/// The APCS frame rules of ARM32 ELF analysis (`AnalysisProfile::Current`
+/// from the APCS analyzer on: one-function commands, and sweep v134 keys
+/// with semantic bit 97), in force wherever [`arm32_elf_current`] is,
+/// unless the analysing thread runs `AnalysisProfile::PreArm32ApcsFrames`:
+///
+/// - A32 code of a function that opens with an APCS frame push
+///   (`arm32::a32_apcs_prologue`: `PUSH {..., fp, ip, lr, pc}` among its
+///   first instructions) decodes with `DecodeProfile::Frames`: `LDM sp,
+///   {..., fp, sp, pc}` and `LDMDB fp, {..., fp, sp, pc}` return, and with
+///   a condition they branch to the nearest such return
+///   (`arm32_return_site`), where every earlier graph ended the path at an
+///   instruction without a flow. Without the push at the entry the word
+///   alone is not trusted: such a load stays the indirect branch it was
+///   (`DecodeProfile::Hints`).
+/// - The A32 `NOP` hint continues, in either case.
+/// - A direct call to a function symbol named `__gnu_mcount_nc`,
+///   `__gnu_mcount` or `mcount` that stands where the compiler's `-pg`
+///   option puts it is recorded as a profiling call
+///   ([`PROFILING_CALL_WARNING_PREFIX`], `annotate_profiling_calls`).
+mod arm32_apcs {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BEFORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            BEFORE.with(|before| before.set(previous));
+        }
+    }
+
+    /// `before` is whether the analysis is that of
+    /// `AnalysisProfile::PreArm32ApcsFrames`.
+    pub(super) fn enter(before: bool) -> Guard {
+        Guard(BEFORE.with(|cell| cell.replace(before)))
+    }
+
+    pub(super) fn active() -> bool {
+        super::arm32_elf_current::active() && !BEFORE.with(Cell::get)
+    }
+}
+
+/// Prefix of the warning that says a direct call of an ARM32 ELF function
+/// goes to the profiling entry the compiler's `-pg` option calls at the
+/// start of every function. It is evidence about the callee, not a gap of
+/// the graph: `__gnu_mcount_nc` takes the return address its caller pushed
+/// and pops it, and none of the three reads or changes an argument
+/// register.
+pub const PROFILING_CALL_WARNING_PREFIX: &str = "profiling call: ";
+
+/// The profiling entry a [`PROFILING_CALL_WARNING_PREFIX`] warning names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfilingEntry {
+    /// `__gnu_mcount_nc` (EABI): called after `PUSH {lr}`; it returns with
+    /// that word popped into LR.
+    PopsLink,
+    /// `__gnu_mcount` or `mcount`: called with the frame already made.
+    Plain,
+}
+
+impl ProfilingEntry {
+    pub(crate) fn of_name(name: &str) -> Option<Self> {
+        match name {
+            "__gnu_mcount_nc" => Some(Self::PopsLink),
+            "__gnu_mcount" | "mcount" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+}
+
+/// The call site and the entry of a [`PROFILING_CALL_WARNING_PREFIX`]
+/// warning.
+pub(crate) fn parse_profiling_call(warning: &str) -> Option<(u64, ProfilingEntry)> {
+    let rest = warning
+        .strip_prefix(PROFILING_CALL_WARNING_PREFIX)?
+        .strip_prefix("call at 0x")?;
+    let (site, rest) = rest.split_once(" to 0x")?;
+    let (_, rest) = rest.split_once(" is a call to ")?;
+    let name = rest.split(',').next()?;
+    Some((
+        u64::from_str_radix(site, 16).ok()?,
+        ProfilingEntry::of_name(name)?,
+    ))
+}
+
+/// `PUSH {lr}` in the encodings compilers emit before `bl
+/// __gnu_mcount_nc`: A32 `str lr, [sp, #-4]!` and `stmdb sp!, {lr}`, T16
+/// `push {lr}`, T32 `str lr, [sp, #-4]!`.
+fn pushes_link_only(record: &InstructionRecord) -> bool {
+    record.thumb_it.is_none()
+        && matches!(
+            record.bytes.as_slice(),
+            [0x04, 0xe0, 0x2d, 0xe5]
+                | [0x00, 0x40, 0x2d, 0xe9]
+                | [0x00, 0xb5]
+                | [0x4d, 0xf8, 0x04, 0xed]
+        )
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_push_of_lr_alone_precedes_gnu_mcount_nc() {
+    let record = |bytes: &[u8]| InstructionRecord {
+        address: 0x8000,
+        size: bytes.len() as u32,
+        bytes: RecordBytes::new(bytes),
+        text: String::new(),
+        flow: Flow::from_static("next"),
+        successors: Default::default(),
+        thumb_it: None,
+        jump_table: None,
+        go_call: None,
+        pe_import: None,
+        xbe_kernel_import: None,
+    };
+    for bytes in [
+        &0xe52d_e004_u32.to_le_bytes()[..], // A32 str lr, [sp, #-4]!
+        &0xe92d_4000_u32.to_le_bytes(),     // A32 stmdb sp!, {lr}
+        &[0x00, 0xb5],                      // T16 push {lr}
+        &[0x4d, 0xf8, 0x04, 0xed],          // T32 str lr, [sp, #-4]!
+    ] {
+        assert!(pushes_link_only(&record(bytes)), "{bytes:02x?}");
+    }
+    for bytes in [
+        &0x152d_e004_u32.to_le_bytes()[..], // strne lr, [sp, #-4]!
+        &0xe92d_4010_u32.to_le_bytes(),     // push {r4, lr}
+        &0xe92d_d800_u32.to_le_bytes(),     // push {fp, ip, lr, pc}
+        &0xe52d_c004_u32.to_le_bytes(),     // push {ip}
+        &0xe58d_e004_u32.to_le_bytes(),     // str lr, [sp, #4]
+        &[0x10, 0xb5],                      // T16 push {r4, lr}
+        &[0x00, 0xbd],                      // T16 pop {pc}
+        &[0x4d, 0xf8, 0x04, 0xcd],          // T32 str ip, [sp, #-4]!
+    ] {
+        assert!(!pushes_link_only(&record(bytes)), "{bytes:02x?}");
+    }
+}
+
+/// Record the direct calls of an ARM32 ELF `graph` that are the profiling
+/// call of code compiled with `-pg` (`arm32_apcs`): a call to a function
+/// symbol with the name of a profiling entry that stands where the
+/// compiler puts that call.
+///
+/// - `__gnu_mcount_nc` takes the return address its caller pushed: the
+///   instruction before the call, in the call's block, is `PUSH {lr}`
+///   ([`pushes_link_only`]).
+/// - `__gnu_mcount` and `mcount` are called once the frame is made: the
+///   call is in the entry block and no call precedes it there.
+///
+/// A call with a condition is not one (an A32 `BLcc`, a call in an IT
+/// block), nor is an A32 `BLX` to a Thumb entry, whose condition field is
+/// not a condition. Any other call to a function of such a name is an
+/// ordinary call: a program may name a function of its own `mcount`.
+///
+/// The call instruction, the one before it and the symbol are observed;
+/// that the symbol is the compiler's profiling entry, with the interface
+/// its name has in GCC and the Linux kernel, is inferred from the name and
+/// the call's place.
+fn annotate_profiling_calls(image: &Image, graph: &mut FunctionGraph) {
+    let entries = image.arm32_profiling_entries();
+    if entries.is_empty() {
+        return;
+    }
+    let Some(isa) = InstructionSet::for_image(image) else {
+        return;
+    };
+    // A call in the other instruction set is decoded in the graph's.
+    let isa = match (isa, graph.arm_mode) {
+        (InstructionSet::Arm32(_), Some(mode)) => InstructionSet::Arm32(mode),
+        _ => isa,
+    };
+    let mut found = Vec::new();
+    for block in &graph.blocks {
+        let entry_block = block.start == graph.entry;
+        let mut earlier_call = false;
+        let mut previous: Option<&InstructionRecord> = None;
+        for record in &block.instructions {
+            let before = previous.replace(record);
+            if record.flow != "call" {
+                continue;
+            }
+            let first_call = !std::mem::replace(&mut earlier_call, true);
+            if record.thumb_it.is_some() {
+                continue;
+            }
+            if isa == InstructionSet::Arm32(ArmMode::Arm)
+                && !matches!(record.bytes.as_slice(), [_, _, _, high] if high >> 4 == 0xe)
+            {
+                continue;
+            }
+            let Some(target) = direct_record_target(isa, record) else {
+                continue;
+            };
+            let Some((_, name)) = entries.iter().find(|(address, _)| *address == target) else {
+                continue;
+            };
+            let placed = match ProfilingEntry::of_name(name) {
+                Some(ProfilingEntry::PopsLink) => before.is_some_and(pushes_link_only),
+                Some(ProfilingEntry::Plain) => entry_block && first_call,
+                None => false,
+            };
+            if placed {
+                found.push(format!(
+                    "{PROFILING_CALL_WARNING_PREFIX}call at 0x{:x} to 0x{target:x} is a call \
+                     to {name}, the profiling entry of code compiled with -pg",
+                    record.address
+                ));
+            }
+        }
+    }
+    for warning in found {
+        push_warning(&mut graph.warnings, warning);
     }
 }
 
@@ -1853,10 +2113,9 @@ trait CodeSource {
         false
     }
 
-    /// Whether A64 code here is arm64e.x1 code, decoded with the encodings
-    /// of `crate::aarch64_ext` (`aarch64::decode_x1`).
-    fn arm64e_x1(&self) -> bool {
-        false
+    /// The x1 decoder for A64 code, if selected by the image or its view.
+    fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
+        None
     }
 }
 
@@ -1865,8 +2124,8 @@ impl CodeSource for Image {
         self.info.format == "pe"
     }
 
-    fn arm64e_x1(&self) -> bool {
-        self.is_arm64e_x1()
+    fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
+        aarch64::X1Decoder::for_image(self)
     }
 
     fn is_executable_address(&self, address: u64) -> bool {
@@ -2160,6 +2419,15 @@ pub(crate) enum AnalysisProfile {
     /// and architecture; keeps analyzer
     /// `+reachable-disassembly-elf-plt-exports-v1`.
     PreLinuxSyscalls,
+    /// `Current` as sweep v134 saved it for ARM32 ELF, and one-function
+    /// commands before the APCS analyzer: an A32 `LDM sp, {..., fp, sp, pc}`
+    /// or `LDMDB fp, {..., fp, sp, pc}` is an indirect branch without a
+    /// destination, with a condition it has no flow and ends its path, and
+    /// no call is named a profiling call (`arm32_apcs`). Plans whose
+    /// semantic key lacks bit 97 arrive here. Identical to `Current` for
+    /// every other format and architecture; keeps analyzer
+    /// `+reachable-disassembly-arm32-elf-core-v1`.
+    PreArm32ApcsFrames,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2294,6 +2562,7 @@ impl AnalysisProfile {
                 | Self::PreSignedDispatch
                 | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
+                | Self::PreArm32ApcsFrames
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2335,6 +2604,7 @@ impl AnalysisProfile {
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
+            | Self::PreArm32ApcsFrames
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -2805,6 +3075,26 @@ pub(crate) fn analyze_function_with_profile(
     if graph.call_targets.len() > crate::store::MAX_GRAPH_CALL_TARGETS {
         crate::store::note_call_target_limit(&mut graph.status, &mut graph.warnings);
     }
+    // In the layout of a relocatable ARM object, a graph without the
+    // reason is read once more for the unapplied sites its values reach.
+    if graph.arm_mode.is_some()
+        && let Some(warning) = arm32_unapplied_constant_reads(image, &graph)
+    {
+        graph.status = AnalysisStatus::Partial;
+        push_reason(&mut graph.warnings, warning);
+    }
+    // The graphs of one-function requests only, which ask for `Current`: a
+    // sweep of such an image plans a key without the explicit-returns layer
+    // and asks for an earlier profile (`PreXbeKernelImports`, which
+    // analyzes it as `Current` does), so its graphs keep their bytes.
+    if profile == AnalysisProfile::Current
+        && graph.format == "elf"
+        && matches!(graph.architecture.as_str(), "aarch64" | "arm")
+        && !image.elf_sweep_states_returns()
+        && crate::decompile::explicit_returns::has_two_returns(&graph)
+    {
+        push_kept(&mut graph.warnings, BARE_RETURNS_WARNING.to_owned());
+    }
     Ok(graph)
 }
 
@@ -2819,6 +3109,16 @@ fn analyze_whole_function(
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
     // `PreUnguardedTables`, every other profile that is `Current` here as
     // itself, and keeps the graphs it was saved with.
+    // Only `Current` itself reads the frames and profiling calls of ARM32
+    // ELF code built for the APCS (`arm32_apcs`; one-function commands and
+    // sweep v134 keys with semantic bit 97). Earlier v134 plans arrive as
+    // `PreArm32ApcsFrames`, which is `Current` without them.
+    let apcs_before = profile == AnalysisProfile::PreArm32ApcsFrames;
+    let _apcs_scope = arm32_apcs::enter(apcs_before);
+    let profile = match profile {
+        AnalysisProfile::PreArm32ApcsFrames => AnalysisProfile::Current,
+        profile => profile,
+    };
     let unguarded_tables = profile == AnalysisProfile::Current;
     let legacy_shifted_immediates = profile == AnalysisProfile::PreSignedDispatch;
     let profile = if legacy_shifted_immediates || profile == AnalysisProfile::PreUnguardedTables {
@@ -3122,6 +3422,13 @@ fn analyze_whole_function(
         annotate_plt_exports(image, &mut graph);
     }
     crate::x86_16_abi::annotate(image, &mut graph, profile);
+    if arm32_elf_core
+        && image.info.format == "elf"
+        && image.info.architecture == "arm"
+        && !apcs_before
+    {
+        annotate_profiling_calls(image, &mut graph);
+    }
     Ok(graph)
 }
 
@@ -3714,6 +4021,12 @@ fn analyze_function_as(
             format!("ARM32 mode metadata skipped: {error}"),
         );
     }
+    if graph.arm_mode.is_some()
+        && let Some(warning) = arm32_unapplied_relocations(image, &graph)
+    {
+        graph.status = AnalysisStatus::Partial;
+        push_reason(&mut graph.warnings, warning);
+    }
     if matches!(
         profile,
         AnalysisProfile::Current
@@ -3924,28 +4237,35 @@ fn annotate_callee_preserves(
 
     // Only registers named by the caller can be read after a call. Flags
     // are implicit; they count even when no instruction spells their names.
-    let words = || {
-        instructions().flat_map(|record| {
-            record
-                .text
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| !word.is_empty())
-        })
+    let words = || instructions().flat_map(|record| callee_words(&record.text));
+    // The registers named, one bit each: the scan stops once all `every`
+    // are named, as the rest of the text can name no other.
+    let named_of = |register_of: fn(&[u8]) -> Option<u32>, every: u32| {
+        let found = words()
+            .filter_map(register_of)
+            .try_fold(0_u32, |named, register| {
+                let named = named | (1 << register);
+                if named == every {
+                    std::ops::ControlFlow::Break(named)
+                } else {
+                    std::ops::ControlFlow::Continue(named)
+                }
+            });
+        match found {
+            std::ops::ControlFlow::Break(named) | std::ops::ControlFlow::Continue(named) => named,
+        }
     };
     let (arm, x86) = match image.info.architecture.as_str() {
         "aarch64" => (
-            words()
-                .filter_map(aarch64_callee_register)
-                .fold(0_u32, |named, register| named | (1 << register)),
+            named_of(aarch64_callee_register, (1 << 29) - 1),
             BTreeSet::new(),
         ),
         "x86_64" => {
-            // One bit per candidate named, then the set of their roots:
-            // every word of the function's text is looked up, so the
-            // lookup is a search of one sorted table.
-            let found = words()
-                .filter_map(x86_callee_register)
-                .fold(0_u32, |named, register| named | (1 << register));
+            // One bit per candidate named, then the set of their roots.
+            let found = named_of(
+                |word| x86_callee_register(word).map(|register| register as u32),
+                (1 << X86_CALLEE_REGISTERS.len()) - 1,
+            );
             let named = X86_CALLEE_REGISTERS
                 .iter()
                 .enumerate()
@@ -3960,7 +4280,8 @@ fn annotate_callee_preserves(
         matches!(root, "flags" | "nzcv")
             || x86.contains(root)
             || (root.starts_with('x')
-                && aarch64_callee_register(root).is_some_and(|register| arm & (1 << register) != 0))
+                && aarch64_callee_register(root.as_bytes())
+                    .is_some_and(|register| arm & (1 << register) != 0))
     };
     let mut kept = BTreeMap::new();
     let mut written = BTreeMap::new();
@@ -4026,6 +4347,15 @@ fn annotate_callee_preserves(
     }
 }
 
+/// Only ASCII letters and digits form words. Every byte of a non-ASCII
+/// character is a separator, so skipping empty runs gives the same words
+/// as splitting on characters without decoding UTF-8 on every instruction.
+fn callee_words(text: &str) -> impl Iterator<Item = &[u8]> {
+    text.as_bytes()
+        .split(|byte| !byte.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
 /// The x86-64 registers a callee may hand back unchanged outside the
 /// convention's preserved set, in the order their names are tried.
 const X86_CALLEE_REGISTERS: [&str; 15] = [
@@ -4033,53 +4363,33 @@ const X86_CALLEE_REGISTERS: [&str; 15] = [
     "r15",
 ];
 
-/// The register of [`X86_CALLEE_REGISTERS`], by position, that `word`
-/// names in an instruction's text: the first whose
-/// [`crate::callee_effects::text_names`] list it.
-fn x86_callee_register(word: &str) -> Option<usize> {
-    /// The names sorted, each with its register, the shortest and longest
-    /// name's length, and the bytes a name starts with.
-    #[allow(clippy::type_complexity)]
-    static NAMES: std::sync::OnceLock<(Vec<(String, usize)>, usize, usize, [bool; 256])> =
-        std::sync::OnceLock::new();
-    let (names, shortest, longest, first) = NAMES.get_or_init(|| {
-        let mut names: Vec<(String, usize)> = Vec::new();
-        for (register, root) in X86_CALLEE_REGISTERS.iter().enumerate() {
-            for name in crate::callee_effects::text_names(root) {
-                if !names.iter().any(|(known, _)| *known == name) {
-                    names.push((name, register));
-                }
-            }
-        }
-        names.sort();
-        let lengths = || names.iter().map(|(name, _)| name.len());
-        let (shortest, longest) = (lengths().min().unwrap_or(0), lengths().max().unwrap_or(0));
-        let mut first = [false; 256];
-        for (name, _) in &names {
-            if let Some(&byte) = name.as_bytes().first() {
-                first[usize::from(byte)] = true;
-            }
-        }
-        (names, shortest, longest, first)
-    });
-    if word.len() < *shortest
-        || word.len() > *longest
-        || !word
-            .as_bytes()
-            .first()
-            .is_some_and(|&byte| first[usize::from(byte)])
-    {
-        return None;
+/// Index in [`X86_CALLEE_REGISTERS`] of the first register named by `word`.
+/// Keep the exact historical spellings from `callee_effects::text_names`.
+/// In particular rax, rbx and rbp take the same suffixes as r8.
+fn x86_callee_register(word: &[u8]) -> Option<usize> {
+    match word {
+        b"rax" | b"raxd" | b"raxw" | b"raxb" => Some(0),
+        b"rbx" | b"rbxd" | b"rbxw" | b"rbxb" => Some(1),
+        b"rcx" | b"ecx" | b"cx" | b"cl" | b"ch" => Some(2),
+        b"rdx" | b"edx" | b"dx" | b"dl" | b"dh" => Some(3),
+        b"rsi" | b"esi" | b"si" | b"sil" => Some(4),
+        b"rdi" | b"edi" | b"di" | b"dil" => Some(5),
+        b"rbp" | b"rbpd" | b"rbpw" | b"rbpb" => Some(6),
+        b"r8" | b"r8d" | b"r8w" | b"r8b" => Some(7),
+        b"r9" | b"r9d" | b"r9w" | b"r9b" => Some(8),
+        b"r10" | b"r10d" | b"r10w" | b"r10b" => Some(9),
+        b"r11" | b"r11d" | b"r11w" | b"r11b" => Some(10),
+        b"r12" | b"r12d" | b"r12w" | b"r12b" => Some(11),
+        b"r13" | b"r13d" | b"r13w" | b"r13b" => Some(12),
+        b"r14" | b"r14d" | b"r14w" | b"r14b" => Some(13),
+        b"r15" | b"r15d" | b"r15w" | b"r15b" => Some(14),
+        _ => None,
     }
-    names
-        .binary_search_by(|(name, _)| name.as_str().cmp(word))
-        .ok()
-        .map(|at| names[at].1)
 }
 
 /// The caller's exact lowercase register spellings, with no leading zero.
-fn aarch64_callee_register(word: &str) -> Option<u32> {
-    match word.as_bytes() {
+fn aarch64_callee_register(word: &[u8]) -> Option<u32> {
+    match word {
         [b'x' | b'w', ones @ b'0'..=b'9'] => Some(u32::from(ones - b'0')),
         [b'x' | b'w', tens @ b'1'..=b'2', ones @ b'0'..=b'9'] => {
             let register = 10 * u32::from(tens - b'0') + u32::from(ones - b'0');
@@ -4169,8 +4479,7 @@ fn annotate_delay_load_jump(image: &Image, graph: &mut FunctionGraph) {
     let decode = |record: &InstructionRecord| {
         let mut buffer = [0; 15];
         let bytes = record_bytes(record, &mut buffer)?;
-        let instruction =
-            Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+        let instruction = decode_x86(64, bytes, record.address);
         (!instruction.is_invalid() && instruction.len() == bytes.len()).then_some(instruction)
     };
     let starts: BTreeMap<u64, usize> = graph
@@ -4354,7 +4663,7 @@ fn annotate_guard_dispatch_jumps(image: &Image, graph: &mut FunctionGraph) {
 fn x86_slot_jump(record: &InstructionRecord) -> Option<pe_import_calls::PeImportUse> {
     let mut buffer = [0; 15];
     let bytes = record_bytes(record, &mut buffer)?;
-    let instruction = Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+    let instruction = decode_x86(64, bytes, record.address);
     if instruction.is_invalid()
         || instruction.len() != bytes.len()
         || instruction.code() != Code::Jmp_rm64
@@ -5224,9 +5533,7 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
             };
             let mut buffer = [0; 15];
             let instruction = match record_bytes(record, &mut buffer) {
-                Some(bytes) => {
-                    Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode()
-                }
+                Some(bytes) => decode_x86(64, bytes, record.address),
                 None => iced_x86::Instruction::default(),
             };
             if instruction.is_invalid() {
@@ -5577,6 +5884,17 @@ fn named_noreturn_target(
     import_stub(image, target, isa).map(|(slot, name)| (noreturn_import_reason(slot, &name), false))
 }
 
+/// Whether a well-known name says that a direct call to `target` does not
+/// return, as it says so to the graph of a function that makes the call
+/// ([`named_noreturn_target`]): the name of the function there, or of the
+/// import its stub jumps to.
+pub(crate) fn has_noreturn_name(image: &Image, target: u64) -> bool {
+    match InstructionSet::for_image(image) {
+        Some(isa) => named_noreturn_target(image, target, isa).is_some(),
+        None => image.noreturn_names().entries.contains_key(&target),
+    }
+}
+
 /// The evidence a callee's proof gives, and whether it also needs the call
 /// site to show that nothing continues after the call.
 fn proof_evidence(proof: NoReturnProof) -> (String, bool) {
@@ -5901,6 +6219,7 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
 ///   instructions decode as `Current` reads them (bit 28).
 /// - Under [`linux_syscalls`] an ELF AArch64 `svc #0` can continue
 ///   (bit 27). The OS ABI selecting syscall numbers belongs to the image.
+/// - Under [`arm32_apcs`] an A32 APCS frame load returns (bit 26).
 ///
 /// [`tindex_changes`] does not reach proof graphs: it only decodes in the
 /// rendered traversal. [`closure_limits`] does not change a bounded proof;
@@ -5915,6 +6234,9 @@ fn proof_key(isa: InstructionSet, depth: u32) -> u32 {
     }
     if arm32_elf_current::active() {
         key |= 1 << 28;
+    }
+    if arm32_apcs::active() {
+        key |= 1 << 26;
     }
     if linux_syscalls::active() {
         key |= 1 << 27;
@@ -6730,7 +7052,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
         None
     };
     let arm_mode = isa.arm_mode();
-    let arm64e_x1 = source.arm64e_x1();
+    let arm64e_x1 = source.arm64e_x1_decoder();
     // Only the rendered traversal: a no-return proof and the closure's
     // graphs keep the earlier decoding, so that the answers the image
     // remembers (`Image::noreturn_proof`, `Image::noreturn_closure_proof`)
@@ -6744,6 +7066,21 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 | AnalysisProfile::PreArm32Parallel
         );
     let arm32_profile = match profile {
+        // A frame return is trusted where the function's own frame push
+        // is in sight (`arm32_apcs`).
+        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeWrites
+            if arm32_apcs::active() =>
+        {
+            if arm_mode == Some(ArmMode::Arm)
+                && source
+                    .read_code(entry, 4 * crate::arm32::APCS_PROLOGUE_WORDS)
+                    .is_ok_and(|bytes| crate::arm32::a32_apcs_prologue(&bytes, true))
+            {
+                DecodeProfile::Frames
+            } else {
+                DecodeProfile::Hints
+            }
+        }
         AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeWrites
             if arm32_elf_current::active() =>
         {
@@ -6886,9 +7223,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
             }
             let bytes = &bytes[..(bytes.len() as u64).min(read_end - cursor) as usize];
             let mut decoder =
-                InstructionDecoder::with_arm32_profile(isa, bytes, cursor, arm32_profile)
-                    .with_arm64e_x1(arm64e_x1)
-                    .with_tindex_changes(tindex_changes);
+                InstructionDecoder::with_arm32_profile(isa, bytes, cursor, arm32_profile);
+            decoder.set_aarch64_extensions(arm64e_x1, tindex_changes);
             let mut advanced = false;
             let mut stop_path = false;
 
@@ -7768,6 +8104,388 @@ fn covering_instruction(decoded: &DecodedInstructions, address: u64) -> Option<u
     None
 }
 
+/// In the layout zword made of a relocatable ARM object: the relocation
+/// sites of `graph` whose relocation was not applied, as the reason the
+/// graph is partial. A site is the graph's when one of its instructions
+/// holds it (a branch, a `MOVW`, an instruction of a type zword does not
+/// relocate), loads any byte of it (a literal-pool word of any width, a
+/// word behind an address a register holds), or forms an address inside it
+/// (`adr`, `add` with the PC, a `MOVW`/`MOVT` pair, a literal word that is
+/// an address; see [`arm_unapplied`]): what the instruction encodes, or
+/// what is read there, is the object's stored bytes, or the marker or trap
+/// the layout wrote, never a linked value. The site may be in data as well
+/// as in code.
+///
+/// The addresses are followed through the registers over the edges of the
+/// graph's blocks: a block starts with what every block that leads to it
+/// ends with, and the entry, like a block nothing leads to, with nothing
+/// known. Two more sites are the graph's, each named as what it is: one
+/// that begins within [`UNAPPLIED_NEAR_BYTES`] above an address the graph
+/// forms, when the graph has a load through a register that is not
+/// followed (which may be that address with an offset), and one in the 64
+/// KiB a `MOVT` over a low half that is not followed points into.
+///
+/// `None` for every other image and for a graph without such a site.
+fn arm32_unapplied_relocations(image: &Image, graph: &FunctionGraph) -> Option<String> {
+    use arm_unapplied::{AddressTracker, AddressUse, Registers, UNKNOWN_REGISTERS, join_registers};
+    let (any, unlisted) = image.arm32_unapplied_relocations();
+    if !any {
+        return None;
+    }
+    if unlisted {
+        return Some(format!(
+            "{UNAPPLIED_RELOCATION_WARNING_PREFIX}relocations of this object were not applied \
+             and the layout does not list every site: any instruction of this function may \
+             hold, load or address the object's stored bytes, not a linked value"
+        ));
+    }
+    let thumb = graph.arm_mode == Some(ArmMode::Thumb);
+    // The words a block reads addresses from are bytes of the file.
+    let word_at = |address: u64| {
+        let read = image.read_mapped_bytes(address, 4).ok()?;
+        Some(u32::from_le_bytes(read.bytes.as_slice().try_into().ok()?))
+    };
+    let mut tracker = AddressTracker::new(&word_at);
+    let step_block = |tracker: &mut AddressTracker<'_>,
+                      block: &Block,
+                      uses: &mut dyn FnMut(u64, u64, u64, AddressUse)| {
+        for instruction in &block.instructions {
+            let start = instruction.address;
+            tracker.step(
+                instruction.bytes.as_slice(),
+                start,
+                thumb,
+                instruction.thumb_it.is_some(),
+                &mut |address, width, how| uses(start, address, width, how),
+            );
+        }
+    };
+
+    // What the registers hold where each block starts: the join of what
+    // its predecessors end with. A register's set of values only grows and
+    // holds a few, so each block is walked a bounded number of times; the
+    // limit is far above that bound's use by code a compiler writes.
+    let index_of: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let mut has_predecessor = vec![false; graph.blocks.len()];
+    for block in &graph.blocks {
+        for successor in &block.successors {
+            if let Some(&index) = index_of.get(successor) {
+                has_predecessor[index] = true;
+            }
+        }
+    }
+    let mut at_start: Vec<Option<Registers>> = vec![None; graph.blocks.len()];
+    let mut pending = BTreeSet::new();
+    for (index, block) in graph.blocks.iter().enumerate() {
+        if block.start == graph.entry || !has_predecessor[index] {
+            at_start[index] = Some(UNKNOWN_REGISTERS);
+            pending.insert(index);
+        }
+    }
+    let mut walks_left = UNAPPLIED_WALKS_PER_BLOCK * graph.blocks.len() + 256;
+    loop {
+        let Some(index) = pending.pop_first() else {
+            // Blocks only a cycle leads to that nothing above reaches.
+            let Some(unreached) = at_start.iter().position(Option::is_none) else {
+                break;
+            };
+            at_start[unreached] = Some(UNKNOWN_REGISTERS);
+            pending.insert(unreached);
+            continue;
+        };
+        if walks_left == 0 {
+            return Some(format!(
+                "{UNAPPLIED_RELOCATION_WARNING_PREFIX}relocations of this object were not \
+                 applied, and the search for the sites this function loads or addresses \
+                 reached its work limit over the function's {} blocks: any of its \
+                 instructions may load or address the object's stored bytes, not a linked \
+                 value",
+                graph.blocks.len()
+            ));
+        }
+        walks_left -= 1;
+        let block = &graph.blocks[index];
+        tracker.enter(
+            at_start[index]
+                .as_ref()
+                .expect("a pending block has a start"),
+        );
+        step_block(&mut tracker, block, &mut |_, _, _, _| {});
+        let at_end = *tracker.registers();
+        for successor in &block.successors {
+            let Some(&next) = index_of.get(successor) else {
+                continue;
+            };
+            let changed = match &mut at_start[next] {
+                Some(registers) => join_registers(registers, &at_end),
+                empty => {
+                    *empty = Some(at_end);
+                    true
+                }
+            };
+            if changed {
+                pending.insert(next);
+            }
+        }
+    }
+
+    // Site -> (type, instruction, how the instruction reaches it). Of
+    // several instructions the one that says most of the site names it.
+    let mut sites: BTreeMap<u64, (u32, u64, UnappliedReach)> = BTreeMap::new();
+    let mut reach = |site: u64, kind: u32, instruction: u64, how: UnappliedReach| {
+        let reached = sites.entry(site).or_insert((kind, instruction, how));
+        if how < reached.2 {
+            *reached = (kind, instruction, how);
+        }
+    };
+    // Sites near an address formed, which count when a load of the
+    // function is not followed.
+    let mut near = Vec::new();
+    tracker.forget_unfollowed_loads();
+    for (block, registers) in graph.blocks.iter().zip(&at_start) {
+        for instruction in &block.instructions {
+            let start = instruction.address;
+            let end = start + u64::from(instruction.size);
+            if let Some((site, kind)) = image.arm32_unapplied_relocation(start, end) {
+                reach(site, kind, start, UnappliedReach::Held);
+            }
+        }
+        tracker.enter(registers.as_ref().expect("every block has a start"));
+        step_block(
+            &mut tracker,
+            block,
+            &mut |instruction, address, width, how| {
+                let end = address.saturating_add(width);
+                match how {
+                    AddressUse::Load => {
+                        if let Some((site, kind)) = arm32_unapplied_site_in(image, address, end) {
+                            reach(site, kind, instruction, UnappliedReach::Loaded);
+                        }
+                    }
+                    AddressUse::Form => {
+                        if let Some((site, kind)) = arm32_unapplied_site_in(image, address, end) {
+                            reach(site, kind, instruction, UnappliedReach::Addressed);
+                        } else if let Some((site, kind)) = image.arm32_unapplied_relocation(
+                            address,
+                            address.saturating_add(UNAPPLIED_NEAR_BYTES),
+                        ) {
+                            near.push((site, kind, instruction, site - address));
+                        }
+                    }
+                    AddressUse::High => {
+                        if let Some((site, kind)) = arm32_unapplied_site_in(image, address, end) {
+                            reach(site, kind, instruction, UnappliedReach::UpperHalf);
+                        }
+                    }
+                }
+            },
+        );
+    }
+    if tracker.has_unfollowed_load() {
+        for (site, kind, instruction, above) in near {
+            reach(site, kind, instruction, UnappliedReach::Near(above));
+        }
+    }
+    if sites.is_empty() {
+        return None;
+    }
+    let listed = sites
+        .iter()
+        .take(4)
+        .map(|(site, &(kind, instruction, how))| {
+            let name = arm32_relocation_text(kind);
+            match how {
+                UnappliedReach::Held => format!("{name} at 0x{site:x}"),
+                UnappliedReach::Loaded => {
+                    format!("{name} at 0x{site:x}, loaded by the instruction at 0x{instruction:x}")
+                }
+                UnappliedReach::Addressed => format!(
+                    "{name} at 0x{site:x}, whose address the instruction at 0x{instruction:x} \
+                     forms or loads as a word"
+                ),
+                UnappliedReach::Near(above) => format!(
+                    "{name} at 0x{site:x}, {above} bytes above an address the instruction at \
+                     0x{instruction:x} forms or loads as a word, in a function with loads \
+                     through registers that are not followed"
+                ),
+                UnappliedReach::UpperHalf => format!(
+                    "{name} at 0x{site:x}, in the 64 KiB the instruction at 0x{instruction:x} \
+                     sets the upper half of an address to, over a lower half that is not \
+                     followed"
+                ),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "{UNAPPLIED_RELOCATION_WARNING_PREFIX}{} relocation sites of this function were not \
+         applied by the object layout, so what is read there is the object's stored bytes (or \
+         the marker or trap the layout wrote for a branch), not a linked target or address: \
+         {listed}{}",
+        sites.len(),
+        if sites.len() > 4 { "; ..." } else { "" }
+    ))
+}
+
+/// How a function reaches a relocation site that was not applied, the one
+/// that says most first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UnappliedReach {
+    /// An instruction holds the site.
+    Held,
+    /// An instruction loads bytes of it.
+    Loaded,
+    /// An instruction forms an address inside it.
+    Addressed,
+    /// It begins this many bytes above an address formed.
+    Near(u64),
+    /// It lies where a `MOVT` over an unknown low half points.
+    UpperHalf,
+}
+
+/// The bytes above an address a function forms in which a relocation site
+/// is taken as within reach of the function's loads that are not followed.
+const UNAPPLIED_NEAR_BYTES: u64 = 8;
+
+/// Walks of a block, per block of the function, that the search for loads
+/// of unapplied sites makes before it gives up. A walk follows a change in
+/// what a register may hold where the block starts, and each of the 15
+/// registers changes at most `MAX_VALUES + 2` times.
+const UNAPPLIED_WALKS_PER_BLOCK: usize = 16;
+
+fn arm32_relocation_text(kind: u32) -> String {
+    crate::elf_rel::arm_relocation_name(kind)
+        .map_or_else(|| format!("type {kind}"), |name| format!("{name} ({kind})"))
+}
+
+/// The bytes a relocation of type `kind` covers at its site: one and two
+/// for `R_ARM_ABS8` and `R_ARM_ABS16`, a word for every other type (the
+/// 16-bit Thumb branches are sites of code, which an instruction holds).
+fn arm32_relocation_width(kind: u32) -> u64 {
+    match kind {
+        8 => 1,
+        5 => 2,
+        _ => 4,
+    }
+}
+
+/// The first unapplied relocation site of which `start..end` holds a byte:
+/// (address, type). A load into the middle of a site reads it too.
+fn arm32_unapplied_site_in(image: &Image, start: u64, end: u64) -> Option<(u64, u32)> {
+    let mut from = start.saturating_sub(3);
+    while let Some((site, kind)) = image.arm32_unapplied_relocation(from, end) {
+        if site + arm32_relocation_width(kind) > start {
+            return Some((site, kind));
+        }
+        from = site + 1;
+    }
+    None
+}
+
+/// The backstop of [`arm32_unapplied_relocations`], which needs no
+/// tracking of registers: in the layout of a relocatable ARM object with
+/// unapplied sites, the sites that `graph` reads at an address the
+/// decompiler's own values make a constant (what its text prints as
+/// `*(uint32_t*)(g_1005c + 0x30)`, with the word the file holds at
+/// `g_1005c`), whatever instructions formed it.
+/// Any byte of a site counts. `None` for every other image, for a layout
+/// that does not list its sites (every graph of it has the reason already),
+/// for a graph that has the reason, and for one that reads no site so.
+///
+/// The graph is decompiled for this under the current profile and without
+/// the image's names, which no address depends on.
+fn arm32_unapplied_constant_reads(image: &Image, graph: &FunctionGraph) -> Option<String> {
+    use crate::decompile::pipeline;
+    if image.arm32_unapplied_relocations() != (true, false)
+        || graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with(UNAPPLIED_RELOCATION_WARNING_PREFIX))
+    {
+        return None;
+    }
+    let output = pipeline::run(graph, &pipeline::Context::current());
+    let pipeline::SsaDocument::Pruned(ssa) = &output.ssa else {
+        return None;
+    };
+    // Site -> (type, address read, bytes read).
+    let mut sites: BTreeMap<u64, (u32, u64, u64)> = BTreeMap::new();
+    // An address the function loads is a word of the file, as it is for
+    // the register tracking.
+    let stored = |address: u64, bytes: u16| {
+        let read = image.read_mapped_bytes(address, usize::from(bytes)).ok()?;
+        let mut word = [0; 16];
+        word.get_mut(..read.bytes.len())?
+            .copy_from_slice(read.bytes.as_slice());
+        (read.bytes.len() == usize::from(bytes)).then(|| u128::from_le_bytes(word))
+    };
+    for (address, bytes) in ssa.function.constant_reads(&stored) {
+        if let Some((site, kind)) =
+            arm32_unapplied_site_in(image, address, address.saturating_add(bytes))
+        {
+            sites.entry(site).or_insert((kind, address, bytes));
+        }
+    }
+    if sites.is_empty() {
+        return None;
+    }
+    let listed = sites
+        .iter()
+        .take(4)
+        .map(|(site, &(kind, address, bytes))| {
+            format!(
+                "{} at 0x{site:x}, of which the function reads {bytes} bytes at 0x{address:x}",
+                arm32_relocation_text(kind)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "{UNAPPLIED_RELOCATION_WARNING_PREFIX}{} relocation sites that this function reads at \
+         constant addresses were not applied by the object layout, so what is read there is \
+         the object's stored bytes, not a linked target or address: {listed}{}",
+        sites.len(),
+        if sites.len() > 4 { "; ..." } else { "" }
+    ))
+}
+
+/// A warning that is the reason a graph is partial, kept whatever else the
+/// graph warns of: past [`MAX_WARNINGS`] it takes the place of the last
+/// warning kept, and the note that warnings were omitted stays.
+fn push_reason(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(message);
+        return;
+    }
+    warnings.truncate(MAX_WARNINGS);
+    warnings[MAX_WARNINGS - 1] = message;
+    warnings.push("additional warnings omitted after limit".to_owned());
+}
+
+/// A warning the decompiler reads, kept whatever else the graph warns of:
+/// in a graph that has every warning it keeps it takes the place of the
+/// last one, or of the one before where the last is the reason the graph
+/// is partial ([`push_reason`], which comes first), which stays: the two
+/// never share a place.
+fn push_kept(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(message);
+        return;
+    }
+    let last = MAX_WARNINGS - 1;
+    let place = if warnings[last].starts_with(UNAPPLIED_RELOCATION_WARNING_PREFIX) {
+        last - 1
+    } else {
+        last
+    };
+    warnings[place] = message;
+}
+
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
@@ -8375,6 +9093,33 @@ mod tests {
     }
 
     #[test]
+    fn callee_words_match_the_character_split() {
+        let check = |text: &str| {
+            let prior = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::as_bytes);
+            assert!(callee_words(text).eq(prior), "{text:?}");
+        };
+        for ch in (0..=127u8)
+            .map(char::from)
+            .chain(['é', '字', '💡', '\u{301}'])
+        {
+            check(&format!("{ch}rcx{ch}x18{ch}{ch}rdx{ch}w28{ch}"));
+        }
+        for text in [
+            "",
+            "_é…",
+            "mov r8d, [rax+rcx*8]",
+            "RAX_r8dX_x1_hi_w08",
+            "ｒax、r８b x１２ r\u{430}x",
+            "r8éx0💡rdx字w28",
+        ] {
+            check(text);
+        }
+    }
+
+    #[test]
     fn x86_callee_registers_match_the_text_names() {
         let aliases: Vec<_> = X86_CALLEE_REGISTERS
             .iter()
@@ -8384,7 +9129,7 @@ mod tests {
             "", "flags", "rsp", "rip", "eax", "ax", "al", "ah", "ebx", "bl", "ebp", "bpl", "spl",
             "esi", "si", "sil", "edi", "di", "dil", "ecx", "cx", "cl", "ch", "edx", "dx", "dl",
             "dh", "mov", "qword", "ptr", "RAX", "Rcx", "r", "rd", "r8l", "r16", "r7", "r08",
-            "xmm0", "rcxd", "cxx", "ｒax",
+            "xmm0", "rcxd", "cxx", "ｒax", "bx", "bh", "bp", "r８b",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -8398,14 +9143,25 @@ mod tests {
         }
         for word in words {
             let prior = aliases.iter().position(|names| names.contains(&word));
-            assert_eq!(x86_callee_register(&word), prior, "{word:?}");
+            assert_eq!(x86_callee_register(word.as_bytes()), prior, "{word:?}");
         }
         // Every name of every register is found, under the first register
         // that lists it.
         for names in &aliases {
             for name in names {
                 let first = aliases.iter().position(|names| names.contains(name));
-                assert_eq!(x86_callee_register(name), first, "{name:?}");
+                assert_eq!(x86_callee_register(name.as_bytes()), first, "{name:?}");
+                // A longer word containing an alias may itself name a
+                // register. Compare every one-byte extension to the lists.
+                for ch in (0..=127u8)
+                    .filter(u8::is_ascii_alphanumeric)
+                    .map(char::from)
+                {
+                    for word in [format!("{ch}{name}"), format!("{name}{ch}")] {
+                        let prior = aliases.iter().position(|names| names.contains(&word));
+                        assert_eq!(x86_callee_register(word.as_bytes()), prior, "{word:?}");
+                    }
+                }
             }
         }
     }
@@ -8433,7 +9189,7 @@ mod tests {
                 .iter()
                 .position(|names| names.contains(&word))
                 .map(|register| register as u32);
-            assert_eq!(aarch64_callee_register(&word), prior, "{word:?}");
+            assert_eq!(aarch64_callee_register(word.as_bytes()), prior, "{word:?}");
         }
     }
 

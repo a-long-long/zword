@@ -1167,8 +1167,14 @@ pub(crate) fn build_with_limits(
     // fileset view holds the collection's strings at their true addresses,
     // with file offsets into the collection. A relocatable object is listed
     // as it is stored (observed section offsets), not through its layout.
-    let opened = match nav_format::resolve_observed(root, snapshot)? {
-        crate::native_view::ImageSource::Fileset { parent, .. } => {
+    let source = nav_format::resolve_observed(root, snapshot)?;
+    if matches!(source, crate::native_view::ImageSource::FilesetX1 { .. }) {
+        // Indexing the parent would otherwise skip the V2 eligibility check.
+        source.open()?.verify_fileset_x1_view(binary_id)?;
+    }
+    let opened = match source {
+        crate::native_view::ImageSource::Fileset { parent, .. }
+        | crate::native_view::ImageSource::FilesetX1 { parent, .. } => {
             nav_format::open_source(crate::native_view::ImageSource::Native(parent))?
         }
         source => nav_format::open_source(source)?,
@@ -2039,6 +2045,10 @@ const BUILD_REFERENCES: &str = "Run prepare_sweep, then run_sweep_slice until pe
      build_reference_index with include_data: true (CLI: sweep-prepare, sweep-run, xref-build \
      --include-data). Then repeat this call.";
 
+/// How often `references_to_strings` chooses again when a build replaced the
+/// index it chose before it could be opened.
+const REPLACED_INDEX_RETRIES: usize = 3;
+
 const UNSUPPORTED_REFERENCES: &str = "The reference index records data references for x86-64 and \
      AArch64 code only, so the users of a string in this image cannot be listed. Look for the \
      string's address in the pseudocode or instructions of candidate functions (decompile_at, \
@@ -2057,28 +2067,33 @@ fn lacks_data_references(architecture: &str) -> bool {
         || crate::m68k::is_m68k(architecture)
 }
 
-/// Choose the data-reference index that covers the most graphs.
+/// Choose the data-reference index that covers the most graphs, among every
+/// reference index file of the binary however many there are (the store
+/// catalog's listing is cut, this is not). Of equals, an index that stopped
+/// at no bound comes first, then the first in ID order.
 pub fn find_data_reference_index(root: &Path, binary_id: &str) -> Result<ReferenceIndexSummary> {
     validate_binary_id(binary_id)?;
-    let ids = match object_directory(root, binary_id, false) {
-        Ok(directory) => index_ids(&directory, "references-")?,
-        Err(_) => Vec::new(),
-    };
     let mut readable = 0;
     let mut best: Option<references::ReferenceIndex> = None;
-    for index_id in ids {
-        let Ok(page) = references::page(root, binary_id, &index_id, 0, 0, 1) else {
-            continue;
-        };
-        readable += 1;
-        let index = page.index;
-        if index.metadata.schema_version == 4
-            && best.as_ref().is_none_or(|best| {
-                index.metadata.coverage.graphs_indexed > best.metadata.coverage.graphs_indexed
-            })
-        {
-            best = Some(index);
-        }
+    if let Ok(directory) = object_directory(root, binary_id, false) {
+        references::each_index_id(&directory, |index_id| {
+            let Ok(index) = references::describe(root, binary_id, index_id) else {
+                return;
+            };
+            readable += 1;
+            let rank = |index: &references::ReferenceIndex| {
+                (
+                    std::cmp::Reverse(index.metadata.coverage.graphs_indexed),
+                    index.metadata.coverage.budget_limited,
+                    index.index_id.clone(),
+                )
+            };
+            if index.metadata.schema_version == 4
+                && best.as_ref().is_none_or(|best| rank(&index) < rank(best))
+            {
+                best = Some(index);
+            }
+        })?;
     }
     Ok(match best {
         Some(index) => ReferenceIndexSummary {
@@ -2129,14 +2144,14 @@ pub fn references_to_strings(
     );
     let strings = page(root, binary_id, string_index_id, query, offset, limit)?;
     let unsupported = lacks_data_references(&strings.index.metadata.architecture);
-    let summary = match reference_index_id {
+    let mut summary = match reference_index_id {
         _ if unsupported => ReferenceIndexSummary {
             state: ReferenceIndexState::UnsupportedArchitecture,
             index: None,
             next: Some(UNSUPPORTED_REFERENCES),
         },
         Some(index_id) => {
-            let index = references::page(root, binary_id, index_id, 0, 0, 1)?.index;
+            let index = references::describe(root, binary_id, index_id)?;
             if index.metadata.schema_version == 4 {
                 ReferenceIndexSummary {
                     state: ReferenceIndexState::Ready,
@@ -2153,6 +2168,35 @@ pub fn references_to_strings(
         }
         None => find_data_reference_index(root, binary_id)?,
     };
+    // Opened at the first string that has an address, and once for all of
+    // them: opening reads and verifies the index's whole manifest.
+    let mut opened: Option<references::OpenIndex> = None;
+    // An index chosen here can be replaced by a build that finishes between
+    // the choice and the first read. It is then opened now and, if its file
+    // is gone, chosen again; an index the caller named is not exchanged.
+    if reference_index_id.is_none()
+        && summary.state == ReferenceIndexState::Ready
+        && strings
+            .strings
+            .iter()
+            .any(|string| string.address.is_some())
+    {
+        for _ in 0..REPLACED_INDEX_RETRIES {
+            let Some(index) = summary.index.as_ref() else {
+                break;
+            };
+            match references::open(root, binary_id, &index.index_id) {
+                Ok(reader) => {
+                    opened = Some(reader);
+                    break;
+                }
+                Err(_) if references::is_absent(root, binary_id, &index.index_id) => {
+                    summary = find_data_reference_index(root, binary_id)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let ready = summary
         .index
         .as_ref()
@@ -2174,14 +2218,11 @@ pub fn references_to_strings(
             match entry.string.address {
                 None => entry.references_state = StringReferenceState::Unmapped,
                 Some(address) => {
-                    let found = references::page(
-                        root,
-                        binary_id,
-                        &index.index_id,
-                        address,
-                        0,
-                        max_references,
-                    )?;
+                    let reader = match &mut opened {
+                        Some(reader) => reader,
+                        None => opened.insert(references::open(root, binary_id, &index.index_id)?),
+                    };
+                    let found = reader.page(address, 0, max_references)?;
                     entry.reference_total = found.total;
                     entry.references_next_offset = found.next_offset;
                     entry.references_state = if found.total == 0 {

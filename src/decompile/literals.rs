@@ -18,12 +18,15 @@
 //! citation stays checkable. A string is read only from a section that is
 //! neither writable nor executable: the bytes cannot change at run time.
 //!
-//! Each rendered constant is one token, as the address it replaces was, so
-//! the derived documents a replay of the recorded callee answers checks
-//! (which do not record these answers) are the same either way.
+//! Even when the literal itself is one token, a data name can change
+//! declarations and the token count in provenance. Eligible Mach-O
+//! AArch64 sweeps under bit 117 and ELF or PE sweeps under bit 105
+//! keep image answers for replay. See the callee log format.
 //!
-//! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
-//! are looked up and at most [`MAX_BYTES`] section bytes read.
+//! The pass looks up at most [`MAX_CONSTANTS`] constants per function.
+//! Bit 105 limits forward probes to [`MAX_BYTES`] bytes, including the
+//! preceding byte of each probe. Earlier profiles keep their original
+//! requests at the limit to reproduce stored text.
 
 use std::collections::HashMap;
 
@@ -35,12 +38,12 @@ use crate::ir::BinaryOp;
 
 /// Distinct constants looked up per function.
 pub const MAX_CONSTANTS: usize = 128;
-/// Section bytes read per function.
+/// Per-function budget for forward string probes.
 pub const MAX_BYTES: usize = 128 * 1024;
 /// Bytes searched for the end of one string.
 pub const MAX_STRING_BYTES: usize = 4096;
 /// Bytes read first for one string; a longer one is read again whole.
-const FIRST_READ_BYTES: usize = 256;
+pub(crate) const FIRST_READ_BYTES: usize = 256;
 /// Characters of a string printed; a longer one is cut and says so.
 pub const MAX_SHOWN_CHARS: usize = 200;
 /// Uses followed from one constant through phis, selects and extensions.
@@ -61,6 +64,53 @@ pub struct StringWindow {
     pub pure: bool,
     /// UTF-16 strings are looked for (PE, where `wchar_t` is 16 bits).
     pub wide: bool,
+}
+
+impl StringWindow {
+    fn is_utf16(&self, address: u64) -> bool {
+        self.wide && !self.pure && address.is_multiple_of(2) && self.bytes.get(1) == Some(&0)
+    }
+
+    /// A failed PE probe whose result cannot change with more bytes.
+    /// A zero byte in a UTF-16 code unit is not a terminator.
+    pub(crate) fn rejects_retry(&self, address: u64) -> bool {
+        if !self.wide || self.pure || self.bytes.len() != FIRST_READ_BYTES {
+            return false;
+        }
+        let terminated = if self.is_utf16(address) {
+            self.bytes.chunks_exact(2).any(|unit| unit == [0, 0])
+        } else {
+            self.bytes.contains(&0)
+        };
+        terminated && string_literal(self, address).is_none()
+    }
+}
+
+/// Evidence from a string probe in the readable-structure layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowAnswer {
+    /// The observed section window, which may be shorter than requested.
+    Bytes(StringWindow),
+    /// A retry returned all requested bytes. The first probe already
+    /// contains the terminator and proves the parse failed. The retry
+    /// charges its full requested size without retaining the unused tail.
+    RejectedFullRead,
+}
+
+impl WindowAnswer {
+    pub(crate) fn charged_len(&self, max: usize) -> usize {
+        match self {
+            Self::Bytes(window) => window.bytes.len(),
+            Self::RejectedFullRead => max,
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Option<StringWindow> {
+        match self {
+            Self::Bytes(window) => Some(window),
+            Self::RejectedFullRead => None,
+        }
+    }
 }
 
 /// How a table name may be used when its address is an operand.
@@ -89,6 +139,14 @@ pub trait LiteralSource {
     /// reads as starting after a NUL.
     fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
         self.string_window(address, max)
+    }
+    /// Retry a failed full first probe in the readable-structure layer.
+    /// By default this returns the original layered window. A replay can
+    /// instead preserve a proved rejection and the full charge of `max`.
+    /// Return none only when the read was unsuccessful.
+    fn layer_literal_retry(&self, address: u64, max: usize) -> Option<WindowAnswer> {
+        self.layer_string_window(address, max)
+            .map(WindowAnswer::Bytes)
     }
     /// The data object a symbol table or export names at or around
     /// `address`: its start and name. An interior address is answered only
@@ -155,8 +213,10 @@ pub struct Stats {
     /// Constants rendered as strings and as names.
     pub strings: u32,
     pub names: u32,
-    /// Constants looked up and section bytes read.
+    /// Constants looked up.
     pub examined: u32,
+    /// Forward probes including retries and one preceding byte per success.
+    /// Separate name checks and backward reads for shared tails are excluded.
     pub bytes_read: u32,
     /// A bound of the function was reached: later constants keep their
     /// addresses.
@@ -216,6 +276,22 @@ impl Constants {
 
     pub fn get(&self, value: ValueId) -> Option<&Shown> {
         self.shown.get(&value)
+    }
+
+    /// Whether a constant printed as a name, not a string, has `name` as
+    /// one of its identifiers.
+    pub fn names_identifier(&self, name: &str) -> bool {
+        self.shown
+            .values()
+            .chain(self.places.values())
+            .chain(self.slot_values.values())
+            .filter(|shown| shown.shape != Shape::String)
+            .any(|shown| {
+                shown
+                    .text
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == name)
+            })
     }
 
     pub fn contains(&self, value: ValueId) -> bool {
@@ -440,18 +516,17 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, false, false)
+    resolve_layered(function, callees, function_starts, hook, None)
 }
 
-/// As `resolve_hooked`; with `import_slots` (the use-types layer) the loads
-/// of import pointer slots are named too (`Constants::slot_value`).
+/// As `resolve_hooked`, with the selected profile's read limit and names.
+/// Unprofiled callers retain the original window requests.
 pub(crate) fn resolve_layered(
     function: &Function,
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
-    import_slots: bool,
-    code_addresses: bool,
+    profile: Option<&super::profile::SemanticProfile>,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -476,6 +551,10 @@ pub(crate) fn resolve_layered(
     if candidates.is_empty() {
         return out;
     }
+    let bounded_reads = profile.is_some_and(|p| p.has_ssa_provenance());
+    let names = profile.filter(|p| p.has_names());
+    let import_slots = names.is_some_and(|p| p.has_use_types());
+    let code_addresses = names.is_some_and(|p| p.has_code_addresses());
     let users = users(function);
     let reserved = Reserved::new(function);
     for id in candidates {
@@ -497,17 +576,33 @@ pub(crate) fn resolve_layered(
         let string = (!uses.address && !uses.offset && !uses.compare)
             .then(|| {
                 // A short read first: most strings end within it.
-                let mut read = |max: usize| {
-                    let max = max.min(MAX_BYTES - out.stats.bytes_read as usize);
-                    let window = if function_starts {
-                        source.layer_string_window(address, max)?
+                let mut read = |max: usize, retry: bool| {
+                    let left = MAX_BYTES.checked_sub(out.stats.bytes_read as usize);
+                    let available = if bounded_reads {
+                        // Each successful probe also charges the preceding byte.
+                        left?.checked_sub(1)?
                     } else {
-                        source.string_window(address, max)?
+                        // With exactly 256 left, a full first probe charged 257.
+                        // Released builds wrapped the subtraction and requested
+                        // the full retry. Preserve that request in every build.
+                        left.unwrap_or(max)
                     };
-                    out.stats.bytes_read += window.bytes.len() as u32 + 1;
-                    Some(window)
+                    let max = max.min(available);
+                    let answer = if function_starts && retry {
+                        source.layer_literal_retry(address, max)?
+                    } else if function_starts {
+                        WindowAnswer::Bytes(source.layer_string_window(address, max)?)
+                    } else {
+                        WindowAnswer::Bytes(source.string_window(address, max)?)
+                    };
+                    out.stats.bytes_read += answer.charged_len(max) as u32 + 1;
+                    // A retry may consume the last byte on the last constant.
+                    if bounded_reads && out.stats.bytes_read as usize == MAX_BYTES {
+                        out.stats.limited = true;
+                    }
+                    answer.into_bytes()
                 };
-                let window = read(FIRST_READ_BYTES)?;
+                let window = read(FIRST_READ_BYTES, false)?;
                 let ended = window.bytes.len() < FIRST_READ_BYTES
                     || (!window.wide && window.bytes.contains(&0));
                 if let Some(literal) = string_literal(&window, address) {
@@ -516,7 +611,7 @@ pub(crate) fn resolve_layered(
                 if ended {
                     return None;
                 }
-                string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
+                string_literal(&read(MAX_STRING_BYTES.saturating_add(2), true)?, address)
             })
             .flatten();
         if let Some(literal) = string {
@@ -813,7 +908,7 @@ pub struct Literal {
 pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
     let bytes = &window.bytes;
     let starts = window.pure || matches!(window.previous, None | Some(0));
-    if window.wide && !window.pure && address.is_multiple_of(2) && bytes.get(1) == Some(&0) {
+    if window.is_utf16(address) {
         if !starts || bytes.first() == Some(&0) {
             return None;
         }
@@ -1013,6 +1108,11 @@ pub(crate) fn identifier(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether `name` is one of the [`RESERVED_WORDS`].
+pub(crate) fn reserved_word(name: &str) -> bool {
+    RESERVED_WORDS.contains(&name)
 }
 
 /// The C keywords and type names a text gives a meaning of its own (see

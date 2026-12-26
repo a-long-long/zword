@@ -1269,3 +1269,83 @@ fn a_stored_macho_graph_selects_its_profile_without_printing_a_name() {
         selected
     );
 }
+
+/// The comparison that writes nothing out answers as writing the
+/// identifier out and comparing it does.
+#[test]
+fn a_name_is_compared_with_its_identifier_as_it_is_written() {
+    let long = "a".repeat(MAX_NAME_BYTES + 3);
+    let cut = c_identifier(&long);
+    let names = [
+        "",
+        "malloc",
+        "malloc@plt",
+        "sub_1000",
+        "_start",
+        "_",
+        "__",
+        "a_",
+        "a__",
+        "9lives",
+        "std::string",
+        "std::",
+        "~Foo",
+        "foo.cold",
+        "foo..",
+        "s::t",
+        "\u{e9}t\u{e9}",
+        long.as_str(),
+    ];
+    for name in names {
+        let written = c_identifier(name);
+        for shown in names.iter().copied().chain([
+            written.as_str(),
+            cut.as_str(),
+            "s",
+            "sub_",
+            "malloc_plt",
+            "foo_cold",
+        ]) {
+            assert_eq!(
+                identifier_is(name, shown),
+                written == shown,
+                "{name:?} {shown:?}"
+            );
+        }
+    }
+}
+
+/// What the census of the stubs leans on when it holds only some printed
+/// names against the stubs' names: a name within the bound whose
+/// identifier ends in `_plt` ends in `plt` before the bytes that are no
+/// letter or digit.
+#[test]
+fn a_name_whose_identifier_ends_in_plt_ends_so_itself() {
+    let long = format!("{}_plt", "a".repeat(MAX_NAME_BYTES));
+    let mut names = vec![
+        "malloc_plt".to_owned(),
+        "malloc@plt".to_owned(),
+        "malloc.plt".to_owned(),
+        "malloc.plt.".to_owned(),
+        "malloc_plt_".to_owned(),
+        "malloc_plt__".to_owned(),
+        "malloc_plt::".to_owned(),
+        "malloc_plt::~".to_owned(),
+        "ns::plt".to_owned(),
+        "~plt".to_owned(),
+        "plt".to_owned(),
+        "_plt".to_owned(),
+        "malloc\u{e9}plt".to_owned(),
+        "malloc_plt\u{e9}".to_owned(),
+        "pl_t".to_owned(),
+        "malloc".to_owned(),
+        long,
+    ];
+    names.push(names[0].repeat(20));
+    for name in &names {
+        let trimmed = name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if c_identifier(name).ends_with("_plt") && name.len() <= MAX_NAME_BYTES {
+            assert!(trimmed.ends_with("plt"), "{name:?}");
+        }
+    }
+}

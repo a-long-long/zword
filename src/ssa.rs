@@ -1353,6 +1353,7 @@ fn effect_access(
         }
         // IR schema 33 effects, which only the native pipeline lowers.
         Effect::Aarch64PointerAuth { .. }
+        | Effect::Aarch64LoadTag { .. }
         | Effect::Aarch64Trap { .. }
         | Effect::Aarch64Divide { .. }
         | Effect::Aarch64ConditionalCompare { .. }

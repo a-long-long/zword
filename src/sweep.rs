@@ -192,6 +192,86 @@ const RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE: &str =
 /// (every ARMv7-M vector table, Thumb code pointer runs and gap
 /// prologues; PR #78). v146 plans keep their candidates.
 const RAW_ARM32_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v192");
+/// From v203: new plans of raw ARM32 views. Candidates and limits are
+/// v192's; graphs are made under `AnalysisProfile::Current`, and the key
+/// is the readable twin of the semantic row-85 dispatcher (IR schema 61)
+/// with the ARM32 layers a one-function command selects for a raw ARM32
+/// graph: the tail entries, shared void exit, predicated and subtract-zero
+/// selects, operand layers, byte runs, argument slots and slot types. The
+/// layers that read the call index or the frames of an ELF image (bits 95,
+/// 97, 99, 105 and 116) stay with v134. v146 and v192 plans keep their
+/// keys, ids and text.
+const RAW_ARM32_INDIRECT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v203");
+/// From v204: new plans of PE AArch64 images and of AArch64 COFF objects
+/// (v121 and v70 before). Discovery, limits and layers are v121's; graphs
+/// are made under `AnalysisProfile::Current`, and the key is v121's with
+/// the dispatcher a one-function command selects from, semantic row 83 in
+/// place of row 80, and the status layer of bit 105 over it: a function
+/// that leaves a floating-point value its text does not account for is
+/// `partial` here as it is for a one-function command. v121 plans keep
+/// their keys, ids, text and statuses.
+const PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v204");
+/// From v205: new plans of x86-64 COFF objects (v70 before). Candidates
+/// and limits are v70's (no discovery marker, the limits asked for);
+/// graphs are made under `AnalysisProfile::Current`, and every other field
+/// of the key is the one new PE32+ x64 plans take (v185), which is what a
+/// one-function command selects for the PE x86-64 graphs of a laid-out
+/// object. v70 plans keep their keys, ids and text.
+const COFF_X64_OBJECT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v205");
+/// From v206: new plans of thin Mach-O x86-64 images (v70 before). Graphs
+/// are made under `AnalysisProfile::Current`; the key is v70's x86-64 key
+/// at the row-83 dispatcher with the two twins a one-function command
+/// requests besides: readability and, for a Mach-O graph, the Objective-C
+/// message annotations. Every function selects from that dispatcher: a
+/// v70 plan keeps the v70 dispatcher for a function without a scalar
+/// floating-point candidate, and with it other text than `decompile`. An
+/// image with early stack-failure slots keeps its own profile; v70 plans
+/// keep their keys, ids and text.
+const MACHO_X64_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v206");
+
+/// The sweep profile whose `profile()` key each of v204 to v206 starts
+/// from, under its own name.
+fn one_function_model(name: &str) -> Option<&'static str> {
+    match name {
+        PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE => Some(PE_AARCH64_SWEEP_PROFILE),
+        COFF_X64_OBJECT_SWEEP_PROFILE => Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+        MACHO_X64_DISPATCH_SWEEP_PROFILE => Some(SWEEP_PROFILE),
+        _ => None,
+    }
+}
+
+/// The one key of each of v204 to v206: the key new plans of its model
+/// profile take, moved to the request of a one-function command for the
+/// graphs of its inputs. The CPU of the input is the name's own.
+fn one_function_key(name: &str) -> Option<ProfileKey> {
+    let mut key = match name {
+        PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE => with_ssa_provenance(system_float_dispatch(
+            SnapshotCpu::Other.rendering_key(PE_AARCH64_SWEEP_PROFILE),
+        )),
+        COFF_X64_OBJECT_SWEEP_PROFILE => {
+            let mut key = SnapshotCpu::X64.rendering_key(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+            // An object has no stub sections or padding to seed: its
+            // candidates are the ones a v70 plan found.
+            key.discovery = None;
+            key
+        }
+        MACHO_X64_DISPATCH_SWEEP_PROFILE => {
+            let mut key = SnapshotCpu::X64.rendering_key(SWEEP_PROFILE);
+            let semantic = semantic_profiles::with_objc_messages(semantic_profiles::with_readable(
+                semantic_profile_of(Some(&key)),
+            ));
+            key.semantic_profile = semantic.id;
+            key.callee_sources =
+                Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+            key
+        }
+        _ => return None,
+    };
+    key.name = name.to_owned();
+    Some(key)
+}
+
 /// v70 plus original Xbox kernel import slot witnesses.
 const LEGACY_V71_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v71");
 /// v71 plus original Xbox export-backed discovery candidates.
@@ -504,6 +584,19 @@ const MACHO_BRANCH_PROOFS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+i
 /// From v184, arm64e.x1 uses v183 with semantic profile bit 63.
 const MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v184");
+/// From v201, new sweeps of Mach-O arm64 and arm64e inputs use v183's
+/// analyzer, discovery and layers with the dispatcher one-function
+/// commands use for these graphs: semantic row 83 (IR schema 60) in place
+/// of the v117 dispatcher, and the status layer of bit 105 over it
+/// (`macho_arm64_float_dispatch`). Row 83 shows the floating-point value a
+/// function leaves in its return register and reports the floating-point
+/// call arguments it does not place, so a function whose text does not
+/// account for one is `partial` here as it is for a one-function command.
+/// v183 and v184 plans keep their keys, ids, text and statuses.
+const MACHO_FLOAT_CHECKS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v201");
+/// From v202, arm64e.x1 uses v201 with semantic profile bit 63.
+const MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v202");
 /// From v106: new sweeps of ELF AArch64 inputs (v98 before), with v98's
 /// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
 /// the system dispatcher of v97.
@@ -819,6 +912,14 @@ const XTENSA_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1
 /// before this profile.
 const M68K_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v189");
 
+/// From v194, x86-64 fileset and dyld images use v70's analyzer and x64
+/// rendering. Detached v70 plans keep their old key.
+const MACHO_VIEW_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v194");
+/// From v195, a non-A64 universal slice uses the CPU of its selected
+/// image with v70's analyzer. Keep the runtime metadata starts
+/// its former v183 plan found, without adding those starts to v194.
+const MACHO_SLICE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v195");
+
 /// Profiles whose plan is a sealed manifest with a chunked inventory. Every
 /// profile after v45 belongs here.
 fn is_sealed_profile(name: &str) -> bool {
@@ -837,8 +938,14 @@ fn is_sealed_profile(name: &str) -> bool {
             | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
             | NE_WIDE_FORMS_SWEEP_PROFILE
             | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
+            | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
+            | COFF_X64_OBJECT_SWEEP_PROFILE
+            | MACHO_X64_DISPATCH_SWEEP_PROFILE
+            | MACHO_VIEW_SWEEP_PROFILE
+            | MACHO_SLICE_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
             | RAW_ARM32_TABLES_SWEEP_PROFILE
+            | RAW_ARM32_INDIRECT_SWEEP_PROFILE
             | ARM32_ELF_CORE_SWEEP_PROFILE
             | PE_X64_HANDLER_KIND_SWEEP_PROFILE
             | PE_X64_FH4_THROW_SWEEP_PROFILE
@@ -927,6 +1034,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
             | XBE_SWEEP_PROFILE
             | R5900_SWEEP_PROFILE
             | R5900_FRAME_SWEEP_PROFILE
@@ -1181,8 +1290,14 @@ impl Manifest {
                     | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
                     | NE_WIDE_FORMS_SWEEP_PROFILE
                     | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
+                    | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
+                    | COFF_X64_OBJECT_SWEEP_PROFILE
+                    | MACHO_X64_DISPATCH_SWEEP_PROFILE
+                    | MACHO_VIEW_SWEEP_PROFILE
+                    | MACHO_SLICE_SWEEP_PROFILE
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
                     | RAW_ARM32_TABLES_SWEEP_PROFILE
+                    | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                     | ARM32_ELF_CORE_SWEEP_PROFILE
                     | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                     | PE_X64_FH4_THROW_SWEEP_PROFILE
@@ -1270,6 +1385,8 @@ impl Manifest {
                     | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
                     | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
                     | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+                    | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+                    | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
                     | MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
                     | XBE_SWEEP_PROFILE
                     | R5900_SWEEP_PROFILE
@@ -1374,7 +1491,8 @@ struct ProfileKey {
     /// sweep id and the discovery it was planned with. Mach-O arm64 plans
     /// carry the marker of sweep v143 instead
     /// ([`MACHO_UNWIND_STARTS_DISCOVERY`]), or that of v136 when they were
-    /// made under it ([`MACHO_METADATA_STARTS_DISCOVERY`]).
+    /// made under it ([`MACHO_METADATA_STARTS_DISCOVERY`]). Split ARM64
+    /// kernelcaches take the v193 marker for embedded instruction sections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery: Option<String>,
     /// The digest of the user's function definitions the plan's discovery
@@ -1409,99 +1527,99 @@ const MACHO_METADATA_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+ima
 /// are still found (`metadata_starts_newest_key`).
 const MACHO_UNWIND_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v143");
 
-/// Sweep v193: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v207: new plans for a 16-bit NE module carry this name. The plan
 /// pins the NE segment-base semantics (semantic profile 86, IR schema 62)
 /// that the one-function commands read, so a fresh sweep replaces the
 /// decompilations stored under the v70 baseline. The graphs, the discovery
 /// and the analysis profile stay those of the base profile; the far-call
 /// discovery marker of v190 stays with the plan.
-const NE_SEGMENT_BASES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v193");
+const NE_SEGMENT_BASES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v207");
 
-/// Sweep v194: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v208: new plans for a 16-bit NE module carry this name. The plan
 /// pins the NE segment-base semantics (semantic profile 86, IR schema 62)
 /// that the one-function commands read, and its discovery also seeds the
 /// entry points the module's entry table exports
 /// (`DiscoveryPolicy::ne_exports`), and the internal targets of relocated far
 /// pointers as before. The graphs, the analysis profile and the pseudocode
-/// stay those of v193.
+/// stay those of v207.
 ///
 /// The name is also the discovery marker of the plan: the export seeds
 /// entered the discovery in this sweep version. The marker and the name live
 /// in different fields of the plan key, and the sweep version namespace
 /// holds one number per version.
-const NE_EXPORT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v194");
+const NE_EXPORT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v208");
 
-/// Sweep v195: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v209: new plans for a 16-bit NE module carry this name. The plan
 /// pins the NE 16-bit calling-convention semantics (semantic profile 87, IR
 /// schema 63) that the one-function commands read, so a fresh sweep replaces
-/// the decompilations stored under v194. Discovery keeps the v194 export and
+/// the decompilations stored under v208. Discovery keeps the v208 export and
 /// far-pointer seeds and the pseudocode is otherwise unchanged.
-const NE_CALL_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v195");
+const NE_CALL_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v209");
 
-/// Sweep v196: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v210: new plans for a 16-bit NE module carry this name. The plan
 /// pins the inferred per-call 16-bit convention semantics (semantic profile
 /// 88, IR schema 64): a far function's first parameter sits above its 4-byte
 /// `CS:IP` return address, and a `__pascal` callee that pops its own stack
-/// arguments is modeled with an explicit `SP` write. Discovery keeps the v194
+/// arguments is modeled with an explicit `SP` write. Discovery keeps the v208
 /// export and far-pointer seeds.
-const NE_CALL_CONVENTION_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v196");
+const NE_CALL_CONVENTION_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v210");
 
-/// Sweep v197: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v211: new plans for a 16-bit NE module carry this name. The plan
 /// pins the extended 16-bit scalar lift (semantic profile 89, IR schema 65):
 /// `xchg [mem], r16`, `shld`/`shrd`, `pusha`/`popa`, `xlat` and the BCD
-/// adjustments. Discovery keeps the v194 export and far-pointer seeds.
+/// adjustments. Discovery keeps the v208 export and far-pointer seeds.
 const NE_SCALAR_EXTENSIONS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v197");
+    concat!(identity_version!(), "+image-sweep-v211");
 
-/// Sweep v198: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v212: new plans for a 16-bit NE module carry this name. The plan
 /// pins the inferred `__pascal` callee-pop bytes on relocated import calls
 /// (semantic profile 90, IR schema 66): consecutive word pushes before a
 /// call with no caller cleanup model the callee's `SP` adjustment explicitly.
-/// Discovery keeps the v194 export and far-pointer seeds.
+/// Discovery keeps the v208 export and far-pointer seeds.
 const NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v198");
+    concat!(identity_version!(), "+image-sweep-v212");
 
-/// Sweep v199: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v213: new plans for a 16-bit NE module carry this name. The plan
 /// pins the native SSA fix that interns segment-base pseudo-registers
 /// (semantic profile 91, IR schema 67), so functions that write `cs_base`,
 /// `ds_base`, `es_base` or `ss_base` keep the C-like emitter instead of
-/// falling back to the legacy flat listing. Discovery keeps the v194 export
+/// falling back to the legacy flat listing. Discovery keeps the v208 export
 /// and far-pointer seeds.
 const NE_SEGMENT_BASE_SSA_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v199");
+    concat!(identity_version!(), "+image-sweep-v213");
 
-/// Sweep v200: the plan of a 16-bit NE module made before v201. It pins NE
+/// Sweep v214: the plan of a 16-bit NE module made before v215. It pins NE
 /// stack argument recovery and the lifted 32-bit stack pushes and
 /// operand-size-prefixed branches (semantic profile 92, IR schema 68).
-/// Discovery keeps the v194 export and far-pointer seeds.
+/// Discovery keeps the v208 export and far-pointer seeds.
 const NE_STACK_ARGUMENTS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v200");
+    concat!(identity_version!(), "+image-sweep-v214");
 
-/// Sweep v201: the plan of a 16-bit NE module made before v202. It pins
+/// Sweep v215: the plan of a 16-bit NE module made before v216. It pins
 /// single-write same-root byte `XCHG` (semantic profile 93, IR schema 69).
-/// Discovery keeps the v194 export and far-pointer seeds.
+/// Discovery keeps the v208 export and far-pointer seeds.
 const NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v201");
+    concat!(identity_version!(), "+image-sweep-v215");
 
-/// Sweep v202: the plan of a 16-bit NE module made before v203. It pins
+/// Sweep v216: the plan of a 16-bit NE module made before v217. It pins
 /// zero-filled segment-tail instruction recovery (semantic profile 94,
-/// IR schema 70). Discovery keeps the v194 export and far-pointer seeds.
+/// IR schema 70). Discovery keeps the v208 export and far-pointer seeds.
 const NE_ZERO_FILLED_TAIL_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v202");
+    concat!(identity_version!(), "+image-sweep-v216");
 
-/// Sweep v203: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v217: new plans for a 16-bit NE module carry this name. The plan
 /// pins wider 32-bit operand/address forms and named 386/x87 boundaries
-/// (semantic profile 95, IR schema 71). Discovery keeps the v194 export and
+/// (semantic profile 95, IR schema 71). Discovery keeps the v208 export and
 /// far-pointer seeds.
-const NE_WIDE_FORMS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v203");
+const NE_WIDE_FORMS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v217");
 
-/// Sweep v204: new plans for a 16-bit NE module carry this name. The plan
+/// Sweep v218: new plans for a 16-bit NE module carry this name. The plan
 /// pins recovered call arguments (semantic profile 96, IR schema 72): empty
 /// argument lists proven by a complete slot walk, slots across memory joins,
 /// and an internal callee's 2-byte argument slot count. Discovery keeps the
-/// v194 export and far-pointer seeds.
+/// v208 export and far-pointer seeds.
 const NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v204");
+    concat!(identity_version!(), "+image-sweep-v218");
 
 /// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
 /// seeds the internal targets of relocated far pointers
@@ -1510,6 +1628,129 @@ const NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE: &str =
 /// the sweep id, changes. NE plans made before v190 keep their keys and
 /// candidates.
 const NE_FAR_CALL_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v190");
+/// A split ARM64 kernelcache takes all of v143's seeds and also the
+/// instruction sections declared by the embedded kexts. No analysis or
+/// rendering change. The v143 plans keep their narrower scope.
+const MACHO_PRELINKED_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v193");
+
+fn prelinked_key() -> ProfileKey {
+    let mut key = newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE));
+    key.discovery = Some(MACHO_PRELINKED_DISCOVERY.to_owned());
+    key
+}
+
+/// Only a verified fileset kernel whose start records follow the section
+/// order across a backward step uses this marker. Retain its v117 analyzer,
+/// rendering and v143 metadata seeds, including on detached plans.
+const MACHO_FILESET_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v196");
+
+fn fileset_starts_key() -> ProfileKey {
+    let mut key = newest_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE));
+    key.discovery = Some(MACHO_FILESET_STARTS_DISCOVERY.to_owned());
+    key
+}
+
+/// The v134 graph and rendering with a distinct discovery key only for
+/// eligible stripped, static, Thumb-only ELF images.
+const ARM32_THUMB_CALLS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v197");
+
+fn prior_thumb_calls_key() -> ProfileKey {
+    let mut key = before_ssa_provenance(newest_key(profile(ARM32_ELF_CORE_SWEEP_PROFILE)));
+    key.discovery = Some(ARM32_THUMB_CALLS_DISCOVERY.to_owned());
+    key
+}
+
+fn status_thumb_calls_key() -> ProfileKey {
+    with_ssa_provenance(prior_thumb_calls_key())
+}
+
+/// v197 plans with the caller widths of bit 95, as made before the APCS
+/// analyzer.
+fn widths_thumb_calls_key() -> ProfileKey {
+    with_arm32_caller_widths(status_thumb_calls_key())
+}
+
+/// v197 plans with the APCS analyzer and layer of bit 97, as made before
+/// the explicit returns of bit 99.
+fn frames_thumb_calls_key() -> ProfileKey {
+    with_arm32_apcs_frames(widths_thumb_calls_key())
+}
+
+/// New v197 plans take the explicit returns of bit 99 as well.
+fn thumb_calls_key() -> ProfileKey {
+    with_explicit_returns(frames_thumb_calls_key())
+}
+
+/// V2 views of ordinary arm64e members in x1 filesets use the extended
+/// decoder. Keep v117's analyzer and v143's seeds, requesting the existing
+/// bit 63 lift where the graph needs it. V1 keeps its own binary ID and
+/// decoder. The v196 ordered-start reader excludes x1 collections.
+const MACHO_FILESET_X1_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v198");
+
+fn fileset_x1_key() -> ProfileKey {
+    let mut key = newest_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE));
+    key.semantic_profile = semantic_profiles::with_arm64e_x1(semantic_profile_of(Some(&key))).id;
+    key.discovery = Some(MACHO_FILESET_X1_DISCOVERY.to_owned());
+    key
+}
+
+/// New V2 fileset plans. Same decoder, analysis, limits and seeds as
+/// v198. Only the selected semantic profile may differ: a graph whose old
+/// lift left an LDG opaque takes the allocation-tag overlay (bit 109).
+/// Plans made under v198 keep their key, sweep ID and text, and are still
+/// found by a detached lookup when no v200 plan exists.
+const MACHO_FILESET_X1_LDG_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v200");
+
+fn fileset_x1_ldg_key() -> ProfileKey {
+    let mut key = current_rendering(fileset_x1_key());
+    key.semantic_profile = semantic_profiles::with_aarch64_ldg(semantic_profile_of(Some(&key))).id;
+    key.discovery = Some(MACHO_FILESET_X1_LDG_DISCOVERY.to_owned());
+    key
+}
+
+fn plans_fileset_x1(key: &ProfileKey) -> bool {
+    matches!(
+        key.discovery.as_deref(),
+        Some(MACHO_FILESET_X1_DISCOVERY | MACHO_FILESET_X1_LDG_DISCOVERY)
+    )
+}
+
+fn valid_definition_digest(key: &ProfileKey) -> bool {
+    key.user_definitions
+        .as_deref()
+        .is_none_or(|digest| crate::store::validate_binary_id(digest).is_ok())
+}
+
+// The sealed plan and its id pin the definitions digest. It may differ
+// from today's annotations, but every other field must match the exact key.
+fn writable_kernel_key(key: &ProfileKey) -> bool {
+    let mut expected = match key.discovery.as_deref() {
+        Some(MACHO_PRELINKED_DISCOVERY) => current_rendering(prelinked_key()),
+        Some(MACHO_FILESET_STARTS_DISCOVERY) => current_rendering(fileset_starts_key()),
+        Some(MACHO_FILESET_X1_DISCOVERY) => current_rendering(fileset_x1_key()),
+        Some(MACHO_FILESET_X1_LDG_DISCOVERY) => fileset_x1_ldg_key(),
+        _ => return false,
+    };
+    if !valid_definition_digest(key) {
+        return false;
+    }
+    expected.user_definitions.clone_from(&key.user_definitions);
+    key == &expected
+}
+
+/// Only a V2 fileset plan requests bit 63 under the ordinary v117 name.
+/// Recompute its exact key even when the descriptor is no longer available.
+fn valid_fileset_x1_key(key: &ProfileKey) -> bool {
+    if plans_fileset_x1(key) {
+        writable_kernel_key(key)
+    } else {
+        // Under the v117 name only a v198 or v200 plan may carry bit 63,
+        // and only v200 bit 109. Other names keep their read-only rule.
+        key.name != MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
+            || key.semantic_profile & ((1 << 63) | semantic_profiles::AARCH64_LDG_PROFILE_OFFSET)
+                == 0
+    }
+}
 
 /// The key of a new plan: the latest semantic key, plus the discovery
 /// marker of the formats whose discovery a later sweep version changes
@@ -1535,9 +1776,9 @@ fn newest_key(key: ProfileKey) -> ProfileKey {
     ))
 }
 
-/// The v194 discovery marker of a 16-bit NE module: discovery seeds the
+/// The v208 discovery marker of a 16-bit NE module: discovery seeds the
 /// entry points the module's entry table exports, and the internal targets
-/// of relocated far pointers as before. The v195 calling-convention plan
+/// of relocated far pointers as before. The v209 calling-convention plan
 /// keeps the same discovery. Every other key stays as it is.
 fn with_ne_export_discovery(mut key: ProfileKey) -> ProfileKey {
     if key.name == NE_EXPORT_SWEEP_PROFILE
@@ -1557,7 +1798,7 @@ fn with_ne_export_discovery(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
-/// The v190 discovery marker of a 16-bit NE module (v193): discovery seeds
+/// The v190 discovery marker of a 16-bit NE module (v207): discovery seeds
 /// the internal targets of relocated far pointers. Every other key stays as
 /// it is.
 fn with_ne_far_call_discovery(mut key: ProfileKey) -> ProfileKey {
@@ -1608,6 +1849,8 @@ fn macho_successor(name: &str) -> Option<&'static str> {
         MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE,
         MACHO_BRANCH_PROOFS_SWEEP_PROFILE,
         MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE,
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE,
+        MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
     ]
     .into_iter()
     .find(|successor| *successor == name)
@@ -1636,6 +1879,7 @@ fn plans_arm64e_x1(name: &str) -> bool {
             | MACHO_ARM64E_X1_DYLD_TABLES_SWEEP_PROFILE
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1710,6 +1954,8 @@ fn reads_simd_conversions(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1724,6 +1970,8 @@ fn reads_guarded_clamps(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1740,6 +1988,8 @@ fn reads_call_reads(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1758,6 +2008,8 @@ fn reads_landing_pads(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1778,6 +2030,8 @@ fn reads_tail_pointers(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1800,6 +2054,8 @@ fn reads_a64_gaps(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1824,6 +2080,8 @@ fn reads_slot_calls(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1850,6 +2108,8 @@ fn reads_x1_past_branches(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1882,6 +2142,8 @@ fn reads_float_slices(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1918,6 +2180,8 @@ fn decodes_tindex_changes(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -1960,17 +2224,40 @@ fn continues_after_syscalls(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
-/// The newest Mach-O arm64 profile for an input: v184 for arm64e.x1, v183
+/// The newest Mach-O arm64 profile for an input: v202 for arm64e.x1, v201
 /// for every other one.
 fn newest_macho_profile(x1: bool) -> &'static str {
     if x1 {
-        MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+        MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     } else {
-        MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE
     }
+}
+
+/// The profile of a compact-capture draft, whose bytes are a thin Mach-O
+/// arm64 image: the one a stored snapshot of the same bytes plans.
+fn captured_draft_profile(bytes: &[u8]) -> &'static str {
+    let x1 = bytes.get(8..12).is_some_and(|subtype| {
+        crate::image::is_arm64e_x1_subtype(
+            object::macho::CPU_TYPE_ARM64.0,
+            u32::from_le_bytes(subtype.try_into().unwrap()),
+        )
+    });
+    newest_macho_profile(x1)
+}
+
+/// The Mach-O arm64 profiles whose plans take the row-83 dispatcher (v201
+/// and v202).
+fn macho_float_checks(name: &str) -> bool {
+    matches!(
+        name,
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
+    )
 }
 
 /// Whether a plan of the Mach-O arm64 profile `name` reads the compact
@@ -2014,6 +2301,8 @@ fn reads_libunwind_rows(name: &str) -> bool {
             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
     )
 }
 
@@ -2057,6 +2346,12 @@ fn newest_key_for_snapshot(name: &str, x64: bool) -> ProfileKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotCpu {
     Other,
+    /// Static ARM ELF header with a Thumb entry. Only verified mode and
+    /// section evidence can select v197.
+    PossibleThumbElf,
+    SplitArm64,
+    FilesetStarts,
+    FilesetX1,
     I386,
     X64,
 }
@@ -2065,13 +2360,33 @@ impl SnapshotCpu {
     fn newest_key(self, name: &str) -> ProfileKey {
         match self {
             Self::I386 => leavew_newest_key(profile(name)),
+            Self::SplitArm64 => prelinked_key(),
+            Self::FilesetStarts => fileset_starts_key(),
+            Self::FilesetX1 => fileset_x1_key(),
             _ => newest_key_for_snapshot(name, self == Self::X64),
+        }
+    }
+
+    /// Only ELF uses v70 together with the i386 snapshot CPU. The name
+    /// alone also covers other CPUs, and PE and XBE have their own names.
+    fn rendering_key(self, name: &str) -> ProfileKey {
+        if self == Self::FilesetX1 {
+            return fileset_x1_ldg_key();
+        }
+        if let Some(key) = one_function_key(name) {
+            return key;
+        }
+        let key = current_rendering(self.newest_key(name));
+        if self == Self::I386 && name == SWEEP_PROFILE {
+            with_elf_i386_stack_words(key)
+        } else {
+            key
         }
     }
 }
 
 /// The key of a plan for a 16-bit NE module: the newest key of the NE
-/// profile, which carries the export discovery marker of v194
+/// profile, which carries the export discovery marker of v208
 /// ([`with_ne_export_discovery`]). Discovery seeds the entry points the
 /// module's entry table exports, and the internal targets of relocated far
 /// pointers; the semantics are the NE 16-bit calling convention of the
@@ -2080,7 +2395,25 @@ fn ne_sweep_key(cpu: SnapshotCpu) -> ProfileKey {
     cpu.newest_key(NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE)
 }
 
-/// The key of a plan for a 16-bit NE module made before v194: the far-call
+/// Whether a sweep profile name is one of the 16-bit NE export plans.
+fn is_ne_export_sweep_profile(name: &str) -> bool {
+    matches!(
+        name,
+        NE_EXPORT_SWEEP_PROFILE
+            | NE_CALL_ABI_SWEEP_PROFILE
+            | NE_CALL_CONVENTION_SWEEP_PROFILE
+            | NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
+            | NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
+            | NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
+            | NE_STACK_ARGUMENTS_SWEEP_PROFILE
+            | NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
+            | NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
+            | NE_WIDE_FORMS_SWEEP_PROFILE
+            | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
+    )
+}
+
+/// The key of a plan for a 16-bit NE module made before v208: the far-call
 /// discovery marker of v190, and no export seeds. Such plans keep their keys
 /// and their candidates, and are still found.
 fn ne_far_call_sweep_key(cpu: SnapshotCpu) -> ProfileKey {
@@ -3086,9 +3419,18 @@ fn arm32_tail_entries_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The sweep profiles whose key starts at the row-85 dispatcher: linked
+/// ARM32 ELF (v134) and, from v203, raw ARM32 views.
+fn arm32_dispatch_key(name: &str) -> bool {
+    matches!(
+        name,
+        ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_INDIRECT_SWEEP_PROFILE
+    )
+}
+
 fn arm_shared_void_exit_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = arm32_tail_entries_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_dispatch_key(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_shared_void_exit(semantic).id;
     }
@@ -3097,7 +3439,7 @@ fn arm_shared_void_exit_semantic_key(key: ProfileKey) -> ProfileKey {
 
 fn arm_predicated_selects_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = arm_shared_void_exit_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_dispatch_key(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_predicated_selects(semantic).id;
     }
@@ -3118,7 +3460,7 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
         );
     }
     let mut key = arm_predicated_selects_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_dispatch_key(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_subtract_zero_selects(semantic).id;
     }
@@ -3232,12 +3574,15 @@ fn with_slot_types(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
-/// Only the two dedicated ARM32 sweep keys select byte runs. Leave
-/// discovery, callee sources and the earlier tail-jump keys unchanged.
+/// Only the dedicated ARM32 sweep keys select byte runs (v192 plans the
+/// general key without them). Leave discovery, callee sources and the
+/// earlier tail-jump keys unchanged.
 fn arm_byte_key(name: &str) -> bool {
     matches!(
         name,
-        ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
+        ARM32_ELF_CORE_SWEEP_PROFILE
+            | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
+            | RAW_ARM32_INDIRECT_SWEEP_PROFILE
     )
 }
 
@@ -3283,7 +3628,470 @@ fn with_named_objects(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Bit 116 reads new callee answers for the linked ARM32 images, so its key
+/// stands over all their other layers, with its own callee source digest.
+fn with_arm32_call_arguments(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_arm32_call_arguments(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The sweep profiles of new plans for AArch64 ELF and Mach-O images.
+fn aarch64_call_key(name: &str) -> bool {
+    matches!(
+        name,
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
+    ) || macho_successor(name).is_some()
+}
+
+/// Bit 117 does the same for those.
+fn with_aarch64_call_arguments(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_aarch64_call_arguments(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key with what the calls of an ARM image say of its parameters.
+fn with_arm_call_arguments(key: ProfileKey) -> ProfileKey {
+    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+        with_arm32_call_arguments(key)
+    } else if aarch64_call_key(&key.name) {
+        with_aarch64_call_arguments(key)
+    } else {
+        key
+    }
+}
+
+/// Scalar XMM spelling changes no discovery or callee answers. The key
+/// without it remains available for every existing plan.
+fn with_scalar_floats(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    if base.has_x64_call_evidence() {
+        key.semantic_profile = semantic_profiles::with_scalar_floats(base).id;
+    }
+    key
+}
+
+/// Bit 118 changes how a scalar value is printed. The old Mach-O dispatcher
+/// can already have discarded the XMM0 return by then. Request the System V
+/// float dispatcher for these candidates, preserving the other rendering
+/// layers and the named plan's analyzer, discovery and limits.
+fn macho_scalar_dispatch(key: &ProfileKey) -> Option<ProfileKey> {
+    if !matches!(
+        key.name.as_str(),
+        SWEEP_PROFILE
+            | MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+            | MACHO_VIEW_SWEEP_PROFILE
+            | MACHO_SLICE_SWEEP_PROFILE
+    ) || key.semantic_profile & semantic_profiles::SCALAR_FLOATS_PROFILE_OFFSET == 0
+    {
+        return None;
+    }
+    let mut key = key.clone();
+    let row = semantic_profiles::system_float_values();
+    key.semantic_profile =
+        (key.semantic_profile ^ semantic_profiles::base_profile_id(key.semantic_profile)) | row.id;
+    key.ir_schema_version = row.ir_schema;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    Some(key)
+}
+
+/// The Mach-O arm64 profiles of new plans (v201 and v202) request the
+/// System V float dispatcher as well, the one a one-function command
+/// selects from: row 83 checks the floating-point registers of an AAPCS64
+/// function, which the v117 dispatcher of v183 and v184 never does. The
+/// other layers and the named plan's analyzer, discovery and limits stay.
+fn macho_arm64_float_dispatch(key: &ProfileKey) -> Option<ProfileKey> {
+    if !macho_float_checks(&key.name)
+        || key.semantic_profile & semantic_profiles::ARM_CALL_ARGUMENT_OFFSETS == 0
+    {
+        return None;
+    }
+    Some(system_float_dispatch(key.clone()))
+}
+
+/// `key` at the row-83 dispatcher: its layers over that row, with the
+/// row's IR schema and the callee source digest of the new request.
+fn system_float_dispatch(mut key: ProfileKey) -> ProfileKey {
+    let row = semantic_profiles::system_float_values();
+    key.semantic_profile =
+        (key.semantic_profile ^ semantic_profiles::base_profile_id(key.semantic_profile)) | row.id;
+    key.ir_schema_version = row.ir_schema;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    key
+}
+
+/// Only fresh PE x64 plans exclude zeroing idioms from closed callee reads.
+/// Earlier plans keep both their previous keys and their callee logs.
+fn with_pe_zeroed_arguments(mut key: ProfileKey) -> ProfileKey {
+    if key.name == PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
+        let base = semantic_profile_of(Some(&key));
+        if base.has_x64_call_evidence() {
+            key.semantic_profile = semantic_profiles::with_pe_zeroed_arguments(base).id;
+            key.callee_sources = Some(
+                crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+                    .to_owned(),
+            );
+        }
+    }
+    key
+}
+
+/// The ELF x86-64 plans with unwind owners use a separate answer to
+/// identify arguments that hold byte-string pointers. The prior scalar
+/// key keeps both its id and its source digest.
+fn with_string_slots(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    if base.has_unwind_owners() && base.has_call_pointers() {
+        let semantic = semantic_profiles::with_string_slots(base);
+        key.semantic_profile = semantic.id;
+        key.callee_sources =
+            Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    }
+    key
+}
+
+/// Only the ELF x86-64 plans with unwind ownership can ask for the
+/// declaration of a wrapper that forwards through its own PLT.
+fn with_plt_arguments(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    if base.has_unwind_owners() {
+        key.semantic_profile = semantic_profiles::with_plt_arguments(base).id;
+        key.callee_sources = Some(
+            crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned(),
+        );
+    }
+    key
+}
+
+/// Bit 104 asks the image for evidence about the function's own entry.
+/// Keep the old v70 key and its sources available for replay.
+fn with_elf_i386_stack_words(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_elf_i386_stack_words(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+// New ELF x64, AArch64 and ARM32 sweeps can select rows 83 and 85.
+// Mach-O x64 can reach row 83 through its scalar dispatcher, and Mach-O
+// arm64 from v201 through its own. Other CPUs
+// share the v70 and v195 names without that dispatcher. PE x64 keeps
+// literal answers on the successor to v185's zeroed-arguments key.
+fn takes_ssa_provenance(key: &ProfileKey) -> bool {
+    match key.name.as_str() {
+        PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE => {
+            key.semantic_profile & semantic_profiles::PE_ZEROED_ARGUMENTS_PROFILE_OFFSET != 0
+                && semantic_profiles::pe_x64_literal_row(key.semantic_profile)
+        }
+        ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE => {
+            key.semantic_profile & semantic_profiles::PLT_ARGUMENTS_PROFILE_OFFSET != 0
+        }
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE | ARM32_ELF_CORE_SWEEP_PROFILE => {
+            key.semantic_profile & semantic_profiles::ARM_CALL_ARGUMENT_OFFSETS != 0
+        }
+        SWEEP_PROFILE
+        | MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+        | MACHO_VIEW_SWEEP_PROFILE
+        | MACHO_SLICE_SWEEP_PROFILE => {
+            semantic_profiles::base_profile_id(key.semantic_profile)
+                == semantic_profiles::SYSTEM_FLOAT_VALUES_PROFILE
+                && key.semantic_profile & semantic_profiles::SCALAR_FLOATS_PROFILE_OFFSET != 0
+        }
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE => {
+            semantic_profiles::base_profile_id(key.semantic_profile)
+                == semantic_profiles::SYSTEM_FLOAT_VALUES_PROFILE
+        }
+        _ => false,
+    }
+}
+
+fn with_ssa_provenance(mut key: ProfileKey) -> ProfileKey {
+    // The new policy records the answers already used by the emitter.
+    // The callee sources, document schemas and discovery marker stay fixed.
+    key.semantic_profile |= semantic_profiles::SSA_PROVENANCE_PROFILE_OFFSET;
+    key
+}
+
+// Only the v191 ELF x86-64 key with the existing frame and type layers
+// gets a new declaration style. The v186 analyzer keeps its original keys.
+fn takes_individual_frame_declarations(key: &ProfileKey) -> bool {
+    if key.name != ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE {
+        return false;
+    }
+    let base = semantic_profile_of(Some(key));
+    base.has_ssa_provenance() && base.has_frame_local_names() && base.has_inferred_types()
+}
+
+fn with_individual_frame_declarations(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::INDIVIDUAL_FRAME_DECLARATIONS_PROFILE_OFFSET;
+    key
+}
+
+// Only the v191 ELF x86-64 key with the separate frame declarations
+// reads callee signatures that keep built-in structure pointers.
+fn takes_wrapper_struct_pointers(key: &ProfileKey) -> bool {
+    if key.name != ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE {
+        return false;
+    }
+    let base = semantic_profile_of(Some(key));
+    base.has_individual_frame_declarations() && base.has_propagated_types()
+}
+
+fn with_wrapper_struct_pointers(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::WRAPPER_STRUCT_POINTERS_PROFILE_OFFSET;
+    key
+}
+
+// Bit 108 follows the declaration style on the same v191 ELF x86-64 key,
+// over bit 107 where that applies, and where the image's call evidence
+// (bit 123) is read. It asks the callee source a new question, so the
+// callee sources take its digest.
+fn takes_caller_structs(key: &ProfileKey) -> bool {
+    if key.name != ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE {
+        return false;
+    }
+    let base = semantic_profile_of(Some(key));
+    base.has_individual_frame_declarations() && base.has_call_pointers()
+}
+
+fn with_caller_structs(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::CALLER_STRUCTS_PROFILE_OFFSET;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    key
+}
+
+// Bit 93: the same v191 keys name the counters of counting loops, over
+// bits 106 to 108 where those apply. The key keeps its callee sources
+// and schemas; only the semantic profile changes.
+fn takes_loop_counter_names(key: &ProfileKey) -> bool {
+    key.name == ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
+        && semantic_profile_of(Some(key)).has_individual_frame_declarations()
+}
+
+fn with_loop_counter_names(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::LOOP_COUNTER_NAMES_PROFILE_OFFSET;
+    key
+}
+
+// Bit 94: the same v191 keys type pointers from comparisons and wrapped
+// formats, over bits 93 and 106 to 108 where those apply. The key keeps
+// its callee sources and schemas; only the semantic profile changes.
+fn takes_pointer_evidence(key: &ProfileKey) -> bool {
+    key.name == ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
+        && semantic_profile_of(Some(key)).has_individual_frame_declarations()
+}
+
+fn with_pointer_evidence(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::POINTER_EVIDENCE_PROFILE_OFFSET;
+    key
+}
+
+// Bit 95 stands over bit 116 on the ARM32 ELF key. It asks the callee
+// source a new question, so the callee sources take its digest.
+fn takes_arm32_caller_widths(key: &ProfileKey) -> bool {
+    key.name == ARM32_ELF_CORE_SWEEP_PROFILE
+        && semantic_profile_of(Some(key))
+            .passes
+            .contains(semantic_profiles::PassSet::ARM32_CALL_ARGUMENTS)
+}
+
+fn with_arm32_caller_widths(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::ARM32_CALLER_WIDTHS_PROFILE_OFFSET;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    key
+}
+
+// Bit 96 stands over bits 93, 94 and 108 on the same v191 ELF x86-64 key,
+// where the image's call evidence (bit 123) is read. It asks the callee
+// source a new question, so the callee sources take its digest.
+fn takes_forwarded_pointers(key: &ProfileKey) -> bool {
+    if key.name != ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE {
+        return false;
+    }
+    let base = semantic_profile_of(Some(key));
+    base.has_individual_frame_declarations()
+        && base.has_call_pointers()
+        && base.has_caller_structs()
+}
+
+fn with_forwarded_pointers(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::FORWARDED_POINTERS_PROFILE_OFFSET;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    key
+}
+
+// Bit 97 stands over bit 95 on the ARM32 ELF key. A key with it analyzes
+// under `AnalysisProfile::Current`, whose ARM32 ELF graphs read the frames
+// of the ARM Procedure Call Standard and name profiling calls (analyzer
+// `+reachable-disassembly-arm32-elf-apcs-v1`); a key without it keeps
+// `AnalysisProfile::PreArm32ApcsFrames` and the graphs it was planned with
+// (`arm32_apcs_key`). The callee source is asked nothing new, and answers
+// from the analysis before the layer (`callee_reads::pinned_analysis_profile`),
+// so the callee sources keep their digest.
+fn takes_arm32_apcs_frames(key: &ProfileKey) -> bool {
+    key.name == ARM32_ELF_CORE_SWEEP_PROFILE
+        && semantic_profile_of(Some(key)).has_arm32_caller_widths()
+}
+
+fn with_arm32_apcs_frames(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::ARM32_APCS_FRAMES_PROFILE_OFFSET;
+    key
+}
+
+/// Whether a plan of `key` analyzes ARM32 ELF code with the APCS frame
+/// rules: its semantic key carries bit 97.
+fn arm32_apcs_key(key: Option<&ProfileKey>) -> bool {
+    key.is_some_and(|key| {
+        key.semantic_profile & semantic_profiles::ARM32_APCS_FRAMES_PROFILE_OFFSET != 0
+    })
+}
+
+// Bit 98 stands over bit 96 on the same v191 ELF x86-64 key. It asks the
+// callee source a new question (`CalleeSource::itanium_name`), so the
+// callee sources take its digest, as bit 96's did.
+fn takes_itanium_names(key: &ProfileKey) -> bool {
+    key.name == ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
+        && semantic_profile_of(Some(key)).has_forwarded_pointers()
+}
+
+fn with_itanium_names(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::ITANIUM_NAMES_PROFILE_OFFSET;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+    key
+}
+
+// Bit 99 stands over bit 105 on the keys of linked ARM32 ELF and ELF
+// AArch64 images, the two whose return register is also the first argument
+// register, and over the layers above bit 105 there (bit 97 on ARM32). No
+// other key takes it: an x86-64, i386, PE or Mach-O key keeps its id and
+// its pins. Only the text of a function some of whose returns show a value
+// and some none changes; the callee source is asked nothing new, so the
+// callee sources, the schemas, the analysis and the discovery of the key
+// stay as they are.
+fn takes_explicit_returns(key: &ProfileKey) -> bool {
+    matches!(
+        key.name.as_str(),
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE | ARM32_ELF_CORE_SWEEP_PROFILE
+    ) && semantic_profile_of(Some(key)).has_ssa_provenance()
+}
+
+fn with_explicit_returns(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::EXPLICIT_RETURNS_PROFILE_OFFSET;
+    key
+}
+
 fn current_rendering(key: ProfileKey) -> ProfileKey {
+    let key = before_explicit_returns(key);
+    if takes_explicit_returns(&key) {
+        with_explicit_returns(key)
+    } else {
+        key
+    }
+}
+
+fn before_explicit_returns(key: ProfileKey) -> ProfileKey {
+    let key = before_itanium_names(key);
+    if takes_itanium_names(&key) {
+        with_itanium_names(key)
+    } else {
+        key
+    }
+}
+
+fn before_itanium_names(key: ProfileKey) -> ProfileKey {
+    let key = before_arm32_apcs_frames(key);
+    if takes_arm32_apcs_frames(&key) {
+        with_arm32_apcs_frames(key)
+    } else {
+        key
+    }
+}
+
+fn before_arm32_apcs_frames(key: ProfileKey) -> ProfileKey {
+    let key = before_forwarded_pointers(key);
+    if takes_forwarded_pointers(&key) {
+        with_forwarded_pointers(key)
+    } else {
+        key
+    }
+}
+
+fn before_forwarded_pointers(key: ProfileKey) -> ProfileKey {
+    let key = before_arm32_caller_widths(key);
+    if takes_arm32_caller_widths(&key) {
+        with_arm32_caller_widths(key)
+    } else {
+        key
+    }
+}
+
+fn before_arm32_caller_widths(key: ProfileKey) -> ProfileKey {
+    let key = before_pointer_evidence(key);
+    if takes_pointer_evidence(&key) {
+        with_pointer_evidence(key)
+    } else {
+        key
+    }
+}
+
+fn before_pointer_evidence(key: ProfileKey) -> ProfileKey {
+    let key = before_loop_counter_names(key);
+    if takes_loop_counter_names(&key) {
+        with_loop_counter_names(key)
+    } else {
+        key
+    }
+}
+
+fn before_loop_counter_names(key: ProfileKey) -> ProfileKey {
+    let key = before_caller_structs(key);
+    if takes_caller_structs(&key) {
+        with_caller_structs(key)
+    } else {
+        key
+    }
+}
+
+fn before_caller_structs(key: ProfileKey) -> ProfileKey {
+    let key = before_wrapper_struct_pointers(key);
+    if takes_wrapper_struct_pointers(&key) {
+        with_wrapper_struct_pointers(key)
+    } else {
+        key
+    }
+}
+
+fn before_wrapper_struct_pointers(key: ProfileKey) -> ProfileKey {
+    let key = before_individual_frame_declarations(key);
+    if takes_individual_frame_declarations(&key) {
+        with_individual_frame_declarations(key)
+    } else {
+        key
+    }
+}
+
+fn before_individual_frame_declarations(key: ProfileKey) -> ProfileKey {
+    let key = before_ssa_provenance(key);
+    if takes_ssa_provenance(&key) {
+        with_ssa_provenance(key)
+    } else {
+        key
+    }
+}
+
+fn before_ssa_provenance(key: ProfileKey) -> ProfileKey {
     let key = with_arm_operands(with_x64_declarations(with_expressions(key)));
     let key = with_prototype_widths(with_frame_cursors(with_unwind_rows(with_tail_jumps(key))));
     let mut key = with_local_types(key);
@@ -3295,7 +4103,12 @@ fn current_rendering(key: ProfileKey) -> ProfileKey {
     if argument_slot_key(&key.name) {
         key = with_argument_slots(key);
     }
-    with_slot_types(with_named_objects(key))
+    let key = with_arm_call_arguments(with_slot_types(with_named_objects(key)));
+    let key = with_pe_zeroed_arguments(with_scalar_floats(key));
+    let key = with_plt_arguments(with_string_slots(key));
+    macho_scalar_dispatch(&key)
+        .or_else(|| macho_arm64_float_dispatch(&key))
+        .unwrap_or(key)
 }
 
 /// The keys with the slot types precede the keys they stand over, and
@@ -3304,6 +4117,13 @@ fn current_rendering(key: ProfileKey) -> ProfileKey {
 /// published expression keys.
 /// A shared sweep name may also have an i386 or non-Intel plan.
 fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
+    // v204 to v206 began with one key each, the one new plans take.
+    let fresh = one_function_key(&key.name);
+    let listed = fresh.is_none().then(|| listed_expression_keys(key));
+    fresh.into_iter().chain(listed.into_iter().flatten())
+}
+
+fn listed_expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
     let ordinary = newest_key(key.clone());
     let (leavew, stack_stores) = intel_keys(key);
     let calls = stack_stores
@@ -3340,7 +4160,144 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
     let slotted = |newest: Option<ProfileKey>, earlier: &Option<ProfileKey>| {
         newest.or_else(|| earlier.clone()).map(with_slot_types)
     };
+    let arm_slotted = slotted(run_slots.clone(), &Some(ordinary_tailed.clone()));
+    let intel_slotted = slotted(i386_objects.clone(), &leavew_tailed);
+    let elf_i386 = intel_slotted
+        .as_ref()
+        .filter(|key| key.name == SWEEP_PROFILE)
+        .cloned()
+        .map(with_elf_i386_stack_words);
+    let scalar = pointers
+        .clone()
+        .map(with_named_objects)
+        .map(with_scalar_floats);
+    let plt = scalar
+        .clone()
+        .filter(|_| rows.is_some())
+        .map(with_string_slots)
+        .map(with_plt_arguments);
+    let macho = scalar.as_ref().and_then(macho_scalar_dispatch);
+    let pe = scalar
+        .as_ref()
+        .filter(|key| key.name == PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE)
+        .cloned()
+        .map(with_pe_zeroed_arguments);
+    let arm_calls = (key.name == ARM32_ELF_CORE_SWEEP_PROFILE || aarch64_call_key(&key.name))
+        .then(|| arm_slotted.clone().map(with_arm_call_arguments))
+        .flatten();
+    let macho_arm64 = arm_calls.as_ref().and_then(macho_arm64_float_dispatch);
+    let status = [
+        plt.as_ref(),
+        macho.as_ref(),
+        pe.as_ref(),
+        macho_arm64.as_ref(),
+        arm_calls.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|key| takes_ssa_provenance(key))
+    .cloned()
+    .map(with_ssa_provenance);
+    let declarations = status
+        .as_ref()
+        .filter(|key| takes_individual_frame_declarations(key))
+        .cloned()
+        .map(with_individual_frame_declarations);
+    let wrappers = declarations
+        .as_ref()
+        .filter(|key| takes_wrapper_struct_pointers(key))
+        .cloned()
+        .map(with_wrapper_struct_pointers);
+    // Bit 108 stacks over the wrapper layer where that applies.
+    let structs = wrappers
+        .as_ref()
+        .or(declarations.as_ref())
+        .filter(|key| takes_caller_structs(key))
+        .cloned()
+        .map(with_caller_structs);
+    // Bit 95 stacks over the ARM32 call-evidence key and its status layer.
+    let extended = status
+        .as_ref()
+        .or(arm_calls.as_ref())
+        .filter(|key| takes_arm32_caller_widths(key))
+        .cloned()
+        .map(with_arm32_caller_widths);
+    // Bit 93 stacks over the layers above where those apply.
+    let counters = structs
+        .as_ref()
+        .or(wrappers.as_ref())
+        .or(declarations.as_ref())
+        .filter(|key| takes_loop_counter_names(key))
+        .cloned()
+        .map(with_loop_counter_names);
+    // Bit 94 stacks over bit 93 and the layers above where those apply.
+    let evidence = counters
+        .as_ref()
+        .or(structs.as_ref())
+        .or(wrappers.as_ref())
+        .or(declarations.as_ref())
+        .filter(|key| takes_pointer_evidence(key))
+        .cloned()
+        .map(with_pointer_evidence);
+    // Bit 96 stacks over bit 94 and the layers above where those apply.
+    let forwarded = evidence
+        .as_ref()
+        .filter(|key| takes_forwarded_pointers(key))
+        .cloned()
+        .map(with_forwarded_pointers);
+    // Bit 97 stacks over bit 95 on the ARM32 ELF key.
+    let frames = extended
+        .as_ref()
+        .filter(|key| takes_arm32_apcs_frames(key))
+        .cloned()
+        .map(with_arm32_apcs_frames);
+    // Bit 98 stacks over bit 96.
+    let named = forwarded
+        .as_ref()
+        .filter(|key| takes_itanium_names(key))
+        .cloned()
+        .map(with_itanium_names);
+    // Bit 99 stacks over the newest of the keys above that carries bit
+    // 105.
+    let returns = [
+        &named,
+        &frames,
+        &forwarded,
+        &extended,
+        &evidence,
+        &counters,
+        &structs,
+        &wrappers,
+        &declarations,
+        &status,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .filter(|key| takes_explicit_returns(key))
+    .cloned()
+    .map(with_explicit_returns);
     [
+        returns,
+        named,
+        frames,
+        forwarded,
+        extended,
+        evidence,
+        counters,
+        structs,
+        wrappers,
+        declarations,
+        status,
+        plt,
+        macho,
+        pe,
+        macho_arm64,
+        scalar
+            .clone()
+            .map(with_string_slots)
+            .filter(|key| Some(key) != scalar.as_ref()),
+        scalar,
         pointers.clone().map(with_named_objects),
         pointers,
         locals,
@@ -3348,11 +4305,13 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
         cursors,
         rows,
         tailed,
-        slotted(i386_objects.clone(), &leavew_tailed),
+        elf_i386,
+        intel_slotted,
         i386_objects,
         i386,
         leavew_tailed,
-        slotted(run_slots.clone(), &Some(ordinary_tailed.clone())),
+        arm_calls,
+        arm_slotted,
         run_slots,
         runs,
         Some(ordinary_tailed),
@@ -3371,6 +4330,8 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
     let leavew = matches!(
         key.name.as_str(),
         SWEEP_PROFILE
+            | MACHO_VIEW_SWEEP_PROFILE
+            | MACHO_SLICE_SWEEP_PROFILE
             | XBE_SWEEP_PROFILE
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -3397,7 +4358,31 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
 }
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
-    expression_keys(&key).chain(prior_expression_keys(key))
+    // v194 and v195 began with the scalar x64 keys. Only universal
+    // slices can also have a non-Intel key (ARMv7). Avoid probing the
+    // many older generations that predate both names.
+    let view = matches!(
+        key.name.as_str(),
+        MACHO_VIEW_SWEEP_PROFILE | MACHO_SLICE_SWEEP_PROFILE
+    );
+    let armv7 =
+        (key.name == MACHO_SLICE_SWEEP_PROFILE).then(|| current_rendering(newest_key(key.clone())));
+    // v201 to v206 began with one key each, the one new plans take.
+    let fresh = one_function_key(&key.name).or_else(|| {
+        (macho_float_checks(&key.name) || key.name == RAW_ARM32_INDIRECT_SWEEP_PROFILE)
+            .then(|| current_rendering(newest_key(key.clone())))
+    });
+    let view = view || fresh.is_some();
+    let recent = expression_keys(&key).filter(move |candidate| {
+        !view
+            || (fresh.is_none()
+                && candidate.semantic_profile & semantic_profiles::SCALAR_FLOATS_PROFILE_OFFSET
+                    != 0)
+            || Some(candidate) == armv7.as_ref()
+            || Some(candidate) == fresh.as_ref()
+    });
+    let earlier = (!view).then(|| prior_expression_keys(key));
+    recent.chain(earlier.into_iter().flatten())
 }
 
 fn prior_expression_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
@@ -3823,6 +4808,11 @@ fn use_types_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey>
 }
 
 fn profile(name: &str) -> ProfileKey {
+    if let Some(model) = one_function_model(name) {
+        let mut key = profile(model);
+        key.name = name.to_owned();
+        return key;
+    }
     if macho_successor(name).is_some() {
         let mut key = profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
         key.name = name.to_owned();
@@ -3831,11 +4821,16 @@ fn profile(name: &str) -> ProfileKey {
     if matches!(
         name,
         MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+            | MACHO_VIEW_SWEEP_PROFILE
+            | MACHO_SLICE_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
             | RAW_ARM32_TABLES_SWEEP_PROFILE
     ) {
         let mut key = current_profile();
         key.name = name.to_owned();
+        if name == MACHO_SLICE_SWEEP_PROFILE {
+            key.discovery = Some(MACHO_METADATA_STARTS_DISCOVERY.to_owned());
+        }
         return key;
     }
     let ir_schema_version = match name {
@@ -3896,7 +4891,9 @@ fn profile(name: &str) -> ProfileKey {
         | MACHO_ACTION_PAD_SWEEP_PROFILE => crate::ir::AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION,
         // v47 lifts with the native profile's schema; v46 keeps the newest
         // legacy schema its semantic profile 35 lifts with.
-        ARM32_ELF_CORE_SWEEP_PROFILE => crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_INDIRECT_SWEEP_PROFILE => {
+            crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
+        }
         // The NE segment bases: the row the one-function commands read for
         // a 16-bit module.
         NE_SEGMENT_BASES_SWEEP_PROFILE | NE_EXPORT_SWEEP_PROFILE => {
@@ -4089,7 +5086,7 @@ fn profile(name: &str) -> ProfileKey {
         // The row-85 dispatcher (ARM32 register transfers and frame names,
         // IR schema 61): its readable twin keeps every other graph's earlier
         // selection, as one-function commands do.
-        ARM32_ELF_CORE_SWEEP_PROFILE => {
+        ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_INDIRECT_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::arm32_indirect())
         }
         // A 16-bit NE module: the row the one-function commands read for
@@ -4190,6 +5187,7 @@ fn profile(name: &str) -> ProfileKey {
                 | NE_WIDE_FORMS_SWEEP_PROFILE
                 | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
+                | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                 | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                 | PE_X64_FH4_THROW_SWEEP_PROFILE
                 | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
@@ -4543,7 +5541,9 @@ pub(crate) fn pinned_graphs(
 }
 
 /// Discover candidates once for this input and discovery profile. Preparing the
-/// same profile again returns its current progress.
+/// same profile again returns its current progress. If a detached Mach-O
+/// slice has conflicting v183 and v184 plans, use a verified resolver
+/// with [`prepare_sweep_with_source`] or read a known ID with [`sweep_progress`].
 pub fn prepare_sweep(
     root: &Path,
     binary_id: &str,
@@ -4568,7 +5568,8 @@ pub fn prepare_sweep_with_snapshot(
 }
 
 /// Discover using an already verified snapshot path to choose the analysis profile.
-/// The image resolver is called only for a new plan.
+/// An existing plan needs the resolver only if the selected view's parent
+/// is held outside this store.
 pub fn prepare_sweep_with_verified_source(
     root: &Path,
     binary_id: &str,
@@ -4576,12 +5577,34 @@ pub fn prepare_sweep_with_verified_source(
     snapshot_path: &Path,
     resolve_image: impl FnOnce() -> Result<ImageSource>,
 ) -> Result<SweepProgress> {
-    let (key, verified_image) = verified_snapshot_sweep_profile(snapshot_path, binary_id)?;
+    let (key, verified_image) =
+        match verified_snapshot_sweep_profile(root, snapshot_path, binary_id) {
+            Err(error) if error.is::<UnresolvedView>() => {
+                // A caller may keep its verified parent in a different store.
+                // Reuse the very same resolved source for discovery.
+                let source = resolve_image()?;
+                let x1 = matches!(error.downcast_ref(), Some(UnresolvedView::FilesetX1));
+                ensure!(
+                    x1 == matches!(&source, ImageSource::FilesetX1 { .. }),
+                    "resolved fileset decoder does not match the view"
+                );
+                let (name, cpu) = resolved_view_profile(&source, binary_id).ok_or(error)??;
+                return prepare_sweep_profile(
+                    root,
+                    binary_id,
+                    limits,
+                    cpu.rendering_key(name),
+                    Some(snapshot_path),
+                    || Ok(SweepPlanImage::Stored(source)),
+                );
+            }
+            other => other?,
+        };
     prepare_sweep_profile(
         root,
         binary_id,
         limits,
-        current_rendering(key),
+        key,
         Some(snapshot_path),
         || match verified_image {
             Some(image) => Ok(SweepPlanImage::Verified(image)),
@@ -4621,7 +5644,37 @@ fn prepare_sweep_without_snapshot(
     limits: DiscoveryLimits,
     resolve_image: impl FnOnce() -> Result<ImageSource>,
 ) -> Result<SweepProgress> {
-    for existing_profile in [
+    let definitions = crate::function_definitions::load(root, binary_id)?;
+    for x1 in [fileset_x1_ldg_key(), current_rendering(fileset_x1_key())] {
+        if let Some(id) = detached_sweep_id(root, binary_id, limits, x1, &definitions)? {
+            return detached_sweep_progress(root, binary_id, &id);
+        }
+    }
+    let ordered = current_rendering(fileset_starts_key());
+    if let Some(id) = detached_sweep_id(root, binary_id, limits, ordered, &definitions)? {
+        return detached_sweep_progress(root, binary_id, &id);
+    }
+    let split = current_rendering(prelinked_key());
+    if let Some(id) = detached_sweep_id(root, binary_id, limits, split, &definitions)? {
+        return detached_sweep_progress(root, binary_id, &id);
+    }
+    for key in [
+        thumb_calls_key(),
+        frames_thumb_calls_key(),
+        widths_thumb_calls_key(),
+        status_thumb_calls_key(),
+        prior_thumb_calls_key(),
+    ] {
+        if let Some(id) = detached_sweep_id(root, binary_id, limits, key, &definitions)? {
+            return detached_sweep_progress(root, binary_id, &id);
+        }
+    }
+    let find = |base| detached_profile_id(root, binary_id, limits, base, &definitions);
+    for base in [
+        profile(MACHO_SLICE_SWEEP_PROFILE),
+        profile(MACHO_VIEW_SWEEP_PROFILE),
+        profile(MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE),
+        profile(MACHO_FLOAT_CHECKS_SWEEP_PROFILE),
         profile(MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE),
         profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE),
         profile(MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE),
@@ -4667,36 +5720,92 @@ fn prepare_sweep_without_snapshot(
         profile(MACHO_READABLE_SWEEP_PROFILE),
         profile(MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE),
         profile(MACHO_ACTION_PAD_SWEEP_PROFILE),
-    ]
-    .into_iter()
-    .flat_map(detached_semantic_keys)
-    {
-        let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
-        if sweep_dir(root, binary_id, &sweep_id)?
-            .join("manifest.json")
-            .try_exists()?
-        {
-            return prepare_sweep_profile(root, binary_id, limits, existing_profile, None, || {
-                resolve_image().map(SweepPlanImage::Stored)
-            });
+    ] {
+        let x1 = base.name == MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE;
+        let Some(mut id) = find(base)? else {
+            continue;
+        };
+        // Older releases could select a profile from a stale parent
+        // before opening the repaired snapshot. Both plans can be complete.
+        if x1 && let Some(ordinary) = find(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE))? {
+            let use_x1 = resolve_image()
+                .and_then(|source| detached_slice_is_x1(binary_id, source))
+                .with_context(|| {
+                    format!(
+                        "ambiguous detached Mach-O sweeps (v183 {ordinary}, v184 {id}). \
+                         Restore the verified slice or read a plan by its sweep ID"
+                    )
+                })?;
+            if !use_x1 {
+                id = ordinary;
+            }
+        }
+        return detached_sweep_progress(root, binary_id, &id);
+    }
+    prepare_earlier_sweep_without_snapshot(root, binary_id, limits, &definitions, resolve_image)
+}
+
+// Keep one historical iterator live at a time. Flattening the
+// whole table nests large key arrays on the calling thread's stack.
+fn detached_profile_id(
+    root: &Path,
+    binary_id: &str,
+    limits: DiscoveryLimits,
+    base: ProfileKey,
+    definitions: &crate::function_definitions::Definitions,
+) -> Result<Option<String>> {
+    for key in detached_semantic_keys(base) {
+        if let Some(id) = detached_sweep_id(root, binary_id, limits, key, definitions)? {
+            return Ok(Some(id));
         }
     }
-    prepare_earlier_sweep_without_snapshot(root, binary_id, limits, resolve_image)
+    Ok(None)
+}
+
+// Probe every profile with the same set of starts. Once a plan matches,
+// reopen that exact ID without rereading annotations that may have changed
+// during the search.
+fn detached_sweep_id(
+    root: &Path,
+    binary_id: &str,
+    limits: DiscoveryLimits,
+    mut profile: ProfileKey,
+    definitions: &crate::function_definitions::Definitions,
+) -> Result<Option<String>> {
+    profile.user_definitions.clone_from(&definitions.digest);
+    let sweep_id = profile_id_for(plan_limits(limits, &profile), &profile)?;
+    let directory = sweep_dir(root, binary_id, &sweep_id)?;
+    Ok(directory
+        .join("manifest.json")
+        .try_exists()?
+        .then_some(sweep_id))
+}
+
+fn detached_sweep_progress(root: &Path, binary_id: &str, sweep_id: &str) -> Result<SweepProgress> {
+    let directory = sweep_dir(root, binary_id, sweep_id)?;
+    prepare_sweep_directories(root, binary_id, sweep_id)?;
+    sync_sweep_plan(root, &directory)?;
+    with_input_notes(root, None, sweep_progress(root, binary_id, sweep_id)?)
 }
 
 fn prepare_earlier_sweep_without_snapshot(
     root: &Path,
     binary_id: &str,
     limits: DiscoveryLimits,
+    definitions: &crate::function_definitions::Definitions,
     resolve_image: impl FnOnce() -> Result<ImageSource>,
 ) -> Result<SweepProgress> {
-    for existing_profile in [
+    for base in [
         // Prefer the newest plan in stores that hold more than one version.
-        // A 16-bit NE module plans v194: its plan carries the export
-        // discovery marker. The plans of v193 and of the v70 baseline keep
+        // A 16-bit NE module plans v208: its plan carries the export
+        // discovery marker. The plans of v207 and of the v70 baseline keep
         // their own keys and their own candidates.
         ne_sweep_key(SnapshotCpu::Other),
         ne_far_call_sweep_key(SnapshotCpu::Other),
+        profile(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+        profile(COFF_X64_OBJECT_SWEEP_PROFILE),
+        profile(MACHO_X64_DISPATCH_SWEEP_PROFILE),
+        profile(RAW_ARM32_INDIRECT_SWEEP_PROFILE),
         profile(RAW_ARM32_TABLES_SWEEP_PROFILE),
         profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE),
         profile(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
@@ -4761,138 +5870,278 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(R5900_SWEEP_PROFILE),
         profile(LEGACY_V71_SWEEP_PROFILE),
         current_profile(),
-    ]
-    .into_iter()
-    .flat_map(detached_semantic_keys)
-    {
-        let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
-        if sweep_dir(root, binary_id, &sweep_id)?
-            .join("manifest.json")
-            .try_exists()?
-        {
-            return prepare_sweep_profile(root, binary_id, limits, existing_profile, None, || {
-                resolve_image().map(SweepPlanImage::Stored)
-            });
+    ] {
+        if let Some(id) = detached_profile_id(root, binary_id, limits, base, definitions)? {
+            return detached_sweep_progress(root, binary_id, &id);
         }
     }
     let resolved = resolve_image();
-    let key = match &resolved {
+    let (name, cpu) = match &resolved {
         Ok(ImageSource::Native(path)) => {
-            let (name, _, cpu) = snapshot_sweep_profile(path);
-            if name == NE_EXPORT_SWEEP_PROFILE
-                || name == NE_CALL_ABI_SWEEP_PROFILE
-                || name == NE_CALL_CONVENTION_SWEEP_PROFILE
-                || name == NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
-                || name == NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
-                || name == NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
-                || name == NE_STACK_ARGUMENTS_SWEEP_PROFILE
-                || name == NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
-                || name == NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
-                || name == NE_WIDE_FORMS_SWEEP_PROFILE
-                || name == NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
+            let (name, _, cpu) = snapshot_sweep_profile_for_id(root, path, binary_id)?;
+            if cpu == SnapshotCpu::PossibleThumbElf
+                && let Some(image) = thumb_calls_snapshot(path, binary_id)?
             {
-                ne_sweep_key(cpu)
-            } else {
-                cpu.newest_key(name)
+                return prepare_sweep_profile(
+                    root,
+                    binary_id,
+                    limits,
+                    thumb_calls_key(),
+                    None,
+                    || Ok(SweepPlanImage::Verified(image)),
+                );
             }
+            (name, cpu)
         }
         Ok(ImageSource::RawFirmware { view, .. }) if view.architecture == "arm" => {
-            newest_key(profile(RAW_ARM32_TABLES_SWEEP_PROFILE))
+            (RAW_ARM32_INDIRECT_SWEEP_PROFILE, SnapshotCpu::Other)
         }
         Ok(ImageSource::RawFirmware { view, .. }) if crate::m68k::is_m68k(&view.architecture) => {
-            newest_key(profile(M68K_SWEEP_PROFILE))
+            (M68K_SWEEP_PROFILE, SnapshotCpu::Other)
         }
-        Ok(ImageSource::MachoSlice { parent, index }) => newest_key(profile(newest_macho_profile(
-            slice_is_arm64e_x1(parent, *index),
-        ))),
-        // Fileset and dyld cache views keep v117: neither reads the compact
-        // unwind index (`Image::macho_cleanup`).
-        Ok(ImageSource::Fileset { parent, .. } | ImageSource::Dyld { parent, .. })
-            if arm64_view_parent(parent) =>
-        {
-            newest_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
-        }
-        _ => newest_key(profile(SWEEP_PROFILE)),
+        Ok(source) => resolved_view_profile(source, binary_id)
+            .transpose()?
+            .unwrap_or((SWEEP_PROFILE, SnapshotCpu::Other)),
+        Err(_) => (SWEEP_PROFILE, SnapshotCpu::Other),
+    };
+    let key = if is_ne_export_sweep_profile(name) {
+        ne_sweep_key(cpu)
+    } else {
+        cpu.rendering_key(name)
     };
     prepare_sweep_profile(
         root,
         binary_id,
         limits,
-        current_rendering(key),
+        key,
         None,
         || resolved.map(SweepPlanImage::Stored),
     )
 }
 
-/// Whether the parent of a fileset or dyld cache view holds arm64 code: a
-/// 64-bit little-endian Mach-O for ARM64, or a dyld cache whose magic names
-/// an arm64 architecture. Only the first 16 bytes are read.
-fn arm64_view_parent(parent: &Path) -> bool {
-    let mut header = [0u8; 16];
-    let Ok(mut file) = File::open(parent) else {
-        return false;
-    };
-    if file.read_exact(&mut header).is_err() {
-        return false;
-    }
-    if header[..4] == 0xfeed_facf_u32.to_le_bytes() {
-        return header[4..8] == 0x0100_000c_u32.to_le_bytes(); // CPU_TYPE_ARM64
-    }
-    header.starts_with(b"dyld_v1") && {
-        let architecture = header[7..].trim_ascii_start();
-        architecture.starts_with(b"arm64") && !architecture.starts_with(b"arm64_32")
+type ViewProfile = (&'static str, SnapshotCpu);
+
+/// Only a parent lookup failure permits using a caller's verified
+/// resolver. Descriptor parsing and snapshot capture failures propagate.
+#[derive(Debug)]
+enum UnresolvedView {
+    Other,
+    FilesetX1,
+}
+
+impl std::fmt::Display for UnresolvedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("resolving the selected Mach-O view parent")
     }
 }
 
-/// Whether a universal slice view (its magic already read from `file`)
-/// selects an arm64e.x1 slice of its stored parent.
-fn slice_view_is_arm64e_x1(path: &Path, file: &mut File) -> bool {
-    let Ok(view) = crate::macho_slice_view::read_body(file) else {
-        return false;
+fn resolved_view_profile(source: &ImageSource, binary_id: &str) -> Option<Result<ViewProfile>> {
+    Some(match source {
+        ImageSource::MachoSlice { parent, index } => slice_profile(parent, *index),
+        // Without a local descriptor the ordinary view must prove its
+        // identity too. A V1 resolver cannot stand in for a V2 view.
+        ImageSource::Fileset { parent, ordinal } => source.open().and_then(|image| {
+            image.verify_fileset_view(binary_id)?;
+            fileset_profile(parent, *ordinal)
+        }),
+        ImageSource::FilesetX1 { .. } => fileset_x1_profile(source, binary_id),
+        ImageSource::Dyld { parent, .. } => dyld_parent_profile(parent),
+        ImageSource::DyldSparse { sources, .. } => sparse_profile(sources),
+        ImageSource::Native(_) | ImageSource::RawFirmware { .. } => return None,
+    })
+}
+
+/// A resolver returns a path and an index, without the descriptor. Bind
+/// both to the requested ID before using the subtype to break a tie.
+fn detached_slice_is_x1(binary_id: &str, source: ImageSource) -> Result<bool> {
+    use crate::{artifact, macho_slice_view::MachoSliceView, snapshot_verify, store};
+    let ImageSource::MachoSlice { parent, index } = source else {
+        anyhow::bail!("expected a Mach-O slice");
     };
-    let Some(objects) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
-        return false;
+    let mut file = File::open(&parent)?;
+    let before = snapshot_verify::stamp(&file)?;
+    let size = file.metadata()?.len();
+    // A store path supplies a digest hint only. Verify its record against
+    // this open handle, or hash the same file that supplies the fat entry.
+    let hint = parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str());
+    let (parent_binary_id, slice) = match hint {
+        Some(id)
+            if store::validate_binary_id(id).is_ok()
+                && snapshot_verify::vouched_open_file(&parent, &mut file, id, size) =>
+        {
+            (id.to_owned(), artifact::read_macho_slice(&mut file, index)?)
+        }
+        _ => {
+            // Classify the bytes we actually hashed. A later seek could
+            // see a different entry if the parent changed during the hash.
+            let cap = size.min(artifact::MAX_MACHO_FAT_TABLE_BYTES as u64) as usize;
+            let mut table = Vec::with_capacity(cap);
+            let mut hashed = 0;
+            let id = store::hash_open_file_bounded_with(&mut file, size, |offset, bytes| {
+                hashed = offset + bytes.len() as u64;
+                let take = bytes.len().min(cap - table.len());
+                table.extend_from_slice(&bytes[..take]);
+                Ok(())
+            })?;
+            ensure!(hashed == size, "slice parent changed");
+            (
+                id,
+                artifact::read_macho_slice_table(table.as_slice(), size, index)?,
+            )
+        }
     };
+    let view = MachoSliceView {
+        parent_binary_id,
+        index,
+    };
+    ensure!(
+        format!("{:x}", Sha256::digest(view.encode()?)) == binary_id,
+        "resolved slice does not match its binary ID"
+    );
+    ensure!(
+        before == snapshot_verify::stamp(&file)?,
+        "slice parent changed"
+    );
+    // Before v195, every non-x1 slice used v183, including x86-64 and ARMv7.
+    Ok(crate::image::is_arm64e_x1_subtype(
+        slice.cpu_type,
+        slice.cpu_subtype,
+    ))
+}
+
+/// A universal slice has the same compact unwind policy as a thin image.
+/// Filesets and dyld images keep v117 for arm64 and arm64e, v147 for x1.
+fn slice_profile(parent: &Path, index: usize) -> Result<ViewProfile> {
+    let slice = crate::artifact::read_macho_slice(&mut File::open(parent)?, index)?;
+    Ok(macho_view_profile(slice.cpu_type, slice.cpu_subtype, true))
+}
+
+fn fileset_profile(parent: &Path, ordinal: usize) -> Result<ViewProfile> {
+    // An x1 kernel collection can mix ordinary and x1 images.
+    let (source, image) = crate::macho_fileset::open_image(parent, ordinal)?;
+    if crate::image::fileset_starts::eligible(source, &image)? {
+        return Ok((
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+            SnapshotCpu::FilesetStarts,
+        ));
+    }
+    Ok(match image.header {
+        Some(h) if image.status == crate::macho_fileset::MachFilesetStatus::Complete => {
+            macho_view_profile(h.cpu_type, h.cpu_subtype, false)
+        }
+        _ => (SWEEP_PROFILE, SnapshotCpu::Other),
+    })
+}
+
+fn fileset_x1_profile(source: &ImageSource, binary_id: &str) -> Result<ViewProfile> {
+    source.open()?.verify_fileset_x1_view(binary_id)?;
+    Ok((
+        MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        SnapshotCpu::FilesetX1,
+    ))
+}
+
+/// Discovery and each worker can receive independent handles. Bind each
+/// opened fileset to the requested view before the legacy subtype check
+/// or a graph lookup. A V1 sibling can declare a different subtype.
+fn verify_fileset_decoder(image: &Image, binary_id: &str, fileset_x1: bool) -> Result<()> {
+    ensure!(
+        image.is_fileset_x1_view() == fileset_x1,
+        "resolved fileset decoder does not match the sweep"
+    );
+    if image.is_fileset_view() {
+        image.verify_fileset_view(binary_id)?;
+    }
+    Ok(())
+}
+
+fn macho_view_profile(cpu_type: u32, subtype: u32, slice: bool) -> ViewProfile {
+    use object::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, CpuType};
+    match CpuType(cpu_type) {
+        CPU_TYPE_ARM64 => {
+            let x1 = crate::image::is_arm64e_x1_subtype(cpu_type, subtype);
+            let name = if slice {
+                newest_macho_profile(x1)
+            } else if x1 {
+                MACHO_ARM64E_X1_SWEEP_PROFILE
+            } else {
+                MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
+            };
+            (name, SnapshotCpu::Other)
+        }
+        CPU_TYPE_X86_64 if !slice => (MACHO_VIEW_SWEEP_PROFILE, SnapshotCpu::X64),
+        CPU_TYPE_X86_64 => (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::X64),
+        _ => (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::Other),
+    }
+}
+
+/// Cache policy depends on the main file's signature, not just the CPU
+/// subtype of an embedded image. The loader still checks the full layout.
+fn dyld_profile(magic: &[u8; 16]) -> ViewProfile {
+    if magic == crate::dyld_cache::X1_MAGIC {
+        return (MACHO_ARM64E_X1_SWEEP_PROFILE, SnapshotCpu::Other);
+    }
+    // Match the normalization in dyld_cache::inspect, including Unicode whitespace.
+    let architecture = magic
+        .strip_prefix(b"dyld_v1")
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(|text| text.trim_end_matches('\0').trim());
+    match architecture {
+        Some("arm64" | "arm64e") => (
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+            SnapshotCpu::Other,
+        ),
+        Some("x86_64" | "x86_64h") => (MACHO_VIEW_SWEEP_PROFILE, SnapshotCpu::X64),
+        _ => (SWEEP_PROFILE, SnapshotCpu::Other),
+    }
+}
+
+fn dyld_parent_profile(parent: &Path) -> Result<ViewProfile> {
+    let mut magic = [0; 16];
+    File::open(parent)?.read_exact(&mut magic)?;
+    Ok(dyld_profile(&magic))
+}
+
+fn sparse_profile(sources: &[Arc<crate::dyld_sparse::SparseSource>]) -> Result<ViewProfile> {
+    let main = sources.first().context("missing main dyld source")?;
+    ensure!(
+        main.manifest().source_index == 0
+            && main.manifest().source_role == crate::dyld_sparse::SourceRole::Main,
+        "invalid main dyld source"
+    );
+    let mut magic = [0; 16];
+    main.read_exact_at(0, &mut magic)?;
+    Ok(dyld_profile(&magic))
+}
+
+/// Probe only the main source of a sparse cache, verified against its
+/// pinned manifest. A copied cache may have a repaired store snapshot.
+/// An in-place selection can also re-verify the original file.
+fn dyld_view_profile(root: &Path, path: &Path, file: &mut File) -> Result<ViewProfile> {
+    let mut view = crate::dyld_view::read_body(file)?;
+    if !view.sparse_sources.is_empty() {
+        view.sparse_sources.truncate(1);
+        let sources = crate::dyld_view::resolve_sparse_sources(&view, |id| {
+            crate::store::open_snapshot_with_max_bytes(
+                root,
+                id,
+                Some(crate::dyld_sparse::MAX_PACK_BYTES),
+            )
+        })
+        .context(UnresolvedView::Other)?;
+        return sparse_profile(&sources);
+    }
     let id = &view.parent_binary_id;
-    slice_is_arm64e_x1(
-        &objects.join(&id[..2]).join(id).join("input.bin"),
-        view.index,
-    )
-}
-
-/// Whether slice `index` of the universal binary at `parent` is arm64e.x1.
-fn slice_is_arm64e_x1(parent: &Path, index: usize) -> bool {
-    File::open(parent)
-        .ok()
-        .and_then(|mut file| crate::artifact::read_macho_slice(&mut file, index).ok())
-        .is_some_and(|slice| crate::image::is_arm64e_x1_subtype(slice.cpu_type, slice.cpu_subtype))
-}
-
-/// A stored fileset or dyld cache view (`objects/<xx>/<id>/input.bin`, the
-/// eight-byte magic then the parent's binary ID) whose parent input in the
-/// same store holds arm64 code. Only the view's first 72 bytes and the
-/// parent's first 16 are read.
-fn arm64_view_reference(path: &Path, file: &mut File) -> bool {
-    let mut id = [0u8; 64];
-    if file.read_exact(&mut id).is_err() || !id.iter().all(u8::is_ascii_hexdigit) {
-        return false;
-    }
-    let Ok(id) = std::str::from_utf8(&id) else {
-        return false;
+    let parent = match open_snapshot(root, id) {
+        Ok(stored) => stored,
+        Err(error) => crate::dyld_inplace::resolve_member(path, id)
+            .and_then(|parent| parent.ok_or(error))
+            .context(UnresolvedView::Other)?,
     };
-    let Some(objects) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
-        return false;
-    };
-    let stored = objects.join(&id[..2]).join(id).join("input.bin");
-    if stored.is_file() {
-        return arm64_view_parent(&stored);
-    }
-    // A dyld view selected in place names an original cache file; it is
-    // re-verified before its header picks the profile.
-    crate::dyld_inplace::resolve_member(path, id)
-        .ok()
-        .flatten()
-        .is_some_and(|original| arm64_view_parent(&original))
+    dyld_parent_profile(&parent)
 }
 
 /// Whether the file is a PE32 image for i386 (machine 0x14c, optional
@@ -4928,6 +6177,26 @@ fn snapshot_pe32_plus_machine(file: &mut File) -> Option<u16> {
         && u16::from_le_bytes([header[20], header[21]]) >= 2
         && header[24..] == [0x0b, 0x02])
     .then(|| u16::from_le_bytes([header[4], header[5]]))
+}
+
+/// The machine of a COFF object file (ordinary or `/bigobj`), read from
+/// its first bytes as the image layer recognizes one.
+fn snapshot_coff_object_machine(path: &Path) -> Option<u16> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut head = [0; 64];
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(count) => read += count,
+            Err(_) => return None,
+        }
+    }
+    match crate::coff_obj::probe(&head[..read], length)? {
+        crate::coff_obj::CoffKind::Object { machine, .. } => Some(machine),
+        crate::coff_obj::CoffKind::Import { .. } => None,
+    }
 }
 
 const MACHO_AES_HEADER_BYTES: usize = 32;
@@ -5021,9 +6290,13 @@ fn snapshot_is_thin_macho_aes(file: &mut File, already_read: &[u8]) -> bool {
         && thin_macho_aes_sweep_header(&data)
 }
 
-fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
+fn snapshot_sweep_profile_for_id(
+    root: &Path,
+    path: &Path,
+    binary_id: &str,
+) -> Result<(&'static str, bool, SnapshotCpu)> {
     use object::macho::{CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC_64};
-    let ordinary = |name| (name, false, SnapshotCpu::Other);
+    let ordinary = |name| Ok((name, false, SnapshotCpu::Other));
     let x86 = |name| {
         let mode = if matches!(
             name,
@@ -5033,7 +6306,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
         } else {
             SnapshotCpu::X64
         };
-        (name, false, mode)
+        Ok((name, false, mode))
     };
     let Ok(mut file) = File::open(path) else {
         return ordinary(SWEEP_PROFILE);
@@ -5059,42 +6332,78 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
             // do not read in full, v138 for every other one before
             // that).
             Some(0x8664) => x86(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
-            Some(0xaa64) => ordinary(PE_AARCH64_SWEEP_PROFILE),
+            Some(0xaa64) => ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
             _ if snapshot_is_pe32_i386(&mut file) => x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
             _ => ordinary(SWEEP_PROFILE),
         };
+    }
+    // A COFF object of a machine the layout supports: x86-64 plans v205
+    // and AArch64 the profile of PE AArch64 images (v70 before for both).
+    match snapshot_coff_object_machine(path) {
+        Some(0x8664) => {
+            return Ok((COFF_X64_OBJECT_SWEEP_PROFILE, false, SnapshotCpu::X64));
+        }
+        Some(0xaa64) => return ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+        _ => {}
     }
     if file.read_exact(&mut header[4..8]).is_err() {
         return ordinary(SWEEP_PROFILE);
     }
     if crate::raw_firmware::has_view_magic(&header[..8]) {
         let profile = match crate::raw_firmware::read_view_body(&mut file) {
-            Ok(view) if view.architecture == "arm" => RAW_ARM32_TABLES_SWEEP_PROFILE,
+            Ok(view) if view.architecture == "arm" => RAW_ARM32_INDIRECT_SWEEP_PROFILE,
             Ok(view) if crate::m68k::is_m68k(&view.architecture) => M68K_SWEEP_PROFILE,
             _ => SWEEP_PROFILE,
         };
         return ordinary(profile);
     }
-    // Every Mach-O arm64 input plans v117 (thin desktop executables planned
-    // v111 and the others v110 before).
-    // An arm64e.x1 one plans v147.
+    // Thin arm64 and arm64e plan v201, arm64e.x1 plans v202. A split
+    // kernelcache keeps v183 under its own discovery marker.
     if crate::image::is_thin_arm64_macho(&header) {
         let x1 = file.read_exact(&mut header[8..12]).is_ok()
             && crate::image::is_arm64e_x1_subtype(
                 object::macho::CPU_TYPE_ARM64.0,
                 u32::from_le_bytes(header[8..12].try_into().unwrap()),
             );
+        if !x1 && crate::discovery::prelinked::is_split((&header[..12]).chain(file)) {
+            return Ok((
+                MACHO_BRANCH_PROOFS_SWEEP_PROFILE,
+                false,
+                SnapshotCpu::SplitArm64,
+            ));
+        }
         return ordinary(newest_macho_profile(x1));
     }
-    if crate::macho_slice_view::has_magic(&header) {
-        return ordinary(newest_macho_profile(slice_view_is_arm64e_x1(
-            path, &mut file,
-        )));
-    }
-    if (crate::fileset_view::has_magic(&header) || crate::dyld_view::has_magic(&header))
-        && arm64_view_reference(path, &mut file)
-    {
-        return ordinary(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+    // Resolve the parent by digest, just as ImageSource does. A missing
+    // dependency must not cause a refusal under a guessed profile.
+    let view = if crate::macho_slice_view::has_magic(&header) {
+        let view = crate::macho_slice_view::read_body(&mut file)?;
+        Some(slice_profile(
+            &open_snapshot(root, &view.parent_binary_id).context(UnresolvedView::Other)?,
+            view.index,
+        )?)
+    } else if crate::fileset_view::has_magic(&header) {
+        let view = crate::fileset_view::read_body(&mut file)?;
+        let x1 = crate::fileset_view::is_x1_view(&header);
+        let ordinal = view.ordinal;
+        ensure!(
+            crate::fileset_view::view_id(&view.parent_binary_id, ordinal, x1)? == binary_id,
+            "fileset view does not match its binary ID"
+        );
+        let parent = open_snapshot(root, &view.parent_binary_id);
+        Some(if x1 {
+            let parent = parent.context(UnresolvedView::FilesetX1)?;
+            fileset_x1_profile(&ImageSource::FilesetX1 { parent, ordinal }, binary_id)?
+        } else {
+            fileset_profile(&parent.context(UnresolvedView::Other)?, ordinal)?
+        })
+    } else if crate::dyld_view::has_magic(&header) {
+        Some(dyld_view_profile(root, path, &mut file)?)
+    } else {
+        None
+    };
+    if let Some((name, cpu)) = view {
+        return Ok((name, false, cpu));
     }
     if header.starts_with(b"\x7fELF") && file.read_exact(&mut header[8..]).is_ok() {
         if let Some(isa) = crate::cell_decode::CellIsa::for_elf_header(&header) {
@@ -5145,11 +6454,22 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
             return x86(SWEEP_PROFILE);
         }
         // Linked little-endian ARM32 ELF (`ET_EXEC` or `ET_DYN`), the
-        // images `Image` analyses as ARM32, plan v134 (v70 before).
+        // images `Image` analyses as ARM32, plan v134 (v70 before). So does
+        // a relocatable one (`ET_REL`), which is analyzed through its
+        // laid-out image (`elf_rel`): before objects were laid out, it
+        // planned the default profile and sealed an unsupported state
+        // there, which a plan under this profile does not reuse.
         if header[4..6] == [1, 1]
             && header[18..20] == [40, 0]
-            && matches!(header[16..18], [2, 0] | [3, 0])
+            && matches!(header[16..18], [1, 0] | [2, 0] | [3, 0])
         {
+            if header[16] == 2 && header[24] & 1 == 1 && header[32..36] != [0; 4] {
+                return Ok((
+                    ARM32_ELF_CORE_SWEEP_PROFILE,
+                    false,
+                    SnapshotCpu::PossibleThumbElf,
+                ));
+            }
             return ordinary(ARM32_ELF_CORE_SWEEP_PROFILE);
         }
     }
@@ -5158,43 +6478,54 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
     let thin_intel_executable = thin_intel
         && file.read_exact(&mut header[8..16]).is_ok()
         && header[12..16] == MH_EXECUTE.0.to_le_bytes();
-    (
-        SWEEP_PROFILE,
-        thin_intel_executable,
-        if thin_intel {
-            SnapshotCpu::X64
-        } else {
-            SnapshotCpu::Other
-        },
-    )
+    // Thin Mach-O x86-64 plans v206 (v70 before); one with early
+    // stack-failure slots takes its own profile from the verified bytes.
+    Ok(if thin_intel {
+        (
+            MACHO_X64_DISPATCH_SWEEP_PROFILE,
+            thin_intel_executable,
+            SnapshotCpu::X64,
+        )
+    } else {
+        (SWEEP_PROFILE, false, SnapshotCpu::Other)
+    })
+}
+
+/// Select and discover from the same verified bytes. Larger files and
+/// images without the full mode and mapping evidence keep the old key.
+fn thumb_calls_snapshot(path: &Path, binary_id: &str) -> Result<Option<Box<Image>>> {
+    let Some(bytes) = crate::native_view::capture_sweep_input(path, binary_id)? else {
+        return Ok(None);
+    };
+    Ok(Image::open_snapshot_bytes(path, bytes)
+        .ok()
+        .filter(|image| image.arm32_thumb_call_text().is_some())
+        .map(Box::new))
 }
 
 fn verified_snapshot_sweep_profile(
+    root: &Path,
     path: &Path,
     binary_id: &str,
 ) -> Result<(ProfileKey, Option<Box<Image>>)> {
-    let (name, thin_intel_executable, cpu) = snapshot_sweep_profile(path);
-    let ordinary = if name == NE_EXPORT_SWEEP_PROFILE
-                || name == NE_CALL_ABI_SWEEP_PROFILE
-                || name == NE_CALL_CONVENTION_SWEEP_PROFILE
-                || name == NE_SCALAR_EXTENSIONS_SWEEP_PROFILE
-                || name == NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE
-                || name == NE_SEGMENT_BASE_SSA_SWEEP_PROFILE
-                || name == NE_STACK_ARGUMENTS_SWEEP_PROFILE
-                || name == NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE
-                || name == NE_ZERO_FILLED_TAIL_SWEEP_PROFILE
-                || name == NE_WIDE_FORMS_SWEEP_PROFILE
-                || name == NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
-            {
-        ne_sweep_key(cpu)
-    } else {
-        cpu.newest_key(name)
+    let (name, thin_intel_executable, cpu) = snapshot_sweep_profile_for_id(root, path, binary_id)?;
+    if cpu == SnapshotCpu::PossibleThumbElf
+        && let Some(image) = thumb_calls_snapshot(path, binary_id)?
+    {
+        return Ok((thumb_calls_key(), Some(image)));
+    }
+    let ordinary = || {
+        if is_ne_export_sweep_profile(name) {
+            ne_sweep_key(cpu)
+        } else {
+            cpu.rendering_key(name)
+        }
     };
     if !thin_intel_executable {
-        return Ok((ordinary, None));
+        return Ok((ordinary(), None));
     }
     let Some(bytes) = crate::native_view::capture_sweep_input(path, binary_id)? else {
-        return Ok((ordinary, None));
+        return Ok((ordinary(), None));
     };
     if let Ok(image) = Image::open_snapshot_bytes(path, bytes)
         && !image.macho_early_stack_failure_slots().is_empty()
@@ -5202,11 +6533,11 @@ fn verified_snapshot_sweep_profile(
         // Plan discovery and evidence select the key using the same
         // immutable bytes, even if the store path is replaced later.
         return Ok((
-            newest_key_for_snapshot(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE, true),
+            SnapshotCpu::X64.rendering_key(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE),
             Some(Box::new(image)),
         ));
     }
-    Ok((ordinary, None))
+    Ok((ordinary(), None))
 }
 
 fn prepare_sweep_profile<'a>(
@@ -5273,6 +6604,15 @@ fn plan_limits(limits: DiscoveryLimits, profile: &ProfileKey) -> DiscoveryLimits
     }
 }
 
+fn prepare_sweep_directories(root: &Path, binary_id: &str, sweep_id: &str) -> Result<()> {
+    // Created through the store's checked path, so a planted link below
+    // the store root is refused rather than followed (STO-M1).
+    for leaf in ["results", "claims"] {
+        crate::store::store_directory(root, &["sweeps", binary_id, sweep_id, leaf], true)?;
+    }
+    Ok(())
+}
+
 fn prepare_sweep_plan<'a, T>(
     root: &Path,
     binary_id: &str,
@@ -5286,14 +6626,14 @@ fn prepare_sweep_plan<'a, T>(
     let definitions = crate::function_definitions::load(root, binary_id)?;
     let mut profile = profile;
     profile.user_definitions = definitions.digest.clone();
+    ensure!(
+        valid_fileset_x1_key(&profile),
+        "invalid fileset sweep profile"
+    );
     let limits = plan_limits(limits, &profile);
     let sweep_id = profile_id_for(limits, &profile)?;
     let directory = sweep_dir(root, binary_id, &sweep_id)?;
-    // Created through the store's checked path, so a planted link below
-    // the store root is refused rather than followed (STO-M1).
-    for leaf in ["results", "claims"] {
-        crate::store::store_directory(root, &["sweeps", binary_id, &sweep_id, leaf], true)?;
-    }
+    prepare_sweep_directories(root, binary_id, &sweep_id)?;
     let path = directory.join("manifest.json");
     if path.try_exists()? {
         sync_sweep_plan(root, &directory)?;
@@ -5320,24 +6660,37 @@ fn prepare_sweep_plan<'a, T>(
         // Every profile before v147 refused an arm64e.x1 image, and keeps
         // its refusal.
         let legacy_x1 = !plans_arm64e_x1(&profile.name);
-        let discovery = match resolved
-            .and_then(SweepPlanImage::open)
-            .and_then(|image| match image.info.architecture_variant {
-                Some(variant) if legacy_x1 && variant.is_arm64e_x1() => {
-                    Err(crate::image::UnsupportedMachoArchitecture(
-                        crate::image::legacy_arm64e_x1_refusal(variant.cpu_subtype),
-                    )
-                    .into())
-                }
-                _ => Ok(image),
-            }) {
+        let ordered = profile.discovery.as_deref() == Some(MACHO_FILESET_STARTS_DISCOVERY);
+        let fileset_x1 = plans_fileset_x1(&profile);
+        if let Ok(SweepPlanImage::Stored(source)) = &resolved {
+            ensure!(
+                fileset_x1 == matches!(source, ImageSource::FilesetX1 { .. }),
+                "resolved fileset decoder does not match the sweep"
+            );
+        }
+        let opened = resolved.and_then(SweepPlanImage::open);
+        if let Ok(image) = &opened {
+            verify_fileset_decoder(image, binary_id, fileset_x1)?;
+        }
+        let discovery = match opened.and_then(|image| match image.info.architecture_variant {
+            Some(variant) if legacy_x1 && variant.is_arm64e_x1() => {
+                Err(crate::image::UnsupportedMachoArchitecture(
+                    crate::image::legacy_arm64e_x1_refusal(variant.cpu_subtype),
+                )
+                .into())
+            }
+            _ => Ok(image),
+        }) {
             Ok(image) => discover_with_policy(
                 &image,
                 limits,
                 DiscoveryPolicy {
                     xbe_exports: profile.name == XBE_SWEEP_PROFILE,
                     elf_plt: profile.name == ORBIS_SWEEP_PROFILE,
-                    pe_hybrid_code_map: profile.name == PE_AARCH64_SWEEP_PROFILE,
+                    pe_hybrid_code_map: matches!(
+                        profile.name.as_str(),
+                        PE_AARCH64_SWEEP_PROFILE | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
+                    ),
                     stub_sections_and_padding: profile.discovery.as_deref()
                         == Some(STUB_PADDING_DISCOVERY),
                     // No plan leaves out a prologue pattern inside another
@@ -5359,17 +6712,46 @@ fn prepare_sweep_plan<'a, T>(
                             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     ),
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
+                    arm32_thumb_calls: profile.discovery.as_deref()
+                        == Some(ARM32_THUMB_CALLS_DISCOVERY),
                     arm32_literal_pools: matches!(
                         profile.name.as_str(),
-                        RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE | RAW_ARM32_TABLES_SWEEP_PROFILE
+                        RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
+                            | RAW_ARM32_TABLES_SWEEP_PROFILE
+                            | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                     ),
-                    arm32_raw_tables: profile.name == RAW_ARM32_TABLES_SWEEP_PROFILE,
+                    arm32_raw_tables: matches!(
+                        profile.name.as_str(),
+                        RAW_ARM32_TABLES_SWEEP_PROFILE | RAW_ARM32_INDIRECT_SWEEP_PROFILE
+                    ),
                     macho_metadata_starts: matches!(
                         profile.discovery.as_deref(),
-                        Some(MACHO_METADATA_STARTS_DISCOVERY | MACHO_UNWIND_STARTS_DISCOVERY)
+                        Some(
+                            MACHO_METADATA_STARTS_DISCOVERY
+                                | MACHO_UNWIND_STARTS_DISCOVERY
+                                | MACHO_PRELINKED_DISCOVERY
+                                | MACHO_FILESET_STARTS_DISCOVERY
+                                | MACHO_FILESET_X1_DISCOVERY
+                                | MACHO_FILESET_X1_LDG_DISCOVERY
+                        )
                     ),
-                    macho_unwind_starts: profile.discovery.as_deref()
-                        == Some(MACHO_UNWIND_STARTS_DISCOVERY),
+                    macho_unwind_starts: matches!(
+                        profile.discovery.as_deref(),
+                        Some(
+                            MACHO_UNWIND_STARTS_DISCOVERY
+                                | MACHO_PRELINKED_DISCOVERY
+                                | MACHO_FILESET_STARTS_DISCOVERY
+                                | MACHO_FILESET_X1_DISCOVERY
+                                | MACHO_FILESET_X1_LDG_DISCOVERY
+                        )
+                    ),
+                    macho_prelinked_sections: profile.discovery.as_deref()
+                        == Some(MACHO_PRELINKED_DISCOVERY),
+                    // Re-read from the actual discovery handle. A mismatched
+                    // resolver or read failure must never seal a v196 plan.
+                    fileset_starts: ordered
+                        .then(|| image.ordered_fileset_starts(binary_id, limits.max_candidates))
+                        .transpose()?,
                     macho_unwind_libunwind_rows: reads_libunwind_rows(&profile.name),
                     ne_far_calls: matches!(
                         profile.discovery.as_deref(),
@@ -5429,6 +6811,8 @@ fn prepare_sweep_plan<'a, T>(
                             | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE
                             | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
                             | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+                            | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+                            | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE
                     ),
                     r5900_frames: matches!(
                         profile.name.as_str(),
@@ -5439,6 +6823,7 @@ fn prepare_sweep_plan<'a, T>(
                     ),
                 },
             ),
+            Err(error) if ordered || fileset_x1 => return Err(error),
             Err(error) => {
                 // An input of another kind is an unsupported state that
                 // names the tool for it; a damaged native image failed.
@@ -5927,6 +7312,7 @@ struct CandidateContext {
     pe32: Arc<crate::image::Pe32Evidence>,
     arm_modes: ArmModeCache,
     analysis_profile: AnalysisProfile,
+    fileset_x1: bool,
     semantic_profile: &'static SemanticProfile,
     function_limits: Limits,
     large_pe_x64_function_limits: Option<Limits>,
@@ -6038,6 +7424,7 @@ impl CandidateContext {
     fn open_attached(&self, open_image: &dyn Fn() -> Result<Image>) -> Result<Image> {
         let open = || {
             let mut image = open_image()?;
+            verify_fileset_decoder(&image, &self.binary_id, self.fileset_x1)?;
             if matches!(
                 self.analysis_profile,
                 AnalysisProfile::MachoEarlyStackFailure
@@ -6191,6 +7578,18 @@ struct ChunkLock {
     unpublished: AtomicBool,
 }
 
+// On Unix a fork in another thread can leave the child holding a copy of
+// the locked file until exec, even with close-on-exec. Unlock a retained
+// file explicitly so a retry can take it immediately. Only the last owner
+// of the chunk may do this, including when a run exits with an error.
+impl Drop for ChunkLock {
+    fn drop(&mut self) {
+        if cfg!(unix) && self.unpublished.load(Ordering::Relaxed) {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 /// One held candidate claim.
 ///
 /// Sweeps before v46 use one claim file per candidate, `claims/<index>.lock`,
@@ -6210,6 +7609,7 @@ impl Drop for Claim {
     /// A claim dropped without [`SweepRunner::release_claim`] reporting its
     /// candidate published may leave that candidate unpublished.
     fn drop(&mut self) {
+        self.close_candidate();
         if let Some(chunk) = self.chunk.take() {
             chunk.unpublished.store(true, Ordering::Relaxed);
         }
@@ -6217,6 +7617,18 @@ impl Drop for Claim {
 }
 
 impl Claim {
+    fn close_candidate(&mut self) {
+        if let Some(file) = self.file.take() {
+            // In an exclusive chunk the candidate file only counts
+            // attempts and was never locked.
+            #[cfg(unix)]
+            if self.chunk.as_ref().is_none_or(|chunk| !chunk.exclusive) {
+                let _ = file.unlock();
+            }
+            drop(file);
+        }
+    }
+
     fn candidate(file: File) -> Self {
         Self {
             file: Some(file),
@@ -6278,6 +7690,9 @@ impl SweepRunner {
         let snapshot = capture.snapshot();
         if bytes.len() < 32
             || !crate::image::is_thin_arm64_macho(bytes)
+            // Split caches need a different discovery key from the
+            // ordinary thin Mach-O fast path below.
+            || crate::discovery::prelinked::is_split(&bytes[..])
             || !snapshot.path.starts_with(root)
             || snapshot.path.file_name() != Some(std::ffi::OsStr::new("input.bin"))
             || !crate::capsule::owns_compact_memory_store(root)
@@ -6317,14 +7732,17 @@ impl SweepRunner {
         snapshot_path: &Path,
         capture: Option<&CapturedDraftSnapshot>,
     ) -> Result<(Self, SweepProgress)> {
-        let (key, verified_image) = if capture.is_some() {
-            // A captured draft is thin Mach-O arm64: v183 (v181 and earlier
-            // before).
-            (newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)), None)
+        let (key, verified_image) = if let Some(capture) = capture {
+            // A captured draft is thin Mach-O arm64: v201 (v183 before),
+            // or v202 for the arm64e.x1 subtype, as a stored snapshot of
+            // the same bytes plans.
+            (
+                SnapshotCpu::Other.rendering_key(captured_draft_profile(capture.bytes())),
+                None,
+            )
         } else {
-            verified_snapshot_sweep_profile(snapshot_path, binary_id)?
+            verified_snapshot_sweep_profile(root, snapshot_path, binary_id)?
         };
-        let key = current_rendering(key);
         let add_input_notes = |progress| {
             if capture.is_some() {
                 // The captured source is thin Mach-O, with no PE CLI header.
@@ -6392,7 +7810,7 @@ impl SweepRunner {
     fn from_open_plan(
         root: &Path,
         directory: PathBuf,
-        manifest: Manifest,
+        mut manifest: Manifest,
         seal: Option<[u8; SEAL_BYTES]>,
     ) -> Result<Self> {
         // A previous process may have linked a reusable pack before it
@@ -6401,7 +7819,25 @@ impl SweepRunner {
         batch_pack::forget_binary_listing(root, &manifest.binary_id)?;
         let summary = initial_progress(&manifest);
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
-        let writable = manifest.profile.as_ref() == Some(&current_profile())
+        let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
+        // decode_sweep_manifest verified the full ID and definitions digest.
+        // The summary keeps that digest and the sealed inventory holds the
+        // starts. Only the writer check compares the key without the digest.
+        if seal.is_some()
+            && let Some(key) = &mut manifest.profile
+        {
+            key.user_definitions = None;
+        }
+        let writable = manifest.profile.as_ref().is_some_and(writable_kernel_key)
+            || manifest.profile.as_ref().is_some_and(|key| {
+                key.discovery.as_deref() == Some(ARM32_THUMB_CALLS_DISCOVERY)
+                    && (*key == thumb_calls_key()
+                        || *key == frames_thumb_calls_key()
+                        || *key == widths_thumb_calls_key()
+                        || *key == status_thumb_calls_key()
+                        || *key == prior_thumb_calls_key())
+            })
+            || manifest.profile.as_ref() == Some(&current_profile())
             || manifest.profile.as_ref() == Some(&profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_CORE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE))
@@ -6626,6 +8062,12 @@ impl SweepRunner {
             Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE) => {
                 AnalysisProfile::MachoEarlyStackFailure
             }
+            // Linked ARM32 ELF as one-function commands analyzed it before
+            // the APCS analyzer: a plan whose semantic key lacks bit 97
+            // keeps the graphs it was planned with.
+            Some(ARM32_ELF_CORE_SWEEP_PROFILE) if !arm32_apcs_key(manifest.profile.as_ref()) => {
+                AnalysisProfile::PreArm32ApcsFrames
+            }
             // Earlier Mach-O arm64 profiles stay below, with the analyzer
             // that decodes cleanup-only landing pads.
             Some(
@@ -6704,7 +8146,12 @@ impl SweepRunner {
                     | MACHO_SIMD_CONVERSIONS_SWEEP_PROFILE
                     | MACHO_ARM64E_X1_SIMD_CONVERSIONS_SWEEP_PROFILE,
             ) => AnalysisProfile::PreBranchProofs,
-            Some(MACHO_BRANCH_PROOFS_SWEEP_PROFILE | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE) => AnalysisProfile::Current,
+            Some(
+                MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+                | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+                | MACHO_FLOAT_CHECKS_SWEEP_PROFILE
+                | MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
+            ) => AnalysisProfile::Current,
             Some(
                 XBE_SWEEP_PROFILE
                 | R5900_SWEEP_PROFILE
@@ -6723,11 +8170,15 @@ impl SweepRunner {
                 | PPU_SWEEP_PROFILE
                 | SPU_SWEEP_PROFILE
                 | LEGACY_V71_SWEEP_PROFILE
+                // Raw ARM32 views as one-function commands analyze them.
+                | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                 // ELF AArch64 with the no-return closure, the PLT export
                 // evidence (issue #25) and system calls that continue
                 // (issue #69).
                 | ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
-                // Linked ARM32 ELF with the declared Thumb-only core.
+                // Linked ARM32 ELF with the declared Thumb-only core and
+                // the APCS frame rules (semantic bit 97; plans without it
+                // are matched above).
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 // ELF x86-64 as one-function commands analyze it, the jump
                 // tables of unoptimized code, the shifted tables and the
@@ -6770,6 +8221,12 @@ impl SweepRunner {
             // dispatch forms on every image (PR #54, issue #16), and the
             // no-return closure.
             Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::Current,
+            // v204 to v206: as one-function commands analyze their inputs.
+            Some(
+                PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
+                | COFF_X64_OBJECT_SWEEP_PROFILE
+                | MACHO_X64_DISPATCH_SWEEP_PROFILE,
+            ) => AnalysisProfile::Current,
             // v144 and v145 predate sign extension for shifted dispatches.
             Some(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE) => {
                 AnalysisProfile::PreSignedDispatch
@@ -6806,6 +8263,8 @@ impl SweepRunner {
             Some(LEGACY_V53_SWEEP_PROFILE) => AnalysisProfile::PreMipsO32,
             Some(
                 SWEEP_PROFILE
+                | MACHO_VIEW_SWEEP_PROFILE
+                | MACHO_SLICE_SWEEP_PROFILE
                 | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
                 | RAW_ARM32_TABLES_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
@@ -6892,7 +8351,6 @@ impl SweepRunner {
             Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
             _ => AnalysisProfile::Direct,
         };
-        let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
             && addresses.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -6918,6 +8376,7 @@ impl SweepRunner {
                 pe32: Arc::default(),
                 arm_modes: ArmModeCache::default(),
                 analysis_profile,
+                fileset_x1: manifest.profile.as_ref().is_some_and(plans_fileset_x1),
                 semantic_profile,
                 function_limits: summary.function_limits,
                 large_pe_x64_function_limits: summary.large_pe_x64_function_limits,
@@ -7333,22 +8792,26 @@ impl SweepRunner {
     /// by the same argument: whoever locks a removed chunk file's old copy
     /// finds every candidate of it published.
     fn release_claim(&self, index: usize, mut claim: Claim, published: bool) {
-        let chunk = claim.chunk.take();
-        if let Some(file) = claim.file.take() {
-            let published = published && file.metadata().is_ok_and(|metadata| metadata.len() == 0);
-            let path = self.directory.join("claims").join(format!("{index}.lock"));
-            remove_released(file, &path, published);
-        }
-        let Some(chunk) = chunk else {
-            return;
-        };
         if !published {
-            chunk.unpublished.store(true, Ordering::Relaxed);
+            // Claim::drop retains the files and marks the chunk unpublished.
+            return;
         }
-        if let Ok(lock) = Arc::try_unwrap(chunk) {
-            let remove = lock.exclusive && !lock.unpublished.load(Ordering::Relaxed);
+        if let Some(file) = claim
+            .file
+            .take_if(|file| file.metadata().is_ok_and(|metadata| metadata.len() == 0))
+        {
+            let path = self.directory.join("claims").join(format!("{index}.lock"));
+            remove_released(file, &path);
+        } else {
+            claim.close_candidate();
+        }
+        if let Some(chunk) = claim.chunk.take()
+            && let Ok(lock) = Arc::try_unwrap(chunk)
+            && lock.exclusive
+            && !lock.unpublished.load(Ordering::Relaxed)
+        {
             let path = self.chunk_path(lock.chunk);
-            remove_released(lock.file, &path, remove);
+            remove_released(lock, &path);
         }
     }
 
@@ -7678,7 +9141,11 @@ impl SweepRunner {
             }
             let opened = match &image {
                 Some(image) => image,
-                None => image.insert(open_image()?),
+                None => {
+                    let opened = open_image()?;
+                    verify_fileset_decoder(&opened, &self.context.binary_id, false)?;
+                    image.insert(opened)
+                }
             };
             let result =
                 match self
@@ -8150,6 +9617,26 @@ fn analyze_candidate(
         // What the selections of this candidate find in its graph: each
         // question reads the graph once.
         let facts = crate::decompile::graph_facts::GraphFacts::default();
+        // Row 83 also affects non-floating-point expressions. Keep the
+        // v70 dispatcher and pins outside bit 118's instruction prefilter.
+        // The readable request is v206's, which selects every function
+        // from row 83's dispatcher as a one-function command does.
+        let semantic_profile = if semantic_profile.has_scalar_floats()
+            && !semantic_profile.is_readable()
+            && graph.format == "macho"
+            && graph.architecture == "x86_64"
+            && semantic_profiles::base_profile_id(semantic_profile.id)
+                == semantic_profiles::SYSTEM_FLOAT_VALUES_PROFILE
+            && !crate::decompile::emit_text::scalar_float::candidate(&graph)
+        {
+            semantic_profiles::profile(
+                semantic_profile.id - semantic_profiles::SYSTEM_FLOAT_VALUES_PROFILE
+                    + semantic_profiles::pre_ppu_condition().id,
+            )
+            .context("missing Mach-O x86-64 fallback profile")?
+        } else {
+            semantic_profile
+        };
         let semantic_profile = match callees.as_deref() {
             Some(callees) => facts.select_with_callees(semantic_profile, &graph, callees),
             None => facts.select(semantic_profile, &graph),
@@ -8181,7 +9668,7 @@ fn analyze_candidate(
                 .as_deref()
                 .and_then(callees::CalleeNames::stored_reads)
         {
-            reads.note_profile(semantic_profiles::without_callee_types(semantic_profile).id);
+            reads.note_profile(semantic_profiles::callee_reader(semantic_profile).id);
         }
         // The callee-types layer reads this function's own signature when it
         // decompiles a caller (`callee_reads::body_signature`), from a graph
@@ -8256,13 +9743,41 @@ fn analyze_candidate(
             false
         });
         // The answers it gave are stored with the documents derived later.
-        let render_graph = move || {
+        let render_graph = move || -> Result<_> {
+            // A cached artifact has its own evidence. On a miss, losing the
+            // snapshot while opening the names must not pin a negative answer.
+            if semantic_profile.has_elf_i386_stack_words()
+                && !callees
+                    .as_deref()
+                    .is_some_and(callees::CalleeNames::has_elf_i386_image)
+            {
+                // Missing evidence uses the store's bounded transient retries.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "ELF i386 stack evidence requires the snapshot of the pinned graph",
+                )
+                .into());
+            }
+            if semantic_profile
+                .passes
+                .contains(semantic_profiles::PassSet::ARM32_CALL_ARGUMENTS)
+                && !callees
+                    .as_deref()
+                    .is_some_and(callees::CalleeNames::has_elf_arm_image)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "ARM32 ELF argument evidence requires the snapshot of the pinned graph",
+                )
+                .into());
+            }
             let context = pipeline::Context::for_profile(semantic_profile);
             let (mut output, answers) = match callees {
                 Some(callees) => {
-                    let recording = crate::decomp_store::Recording::for_profile(
+                    let recording = crate::decomp_store::Recording::for_graph(
                         callees.as_ref(),
                         semantic_profile,
+                        &graph,
                     );
                     let mut fork = signature
                         .map(|shadow| pipeline::SignatureFork::new(shadow, callees.as_ref()));
@@ -8288,12 +9803,12 @@ fn analyze_candidate(
             // The sweep only stores the output: what no stored document
             // reads is not held while the documents are encoded.
             output.release_working_state();
-            (output, answers)
+            Ok((output, answers))
         };
         let saved = match (staged_graph, cached) {
             (Some(graph), Ok(None)) => {
                 let (graph, semantics) = graph.sync_with(|_| {
-                    let (output, answers) = render_graph();
+                    let (output, answers) = render_graph()?;
                     // Lifting and rendering have no cancellation points. Do
                     // not add a semantic pack no result row will pin.
                     ensure!(!abandoned(), ABANDONED_ANALYSIS);
@@ -8317,7 +9832,7 @@ fn analyze_candidate(
                     reused = true;
                     saved
                 } else {
-                    let (output, answers) = render_graph();
+                    let (output, answers) = render_graph()?;
                     ensure!(!abandoned(), ABANDONED_ANALYSIS);
                     let answers = answers.as_ref();
                     if let Some(packs) = staging.as_deref_mut() {
@@ -8491,7 +10006,7 @@ fn signature_fork_profile(
         return None;
     }
     let reads = names.stored_reads()?;
-    let shadow = semantic_profiles::without_callee_types(semantic);
+    let shadow = semantic_profiles::callee_reader(semantic);
     if reads.knows_signature(address, shadow.id) {
         return None;
     }
@@ -8673,6 +10188,19 @@ fn sweep_dir(root: &Path, binary_id: &str, sweep_id: &str) -> Result<PathBuf> {
         );
     }
     Ok(root.join("sweeps").join(binary_id).join(sweep_id))
+}
+
+/// Whether a stored plan was made under the ARM32 ELF profile, whichever
+/// version of zword wrote it.
+pub(crate) fn plan_has_arm32_elf_profile(root: &Path, binary_id: &str, sweep_id: &str) -> bool {
+    let suffix = |name: &str| name.split_once('+').map(|(_, suffix)| suffix.to_owned());
+    open_plan(root, binary_id, sweep_id).is_ok_and(|(_, manifest)| {
+        manifest
+            .profile_version
+            .as_deref()
+            .and_then(suffix)
+            .is_some_and(|plan| Some(plan) == suffix(ARM32_ELF_CORE_SWEEP_PROFILE))
+    })
 }
 
 /// Open a plan without loading a sealed plan's inventory. Candidates and
@@ -9142,6 +10670,12 @@ fn decode_sweep_manifest(
     if let Some(body) = sealed_body(bytes)? {
         let plan: SealedPlan =
             serde_json::from_slice(body).with_context(|| format!("reading {}", path.display()))?;
+        // A self-consistent seal and ID alone do not guarantee a digest.
+        // Reject malformed values before any reader can echo them in progress.
+        ensure!(
+            valid_definition_digest(&plan.profile),
+            "invalid sweep manifest"
+        );
         // An intact plan of another version: its key still gives its sweep
         // id, but this version does not read its rows.
         if plan.binary_id == binary_id
@@ -9160,6 +10694,7 @@ fn decode_sweep_manifest(
                 && plan.sweep_id == sweep_id
                 && is_sealed_profile(&plan.profile_version)
                 && plan.profile.name == plan.profile_version
+                && valid_fileset_x1_key(&plan.profile)
                 && profile_id_for(plan.discovery.limits, &plan.profile)? == sweep_id
                 && plan.discovery.candidates.is_empty()
                 && plan.discovery.unexplored_ranges.is_empty()
@@ -9231,6 +10766,7 @@ fn decode_sweep_manifest(
                     ),
                 ) => {
                     profile.name == version
+                        && valid_fileset_x1_key(profile)
                         && profile_id_for(manifest.discovery.limits, profile)? == sweep_id
                 }
                 (None, Some(LEGACY_V2_SWEEP_PROFILE)) => {
@@ -9302,15 +10838,15 @@ fn result_index(
     Ok(statuses)
 }
 
-/// Close a released claim file and remove its name when `remove` is set.
-fn remove_released(file: File, path: &Path, remove: bool) {
+/// Close a fully published candidate or chunk and remove its lock file.
+fn remove_released<T>(held: T, path: &Path) {
     // Windows cannot reopen a name whose deletion is pending on an open
     // handle, so the handle is closed first there.
-    if cfg!(unix) && remove {
+    if cfg!(unix) {
         let _ = io_stats::timed(Op::Remove, || fs::remove_file(path));
     }
-    drop(file);
-    if !cfg!(unix) && remove {
+    drop(held);
+    if !cfg!(unix) {
         let _ = io_stats::timed(Op::Remove, || fs::remove_file(path));
     }
 }
@@ -9470,6 +11006,67 @@ pub(crate) mod pe32_fixture;
 
 #[cfg(test)]
 mod tests {
+    mod dispatch_keys;
+    mod explicit_returns_keys;
+    mod fileset_x1;
+    mod macho_scalar;
+    mod status_consistency;
+
+    /// The keys `detached_semantic_keys` lists below the bit 98 key, which
+    /// is checked here: it is the newest key below bit 99 with the bit and
+    /// the callee sources of the question the bit asks
+    /// (`CalleeSource::itanium_name`), and nothing else changed, so it keeps
+    /// that key's schemas and makes a sweep of its own. No bit 99 key
+    /// stands over it: the key is an ELF x86-64 key, which takes none. A
+    /// list without a bit 98 key is returned whole, its bit 99 key included
+    /// where it has one (`check_explicit_return_prefix`); a key that takes
+    /// no layers has neither.
+    fn keys_before_itanium_names(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+        let mut keys: Vec<ProfileKey> = detached_semantic_keys(key).collect();
+        let bit = semantic_profiles::ITANIUM_NAMES_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 98);
+        let returns = semantic_profiles::EXPLICIT_RETURNS_PROFILE_OFFSET;
+        assert_eq!(returns, 1 << 99);
+        if keys.iter().any(|key| key.semantic_profile & bit != 0) {
+            // The bit 98 key heads the list: it carries bit 105 and takes
+            // no bit 99 all the same.
+            let fresh = keys.remove(0);
+            assert_eq!(fresh.semantic_profile & (bit | returns), bit);
+            assert!(semantic_profile_of(Some(&fresh)).has_ssa_provenance());
+            assert!(!takes_explicit_returns(&fresh));
+            let prior = &keys[0];
+            assert!(
+                keys.iter()
+                    .all(|key| key.semantic_profile & (bit | returns) == 0)
+            );
+            assert!(takes_itanium_names(prior));
+            let mut expected = prior.clone();
+            expected.semantic_profile |= bit;
+            expected.callee_sources = Some(
+                crate::decompile::callees::source_digest_for_profile(expected.semantic_profile)
+                    .to_owned(),
+            );
+            assert_ne!(expected.callee_sources, prior.callee_sources);
+            assert_eq!(fresh, expected);
+            assert_eq!(fresh, before_explicit_returns(fresh.clone()));
+            assert_eq!(before_explicit_returns(prior.clone()), fresh);
+            assert_eq!(fresh, current_rendering(fresh.clone()));
+            assert_eq!(current_rendering(prior.clone()), fresh);
+            let mut semantic = *semantic_profile_of(Some(prior));
+            semantic.id |= bit;
+            semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 110));
+            assert_eq!(*semantic_profile_of(Some(&fresh)), semantic);
+            let limits = DiscoveryLimits::default();
+            assert_ne!(
+                profile_id_for(limits, &fresh).unwrap(),
+                profile_id_for(limits, prior).unwrap()
+            );
+        } else {
+            assert!(keys.iter().all(|key| !takes_itanium_names(key)));
+        }
+        keys.into_iter()
+    }
+
     /// The sweep id as it was computed when `ProfileKey::semantic_profile`
     /// was a `u32`: the same tuple digested with the id narrowed.
     fn u32_profile_id_for(limits: super::DiscoveryLimits, profile: &super::ProfileKey) -> String {
@@ -9656,6 +11253,317 @@ user-definitions
         semantic_profile: u64,
     }
 
+    // Bit 94 heads the v191 list over the bit 93 and 106 to 108 keys it stands on.
+    fn check_pointer_evidence_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 94) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 94;
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_individual_frame_declarations());
+        semantic.id |= 1 << 94;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 104));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    // Bit 93 heads the v191 list over the bit 106 to 108 keys it stands on.
+    fn check_loop_counter_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 93) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 93;
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_individual_frame_declarations());
+        semantic.id |= 1 << 93;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 103));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    // Bit 108 heads the list on the v191 ELF x86-64 key, over bit 107 and
+    // the declaration style, with its own callee source digest.
+    // Bit 95 heads the keys of the ARM32 ELF plans with call evidence. It
+    // asks the callee source a question of its own.
+    // Bit 96 heads the v191 list over the bit 94 key it stands on, and asks
+    // the callee source a question of its own.
+    fn check_forwarded_pointer_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        // Bit 99 stands over bit 96 at the head of the whole list.
+        let keys = if keys[0].semantic_profile & (1 << 99) != 0 {
+            check_explicit_return_prefix(keys)
+        } else {
+            keys
+        };
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 96) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 96;
+        expected.callee_sources = Some(
+            crate::decompile::callees::source_digest_for_profile(expected.semantic_profile)
+                .to_owned(),
+        );
+        assert_ne!(expected.callee_sources, prior[0].callee_sources);
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_pointer_evidence() && semantic.has_caller_structs());
+        semantic.id |= 1 << 96;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 108));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    // Bit 99 heads the keys of the ARM32 ELF and ELF AArch64 plans whose
+    // key carries bit 105. Only
+    // the semantic profile changes: the callee sources, the schemas, the
+    // discovery and the limits are those of the key below it.
+    fn check_explicit_return_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 99) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 99;
+        assert_eq!(*fresh, expected);
+        assert_eq!(*fresh, with_explicit_returns(prior[0].clone()));
+        assert_eq!(
+            crate::decompile::callees::source_digest_for_profile(fresh.semantic_profile),
+            crate::decompile::callees::source_digest_for_profile(prior[0].semantic_profile)
+        );
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_ssa_provenance());
+        semantic.id |= 1 << 99;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 111));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        assert!(semantic_profile_of(Some(fresh)).has_explicit_returns());
+        assert_eq!(arm32_apcs_key(Some(fresh)), arm32_apcs_key(Some(&prior[0])));
+        let limits = DiscoveryLimits::default();
+        assert_eq!(plan_limits(limits, fresh), plan_limits(limits, &prior[0]));
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    // Bit 97 heads the keys of the ARM32 ELF plans that take the caller
+    // widths. It asks the callee source nothing new; its plans analyze
+    // under `Current`, the keys below it as before.
+    fn check_apcs_frame_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ARM32_ELF_CORE_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 97) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 97;
+        assert_eq!(*fresh, expected);
+        assert_eq!(
+            fresh.callee_sources.as_deref(),
+            Some(crate::decompile::callees::source_digest_for_profile(
+                fresh.semantic_profile
+            ))
+        );
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_arm32_caller_widths());
+        semantic.id |= 1 << 97;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 109));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        assert!(arm32_apcs_key(Some(fresh)));
+        assert!(!prior.iter().any(|key| arm32_apcs_key(Some(key))));
+        let limits = DiscoveryLimits::default();
+        assert_eq!(plan_limits(limits, fresh), plan_limits(limits, &prior[0]));
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    fn check_caller_width_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ARM32_ELF_CORE_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 95) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 95;
+        expected.callee_sources = Some(
+            crate::decompile::callees::source_digest_for_profile(expected.semantic_profile)
+                .to_owned(),
+        );
+        assert_ne!(expected.callee_sources, prior[0].callee_sources);
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_arm_call_arguments());
+        semantic.id |= 1 << 95;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 105));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    fn check_caller_struct_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 108) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 108;
+        expected.callee_sources = Some(
+            crate::decompile::callees::source_digest_for_profile(expected.semantic_profile)
+                .to_owned(),
+        );
+        assert_ne!(expected.callee_sources, prior[0].callee_sources);
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_individual_frame_declarations() && semantic.has_call_pointers());
+        semantic.id |= 1 << 108;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 100));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    fn check_wrapper_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 107) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 107;
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_individual_frame_declarations() && semantic.has_propagated_types());
+        semantic.id |= 1 << 107;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 99));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    fn check_frame_declaration_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert_eq!(fresh.name, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 106) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 106;
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        assert!(semantic.has_frame_local_names() && semantic.has_inferred_types());
+        assert!(semantic.has_ssa_provenance());
+        semantic.id |= 1 << 106;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 98));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
+    // A single new head precedes the old list. Discovery, limits,
+    // schemas and callee sources must survive the status change intact.
+    fn check_status_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        // Bit 99 stands over every key with the status bit.
+        let keys = if keys[0].semantic_profile & (1 << 99) != 0 {
+            check_explicit_return_prefix(keys)
+        } else {
+            keys
+        };
+        // Bit 97 stands over bit 95, which stands over the status key of
+        // the ARM32 ELF plans.
+        let keys = if keys[0].semantic_profile & (1 << 97) != 0 {
+            check_apcs_frame_prefix(keys)
+        } else {
+            keys
+        };
+        let keys = if keys[0].semantic_profile & (1 << 95) != 0 {
+            check_caller_width_prefix(keys)
+        } else {
+            keys
+        };
+        let (fresh, prior) = keys.split_first().unwrap();
+        assert!(
+            prior
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 105) == 0)
+        );
+        let mut expected = prior[0].clone();
+        expected.semantic_profile |= 1 << 105;
+        assert_eq!(*fresh, expected);
+        let mut semantic = *semantic_profile_of(Some(&prior[0]));
+        semantic.id |= 1 << 105;
+        semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 97));
+        assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+        let limits = DiscoveryLimits::default();
+        assert_ne!(
+            profile_id_for(limits, fresh).unwrap(),
+            profile_id_for(limits, &prior[0]).unwrap()
+        );
+        prior
+    }
+
     /// Every legacy key keeps its numeric encoding and original sweep ID.
     /// New detached stack-store keys must have an explicit wide encoding
     /// alongside all of their historical LEAVEW keys.
@@ -9793,6 +11701,7 @@ user-definitions
             super::PE_X64_DISPATCH_FORMS_SWEEP_PROFILE,
             super::PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE,
             super::PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE,
+            super::PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
             super::ARM32_ELF_CORE_SWEEP_PROFILE,
             super::RISCV_SWEEP_PROFILE,
             super::POWER_SWEEP_PROFILE,
@@ -9807,7 +11716,22 @@ user-definitions
             let key = super::profile(name);
             keys.push(super::newest_key(key.clone()));
             keys.push(super::latest_semantic_key(key.clone()));
+            let start = keys.len();
             keys.extend(super::detached_semantic_keys(key.clone()));
+            let detached = &keys[start..];
+            match name {
+                super::SWEEP_PROFILE
+                | super::MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+                | super::PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                | super::ARM32_ELF_CORE_SWEEP_PROFILE => {
+                    check_status_prefix(detached);
+                }
+                _ => assert!(
+                    detached
+                        .iter()
+                        .all(|k| k.semantic_profile & (1 << 105) == 0)
+                ),
+            }
             keys.push(key);
         }
         let mut top_bit = 0;
@@ -9824,7 +11748,198 @@ user-definitions
             let typed = (1 << 111) | (1 << 112);
             let slots = 1 << 114;
             let objects = 1 << 115;
-            if key.semantic_profile & locals == typed {
+            let arm_calls = super::semantic_profiles::ARM_CALL_ARGUMENT_OFFSETS;
+            let scalar = super::semantic_profiles::SCALAR_FLOATS_PROFILE_OFFSET;
+            let dispatched = matches!(
+                key.name.as_str(),
+                super::SWEEP_PROFILE | super::MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
+            ) && super::semantic_profiles::base_profile_id(key.semantic_profile)
+                == 83;
+            let string_slots = super::semantic_profiles::STRING_SLOTS_PROFILE_OFFSET;
+            let plt = super::semantic_profiles::PLT_ARGUMENTS_PROFILE_OFFSET;
+            if key.semantic_profile & (1 << 99) != 0 {
+                // Bit 99 stands over a key with the status bit.
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 99);
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_explicit_returns(former));
+                assert_ne!(key.semantic_profile & (1 << 105), 0);
+            } else if key.semantic_profile & (1 << 97) != 0 {
+                // Bit 97 stands over the caller-width key.
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 97);
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_arm32_apcs_frames(former));
+                assert_eq!(key.name, super::ARM32_ELF_CORE_SWEEP_PROFILE);
+                assert_ne!(key.semantic_profile & (1 << 95), 0);
+            } else if key.semantic_profile & (1 << 95) != 0 {
+                // Bit 95 stands over the ARM32 status key.
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 95);
+                former.callee_sources = Some(
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
+                        .to_owned(),
+                );
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_arm32_caller_widths(former));
+                assert_eq!(key.name, super::ARM32_ELF_CORE_SWEEP_PROFILE);
+            } else if key.semantic_profile & (1 << 105) != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 105);
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_ssa_provenance(former));
+                if key.name == super::ARM32_ELF_CORE_SWEEP_PROFILE {
+                    assert_eq!(key.semantic_profile & arm_calls, 1 << 116);
+                } else if key.name == super::PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
+                    assert_ne!(key.semantic_profile & (1 << 119), 0);
+                    assert!(super::semantic_profiles::pe_x64_literal_row(
+                        key.semantic_profile
+                    ));
+                } else {
+                    assert!(dispatched && key.semantic_profile & scalar != 0);
+                }
+            } else if key.semantic_profile & (1 << 104) != 0 {
+                assert_eq!(key.name, super::SWEEP_PROFILE);
+                let former = super::before_itanium_names(super::leavew_newest_key(super::profile(
+                    super::SWEEP_PROFILE,
+                )));
+                assert!(keys.contains(&former));
+                assert_eq!(key.semantic_profile, former.semantic_profile | (1 << 104));
+                assert_eq!(*key, super::with_elf_i386_stack_words(former.clone()));
+                let mut hash = Sha256::new();
+                hash.update(
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
+                        .as_bytes(),
+                );
+                hash.update(b"\0elf-i386-stack-entry/v1");
+                assert_eq!(
+                    key.callee_sources,
+                    Some(format!("sha256:{:x}", hash.finalize()))
+                );
+                assert_ne!(key.callee_sources, former.callee_sources);
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & plt != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !plt;
+                former.callee_sources = Some(
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
+                        .to_owned(),
+                );
+                assert!(keys.contains(&former));
+                assert_eq!(key, &super::with_plt_arguments(former.clone()));
+                assert_ne!(key.callee_sources, former.callee_sources);
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & string_slots != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !string_slots;
+                let digest =
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile);
+                former.callee_sources = Some(digest.to_owned());
+                assert!(keys.contains(&former));
+                assert_ne!(former.semantic_profile & scalar, 0);
+                assert_eq!(*key, super::with_string_slots(former.clone()));
+                let mut hash = Sha256::new();
+                hash.update(digest.as_bytes());
+                hash.update(b"\0string-slots/v1");
+                assert_eq!(
+                    key.callee_sources,
+                    Some(format!("sha256:{:x}", hash.finalize()))
+                );
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile
+                & super::semantic_profiles::PE_ZEROED_ARGUMENTS_PROFILE_OFFSET
+                != 0
+            {
+                assert_eq!(key.name, super::PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 119);
+                former.callee_sources = Some(
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
+                        .to_owned(),
+                );
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_pe_zeroed_arguments(former.clone()));
+                assert_ne!(key.callee_sources, former.callee_sources);
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & scalar != 0 {
+                let mut former = key.clone();
+                if dispatched {
+                    former.semantic_profile = former.semantic_profile - 83 + 48;
+                    former.ir_schema_version = 38;
+                    former.callee_sources = Some(
+                        crate::decompile::callees::source_digest_for_profile(
+                            former.semantic_profile,
+                        )
+                        .to_owned(),
+                    );
+                    assert_eq!(Some(key.clone()), super::macho_scalar_dispatch(&former));
+                } else {
+                    former.semantic_profile &= !scalar;
+                    assert_eq!(*key, super::with_scalar_floats(former.clone()));
+                }
+                assert!(keys.contains(&former));
+                assert_eq!(key.semantic_profile & arm_calls, 0);
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & arm_calls != 0 {
+                // The newest ARM key reads the callees under its own
+                // sources, and stands before the same key without it.
+                let arm32 = key.name == super::ARM32_ELF_CORE_SWEEP_PROFILE;
+                assert!(arm32 || super::aarch64_call_key(&key.name));
+                assert_eq!(
+                    key.semantic_profile & arm_calls,
+                    if arm32 { 1 << 116 } else { 1 << 117 }
+                );
+                let mut former = key.clone();
+                former.semantic_profile &= !arm_calls;
+                // The ARM operand layers left the key its earlier sources.
+                let listed = keys.iter().find(|key| {
+                    key.name == former.name && key.semantic_profile == former.semantic_profile
+                });
+                former
+                    .callee_sources
+                    .clone_from(&listed.unwrap().callee_sources);
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_arm_call_arguments(former.clone()));
+                let mut digest =
+                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
+                        .to_owned();
+                for layer in [
+                    &b"\0call-pointers/v1"[..],
+                    b"\0call-widths/v1",
+                    b"\0arm-call-arguments/v1",
+                ] {
+                    let mut hash = Sha256::new();
+                    hash.update(digest.as_bytes());
+                    hash.update(layer);
+                    digest = format!("sha256:{:x}", hash.finalize());
+                }
+                if arm32 {
+                    let mut hash = Sha256::new();
+                    hash.update(digest.as_bytes());
+                    hash.update(b"\0arm32-output-layout/v1");
+                    digest = format!("sha256:{:x}", hash.finalize());
+                }
+                assert_eq!(key.callee_sources, Some(digest));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & locals == typed {
                 // A key of another architecture takes bits 111 and 112
                 // alone, and stands before the same key without them.
                 let mut former = key.clone();
@@ -9965,6 +12080,28 @@ user-definitions
                 if key.semantic_profile & pointers != 0 {
                     expected = super::with_call_pointers(expected);
                 }
+                if key.semantic_profile & scalar != 0 {
+                    assert_ne!(expected.semantic_profile & objects, 0);
+                    expected.semantic_profile |= 1 << 118;
+                    if dispatched {
+                        expected = super::macho_scalar_dispatch(&expected).unwrap();
+                    }
+                }
+                if key.semantic_profile & (1 << 119) != 0 {
+                    expected = super::with_pe_zeroed_arguments(expected);
+                }
+                if key.semantic_profile & string_slots != 0 {
+                    expected = super::with_string_slots(expected);
+                }
+                if key.semantic_profile & plt != 0 {
+                    expected = super::with_plt_arguments(expected);
+                }
+                expected.semantic_profile |= key.semantic_profile & (1 << 105);
+                if key.semantic_profile & (1 << 99) != 0 {
+                    // Bit 99 stands only on a key with bit 105.
+                    assert!(super::takes_explicit_returns(&expected));
+                    expected = super::with_explicit_returns(expected);
+                }
                 assert_eq!(key, &expected);
                 assert_ne!(
                     super::profile_id_for(limits, key).unwrap(),
@@ -10047,6 +12184,7 @@ user-definitions
             super::MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE,
             super::ORBIS_SWEEP_PROFILE,
             super::PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE,
+            super::PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
             super::ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE,
         ];
         expected_wide.sort_unstable();
@@ -10179,11 +12317,12 @@ user-definitions
         fs::create_dir_all(&root).unwrap();
         let path = root.join("far.exe");
         fs::write(&path, crate::ne::tests::entry_module()).unwrap();
-        let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
+        let (key, verified_image) =
+            verified_snapshot_sweep_profile(&root, &path, "ne").unwrap();
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
         assert_eq!(key.name, NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE);
         assert!(verified_image.is_none());
-        // A plan made before v194 keeps the far-call marker of v190 and its
+        // A plan made before v208 keeps the far-call marker of v190 and its
         // own name, so its candidates stay.
         let earlier = super::ne_far_call_sweep_key(SnapshotCpu::Other);
         assert_eq!(earlier.name, NE_SEGMENT_BASES_SWEEP_PROFILE);
@@ -10198,50 +12337,51 @@ user-definitions
         let path = root.join("far.exe");
         let file = crate::ne::tests::entry_module();
         fs::write(&path, &file).unwrap();
-        let (key, verified_image) = verified_snapshot_sweep_profile(&path, "ne").unwrap();
+        let (key, verified_image) =
+            verified_snapshot_sweep_profile(&root, &path, "ne").unwrap();
         assert!(verified_image.is_none());
         assert_eq!(key.name, NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE);
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
-        // The v203 plan keeps its own name, IR schema and semantic profile.
-        let v203 = super::profile(NE_WIDE_FORMS_SWEEP_PROFILE);
-        assert_eq!(v203.name, NE_WIDE_FORMS_SWEEP_PROFILE);
+        // The v217 plan keeps its own name, IR schema and semantic profile.
+        let v217 = super::profile(NE_WIDE_FORMS_SWEEP_PROFILE);
+        assert_eq!(v217.name, NE_WIDE_FORMS_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v203)).ir_schema,
+            super::semantic_profile_of(Some(&v217)).ir_schema,
             crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
         );
-        // The v202 plan keeps its own name, IR schema and semantic profile.
-        let v202 = super::profile(NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
-        assert_eq!(v202.name, NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
+        // The v216 plan keeps its own name, IR schema and semantic profile.
+        let v216 = super::profile(NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
+        assert_eq!(v216.name, NE_ZERO_FILLED_TAIL_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v202)).ir_schema,
+            super::semantic_profile_of(Some(&v216)).ir_schema,
             crate::ir::X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
         );
-        // The v201 plan keeps its own name, IR schema and semantic profile.
-        let v201 = super::profile(NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
-        assert_eq!(v201.name, NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
+        // The v215 plan keeps its own name, IR schema and semantic profile.
+        let v215 = super::profile(NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
+        assert_eq!(v215.name, NE_XCHG_BYTE_ALIAS_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v201)).ir_schema,
+            super::semantic_profile_of(Some(&v215)).ir_schema,
             crate::ir::X86_16_XCHG_BYTE_ALIAS_IR_SCHEMA_VERSION
         );
-        // The v200 plan keeps its own name, IR schema and semantic profile.
-        let v200 = super::profile(NE_STACK_ARGUMENTS_SWEEP_PROFILE);
-        assert_eq!(v200.name, NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        // The v214 plan keeps its own name, IR schema and semantic profile.
+        let v214 = super::profile(NE_STACK_ARGUMENTS_SWEEP_PROFILE);
+        assert_eq!(v214.name, NE_STACK_ARGUMENTS_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v200)).ir_schema,
+            super::semantic_profile_of(Some(&v214)).ir_schema,
             crate::ir::X86_16_STACK_ARGUMENTS_IR_SCHEMA_VERSION
         );
-        // The v198 plan keeps its own name, IR schema and semantic profile.
-        let v198 = super::profile(NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
-        assert_eq!(v198.name, NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
+        // The v212 plan keeps its own name, IR schema and semantic profile.
+        let v212 = super::profile(NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
+        assert_eq!(v212.name, NE_IMPORT_STACK_BALANCE_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v198)).ir_schema,
+            super::semantic_profile_of(Some(&v212)).ir_schema,
             crate::ir::X86_16_IMPORT_STACK_BALANCE_IR_SCHEMA_VERSION
         );
-        // The v196 plan keeps its own name, IR schema and semantic profile.
-        let v196 = super::profile(NE_CALL_CONVENTION_SWEEP_PROFILE);
-        assert_eq!(v196.name, NE_CALL_CONVENTION_SWEEP_PROFILE);
+        // The v210 plan keeps its own name, IR schema and semantic profile.
+        let v210 = super::profile(NE_CALL_CONVENTION_SWEEP_PROFILE);
+        assert_eq!(v210.name, NE_CALL_CONVENTION_SWEEP_PROFILE);
         assert_eq!(
-            super::semantic_profile_of(Some(&v196)).ir_schema,
+            super::semantic_profile_of(Some(&v210)).ir_schema,
             crate::ir::X86_16_CALL_CONVENTION_IR_SCHEMA_VERSION
         );
         // The plan pins the row the one-function commands read for a
@@ -10294,13 +12434,25 @@ user-definitions
             super::expression_keys(&super::profile(NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE))
                 .any(|candidate| candidate == rendered)
         );
-        // The plan of v193 keeps its own sweep id, so its candidates stay.
+        // The plan of v207 keeps its own sweep id, so its candidates stay.
         let earlier = super::ne_far_call_sweep_key(SnapshotCpu::Other);
         assert_ne!(
             super::profile_id_for(limits, &earlier).unwrap(),
             super::profile_id_for(limits, &key).unwrap()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn snapshot_sweep_profile(
+        root: &Path,
+        path: &Path,
+    ) -> Result<(&'static str, bool, SnapshotCpu)> {
+        let mut file = File::open(path)?;
+        let id = crate::store::hash_open_file_bounded(
+            &mut file,
+            crate::store::default_max_input_bytes(),
+        )?;
+        snapshot_sweep_profile_for_id(root, path, &id)
     }
 
     struct Fixture {
@@ -10675,6 +12827,543 @@ user-definitions
             "{error:#}"
         );
         assert!(!temporary.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn v196_fileset_starts_have_their_own_reopenable_inventory() -> Result<()> {
+        use crate::discovery::CandidateEvidence::MachoFunctionStarts;
+        let fixture = Fixture::build_with_bytes(&crate::image::fileset_starts::tests::kernel());
+        let root = &fixture.root;
+        let parent = open_snapshot(root, &fixture.binary_id)?;
+        let (view, _) = crate::fileset_view::select(root, &parent, &fixture.binary_id, 0)?;
+        let id = &view.binary_id;
+        let limits = DiscoveryLimits::default();
+        let legacy = before_itanium_names(newest_key(profile(
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        )));
+        let old =
+            prepare_sweep_profile(root, id, limits, legacy.clone(), Some(&view.path), || {
+                ImageSource::resolve_in_store(root, &view.path).map(SweepPlanImage::Stored)
+            })?;
+        assert!(
+            old.discovery_warnings
+                .iter()
+                .any(|w| w.contains("runtime function table skipped"))
+        );
+        // This alternative kernel has a valid, shorter table. Its
+        // identity must be refused even though its structure would pass.
+        let mut other = crate::image::fileset_starts::tests::kernel();
+        other[0x7010] = 0;
+        let wrong = Fixture::build_with_bytes(&other);
+        let path = open_snapshot(&wrong.root, &wrong.binary_id)?;
+        assert_eq!(fileset_profile(&path, 0)?.1, SnapshotCpu::FilesetStarts);
+        let error = prepare_sweep_with_verified_source(root, id, limits, &view.path, || {
+            Ok(ImageSource::Fileset {
+                parent: path,
+                ordinal: 0,
+            })
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("does not match its binary ID"));
+        let attempted = profile_id_for(limits, &before_itanium_names(fileset_starts_key()))?;
+        assert!(
+            !sweep_dir(root, id, &attempted)?
+                .join("manifest.json")
+                .exists()
+        );
+        let latest = prepare_sweep(root, id, limits)?;
+        let mut expected = legacy;
+        expected.discovery = Some(MACHO_FILESET_STARTS_DISCOVERY.to_owned());
+        assert_eq!(profile_id_for(limits, &expected)?, latest.sweep_id);
+        assert_ne!(old.sweep_id, latest.sweep_id);
+        assert_eq!(latest.discovery_status, DiscoveryStatus::Partial);
+        assert_eq!(latest.candidate_count, 6);
+        assert!(
+            latest
+                .discovery_warnings
+                .iter()
+                .any(|w| w.contains("backward step at record 5"))
+        );
+        let mut new_results = std::collections::BTreeMap::new();
+        for (plan, seeded) in [(&latest, true), (&old, false)] {
+            let done = run_sweep_slice(root, id, &plan.sweep_id, 16)?;
+            assert_eq!(done.pending + done.failed + done.unsupported, 0);
+            let page = read_sweep_page(root, id, &plan.sweep_id, 0, 16)?;
+            assert!(!page.entries.is_empty());
+            for entry in page.entries {
+                assert_eq!(
+                    entry.candidate.evidence.contains(&MachoFunctionStarts),
+                    seeded
+                );
+                let result = entry.result.unwrap();
+                let artifacts = (
+                    result.graph_artifact_id.unwrap(),
+                    result.decompilation_artifact_id.unwrap(),
+                );
+                if seeded {
+                    new_results.insert(entry.candidate.address, artifacts);
+                } else {
+                    assert_eq!(new_results[&entry.candidate.address], artifacts);
+                }
+            }
+        }
+        assert_eq!(prepare_sweep(root, id, limits)?.sweep_id, latest.sweep_id);
+        let detached =
+            prepare_sweep_without_snapshot(root, id, limits, || panic!("stored v196 plan"))?;
+        assert_eq!(detached.sweep_id, latest.sweep_id);
+        let small = DiscoveryLimits {
+            max_candidates: 3,
+            ..limits
+        };
+        let partial = prepare_sweep(root, id, small)?;
+        assert_eq!(partial.candidate_count, 3);
+        assert_eq!(partial.discovery_status, DiscoveryStatus::Partial);
+        for diagnostic in [
+            "3 rows supplied",
+            "runtime function discovery limit reached",
+        ] {
+            assert!(
+                partial
+                    .discovery_warnings
+                    .iter()
+                    .any(|w| w.contains(diagnostic))
+            );
+        }
+        assert_eq!(
+            fileset_profile(&parent, 1)?,
+            (
+                MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+                SnapshotCpu::Other
+            )
+        );
+        let selected = crate::macho_fileset::inspect_image(&parent, 0)?;
+        let write_only = File::create(root.join("unreadable-parent"))?;
+        write_only.set_len(parent.metadata()?.len())?;
+        assert!(
+            crate::image::fileset_starts::eligible(write_only, &selected)
+                .unwrap_err()
+                .is::<std::io::Error>()
+        );
+        expected.user_definitions = Some("1".repeat(64));
+        assert!(writable_kernel_key(&expected));
+        expected.user_definitions = Some("invalid".to_owned());
+        assert!(!writable_kernel_key(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn v196_detached_definition_pin_is_independent_of_current_annotations() -> Result<()> {
+        use crate::annotations::{Source, tools::Writer};
+        use crate::function_definitions::{self, Requested};
+        let fixture = Fixture::build_with_bytes(&crate::image::fileset_starts::tests::kernel());
+        let root = &fixture.root;
+        let parent = open_snapshot(root, &fixture.binary_id)?;
+        let (view, _) = crate::fileset_view::select(root, &parent, &fixture.binary_id, 0)?;
+        let binary = &view.binary_id;
+        let limits = DiscoveryLimits::default();
+        let open = || {
+            Ok((
+                open_snapshot(root, binary)?,
+                crate::lookup::open_image_in_store(root, binary)?,
+            ))
+        };
+        let edit = |remove| {
+            function_definitions::define(
+                &crate::onecall::Session::new(root, binary, &open),
+                &[Requested {
+                    address: "0xfffffe0007008004".to_owned(),
+                    name: None,
+                }],
+                remove,
+                &Writer {
+                    by: Source::User,
+                    ..Default::default()
+                },
+            )
+        };
+        let original = prepare_sweep(root, binary, limits)?;
+        assert_eq!(edit(false)?["defined"], 1);
+        let pinned = prepare_sweep(root, binary, limits)?;
+        assert!(pinned.user_definitions.is_some());
+        assert_ne!(pinned.sweep_id, original.sweep_id);
+        let detached = prepare_sweep_without_snapshot(root, binary, limits, || {
+            panic!("saved v196 definition pin")
+        })?;
+        assert_eq!(detached.sweep_id, pinned.sweep_id);
+        edit(true)?;
+        assert_eq!(
+            prepare_sweep(root, binary, limits)?.sweep_id,
+            original.sweep_id
+        );
+        let done = run_sweep_slice(root, binary, &pinned.sweep_id, 16)?;
+        assert_eq!(done.complete + done.partial, 6);
+        let page = read_sweep_page(root, binary, &pinned.sweep_id, 0, 6)?;
+        let user = &page.entries[1].candidate;
+        assert_eq!(user.address, 0xfffffe0007008004);
+        assert_eq!(user.confidence, crate::discovery::CandidateConfidence::User);
+        assert!(
+            user.evidence
+                .contains(&crate::discovery::CandidateEvidence::MachoFunctionStarts)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v196_does_not_replace_a_valid_table_or_seal_a_failed_recheck() -> Result<()> {
+        let mut bytes = crate::image::fileset_starts::tests::kernel();
+        bytes[0x1008..0x100c].copy_from_slice(&0xc000_000cu32.to_le_bytes());
+        let x1 = Fixture::build_with_bytes(&bytes);
+        let parent = open_snapshot(&x1.root, &x1.binary_id)?;
+        assert_eq!(
+            fileset_profile(&parent, 0)?,
+            (MACHO_ARM64E_X1_SWEEP_PROFILE, SnapshotCpu::Other)
+        );
+        bytes[0x1008..0x100c].copy_from_slice(&0xc000_0002u32.to_le_bytes());
+        // Monotone kernel table, including a wholly valid terminator.
+        bytes[0x7006..0x7013].fill(0);
+        let fixture = Fixture::build_with_bytes(&bytes);
+        let root = &fixture.root;
+        let parent = open_snapshot(root, &fixture.binary_id)?;
+        assert_eq!(
+            fileset_profile(&parent, 0)?,
+            (
+                MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+                SnapshotCpu::Other
+            )
+        );
+        let (view, _) = crate::fileset_view::select(root, &parent, &fixture.binary_id, 0)?;
+        let key = before_itanium_names(fileset_starts_key());
+        let limits = DiscoveryLimits::default();
+        let id = &view.binary_id;
+        let attempted = profile_id_for(limits, &key)?;
+        assert!(
+            prepare_sweep_profile(root, id, limits, key, Some(&view.path), || {
+                ImageSource::resolve_in_store(root, &view.path).map(SweepPlanImage::Stored)
+            })
+            .is_err()
+        );
+        assert!(
+            !sweep_dir(root, id, &attempted)?
+                .join("manifest.json")
+                .exists()
+        );
+        let ordinary = prepare_sweep(root, id, limits)?;
+        let legacy = before_itanium_names(newest_key(profile(
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        )));
+        assert_eq!(ordinary.sweep_id, profile_id_for(limits, &legacy)?);
+        Ok(())
+    }
+
+    #[test]
+    fn v193_split_kernel_extends_only_new_sweeps_and_excludes_padding() -> Result<()> {
+        let fixture = Fixture::build_with_bytes(&crate::discovery::prelinked::tests::fixture());
+        let root = &fixture.root;
+        let binary = &fixture.binary_id;
+        let snapshot = open_snapshot(root, binary)?;
+        let limits = DiscoveryLimits::default();
+        let legacy = before_itanium_names(newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)));
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            limits,
+            legacy.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_eq!(old.decoded_bytes, 4);
+        assert_eq!(old.candidate_count, 1);
+        let current = fixture.prepare();
+        assert!(MACHO_PRELINKED_DISCOVERY.ends_with("+image-sweep-v193"));
+        let mut expected = legacy;
+        expected.discovery = Some(MACHO_PRELINKED_DISCOVERY.to_owned());
+        assert_eq!(current.sweep_id, profile_id_for(limits, &expected)?);
+        assert_ne!(current.sweep_id, old.sweep_id);
+        assert_eq!(current.decoded_bytes, 8, "{current:?}");
+        assert_eq!(current.unexplored_bytes, 0);
+        assert_eq!(current.candidate_count, 2);
+        for (plan, count) in [(&current, 2), (&old, 1)] {
+            let done = run_sweep_slice(root, binary, &plan.sweep_id, 2)?;
+            assert_eq!(done.pending + done.unsupported + done.failed, 0);
+            assert_eq!(done.complete + done.partial, count);
+            let page = read_sweep_page(root, binary, &plan.sweep_id, 0, 3)?;
+            assert_eq!(page.entries.len(), count);
+            assert!(page.entries.iter().all(|e| e.result.is_some()));
+        }
+        assert_eq!(fixture.prepare().sweep_id, current.sweep_id);
+        let detached = prepare_sweep_without_snapshot(root, binary, limits, || {
+            panic!("expected a stored v193 plan")
+        })?;
+        assert_eq!(detached.sweep_id, current.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn v193_split_warnings_persist_without_untrusted_plist_text() -> Result<()> {
+        let mut bytes = crate::discovery::prelinked::tests::fixture();
+        let tag = format!("<UNTRUSTED{} />", "x".repeat(3072));
+        bytes[0x4000..].fill(0);
+        bytes[0x4000..0x4000 + tag.len()].copy_from_slice(tag.as_bytes());
+        let fixture = Fixture::build_with_bytes(&bytes);
+        let plan = fixture.prepare();
+        assert_eq!(plan.discovery_status, DiscoveryStatus::Partial);
+        assert_eq!(plan.decoded_bytes, 4);
+        let reopened = sweep_progress(&fixture.root, &fixture.binary_id, &plan.sweep_id)?;
+        let warnings = reopened.discovery_warnings;
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.len() < 256 && !w.contains("UNTRUSTED"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.ends_with("invalid split kernelcache plist"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v193_split_sweeps_pin_user_definitions_and_stay_writable() -> Result<()> {
+        use crate::annotations::{Source, tools::Writer};
+        use crate::function_definitions::{self, Requested};
+        let fixture = Fixture::build_with_bytes(&crate::discovery::prelinked::tests::fixture());
+        let root = &fixture.root;
+        let binary = &fixture.binary_id;
+        let open = || {
+            Ok((
+                open_snapshot(root, binary)?,
+                crate::lookup::open_image_in_store(root, binary)?,
+            ))
+        };
+        let edit = |remove| {
+            function_definitions::define(
+                &crate::onecall::Session::new(root, binary, &open),
+                &[Requested {
+                    address: "0xfffffff007005000".to_owned(),
+                    name: None,
+                }],
+                remove,
+                &Writer {
+                    by: Source::User,
+                    ..Default::default()
+                },
+            )
+        };
+        let original = fixture.prepare();
+        let applied = edit(false)?;
+        assert_eq!(applied["defined"], 1, "{applied}");
+        let with_user = fixture.prepare();
+        assert!(with_user.user_definitions.is_some());
+        assert_ne!(with_user.sweep_id, original.sweep_id);
+        let id = &with_user.sweep_id;
+        let first = run_sweep_slice(root, binary, id, 1)?;
+        assert_eq!(first.pending, 1);
+        let detached =
+            prepare_sweep_without_snapshot(root, binary, DiscoveryLimits::default(), || {
+                panic!("expected an existing split plan with definitions")
+            })?;
+        assert_eq!(detached.sweep_id, *id);
+        let mut key = open_plan(root, binary, id)?.1.profile.unwrap();
+        assert!(writable_kernel_key(&key));
+        key.ir_schema_version ^= 1;
+        assert!(!writable_kernel_key(&key));
+        key.ir_schema_version ^= 1;
+        key.user_definitions = Some("invalid".into());
+        assert!(!writable_kernel_key(&key));
+
+        // A change to the current definitions cannot disable the old pin.
+        edit(true)?;
+        assert_eq!(fixture.prepare().sweep_id, original.sweep_id);
+        let completed = run_sweep_slice(root, binary, id, 1)?;
+        assert_eq!(
+            completed.pending + completed.failed + completed.unsupported,
+            0
+        );
+        assert_eq!(completed.complete + completed.partial, 2);
+        Ok(())
+    }
+
+    // The semantic IDs and discovery profiles of the two stripped fixtures
+    // in 0.2.3, with the package name in the IDs recorded under RECORDED_UNDER.
+    // Keep the actual predecessors even as new rendering layers are added.
+    #[test]
+    fn seeded_release_plans_resume_by_id_and_match_detached_definitions() -> Result<()> {
+        use crate::annotations::{Source, tools::Writer};
+        use crate::function_definitions::{self, Requested};
+        for (bytes, address, name, semantic, plain_id, seeded_id) in [
+            (
+                include_bytes!("../tests/fixtures/function_definitions/hidden.elf").as_slice(),
+                "0x200110",
+                ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE,
+                333686860718609178465472042806479331411_u128,
+                "1a25eb6882a44942f7f2b6539c243c5f256c572b70e7d7cd877b7267c071a3b5",
+                "d1462808b2bec79ddcf11fc5d0982afe8fbda1829418f8fd90722398fed471c5",
+            ),
+            (
+                include_bytes!("../tests/fixtures/function_definitions/hidden.macho").as_slice(),
+                "0x1000002ec",
+                MACHO_BRANCH_PROOFS_SWEEP_PROFILE,
+                7797319147748716447997634319196230,
+                "e194ec3bfe8d5cd320942eb59cbfcef15b67ae05fbf982b31914ecc68246c908",
+                "4e4c329ada4a75ef939b0d40338544e61bc5d3f1762a292bfddbd06d80fc6069",
+            ),
+        ] {
+            let fixture = Fixture::build_with_bytes(bytes);
+            let root = &fixture.root;
+            let binary = &fixture.binary_id;
+            let limits = DiscoveryLimits::default();
+            let snapshot = open_snapshot(root, binary)?;
+            let released = keys_before_itanium_names(profile(name))
+                .find(|key| key.semantic_profile == semantic)
+                .context("missing released profile")?;
+            let prepare = || {
+                prepare_sweep_profile(
+                    root,
+                    binary,
+                    limits,
+                    released.clone(),
+                    Some(&snapshot),
+                    || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+                )
+            };
+            let detached = || {
+                prepare_sweep_without_snapshot(root, binary, limits, || {
+                    panic!("a matching plan must not need an image")
+                })
+            };
+            let open = || {
+                Ok((
+                    snapshot.clone(),
+                    crate::lookup::open_image_in_store(root, binary)?,
+                ))
+            };
+            let edit = |remove| {
+                function_definitions::define(
+                    &crate::onecall::Session::new(root, binary, &open),
+                    &[Requested {
+                        address: address.to_owned(),
+                        name: None,
+                    }],
+                    remove,
+                    &Writer {
+                        by: Source::User,
+                        ..Default::default()
+                    },
+                )
+            };
+
+            assert_eq!(edit(false)?["defined"], 1);
+            let seeded = prepare()?;
+            assert_eq!(seeded.sweep_id, seeded_id);
+            assert_eq!(detached()?.sweep_id, seeded_id);
+            let first = run_sweep_slice(root, binary, seeded_id, 1)?;
+            assert_eq!(first.pending + 1, seeded.candidate_count);
+            assert_eq!(first.user_definitions, seeded.user_definitions);
+
+            assert_eq!(edit(true)?["removed"], 1);
+            let plain = prepare()?;
+            assert_eq!(plain.sweep_id, plain_id);
+            assert_eq!(plain.user_definitions, None);
+            assert_eq!(detached()?.sweep_id, plain_id);
+            let done = run_sweep_slice(root, binary, seeded_id, 8)?;
+            assert_eq!(done.user_definitions, seeded.user_definitions);
+            assert_eq!(done.complete + done.partial, seeded.candidate_count);
+            assert_eq!(done.failed + done.unsupported + done.pending, 0);
+            let mut expected = released;
+            expected.user_definitions = seeded.user_definitions;
+            assert_eq!(
+                open_plan(root, binary, seeded_id)?.1.profile,
+                Some(expected)
+            );
+
+            // Even a newer unseeded plan must not hide the matching pin.
+            let current_plain = fixture.prepare();
+            assert_eq!(detached()?.sweep_id, current_plain.sweep_id);
+            assert_eq!(edit(false)?["defined"], 1);
+            assert_eq!(detached()?.sweep_id, seeded_id);
+            let current_seeded = fixture.prepare();
+            assert_eq!(detached()?.sweep_id, current_seeded.sweep_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_plans_still_require_an_intact_id_and_supported_profile() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let root = &fixture.root;
+        let binary = &fixture.binary_id;
+        let (_, plan) = open_sweep(root, binary, &fixture.prepare().sweep_id)?;
+        let mut seeded = plan.profile.unwrap();
+        seeded.user_definitions = Some("1".repeat(64));
+        let id = |key: &ProfileKey| profile_id_for(plan.discovery.limits, key);
+        let seal = |key: ProfileKey, sweep_id: &str| -> Result<SweepRunner> {
+            let dir = sweep_dir(root, binary, sweep_id)?;
+            prepare_sweep_directories(root, binary, sweep_id)?;
+            link_sealed_plan(
+                &dir,
+                &dir.join("manifest.json"),
+                binary,
+                sweep_id,
+                key,
+                plan.discovery.clone(),
+                false,
+            )?;
+            SweepRunner::open(root, binary, sweep_id)
+        };
+        // A different, valid SHA-256 in a resealed body cannot replace
+        // the digest pinned by the original ID.
+        let mut other = seeded.clone();
+        other.user_definitions = Some("2".repeat(64));
+        let error = seal(other, &id(&seeded)?)
+            .err()
+            .context("changed digest accepted")?;
+        assert_eq!(error.to_string(), "invalid sweep manifest");
+
+        // Even a self-consistent seal and ID cannot authorize arbitrary
+        // text in progress. Readers and writers give the same fixed error.
+        for digest in [
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            format!("{}\n\x1b", "0".repeat(62)),
+        ] {
+            let mut bad = seeded.clone();
+            bad.user_definitions = Some(digest);
+            let sweep_id = id(&bad)?;
+            for reply in [
+                seal(bad, &sweep_id).map(|_| ()),
+                sweep_progress(root, binary, &sweep_id).map(|_| ()),
+                read_sweep_page(root, binary, &sweep_id, 0, 1).map(|_| ()),
+                run_sweep_slice(root, binary, &sweep_id, 1).map(|_| ()),
+            ] {
+                assert_eq!(reply.unwrap_err().to_string(), "invalid sweep manifest");
+            }
+        }
+
+        // An unsupported analysis key stays read-only under its own ID.
+        let changes: &[fn(&mut ProfileKey)] = &[
+            |k| k.callee_sources = Some(format!("sha256:{}", "0".repeat(64))),
+            |k| k.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned()),
+            |k| k.ir_schema_version ^= 1,
+            |k| k.ssa_schema_version ^= 1,
+            |k| k.decompilation_schema_version ^= 1,
+            |k| k.semantic_profile = u128::MAX,
+            |k| k.function_limits.max_blocks += 1,
+        ];
+        for change in changes {
+            let mut bad = seeded.clone();
+            change(&mut bad);
+            let runner = seal(bad.clone(), &id(&bad)?)?;
+            assert!(!runner.writable, "{bad:?}");
+            assert!(
+                runner
+                    .run(1, || panic!("read-only sweep claimed a row"))
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
@@ -12026,7 +14715,6 @@ user-definitions
             assert!(is_sealed_profile(successor));
             assert_eq!(macho_successor(successor), Some(successor));
             assert_eq!(plans_arm64e_x1(successor), index == 2);
-            assert_eq!(newest_macho_profile(index == 2), successor);
             let keys: [fn(&str) -> ProfileKey; 2] = [
                 |name| newest_key(profile(name)),
                 |name| latest_semantic_key(profile(name)),
@@ -12041,14 +14729,28 @@ user-definitions
             let start = word(entry + 8);
             let fixture = Fixture::build_with_bytes(&UNIVERSAL[start..start + word(entry + 12)]);
             let old = fixture.prepare_newest(earlier);
-            let current = fixture.prepare();
+            // The plan new sweeps made under v183 and v184 (v201 and v202
+            // now).
+            let snapshot = open_snapshot(&fixture.root, &fixture.binary_id).unwrap();
+            let current = prepare_sweep_profile(
+                &fixture.root,
+                &fixture.binary_id,
+                DiscoveryLimits::default(),
+                SnapshotCpu::Other.rendering_key(successor),
+                Some(&snapshot),
+                || {
+                    ImageSource::resolve_in_store(&fixture.root, &snapshot)
+                        .map(SweepPlanImage::Stored)
+                },
+            )
+            .unwrap();
             assert_eq!(current.discovery_status, DiscoveryStatus::Complete);
             assert_eq!(current.candidate_count, old.candidate_count);
             assert_ne!(current.sweep_id, old.sweep_id);
             let previous = newest_key(profile(successor));
-            let fresh = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                previous.clone(),
-            ))));
+            let fresh = with_arm_call_arguments(with_slot_types(with_tail_jumps(
+                with_arm_operands(with_expressions(previous.clone())),
+            )));
             assert_eq!(
                 current.sweep_id,
                 profile_id_for(DiscoveryLimits::default(), &fresh).unwrap()
@@ -12062,6 +14764,326 @@ user-definitions
                 let refused = fixture.prepare_newest(MACHO_BRANCH_PROOFS_SWEEP_PROFILE);
                 assert_eq!(refused.discovery_status, DiscoveryStatus::Unsupported);
             }
+        }
+    }
+
+    // An older probe could choose the profile using a stale parent while
+    // discovery opened the repaired parent. Reproduce that sealed 0.2.3 key.
+    fn released_slice_plan(
+        root: &Path,
+        view: &crate::store::Snapshot,
+        x1: bool,
+    ) -> Result<SweepProgress> {
+        let key = newest_key(profile(if x1 {
+            MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+        } else {
+            MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+        }));
+        let key = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(key))));
+        prepare_sweep_profile(
+            root,
+            &view.binary_id,
+            DiscoveryLimits::default(),
+            key,
+            Some(&view.path),
+            || ImageSource::resolve_in_store(root, &view.path).map(SweepPlanImage::Stored),
+        )
+    }
+
+    #[test]
+    fn detached_slice_conflicts_require_the_matching_parent_and_index() -> Result<()> {
+        const UNIVERSAL: &[u8] = include_bytes!("../tests/fixtures/universal/x1-universal.macho");
+        let input = Fixture::build_with_bytes(UNIVERSAL);
+        let root = &input.root;
+        let parent = open_snapshot(root, &input.binary_id)?;
+        let detached = root.join("detached");
+        let limits = DiscoveryLimits::default();
+        // The same digest directory also holds a plausible, stale parent.
+        // Its two arm64 slices are in the opposite order.
+        let mismatch = parent.with_file_name("other-parent");
+        let mut bytes = UNIVERSAL.to_vec();
+        let (a, b) = bytes[28..68].split_at_mut(20);
+        a.swap_with_slice(b);
+        fs::write(&mismatch, bytes)?;
+        for index in [1, 2] {
+            let (view, _) =
+                crate::macho_slice_view::select(root, &parent, &input.binary_id, index)?;
+            let id = &view.binary_id;
+            let stale = released_slice_plan(root, &view, index == 1)?;
+            assert_eq!(stale.candidate_count, if index == 1 { 3 } else { 0 });
+            fs::rename(&view.path, &detached)?;
+            let only = prepare_sweep_with_source(root, id, limits, || {
+                panic!("a single archived profile needs no resolver")
+            })?;
+            assert_eq!(only.sweep_id, stale.sweep_id);
+            fs::rename(&detached, &view.path)?;
+            // The plan of the slice's own profile, as 0.2.3 made it.
+            let current = released_slice_plan(root, &view, index == 2)?;
+            assert_ne!(current.sweep_id, stale.sweep_id);
+            assert_eq!(current.candidate_count, 3);
+            for plan in [&current, &stale] {
+                if plan.candidate_count > 0 {
+                    assert_eq!(run_sweep_slice(root, id, &plan.sweep_id, 1)?.complete, 1);
+                }
+            }
+            let pages = || {
+                [&current, &stale].map(|plan| {
+                    let page = read_sweep_page(root, id, &plan.sweep_id, 0, 3).unwrap();
+                    serde_json::to_value(page).unwrap()
+                })
+            };
+            let saved = pages();
+            fs::rename(&view.path, &detached)?;
+            let mut calls = 0;
+            let selected = prepare_sweep_with_source(root, id, limits, || {
+                calls += 1;
+                ImageSource::resolve_in_store(root, &detached)
+            })?;
+            assert_eq!(selected.sweep_id, current.sweep_id);
+            assert_eq!(calls, 1);
+
+            // No verified evidence for either choice. Both sealed plans
+            // must still be readable by ID without the descriptor.
+            for error in [
+                prepare_sweep(root, id, limits),
+                prepare_sweep_with_source(root, id, limits, || anyhow::bail!("unavailable")),
+                prepare_sweep_with_source(root, id, limits, || {
+                    Ok(ImageSource::Native(parent.clone()))
+                }),
+                prepare_sweep_with_source(root, id, limits, || {
+                    Ok(ImageSource::MachoSlice {
+                        parent: parent.clone(),
+                        index: 3 - index,
+                    })
+                }),
+                prepare_sweep_with_source(root, id, limits, || {
+                    Ok(ImageSource::MachoSlice {
+                        parent: mismatch.clone(),
+                        index,
+                    })
+                }),
+            ] {
+                let message = error.unwrap_err().to_string();
+                assert!(message.contains("ambiguous"), "{message}");
+                assert!(message.contains(&current.sweep_id) && message.contains(&stale.sweep_id));
+            }
+            assert_eq!(pages(), saved);
+            fs::rename(&detached, &view.path)?;
+            // A new plan (v201 or v202) is neither, and once it exists a
+            // detached lookup takes it without asking for the slice.
+            let fresh = prepare_sweep(root, id, limits)?;
+            assert_ne!(fresh.sweep_id, current.sweep_id);
+            assert_ne!(fresh.sweep_id, stale.sweep_id);
+            assert_eq!(fresh.candidate_count, 3);
+            assert_eq!(pages(), saved);
+            fs::rename(&view.path, &detached)?;
+            let preferred = prepare_sweep_with_source(root, id, limits, || {
+                panic!("an existing v201 or v202 slice plan takes precedence")
+            })?;
+            assert_eq!(preferred.sweep_id, fresh.sweep_id);
+            assert_eq!(pages(), saved);
+            fs::rename(&detached, &view.path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detached_slice_conflicts_on_x64_select_v183_until_v195_is_available() -> Result<()> {
+        let input = Fixture::build_with_bytes(include_bytes!(
+            "../tests/fixtures/universal/x1-universal.macho"
+        ));
+        let root = &input.root;
+        let parent = open_snapshot(root, &input.binary_id)?;
+        let (view, _) = crate::macho_slice_view::select(root, &parent, &input.binary_id, 0)?;
+        let id = &view.binary_id;
+        let limits = DiscoveryLimits::default();
+        let ordinary = released_slice_plan(root, &view, false)?;
+        let stale = released_slice_plan(root, &view, true)?;
+        assert_ne!(ordinary.sweep_id, stale.sweep_id);
+        let detached = root.join("detached");
+        fs::rename(&view.path, &detached)?;
+        // An external parent without a store verification record must
+        // supply the table captured during the digest check.
+        let external = root.join("external");
+        fs::copy(&parent, &external)?;
+        let selected = prepare_sweep_with_source(root, id, limits, || {
+            Ok(ImageSource::MachoSlice {
+                parent: external,
+                index: 0,
+            })
+        })?;
+        assert_eq!(selected.sweep_id, ordinary.sweep_id);
+
+        fs::rename(&detached, &view.path)?;
+        let current = prepare_sweep(root, id, limits)?;
+        assert_ne!(current.sweep_id, ordinary.sweep_id);
+        assert_ne!(current.sweep_id, stale.sweep_id);
+        fs::rename(&view.path, &detached)?;
+        let preferred = prepare_sweep_with_source(root, id, limits, || {
+            panic!("an existing v195 slice plan takes precedence")
+        })?;
+        assert_eq!(preferred.sweep_id, current.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn detached_slice_conflicts_match_the_same_limits_and_user_starts() -> Result<()> {
+        use crate::annotations::{Source, tools::Writer};
+        use crate::function_definitions::{self, Requested};
+        let input = Fixture::build_with_bytes(include_bytes!(
+            "../tests/fixtures/universal/x1-universal.macho"
+        ));
+        let root = &input.root;
+        let parent = open_snapshot(root, &input.binary_id)?;
+        let (view, _) = crate::macho_slice_view::select(root, &parent, &input.binary_id, 1)?;
+        let id = &view.binary_id;
+        let limits = DiscoveryLimits::default();
+        let other = DiscoveryLimits {
+            max_candidates: 2,
+            ..limits
+        };
+        let stale = released_slice_plan(root, &view, true)?;
+        let small = prepare_sweep(root, id, other)?;
+        let detached = root.join("detached");
+        let only = |limits| {
+            prepare_sweep_with_source(root, id, limits, || {
+                panic!("different limits or definitions cannot compete")
+            })
+        };
+        fs::rename(&view.path, &detached)?;
+        assert_eq!(only(limits)?.sweep_id, stale.sweep_id);
+        assert_eq!(only(other)?.sweep_id, small.sweep_id);
+        fs::rename(&detached, &view.path)?;
+
+        let address = read_sweep_page(root, id, &stale.sweep_id, 0, 1)?.entries[0]
+            .candidate
+            .address;
+        let open = || {
+            Ok((
+                view.path.clone(),
+                crate::lookup::open_image_in_store(root, id)?,
+            ))
+        };
+        let edit = function_definitions::define(
+            &crate::onecall::Session::new(root, id, &open),
+            &[Requested {
+                address: format!("{address:#x}"),
+                name: None,
+            }],
+            false,
+            &Writer {
+                by: Source::User,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(edit["defined"], 1, "{edit}");
+        let seeded = prepare_sweep(root, id, limits)?;
+        assert!(seeded.user_definitions.is_some());
+        fs::rename(&view.path, &detached)?;
+        assert_eq!(only(limits)?.sweep_id, seeded.sweep_id);
+        fs::rename(&detached, &view.path)?;
+        let competitor = released_slice_plan(root, &view, true)?;
+        assert_eq!(seeded.user_definitions, competitor.user_definitions);
+        fs::rename(&view.path, &detached)?;
+        let selected = prepare_sweep_with_source(root, id, limits, || {
+            ImageSource::resolve_in_store(root, &detached)
+        })?;
+        assert_eq!(selected.sweep_id, seeded.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn v195_keeps_x64_slice_pins_separate_and_wins_detached_lookup() -> Result<()> {
+        const UNIVERSAL: &[u8] = include_bytes!("../tests/fixtures/universal/x1-universal.macho");
+        let input = Fixture::build_with_bytes(UNIVERSAL);
+        let root = &input.root;
+        let parent = open_snapshot(root, &input.binary_id)?;
+        let (view, _) = crate::macho_slice_view::select(root, &parent, &input.binary_id, 0)?;
+        let id = &view.binary_id;
+        let limits = DiscoveryLimits::default();
+        // The released v183 plan of a non-x1 slice, including x86-64.
+        let v183 = newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE));
+        let prior = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(v183))));
+        let old = prepare_sweep_profile(root, id, limits, prior, Some(&view.path), || {
+            ImageSource::resolve_in_store(root, &view.path).map(SweepPlanImage::Stored)
+        })?;
+        let detached =
+            || prepare_sweep_without_snapshot(root, id, limits, || anyhow::bail!("no descriptor"));
+        assert_eq!(detached()?.sweep_id, old.sweep_id);
+        let fresh = prepare_sweep(root, id, limits)?;
+        assert_ne!(fresh.sweep_id, old.sweep_id);
+        let key = current_rendering(SnapshotCpu::X64.newest_key(MACHO_SLICE_SWEEP_PROFILE));
+        assert_eq!(
+            key.discovery.as_deref(),
+            Some(MACHO_METADATA_STARTS_DISCOVERY)
+        );
+        assert_eq!(fresh.sweep_id, profile_id_for(limits, &key)?);
+        let semantic = semantic_profile_of(Some(&key));
+        assert!(semantic.has_x64_call_evidence() && semantic.has_scalar_floats());
+        assert_eq!(key.semantic_profile & ((1 << 116) | (1 << 117)), 0);
+        assert!(!semantic.has_arm64e_x1());
+        assert_eq!(detached()?.sweep_id, fresh.sweep_id);
+        let read = |sweep_id: &str| -> Result<_> {
+            let result = run_sweep_slice(root, id, sweep_id, 8)?;
+            assert_eq!(result.pending, 0);
+            assert!(result.complete >= 3, "{result:?}");
+            let row = read_sweep_page(root, id, sweep_id, 0, 1)?
+                .entries
+                .remove(0)
+                .result
+                .context("missing x86-64 slice row")?;
+            let pin = row
+                .decompilation_artifact_id
+                .context("missing x86-64 text")?;
+            let page =
+                crate::decomp_store::read_decompilation_page(root, id, row.address, &pin, 0, 128)?;
+            let text: Vec<_> = page.lines.into_iter().map(|line| line.text).collect();
+            assert!(!text.is_empty());
+            Ok((pin, text))
+        };
+        // Both versions remain writable after the other has populated the cache.
+        let newer = read(&fresh.sweep_id)?;
+        let older = read(&old.sweep_id)?;
+        assert_ne!(older.0, newer.0);
+        assert_eq!(read(&old.sweep_id)?, older);
+        assert_eq!(read(&fresh.sweep_id)?, newer);
+        Ok(())
+    }
+
+    #[test]
+    fn v194_view_cpu_checks_do_not_guess_arm64_from_prefixes() {
+        let x64 = (MACHO_VIEW_SWEEP_PROFILE, SnapshotCpu::X64);
+        assert_eq!(
+            macho_view_profile(0x0100_0007, 8, true),
+            (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::X64)
+        );
+        assert_eq!(macho_view_profile(0x0100_0007, 3, false), x64);
+        assert_eq!(dyld_profile(b"dyld_v1 x86_64h\0"), x64);
+        assert_eq!(dyld_profile(b"dyld_v1\xc2\xa0x86_64\0"), x64);
+        assert_eq!(
+            dyld_profile(b"dyld_v1\xc2\xa0arm64e\0"),
+            (
+                MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+                SnapshotCpu::Other
+            )
+        );
+        let cache = current_rendering(SnapshotCpu::X64.newest_key(MACHO_VIEW_SWEEP_PROFILE));
+        assert!(cache.discovery.is_none());
+        assert_eq!(
+            keys_before_itanium_names(profile(MACHO_VIEW_SWEEP_PROFILE)).next(),
+            Some(cache)
+        );
+        let (name, cpu) = macho_view_profile(12, 9, true);
+        assert_eq!((name, cpu), (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::Other));
+        let armv7 = current_rendering(cpu.newest_key(name));
+        assert_eq!(armv7.semantic_profile & (7 << 116), 0);
+        assert!(keys_before_itanium_names(profile(name)).any(|key| key == armv7));
+        for magic in [
+            b"dyld_v1arm64_32\0",
+            b"dyld_v1arm64ex2\0",
+            b"dyld_v2   arm64\0",
+        ] {
+            assert_eq!(dyld_profile(magic), (SWEEP_PROFILE, SnapshotCpu::Other));
         }
     }
 
@@ -12849,7 +15871,7 @@ user-definitions
         let xbe = root.join("signature.xbe");
         fs::write(&xbe, crate::xbe::MAGIC)?;
         assert_eq!(
-            snapshot_sweep_profile(&xbe),
+            snapshot_sweep_profile(root, &xbe)?,
             (XBE_SWEEP_PROFILE, false, SnapshotCpu::I386)
         );
         let seal = |name| -> Result<String> {
@@ -13080,7 +16102,7 @@ user-definitions
             let size = u32::try_from(rows * 12)?;
             bytes[0x98 + 112 + 28..0x98 + 112 + 32].copy_from_slice(&size.to_le_bytes());
             fs::write(&path, &bytes)?;
-            Ok(snapshot_sweep_profile(&path).0)
+            Ok(snapshot_sweep_profile(&root, &path)?.0)
         };
         let limit = crate::image::PE_X64_LEGACY_EXCEPTION_ROWS;
         let at_limit = picked(0x8664, limit)?;
@@ -13096,7 +16118,7 @@ user-definitions
         assert_eq!(at_limit, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
         assert_eq!(over_limit, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
         assert_eq!(browser, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
-        assert_eq!(arm64, PE_AARCH64_SWEEP_PROFILE);
+        assert_eq!(arm64, PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE);
         // The earlier readers stop at 65,536 rows (the by-kind index) and at
         // 32,768 (two metadata reads per row against 65,536): the limit is
         // under both.
@@ -13179,7 +16201,7 @@ user-definitions
                 .unwrap()
                 .has_qualified_abi_header()
         );
-        assert!(detached_semantic_keys(base).any(|key| key == previous));
+        assert!(keys_before_itanium_names(base).any(|key| key == previous));
     }
 
     /// ELF x86-64 and AArch64 plans of v132 and v133 (the AArch64 default,
@@ -13378,12 +16400,64 @@ user-definitions
 
         let fixture = Fixture::build(62);
         let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
-        let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
+        let (name, _, cpu) = snapshot_sweep_profile(&fixture.root, &snapshot)?;
         let old = stack_store_newest_key(profile(name));
         let now = cpu.newest_key(name);
         assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 76));
         assert_ne!(now.callee_sources, old.callee_sources);
-        let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
+        let keys = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
+        assert_eq!(keys[0], before_itanium_names(now.clone()));
+        let forwarded = keys[0].clone();
+        let keys = check_forwarded_pointer_prefix(&keys);
+        let evidence = &keys[0];
+        assert_eq!(*evidence, before_forwarded_pointers(now.clone()));
+        let keys = check_pointer_evidence_prefix(keys);
+        let counters = &keys[0];
+        assert_eq!(*counters, before_pointer_evidence(now.clone()));
+        let keys = check_loop_counter_prefix(keys);
+        let structs = &keys[0];
+        assert_eq!(*structs, before_loop_counter_names(now.clone()));
+        let keys = check_caller_struct_prefix(keys);
+        let wrappers = &keys[0];
+        assert_eq!(*wrappers, before_caller_structs(now.clone()));
+        let keys = check_wrapper_prefix(keys);
+        let declarations = &keys[0];
+        assert_eq!(*declarations, before_wrapper_struct_pointers(now.clone()));
+        let keys = check_frame_declaration_prefix(keys);
+        let status = &keys[0];
+        assert_eq!(*status, before_individual_frame_declarations(now.clone()));
+        let keys = check_status_prefix(keys);
+        assert_eq!(keys[0], before_ssa_provenance(now.clone()));
+        let (plt, keys) = keys.split_first().unwrap();
+        assert_eq!(plt, &with_plt_arguments(keys[0].clone()));
+        assert_eq!(plt.semantic_profile, keys[0].semantic_profile | (1 << 103));
+        let mut plt_hash = Sha256::new();
+        plt_hash.update(keys[0].callee_sources.as_deref().unwrap().as_bytes());
+        plt_hash.update(b"\0elf-plt-arguments/v1");
+        assert_eq!(
+            plt.callee_sources,
+            Some(format!("sha256:{:x}", plt_hash.finalize()))
+        );
+        let (string_slots, keys) = keys.split_first().unwrap();
+        assert_eq!(string_slots, &with_string_slots(keys[0].clone()));
+        assert_eq!(
+            string_slots.semantic_profile,
+            keys[0].semantic_profile | (1 << 113)
+        );
+        assert_ne!(string_slots.callee_sources, keys[0].callee_sources);
+        let mut hash = Sha256::new();
+        hash.update(keys[0].callee_sources.as_deref().unwrap().as_bytes());
+        hash.update(b"\0string-slots/v1");
+        assert_eq!(
+            string_slots.callee_sources,
+            Some(format!("sha256:{:x}", hash.finalize()))
+        );
+        let (scalar, keys) = keys.split_first().unwrap();
+        assert_eq!(scalar, &with_scalar_floats(keys[0].clone()));
+        assert_eq!(
+            scalar.semantic_profile,
+            keys[0].semantic_profile | (1 << 118)
+        );
         let replay = with_expressions(now.clone());
         assert_eq!(
             replay.semantic_profile,
@@ -13548,29 +16622,152 @@ user-definitions
             narrowed.sweep_id,
             profile_id_for(plan_limits(limits, &widths), &widths)?
         );
-        let fresh = fixture.prepare();
+        let pinned = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            objects.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
         assert_eq!(
-            fresh.sweep_id,
+            pinned.sweep_id,
             profile_id_for(plan_limits(limits, &objects), &objects)?
         );
-        assert_ne!(
-            fresh.sweep_id,
-            profile_id_for(plan_limits(limits, &pointers), &pointers)?
+        let former = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            string_slots.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_eq!(
+            former.sweep_id,
+            profile_id_for(plan_limits(limits, string_slots), string_slots)?
         );
-        assert_ne!(
-            fresh.sweep_id,
-            profile_id_for(plan_limits(limits, &locals), &locals)?
+        assert_ne!(former.sweep_id, pinned.sweep_id);
+        assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, &former.sweep_id)?.writable);
+        let floats = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            scalar.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_eq!(
+            floats.sweep_id,
+            profile_id_for(plan_limits(limits, scalar), scalar)?
         );
-        assert_ne!(
-            fresh.sweep_id,
-            profile_id_for(plan_limits(limits, &widths), &widths)?
-        );
-        assert_ne!(fresh.sweep_id, narrowed.sweep_id);
-        assert_ne!(fresh.sweep_id, tailed.sweep_id);
-        assert_ne!(fresh.sweep_id, expressions.sweep_id);
+        let plt_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            plt.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let status_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            status.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let declarations_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            declarations.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let wrappers_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            wrappers.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let structs_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            structs.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let counters_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            counters.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let evidence_plan = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            evidence.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let current = fixture.prepare();
+        assert_ne!(current.sweep_id, evidence_plan.sweep_id);
+        assert_ne!(evidence_plan.sweep_id, counters_plan.sweep_id);
+        assert_ne!(current.sweep_id, counters_plan.sweep_id);
+        assert_ne!(counters_plan.sweep_id, structs_plan.sweep_id);
+        assert_ne!(current.sweep_id, structs_plan.sweep_id);
+        assert_ne!(structs_plan.sweep_id, wrappers_plan.sweep_id);
+        assert_ne!(current.sweep_id, wrappers_plan.sweep_id);
+        assert_ne!(wrappers_plan.sweep_id, declarations_plan.sweep_id);
+        assert_ne!(current.sweep_id, declarations_plan.sweep_id);
+        assert_ne!(declarations_plan.sweep_id, status_plan.sweep_id);
+        assert_ne!(current.sweep_id, status_plan.sweep_id);
+        assert_ne!(status_plan.sweep_id, plt_plan.sweep_id);
+        assert_ne!(current.sweep_id, plt_plan.sweep_id);
+        assert_ne!(floats.sweep_id, former.sweep_id);
         assert_ne!(expressions.sweep_id, latest.sweep_id);
-        assert_ne!(fresh.sweep_id, latest.sweep_id);
-        assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, &fresh.sweep_id)?.writable);
+        assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, &pinned.sweep_id)?.writable);
+        for (plan, key) in [
+            (&plt_plan, plt),
+            (&status_plan, status),
+            (&declarations_plan, declarations),
+            (&wrappers_plan, wrappers),
+            (&structs_plan, structs),
+            (&counters_plan, counters),
+            (&evidence_plan, evidence),
+            (&current, &with_itanium_names(forwarded.clone())),
+        ] {
+            assert_eq!(
+                plan.sweep_id,
+                profile_id_for(plan_limits(limits, key), key)?
+            );
+            assert_ne!(plan.sweep_id, floats.sweep_id);
+            assert_ne!(plan.sweep_id, former.sweep_id);
+            assert_ne!(plan.sweep_id, pinned.sweep_id);
+            assert_ne!(
+                plan.sweep_id,
+                profile_id_for(plan_limits(limits, &pointers), &pointers)?
+            );
+            assert_ne!(
+                plan.sweep_id,
+                profile_id_for(plan_limits(limits, &locals), &locals)?
+            );
+            assert_ne!(
+                plan.sweep_id,
+                profile_id_for(plan_limits(limits, &widths), &widths)?
+            );
+            assert_ne!(plan.sweep_id, narrowed.sweep_id);
+            assert_ne!(plan.sweep_id, tailed.sweep_id);
+            assert_ne!(plan.sweep_id, expressions.sweep_id);
+            assert_ne!(plan.sweep_id, latest.sweep_id);
+            assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, &plan.sweep_id)?.writable);
+        }
         assert_eq!(
             previous.sweep_id,
             profile_id_for(plan_limits(limits, &old), &old)?
@@ -13586,6 +16783,7 @@ user-definitions
             &expressions.sweep_id,
             &tailed.sweep_id,
             &narrowed.sweep_id,
+            &floats.sweep_id,
         ] {
             assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, id)?.writable);
         }
@@ -13671,6 +16869,324 @@ user-definitions
     }
 
     #[test]
+    fn individual_frame_declarations_keep_the_prior_elf_text_and_pin() -> Result<()> {
+        use crate::decomp_store::{read_decompilation_page, stored_semantic_profile};
+
+        let fixture = Fixture::build_with_code(
+            62,
+            &[
+                0x55, 0x48, 0x89, 0xe5, // push rbp, mov rbp,rsp
+                0x48, 0x83, 0xec, 0x20, // sub rsp,32
+                0x89, 0x7d, 0xfc, // mov [rbp-4],edi
+                0x89, 0x75, 0xf8, // mov [rbp-8],esi
+                0x8b, 0x45, 0xfc, // mov eax,[rbp-4]
+                0x03, 0x45, 0xf8, // add eax,[rbp-8]
+                0xc9, 0xc3, // leave, ret
+            ],
+        );
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        let prior = before_individual_frame_declarations(cpu.newest_key(name));
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            prior,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let read = |plan: &SweepProgress| -> Result<_> {
+            assert_eq!(run_sweep_slice(root, binary, &plan.sweep_id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, &plan.sweep_id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|entry| entry.candidate.address == 0x1000)
+                .and_then(|entry| entry.result)
+                .context("missing frame entry")?;
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let graph = row.graph_artifact_id.context("missing frame graph")?;
+            let pin = row
+                .decompilation_artifact_id
+                .context("missing frame text")?;
+            let selected = stored_semantic_profile(root, binary, row.address, &pin)?;
+            let page = read_decompilation_page(root, binary, row.address, &pin, 0, 128)?;
+            assert_eq!(page.next_offset, None);
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((graph, pin, selected, text, serde_json::to_vec(&page.lines)?))
+        };
+        let before = read(&old)?;
+        let cached = |graph: &str| pipeline::cached_current_for_pin(root, binary, 0x1000, graph);
+        assert!(cached(&before.0)?.is_none());
+        let current = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            before_loop_counter_names(cpu.newest_key(name)),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_ne!(current.sweep_id, old.sweep_id);
+        let after = read(&current)?;
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        // This plan also takes bits 107 and 108, which change no text here.
+        assert_eq!(before.2 ^ after.2, (1 << 106) | (1 << 107) | (1 << 108));
+        // The current plan adds bits 93, 94 and 96, which change nothing here, and
+        // its text is the one the graph's cache keeps.
+        let latest = fixture.prepare();
+        let newest = read(&latest)?;
+        assert_eq!(newest.0, after.0);
+        assert_eq!(
+            after.2 ^ newest.2,
+            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
+        );
+        assert_eq!(newest.3, after.3);
+        assert_eq!(cached(&after.0)?.unwrap().artifact_id, newest.1);
+        let grouped = "uint32_t var_4, var_8;";
+        assert!(before.3.contains(grouped), "{}", before.3);
+        assert_eq!(
+            after.3,
+            before
+                .3
+                .replace(grouped, "uint32_t var_4;\n    uint32_t var_8;")
+        );
+        assert_eq!(read(&old)?, before);
+        assert_eq!(read(&current)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn loop_counter_names_keep_the_prior_elf_text_and_pin() -> Result<()> {
+        use crate::decomp_store::{read_decompilation_page, stored_semantic_profile};
+
+        let fixture = Fixture::build_with_code(
+            62,
+            &[
+                0x31, 0xc0, // xor eax,eax
+                0x39, 0xf8, // L: cmp eax,edi
+                0x7d, 0x04, // jge X
+                0xff, 0xc0, // inc eax
+                0xeb, 0xf8, // jmp L
+                0xc3, // X: ret
+            ],
+        );
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        let prior = before_loop_counter_names(cpu.newest_key(name));
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            prior,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let read = |plan: &SweepProgress| -> Result<_> {
+            assert_eq!(run_sweep_slice(root, binary, &plan.sweep_id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, &plan.sweep_id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|entry| entry.candidate.address == 0x1000)
+                .and_then(|entry| entry.result)
+                .context("missing loop entry")?;
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let graph = row.graph_artifact_id.context("missing loop graph")?;
+            let pin = row.decompilation_artifact_id.context("missing loop text")?;
+            let selected = stored_semantic_profile(root, binary, row.address, &pin)?;
+            let page = read_decompilation_page(root, binary, row.address, &pin, 0, 128)?;
+            assert_eq!(page.next_offset, None);
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((graph, pin, selected, text, serde_json::to_vec(&page.lines)?))
+        };
+        let before = read(&old)?;
+        let cached = |graph: &str| pipeline::cached_current_for_pin(root, binary, 0x1000, graph);
+        assert!(cached(&before.0)?.is_none());
+        let current = fixture.prepare();
+        assert_ne!(current.sweep_id, old.sweep_id);
+        let after = read(&current)?;
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        // The current plan also takes bits 94, 96 and 98, which change
+        // nothing here.
+        assert_eq!(
+            before.2 ^ after.2,
+            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
+        );
+        assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
+        assert!(before.3.contains("v1 = 0;"), "{}", before.3);
+        assert!(!before.3.contains(" i "), "{}", before.3);
+        assert_eq!(after.3, before.3.replace("v1", "i"));
+        assert_eq!(read(&old)?, before);
+        assert_eq!(read(&current)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_evidence_keeps_the_prior_elf_text_and_pin() -> Result<()> {
+        use crate::decomp_store::{read_decompilation_page, stored_semantic_profile};
+
+        // The count of 0x81 bytes before RSI back to RDI, built without
+        // optimization: RDI is only compared with the byte pointer.
+        let fixture = Fixture::build_with_code(
+            62,
+            &[
+                0x55, 0x48, 0x89, 0xe5, // push rbp; mov rbp,rsp
+                0x48, 0x89, 0x7d, 0xe8, // mov [rbp-0x18],rdi
+                0x48, 0x89, 0x75, 0xe0, // mov [rbp-0x20],rsi
+                0x48, 0xc7, 0x45, 0xf8, 0, 0, 0, 0, // mov qword [rbp-8],0
+                0xeb, 0x05, // jmp check
+                0x48, 0x83, 0x45, 0xf8, 0x01, // add qword [rbp-8],1
+                0x48, 0x8b, 0x45, 0xe0, // check: mov rax,[rbp-0x20]
+                0x48, 0x3b, 0x45, 0xe8, // cmp rax,[rbp-0x18]
+                0x76, 0x10, // jbe out
+                0x48, 0x83, 0x6d, 0xe0, 0x01, // sub qword [rbp-0x20],1
+                0x48, 0x8b, 0x45, 0xe0, // mov rax,[rbp-0x20]
+                0x0f, 0xb6, 0x00, // movzx eax,byte [rax]
+                0x3c, 0x81, // cmp al,0x81
+                0x74, 0xe1, // je count
+                0x48, 0x8b, 0x45, 0xf8, // out: mov rax,[rbp-8]
+                0x5d, 0xc3, // pop rbp; ret
+            ],
+        );
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        let prior = before_pointer_evidence(cpu.newest_key(name));
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            prior,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let read = |plan: &SweepProgress| -> Result<_> {
+            assert_eq!(run_sweep_slice(root, binary, &plan.sweep_id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, &plan.sweep_id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|entry| entry.candidate.address == 0x1000)
+                .and_then(|entry| entry.result)
+                .context("missing entry")?;
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let graph = row.graph_artifact_id.context("missing graph")?;
+            let pin = row.decompilation_artifact_id.context("missing text")?;
+            let selected = stored_semantic_profile(root, binary, row.address, &pin)?;
+            let page = read_decompilation_page(root, binary, row.address, &pin, 0, 128)?;
+            assert_eq!(page.next_offset, None);
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((graph, pin, selected, text, serde_json::to_vec(&page.lines)?))
+        };
+        let before = read(&old)?;
+        let cached = |graph: &str| pipeline::cached_current_for_pin(root, binary, 0x1000, graph);
+        assert!(cached(&before.0)?.is_none());
+        let current = fixture.prepare();
+        assert_ne!(current.sweep_id, old.sweep_id);
+        let after = read(&current)?;
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        // The current plan also takes bits 96 and 98, which change nothing
+        // here.
+        assert_eq!(before.2 ^ after.2, (1 << 94) | (1 << 96) | (1 << 98));
+        assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
+        assert!(before.3.contains("uint64_t rdi"), "{}", before.3);
+        assert!(after.3.contains("uint8_t *rdi"), "{}", after.3);
+        assert!(!after.3.contains("(uint64_t)var_20"), "{}", after.3);
+        assert_eq!(read(&old)?, before);
+        assert_eq!(read(&current)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_pointers_keep_the_prior_elf_text_and_pin() -> Result<()> {
+        use crate::decomp_store::{read_decompilation_page, stored_semantic_profile};
+
+        // A function that hands its RDI to the next one, which reads a byte
+        // through it: no prototype types either, so the text is the same.
+        let fixture = Fixture::build_with_code(
+            62,
+            &[
+                0xe8, 0x01, 0x00, 0x00, 0x00, // call 0x1006
+                0xc3, // ret
+                0x0f, 0xb6, 0x07, // movzx eax,byte [rdi]
+                0xc3, // ret
+            ],
+        );
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        let prior = before_forwarded_pointers(cpu.newest_key(name));
+        assert_eq!(
+            before_itanium_names(cpu.newest_key(name)),
+            with_forwarded_pointers(prior.clone())
+        );
+        // The ELF x86-64 key takes no bit 99 over bit 98.
+        assert_eq!(
+            current_rendering(cpu.newest_key(name)),
+            with_itanium_names(with_forwarded_pointers(prior.clone()))
+        );
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            prior,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let read = |plan: &SweepProgress| -> Result<_> {
+            assert_eq!(run_sweep_slice(root, binary, &plan.sweep_id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, &plan.sweep_id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|entry| entry.candidate.address == 0x1000)
+                .and_then(|entry| entry.result)
+                .context("missing entry")?;
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let graph = row.graph_artifact_id.context("missing graph")?;
+            let pin = row.decompilation_artifact_id.context("missing text")?;
+            let selected = stored_semantic_profile(root, binary, row.address, &pin)?;
+            let page = read_decompilation_page(root, binary, row.address, &pin, 0, 128)?;
+            assert_eq!(page.next_offset, None);
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((graph, pin, selected, text))
+        };
+        let before = read(&old)?;
+        let current = fixture.prepare();
+        assert_ne!(current.sweep_id, old.sweep_id);
+        let after = read(&current)?;
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        // The current plan also takes bit 98, which changes nothing here.
+        assert_eq!(before.2 ^ after.2, (1 << 96) | (1 << 98));
+        assert_eq!(before.3, after.3);
+        assert_eq!(read(&old)?, before);
+        assert_eq!(read(&current)?, after);
+        Ok(())
+    }
+
+    #[test]
     fn replay_and_frame_plans_keep_their_own_text_and_status() -> Result<()> {
         let fixture = Fixture::build_with_code(
             62,
@@ -13685,7 +17201,7 @@ user-definitions
         let root = &fixture.root;
         let binary = &fixture.binary_id;
         let snapshot = open_snapshot(root, binary)?;
-        let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
         let replay = with_expressions(cpu.newest_key(name));
         let archived = prepare_sweep_profile(
             root,
@@ -13743,13 +17259,13 @@ user-definitions
     fn stack_store_coverage_uses_a_distinct_x64_key_and_preserves_the_prior_plan() -> Result<()> {
         let fixture = Fixture::build(62);
         let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
-        let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
+        let (name, _, cpu) = snapshot_sweep_profile(&fixture.root, &snapshot)?;
         assert_eq!(cpu, SnapshotCpu::X64);
         let old = leavew_newest_key(profile(name));
         let now = stack_store_newest_key(profile(name));
         assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 75));
         assert_ne!(now.callee_sources, old.callee_sources);
-        let detached: Vec<_> = detached_semantic_keys(profile(name)).collect();
+        let detached: Vec<_> = keys_before_itanium_names(profile(name)).collect();
         assert!(detached.contains(&now) && detached.contains(&old));
         let limits = DiscoveryLimits::default();
         let saved = prepare_sweep_profile(
@@ -13782,16 +17298,436 @@ user-definitions
         }
         let i386 = Fixture::build_with_bytes(&crate::strings::fixtures::elf32());
         let snapshot = open_snapshot(&i386.root, &i386.binary_id)?;
-        let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
+        let (name, _, cpu) = snapshot_sweep_profile(&i386.root, &snapshot)?;
         assert_eq!(cpu, SnapshotCpu::I386);
         assert_eq!(cpu.newest_key(name), leavew_newest_key(profile(name)));
         assert!(!semantic_profile_of(Some(&cpu.newest_key(name))).has_stack_store_coverage());
         assert_eq!(
-            current_rendering(cpu.newest_key(name)),
+            before_itanium_names(cpu.newest_key(name)),
             with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
                 leavew_newest_key(profile(name))
             ))))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn elf_i386_stack_words_preserve_v70_plans_and_detached_lookup_order() -> Result<()> {
+        let fixture = Fixture::build_with_bytes(&crate::strings::fixtures::elf32());
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        assert_eq!((name, cpu), (SWEEP_PROFILE, SnapshotCpu::I386));
+        let earlier = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
+            leavew_newest_key(profile(name)),
+        ))));
+        let fresh = cpu.rendering_key(name);
+        assert_eq!(fresh, with_elf_i386_stack_words(earlier.clone()));
+        assert_eq!(fresh.semantic_profile ^ earlier.semantic_profile, 1 << 104);
+        assert_ne!(fresh.callee_sources, earlier.callee_sources);
+        assert!(!semantic_profile_of(Some(&fresh)).has_argument_slots());
+        let mut restored = fresh.clone();
+        restored.semantic_profile = earlier.semantic_profile;
+        restored.callee_sources.clone_from(&earlier.callee_sources);
+        assert_eq!(restored, earlier);
+        let keys = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
+        assert!(
+            keys.windows(2)
+                .any(|pair| pair[0] == fresh && pair[1] == earlier)
+        );
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.semantic_profile & (1 << 104) != 0)
+                .count(),
+            1
+        );
+
+        let limits = DiscoveryLimits::default();
+        let saved = prepare_sweep_profile(
+            root,
+            binary,
+            limits,
+            earlier.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let offline = || {
+            prepare_sweep_without_snapshot(root, binary, limits, || {
+                panic!("a saved plan must not need its image")
+            })
+        };
+        assert_eq!(
+            saved.sweep_id,
+            profile_id_for(plan_limits(limits, &earlier), &earlier)?
+        );
+        assert_eq!(offline()?.sweep_id, saved.sweep_id);
+        let current = fixture.prepare();
+        assert_eq!(
+            current.sweep_id,
+            profile_id_for(plan_limits(limits, &fresh), &fresh)?
+        );
+        assert_ne!(current.sweep_id, saved.sweep_id);
+        assert_eq!(offline()?.sweep_id, current.sweep_id);
+        for id in [&saved.sweep_id, &current.sweep_id] {
+            assert!(SweepRunner::open(root, binary, id)?.writable);
+            assert_eq!(sweep_progress(root, binary, id)?.sweep_id, *id);
+        }
+
+        for (name, cpu) in [
+            (SWEEP_PROFILE, SnapshotCpu::Other),
+            (SWEEP_PROFILE, SnapshotCpu::X64),
+            (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::X64),
+            (PE_I386_CALLER_CLEANUP_SWEEP_PROFILE, SnapshotCpu::I386),
+            (XBE_SWEEP_PROFILE, SnapshotCpu::I386),
+            (ARM32_ELF_CORE_SWEEP_PROFILE, SnapshotCpu::Other),
+        ] {
+            let key = cpu.rendering_key(name);
+            assert_eq!(key, current_rendering(cpu.newest_key(name)));
+            assert_eq!(key.semantic_profile & (1 << 104), 0);
+            if name != SWEEP_PROFILE {
+                assert!(
+                    expression_keys(&profile(name)).all(|k| k.semantic_profile & (1 << 104) == 0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arm32_elf_arguments_require_the_image_only_for_a_new_selected_answer() -> Result<()> {
+        use crate::decomp_store::{
+            SemanticDocument, read_decompilation_page, read_semantic_document_page,
+        };
+
+        let bytes = include_bytes!("../tests/fixtures/arm32_gcc/m4-hard-O2.elf");
+        let fixture = Fixture::build_with_bytes(bytes);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let old = fixture.prepare_profile(ARM32_ELF_CORE_SWEEP_PROFILE);
+        let old = SweepRunner::open(root, binary, &old.sweep_id)?;
+        let new = SweepRunner::open(root, binary, &fixture.prepare().sweep_id)?;
+        let snapshot = open_snapshot(root, binary)?;
+        let image = Image::open_snapshot_bytes(&snapshot, bytes.as_slice().into())?;
+        let entry = 0x0800_0088; // fmix
+        let index = new.addresses.iter().position(|row| row.0 == entry).unwrap();
+        assert_eq!(old.addresses[index], new.addresses[index]);
+        let candidate = |runner: &SweepRunner| {
+            analyze_candidate(
+                &runner.context,
+                &image,
+                index,
+                runner.addresses[index],
+                &|| false,
+                None,
+                None,
+                Some(&SweepCalleeNames::default()),
+            )
+        };
+        let pin = |runner: &SweepRunner| -> Result<String> {
+            let CandidateOutcome::Row(row) = candidate(runner) else {
+                anyhow::bail!("expected a pinned ARM32 result");
+            };
+            row.decompilation_artifact_id
+                .context("missing ARM32 answer")
+        };
+
+        // The verified capture still supplies the graph. The stored name
+        // source cannot open its image, so bit 116 must leave the row pending.
+        let detached = root.join("detached");
+        fs::rename(&snapshot, &detached)?;
+        let CandidateOutcome::Transient(error) = candidate(&new) else {
+            anyhow::bail!("expected a retry for a missing ARM32 snapshot");
+        };
+        assert!(error.contains("ARM32 ELF argument evidence"));
+        let earlier = pin(&old)?;
+        fs::rename(&detached, &snapshot)?;
+        let restored = pin(&new)?;
+        assert_ne!(earlier, restored);
+        let page = read_decompilation_page(root, binary, entry, &restored, 0, 32)?;
+        assert!(
+            page.lines
+                .iter()
+                .any(|line| line.text.contains("uint64_t arm_d0, uint64_t arm_d1"))
+        );
+
+        // Neither the pin lookup nor replay of either plan's recorded
+        // answers needs the snapshot once the artifact is in the store.
+        fs::rename(&snapshot, &detached)?;
+        for (runner, id) in [(&old, earlier), (&new, restored)] {
+            assert_eq!(pin(runner)?, id);
+            let page = read_semantic_document_page(
+                root,
+                binary,
+                entry,
+                &id,
+                SemanticDocument::Ssa,
+                0,
+                64,
+            )?;
+            assert_eq!(page.artifact_id, id);
+        }
+        fs::rename(detached, snapshot)?;
+        Ok(())
+    }
+
+    const ELF_I386_PROBE: u32 = 0x0804_8108;
+
+    fn elf_i386_probe_fixture() -> Fixture {
+        // Keep the process entry at 0x8048100 and point the sized .symtab
+        // function at a second leaf: mov eax,[esp+4]; add eax,[esp+8]; ret.
+        let mut bytes = crate::strings::fixtures::elf32();
+        let code = [0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc3];
+        let size = code.len() as u32;
+        bytes[0x108..0x108 + code.len()].copy_from_slice(&code);
+        bytes[0x23c..0x240].copy_from_slice(&(8 + size).to_le_bytes()); // .text
+        bytes[0x154..0x158].copy_from_slice(&ELF_I386_PROBE.to_le_bytes());
+        bytes[0x158..0x15c].copy_from_slice(&size.to_le_bytes());
+        bytes[0x161..0x166].copy_from_slice(b"probe");
+        Fixture::build_with_bytes(&bytes)
+    }
+
+    #[test]
+    fn elf_i386_stack_words_only_require_the_image_on_a_selected_cache_miss() -> Result<()> {
+        let fixture = elf_i386_probe_fixture();
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let plan = fixture.prepare();
+        let runner = SweepRunner::open(root, binary, &plan.sweep_id)?;
+        let snapshot = open_snapshot(root, binary)?;
+        let image = Image::open_snapshot_bytes(&snapshot, fs::read(&snapshot)?.into())?;
+        assert!(image.has_owned_snapshot());
+        assert_eq!(runner.addresses[1].0, u64::from(ELF_I386_PROBE));
+        let candidate = |index| {
+            // Fresh names each time, even after a successful open.
+            analyze_candidate(
+                &runner.context,
+                &image,
+                index,
+                runner.addresses[index],
+                &|| false,
+                None,
+                None,
+                Some(&SweepCalleeNames::default()),
+            )
+        };
+        let analyze = |index| -> Result<SweepResult> {
+            let CandidateOutcome::Row(row) = candidate(index) else {
+                anyhow::bail!("expected a result row");
+            };
+            Ok(row)
+        };
+        // The graph can still be read from the capture, but opening the
+        // stored name source fails. The unrelated entry keeps its profile.
+        let detached = root.join("detached");
+        fs::rename(&snapshot, &detached)?;
+        let CandidateOutcome::Transient(error) = candidate(1) else {
+            anyhow::bail!("the missing image must leave the candidate pending");
+        };
+        assert!(error.contains("ELF i386 stack evidence"));
+        let limits = runner.context.function_limits;
+        let (graph, graph_id) = cached_graph_with_profile(
+            root,
+            binary,
+            u64::from(ELF_I386_PROBE),
+            limits,
+            runner.context.analysis_profile,
+        )?
+        .context("the graph remains available")?
+        .load(limits.max_instructions, limits.max_blocks)?;
+        let selected = semantic_profiles::for_graph(runner.context.semantic_profile, &graph);
+        assert!(selected.has_elf_i386_stack_words());
+        assert!(
+            cached_decompilation_for_profile(root, binary, graph.entry, &graph_id, selected)?
+                .is_none()
+        );
+        assert_eq!(analyze(0)?.status, SweepResultStatus::Complete);
+
+        fs::rename(&detached, &snapshot)?;
+        let saved = analyze(1)?;
+        assert_eq!(saved.status, SweepResultStatus::Complete);
+        assert_eq!(saved.graph_artifact_id, Some(graph_id));
+        assert!(saved.decompilation_artifact_id.is_some());
+        fs::rename(&snapshot, &detached)?;
+        let hit = analyze(1)?;
+        assert_eq!(hit.status, SweepResultStatus::Complete);
+        assert_eq!(hit.graph_artifact_id, saved.graph_artifact_id);
+        assert_eq!(
+            hit.decompilation_artifact_id,
+            saved.decompilation_artifact_id
+        );
+        fs::rename(detached, snapshot)?;
+        Ok(())
+    }
+
+    #[test]
+    fn elf_i386_stack_words_retry_missing_evidence_across_sweep_slices() -> Result<()> {
+        for restore in [true, false] {
+            let fixture = elf_i386_probe_fixture();
+            let (root, binary) = (&fixture.root, &fixture.binary_id);
+            let id = fixture.prepare().sweep_id;
+            let snapshot = open_snapshot(root, binary)?;
+            let capture: Arc<[u8]> = fs::read(&snapshot)?.into();
+            let detached = root.join("detached");
+            fs::rename(&snapshot, &detached)?;
+            // The caller has a verified image, but the store loses the
+            // snapshot before the sweep can open the name source.
+            let attempt = || {
+                SweepRunner::open(root, binary, &id)?.run(2, || {
+                    Image::open_snapshot_bytes(&snapshot, Arc::clone(&capture))
+                })
+            };
+            let probe = || -> Result<_> {
+                let page = read_sweep_page(root, binary, &id, 1, 1)?;
+                assert_eq!(page.entries[0].candidate.address, u64::from(ELF_I386_PROBE));
+                Ok(page.entries.into_iter().next().unwrap().result)
+            };
+            for _ in 1..MAX_TRANSIENT_ATTEMPTS {
+                let progress = attempt()?;
+                assert_eq!(
+                    (progress.complete, progress.pending, progress.failed),
+                    (1, 1, 0)
+                );
+                assert!(probe()?.is_none());
+                if restore {
+                    break;
+                }
+            }
+            if restore {
+                fs::rename(&detached, &snapshot)?;
+                let resumed = run_sweep_slice(root, binary, &id, 1)?;
+                assert_eq!(resumed.processed_this_call, Some(1));
+                assert_eq!(
+                    (resumed.complete, resumed.pending, resumed.failed),
+                    (2, 0, 0)
+                );
+                let row = probe()?.context("missing resumed probe")?;
+                assert_eq!(row.status, SweepResultStatus::Complete);
+                let pin = row
+                    .decompilation_artifact_id
+                    .context("missing resumed text")?;
+                let page = crate::decomp_store::read_decompilation_page(
+                    root,
+                    binary,
+                    row.address,
+                    &pin,
+                    0,
+                    8,
+                )?;
+                assert!(
+                    page.lines
+                        .iter()
+                        .any(|line| line.text == "    return stack_4 + stack_8;")
+                );
+            } else {
+                let exhausted = attempt()?;
+                fs::rename(&detached, &snapshot)?;
+                assert_eq!((exhausted.pending, exhausted.failed), (0, 1));
+                let row = probe()?.context("missing exhausted probe")?;
+                assert_eq!(row.status, SweepResultStatus::Failed);
+                let error = row.error.context("missing exhaustion diagnostic")?;
+                assert!(error.starts_with(RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX));
+                assert!(error.contains("ELF i386 stack evidence"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn elf_i386_stack_words_resume_v70_and_reopen_both_texts_offline() -> Result<()> {
+        let fixture = elf_i386_probe_fixture();
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let limits = DiscoveryLimits::default();
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            limits,
+            before_itanium_names(leavew_newest_key(profile(SWEEP_PROFILE))),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let pause = |id: &str| -> Result<()> {
+            let first = run_sweep_slice(root, binary, id, 1)?;
+            assert_eq!((first.complete, first.pending), (1, 1));
+            let page = read_sweep_page(root, binary, id, 1, 1)?;
+            assert_eq!(page.entries[0].candidate.address, u64::from(ELF_I386_PROBE));
+            assert!(page.entries[0].result.is_none());
+            Ok(())
+        };
+        pause(&old.sweep_id)?;
+        let new = fixture.prepare();
+        assert_ne!(new.sweep_id, old.sweep_id);
+        pause(&new.sweep_id)?;
+
+        let read = |id: &str| -> Result<_> {
+            let row = read_sweep_page(root, binary, id, 1, 1)?
+                .entries
+                .into_iter()
+                .next()
+                .and_then(|entry| entry.result)
+                .context("missing probe")?;
+            assert_eq!(row.address, u64::from(ELF_I386_PROBE));
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let graph = row.graph_artifact_id.context("missing probe graph")?;
+            let pin = row
+                .decompilation_artifact_id
+                .context("missing probe text")?;
+            let page = crate::decomp_store::read_decompilation_page(
+                root,
+                binary,
+                row.address,
+                &pin,
+                0,
+                8,
+            )?;
+            assert_eq!(page.artifact.graph_artifact_id, graph);
+            assert_eq!(page.artifact.artifact_id, pin);
+            assert_eq!(page.artifact.status, DecompilationStatus::Complete);
+            assert_eq!(page.artifact.unknown_count, 0);
+            assert_eq!(page.artifact.coverage.recorded_instructions, 3);
+            assert_eq!(page.artifact.coverage.rendered_exact, 3);
+            assert!(page.next_offset.is_none());
+            let text = page
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>();
+            Ok((graph, pin, text))
+        };
+        // Resume the older plan only after the new text is already cached.
+        let resume = |id: &str| -> Result<_> {
+            let done = run_sweep_slice(root, binary, id, 1)?;
+            assert_eq!((done.complete, done.pending), (2, 0));
+            assert_eq!(done.processed_this_call, Some(1));
+            read(id)
+        };
+        let after = resume(&new.sweep_id)?;
+        let before = resume(&old.sweep_id)?;
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert_eq!(
+            before.2,
+            [
+                "uint64_t probe() {",
+                "    return *(uint32_t*)(esp + 4) + *(uint32_t*)(esp + 8);",
+                "}",
+            ]
+        );
+        assert_eq!(after.2.len(), 4);
+        assert!(after.2[0].starts_with("// assumes: inferred 32-bit stack words"));
+        assert_eq!(
+            after.2[1..],
+            [
+                "uint64_t probe(uint32_t stack_4, uint32_t stack_8) {",
+                "    return stack_4 + stack_8;",
+                "}",
+            ]
+        );
+
+        let detached = root.join("detached");
+        fs::rename(&snapshot, &detached)?;
+        assert_eq!(prepare_sweep(root, binary, limits)?.sweep_id, new.sweep_id);
+        assert_eq!(read(&old.sweep_id)?, before);
+        assert_eq!(read(&new.sweep_id)?, after);
+        fs::rename(detached, snapshot)?;
         Ok(())
     }
 
@@ -13846,15 +17782,16 @@ user-definitions
             fixture.prepare_newest(v180).sweep_id,
             profile_id_for(limits, &key)?
         );
-        assert_eq!(
-            default.sweep_id,
-            profile_id_for(
-                limits,
-                &with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                    key.clone()
-                ))))
-            )?
-        );
+        let listed = keys_before_itanium_names(profile(v180)).collect::<Vec<_>>();
+        let prior = check_status_prefix(&listed);
+        let called = with_arm_call_arguments(with_slot_types(with_tail_jumps(with_arm_operands(
+            with_expressions(key.clone()),
+        ))));
+        assert_eq!(prior[0], called);
+        assert_eq!(prior[0], before_ssa_provenance(key.clone()));
+        assert_eq!(listed[0], current_rendering(key.clone()));
+        assert_eq!(default.sweep_id, profile_id_for(limits, &listed[0])?);
+        assert_ne!(default.sweep_id, profile_id_for(limits, &called)?);
         let earlier = fixture.prepare_newest(v133);
         assert_eq!(earlier.sweep_id, profile_id_for(limits, &before)?);
         assert_ne!(earlier.sweep_id, default.sweep_id);
@@ -13919,7 +17856,7 @@ user-definitions
             profile_id_for(limits, &newest_key(profile(v137)))?
         );
         let v132_key = unoptimized_switches_newest_key(profile(v132));
-        assert!(detached_semantic_keys(profile(v132)).any(|key| key == v132_key));
+        assert!(keys_before_itanium_names(profile(v132)).any(|key| key == v132_key));
         let earlier = prepare_v132_sweep(&fixture.root, &fixture.binary_id, limits)?;
         assert_eq!(earlier.sweep_id, profile_id_for(limits, &v132_key)?);
         assert_ne!(earlier.sweep_id, default.sweep_id);
@@ -14005,8 +17942,20 @@ user-definitions
             newest.semantic_profile & semantic_profiles::CALL_POINTERS_PROFILE_OFFSET,
             0
         );
-        let listed = detached_semantic_keys(profile(v191)).collect::<Vec<_>>();
+        let listed = keys_before_itanium_names(profile(v191)).collect::<Vec<_>>();
+        assert_eq!(current_rendering(listed[0].clone()), newest);
+        let listed = check_status_prefix(check_frame_declaration_prefix(check_wrapper_prefix(
+            check_caller_struct_prefix(check_loop_counter_prefix(check_pointer_evidence_prefix(
+                check_forwarded_pointer_prefix(&listed),
+            ))),
+        )));
+        let newest = before_ssa_provenance(newest_key_for_snapshot(v191, true));
         assert_eq!(listed[0], newest);
+        assert_eq!(newest, with_plt_arguments(listed[1].clone()));
+        assert_eq!(listed[1], with_string_slots(listed[2].clone()));
+        assert_eq!(listed[2], with_scalar_floats(listed[3].clone()));
+        let listed = &listed[3..];
+        let newest = &listed[0];
         assert_eq!(listed[0], with_named_objects(listed[1].clone()));
         assert_eq!(
             listed[1].semantic_profile,
@@ -14073,7 +18022,7 @@ user-definitions
         let declared = with_x64_declarations(with_expressions(published.clone()));
         // The declarations key has bits 90 to 92 above bits 80 and 81.
         assert_eq!(declared.semantic_profile >> 82, 7 << 8);
-        let fresh = current_rendering(published.clone());
+        let fresh = before_itanium_names(published.clone());
         // The tail jump bits 100 to 102 stand over the declarations key and
         // keep its source keys. Only bit 110 and the callee source digest
         // that answers the bit's question differ from that key.
@@ -14094,7 +18043,12 @@ user-definitions
         assert_eq!(locals.callee_sources, owned.callee_sources);
         assert_eq!(
             fresh.semantic_profile,
-            locals.semantic_profile | (1 << 115) | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+            locals.semantic_profile
+                | (1 << 113)
+                | (1 << 103)
+                | (1 << 115)
+                | (1 << 118)
+                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_ne!(fresh.callee_sources, locals.callee_sources);
         assert_ne!(fresh.callee_sources, tailed.callee_sources);
@@ -14104,16 +18058,21 @@ user-definitions
         assert_eq!(same, tailed);
         // Strip the new argument layers in order, then the owner layer.
         // All older keys keep their exact semantic profiles.
-        let listed: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+        let listed: Vec<ProfileKey> = keys_before_itanium_names(profile(name)).collect();
         assert_eq!(listed[0], fresh);
+        assert_eq!(fresh, with_plt_arguments(listed[1].clone()));
+        assert_eq!(listed[1], with_string_slots(listed[2].clone()));
+        assert_eq!(listed[2], with_scalar_floats(listed[3].clone()));
+        let legacy = &listed[3..];
         let pointers = with_call_pointers(locals.clone());
-        assert_eq!(listed[1], pointers);
-        assert_eq!(listed[2], locals);
-        assert_eq!(listed[3], widths);
-        assert_eq!(listed[4], with_frame_cursors(owned.clone()));
-        assert_eq!(listed[5], owned);
+        assert_eq!(legacy[0], with_named_objects(pointers.clone()));
+        assert_eq!(legacy[1], pointers);
+        assert_eq!(legacy[2], locals);
+        assert_eq!(legacy[3], widths);
+        assert_eq!(legacy[4], with_frame_cursors(owned.clone()));
+        assert_eq!(legacy[5], owned);
         assert!(
-            listed[6..]
+            legacy[6..]
                 .iter()
                 .all(|key| (key.semantic_profile & !(3 << 111)) >> 110 == 0)
         );
@@ -14146,29 +18105,52 @@ user-definitions
             ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE,
         ] {
             let key = newest_key(profile(other));
-            let current = current_rendering(key.clone());
+            let current = before_itanium_names(key.clone());
             assert_eq!(current.discovery, key.discovery, "{other}");
-            let newer = (3 << 114)
+            let zeroes = if other == PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
+                1 << 119
+            } else {
+                0
+            };
+            let newer = zeroes
+                | (3 << 114)
+                | (1 << 118)
                 | (7 << 120)
                 | semantic_profiles::X64_LOCAL_TYPE_OFFSETS
-                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET;
+                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+                | semantic_profiles::ARM_CALL_ARGUMENT_OFFSETS;
             assert_eq!((current.semantic_profile & !newer) >> 110, 0, "{other}");
-            for listed in detached_semantic_keys(profile(other)) {
+            for listed in keys_before_itanium_names(profile(other)) {
                 assert_eq!((listed.semantic_profile & !newer) >> 110, 0, "{other}");
             }
         }
         let limits = DiscoveryLimits::default();
         let fixture = Fixture::build_with_bytes(&rows::fixture(true));
         let default = fixture.prepare();
-        // New plans take v191, whose fresh key is v186's under its name.
-        let v191 = current_rendering(newest_key_for_snapshot(
-            ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE,
-            true,
-        ));
+        // The last v191 key before bit 105 was v186's under its name.
+        assert!(
+            listed
+                .iter()
+                .all(|key| key.semantic_profile & (1 << 105) == 0)
+        );
+        let name = ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE;
+        let base = newest_key_for_snapshot(name, true);
         let mut renamed = fresh.clone();
-        renamed.name = ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE.to_owned();
-        assert_eq!(v191, renamed);
-        assert_eq!(default.sweep_id, profile_id_for(limits, &v191)?);
+        renamed.name = name.to_owned();
+        assert_eq!(before_ssa_provenance(base.clone()), renamed);
+        let v191 = before_itanium_names(base);
+        let keys = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
+        assert_eq!(keys[0], v191);
+        let status = check_frame_declaration_prefix(check_wrapper_prefix(
+            check_caller_struct_prefix(check_loop_counter_prefix(check_pointer_evidence_prefix(
+                check_forwarded_pointer_prefix(&keys),
+            ))),
+        ));
+        assert_eq!(check_status_prefix(status)[0], renamed);
+        assert_eq!(
+            default.sweep_id,
+            profile_id_for(limits, &current_rendering(v191.clone()))?
+        );
         let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
         let earlier = prepare_sweep_profile(
             &fixture.root,
@@ -14296,6 +18278,26 @@ user-definitions
         let fixture = Fixture::build_with_bytes(crate::analysis::pe_dispatch_forms_tests::MASKED);
         let default = fixture.prepare();
         let default_key = current_rendering(newest_key_for_snapshot(v185, true));
+        let keys: Vec<_> = keys_before_itanium_names(profile(v185)).collect();
+        assert_eq!(default_key, keys[0]);
+        let keys = check_status_prefix(&keys);
+        assert_eq!(
+            keys[0],
+            before_ssa_provenance(newest_key_for_snapshot(v185, true))
+        );
+        assert_eq!(keys[0], with_pe_zeroed_arguments(keys[1].clone()));
+        assert_eq!(
+            keys[0].semantic_profile,
+            keys[1].semantic_profile | (1 << 119)
+        );
+        let mut digest = Sha256::new();
+        digest.update(keys[1].callee_sources.as_ref().unwrap().as_bytes());
+        digest.update(b"\0pe-zeroed-arguments/v1");
+        assert_eq!(
+            keys[0].callee_sources,
+            Some(format!("sha256:{:x}", digest.finalize()))
+        );
+        assert_eq!(keys[1], with_scalar_floats(keys[2].clone()));
         assert_eq!(
             default.sweep_id,
             profile_id_for(plan_limits(limits, &default_key), &default_key)?
@@ -14579,10 +18581,11 @@ user-definitions
             crate::raw_firmware::cortex_m(&bytes, BASE, Some((&input.root, &input.binary_id)))?;
         let id = view["binary_id"].as_str().unwrap();
         let snapshot = open_snapshot(&input.root, id)?;
-        // New plans take v192, which follows the pools as v146 does.
+        // New plans take v203, which follows the pools as v146 and v192
+        // do.
         assert_eq!(
-            snapshot_sweep_profile(&snapshot),
-            (RAW_ARM32_TABLES_SWEEP_PROFILE, false, SnapshotCpu::Other),
+            snapshot_sweep_profile(&input.root, &snapshot)?,
+            (RAW_ARM32_INDIRECT_SWEEP_PROFILE, false, SnapshotCpu::Other),
         );
         let limits = DiscoveryLimits::default();
         let old_key = newest_key(profile(SWEEP_PROFILE));
@@ -14594,12 +18597,27 @@ user-definitions
         })?;
         assert_eq!(old.candidate_count, 1);
 
-        let v192 = prepare_sweep(&input.root, id, limits)?;
+        let fresh = prepare_sweep(&input.root, id, limits)?;
+        let (_, manifest) = open_sweep_page_manifest(&input.root, id, &fresh.sweep_id)?;
+        assert_eq!(
+            manifest.profile_version.as_deref(),
+            Some(RAW_ARM32_INDIRECT_SWEEP_PROFILE)
+        );
+        // The plan new sweeps made before v203.
+        let v192 = prepare_sweep_profile(
+            &input.root,
+            id,
+            limits,
+            SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&input.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
         let (_, manifest) = open_sweep_page_manifest(&input.root, id, &v192.sweep_id)?;
         assert_eq!(
             manifest.profile_version.as_deref(),
             Some(RAW_ARM32_TABLES_SWEEP_PROFILE)
         );
+        assert_ne!(fresh.sweep_id, v192.sweep_id);
         let v146_key = newest_key(profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE));
         let new =
             prepare_sweep_profile(&input.root, id, limits, v146_key, Some(&snapshot), || {
@@ -14630,6 +18648,10 @@ user-definitions
         };
         assert_eq!(
             candidates(&read_sweep_page(&input.root, id, &v192.sweep_id, 0, 16)?.entries),
+            candidates(&page.entries)
+        );
+        assert_eq!(
+            candidates(&read_sweep_page(&input.root, id, &fresh.sweep_id, 0, 16)?.entries),
             candidates(&page.entries)
         );
         let handler = &page.entries[1].candidate;
@@ -14724,9 +18746,10 @@ user-definitions
         Ok(())
     }
 
-    /// New raw Thumb plans take v192, which seeds the handlers of a vector
-    /// table past the one at the base (PR #78). A v146 plan of the same view
-    /// keeps its candidates, and both keys differ only by name.
+    /// Raw Thumb plans from v192 seed the handlers of a vector table past
+    /// the one at the base (PR #78). A v146 plan of the same view keeps its
+    /// candidates, and both keys differ only by name. New plans (v203)
+    /// have v192's candidates.
     #[test]
     fn v192_seeds_a_relocated_vector_table_and_v146_keeps_its_candidates() -> Result<()> {
         use crate::discovery::{CandidateConfidence, CandidateEvidence};
@@ -14760,7 +18783,16 @@ user-definitions
             RAW_ARM32_TABLES_SWEEP_PROFILE.ends_with("+image-sweep-v192")
                 && is_sealed_profile(RAW_ARM32_TABLES_SWEEP_PROFILE)
         );
-        let new = prepare_sweep(&input.root, id, limits)?;
+        let fresh = prepare_sweep(&input.root, id, limits)?;
+        let new = prepare_sweep_profile(
+            &input.root,
+            id,
+            limits,
+            SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&input.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_ne!(fresh.sweep_id, new.sweep_id);
         let v146 = prepare_sweep_profile(
             &input.root,
             id,
@@ -14779,6 +18811,7 @@ user-definitions
         };
         assert_eq!(starts(&v146.sweep_id)?, [BASE + 0x80]);
         assert_eq!(starts(&new.sweep_id)?, [BASE + 0x80, BASE + 0x90]);
+        assert_eq!(starts(&fresh.sweep_id)?, [BASE + 0x80, BASE + 0x90]);
         let page = read_sweep_page(&input.root, id, &new.sweep_id, 0, 16)?;
         let handler = &page.entries[1].candidate;
         assert_eq!(handler.arm_mode, Some(ArmMode::Thumb));
@@ -14815,6 +18848,31 @@ user-definitions
         ] {
             let keys = expression_keys(&profile(name)).collect::<Vec<_>>();
             assert_eq!(keys[0], current_rendering(newest_key(profile(name))));
+            // Only the linked images gain a status key above bit 116.
+            let called = usize::from(name == ARM32_ELF_CORE_SWEEP_PROFILE);
+            let keys = if called == 1 {
+                check_status_prefix(&keys)
+            } else {
+                assert!(
+                    keys.iter()
+                        .all(|key| key.semantic_profile & (1 << 105) == 0)
+                );
+                &keys[..]
+            };
+            assert_eq!(keys[0], before_ssa_provenance(newest_key(profile(name))));
+            if called == 1 {
+                let mut prior = keys[0].clone();
+                assert_eq!(prior.semantic_profile & (1 << 116), 1 << 116);
+                prior.semantic_profile &= !(1 << 116);
+                assert_ne!(prior.callee_sources, keys[1].callee_sources);
+                prior.callee_sources.clone_from(&keys[1].callee_sources);
+                assert_eq!(keys[1], prior);
+            }
+            let keys = &keys[called..];
+            assert!(
+                keys.iter()
+                    .all(|key| key.semantic_profile & (1 << 116) == 0)
+            );
             let mut prior = keys[0].clone();
             for (index, bits) in [(1, 3 << 111), (2, 1 << 114), (3, 1 << 122)] {
                 assert_eq!(prior.semantic_profile & bits, bits);
@@ -14836,7 +18894,7 @@ user-definitions
         let keys =
             expression_keys(&profile(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE)).collect::<Vec<_>>();
         let newest = SnapshotCpu::I386.newest_key(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE);
-        assert_eq!(keys[0], current_rendering(newest));
+        assert_eq!(keys[0], before_itanium_names(newest));
         let mut prior = keys[0].clone();
         for (index, bits) in [(1, 3 << 111), (2, 1 << 115), (3, 1 << 114)] {
             assert_eq!(prior.semantic_profile & bits, bits);
@@ -14862,6 +18920,220 @@ user-definitions
     }
 
     #[test]
+    fn v197_pins_thumb_definitions_across_detached_lookup_and_resume() -> Result<()> {
+        use crate::annotations::{Source, tools::Writer};
+        use crate::discovery::{CandidateConfidence, CandidateEvidence};
+        use crate::function_definitions::{self, Requested};
+
+        let mut bytes = crate::discovery::thumb_call_fixture();
+        // An independent Thumb leaf between the frame and its child.
+        bytes[0x148..0x14a].copy_from_slice(&0x4770u16.to_le_bytes());
+        let fixture = Fixture::build_with_bytes(&bytes);
+        let (root, id) = (&fixture.root, &fixture.binary_id);
+        let path = open_snapshot(root, id)?;
+        let limits = DiscoveryLimits::default();
+        let unmarked = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
+        let old = || {
+            prepare_sweep_profile(root, id, limits, unmarked.clone(), Some(&path), || {
+                ImageSource::resolve_in_store(root, &path).map(SweepPlanImage::Stored)
+            })
+        };
+        let detached =
+            || prepare_sweep_without_snapshot(root, id, limits, || panic!("stored plan"));
+        let open = || Ok((path.clone(), crate::lookup::open_image_in_store(root, id)?));
+        let edit = |remove| {
+            function_definitions::define(
+                &crate::onecall::Session::new(root, id, &open),
+                &[Requested {
+                    address: "0x08000049".to_owned(),
+                    name: None,
+                }],
+                remove,
+                &Writer {
+                    by: Source::User,
+                    ..Default::default()
+                },
+            )
+        };
+        let original = old()?;
+        let fresh = fixture.prepare();
+        assert_eq!(original.candidate_count, 1);
+        assert_eq!(fresh.candidate_count, 3);
+        assert_eq!(detached()?.sweep_id, fresh.sweep_id);
+
+        assert_eq!(edit(false)?["defined"], 1);
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(b"zword-function-definitions-v1\n8000048 thumb\n")
+        );
+        let prior = old()?;
+        // v197 without the user's definition must not hide the seeded v134 plan.
+        assert_eq!(detached()?.sweep_id, prior.sweep_id);
+        let latest = fixture.prepare();
+        assert_eq!(detached()?.sweep_id, latest.sweep_id);
+        for (plan, mut expected, count) in [
+            (&prior, unmarked.clone(), 2),
+            (&latest, thumb_calls_key(), 4),
+        ] {
+            expected.user_definitions = Some(digest.clone());
+            assert_eq!(plan.sweep_id, profile_id_for(limits, &expected)?);
+            assert_eq!(plan.user_definitions, expected.user_definitions);
+            assert_eq!(
+                open_plan(root, id, &plan.sweep_id)?.1.profile,
+                Some(expected)
+            );
+            let page = read_sweep_page(root, id, &plan.sweep_id, 0, 8)?;
+            assert_eq!(page.entries.len(), count);
+            let leaf = &page
+                .entries
+                .iter()
+                .find(|e| e.candidate.address == 0x0800_0048)
+                .unwrap()
+                .candidate;
+            assert_eq!(leaf.arm_mode, Some(ArmMode::Thumb));
+            assert_eq!(leaf.confidence, CandidateConfidence::User);
+            assert_eq!(leaf.evidence, [CandidateEvidence::UserDefinition]);
+            let first = run_sweep_slice(root, id, &plan.sweep_id, 1)?;
+            assert_eq!(first.pending, count - 1);
+        }
+
+        assert_eq!(edit(true)?["removed"], 1);
+        assert_eq!(detached()?.sweep_id, fresh.sweep_id);
+        assert_eq!(old()?.sweep_id, original.sweep_id);
+        for plan in [&prior, &latest] {
+            let done = run_sweep_slice(root, id, &plan.sweep_id, 8)?;
+            assert_eq!(done.pending + done.failed + done.unsupported, 0);
+            assert_eq!(done.complete + done.partial, plan.candidate_count);
+            assert_eq!(done.user_definitions.as_deref(), Some(digest.as_str()));
+        }
+        assert_eq!(edit(false)?["defined"], 1);
+        assert_eq!(detached()?.sweep_id, latest.sweep_id);
+        assert_eq!(fixture.prepare().sweep_id, latest.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn v197_capture_limit_includes_exactly_eight_mib() -> Result<()> {
+        let legacy = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
+        let mut bytes = crate::discovery::thumb_call_fixture();
+        for (len, expected, count) in [
+            (8 * 1024 * 1024, thumb_calls_key(), 3),
+            (8 * 1024 * 1024 + 1, legacy, 1),
+        ] {
+            // Only trailing bytes change. The same .text, load map and
+            // attribute table must select opposite sides of the capture cap.
+            bytes.resize(len, 0);
+            let fixture = Fixture::build_with_bytes(&bytes);
+            let (root, id) = (&fixture.root, &fixture.binary_id);
+            let limits = DiscoveryLimits::default();
+            let plan = fixture.prepare();
+            assert_eq!(plan.sweep_id, profile_id_for(limits, &expected)?);
+            assert_eq!(plan.candidate_count, count);
+            assert_eq!(
+                open_plan(root, id, &plan.sweep_id)?.1.profile,
+                Some(expected)
+            );
+            let detached =
+                prepare_sweep_without_snapshot(root, id, limits, || panic!("stored plan"))?;
+            assert_eq!(detached.sweep_id, plan.sweep_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v197_corroborated_thumb_starts_keep_v134_keys_and_detached_inventories() -> Result<()> {
+        use crate::discovery::{CandidateConfidence, CandidateEvidence};
+        let fixture = Fixture::build_with_bytes(&crate::discovery::thumb_call_fixture());
+        let (root, id) = (&fixture.root, &fixture.binary_id);
+        let path = open_snapshot(root, id)?;
+        let limits = DiscoveryLimits::default();
+        let legacy = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
+        assert!(legacy.discovery.is_none());
+        let old = prepare_sweep_profile(root, id, limits, legacy.clone(), Some(&path), || {
+            ImageSource::resolve_in_store(root, &path).map(SweepPlanImage::Stored)
+        })?;
+        assert_eq!(old.sweep_id, profile_id_for(limits, &legacy)?);
+        assert_eq!(old.candidate_count, 1);
+        let detached =
+            || prepare_sweep_without_snapshot(root, id, limits, || panic!("stored plan"));
+        assert_eq!(detached()?.sweep_id, old.sweep_id);
+        let new = fixture.prepare();
+        let mut expected = legacy;
+        assert!(ARM32_THUMB_CALLS_DISCOVERY.ends_with("+image-sweep-v197"));
+        expected.discovery = Some(ARM32_THUMB_CALLS_DISCOVERY.to_owned());
+        assert_eq!(new.sweep_id, profile_id_for(limits, &expected)?);
+        assert_ne!(new.sweep_id, old.sweep_id);
+        assert_eq!(new.candidate_count, 3);
+        assert_eq!(new.discovery_status, DiscoveryStatus::Partial);
+        assert_eq!(detached()?.sweep_id, new.sweep_id);
+        let page = read_sweep_page(root, id, &new.sweep_id, 0, 8)?;
+        let witness = &page.entries[1].candidate;
+        assert_eq!(witness.address, 0x0800_003c);
+        assert_eq!(witness.arm_mode, Some(ArmMode::Thumb));
+        assert_eq!(witness.confidence, CandidateConfidence::Speculative);
+        assert_eq!(
+            witness.evidence,
+            [CandidateEvidence::Arm32ThumbCalls {
+                sources: [0x0800_0018, 0x0800_0028],
+            }]
+        );
+        let external = Fixture::build(62);
+        let stored = prepare_sweep_with_source(&external.root, id, limits, || {
+            Ok(ImageSource::Native(path.clone()))
+        })?;
+        assert_eq!(stored.sweep_id, new.sweep_id);
+        let other_page = read_sweep_page(&external.root, id, &stored.sweep_id, 0, 8)?;
+        assert_eq!(
+            serde_json::to_value(&page.entries)?,
+            serde_json::to_value(&other_page.entries)?
+        );
+
+        // Complete the old pending plan after sealing the new one. Verify
+        // that the entry's graph and rendering are still the same pins.
+        let mut pins = Vec::new();
+        for plan in [&old, &new] {
+            let done = run_sweep_slice(root, id, &plan.sweep_id, 8)?;
+            assert_eq!(done.pending + done.failed + done.unsupported, 0);
+            let mut page = read_sweep_page(root, id, &plan.sweep_id, 0, 8)?;
+            assert_eq!(page.entries.len(), plan.candidate_count);
+            let entry = page.entries[0].result.take().unwrap();
+            pins.push((
+                entry.graph_artifact_id.unwrap(),
+                entry.decompilation_artifact_id.unwrap(),
+            ));
+        }
+        assert_eq!(pins[0], pins[1]);
+        assert_eq!(fixture.prepare().sweep_id, new.sweep_id);
+        let earlier = read_sweep_page(root, id, &old.sweep_id, 0, 8)?;
+        assert_eq!(earlier.entries.len(), 1);
+        assert_eq!(earlier.entries[0].candidate.address, 0x0800_0010);
+        assert_eq!(detached()?.sweep_id, new.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn v197_excludes_application_profile_and_dynamic_arm_elf() -> Result<()> {
+        let mut dynamic = crate::discovery::thumb_call_fixture();
+        dynamic[16] = 3;
+        for bytes in [
+            &include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf")[..],
+            &include_bytes!("../tests/fixtures/arm32_modes/cortex-a-pie.elf")[..],
+            &dynamic,
+        ] {
+            let fixture = Fixture::build_with_bytes(bytes);
+            let path = open_snapshot(&fixture.root, &fixture.binary_id)?;
+            let (key, image) =
+                verified_snapshot_sweep_profile(&fixture.root, &path, &fixture.binary_id)?;
+            assert_eq!(
+                key,
+                SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE)
+            );
+            assert!(image.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v134_is_the_default_for_arm32_elf_and_v70_plans_keep_their_graphs() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v134-{}-{}",
@@ -14877,14 +19149,17 @@ user-definitions
         ] {
             let mut bytes = bytes.to_vec();
             fs::write(&path, &bytes)?;
-            picked.push(snapshot_sweep_profile(&path).0);
-            // ET_DYN is a linked image too; ET_REL is not.
+            picked.push(snapshot_sweep_profile(&root, &path)?.0);
+            // ET_DYN is a linked image too. ET_REL is analyzed through its
+            // laid-out image (`elf_rel`), an ARM32 ELF image like these, so
+            // it takes the same profile; before objects were laid out it
+            // took the default one and its plan was sealed unsupported.
             bytes[16] = 3;
             fs::write(&path, &bytes)?;
-            picked.push(snapshot_sweep_profile(&path).0);
+            picked.push(snapshot_sweep_profile(&root, &path)?.0);
             bytes[16] = 1;
             fs::write(&path, &bytes)?;
-            picked.push(snapshot_sweep_profile(&path).0);
+            picked.push(snapshot_sweep_profile(&root, &path)?.0);
         }
         let _ = fs::remove_dir_all(&root);
         assert_eq!(
@@ -14892,12 +19167,13 @@ user-definitions
             [
                 ARM32_ELF_CORE_SWEEP_PROFILE,
                 ARM32_ELF_CORE_SWEEP_PROFILE,
-                SWEEP_PROFILE,
                 ARM32_ELF_CORE_SWEEP_PROFILE,
                 ARM32_ELF_CORE_SWEEP_PROFILE,
-                SWEEP_PROFILE,
+                ARM32_ELF_CORE_SWEEP_PROFILE,
+                ARM32_ELF_CORE_SWEEP_PROFILE,
             ]
         );
+        assert_ne!(ARM32_ELF_CORE_SWEEP_PROFILE, SWEEP_PROFILE);
         assert!(ARM32_ELF_CORE_SWEEP_PROFILE.ends_with("+image-sweep-v134"));
         assert!(is_sealed_profile(ARM32_ELF_CORE_SWEEP_PROFILE));
         let v134 = profile(ARM32_ELF_CORE_SWEEP_PROFILE);
@@ -14932,8 +19208,7 @@ user-definitions
             AnalysisProfile::PreXbeKernelImports
         ));
         let (_, ordinary) = open_sweep(root, binary_id, &ordinary.sweep_id)?;
-        let analysis_profile = |name| -> Result<AnalysisProfile> {
-            let key = profile(name);
+        let analysis_profile = |key: ProfileKey| -> Result<AnalysisProfile> {
             let id = profile_id_for(limits, &key)?;
             let directory = sweep_dir(root, binary_id, &id)?;
             fs::create_dir_all(directory.join("results"))?;
@@ -14951,10 +19226,55 @@ user-definitions
                 .context
                 .analysis_profile)
         };
+        // The key new plans take carries bit 97 and analyzes under
+        // `Current`, with the APCS analyzer. Every v134 key below it, the
+        // plain v134 key included, keeps the analysis its graphs were
+        // made with.
+        let newest = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
+        assert!(arm32_apcs_key(Some(&newest)));
+        assert!(semantic_profile_of(Some(&newest)).has_explicit_returns());
         assert!(matches!(
-            analysis_profile(ARM32_ELF_CORE_SWEEP_PROFILE)?,
+            analysis_profile(newest.clone())?,
             AnalysisProfile::Current
         ));
+        // The explicit returns of bit 99 stand over the APCS key and change
+        // neither its analysis nor its callee sources.
+        let mut fresh = newest.clone();
+        fresh.semantic_profile &= !semantic_profiles::EXPLICIT_RETURNS_PROFILE_OFFSET;
+        assert_eq!(fresh, before_explicit_returns(newest_key(v134.clone())));
+        assert_eq!(newest, with_explicit_returns(fresh.clone()));
+        assert_eq!(newest.callee_sources, fresh.callee_sources);
+        assert!(arm32_apcs_key(Some(&fresh)));
+        assert!(semantic_profile_of(Some(&fresh)).has_arm32_apcs_frames());
+        assert!(!semantic_profile_of(Some(&fresh)).has_explicit_returns());
+        assert!(matches!(
+            analysis_profile(fresh.clone())?,
+            AnalysisProfile::Current
+        ));
+        let mut below = fresh.clone();
+        below.semantic_profile &= !semantic_profiles::ARM32_APCS_FRAMES_PROFILE_OFFSET;
+        assert_eq!(below, before_arm32_apcs_frames(newest_key(v134.clone())));
+        assert_eq!(fresh, with_arm32_apcs_frames(below.clone()));
+        assert_eq!(fresh.callee_sources, below.callee_sources);
+        for key in [below, profile(ARM32_ELF_CORE_SWEEP_PROFILE)] {
+            assert!(!arm32_apcs_key(Some(&key)));
+            assert!(matches!(
+                analysis_profile(key)?,
+                AnalysisProfile::PreArm32ApcsFrames
+            ));
+        }
+        // The v197 Thumb discovery keys follow the same rule.
+        assert!(arm32_apcs_key(Some(&thumb_calls_key())));
+        assert!(arm32_apcs_key(Some(&frames_thumb_calls_key())));
+        assert!(!arm32_apcs_key(Some(&widths_thumb_calls_key())));
+        assert_eq!(
+            frames_thumb_calls_key(),
+            with_arm32_apcs_frames(widths_thumb_calls_key())
+        );
+        assert_eq!(
+            thumb_calls_key(),
+            with_explicit_returns(frames_thumb_calls_key())
+        );
         Ok(())
     }
 
@@ -14974,11 +19294,11 @@ user-definitions
         bytes[0x94..0x96].copy_from_slice(&224_u16.to_le_bytes());
         bytes[0x98..0x9a].copy_from_slice(&0x10b_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let picked = snapshot_sweep_profile(&path);
+        let picked = snapshot_sweep_profile(&root, &path)?;
         // A PE32+ optional header on an i386 machine is not selected.
         bytes[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let other = snapshot_sweep_profile(&path).0;
+        let other = snapshot_sweep_profile(&root, &path)?.0;
         let _ = fs::remove_dir_all(&root);
         // v187 and v188 change the graph analyzer. Both still take the
         // i386 semantic layers and the same row-84 dispatcher as v128.
@@ -15371,11 +19691,11 @@ user-definitions
         bytes[0x94..0x96].copy_from_slice(&240_u16.to_le_bytes());
         bytes[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let picked = snapshot_sweep_profile(&path).0;
+        let picked = snapshot_sweep_profile(&root, &path)?.0;
         // The same bytes as PE32: the earlier default.
         bytes[0x98..0x9a].copy_from_slice(&0x10b_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let pe32 = snapshot_sweep_profile(&path).0;
+        let pe32 = snapshot_sweep_profile(&root, &path)?.0;
         let _ = fs::remove_dir_all(&root);
         // v185 replaced v144, which replaced v139, as the default.
         assert_eq!(picked, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
@@ -15557,15 +19877,16 @@ user-definitions
         bytes[0x94..0x96].copy_from_slice(&240_u16.to_le_bytes());
         bytes[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let picked = snapshot_sweep_profile(&path).0;
+        let picked = snapshot_sweep_profile(&root, &path)?.0;
         bytes[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let x64 = snapshot_sweep_profile(&path).0;
+        let x64 = snapshot_sweep_profile(&root, &path)?.0;
         bytes[0x84..0x86].copy_from_slice(&0x01c4_u16.to_le_bytes());
         fs::write(&path, &bytes)?;
-        let other = snapshot_sweep_profile(&path).0;
+        let other = snapshot_sweep_profile(&root, &path)?.0;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, PE_AARCH64_SWEEP_PROFILE);
+        // New plans take v204, which is v121's key at the row-83 dispatcher.
+        assert_eq!(picked, PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE);
         assert_eq!(x64, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
         assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_AARCH64_SWEEP_PROFILE.ends_with("+image-sweep-v121"));
@@ -15741,7 +20062,7 @@ user-definitions
         let out = variable("ZWORD_PREVIOUS_OUT");
         let root = Path::new(&store);
         let snapshot = open_snapshot(root, &binary).unwrap();
-        let (key, _) = verified_snapshot_sweep_profile(&snapshot, &binary).unwrap();
+        let (key, _) = verified_snapshot_sweep_profile(root, &snapshot, &binary).unwrap();
         let name = key.name.as_str();
         let prepared = prepare_sweep_profile(
             root,
@@ -17682,7 +22003,7 @@ user-definitions
             below.semantic_profile = conditions.semantic_profile;
             below.callee_sources = conditions.callee_sources.clone();
             assert_eq!(below, conditions);
-            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = keys_before_itanium_names(profile(name)).collect();
             check_arm_expression_prefix(&keys, &newest_key(profile(name)));
             let mut keys = published(&keys);
             keys.drain(..2);
@@ -17782,7 +22103,7 @@ user-definitions
             profile_id_for(limits, &expressions)?,
         ];
         assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
-        let detached: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+        let detached: Vec<ProfileKey> = keys_before_itanium_names(profile(name)).collect();
         check_arm_expression_prefix(&detached, &newest_key(profile(name)));
         let detached = published(&detached);
         let detached = &detached[2..];
@@ -17844,7 +22165,7 @@ user-definitions
             profile_id_for(limits, &newest)?,
             profile_id_for(limits, &latest)?
         );
-        let detached: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+        let detached: Vec<ProfileKey> = keys_before_itanium_names(profile(name)).collect();
         check_arm_expression_prefix(&detached, &newest_key(profile(name)));
         let detached = published(&detached);
         let detached = &detached[2..];
@@ -17888,7 +22209,7 @@ user-definitions
                 profile_id_for(limits, &latest)?
             );
             // Earlier plans stay findable after the marked key.
-            let all: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let all: Vec<ProfileKey> = keys_before_itanium_names(profile(name)).collect();
             check_arm_expression_prefix(&all, &newest);
             let all = published(&all);
             let all = &all[2..];
@@ -18413,6 +22734,208 @@ user-definitions
     }
 
     #[test]
+    fn pe_zeroed_arguments_keep_earlier_callee_logs_in_either_order() -> Result<()> {
+        // The caller leaves all registers alone. The wrapper reads RCX,
+        // then calls a routine which clears R8D. The earlier summary
+        // counts the low 32 bits of R8 extracted for that XOR.
+        let mut text = [0xcc; 0x60];
+        text[..14].copy_from_slice(&[
+            0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        text[0x20..0x32].copy_from_slice(&[
+            0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc1, 8, 0xe8, 0x13, 0, 0, 0, 0x48, 0x83, 0xc4,
+            0x28, 0xc3,
+        ]);
+        text[0x40..0x47].copy_from_slice(&[0x45, 0x33, 0xc0, 0x48, 0x8b, 1, 0xc3]);
+        let bytes = crate::strings::fixtures::pe64_sections(&text, &[0; 16]);
+        for old_first in [true, false] {
+            let fixture = Fixture::build_with_bytes(&bytes);
+            let (root, binary) = (&fixture.root, &fixture.binary_id);
+            let snapshot = open_snapshot(root, binary)?;
+            let (name, _, _) = snapshot_sweep_profile(root, &snapshot)?;
+            let keys: Vec<_> = keys_before_itanium_names(profile(name)).collect();
+            assert_eq!(name, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+            let keys = check_status_prefix(&keys);
+            // The released PE key predates both the zeroing and scalar layers.
+            assert_eq!(keys[2].semantic_profile & ((1 << 119) | (1 << 118)), 0);
+            let prepare = |key| {
+                prepare_sweep_profile(
+                    root,
+                    binary,
+                    DiscoveryLimits::default(),
+                    key,
+                    Some(&snapshot),
+                    || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+                )
+            };
+            let old = prepare(keys[2].clone())?;
+            let prior = prepare(keys[0].clone())?;
+            let current = fixture.prepare();
+            assert_ne!(old.sweep_id, current.sweep_id);
+            assert_ne!(old.sweep_id, prior.sweep_id);
+            assert_ne!(prior.sweep_id, current.sweep_id);
+            let read = |id: &str| -> Result<_> {
+                assert_eq!(run_sweep_slice(root, binary, id, 16)?.pending, 0);
+                let row = read_sweep_page(root, binary, id, 0, 16)?
+                    .entries
+                    .into_iter()
+                    .find(|entry| entry.candidate.address == 0x1_4000_1000)
+                    .and_then(|entry| entry.result)
+                    .context("missing PE caller")?;
+                let pin = row.decompilation_artifact_id.context("missing PE text")?;
+                let page = crate::decomp_store::read_decompilation_page(
+                    root,
+                    binary,
+                    row.address,
+                    &pin,
+                    0,
+                    128,
+                )?;
+                let text = page
+                    .lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok((row.graph_artifact_id, pin, text))
+            };
+            let (before, zeroed, after) = if old_first {
+                (
+                    read(&old.sweep_id)?,
+                    read(&prior.sweep_id)?,
+                    read(&current.sweep_id)?,
+                )
+            } else {
+                let after = read(&current.sweep_id)?;
+                let zeroed = read(&prior.sweep_id)?;
+                (read(&old.sweep_id)?, zeroed, after)
+            };
+            assert_eq!(before.0, after.0);
+            assert_ne!(before.1, after.1);
+            assert_eq!(zeroed.0, after.0);
+            assert_ne!(zeroed.1, after.1);
+            assert_eq!(zeroed.2, after.2);
+            let stored = |pin| {
+                crate::decomp_store::stored_semantic_profile(root, binary, 0x1_4000_1000, pin)
+            };
+            let prior_id = stored(&zeroed.1)?;
+            assert_eq!(semantic_profiles::base_profile_id(prior_id), 81);
+            assert_eq!(prior_id & (1 << 119), 1 << 119);
+            assert_eq!(prior_id ^ stored(&after.1)?, 1 << 105);
+            assert!(
+                before.2.contains("sub_140001020(rcx, /*?*/ rdx, r8)"),
+                "{}",
+                before.2
+            );
+            assert!(after.2.contains("sub_140001020(rcx)"), "{}", after.2);
+            assert_eq!(read(&old.sweep_id)?, before);
+            assert_eq!(read(&prior.sweep_id)?, zeroed);
+            assert_eq!(read(&current.sweep_id)?, after);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_float_rendering_preserves_old_sweep_text_and_pins() -> Result<()> {
+        // mulsd xmm0, xmm0; ret
+        let fixture = Fixture::build_with_code(62, &[0xf2, 0x0f, 0x59, 0xc0, 0xc3]);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        let fresh = before_itanium_names(cpu.newest_key(name));
+        let listed = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
+        assert_eq!(listed[0], fresh);
+        let listed = check_status_prefix(check_frame_declaration_prefix(check_wrapper_prefix(
+            check_caller_struct_prefix(check_loop_counter_prefix(check_pointer_evidence_prefix(
+                check_forwarded_pointer_prefix(&listed),
+            ))),
+        )));
+        assert_eq!(listed[0], before_ssa_provenance(cpu.newest_key(name)));
+        assert_eq!(listed[0], with_plt_arguments(listed[1].clone()));
+        assert_eq!(listed[1], with_string_slots(listed[2].clone()));
+        let prior = listed[3].clone();
+        assert_eq!(listed[2], with_scalar_floats(prior.clone()));
+        assert_eq!(
+            listed[2].semantic_profile ^ prior.semantic_profile,
+            1 << 118
+        );
+        let old = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            prior,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let current = fixture.prepare();
+        assert_eq!(
+            current.sweep_id,
+            profile_id_for(
+                DiscoveryLimits::default(),
+                &current_rendering(fresh.clone())
+            )?
+        );
+        assert_ne!(old.sweep_id, current.sweep_id);
+        let read = |id: &str| -> Result<_> {
+            assert_eq!(run_sweep_slice(root, binary, id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|entry| entry.candidate.address == 0x1000)
+                .and_then(|entry| entry.result)
+                .context("missing scalar return")?;
+            assert_eq!(row.status, SweepResultStatus::Complete);
+            let pin = row
+                .decompilation_artifact_id
+                .context("missing scalar text")?;
+            let page = crate::decomp_store::read_decompilation_page(
+                root,
+                binary,
+                row.address,
+                &pin,
+                0,
+                128,
+            )?;
+            let text = page
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((pin, text))
+        };
+        // Start the released plan after the newer artifact is already cached.
+        let after = read(&current.sweep_id)?;
+        let before = read(&old.sweep_id)?;
+        assert_ne!(before.0, after.0);
+        assert!(
+            before
+                .1
+                .contains("/*double*/ uint64_t sub_1000(uint128_t xmm0)"),
+            "{}",
+            before.1
+        );
+        assert!(
+            before.1.contains("__x86_float_bits64_multiply__xmm0"),
+            "{}",
+            before.1
+        );
+        assert!(
+            after.1.contains("double sub_1000(double xmm0)"),
+            "{}",
+            after.1
+        );
+        assert!(
+            after.1.contains("return zw_mulsd(mxcsr, xmm0, xmm0);"),
+            "{}",
+            after.1
+        );
+        assert_eq!(read(&old.sweep_id)?, before);
+        assert_eq!(read(&current.sweep_id)?, after);
+        Ok(())
+    }
+
+    #[test]
     fn a_float_return_survives_in_the_durable_sweep_of_an_elf_x86_64_image() -> Result<()> {
         // cvtsi2sd xmm0, edi; ret: a System V AMD64 double return.
         let fixture = Fixture::build_with_code(62, &[0xf2, 0x0f, 0x2a, 0xc7, 0xc3]);
@@ -18759,6 +23282,64 @@ user-definitions
         assert_eq!(done.processed_this_call, Some(2));
         assert_eq!(done.pending, 0);
         assert!(!directory.join("claims/chunk-0.lock").exists());
+    }
+
+    // A duplicate has the same lock lifetime as a descriptor inherited
+    // between fork and exec. Keep it open through the immediate retry.
+    #[cfg(unix)]
+    #[test]
+    fn retained_claims_unlock_with_inherited_descriptors() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let initial = fixture.prepare();
+        let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &initial.sweep_id)?;
+        let chunk_path = runner.chunk_path(0);
+        let candidate_path = runner.directory.join("claims/0.lock");
+
+        for early_exit in [false, true] {
+            let mut held = runner.claim_pending(2, &mut Vec::new(), false)?;
+            assert_eq!(held.len(), 2);
+            let chunk = held[0].0.chunk.as_ref().unwrap();
+            assert!(chunk.exclusive);
+            let inherited = chunk.file.try_clone()?;
+            let (first, reservation) = held.pop().unwrap();
+            runner.release_claim(reservation.index, first, false);
+            drop(reservation);
+            let probe = open_lock(&chunk_path)?;
+            assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+            if early_exit {
+                drop(held);
+            } else {
+                let (last, reservation) = held.pop().unwrap();
+                // The first claim was not published, so the chunk stays.
+                runner.release_claim(reservation.index, last, true);
+            }
+            assert!(chunk_path.is_file());
+            probe.try_lock()?;
+            probe.unlock()?;
+            drop(inherited);
+            drop(probe);
+
+            let mut held = runner.claim_pending(1, &mut Vec::new(), false)?;
+            assert_eq!(held.len(), 1);
+            let chunk = held[0].0.chunk.as_ref().unwrap();
+            assert!(!chunk.exclusive);
+            let inherited = chunk.file.try_clone()?;
+            let candidate = held[0].0.file.as_ref().unwrap().try_clone()?;
+            if early_exit {
+                drop(held);
+            } else {
+                let (last, reservation) = held.pop().unwrap();
+                runner.release_claim(reservation.index, last, false);
+            }
+            for path in [&candidate_path, &chunk_path] {
+                assert!(path.is_file());
+                let probe = open_lock(path)?;
+                probe.try_lock()?;
+                probe.unlock()?;
+            }
+            drop((candidate, inherited));
+        }
+        Ok(())
     }
 
     #[test]
@@ -19646,4 +24227,6 @@ user-definitions
         }
         assert_eq!(counted_zero, zero);
     }
+
+    mod fileset_cssc;
 }

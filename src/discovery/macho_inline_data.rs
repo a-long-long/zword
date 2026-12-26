@@ -331,7 +331,7 @@ fn table_slots_target_executable_words(
                                             &bytes,
                                             target
                                         )
-                                        .with_arm64e_x1(state.image.is_arm64e_x1())
+                                        .with_arm64e_x1(state.image.uses_arm64e_x1_decoder())
                                         .decode(),
                                         DecodedInstruction::Aarch64(Ok(_), WORD_BYTES)
                                             | DecodedInstruction::Aarch64Ext(_)

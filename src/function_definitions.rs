@@ -510,7 +510,7 @@ pub fn define(
     let mut checker = Checker {
         image,
         isa,
-        code: crate::discovery::user_start_code_ranges(image),
+        code: crate::discovery::user_start_code_ranges(image)?,
         index: &index,
         bodies: HashMap::new(),
         decoded: None,
@@ -700,16 +700,16 @@ fn remove_definitions(
         };
     session.forget_function_index();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let rows: Vec<Value> = keys
-        .iter()
-        .zip(&outcomes)
-        .map(|((position, address), outcome)| {
-            let outcome = definition_outcome(outcome);
-            *counts.entry(outcome).or_default() += 1;
-            json!({"index": position, "address": onecall::hex(*address), "outcome": outcome})
-        })
-        .take(MAX_LISTED_ROWS)
-        .collect();
+    let mut rows = Vec::new();
+    for ((position, address), outcome) in keys.iter().zip(&outcomes) {
+        let outcome = definition_outcome(outcome);
+        *counts.entry(outcome).or_default() += 1;
+        if rows.len() < MAX_LISTED_ROWS {
+            rows.push(
+                json!({"index": position, "address": onecall::hex(*address), "outcome": outcome}),
+            );
+        }
+    }
     let removed = counts.get("removed").copied().unwrap_or(0);
     Ok(json!({
         "status": if removed > 0 { "applied" } else { "unchanged" },
@@ -755,6 +755,51 @@ mod tests {
         assert!(parse_list(r#"[7]"#).is_err());
         assert_eq!(parse_hex("0x1f"), Ok(0x1f));
         assert!(parse_hex("0x").is_err() && parse_hex("0x12345678901234567").is_err());
+    }
+
+    #[test]
+    fn removal_counts_the_whole_batch_even_when_only_the_last_row_changed() -> Result<()> {
+        use crate::strings::{fixtures, import_fixture};
+        let scratch = fixtures::Scratch::new("definition-counts");
+        let root = &scratch.0;
+        let id = import_fixture(root, &fixtures::elf64());
+        let session = Session::new(root, &id, &|| panic!("removal needs no image"));
+        let count = MAX_LISTED_ROWS + 1;
+        let requests: Vec<_> = (0..count)
+            .map(|i| Requested {
+                address: address_key(0x1000 + 4 * i as u64),
+                name: None,
+            })
+            .collect();
+        let edits: Vec<_> = requests
+            .iter()
+            .map(|r| Edit::set(FUNCTION_DEFINITION, r.address.clone(), json!({})))
+            .collect();
+        let remove = || define(&session, &requests, true, &Writer::default());
+        annotations::apply(root, &id, &edits, &WriteOptions::default())?;
+        let all = remove()?;
+        assert_eq!(all["status"], "applied");
+        assert_eq!(all["removed"], count);
+        assert_eq!(all["outcomes"]["removed"], count);
+        assert_eq!(all["functions"].as_array().unwrap().len(), MAX_LISTED_ROWS);
+
+        annotations::apply(
+            root,
+            &id,
+            &edits[MAX_LISTED_ROWS..],
+            &WriteOptions::default(),
+        )?;
+        let last = remove()?;
+        assert_eq!(last["status"], "applied");
+        assert_eq!(last["removed"], 1);
+        assert_eq!(last["outcomes"]["absent"], MAX_LISTED_ROWS);
+        assert!(load(root, &id)?.starts.is_empty());
+        let repeated = remove()?;
+        assert_eq!(repeated["status"], "unchanged");
+        assert_eq!(repeated["removed"], 0);
+        assert_eq!(repeated["outcomes"]["absent"], count);
+        assert_eq!(repeated["revision"], last["revision"]);
+        Ok(())
     }
 
     #[test]

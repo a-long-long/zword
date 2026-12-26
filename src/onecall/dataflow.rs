@@ -31,6 +31,7 @@ use super::{
     Detail, Resolution, Session, Subject, brief, check_reference_subject, functions_complete, hex,
     page_bounds, refs_complete, resolve, rows_to, subject_json,
 };
+use crate::arm32::ArmMode;
 use crate::decompile::{
     callees,
     calls::{self, ArgPlace, CallTable, CalleeKind, CalleeSource, RecoveredCall},
@@ -39,7 +40,7 @@ use crate::decompile::{
     pipeline::{self, SsaDocument},
     ssa_build::{self, BuildOptions, Reach},
 };
-use crate::function_index::{Containing, FunctionIndex, NameKind};
+use crate::function_index::{Containing, Function, FunctionIndex, NameKind};
 use crate::ir::{BinaryOp, CallConvention, FunctionIr};
 use crate::lookup::{self, QuickOutcome};
 use crate::quick_refs::{PartialRows, RefKind};
@@ -274,7 +275,8 @@ struct Analysed {
     analysis_ms: u64,
 }
 
-type CacheKey = (PathBuf, String, u64);
+// A definition edit can change the mode without changing the canonical address.
+type CacheKey = (PathBuf, String, u64, Option<ArmMode>);
 
 fn cache() -> &'static Mutex<Vec<(CacheKey, Arc<Analysed>)>> {
     static CACHE: OnceLock<Mutex<Vec<(CacheKey, Arc<Analysed>)>>> = OnceLock::new();
@@ -315,13 +317,16 @@ fn names_of(session: &Session<'_>) -> Arc<callees::CalleeNames> {
     callees::for_binary(session.root, session.binary_id, image)
 }
 
-/// Load or analyse the function that starts at `entry` and run the
-/// decompiler pipeline on its graph for the SSA values.
-fn analyse(session: &Session<'_>, entry: u64) -> Result<Prepared> {
+/// Load or analyse the indexed function and run the decompiler pipeline
+/// on its graph for the SSA values.
+fn analyse(session: &Session<'_>, function: &Function) -> Result<Prepared> {
+    let entry = function.address;
+    let mode = function.arm_mode();
     let key = (
         session.root.to_path_buf(),
         session.binary_id.to_owned(),
         entry,
+        mode,
     );
     if let Some(hit) = cached(&key) {
         return Ok(Ok(hit));
@@ -329,12 +334,20 @@ fn analyse(session: &Session<'_>, entry: u64) -> Result<Prepared> {
     let started = Instant::now();
     // The image is opened once per call and shared by every function it
     // analyses; the pipeline output of a fresh decompilation is kept.
-    let outcome = lookup::decompile_at_keeping(session.root, session.binary_id, entry, 1, || {
-        Ok(match session.image()? {
-            Ok((_, image)) => Ok(image.clone()),
-            Err(message) => Err(message.clone()),
-        })
-    });
+    let outcome = lookup::decompile_at_keeping_in_mode(
+        session.root,
+        session.binary_id,
+        entry,
+        1,
+        mode,
+        false,
+        || {
+            Ok(match session.image()? {
+                Ok((_, image)) => Ok(image.clone()),
+                Err(message) => Err(message.clone()),
+            })
+        },
+    );
     let (quick, kept) = match outcome {
         Ok((QuickOutcome::Decompiled(quick), kept)) => (*quick, kept),
         Ok((QuickOutcome::Unsupported { message, .. }, _)) => {
@@ -2057,8 +2070,8 @@ fn containing(
         Ok(index) => index,
         Err(response) => return Ok(Err(response)),
     };
-    let entry = match index.containing(at) {
-        Containing::Inside(function) => function.address,
+    let function = match index.containing(at) {
+        Containing::Inside(function) => function,
         _ => {
             return Ok(Err(json!({
                 "status": "not_found",
@@ -2073,7 +2086,7 @@ fn containing(
     if session.out_of_budget() {
         return Ok(Err(session.preparing("dataflow", 0.0, 1, 2, Value::Null)));
     }
-    let analysed = match analyse(session, entry)? {
+    let analysed = match analyse(session, &function)? {
         Ok(analysed) => analysed,
         Err(response) => return Ok(Err(response)),
     };
@@ -3050,7 +3063,8 @@ pub fn caller_args(
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut constants: BTreeMap<String, usize> = BTreeMap::new();
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
-    let mut prepared: HashMap<u64, Prepared> = HashMap::new();
+    // This page uses one index. Each ordinal identifies both start and mode.
+    let mut prepared: HashMap<usize, Prepared> = HashMap::new();
     let mut next = (end < total).then_some(end);
     let mut out_of_budget = false;
     let mut all_complete = true;
@@ -3082,16 +3096,16 @@ pub fn caller_args(
             continue;
         };
         row["caller"] = brief(&index, &holder);
-        if !prepared.contains_key(&holder.address) {
+        if !prepared.contains_key(&holder.ordinal) {
             if position > 0 && session.budget.spent() {
                 next = Some(offset + position);
                 out_of_budget = true;
                 break;
             }
-            let analysed = analyse(session, holder.address)?;
-            prepared.insert(holder.address, analysed);
+            let analysed = analyse(session, &holder)?;
+            prepared.insert(holder.ordinal, analysed);
         }
-        let answer = match &prepared[&holder.address] {
+        let answer = match &prepared[&holder.ordinal] {
             Ok(analysed) => {
                 let view = View::new(
                     &analysed.function,

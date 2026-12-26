@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     dex::{
-        DexCodeItem, DexDefinedMethod, DexInstruction, DexIssue, DexStatus, INSTRUCTION_COVERAGE,
-        MAX_ROWS, visit_method,
+        ArrayWidthCheck, DexCodeItem, DexDefinedMethod, DexInstruction, DexIssue, DexStatus,
+        INSTRUCTION_COVERAGE, MAX_ROWS, visit_method,
     },
     store::{
         Materialization, default_max_input_bytes, is_redirect, object_directory, snapshot_input,
@@ -22,6 +22,9 @@ use crate::{
 };
 
 const SCHEMA_VERSION: u32 = 1;
+// Change the lookup, not the pinned artifact format. A v1 lookup may name a
+// failed decode of an unreferenced array payload with a nonstandard width.
+const DECODER_VERSION: u32 = 2;
 const SEMANTIC_FORMAT: &str = "dalvik_instruction_layout";
 const MAX_DEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: usize = 1_000_000;
@@ -122,7 +125,7 @@ pub fn build_with_snapshot(
 ) -> Result<DexArtifact> {
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let stem = format!("dex-method-v{SCHEMA_VERSION}-{class_index}-{method_index}");
+    let stem = format!("dex-method-v{DECODER_VERSION}-{class_index}-{method_index}");
     let lookup = directory.join(format!("{stem}.id"));
     let lock_path = directory.join(format!("{stem}.lock"));
     let lock = match OpenOptions::new()
@@ -232,6 +235,7 @@ pub fn build_with_snapshot(
             &bytes,
             class_index,
             method_index,
+            ArrayWidthCheck::Reference,
             MAX_INSTRUCTIONS,
             |instruction| {
                 instructions.push(instruction);
@@ -577,6 +581,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn current_decoder_uses_a_separate_lookup_for_array_widths() -> Result<()> {
+        let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-store"))?;
+        let root = staging.directory();
+        let path = root.join("sample.dex");
+        let units = [0x29u16, 8, 0x0300, 3, 1, 0, 0x0201, 3, 0x0e];
+        let mut bytes = fixture(units.len());
+        for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+            chunk.copy_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes)?;
+        let snapshot = snapshot_input(&path, root, default_max_input_bytes())?;
+        let id = &snapshot.binary_id;
+        let directory = object_directory(root, id, false)?;
+        let old = directory.join("dex-method-v1-0-0.id");
+        // A legacy lookup with a missing pin must neither poison nor be
+        // replaced by the new decode.
+        fs::write(&old, "0".repeat(64))?;
+        let artifact = build_with_snapshot(root, id, 0, 0, &snapshot.path)?;
+        assert!(artifact.metadata.instruction_array_decoded);
+        assert_eq!(artifact.metadata.decoded_code_units, 9);
+        assert_eq!(artifact.metadata.instruction_count, 3);
+        assert_eq!(fs::read_to_string(old)?, "0".repeat(64));
+        assert_eq!(
+            fs::read_to_string(directory.join("dex-method-v2-0-0.id"))?,
+            artifact.artifact_id
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preserves_decoded_prefix_with_unsupported_and_failed_diagnostics() -> Result<()> {
         let staging = Materialization::new(&crate::store::trust::tests::scratch("dex-store"))?;
         let root = staging.directory();
@@ -618,10 +652,11 @@ pub(crate) mod tests {
     fn budget_records_last_decoded_boundary_and_rejects_wrong_source_digest() -> Result<()> {
         let bytes = fixture(148);
         let mut offsets = Vec::new();
-        let (result, decoded) = visit_method(&bytes, 0, 0, 70, |row| {
-            offsets.push(row.file_offset);
-            Ok::<_, anyhow::Error>(())
-        })?;
+        let (result, decoded) =
+            visit_method(&bytes, 0, 0, ArrayWidthCheck::Reference, 70, |row| {
+                offsets.push(row.file_offset);
+                Ok::<_, anyhow::Error>(())
+            })?;
         assert_eq!(result.status, DexStatus::Partial);
         assert_eq!(decoded, 70);
         assert_eq!(offsets.len(), 70);
@@ -639,6 +674,7 @@ pub(crate) mod tests {
         let error = build_with_snapshot(root, &snapshot.binary_id, 0, 0, &wrong).unwrap_err();
         assert!(error.to_string().contains("digest or size mismatch"));
         assert!(!directory.join("dex-method-v1-0-0.id").exists());
+        assert!(!directory.join("dex-method-v2-0-0.id").exists());
         assert!(build_with_snapshot(root, &snapshot.binary_id, 0, 0, &snapshot.path).is_ok());
         Ok(())
     }

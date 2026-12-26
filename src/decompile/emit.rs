@@ -531,6 +531,22 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// it is the low half of the pair, and the register as the function
 /// received it is a value the pair hands on.
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
+    returned_under(function, values, function.explicit_returns)
+}
+
+/// [`returned`] as it is without the explicit-returns layer: the value a
+/// declaration is typed from. The layer states what a register holds at a
+/// return that showed nothing; the function's declared result, which its
+/// callers read without the layer, stays the one the other returns give.
+pub fn declared_returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<ValueId> {
+    returned_under(function, values, false).map(|(_, value)| value)
+}
+
+fn returned_under(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    explicit: bool,
+) -> Option<(RetLoc, ValueId)> {
     let pair = values
         .iter()
         .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
@@ -559,9 +575,90 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                 integer
             }
         }
+        // The explicit-returns layer: a return that would show nothing
+        // states what the integer return register holds.
+        (None, None) if explicit => left_integer(function, values, function.explicit_entry_returns),
         (None, float) => float,
         (integer, None) => integer,
     }
+}
+
+/// The integer return register of a return and the value it holds, where
+/// the explicit-returns layer states it at a return that shows nothing
+/// without the layer. With `entry` (the register is an argument register
+/// of the convention) the register's entry value is stated. Without it
+/// that value, alone or joined with other values, is not: no caller set
+/// it, the path returns no result, and C has no `return` with a value
+/// that leaves the register as it is. Under either, what a callee
+/// declared without a result left in the register
+/// (`Function::void_leftovers`) is not stated, alone or joined: the callee
+/// set no result, so the path returns none either.
+pub(super) fn left_integer(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    entry: bool,
+) -> Option<(RetLoc, ValueId)> {
+    let (loc, value) = values
+        .iter()
+        .copied()
+        .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))?;
+    let RetLoc::Integer(var) = loc else {
+        return None;
+    };
+    let unset = reaches(function, value, |op| match *op {
+        Op::LiveIn(same) => !entry && same == var,
+        Op::Unknown { var: same, cause } => same == var && function.void_leftovers.contains(&cause),
+        _ => false,
+    });
+    (!unset).then_some((loc, value))
+}
+
+/// Whether `value` is one `found` accepts or a join that some path reaches
+/// with one (the walk of `summary::returned_value`).
+fn reaches(function: &Function, value: ValueId, found: impl Fn(&Op) -> bool) -> bool {
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
+    while let Some((id, depth)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            op if found(op) => return true,
+            Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The register whose entry value a return shows only under the
+/// explicit-returns layer (`explicit_returns`): the path left the integer
+/// return register as the function received it, or (the flag) a join that
+/// some path reaches with it so. The text names the parameter there, or
+/// says that the register is none.
+pub fn returned_entry_register(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<(VarId, bool)> {
+    if !function.explicit_returns {
+        return None;
+    }
+    let (RetLoc::Integer(var), value) = returned_at(function, values)? else {
+        return None;
+    };
+    // Only a return the layer states: one that shows a value without it
+    // reaches no entry value.
+    if returned_under(function, values, false).is_some() {
+        return None;
+    }
+    let entry = |op: &Op| matches!(*op, Op::LiveIn(same) if same == var);
+    if entry(&function.value(value).op) {
+        return Some((var, false));
+    }
+    reaches(function, value, entry).then_some((var, true))
 }
 
 /// The two halves a return statement shows as a pair (the pair-results
@@ -1266,14 +1363,22 @@ fn hide_saves(
                 Some(inner) => (inner, Some(stored)),
                 None => (v, None),
             };
-            let Op::LiveIn(var) = function.value(v).op else {
-                continue;
+            // The word an APCS frame push stores for the PC (`arm32_apcs_ir`)
+            // is part of the frame as the saves are, with a value the
+            // function does not know.
+            let (var, pc_word) = match function.value(v).op {
+                Op::LiveIn(var) => (var, false),
+                Op::Unknown { var, .. } => (var, true),
+                _ => continue,
             };
             let Some(Variable::Register { root }) =
                 function.vars.get(usize::from(var)).map(|var| &var.variable)
             else {
                 continue;
             };
+            if pc_word != (root.as_str() == crate::ir::ARM32_PC_STORE) {
+                continue;
+            }
             let Some(offset) = entry_stack_offset(function, addr, sp) else {
                 continue;
             };
@@ -1385,7 +1490,11 @@ fn hide_saves(
             }
             if (var == sp && !back_chain)
                 || (bits != width && !frame_spill)
-                || !(convention.preserves_register(root) || link || home_spill || frame_spill)
+                || !(convention.preserves_register(root)
+                    || link
+                    || home_spill
+                    || frame_spill
+                    || pc_word)
                 || frame.escapes(offset)
                 || read
                     .iter()
@@ -1409,7 +1518,8 @@ fn hide_saves(
                     kind[swap as usize] = Kind::Skip;
                 }
             }
-            if !hidden.contains(root) {
+            // The saves named are registers of the function's caller.
+            if !pc_word && !hidden.contains(root) {
                 hidden.push(root.clone());
             }
         }

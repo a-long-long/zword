@@ -403,18 +403,29 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let v86 = pipeline::run_with(&saved_x12, &context, &Imports);
     assert_eq!(v86.profile.id, 60);
     assert!(unknown_at(&v86, "x12", call_pc));
+    let prior = pipeline::Context::for_profile(profile::before_ssa_provenance());
+    let verified = pipeline::run_with(&saved_x12, &prior, &Imports);
+    assert!(!verified.profile.has_ssa_provenance());
+    assert_eq!(current_output.profile, verified.profile);
+    let earlier = pipeline::run_with(&saved_x12, &prior, &NoCallees);
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     let previous = pipeline::run_with(
         &saved_x12,
         &pipeline::Context::for_profile(profile::before_code_addresses()),
         &NoCallees,
     );
+    let released = profile::for_graph(profile::before_arm32_call_arguments(), &saved_x12);
     assert_eq!(
-        unverified.profile,
+        released,
         profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
             profile::with_expressions(previous.profile)
         )))
     );
+    assert_eq!(
+        earlier.profile,
+        profile::with_aarch64_call_arguments(released)
+    );
+    profile::assert_status_layer(earlier.profile, unverified.profile);
     assert_eq!(
         unverified.decompilation.text(),
         previous.decompilation.text()

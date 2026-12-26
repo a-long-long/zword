@@ -29,11 +29,31 @@ mod slots;
 #[path = "emit_text_objects.rs"]
 mod objects;
 
+#[path = "scalar_float.rs"]
+pub(crate) mod scalar_float;
+
+#[path = "arm32_output.rs"]
+pub(super) mod arm32_output;
+
+#[path = "arm32_s0.rs"]
+mod arm32_s0;
+
+#[cfg(test)]
+#[path = "arm32_s0_tests.rs"]
+mod arm32_s0_tests;
+
+#[cfg(test)]
+#[path = "scalar_parameter_evidence_tests.rs"]
+mod scalar_parameter_evidence_tests;
+
 #[path = "emit_text_valid_c.rs"]
 mod valid_c;
 
 #[path = "emit_text_operand_roles.rs"]
 mod operand_roles;
+
+#[path = "emit_text_counters.rs"]
+mod counters;
 
 use serde::Serialize;
 
@@ -118,8 +138,8 @@ pub struct Emitted {
     /// Instructions no token cites, with what became of each.
     pub elided: Vec<(InsnIx, Elimination)>,
     pub stats: EmitStats,
-    /// The bit-123 pointer parameters the text declares, by argument
-    /// position (`Typing::call_pointers`).
+    /// The pointer parameters from call evidence the text declares, by
+    /// argument position. Used to veto integer casts on the finished text.
     pub call_pointers: u16,
 }
 
@@ -540,6 +560,9 @@ struct Printer<'a> {
     calls: &'a CallTable,
     summary: &'a FunctionSummary,
     tree: &'a Tree,
+    scalar: Option<&'a scalar_float::Plan>,
+    arm32_s0: Option<ValueId>,
+    scalar_inputs: ScalarInputs,
     lines: Vec<SourceLine>,
     /// Emptied lines whose buffers the next lines reuse (`Printer::line`):
     /// a pushed line keeps copies of its text and tokens at their final
@@ -554,6 +577,8 @@ struct Printer<'a> {
     /// Printed number of each variable, or zero.
     names: Vec<u32>,
     next_name: u32,
+    /// Semantic bit 93: the loop counters printed by name (`counters`).
+    counters: &'a [(VarIx, &'static str)],
     declared: Vec<bool>,
     /// Variables declared at the top of the function because some
     /// statement outside the block of their first assignment names them.
@@ -607,6 +632,9 @@ struct Printer<'a> {
     /// The declarations the inferred-types layer gives variables and
     /// parameters (`inferred_types`).
     decls: &'a super::inferred_types::Inferred,
+    // Keep the cast in the body even when an applied signature later
+    // replaces the inferred type in the header.
+    arm_output: Option<(super::hir::VarId, super::inferred_types::Decl)>,
     /// The readable-structure layer (`structure_merge`): an arithmetic
     /// right shift by a constant prints as C's `>>` of the signed type.
     readable_structure: bool,
@@ -682,6 +710,8 @@ struct Printer<'a> {
     /// The operands of an AArch64 floating-point comparison in the
     /// instruction's order (`PassSet::FLOAT_COMPARE_OPERANDS`).
     float_compare_operands: bool,
+    /// Scalar conversion and rounding names in AArch64 ELF and Mach-O text.
+    aarch64_conversion_names: bool,
     /// The operand-roles layer (`PassSet::OPERAND_ROLES`).
     operand_roles: bool,
     /// The explicit-operands layer (`PassSet::EXPLICIT_OPERANDS`): an x86
@@ -1122,7 +1152,18 @@ impl Printer<'_> {
 
     fn var_name(&mut self, var: VarIx) -> ShortText {
         let number = self.number(var);
-        ShortText::formatted(format_args!("v{number}"))
+        match self.counter_name(var) {
+            Some(name) => ShortText::formatted(format_args!("{name}")),
+            None => ShortText::formatted(format_args!("v{number}")),
+        }
+    }
+
+    /// The name a loop counter prints as (semantic bit 93).
+    fn counter_name(&self, var: VarIx) -> Option<&'static str> {
+        self.counters
+            .iter()
+            .find(|&&(counter, _)| counter == var)
+            .map(|&(_, name)| name)
     }
 
     /// Note that a statement here names a variable: one declared in a
@@ -1259,8 +1300,9 @@ impl Printer<'_> {
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
             let typed = self
-                .types
-                .and_then(|types| types.var_type(var))
+                .scalar
+                .and_then(|plan| plan.local(var))
+                .or_else(|| self.types.and_then(|types| types.var_type(var)))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
             let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
             let name = typed
@@ -1370,7 +1412,8 @@ impl Printer<'_> {
                     if emit::float_returned_lane(function, values).is_some() {
                         return None;
                     }
-                    let value = emit::returned(function, values)?;
+                    // As declared without the explicit-returns layer.
+                    let value = emit::declared_returned(function, values)?;
                     if self.bits(value) != 64 {
                         return None;
                     }
@@ -1737,7 +1780,9 @@ impl Printer<'_> {
             Some(super::inferred_types::Decl::Struct(index)) => return Dest::StructPointer(index),
             // The propagated-types layer: `const char *`.
             Some(
-                super::inferred_types::Decl::String | super::inferred_types::Decl::VoidPointer,
+                super::inferred_types::Decl::String
+                | super::inferred_types::Decl::VoidPointer
+                | super::inferred_types::Decl::StringSlot,
             ) => return Dest::Pointer,
             None => {}
         }
@@ -2736,6 +2781,9 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*v]);
                 }
             }
+            Op::Extract { lo: 0, v } if self.arm32_s0 == Some(*v) => {
+                self.call_like(line, id, "zw_bits32", &[*v]);
+            }
             Op::Extract { lo: 0, .. } if self.inferred() && self.inferred_cut(line, id, min) => {}
             Op::Extract { lo, v } => {
                 let from = self.bits(*v);
@@ -2910,7 +2958,12 @@ impl Printer<'_> {
                     if bits < declared {
                         self.cast(line, id, &type_name(bits));
                     }
-                    self.token(line, &name, TokenKind::Param, value.origin, value.basis);
+                    let basis = if self.summary.convention.is_none() {
+                        Basis::Assumed
+                    } else {
+                        value.basis
+                    };
+                    self.token(line, &name, TokenKind::Param, value.origin, basis);
                 } else if bits > 8
                     && is_standard(bits)
                     && emit::big_endian_memory(self.summary.convention)
@@ -4214,7 +4267,27 @@ impl Printer<'_> {
             let integer = self
                 .types
                 .is_some_and(|types| types.integer_argument(arg.value));
-            if !integer && self.string_choice(line, arg.value, TERNARY, false) {
+            if self.decls.string_slots
+                && !converts
+                && !integer
+                && let Op::Load { addr, .. } = value.op
+                && self.string_slot(addr, value.bits)
+            {
+                // A shared load can still have integer storage for its
+                // arithmetic users. Convert it back at the const-char
+                // argument that proved the cursor. An inline load
+                // already has the pointer type.
+                if let Some(var) = self.tree.var(arg.value) {
+                    if !self.types.is_some_and(|types| types.var_pointer(var)) {
+                        self.cast(line, arg.value, "const char *");
+                    }
+                    self.operand(line, arg.value, UNARY);
+                } else {
+                    self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+                    self.pointer_ok = Some(addr);
+                    self.operand(line, addr, UNARY);
+                }
+            } else if !integer && self.string_choice(line, arg.value, TERNARY, false) {
                 // The propagated-types layer: a choice between two strings
                 // passed where no prototype wants an integer.
             } else if self.exact_casts && converts && value.class == Class::Int && value.bits == 64
@@ -4416,7 +4489,46 @@ impl Printer<'_> {
         }
         let suffix = self.valid_c_suffix(&names);
         let mut first = true;
-        if let Effect::X86BitCount {
+        if let Effect::Aarch64LoadTag {
+            base,
+            offset,
+            destination,
+        } = effect.as_ref()
+        {
+            // LDG reads the previous Xt as well as its base. Print a shared
+            // operand once even if the printer substitutes an expression.
+            let name = match destination {
+                None => "__aarch64_ldg_discard",
+                Some(old) if old == base => "__aarch64_ldg_in_place",
+                Some(_) => "__aarch64_ldg",
+            };
+            self.token(
+                line,
+                &format!("{name}{suffix}"),
+                TokenKind::Intrinsic,
+                value.origin,
+                value.basis,
+            );
+            line.text.push('(');
+            for slice in destination.iter().filter(|old| *old != base).chain([base]) {
+                if let Some((_, &arg)) = reads
+                    .iter()
+                    .zip(args.iter())
+                    .find(|&(&var, _)| function.var_is(var, &slice.root))
+                {
+                    self.operand(line, arg, TERNARY + 1);
+                    line.text.push_str(", ");
+                }
+            }
+            self.token(
+                line,
+                &offset.to_string(),
+                TokenKind::Literal,
+                value.origin,
+                Basis::Observed,
+            );
+            first = false;
+        } else if let Effect::X86BitCount {
             op,
             destination,
             source,
@@ -4465,6 +4577,9 @@ impl Printer<'_> {
             source,
         } = effect.as_ref()
         {
+            if self.scalar_arithmetic(line, id, source, reads, args) {
+                return;
+            }
             let text = format!("__{}{suffix}", label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
@@ -4568,6 +4683,38 @@ impl Printer<'_> {
                     op.mnemonic(),
                     aarch64_condition_name(*code),
                 ),
+                // The generic label omits nested rounding choices and cuts
+                // the signedness off the end of fixed conversion names.
+                Effect::Aarch64Float {
+                    op: op @ crate::ir::Aarch64FloatOp::RoundToIntegral { .. },
+                    bits,
+                    ..
+                } if self.aarch64_conversion_names => {
+                    format!("__aarch64_float_bits{bits}_{}{suffix}", op.mnemonic())
+                }
+                Effect::Aarch64FloatFixed {
+                    op,
+                    source,
+                    floating_bits,
+                    integer_bits,
+                    fractional_bits,
+                    ..
+                } if self.aarch64_conversion_names => {
+                    let integer = if op.is_signed() { 'i' } else { 'u' };
+                    // Converting zero reads the destination for merging.
+                    // Converting its own low lane reads the same register.
+                    let (direction, zero, round) = match op.to_integer_rounding() {
+                        Some(mode) => ("to", "", mode.name()),
+                        None if matches!(source.as_ref(), IrValue::Constant { value: 0, .. }) => {
+                            ("from", "_zero", "fpcr")
+                        }
+                        None => ("from", "", "fpcr"),
+                    };
+                    format!(
+                        "__aarch64_float_fixed_bits{floating_bits}_{direction}_{integer}\
+                         {integer_bits}{zero}_frac{fractional_bits}_{round}{suffix}"
+                    )
+                }
                 other => format!("__{}{suffix}", label(other)),
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
@@ -5013,6 +5160,17 @@ impl Printer<'_> {
                             self.call_like(&mut line, id, &name, &[*addr, *v]);
                         }
                     }
+                } else if self.string_slot(*addr, bits) {
+                    self.dereference(&mut line, id, bits, *addr);
+                    line.text.push_str(" = ");
+                    if !matches!(function.value(*v).op, Op::Const(c) if c.get() == 0)
+                        && self.library_spelling(*v).as_deref() != Some("char *")
+                    {
+                        self.cast(&mut line, *v, "char *");
+                    }
+                    self.pointer_ok = Some(*v);
+                    self.operand(&mut line, *v, UNARY);
+                    self.pointer_ok = None;
                 } else if is_standard(bits) || bits == 128 {
                     self.stored_pointer = self.library_spelling(*v);
                     let stores_pointer = self.stored_pointer.is_some();
@@ -5082,10 +5240,12 @@ impl Printer<'_> {
                     // code-pointer slot is the function designator.
                     let code =
                         named_type.is_some_and(|ty| ty == super::inferred_types::CODE_POINTER_TYPE);
-                    if self.pointer_member(*addr, bits) {
-                        self.give_pointer_member(&mut line, *v);
-                    } else if !(code && self.code_designator(&mut line, *v)) {
-                        self.give(&mut line, *v, dest, TERNARY, false);
+                    if !self.scalar_store(&mut line, id, *v) {
+                        if self.pointer_member(*addr, bits) {
+                            self.give_pointer_member(&mut line, *v);
+                        } else if !(code && self.code_designator(&mut line, *v)) {
+                            self.give(&mut line, *v, dest, TERNARY, false);
+                        }
                     }
                 } else {
                     let name = format!("__store{bits}");
@@ -5563,8 +5723,12 @@ impl Printer<'_> {
                         emit::float_returned_register(function, values).unwrap_or_default();
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
-                    self.float_label(line, lane, &register, origin, None);
-                    self.float_operand(line, value, lane, TOP);
+                    if self.scalar.is_some() {
+                        self.operand(line, value, TOP);
+                    } else {
+                        self.float_label(line, lane, &register, origin, None);
+                        self.float_operand(line, value, lane, TOP);
+                    }
                 } else if let Some((low, high)) = emit::shown_pair(function, values) {
                     // The pair-results layer: both halves of a 16-byte
                     // result, low first (`zw_pair` in include/zword.h).
@@ -5637,6 +5801,24 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
                 line.text.push(';');
+                // The explicit-returns layer: the entry value of a return
+                // register that is an argument register of the convention
+                // and that the function lists as no parameter.
+                if let Some((var, joined)) = emit::returned_entry_register(function, values)
+                    && emit::pair_returned(function, values).is_none()
+                    && !self
+                        .summary
+                        .params
+                        .iter()
+                        .any(|param| param.place == ParamPlace::Register(var))
+                {
+                    // A join holds it on some path only.
+                    line.text.push_str(&format!(
+                        " /* {}{} as the function received it */",
+                        if joined { "on one path " } else { "" },
+                        function.var_name_ref(var)
+                    ));
+                }
                 // The pair-results layer: a value the function left in the
                 // second integer return register, not proven a result.
                 if let Some((high, register)) = emit::unproven_second(function, values) {
@@ -7977,6 +8159,7 @@ impl Printer<'_> {
         // on its own line (`effect`), and so is any other pointer.
         let pointer = |address: ValueId, bits: u16| {
             self.pointer_field(address, bits).is_some()
+                || self.string_slot(address, bits)
                 || self.pointer_member(address, bits)
                 || self
                     .decls
@@ -8399,6 +8582,12 @@ impl Printer<'_> {
                 ),
             });
         }
+        // Only the ELF i386 word proof supplies incoming names without
+        // assuming a calling convention.
+        let stack_words = self.summary.convention.is_none() && !self.stack_params.is_empty();
+        if stack_words {
+            parts.push(super::elf_i386_words::ASSUMPTION.to_owned());
+        }
         if !parts.is_empty() {
             let mut line = self.line(0);
             let text = format!("// assumes: {}", parts.join("; "));
@@ -8525,11 +8714,15 @@ impl Printer<'_> {
                     .convention
                     .and_then(super::xmm_results::FloatConvention::of)
                     .map_or("xmm0", |convention| convention.return_register());
-                self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
-                match lane {
-                    FloatLane::Float => "uint32_t",
-                    FloatLane::Double => "uint64_t",
-                    FloatLane::Register => "uint128_t",
+                if let Some(plan) = self.scalar {
+                    plan.ty()
+                } else {
+                    self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
+                    match lane {
+                        FloatLane::Float => "uint32_t",
+                        FloatLane::Double => "uint64_t",
+                        FloatLane::Register => "uint128_t",
+                    }
                 }
             }
             _ => {
@@ -8589,8 +8782,7 @@ impl Printer<'_> {
             if index > 0 {
                 line.text.push_str(", ");
             }
-            // A parameter in an XMM register is the whole register, as
-            // the text reads it; a library type never replaces that.
+            // Only a proven scalar lane can replace a whole XMM argument.
             let float = matches!(param.place, ParamPlace::Register(_))
                 && float_parameter(self.summary.convention, &param.name);
             let (typed, renamed) = match (self.types, param.place) {
@@ -8601,7 +8793,11 @@ impl Printer<'_> {
             };
             let inferred = match param.place {
                 ParamPlace::Register(var) if !float && typed.is_none() && renamed.is_none() => {
-                    match self.decls.param(var) {
+                    match self
+                        .decls
+                        .param(var)
+                        .or_else(|| arm32_output::declaration(self.arm_output, var))
+                    {
                         // The named-types layer: a narrow parameter whose
                         // low bits are read with one unsigned library type
                         // of that width is spelled with it.
@@ -8632,20 +8828,47 @@ impl Printer<'_> {
                     .map(super::inferred_types::ArgumentSlot::spelling),
                 ParamPlace::Register(_) => None,
             };
-            // An AAPCS32 VFP register is a 64-bit D register (S2n and
-            // S2n+1, or one double).
-            line.text
-                .push_str(if float && param.name.starts_with("arm_d") {
-                    "uint64_t"
-                } else if float {
-                    "uint128_t"
-                } else {
-                    typed
-                        .or(inferred.as_deref())
-                        .or(stack.as_deref())
-                        .or(argument.as_deref())
-                        .unwrap_or(scalar_type)
-                });
+            if stack_words {
+                // Give the word its own assumed type token. No change
+                // to the function's return or the width of expressions.
+                self.token(
+                    &mut line,
+                    "uint32_t",
+                    TokenKind::Type,
+                    EMPTY_ORIGIN,
+                    Basis::Assumed,
+                );
+            } else if let Some(ty) = self
+                .scalar
+                .and_then(|plan| plan.param(param.place))
+                // AAPCS32 VFP uses S0 for this scalar.
+                .or_else(|| self.arm32_s0.map(|_| "float"))
+            {
+                self.token(&mut line, ty, TokenKind::Type, EMPTY_ORIGIN, Basis::Assumed);
+                if index < u8::BITS as usize {
+                    self.scalar_inputs.mask |= 1 << index;
+                    self.scalar_inputs.lane = if self.arm32_s0.is_some() {
+                        ScalarLane::ArmS0
+                    } else if ty == "double" {
+                        ScalarLane::SseDouble
+                    } else {
+                        ScalarLane::SseSingle
+                    };
+                }
+            } else {
+                line.text
+                    .push_str(if float && param.name.starts_with("arm_d") {
+                        "uint64_t"
+                    } else if float {
+                        "uint128_t"
+                    } else {
+                        typed
+                            .or(inferred.as_deref())
+                            .or(stack.as_deref())
+                            .or(argument.as_deref())
+                            .unwrap_or(scalar_type)
+                    });
+            }
             if !line.text.ends_with('*') {
                 line.text.push(' ');
             }
@@ -8679,11 +8902,30 @@ impl Printer<'_> {
         }
     }
 
+    /// The scalar widths for which the compact form would give several
+    /// frame slots one declaration. These widths are distinct powers of
+    /// two, so each one is its own mask bit. A vector spill stays as is.
+    fn grouped_frame_widths(&self) -> u16 {
+        let mut seen = 0;
+        let mut grouped = 0;
+        for (index, named) in self.decls.named.iter().enumerate() {
+            if self.named_used[index]
+                && matches!(named.place, super::inferred_types::Place::Frame(_))
+                && matches!(named.bits, 8 | 16 | 32 | 64)
+                && !self.decls.named_types.contains_key(&index)
+            {
+                grouped |= seen & named.bits;
+                seen |= named.bits;
+            }
+        }
+        grouped
+    }
+
     /// The declarations after the header: the variables that are assigned
     /// on several paths or named outside the block of their assignment,
     /// unless the function's own block declared them where it first
     /// assigns them. Inserted after the header, with nothing recorded.
-    fn declarations(&mut self) {
+    fn declaration_lines(&mut self, individual_widths: u16) -> Vec<Line> {
         // A variable with a library type (`library_types`) is declared on a
         // line of its own after the others: `T *a, b` would not make `b`
         // a pointer.
@@ -8691,9 +8933,11 @@ impl Printer<'_> {
         let decls = self.decls;
         // A pointer the inferred-types layer declares is declared on a line
         // of its own, as a library type is.
+        let scalar = self.scalar;
         let typed = |var: usize| -> Option<String> {
-            types
-                .and_then(|types| types.var_type(var as VarIx))
+            scalar
+                .and_then(|plan| plan.local(var as VarIx))
+                .or_else(|| types.and_then(|types| types.var_type(var as VarIx)))
                 .or_else(|| narrow_result_type(types, decls, var as VarIx))
                 .map(str::to_owned)
                 .or_else(|| match decls.var(var as VarIx) {
@@ -8761,6 +9005,7 @@ impl Printer<'_> {
                     }
                 }
                 let mut pointers = pointers.into_iter().peekable();
+                let individual = !global && individual_widths & bits != 0;
                 let mut pending: Option<Line> = None;
                 for (index, named) in decls.named.iter().enumerate() {
                     if !self.named_used[index]
@@ -8770,20 +9015,38 @@ impl Printer<'_> {
                     {
                         continue;
                     }
+                    // Pointers preceding the first scalar stay before the
+                    // entire group, including when each slot has its own line.
+                    if pending.is_none() {
+                        while let Some((_, line)) = pointers.next_if(|&(at, _)| at < index) {
+                            lines.push(line);
+                        }
+                    } else if individual && let Some(mut line) = pending.take() {
+                        line.text.push(';');
+                        lines.push(line);
+                    }
                     let line = match &mut pending {
                         Some(line) => {
                             line.text.push_str(", ");
                             line
                         }
                         None => {
-                            while let Some((_, line)) = pointers.next_if(|&(at, _)| at < index) {
-                                lines.push(line);
-                            }
                             let mut line = self.line(1);
                             if global {
                                 line.text.push_str("extern ");
                             }
-                            line.text.push_str(&type_name(bits));
+                            let ty = type_name(bits);
+                            if individual {
+                                self.token(
+                                    &mut line,
+                                    &ty,
+                                    TokenKind::Type,
+                                    EMPTY_ORIGIN,
+                                    Basis::Assumed,
+                                );
+                            } else {
+                                line.text.push_str(&ty);
+                            }
                             line.text.push(' ');
                             pending.insert(line)
                         }
@@ -8913,7 +9176,7 @@ impl Printer<'_> {
         }
         self.object_declarations(&mut lines);
         for (bits, class, ty) in widths {
-            let mut names: Vec<u32> = self
+            let mut names: Vec<(u32, VarIx)> = self
                 .tree
                 .vars
                 .iter()
@@ -8925,7 +9188,7 @@ impl Printer<'_> {
                         && info.class == class
                         && typed(*var).as_deref() == ty.as_deref()
                 })
-                .map(|(var, _)| self.names[var])
+                .map(|(var, _)| (self.names[var], var as VarIx))
                 .collect();
             names.sort_unstable();
             let group = if ty.is_some() { 1 } else { names.len().max(1) };
@@ -8935,20 +9198,24 @@ impl Printer<'_> {
                     Some(ty) => line.text.push_str(ty),
                     None => line.text.push_str(&self.type_of(bits, class)),
                 }
-                for (index, name) in names.iter().enumerate() {
+                for (index, &(name, var)) in names.iter().enumerate() {
                     let separator = match (index, line.text.ends_with('*')) {
                         (0, true) => "",
                         (0, false) => " ",
                         _ => ", ",
                     };
                     line.text.push_str(separator);
+                    let text = match self.counter_name(var) {
+                        Some(counter) => ShortText::formatted(format_args!("{counter}")),
+                        None => ShortText::formatted(format_args!("v{name}")),
+                    };
                     self.token_with(
                         &mut line,
-                        &ShortText::formatted(format_args!("v{name}")),
+                        &text,
                         TokenKind::Local,
                         EMPTY_ORIGIN,
                         Basis::Derived,
-                        Some(EntityRef::Variable { id: *name }),
+                        Some(EntityRef::Variable { id: name }),
                         None,
                     );
                 }
@@ -8956,18 +9223,86 @@ impl Printer<'_> {
                 lines.push(line);
             }
         }
-        if lines.is_empty() {
-            return;
+        lines
+    }
+
+    /// Include the lines added after printing. Reserve definitions of
+    /// inferred structures even if they may turn out to be unused.
+    fn frame_layout_fits(&self, mut count: usize, mut bytes: usize) -> bool {
+        if !frame_declarations_fit(self.lines.len(), self.bytes, count, bytes) {
+            return false;
         }
+        let mut reserve = |lines: Vec<String>, indent: usize| {
+            count += lines.len();
+            bytes += lines
+                .iter()
+                .map(|line| line.len() + indent + 1)
+                .sum::<usize>();
+        };
+        if !self.objects.is_empty()
+            && let Some(rendered) = self.types
+            && let Some(at) = opening_line(self.lines.iter().map(|line| line.text.as_str()))
+        {
+            let (above, inside) = rendered.object_definitions(&self.lines[at].text);
+            reserve(above, 0);
+            reserve(inside, 4);
+        }
+        for structure in &self.decls.structs {
+            reserve(self.decls.definition(structure), 0);
+        }
+        if self.source_shape {
+            // A break consumes at least a space and a two-byte operator.
+            // Its indent cannot exceed the original line length. Small
+            // bodies fit even this bound and need no header inspection.
+            let breaks = self.bytes / 3;
+            if frame_declarations_fit(
+                self.lines.len() + count,
+                self.bytes + bytes,
+                breaks,
+                breaks.saturating_mul(self.bytes),
+            ) {
+                return true;
+            }
+            for line in &self.lines {
+                if line.text.len() > WRAP_COLUMNS {
+                    for (_, column) in header_breaks(&line.text) {
+                        // The newline replaces a space. Tokens do not grow.
+                        count += 1;
+                        bytes = bytes.saturating_add(column);
+                    }
+                }
+            }
+        }
+        frame_declarations_fit(self.lines.len(), self.bytes, count, bytes)
+    }
+
+    fn declarations(&mut self, individual: bool) {
+        let mut widths = if individual && !self.limited && self.decls.named.len() > 1 {
+            self.grouped_frame_widths()
+        } else {
+            0
+        };
+        // Never displace a body line for the expanded form. Discard its
+        // buffers before rebuilding compact declarations at either limit.
+        let (lines, wanted) = loop {
+            let lines = self.declaration_lines(widths);
+            if lines.is_empty() {
+                return;
+            }
+            let wanted: usize = lines
+                .iter()
+                .map(|line| line.text.len() + 1 + line.tokens.len() * 16)
+                .sum();
+            if widths == 0 || self.frame_layout_fits(lines.len(), wanted) {
+                break (lines, wanted);
+            }
+            widths = 0;
+        };
         // The body gives way to the declarations at the output limits.
         let room = (MAX_LINES - 1).saturating_sub(lines.len());
         let size = |line: &SourceLine| {
             line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites)
         };
-        let wanted: usize = lines
-            .iter()
-            .map(|line| line.text.len() + 1 + line.tokens.len() * 16)
-            .sum();
         while self.lines.len() > self.header_end
             && (self.lines.len() > room || self.bytes + wanted > MAX_TEXT_BYTES - 64)
         {
@@ -8980,25 +9315,34 @@ impl Printer<'_> {
             self.runs.truncate(self.lines.len());
         }
         let at = self.header_end.min(self.lines.len());
-        for (offset, line) in lines.into_iter().enumerate() {
-            self.bytes += line.text.len() + 1 + line.tokens.len() * 16;
+        // Append the declarations, then move the body just once. Pushing
+        // one at a time preserves the growth policy of the old inserts.
+        let added = lines.len();
+        self.bytes += wanted;
+        for line in lines {
             self.stats.tokens += line.tokens.len() as u32;
-            self.lines.insert(
-                at + offset,
-                SourceLine {
-                    text: line.text,
-                    source: None,
-                    call_sites: Vec::new(),
-                    stack_accesses: Vec::new(),
-                    tokens: line.tokens,
-                },
-            );
-            if self.record {
-                self.runs
-                    .insert((at + offset).min(self.runs.len()), Vec::new());
+            self.lines.push(SourceLine {
+                text: line.text,
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens: line.tokens,
+            });
+        }
+        self.lines[at..].rotate_right(added);
+        if self.record {
+            let start = at.min(self.runs.len());
+            for _ in 0..added {
+                self.runs.push(Vec::new());
             }
+            self.runs[start..].rotate_right(added);
         }
     }
+}
+
+/// The same reserves as `Printer::push` and the compact declaration block.
+fn frame_declarations_fit(body: usize, bytes: usize, lines: usize, wanted: usize) -> bool {
+    body.saturating_add(lines) < MAX_LINES && bytes.saturating_add(wanted) <= MAX_TEXT_BYTES - 64
 }
 
 /// A rendered constant (`literals`) without the `(uintN_t)` cast it carries
@@ -9351,6 +9695,101 @@ fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) ->
         .is_some()
 }
 
+/// Both proofs select one precision per function. In an unambiguous
+/// signature the XMM positions are 0..8 (Microsoft x64 uses 0..4), and
+/// S0 must be the only parameter. A zero mask carries no proof.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ScalarInputs {
+    mask: u8,
+    lane: ScalarLane,
+    finalized: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ScalarLane {
+    #[default]
+    SseSingle,
+    SseDouble,
+    ArmS0,
+}
+
+impl ScalarInputs {
+    /// A standalone reprint knows the body but cannot tell whether it
+    /// belongs to another function's frame. Require a finalized selection
+    /// from the owner and an independent match by the requested printer.
+    fn reprint(
+        self,
+        result: &mut Decompilation,
+        summary: &FunctionSummary,
+        types: Option<&super::library_types::Typing>,
+    ) {
+        if self.mask != 0
+            && let Some(owner) = types.map(|t| t.scalar_inputs)
+            && owner.finalized
+            && owner.mask == self.mask
+            && owner.lane == self.lane
+        {
+            owner.report(result, summary);
+        }
+    }
+
+    pub(super) fn finish(&mut self, result: &mut Decompilation, summary: &FunctionSummary) {
+        if self.mask != 0 && result.status == DecompilationStatus::Complete {
+            self.finalized = true;
+            self.report(result, summary);
+        }
+    }
+
+    fn report(self, result: &mut Decompilation, summary: &FunctionSummary) {
+        use super::library_types::{MAX_REPORTED, TypedName};
+
+        if result.status != DecompilationStatus::Complete || summary.mixed_parameter_classes() {
+            return;
+        }
+        let Some(report) = result.library_types.as_mut() else {
+            return;
+        };
+        if report.variables.len() >= MAX_REPORTED
+            || report.counts.conflicts > report.conflicts.len()
+        {
+            return;
+        }
+        let ty = match self.lane {
+            ScalarLane::SseDouble => "double",
+            ScalarLane::SseSingle | ScalarLane::ArmS0 => "float",
+        };
+        let role = if self.lane == ScalarLane::ArmS0 {
+            "only the low half of D0 is read, as a single-precision S0 operand"
+        } else {
+            "scalar SSE arithmetic reads only the low lane at this precision"
+        };
+        for (index, param) in summary.params.iter().take(u8::BITS as usize).enumerate() {
+            if report.inferred.len() >= MAX_REPORTED {
+                break;
+            }
+            if self.mask & (1 << index) == 0
+                || report.conflicts.iter().any(|row| row.name == param.name)
+                || report
+                    .variables
+                    .iter()
+                    .chain(&report.inferred)
+                    .any(|row| row.name == param.name)
+            {
+                continue;
+            }
+            report.inferred.push(TypedName {
+                name: param.name.clone(),
+                kind: "parameter".to_owned(),
+                ty: ty.to_owned(),
+                c_type: ty.to_owned(),
+                source: "inferred_from_use".to_owned(),
+                via: Vec::new(),
+                role: role.to_owned(),
+            });
+        }
+    }
+}
+
 /// Where a register stands among Go's further integer result registers
 /// (`ssa_build::go_further_result_registers`), on either architecture.
 fn go_result_position(register: &str) -> usize {
@@ -9415,6 +9854,32 @@ pub fn emit_typed(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<Emitted, EmitError> {
+    let (mut emitted, scalar_inputs) = emit_pending(
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+    )?;
+    scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
+    Ok(emitted)
+}
+
+/// The outer pipeline has more evidence to apply before reporting parameters.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_pending(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+) -> Result<(Emitted, ScalarInputs), EmitError> {
     emit_with(
         ir,
         function,
@@ -9426,7 +9891,7 @@ pub fn emit_typed(
         false,
         types,
     )
-    .map(|(emitted, _)| emitted)
+    .map(|(emitted, _, scalar_inputs)| (emitted, scalar_inputs))
 }
 
 /// As `emit`, with what each printed line runs, for the check of the
@@ -9442,7 +9907,7 @@ pub fn emit_recorded(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Recorded), EmitError> {
-    let (emitted, recorded) = emit_with(
+    let (mut emitted, recorded, scalar_inputs) = emit_with(
         ir,
         function,
         calls,
@@ -9453,10 +9918,80 @@ pub fn emit_recorded(
         true,
         types,
     )?;
+    scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
     Ok((
         emitted,
         recorded.ok_or(EmitError::Internal("nothing was recorded"))?,
     ))
+}
+
+/// Whether semantic bit 93 may print a loop counter as `name`. The
+/// counter's tokens keep its variable number, so the annotation layer can
+/// still read it as the `v{number}` it prints as without the bit.
+pub(crate) fn is_loop_counter_name(name: &str) -> bool {
+    LOOP_COUNTER_NAMES.contains(&name)
+}
+
+/// The names semantic bit 93 gives loop counters, in the order they take
+/// them.
+pub(crate) const LOOP_COUNTER_NAMES: [&str; 3] = counters::NAMES;
+
+/// Semantic bit 93: whether the text gives `name` another meaning: the
+/// function's own name or a callee's, a parameter, a stack parameter or
+/// argument slot, a named slot or global, or a constant printed by name.
+#[inline(never)]
+fn counter_name_taken(
+    name: &str,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    rendered: Option<&super::library_types::Rendered<'_>>,
+    decls: &super::inferred_types::Inferred,
+    stack_params: &[super::stack_arguments::IncomingParam],
+) -> bool {
+    super::literals::reserved_word(name)
+        || calls.definition_name.as_deref() == Some(name)
+        || summary.name.as_deref() == Some(name)
+        || calls
+            .calls
+            .iter()
+            .any(|call| call.name.as_deref() == Some(name))
+        || calls.constants.names_identifier(name)
+        || decls.symbols.values().any(|symbol| symbol == name)
+        || decls
+            .named
+            .iter()
+            .any(|named| decls.named_name(named) == name)
+        || decls.argument_slots.iter().any(|slot| slot.name == name)
+        || stack_params.iter().any(|param| param.name == name)
+        || summary.params.iter().any(|param| {
+            param.name == name
+                || matches!(param.place, ParamPlace::Register(var)
+                if rendered.and_then(|types| types.param_name(var)) == Some(name))
+        })
+}
+
+/// The reports' names of the loop counters, as the text prints them.
+fn rename_counters(report: &mut super::library_types::LibraryTypes, names: &[(String, &str)]) {
+    if names.is_empty() {
+        return;
+    }
+    let rename = |name: &mut String| {
+        if let Some(&(_, counter)) = names.iter().find(|(printed, _)| printed == name) {
+            *name = counter.to_owned();
+        }
+    };
+    for typed in report
+        .variables
+        .iter_mut()
+        .chain(report.inferred.iter_mut())
+    {
+        if typed.kind == "local" {
+            rename(&mut typed.name);
+        }
+    }
+    for conflict in &mut report.conflicts {
+        rename(&mut conflict.name);
+    }
 }
 
 /// Only a frame with a named local below the saved RBP needs the symbol
@@ -9494,7 +10029,17 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
-) -> Result<(Emitted, Option<Recorded>), EmitError> {
+) -> Result<(Emitted, Option<Recorded>, ScalarInputs), EmitError> {
+    // A caller can reprint an approved summary with an earlier profile.
+    // Hide the words from both the header and the type report in that
+    // case. Otherwise the old scalar fallback declares them as 64-bit.
+    let stack_words = super::elf_i386_words::inferred(summary);
+    let earlier = (stack_words && !profile.has_elf_i386_stack_words()).then(|| {
+        let mut earlier = Box::new(summary.clone());
+        earlier.params.clear();
+        earlier
+    });
+    let summary = earlier.as_deref().unwrap_or(summary);
     let switches = switch::recover_with(
         function,
         jump_tables,
@@ -9612,9 +10157,13 @@ fn emit_with(
         profile.has_lane_loads(),
     );
     let rendered = types.map(|types| {
-        types.for_tree(function, calls, &tree, &|id: ValueId| {
-            condensed.fold.get(id as usize).copied().unwrap_or(false)
-        })
+        types.for_tree_with_plt(
+            function,
+            calls,
+            &tree,
+            &|id: ValueId| condensed.fold.get(id as usize).copied().unwrap_or(false),
+            super::elf_plt_exports::prints_parameters(profile, ir, summary.convention),
+        )
     });
     let in_buffer = |value| {
         rendered
@@ -9693,25 +10242,32 @@ fn emit_with(
                     && !float_parameter(summary.convention, &param.name)
             })
     };
-    // Semantic bit 124: the width the calls read of an argument register.
+    // Semantic bits 116, 117 and 124: the bits of an argument register, and how
+    // many of them the calls read.
     let call_widths = types
         .filter(|_| profile.has_call_widths())
         .map_or(0, |types| types.call_widths);
+    // Bit 95: the widths every direct caller extends an ARM32 argument from.
+    let caller_widths = types
+        .filter(|_| profile.has_call_widths() && profile.has_arm32_caller_widths())
+        .map_or(0, |types| types.caller_widths);
     let call_width = |register| {
-        let convention @ (crate::ir::CallConvention::SysvAmd64
-        | crate::ir::CallConvention::MicrosoftX64) = summary.convention?
-        else {
-            return None;
-        };
+        let convention = summary.convention?;
+        let bits = super::calls::call_evidence_bits(convention)?;
         let param = summary.params.iter().find(|param| {
-            param.place == ParamPlace::Register(register) && param.confidence != Confidence::Low
+            param.place == ParamPlace::Register(register)
+                && super::calls::call_evidence_types(convention, param.confidence)
         })?;
         let index = super::calls::argument_registers(convention)
             .iter()
             .position(|&name| name == param.name)?;
-        match call_widths >> (2 * index) & 3 {
-            0 => None,
-            level => Some(4 << level),
+        match (
+            call_widths >> (2 * index) & 3,
+            caller_widths >> (2 * index) & 3,
+        ) {
+            (0, 0) => None,
+            (0, level) => Some((bits, 4 << level, true)),
+            (level, _) => Some((bits, 4 << level, false)),
         }
     };
     let library_slot = |offset| {
@@ -9801,7 +10357,7 @@ fn emit_with(
                 && profile.has_exact_casts()
                 && profile.has_use_types()
                 && emit::source_returns::sets_rbp(ir),
-            (call_widths != 0).then_some(&call_width),
+            ((call_widths | caller_widths) != 0).then_some(&call_width),
             profile
                 .has_argument_slots()
                 .then(|| super::inferred_types::ArgumentInputs::of(function, summary))
@@ -9815,15 +10371,16 @@ fn emit_with(
     // pointer here. Match by ABI register, not position in the printed
     // list, which can also contain floating-point and stack parameters.
     let mut call_pointer_names = smallvec::SmallVec::<[&str; 6]>::new();
+    let mut translated_applied = 0u8;
     let mut call_pointers_applied = 0u16;
     if profile.has_call_pointers()
         && profile.has_readable_text()
         && profile.has_inferred_types()
-        && let Some(types) = types.filter(|types| types.call_pointers != 0)
-        && let Some(
-            convention @ (crate::ir::CallConvention::SysvAmd64
-            | crate::ir::CallConvention::MicrosoftX64),
-        ) = summary.convention
+        && let Some(types) = types.filter(|types| {
+            types.call_pointers != 0 || types.string_slots != 0 || types.translated_strings != 0
+        })
+        && let Some(convention) = summary.convention
+        && super::calls::call_evidence_bits(convention).is_some()
     {
         let registers = super::calls::argument_registers(convention);
         for param in &summary.params {
@@ -9833,31 +10390,81 @@ fn emit_with(
             let Some(index) = registers.iter().position(|&name| name == param.name) else {
                 continue;
             };
-            if types.call_pointers & (1 << index) == 0
-                || param.confidence == Confidence::Low
-                || decls.params.contains_key(&register)
+            use super::inferred_types::Decl;
+            // The only local declaration this evidence can refine is the
+            // width of the slot itself. Keep explicit memory casts when
+            // the value read or written is still an integer.
+            let translated = types.translated_strings & (1 << index) != 0
+                && convention == crate::ir::CallConvention::SysvAmd64
+                && profile.has_string_slots()
+                // The translation caveat must fit in the bounded report.
+                && tree.vars.len() + decls.argument_slots.len() + summary.params.len()
+                    <= super::library_types::MAX_REPORTED
+                && types.call_pointers & (0x101 << index) == 0
+                && types.string_slots & (1 << index) == 0
+                && (types.call_widths >> (2 * index)) & 3 == 0
+                && coverage.rendered_opaque == 0;
+            let byte_pointer = translated || types.call_pointers & (1 << (index + 8)) != 0;
+            let slot = convention == crate::ir::CallConvention::SysvAmd64
+                && types.string_slots & (1 << index) != 0
+                && !byte_pointer
+                && (types.call_widths >> (2 * index)) & 3 == 0
+                && matches!(decls.param(register), None | Some(Decl::Pointer(64)))
+                && profile.has_string_slots()
+                && coverage.rendered_opaque == 0;
+            if (!slot
+                && ((!translated && types.call_pointers & (1 << index) == 0)
+                    || decls.params.contains_key(&register)))
+                || !super::calls::call_evidence_types(convention, param.confidence)
                 || !plain_entry(register)
                 || !types.permits_call_pointer(
                     function,
                     &tree,
                     &decls,
                     calls,
-                    register,
-                    types.call_pointers & (1 << (index + 8)) != 0,
+                    (register, convention),
+                    byte_pointer,
                 )
             {
                 continue;
             }
-            let decl = if types.call_pointers & (1 << (index + 8)) != 0 {
-                super::inferred_types::Decl::Pointer(8)
+            let decl = if slot {
+                decls.string_slots = true;
+                Decl::StringSlot
             } else {
-                super::inferred_types::Decl::VoidPointer
+                if translated {
+                    translated_applied |= 1 << index;
+                } else {
+                    call_pointer_names.push(registers[index]);
+                }
+                if byte_pointer {
+                    Decl::Pointer(8)
+                } else {
+                    Decl::VoidPointer
+                }
             };
             decls.params.insert(register, decl);
-            call_pointer_names.push(registers[index]);
             call_pointers_applied |= 1 << index;
         }
     }
+    let arm_output = if calls.arm32_output_layout
+        && super::callees::arm32_output_profile(profile)
+        && profile.has_valid_c()
+        && profile.has_inferred_types()
+        && profile.has_readable_text()
+        && coverage.rendered_partial == 0
+        && coverage.rendered_opaque == 0
+        && tree.vars.len() + decls.argument_slots.len() + summary.params.len()
+            <= super::library_types::MAX_REPORTED
+        && let Some(types) = types
+        && let Some((reg, name, decl)) =
+            arm32_output::output(ir, function, calls, &tree, summary, types, &decls)
+        && plain_entry(reg)
+    {
+        Some((reg, name, decl))
+    } else {
+        None
+    };
     // Semantic bit 125: a stack buffer is a frame local too. It is named
     // as the slots are, and a frame of buffers alone takes the RBP names, as
     // does one of named objects (bit 115).
@@ -9896,10 +10503,55 @@ fn emit_with(
     }
     let objects = objects::named_objects(rendered.as_ref(), rbp_names);
     // The call-boundaries layer: incoming stack parameters read by name.
-    let stack_params = if profile.has_call_boundaries() {
+    let stack_params = if stack_words && profile.has_elf_i386_stack_words() {
+        super::elf_i386_words::incoming(function, summary)
+    } else if profile.has_call_boundaries() {
         super::stack_arguments::incoming_params(function, summary)
     } else {
         (None, Vec::new())
+    };
+    let scalar = if profile.has_scalar_floats()
+        && profile.renders_float_parameters()
+        && profile.has_valid_c()
+        && void_return.is_none()
+        && dropped_return.is_none()
+        && ir.status == crate::analysis::AnalysisStatus::Complete
+        && coverage.rendered_partial == 0
+        && coverage.rendered_opaque == 0
+    {
+        scalar_float::Plan::prove(function, &tree, summary)
+    } else {
+        None
+    };
+    let arm32_s0 = if profile
+        .passes
+        .contains(super::profile::PassSet::ARM32_CALL_ARGUMENTS)
+        && profile.has_valid_c()
+        && calls.definition_name.as_deref() != Some("zw_bits32")
+        && void_return.is_none()
+        && dropped_return.is_none()
+        && coverage.rendered_partial == 0
+        && coverage.rendered_opaque == 0
+    {
+        arm32_s0::input(ir, function, &tree, summary)
+    } else {
+        None
+    };
+    // Semantic bit 93: the counters of counting loops, by the names the
+    // rest of the text leaves free.
+    let counters = if profile.has_loop_counter_names() {
+        counters::counters(function, &tree, |name| {
+            counter_name_taken(
+                name,
+                calls,
+                summary,
+                rendered.as_ref(),
+                &decls,
+                &stack_params.1,
+            )
+        })
+    } else {
+        Vec::new()
     };
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
@@ -9908,6 +10560,9 @@ fn emit_with(
             calls,
             summary,
             tree: &tree,
+            scalar: scalar.as_ref(),
+            arm32_s0,
+            scalar_inputs: ScalarInputs::default(),
             lines: Vec::new(),
             spare_lines: Vec::new(),
             bytes: 0,
@@ -9918,6 +10573,7 @@ fn emit_with(
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
             next_name: 0,
+            counters: &counters,
             declared: vec![false; tree.vars.len()],
             hoisted,
             // Block zero is the function body, which never ends.
@@ -9947,6 +10603,7 @@ fn emit_with(
             inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
             scales_pointer_steps: profile.scales_typed_pointer_steps(),
             decls: &decls,
+            arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
             readable_structure: profile.has_readable_structure(),
             exact_casts: profile.has_readable_text()
                 && profile.has_inferred_types()
@@ -9994,6 +10651,12 @@ fn emit_with(
                 && (calls.aarch64 || (calls.arm32 && profile.has_operand_roles())),
             division_blocks: None,
             float_compare_operands: profile.has_float_compare_operands(),
+            // Bit 117 only on a selected AArch64 graph. The dispatcher
+            // still requests both ARM layers before graph selection.
+            aarch64_conversion_names: calls.aarch64
+                && profile.has_valid_c()
+                && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
+                    == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
             operand_roles: profile.has_operand_roles(),
             explicit_operands: profile.has_explicit_operands(),
             source_expressions: profile.has_source_expressions(),
@@ -10025,7 +10688,10 @@ fn emit_with(
                 printer.plain(0, "}");
             }
         }
-        printer.declarations();
+        printer.declarations(
+            profile.has_individual_frame_declarations()
+                && !printer.calls.compact_frame_declarations,
+        );
         printer
     };
     // A variable is declared where it is first assigned. When a statement
@@ -10063,6 +10729,7 @@ fn emit_with(
     }
     let Printer {
         mut lines,
+        scalar_inputs,
         limited,
         cited,
         stats,
@@ -10090,6 +10757,17 @@ fn emit_with(
     let mut library_types = rendered
         .as_ref()
         .and_then(|rendered| rendered.report(function, summary, &names, &library_slots));
+    // The reports name a loop counter as the text does (bit 93).
+    let counter_names: Vec<(String, &'static str)> = counters
+        .iter()
+        .filter_map(|&(var, name)| {
+            let number = *names.get(var as usize)?;
+            (number != 0).then(|| (format!("v{number}"), name))
+        })
+        .collect();
+    if let Some(report) = library_types.as_mut() {
+        rename_counters(report, &counter_names);
+    }
     // The types the inferred-types layer printed, each labelled inferred.
     let mut inferred = Vec::new();
     for (var, &number) in names.iter().enumerate() {
@@ -10097,7 +10775,11 @@ fn emit_with(
             break;
         }
         if let Some(decl) = decls.var(var as VarIx).filter(|_| number != 0) {
-            inferred.push((format!("v{number}"), "local", decl));
+            let name = counters
+                .iter()
+                .find(|&&(counter, _)| counter == var as VarIx)
+                .map_or_else(|| format!("v{number}"), |&(_, name)| name.to_owned());
+            inferred.push((name, "local", decl));
         }
     }
     for slot in &decls.argument_slots {
@@ -10110,7 +10792,9 @@ fn emit_with(
     }
     for param in &summary.params {
         if let ParamPlace::Register(register) = param.place
-            && let Some(decl) = decls.param(register)
+            && let Some(decl) = decls.param(register).or_else(|| {
+                arm32_output::declaration(arm_output.map(|(var, _, decl)| (var, decl)), register)
+            })
         {
             // The named-types layer's spelling of a narrow parameter, with
             // the evidence of its library type.
@@ -10200,6 +10884,14 @@ fn emit_with(
                             if decls.call_widths.contains(&register))
                 })
         };
+        let extended = |name: &str| {
+            !decls.caller_widths.is_empty()
+                && summary.params.iter().any(|param| {
+                    param.name == name
+                        && matches!(param.place, ParamPlace::Register(register)
+                            if decls.caller_widths.contains(&register))
+                })
+        };
         let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
             basis: "inferred".to_owned(),
             ..super::library_types::LibraryTypes::default()
@@ -10209,10 +10901,24 @@ fn emit_with(
             .take(super::library_types::MAX_REPORTED)
         {
             let ty = decls.spelling(decl);
-            let role = if kind == "parameter" && call_pointer_names.contains(&name.as_str()) {
+            let role = if translated_applied != 0
+                && kind == "parameter"
+                && super::calls::argument_registers(crate::ir::CallConvention::SysvAmd64)
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &reg)| translated_applied & (1 << i) != 0 && reg == name)
+            {
+                "the source message uses %s at this position. The runtime translation may differ"
+            } else if kind == "parameter"
+                && arm_output.is_some_and(|(_, register, _)| register == name)
+            {
+                arm32_output::ROLE
+            } else if kind == "parameter" && call_pointer_names.contains(&name.as_str()) {
                 "pointer evidence from argument flow across calls"
             } else if kind == "parameter" && forwarded(&name) {
                 "every read here and in the functions it is passed to takes only these low bits"
+            } else if kind == "parameter" && extended(&name) {
+                "every direct caller extends this argument from these low bits, and no other caller is known"
             } else {
                 decl.evidence()
             };
@@ -10495,8 +11201,17 @@ fn emit_with(
             call_pointers: call_pointers_applied,
         },
         recorded,
+        if profile.has_library_types() && profile.has_inferred_types() {
+            scalar_inputs
+        } else {
+            ScalarInputs::default()
+        },
     ))
 }
+
+#[cfg(test)]
+#[path = "aarch64_conversion_names_tests.rs"]
+mod aarch64_conversion_names_tests;
 
 #[cfg(test)]
 mod tests {
@@ -10526,6 +11241,150 @@ mod tests {
             stack_accesses: Vec::new(),
             tokens: Vec::new(),
         }
+    }
+
+    #[test]
+    fn individual_frame_declarations_preserve_body_tokens_and_recorded_runs() {
+        use crate::decompile::frame_stack_tests::{Named, block, run_with};
+
+        let graph = block(
+            "elf",
+            &[
+                &[0x55],                         // push rbp
+                &[0x48, 0x89, 0xe5],             // mov rbp, rsp
+                &[0xc7, 0x45, 0xfc, 3, 0, 0, 0], // mov dword [rbp-4], 3
+                &[0xc7, 0x45, 0xf8, 5, 0, 0, 0], // mov dword [rbp-8], 5
+                &[0xc6, 0x45, 0xf7, 7],          // mov byte [rbp-9], 7
+                &[0x0f, 0xb6, 0x45, 0xf7],       // movzx eax, byte [rbp-9]
+                &[0x03, 0x45, 0xfc],             // add eax, [rbp-4]
+                &[0x03, 0x45, 0xf8],             // add eax, [rbp-8]
+                &[0x5d],                         // pop rbp
+                &[0xc3],                         // ret
+            ],
+        );
+        let source = Named {
+            format: "elf",
+            names: &[],
+        };
+        let old = run_with(
+            &graph,
+            profile::before_individual_frame_declarations(),
+            &source,
+        );
+        let new = run_with(&graph, profile::current(), &source);
+        assert!(!old.profile.has_individual_frame_declarations());
+        assert!(new.profile.has_individual_frame_declarations());
+        assert_eq!(old.decompilation.status, new.decompilation.status);
+        let compact = "    uint32_t var_4, var_8;";
+        let expanded = "    uint32_t var_4;\n    uint32_t var_8;";
+        let prior = text(&old);
+        assert!(prior.contains(compact), "{prior}");
+        assert!(prior.contains("    uint8_t var_9;"), "{prior}");
+        assert_eq!(text(&new), prior.replace(compact, expanded));
+
+        // Reprint both profiles from the same retained analysis.
+        let info = new.emitted.as_ref().unwrap();
+        let reprint = |profile: &SemanticProfile, calls: &CallTable| {
+            emit_recorded(
+                &new.ir,
+                new.ssa.hir().unwrap(),
+                calls,
+                &info.summary,
+                profile,
+                &[],
+                Budget::new(1 << 40),
+                info.types.as_ref(),
+            )
+            .unwrap()
+        };
+        let (before, previous) = reprint(old.profile, &info.calls);
+        let (after, recorded) = reprint(new.profile, &info.calls);
+        assert_eq!(before.decompilation.text(), prior);
+        assert_eq!(after.decompilation.text(), text(&new));
+        assert_eq!(after.stats.tokens, before.stats.tokens + 2);
+        assert_eq!(recorded.lines.len(), recorded.runs.len());
+        let at = previous
+            .lines
+            .iter()
+            .position(|line| line.text == compact)
+            .unwrap();
+        assert_eq!(previous.lines[at].tokens.len(), 2);
+        for (index, name) in ["var_4", "var_8"].iter().enumerate() {
+            let line = &recorded.lines[at + index];
+            assert!(recorded.runs[at + index].is_empty());
+            assert!(
+                line.source.is_none()
+                    && line.stack_accesses.is_empty()
+                    && line.call_sites.is_empty()
+            );
+            let [ty, local] = line.tokens.as_slice() else {
+                panic!("{line:?}")
+            };
+            assert_eq!((ty.kind, ty.start, ty.len), (TokenKind::Type, 4, 8));
+            assert_eq!(
+                (ty.basis, ty.origin, ty.entity),
+                (Basis::Assumed, EMPTY_ORIGIN, None)
+            );
+            let mut expected = previous.lines[at].tokens[index].clone();
+            expected.start = 13;
+            assert_eq!(local.kind, TokenKind::Local);
+            assert_eq!(local, &expected);
+            assert_eq!(&line.text[13..18], *name);
+        }
+        assert_eq!(recorded.runs[..at], previous.runs[..at]);
+        assert_eq!(recorded.runs[at + 2..], previous.runs[at + 1..]);
+        assert_eq!(
+            serde_json::to_value(&recorded.lines[..at]).unwrap(),
+            serde_json::to_value(&previous.lines[..at]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&recorded.lines[at + 2..]).unwrap(),
+            serde_json::to_value(&previous.lines[at + 1..]).unwrap()
+        );
+
+        // Use a synthetic long definition name to leave exactly enough
+        // room for the compact form. Try the new profile first this time.
+        let used: usize = previous
+            .lines
+            .iter()
+            .map(|line| line.text.len() + 1 + 16 * line.tokens.len())
+            .sum();
+        let mut calls = info.calls.clone();
+        assert!(calls.definition_name.is_none());
+        calls.definition_name = Some("x".repeat("sub_1000".len() + MAX_TEXT_BYTES - 64 - used));
+        let (at_limit, fallback) = reprint(new.profile, &calls);
+        let (baseline, reference) = reprint(old.profile, &calls);
+        assert!(!baseline.decompilation.coverage.output_limited);
+        assert!(!at_limit.decompilation.coverage.output_limited);
+        assert_eq!(reference.lines[at].text, compact);
+        assert_eq!(at_limit.stats, baseline.stats);
+        assert_eq!(fallback.runs, reference.runs);
+        assert_eq!(fallback.lines.len(), reference.lines.len());
+        for (a, b) in fallback.lines.iter().zip(&reference.lines) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.tokens, b.tokens);
+        }
+    }
+
+    #[test]
+    fn individual_frame_declarations_respect_both_output_limits() {
+        let bytes = MAX_TEXT_BYTES - 64;
+        // Two four-space indented declarations with a type and a local
+        // token each. The newline and every token count against the limit.
+        let cost = 2 * ("    uint32_t var_4;\n".len() + 2 * 16);
+        assert!(frame_declarations_fit(MAX_LINES - 3, bytes - cost, 2, cost));
+        assert!(!frame_declarations_fit(
+            MAX_LINES - 2,
+            bytes - cost,
+            2,
+            cost
+        ));
+        assert!(!frame_declarations_fit(
+            MAX_LINES - 3,
+            bytes - cost + 1,
+            2,
+            cost
+        ));
     }
 
     /// Each continuation joined to the line before with one space.

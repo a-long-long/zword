@@ -268,21 +268,139 @@ impl Pass<'_> {
         (spilled && stale != 0 && passed == stale && widest < 64).then_some(widest)
     }
 
-    /// Bit 124. Whether the text stays right with the entry value of an
-    /// argument register declared at its low `width` bits. The walk of the
-    /// code (`call_pointers::widths`) has shown that this function, and
-    /// every one it hands the register to, reads no more of it. So a copy
-    /// of the whole value, an argument or a join, may hold zeros above.
-    /// Arithmetic may then be computed in fewer bits, and counts only where
-    /// each of its reads is a cut to bits that do not depend on that.
+    /// Bits 116, 117 and 124. Whether the text stays right with the entry value
+    /// of an argument register declared at its low `width` bits. The walk of
+    /// the code (`call_pointers::widths`) has shown that this function, and
+    /// every one it hands the register to, reads no more of it. So a copy of
+    /// the whole value, an argument or a join, may hold zeros above. Arithmetic
+    /// may then be computed in fewer bits, and counts only where each of its
+    /// reads is a cut to bits that do not depend on that.
     pub(super) fn forwarded_width(&self, values: &[ValueId], width: u16) -> bool {
         let &[entry] = values else {
             return false;
         };
-        self.low_reads(entry, width, true, &mut { MAX_LOW_READS })
+        let bits = self.function.value(entry).bits;
+        self.low_reads(entry, (width, bits), true, &mut { MAX_LOW_READS })
     }
 
-    fn low_reads(&self, id: ValueId, width: u16, entry: bool, budget: &mut usize) -> bool {
+    /// Bit 95. Whether the text stays right with the entry value of an
+    /// ARM32 argument register declared at its low `width` bits, where every
+    /// direct caller extended it from them (`arm32_caller_widths`): the
+    /// register holds zeros above. C reads such a parameter as a
+    /// non-negative `int` below 2^16. Each reader takes that `int` as the
+    /// word it was, unless the text makes a negative or wrapped `int` of it
+    /// (a difference, a complement) and then reads its sign (an ordering, a
+    /// division or right shift, an extension), or the `int` overflows. A
+    /// whole store of the word, or a use of it as an address, is the callee
+    /// keeping a word, which no claim of the callers overrides.
+    pub(super) fn extended_width(&self, values: &[ValueId], width: u16) -> bool {
+        let &[entry] = values else {
+            return false;
+        };
+        self.function.value(entry).bits == 32
+            && matches!(width, 8 | 16)
+            && self.extended_reads(entry, width, false, &mut { MAX_LOW_READS })
+    }
+
+    /// Every printed reader of `id`, an `int` of at most `width` bits that
+    /// may be negative where `signed`, reads it as the word it stands for.
+    fn extended_reads(&self, id: ValueId, width: u16, signed: bool, budget: &mut usize) -> bool {
+        let users = self.printed.of(id);
+        !users.is_empty()
+            && users.iter().all(|&user| {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let reader = match user {
+                    // An argument converts to the parameter's type, and a
+                    // result, a switch or a branch reads the same bits.
+                    User::Argument | User::Whole(_) => return true,
+                    User::Value(reader) => reader,
+                };
+                let value = self.function.value(reader);
+                let small = |other: ValueId, below: u64| match self.function.value(other).op {
+                    Op::Const(c) => u64::try_from(c.get()).is_ok_and(|c| c < below),
+                    _ => false,
+                };
+                let other = |a: ValueId, b: ValueId| if a == id { b } else { a };
+                // An expression the text names is assigned to a word.
+                let named = self.tree.var(reader).is_some();
+                // A word stored whole is the callee keeping a word, also
+                // when the text names it first.
+                let stored = |value: ValueId| {
+                    self.printed.of(value).iter().any(|&user| {
+                        matches!(user, User::Value(store)
+                            if matches!(self.function.value(store).op, Op::Store { v, .. } if v == value))
+                    })
+                };
+                let follow = |signed: bool, budget: &mut usize| {
+                    if named {
+                        !stored(reader)
+                    } else {
+                        self.extended_reads(reader, width, signed, budget)
+                    }
+                };
+                let room = 1u64 << (31 - u32::from(width));
+                match &value.op {
+                    Op::Extract { .. } | Op::Intrinsic { .. } => true,
+                    Op::Phi { .. } => !stored(reader),
+                    Op::Call(site) => {
+                        !matches!(site.target, Target::Indirect { value } if value == id)
+                    }
+                    Op::Ext { .. } => !signed,
+                    Op::Cmp { pred, a, b } => {
+                        matches!(pred, Pred::Eq | Pred::Ne)
+                            || (!signed && small(other(*a, *b), u64::MAX))
+                    }
+                    Op::Flags { a, b, .. } => !signed && small(other(*a, *b), u64::MAX),
+                    Op::Not(_) | Op::Neg(_) => follow(true, budget),
+                    Op::Select { c, t, f } if *c != id => {
+                        follow(signed || !small(other(*t, *f), 1 << 31), budget)
+                    }
+                    Op::Bin(op, a, b) if value.bits == 32 => {
+                        let operand = other(*a, *b);
+                        match op {
+                            // The count of a shift leaves its type alone.
+                            BinaryOp::ShiftLeft
+                            | BinaryOp::ShiftRight
+                            | BinaryOp::ShiftArithmeticRight
+                                if *b == id && *a != id =>
+                            {
+                                true
+                            }
+                            BinaryOp::And => follow(signed, budget),
+                            BinaryOp::Add | BinaryOp::Or | BinaryOp::Xor => {
+                                follow(signed || !small(operand, (1 << 31) - (1 << 16)), budget)
+                            }
+                            BinaryOp::Subtract => follow(true, budget),
+                            BinaryOp::Multiply | BinaryOp::ShiftLeft => {
+                                let bound = if *op == BinaryOp::Multiply {
+                                    room
+                                } else {
+                                    u64::from(31 - width)
+                                };
+                                !signed && small(operand, bound) && follow(false, budget)
+                            }
+                            BinaryOp::ShiftRight | BinaryOp::ShiftArithmeticRight => {
+                                !signed && follow(false, budget)
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// `width` of the `bits` of the argument register are known to matter.
+    fn low_reads(
+        &self,
+        id: ValueId,
+        (width, bits): (u16, u16),
+        entry: bool,
+        budget: &mut usize,
+    ) -> bool {
         let users = self.printed.of(id);
         !users.is_empty()
             && users.iter().all(|&user| {
@@ -313,9 +431,9 @@ impl Pass<'_> {
                     )
                     | Op::Not(_)
                     | Op::Neg(_) => {
-                        value.bits == 64
+                        value.bits == bits
                             && self.tree.var(reader).is_none()
-                            && self.low_reads(reader, width, false, budget)
+                            && self.low_reads(reader, (width, bits), false, budget)
                     }
                     _ => false,
                 }
@@ -493,7 +611,7 @@ impl Pass<'_> {
             if found {
                 match &block.term {
                     Terminator::Return { values, .. }
-                        if emit::returned(function, values) == Some(member) => {}
+                        if emit::declared_returned(function, values) == Some(member) => {}
                     _ => return false,
                 }
                 whole = true;

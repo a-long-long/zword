@@ -182,6 +182,12 @@ pub async fn serve(
                     .ok();
                 // On acceptance the parent closes stdin; the reader exits.
             }
+            ToWorker::Status => {
+                let quiescent = in_flight.load(Ordering::SeqCst) == 0 && quiescent();
+                output
+                    .send(Output::Message(FromWorker::Status { quiescent }))
+                    .ok();
+            }
             ToWorker::Start { .. } => {
                 eprintln!("worker: a second start message");
                 std::process::exit(4);

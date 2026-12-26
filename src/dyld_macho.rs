@@ -229,6 +229,16 @@ pub fn parse_at(
     if is_64 {
         files.read_vm(address, &mut header)?;
     }
+    if files.architecture == crate::dyld_cache::ARM64E_X1 {
+        ensure!(
+            is_64
+                && crate::dyld_cache::x1_cpu(
+                    le_u32(&header, 4).unwrap_or(0),
+                    le_u32(&header, 8).unwrap_or(0)
+                ),
+            "image {index} Mach-O architecture disagrees with the arm64e.x1 cache"
+        );
+    }
     let command_count = le_u32(&header, 16).unwrap_or(0) as usize;
     let command_bytes = le_u32(&header, 20).unwrap_or(0) as usize;
     ensure!(

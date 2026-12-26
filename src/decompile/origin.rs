@@ -12,7 +12,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, InputMap};
 
 /// Index into `hir::Function::insns`.
 pub type InsnIx = u32;
@@ -40,9 +40,9 @@ struct OriginSet {
 pub struct OriginTable {
     sets: Vec<OriginSet>,
     pool: Vec<InsnIx>,
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
+    // Pairs the input chooses: a randomly seeded keyed hasher (`id_hash`).
     #[serde(skip)]
-    memo: HashMap<(OriginId, OriginId), OriginId>,
+    memo: InputMap<(OriginId, OriginId), OriginId>,
     #[serde(skip)]
     singles: IdMap<InsnIx, OriginId>,
     /// The interned sets of several instructions, by a hash of their
@@ -97,7 +97,7 @@ impl OriginTable {
                 truncated: false,
             }],
             pool: Vec::new(),
-            memo: HashMap::new(),
+            memo: InputMap::default(),
             singles: IdMap::default(),
             interned: HashMap::default(),
             collided: Vec::new(),
@@ -165,7 +165,7 @@ impl OriginTable {
         let key = (a.min(b), a.max(b));
         // One lookup finds the union or the place to remember it. The memo
         // is set aside while the union is made: interning does not read it.
-        let aside = HashMap::with_hasher(self.memo.hasher().clone());
+        let aside = InputMap::with_hasher(self.memo.hasher().clone());
         let mut memo = std::mem::replace(&mut self.memo, aside);
         let id = match memo.entry(key) {
             Entry::Occupied(known) => *known.get(),
@@ -361,10 +361,10 @@ impl Basis {
 }
 
 /// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
+/// by them keeps a randomly seeded keyed hasher (`id_hash`).
 #[cfg(test)]
 #[test]
-fn union_memo_keeps_the_default_hasher() {
+fn union_memo_keeps_a_randomly_seeded_hasher() {
     fn check(table: &OriginTable) {
         super::id_hash::randomly_keyed_map(&table.memo);
     }

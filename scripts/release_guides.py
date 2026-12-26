@@ -34,7 +34,13 @@ GUIDES = (
     "docs/quickstart.md",
     "docs/release-0.2.2.md",
     "docs/release-0.2.3.md",
+    "docs/release-0.2.4.md",
     "examples/mcp/README.md",
+    "skills/zword/SKILL.md",
+    "skills/zword/references/cli.md",
+    "skills/zword/references/containers.md",
+    "skills/zword/references/results.md",
+    "skills/zword/references/tools.md",
 )
 GUIDE_SUPPORT_FILES = (
     "scripts/verify-arm64e-call-coverage.py",

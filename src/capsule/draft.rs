@@ -349,7 +349,10 @@ pub(crate) fn pack_deflate_level(path: &Path, normal: u32) -> Option<u32> {
     Some(normal)
 }
 
-/// Result batches always retain their existing deflate representation.
+/// Choose the deflate level of a deflated JSON result batch: a draft's
+/// fast level, else `normal`. Result batches never opt out of deflate as
+/// raw pack segments may. Compact result batches do not ask: they are
+/// always written as stored (level 0) deflate blocks.
 pub(crate) fn deflate_level(path: &Path, normal: u32) -> u32 {
     pack_deflate_level(path, normal).unwrap_or(normal)
 }

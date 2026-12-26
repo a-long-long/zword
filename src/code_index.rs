@@ -747,7 +747,7 @@ impl Walk<'_> {
         }
 
         let decoded = InstructionDecoder::new(self.isa, bytes, address)
-            .with_arm64e_x1(self.image.is_arm64e_x1())
+            .with_arm64e_x1(self.image.uses_arm64e_x1_decoder())
             .decode();
         let Some(flow) = decoded.flow().filter(|_| decoded.len() == size) else {
             self.coverage.unreadable_instructions += 1;
@@ -977,6 +977,11 @@ pub fn build_or_open_with_source(
         return Ok(index);
     }
     let image = resolve_image()?.open()?;
+    // The same parent and ordinal can name two decoder policies. Bind
+    // the opened member to its descriptor before indexing any code.
+    if image.is_fileset_view() {
+        image.verify_fileset_view(binary_id)?;
+    }
     let index = build(root, &directory, binary_id, &image)?;
     // A pointer that names a missing or damaged index is replaced.
     let pointer = pointer_path(&directory);
@@ -1707,4 +1712,71 @@ pub fn functions(
         next_offset: (end < total).then_some(end),
         functions,
     })
+}
+
+#[test]
+fn mixed_fileset_code_index_redecodes_and_reopens_under_its_own_id() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("mixed-code-index");
+    let root = &scratch.0;
+    let (mut bytes, entry) = crate::image::fileset_starts::tests::cssc_kernel(0xc000_000c);
+    // UMAX W9, W9, W10 followed by CBGT X3, X2 back to the function
+    // start. Discovery and the reference walk must agree on both words.
+    bytes[0x4004..0x4008].copy_from_slice(&0xf402_3fe3_u32.to_le_bytes());
+    let parent = crate::native_view::publish(root, &bytes)?;
+    let v1 = [
+        b"ZWFSV001".as_slice(),
+        parent.binary_id.as_bytes(),
+        &0_u64.to_le_bytes(),
+    ]
+    .concat();
+    let original = crate::native_view::publish(root, &v1)?;
+    let (mixed, _) = crate::fileset_view::select(root, &parent.path, &parent.binary_id, 0)?;
+    let ordinary_source = ImageSource::Fileset {
+        parent: parent.path.clone(),
+        ordinal: 0,
+    };
+    let mixed_source = ImageSource::FilesetX1 {
+        parent: parent.path.clone(),
+        ordinal: 0,
+    };
+    for (binary_id, wrong_source) in [
+        (&mixed.binary_id, ordinary_source),
+        (&original.binary_id, mixed_source),
+    ] {
+        let error = build_or_open_with_source(root, binary_id, || Ok(wrong_source))
+            .expect_err("mismatched fileset decoder");
+        assert_eq!(
+            error.to_string(),
+            "resolved fileset does not match its binary ID"
+        );
+    }
+    // Neither rejected build may have left an index for a later reader.
+    let old = build_or_open(root, &original.binary_id)?;
+    let new = build_or_open(root, &mixed.binary_id)?;
+    assert!(old.built && new.built);
+    assert_ne!(old.index_id, new.index_id);
+    assert_eq!(old.metadata.coverage.jump_references, 0);
+    assert_eq!(new.metadata.coverage.unreadable_instructions, 0);
+    assert_eq!(new.metadata.coverage.jump_references, 1);
+    for index in [&old, &new] {
+        let binary_id = &index.metadata.binary_id;
+        let reopened = build_or_open(root, binary_id)?;
+        assert!(!reopened.built);
+        assert_eq!(reopened.index_id, index.index_id);
+        assert_eq!(reopened.metadata, index.metadata);
+    }
+    let kind = CodeReferenceKind::ConditionalBranch;
+    let page = references_to(
+        root,
+        &mixed.binary_id,
+        &new.index_id,
+        entry,
+        Some(&[kind]),
+        0,
+        1,
+    )?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.references[0].source, entry + 4);
+    assert_eq!(page.references[0].target, entry);
+    Ok(())
 }

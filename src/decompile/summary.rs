@@ -2,8 +2,9 @@
 //! interface, with no knowledge of its callers or callees.
 //!
 //! A parameter is an argument location of the image's convention whose
-//! entry value the function really uses. The return value is what reaches
-//! the convention's return register at each return. A register is
+//! entry value the function really uses. Without a convention,
+//! `elf_i386_words` can list inferred incoming words alone. The return
+//! value is what reaches the return register at each return. A register is
 //! preserved when the value at every return is the entry value itself;
 //! only registers the body mentions are listed.
 //! All of it is inference from one body: a parameter the function never
@@ -41,8 +42,8 @@ pub struct Param {
     pub place: ParamPlace,
     /// The register's name, or `stack_<offset>`.
     pub name: String,
-    /// `Medium` for a location the body uses; `Low` for one listed only
-    /// because a later location is used.
+    /// `Medium` for a known argument location the body uses. `Low` for
+    /// gaps and for incoming stack words with no established convention.
     pub confidence: Confidence,
 }
 

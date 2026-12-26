@@ -146,6 +146,9 @@ fn shown_comment(text: &str) -> (String, bool) {
 struct Summary {
     /// The page's function has no variable names (set when known).
     no_variables: bool,
+    /// The loop-counter names the set gives another meaning in the page's
+    /// function (see [`claimed_counter_names`]).
+    claimed: BTreeSet<String>,
     substitutions: Vec<Value>,
     seen: BTreeSet<(String, String)>,
     substitution_count: usize,
@@ -717,11 +720,41 @@ fn rewrite_decompilation(
     }
     // No variable of this function is named: local tokens need no lookup.
     summary.no_variables = !variables;
+    summary.claimed = claimed_counter_names(set, entry, &artifact);
     let offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let returned = answer["lines_returned"].as_u64().unwrap_or(0) as usize;
     if returned == 0 {
         return Ok(());
     }
+    let pinned = if typed {
+        match crate::types::present::PinnedTypes::stored(root, binary_id, set, entry, &artifact) {
+            Ok(view) => Some(view),
+            Err(reason) => {
+                // A session may still have this page while its manifest is
+                // unavailable. MCP checks unchecked_index after both passes
+                // and reply clipping. As with an unavailable index backing,
+                // this answer must be checked again on the next call.
+                if let Some(flag) = session.and_then(|session| session.unchecked_index) {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                summary.types = Some(json!({
+                    "status": "unavailable",
+                    "applied": false,
+                    "partial": true,
+                    "retryable": true,
+                    "signature": { "header_rewritten": false, "withheld": reason },
+                    "substitution_count": 0,
+                    "substitutions": [],
+                }));
+                if !(names || variables || comments) {
+                    return Ok(());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     let lines =
         onecall::answer_lines(root, binary_id, session, entry, &artifact, offset, returned)?;
     ensure!(lines.len() == returned, "the stored pseudocode ended early");
@@ -732,7 +765,7 @@ fn rewrite_decompilation(
     // The struct-types layer's definitions stand before the function: a
     // page that starts after them reads them for the widths of their
     // fields.
-    let definitions = if typed && offset > 0 {
+    let definitions = if pinned.is_some() && offset > 0 {
         let leading = onecall::answer_lines(
             root,
             binary_id,
@@ -758,11 +791,9 @@ fn rewrite_decompilation(
     // One answer on this interface holds at most this many bytes: the
     // pseudocode budget and, when the caller gave one, the reply budget.
     let answer_bytes = answer_bytes(session, max_bytes);
-    let mut applied = if typed {
-        crate::types::present::apply(set, binary_id, entry, &artifact, lines, &definitions, whole)
-    } else {
-        None
-    };
+    let mut applied = pinned
+        .as_ref()
+        .and_then(|view| view.apply(lines, &definitions, whole));
     let mut commented = BTreeSet::new();
     // A declaration is rewritten only when every use of it is shown in the
     // same answer. If names the annotation layer adds push the page over
@@ -787,19 +818,9 @@ fn rewrite_decompilation(
     if semantic && would_cut(&rewritten, answer_bytes) {
         *summary = snapshot.expect("a semantic rewrite has a snapshot");
         commented = commented_before.expect("a semantic rewrite has a snapshot");
-        applied = if typed {
-            crate::types::present::apply(
-                set,
-                binary_id,
-                entry,
-                &artifact,
-                lines,
-                &definitions,
-                false,
-            )
-        } else {
-            None
-        };
+        applied = pinned
+            .as_ref()
+            .and_then(|view| view.apply(lines, &definitions, false));
         declaration_dropped = true;
         rewritten = weave(
             set,
@@ -822,7 +843,9 @@ fn rewrite_decompilation(
         );
     }
     if evidence {
-        summary.types = applied.map(|applied| applied.summary);
+        if let Some(applied) = applied {
+            summary.types = Some(applied.summary);
+        }
         let rows = answer["lines"].as_array_mut().expect("checked above");
         ensure!(
             rows.len() == lines.len(),
@@ -866,21 +889,23 @@ fn rewrite_decompilation(
         .zip(lines)
         .all(|(text, line)| *text == line.text)
     {
-        summary.types = applied.map(|applied| applied.summary);
+        if let Some(applied) = applied {
+            summary.types = Some(applied.summary);
+        }
         return Ok(());
     }
     let (cut, kept) =
         replace_pseudocode_page(answer, &rewritten, offset, max_bytes, answer_bytes, types);
     summary.cut_lines = cut;
-    summary.types = applied.map(|applied| {
-        if cut {
+    if let Some(applied) = applied {
+        summary.types = Some(if cut {
             // The reply's substitutions must be the ones it shows: a
             // substitution on a line the budget cut is not listed.
             crate::types::present::summary_kept(&applied, kept)
         } else {
             applied.summary
-        }
-    });
+        });
+    }
     Ok(())
 }
 
@@ -1071,15 +1096,28 @@ fn rewrite_line(
             (TokenKind::Global, None) => placeholder_address(original)
                 .and_then(|address| set.global_name(address))
                 .map(|name| (name, GLOBAL_NAME)),
-            (TokenKind::Local | TokenKind::Param, _) if !summary.no_variables => set
-                .get(VARIABLE_NAME, &variable_key(entry, original))
-                .filter(|annotation| {
-                    annotation.value["pin"]
-                        .as_str()
-                        .is_none_or(|pin| pin == artifact)
-                })
-                .and_then(|annotation| annotation.value["name"].as_str())
-                .map(|name| (name, VARIABLE_NAME)),
+            (TokenKind::Local | TokenKind::Param, entity)
+                if !(summary.no_variables && summary.claimed.is_empty()) =>
+            {
+                let generated = (token.kind == TokenKind::Local)
+                    .then(|| counter_generated_name(original, entity))
+                    .flatten();
+                let named =
+                    variable_annotation(set, entry, artifact, original, generated.as_deref());
+                // A counter whose name the set gives something else, and
+                // that is not named itself, prints as its generated name.
+                if named.is_none()
+                    && let Some(generated) = generated
+                    && summary.claimed.contains(original)
+                {
+                    out.push_str(&line.text[last..start]);
+                    out.push_str(&generated);
+                    last = end;
+                    summary.substitute(&generated, original, GENERATED_NAME);
+                    continue;
+                }
+                named.map(|name| (name, VARIABLE_NAME))
+            }
             _ => None,
         };
         if let Some((name, kind)) = replacement
@@ -1118,6 +1156,74 @@ fn rewrite_line(
         summary.comments_shown += 1;
     }
     out
+}
+
+/// The `kind` of a substitution that prints a loop counter as its
+/// generated `v{number}` because the set gives its name another meaning.
+const GENERATED_NAME: &str = "generated_name";
+
+/// Semantic bit 93 prints the counter of a counting loop as `i`, `j` or
+/// `k`, and its tokens keep the variable's number: the `v{number}` the
+/// text printed it as before, and prints it as without the bit.
+pub(crate) fn counter_generated_name(text: &str, entity: Option<EntityRef>) -> Option<String> {
+    match entity {
+        Some(EntityRef::Variable { id })
+            if id != 0 && crate::decompile::emit_text::is_loop_counter_name(text) =>
+        {
+            Some(format!("v{id}"))
+        }
+        _ => None,
+    }
+}
+
+/// The name a [`VARIABLE_NAME`] annotation gives the local of function
+/// `entry` printed as `original`: the one keyed by that text, else, for a
+/// loop counter, the one keyed by its `generated` name (saved before the
+/// counter was named).
+pub(crate) fn variable_annotation<'s>(
+    set: &'s AnnotationSet,
+    entry: u64,
+    artifact: &str,
+    original: &str,
+    generated: Option<&str>,
+) -> Option<&'s str> {
+    let named = |identifier: &str| {
+        set.get(VARIABLE_NAME, &variable_key(entry, identifier))
+            .filter(|annotation| {
+                annotation.value["pin"]
+                    .as_str()
+                    .is_none_or(|pin| pin == artifact)
+            })
+            .and_then(|annotation| annotation.value["name"].as_str())
+    };
+    named(original).or_else(|| named(generated?))
+}
+
+/// The loop-counter names (`i`, `j`, `k`) the set gives another meaning
+/// in function `entry`: a name of one of its variables, or of a function
+/// or global. A counter printed as one of them that is not annotated
+/// itself prints as its generated name, so two things never read alike.
+pub(crate) fn claimed_counter_names(
+    set: &AnnotationSet,
+    entry: u64,
+    artifact: &str,
+) -> BTreeSet<String> {
+    let prefix = format!("0x{entry:x}/");
+    set.prefixed(VARIABLE_NAME, &prefix)
+        .filter(|(_, annotation)| {
+            annotation.value["pin"]
+                .as_str()
+                .is_none_or(|pin| pin == artifact)
+        })
+        .filter_map(|(_, annotation)| annotation.value["name"].as_str())
+        .filter(|name| crate::decompile::emit_text::is_loop_counter_name(name))
+        .chain(
+            crate::decompile::emit_text::LOOP_COUNTER_NAMES
+                .into_iter()
+                .filter(|name| set.named(name).is_some()),
+        )
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Run a subject tool; when a name matches nothing in the image's tables
@@ -1612,6 +1718,137 @@ mod tests {
             &mut other,
         );
         assert!(out.starts_with("v1 = do_work(v2, g_table"), "{out}");
+    }
+
+    /// One line of locals: `(text, variable number)` tokens joined by
+    /// ` = ` and `, ` as `a = b, c;`.
+    fn locals_line(locals: &[(&str, u32)]) -> SourceLine {
+        let mut text = String::new();
+        let mut tokens = Vec::new();
+        for (index, &(name, id)) in locals.iter().enumerate() {
+            text.push_str(match index {
+                0 => "",
+                1 => " = ",
+                _ => ", ",
+            });
+            tokens.push(token(
+                text.len() as u32,
+                name.len() as u16,
+                TokenKind::Local,
+                Some(EntityRef::Variable { id }),
+            ));
+            text.push_str(name);
+        }
+        text.push(';');
+        SourceLine {
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens,
+            text,
+        }
+    }
+
+    fn rewrite_locals(set: &AnnotationSet, locals: &[(&str, u32)]) -> (String, Summary) {
+        let artifact = "a".repeat(64);
+        let mut summary = Summary {
+            claimed: claimed_counter_names(set, 0x1000, &artifact),
+            ..Summary::default()
+        };
+        let out = rewrite_line(
+            set,
+            None,
+            0x1000,
+            &artifact,
+            &locals_line(locals),
+            &[],
+            &mut BTreeSet::new(),
+            &mut summary,
+        );
+        (out, summary)
+    }
+
+    /// Semantic bit 93 prints a counter that printed as `v3` as `i`: a
+    /// name saved on `v3` before still names it, pinned or not.
+    #[test]
+    fn a_name_saved_on_a_counters_generated_name_still_names_it() {
+        let mut set = set();
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v3"),
+            entry(json!({"name": "row"})),
+        );
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v4"),
+            entry(json!({"name": "column", "pin": "a".repeat(64)})),
+        );
+        // Pinned to another artifact: stale, so not applied.
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v6"),
+            entry(json!({"name": "depth", "pin": "c".repeat(64)})),
+        );
+        let (out, summary) = rewrite_locals(&set, &[("i", 3), ("j", 4), ("k", 6), ("v1", 1)]);
+        assert_eq!(out, "row = column, k, count;");
+        assert_eq!(summary.substitution_count, 3);
+        // A name keyed by the printed text wins over the generated one.
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "i"),
+            entry(json!({"name": "line"})),
+        );
+        let (out, _) = rewrite_locals(&set, &[("i", 3)]);
+        assert_eq!(out, "line;");
+        // Only a counter's name falls back: `n` is no generated name's
+        // stand-in, and a `v3` token is matched by its own text only.
+        let (out, _) = rewrite_locals(&set, &[("n", 3), ("v3", 3)]);
+        assert_eq!(out, "n = row;");
+    }
+
+    /// A user's `i` (a variable, function or global name) and a loop
+    /// counter printed as `i` never read alike: the counter prints as its
+    /// generated name unless it is named itself.
+    #[test]
+    fn a_counter_never_shares_a_name_the_set_gives_something_else() {
+        let mut set = set();
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v5"),
+            entry(json!({"name": "i", "pin": "a".repeat(64)})),
+        );
+        set.insert(GLOBAL_NAME, &address_key(0x4000), entry(json!("j")));
+        set.insert(FUNCTION_NAME, &address_key(0x5000), entry(json!("k")));
+        // Another function's variable named `i` does not claim it here.
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x9000, "v1"),
+            entry(json!({"name": "i"})),
+        );
+        let (out, summary) = rewrite_locals(&set, &[("v5", 5), ("i", 3), ("j", 4), ("k", 6)]);
+        assert_eq!(out, "i = v3, v4, v6;");
+        assert_eq!(summary.substitution_count, 4);
+        assert!(
+            summary.substitutions.iter().any(|row| row["shown"] == "v3"
+                && row["was"] == "i"
+                && row["kind"] == GENERATED_NAME),
+            "{:?}",
+            summary.substitutions
+        );
+        // A counter named by the user keeps that name.
+        set.insert(
+            VARIABLE_NAME,
+            &variable_key(0x1000, "v3"),
+            entry(json!({"name": "row"})),
+        );
+        let (out, _) = rewrite_locals(&set, &[("v5", 5), ("i", 3)]);
+        assert_eq!(out, "i = row;");
+        // With no claim the counter keeps its name.
+        let mut plain = AnnotationSet::default();
+        plain.insert(GLOBAL_NAME, &address_key(0x4000), entry(json!("total")));
+        let (out, summary) = rewrite_locals(&plain, &[("i", 3), ("j", 4)]);
+        assert_eq!(out, "i = j;");
+        assert_eq!(summary.substitution_count, 0);
     }
 
     /// A global the inferred-types layer named in text stored before its
