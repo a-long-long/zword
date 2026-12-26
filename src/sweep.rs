@@ -5491,7 +5491,7 @@ fn profile(name: &str) -> ProfileKey {
         NE_ZERO_FILLED_TAIL_SWEEP_PROFILE => semantic_profiles::x86_16_zero_filled_tail(),
         NE_WIDE_FORMS_SWEEP_PROFILE => semantic_profiles::x86_16_wide_forms(),
         NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE => {
-            semantic_profiles::x86_16_call_argument_recovery()
+            semantic_profiles::x86_16_call_argument_recovery_sweep()
         }
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE

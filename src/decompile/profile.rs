@@ -3861,6 +3861,18 @@ pub(crate) fn x86_16_call_argument_recovery() -> &'static SemanticProfile {
     &BASE_ROWS[(X86_16_CALL_ARGUMENT_RECOVERY_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
+/// The request of a new 16-bit NE sweep plan: row 96 over the layers every
+/// graph takes from one-function commands (the 0.2.5 outputs bit, the
+/// expression layers and the tail-jump layers), without call-site evidence or
+/// readability. A one-function request for an NE graph selects the same row and
+/// layers, so a sweep and `decompile` can share the same request apart from the
+/// writable call-record and layout bits.
+pub(crate) fn x86_16_call_argument_recovery_sweep() -> &'static SemanticProfile {
+    with_tail_jumps(with_expressions(with_later_outputs(
+        x86_16_call_argument_recovery(),
+    )))
+}
+
 /// `current()`'s dispatcher after row 93, without call-site evidence or
 /// readability (IR schema 70, NE zero-filled segment tail).
 pub(crate) fn x86_16_zero_filled_tail() -> &'static SemanticProfile {

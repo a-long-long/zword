@@ -576,7 +576,7 @@ fn compared(kind: &Kind) -> Result<Compared> {
 }
 
 /// The names new plans have. Each must come out of a file above.
-const PLAN_NAMES: [&str; 35] = [
+const PLAN_NAMES: [&str; 36] = [
     SWEEP_PROFILE,
     XBE_SWEEP_PROFILE,
     PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
@@ -612,6 +612,8 @@ const PLAN_NAMES: [&str; 35] = [
     SPARC_SWEEP_PROFILE,
     AVR_SWEEP_PROFILE,
     XTENSA_SWEEP_PROFILE,
+    // A 16-bit NE module plans the newest NE sweep profile.
+    NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE,
 ];
 
 #[test]
