@@ -38,6 +38,7 @@ GUIDES = (
     "docs/release-0.2.3.md",
     "docs/release-0.2.4.md",
     "docs/release-0.2.5.md",
+    "docs/release-0.2.6.md",
     "docs/wiiu.md",
     "examples/mcp/README.md",
     "skills/zword/SKILL.md",

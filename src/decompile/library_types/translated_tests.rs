@@ -145,6 +145,7 @@ fn check(code: &[u8], source: &Plt, expect: bool) {
     assert_eq!(
         new.profile.id ^ status.profile.id,
         (1 << 60)
+            | (1 << 89)
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

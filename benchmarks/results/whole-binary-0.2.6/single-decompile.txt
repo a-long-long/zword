@@ -1,0 +1,84 @@
+One decompile to its end, 12 functions of librustc_driver (Rust stable 1.100.0, x86_64-unknown-linux-gnu, 106,813 functions), 26 December 2026, 13:38:27 to 13:45:27
+Programs: 0.2.5 as released (commit 674ace3f9b62), 0.2.6 release build (commit 8f356c4188c3, SHA-256 cdbb5e4a9f218451d14875480a2e80393df24651c0bcabec1467eddf57efdde7)
+Each function alone in a new store, three alternating rounds: 0.2.5, 0.2.6. Programs and file from fresh copies, read once before.
+Command: zword decompile librustc_driver.so ADDRESS --detail full --no-debug-info --budget-ms 600000 --store NEW_STORE
+Functions: 0x21b5410 (a switch), and 11 spread evenly over the file by position. Load average before 2.53 5.99 7.01, after 1.07 2.23 4.81.
+Ubuntu 24.04 under WSL 2 on Windows 11. AMD Ryzen 9 9950X3D 16-Core Processor, 32 threads and 63 GiB visible to Linux.
+
+address round version wall_s user_s system_s peak_KiB status
+0x21b5410 1 0.2.5 5.93 4.07 1.76 362544 complete
+0x21b5410 1 0.2.6 5.92 4.26 1.55 363028 complete
+0x21b5410 2 0.2.5 5.95 4.20 1.64 362624 complete
+0x21b5410 2 0.2.6 6.02 4.06 1.84 363024 complete
+0x21b5410 3 0.2.5 5.92 4.14 1.66 362704 complete
+0x21b5410 3 0.2.6 5.99 4.09 1.78 363012 complete
+0x249b5f0 1 0.2.5 5.94 4.18 1.66 360652 partial
+0x249b5f0 1 0.2.6 5.89 4.17 1.60 361564 partial
+0x249b5f0 2 0.2.5 5.94 4.16 1.66 360852 partial
+0x249b5f0 2 0.2.6 5.87 4.15 1.61 361056 partial
+0x249b5f0 3 0.2.5 6.11 4.31 1.67 360312 partial
+0x249b5f0 3 0.2.6 6.26 4.40 1.71 361564 partial
+0x3918c40 1 0.2.5 5.70 3.97 1.64 309876 complete
+0x3918c40 1 0.2.6 5.54 4.00 1.50 310104 complete
+0x3918c40 2 0.2.5 5.53 3.79 1.70 310228 complete
+0x3918c40 2 0.2.6 5.53 3.86 1.63 310284 complete
+0x3918c40 3 0.2.5 5.57 3.87 1.66 310768 complete
+0x3918c40 3 0.2.6 5.72 4.01 1.67 310504 complete
+0x3c82aa0 1 0.2.5 5.87 4.08 1.73 360548 complete
+0x3c82aa0 1 0.2.6 5.82 4.07 1.70 361468 complete
+0x3c82aa0 2 0.2.5 5.88 4.11 1.72 360828 complete
+0x3c82aa0 2 0.2.6 5.84 4.12 1.66 360744 complete
+0x3c82aa0 3 0.2.5 5.80 4.02 1.73 360720 complete
+0x3c82aa0 3 0.2.6 5.79 4.02 1.72 361404 complete
+0x4113d90 1 0.2.5 5.49 3.71 1.73 310776 partial
+0x4113d90 1 0.2.6 5.57 3.84 1.68 310660 partial
+0x4113d90 2 0.2.5 5.47 3.81 1.61 310832 partial
+0x4113d90 2 0.2.6 5.49 3.80 1.66 310560 partial
+0x4113d90 3 0.2.5 5.48 3.73 1.72 310472 partial
+0x4113d90 3 0.2.6 5.52 3.79 1.68 310564 partial
+0x45be880 1 0.2.5 5.81 3.98 1.77 354892 complete
+0x45be880 1 0.2.6 5.83 4.18 1.59 355088 complete
+0x45be880 2 0.2.5 5.96 4.15 1.75 355032 complete
+0x45be880 2 0.2.6 5.91 4.16 1.68 354980 complete
+0x45be880 3 0.2.5 5.84 4.14 1.64 354976 complete
+0x45be880 3 0.2.6 5.81 4.14 1.61 355304 complete
+0x49dc960 1 0.2.5 5.84 4.09 1.70 355076 complete
+0x49dc960 1 0.2.6 6.05 4.20 1.80 355164 complete
+0x49dc960 2 0.2.5 5.98 4.23 1.70 354860 complete
+0x49dc960 2 0.2.6 5.92 4.20 1.65 355020 complete
+0x49dc960 3 0.2.5 5.88 4.07 1.74 355292 complete
+0x49dc960 3 0.2.6 6.07 4.33 1.68 355164 complete
+0x4db5710 1 0.2.5 5.98 4.09 1.67 310804 complete
+0x4db5710 1 0.2.6 5.78 4.16 1.58 310872 complete
+0x4db5710 2 0.2.5 5.81 4.03 1.74 311180 complete
+0x4db5710 2 0.2.6 5.81 4.04 1.73 310876 complete
+0x4db5710 3 0.2.5 5.70 3.84 1.82 311104 complete
+0x4db5710 3 0.2.6 5.73 3.96 1.74 310784 complete
+0x5313210 1 0.2.5 5.62 3.93 1.65 310912 complete
+0x5313210 1 0.2.6 5.59 3.95 1.60 310460 complete
+0x5313210 2 0.2.5 5.61 3.90 1.67 311148 complete
+0x5313210 2 0.2.6 5.65 3.98 1.62 310484 complete
+0x5313210 3 0.2.5 5.60 3.80 1.77 311272 complete
+0x5313210 3 0.2.6 5.59 3.90 1.65 310788 complete
+0x611f7a8 1 0.2.5 5.97 4.05 1.66 309748 complete
+0x611f7a8 1 0.2.6 5.51 3.78 1.68 309052 complete
+0x611f7a8 2 0.2.5 5.52 3.87 1.61 309564 complete
+0x611f7a8 2 0.2.6 5.44 3.74 1.66 309532 complete
+0x611f7a8 3 0.2.5 5.56 3.71 1.80 309760 complete
+0x611f7a8 3 0.2.6 5.64 3.92 1.68 309396 complete
+0x71ad488 1 0.2.5 5.98 4.14 1.79 361732 partial
+0x71ad488 1 0.2.6 5.90 4.17 1.68 362340 partial
+0x71ad488 2 0.2.5 5.91 4.08 1.79 361476 partial
+0x71ad488 2 0.2.6 5.91 4.21 1.66 362404 partial
+0x71ad488 3 0.2.5 5.88 4.03 1.80 361572 partial
+0x71ad488 3 0.2.6 5.90 4.16 1.68 362332 partial
+0x7ad7000 1 0.2.5 5.81 4.03 1.74 310572 partial
+0x7ad7000 1 0.2.6 5.95 4.17 1.73 310524 partial
+0x7ad7000 2 0.2.5 5.98 4.13 1.80 311044 partial
+0x7ad7000 2 0.2.6 5.82 4.15 1.63 310556 partial
+0x7ad7000 3 0.2.5 5.76 4.09 1.62 310748 partial
+0x7ad7000 3 0.2.6 5.84 4.16 1.64 310284 partial
+
+Sum over the functions of the median of three rounds:
+0.2.5: wall 69.21 s, slowest 5.94 s, CPU 68.52 s, largest peak 354 MiB
+0.2.6: wall 69.26 s, slowest 6.05 s, CPU 68.55 s, largest peak 355 MiB

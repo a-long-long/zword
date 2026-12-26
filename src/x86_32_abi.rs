@@ -344,9 +344,7 @@ impl Summaries {
 
     fn keep(&self, key: WholeKey, summary: &CalleeStack, levels: u32) {
         let mut held = self.held();
-        if held.len() < MAX_CACHED {
-            held.insert(key, (summary.clone(), levels));
-        }
+        crate::decompile::id_hash::keep(&mut held, MAX_CACHED, key, (summary.clone(), levels));
     }
 }
 
@@ -817,10 +815,12 @@ fn summarize_levels(
             shared.keep((target, profile, tables), &summary, levels);
             return;
         }
-        if cache.summaries.len() >= MAX_CACHED {
-            cache.summaries.clear();
-        }
-        cache.summaries.insert(cache_key, summary.clone());
+        crate::decompile::id_hash::keep(
+            &mut cache.summaries,
+            MAX_CACHED,
+            cache_key,
+            summary.clone(),
+        );
     });
     (summary, shares)
 }

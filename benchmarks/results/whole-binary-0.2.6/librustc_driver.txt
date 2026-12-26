@@ -1,0 +1,29 @@
+Sweep and export of librustc_driver as a whole, 8 workers, two alternating rounds, 26 December 2026, 13:56:46 to 14:01:56
+File: librustc_driver.so of Rust stable 1.100.0, x86_64-unknown-linux-gnu (164092624 bytes, SHA-256 20629597820a2c395b11ffa497fd1d0a7967583694e3766158f58c32b5e538da), 106,813 functions
+Programs: 0.2.5 as released (commit 674ace3f9b62), 0.2.6 release build (commit 8f356c4188c3, SHA-256 cdbb5e4a9f218451d14875480a2e80393df24651c0bcabec1467eddf57efdde7)
+Command: zword sweep-export librustc_driver.so --output NEW_FILE --store NEW_STORE --workers 8
+Open files: soft limit 100,000. Load average before 0.82 1.89 3.56, after 7.41 5.17 4.51. Same computer as in single-decompile.txt.
+
+version round | whole run | all functions analyzed after | rows | SHA-256 of the export, first 20 digits
+0.2.5 1 | 90.65 s wall, 326.59 s user, 50.92 s system, 538840 KB | 53022 ms | 106813 | 24ab076ec00e18bd3e1c
+0.2.6 1 | 63.02 s wall, 302.94 s user, 38.93 s system, 551892 KB | 57539 ms | 106813 | abd4c9adde756984e438
+0.2.5 2 | 90.73 s wall, 326.77 s user, 51.25 s system, 538032 KB | 55582 ms | 106813 | 24ab076ec00e18bd3e1c
+0.2.6 2 | 62.32 s wall, 297.60 s user, 37.62 s system, 543952 KB | 56945 ms | 106813 | abd4c9adde756984e438
+
+0.2.5 begins the export again from the store once too many rows wait for an early one, after the analysis. 0.2.6 writes the rows while it analyzes, so its time up to the last function holds work of the export that is not in that of 0.2.5.
+The two exports of 0.2.5 are the same here. A third one of the same day differs from them in 3 texts (0x14d5c00, 0x14d7f90, 0x1db7190).
+
+The same file swept without an export, 8 workers, three alternating rounds, 26 December 2026, 14:05:16 to 14:11:25
+Commands: zword import librustc_driver.so --store NEW_STORE; zword sweep-prepare BINARY_ID --store NEW_STORE; zword sweep-run BINARY_ID SWEEP_ID --all --workers 8 --store NEW_STORE
+Load average before 0.34 2.70 3.65, after 6.94 5.79 4.79. In every run 106,813 functions, 0 pending, 0 failed.
+
+version round | sweep-prepare | sweep-run
+0.2.5 1 | 4.18 s wall, 2.76 s user, 1.39 s system, 121020 KB | 65.29 s wall, 301.24 s user, 47.48 s system, 441116 KB
+0.2.6 1 | 4.16 s wall, 2.89 s user, 1.25 s system, 122016 KB | 54.15 s wall, 285.81 s user, 34.81 s system, 443928 KB
+0.2.5 2 | 4.01 s wall, 2.65 s user, 1.34 s system, 121416 KB | 59.05 s wall, 300.72 s user, 46.19 s system, 447360 KB
+0.2.6 2 | 4.02 s wall, 2.84 s user, 1.17 s system, 122284 KB | 54.76 s wall, 287.23 s user, 34.67 s system, 439396 KB
+0.2.5 3 | 4.05 s wall, 2.82 s user, 1.21 s system, 121324 KB | 56.69 s wall, 290.43 s user, 42.99 s system, 455640 KB
+0.2.6 3 | 4.01 s wall, 2.76 s user, 1.23 s system, 122000 KB | 52.54 s wall, 275.34 s user, 33.86 s system, 444612 KB
+
+Medians of sweep-run: 0.2.5 59.05 s wall, 346.91 s CPU, 447360 KB; 0.2.6 54.15 s wall, 320.62 s CPU, 443928 KB (-8.3%, -7.6%, -0.8%).
+So the longer time up to the last function in the runs with an export is work of the export, and not of the analysis.

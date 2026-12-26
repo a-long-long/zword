@@ -7314,7 +7314,9 @@ mod callee_log {
             assert_eq!(profile::base_profile_id(selected.id), row);
             assert_eq!(
                 selected.id ^ old.id,
-                profile::SSA_PROVENANCE_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
+                profile::SSA_PROVENANCE_PROFILE_OFFSET
+                    | profile::OUTPUTS_025_PROFILE_OFFSET
+                    | profile::OUTPUTS_026_PROFILE_OFFSET
             );
             let previous = Recording::for_graph(&image, old, &graph);
             ask(&previous);
@@ -13555,11 +13557,12 @@ mod tests {
         let prior = profile::for_graph(profile::before_ssa_provenance(), &graph);
         let status = profile::for_graph(profile::before_individual_frame_declarations(), &graph);
         assert_eq!(status.id ^ prior.id, 1 << 105);
-        // Bits 60, 93, 94, 96, 98 and 106 to 108 all select an ELF x86-64
+        // Bits 60, 89, 93, 94, 96, 98 and 106 to 108 all select an ELF x86-64
         // graph.
         assert_eq!(
             after.profile.id ^ status.id,
             (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 96)
@@ -13708,11 +13711,12 @@ mod tests {
         // Bit 108 asks the callee source a question of its own.
         let now = profile::before_caller_structs();
         assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
-        // Bits 60, 93, 94, 97 and 99 ask the callee source nothing; bits 95,
-        // 96 and 98 each ask a question of their own.
+        // Bits 60, 89, 93, 94, 97 and 99 ask the callee source nothing new;
+        // bits 95, 96 and 98 each ask a question of their own.
         assert_eq!(
             profile::current().id ^ now.id,
             (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
@@ -14567,8 +14571,12 @@ mod tests {
             profile::before_explicit_returns().id | (1 << 99)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_outputs_026().id,
             profile::before_outputs_025().id | (1 << 60)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_outputs_026().id | (1 << 89)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(

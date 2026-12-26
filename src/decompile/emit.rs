@@ -2041,6 +2041,7 @@ fn plan(
     coalesce(
         function,
         graph,
+        switches,
         &positions,
         &mut kind,
         &mut var_of,
@@ -2178,6 +2179,7 @@ fn inline_conversions(
 fn coalesce(
     function: &Function,
     graph: &Graph,
+    switches: &Switches,
     positions: &Positions,
     kind: &mut [Kind],
     var_of: &mut [u32],
@@ -2261,6 +2263,12 @@ fn coalesce(
         block
             .term
             .for_each_operand(|operand| touch(operand, LAST, &mut uses));
+        // A switch shows its selector where the jump reads the address.
+        if let Some(switch) = switches.get(&(index as u32))
+            && switch.read_at_jump
+        {
+            touch(switch.sel, LAST, &mut uses);
+        }
         // A value flowing into a successor's join is read at the very end
         // of this block.
         for &successor in &block.succs {

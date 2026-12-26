@@ -1,4 +1,6 @@
+use super::passing::{SHORT_WALK, STEPS_PER_CHECK, Settled};
 use super::*;
+use crate::analysis::AnalysisProfile;
 use crate::decompile::callee_reads::StoredReads;
 use crate::ir::CallConvention;
 
@@ -89,15 +91,14 @@ fn compare_image(
             let read = if all { u16::MAX } else { reads.read };
             Some((read, reads.result.floating()))
         };
-        let may = may_pass(&looks, &image, entry, code, &mut known);
+        let current = AnalysisProfile::Current;
+        let may = may_pass(&looks, &image, entry, code, current, &mut known);
         let full = whole(entry).is_some_and(crate::decompile::arm_vectors::Reads::passes);
         assert!(may || !full, "{convention:?} 0x{entry:x}");
-        // Whatever was asked before. A stub that a caller handed the question
-        // on to is settled by the analysis of what it reaches.
+        // Whatever was asked before.
         let alone = std::sync::Mutex::default();
-        let alone = may_pass(&alone, &image, entry, code, &mut known);
-        let settled = stubs.contains(&entry) && alone && !full;
-        assert!(alone == may || settled, "{convention:?} 0x{entry:x}");
+        let alone = may_pass(&alone, &image, entry, code, current, &mut known);
+        assert_eq!(alone, may, "{convention:?} 0x{entry:x}");
         without += usize::from(!may);
         with += usize::from(full);
         asked += usize::from(may && !full);
@@ -116,6 +117,130 @@ fn no_function_that_passes_a_number_is_ruled_out() {
     // Code of another convention: the look must be right about it all the same.
     let found = compare(&A64, CallConvention::GoInternalArm64);
     assert!(found.0 > 10 && found.1 > 40, "{found:?}");
+}
+
+/// Functions of [`row_of_calls`].
+const ROW: usize = SHORT_WALK + 200;
+
+/// Where the one at the place `function` starts.
+fn in_row(function: usize) -> u64 {
+    OFFSET + (function * 16) as u64
+}
+
+/// A program of functions that each call the next one, and the last one the
+/// hundredth in front of it; that one ends with `last`.
+fn row_of_calls(last: &[u8]) -> Image {
+    let mut code = Vec::new();
+    for function in 0..ROW {
+        let (to, end) = match function + 1 < ROW {
+            true => (function + 1, &[0xc3][..]),
+            false => (ROW - 100, last),
+        };
+        let distance = in_row(to).wrapping_sub(in_row(function) + 5) as i32;
+        code.push(0xe8);
+        code.extend(distance.to_le_bytes());
+        code.extend(end);
+        code.resize((function + 1) * 16, 0xcc);
+    }
+    let functions: Vec<_> = (0..ROW).map(|function| (in_row(function), 16)).collect();
+    program(&code, 62, &functions)
+}
+
+/// A walk ends soon after the run that asked is cancelled, says the careful
+/// thing, and leaves no answer behind.
+#[test]
+fn a_cancelled_walk_ends_and_keeps_nothing() {
+    use crate::decompile::cancel::{CancelToken, scoped};
+    let image = row_of_calls(&[0xc3]);
+    let looks = std::sync::Mutex::default();
+    let ask = |cancel_at: usize, token: &CancelToken| {
+        let mut seen = 0;
+        let mut known = |_: u64, _: bool| {
+            seen += 1;
+            if seen == cancel_at {
+                token.cancel();
+            }
+            None
+        };
+        let (code, analysis) = (Code::SysvAmd64, AnalysisProfile::Current);
+        let ask = || may_pass(&looks, &image, in_row(0), code, analysis, &mut known);
+        (scoped(Some(token.id()), ask), seen)
+    };
+    let (found, seen) = ask(300, &CancelToken::new());
+    assert!(
+        found && (300..300 + STEPS_PER_CHECK).contains(&seen),
+        "{seen}"
+    );
+    // The next one comes to all of them, and has the right answer.
+    let (found, seen) = ask(usize::MAX, &CancelToken::new());
+    assert!(!found && seen >= ROW, "{seen}");
+    assert_eq!(ask(usize::MAX, &CancelToken::new()), (false, 0));
+}
+
+/// A thousand functions and more that call each other in a row, the last one
+/// some in front of it: each has the answer that it has where nothing was asked
+/// before, whichever is asked first, a caller or one it calls, by one thread or
+/// by several, and also where there is room for a few of the answers only. In
+/// an image with much code that is a careful one for those with more than a
+/// thousand behind them.
+#[test]
+fn a_long_row_of_calls_has_the_same_answers_in_any_order() {
+    const COUNT: usize = ROW;
+    let at = in_row;
+    // ret; and cvtsi2sd xmm0, eax; ret
+    for (last, number) in [
+        (&[0xc3][..], false),
+        (&[0xf2, 0x0f, 0x2a, 0xc0, 0xc3], true),
+    ] {
+        let image = row_of_calls(last);
+        let ask = |looks: &std::sync::Mutex<Looks>, function: usize| {
+            let mut known =
+                |to: u64, asked: bool| asked.then_some((0, number && to == at(COUNT - 1)));
+            may_pass(
+                looks,
+                &image,
+                at(function),
+                Code::SysvAmd64,
+                AnalysisProfile::Current,
+                &mut known,
+            )
+        };
+        let some = [0, 1, 150, 199, 200, 700, COUNT - 100, COUNT - 1];
+        let kinds: [(bool, fn() -> Settled); 4] = [
+            (false, Settled::default),
+            (false, || Settled::with_room(1)),
+            (false, || Settled::with_room(64)),
+            (true, Settled::of_a_large_image),
+        ];
+        for (large, passing) in kinds {
+            let new = || {
+                std::sync::Mutex::new(Looks {
+                    passing: passing(),
+                    ..Looks::default()
+                })
+            };
+            let expected = |function: usize| number || (large && COUNT - function > SHORT_WALK);
+            for first in some {
+                let looks = new();
+                assert_eq!(ask(&looks, first), expected(first), "{first}");
+                for function in some.into_iter().rev().chain(some) {
+                    let answer = ask(&looks, function);
+                    assert_eq!(answer, expected(function), "{function} behind {first}");
+                }
+                let looks = &new();
+                std::thread::scope(|scope| {
+                    for thread in 0..3 {
+                        scope.spawn(move || {
+                            for &function in some.iter().cycle().skip(thread * 3).take(some.len()) {
+                                let answer = ask(looks, function);
+                                assert_eq!(answer, expected(function), "{function}");
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// A function that returns 0.0 clears the register, and writes no number.

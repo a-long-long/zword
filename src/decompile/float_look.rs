@@ -19,8 +19,11 @@ use iced_x86::{
 };
 
 pub(super) mod arm32;
+mod passing;
 
-use super::id_hash::{InputMap, InputSet};
+pub(super) use passing::{cancelled, may_pass};
+
+use super::id_hash::{InputMap, keep};
 use super::switch_targets;
 use crate::image::Image;
 use crate::ir::CallConvention;
@@ -67,6 +70,15 @@ pub(super) struct Look {
 }
 
 impl Look {
+    /// Leaves its lists no room to grow. Many looks are remembered, and most
+    /// of these lists have one entry, in room for four.
+    fn shrink(&mut self) {
+        self.first.shrink_to_fit();
+        for calls in [&mut self.jumps, &mut self.last, &mut self.earlier] {
+            calls.shrink_to_fit();
+        }
+    }
+
     /// That of a function which is not looked at to the end.
     fn open() -> Self {
         Self {
@@ -1202,11 +1214,8 @@ impl Window {
 #[derive(Default)]
 pub(super) struct Looks {
     seen: InputMap<u64, std::sync::Arc<Look>>,
-    /// The registers that a function does not take such a value in, and
-    /// [`RETURNS`] if it does not return one, with all that it calls.
-    without: InputMap<u64, u32>,
-    /// The functions that call more others than [`may_pass`] follows.
-    wide: InputSet<u64>,
+    /// What [`may_pass`] found.
+    passing: passing::Settled,
     /// What [`may_take`] found of a function: with twice the levels of calls
     /// that counted, and one more where putting a register away did.
     takes: InputMap<(u64, u8), bool>,
@@ -1228,8 +1237,8 @@ pub(super) fn code_at(
     }
     let found = find();
     let mut looks = held();
-    if image.capture_failure().is_none() && looks.code.len() < MAX_KNOWN {
-        looks.code.insert(at, found);
+    if image.capture_failure().is_none() {
+        keep(&mut looks.code, MAX_KNOWN, at, found);
     }
     found
 }
@@ -1240,26 +1249,24 @@ const MAX_FUNCTIONS: usize = 64;
 const MAX_EARLIER: usize = 256;
 /// Functions remembered per image.
 const MAX_KNOWN: usize = 1 << 18;
-/// Functions [`may_pass`] follows, which remembers what it finds of all.
-const MAX_FOLLOWED: usize = 1024;
-/// The bit behind those of the registers: a value is returned.
-const RETURNS: u32 = 1 << 16;
 
-/// [`look`], remembered.
+/// [`look`], remembered from before, and for later if `keeps`.
 fn looked_at(
     looks: &std::sync::Mutex<Looks>,
     image: &Image,
     entry: u64,
     code: Code,
+    keeps: bool,
 ) -> std::sync::Arc<Look> {
     let held = || looks.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(found) = held().seen.get(&entry) {
         return found.clone();
     }
-    let found = std::sync::Arc::new(look(image, entry, code));
-    let mut looks = held();
-    if image.capture_failure().is_none() && looks.seen.len() < MAX_KNOWN {
-        looks.seen.insert(entry, found.clone());
+    let mut found = look(image, entry, code);
+    found.shrink();
+    let found = std::sync::Arc::new(found);
+    if keeps && image.capture_failure().is_none() {
+        keep(&mut held().seen, MAX_KNOWN, entry, found.clone());
     }
     found
 }
@@ -1319,7 +1326,7 @@ pub(super) fn may_leave(
         if seen.len() > MAX_FUNCTIONS || !image.is_executable_address(at) {
             return true;
         }
-        let found = looked_at(looks, image, at, code);
+        let found = looked_at(looks, image, at, code, true);
         if found.writes || found.unknown || over && found.keeps {
             return true;
         }
@@ -1354,7 +1361,7 @@ pub(super) fn may_leave(
                     if seen.len() > MAX_EARLIER || !image.is_executable_address(own) {
                         return true;
                     }
-                    let found = looked_at(looks, image, own, code);
+                    let found = looked_at(looks, image, own, code, true);
                     if found.writes {
                         return true;
                     }
@@ -1415,9 +1422,7 @@ impl Taking<'_> {
         let found = self.find(entry, calls, stores);
         if self.image.capture_failure().is_none() {
             let mut looks = held();
-            if looks.takes.len() < MAX_KNOWN {
-                looks.takes.insert(key, found);
-            }
+            keep(&mut looks.takes, MAX_KNOWN, key, found);
         }
         found
     }
@@ -1431,7 +1436,7 @@ impl Taking<'_> {
             if same.len() > MAX_FUNCTIONS || !self.image.is_executable_address(at) {
                 return true;
             }
-            let found = looked_at(self.looks, self.image, at, self.code);
+            let found = looked_at(self.looks, self.image, at, self.code, true);
             if found.reads != 0 || stores && found.stores {
                 return true;
             }
@@ -1458,85 +1463,6 @@ impl Taking<'_> {
         }
         false
     }
-}
-
-/// Whether the function at `entry` may take or return a floating-point value,
-/// itself or by a function it calls. `known` is what the declaration of a
-/// function says, if it has one, and with `true` what the analysis of its body
-/// and of those it calls does: the registers it takes one in, and whether it
-/// returns one. That one is asked for a function called whose instructions
-/// leave it open: its answer is kept, and it may have many callers.
-pub(super) fn may_pass(
-    looks: &std::sync::Mutex<Looks>,
-    image: &Image,
-    entry: u64,
-    code: Code,
-    known: &mut dyn FnMut(u64, bool) -> Option<(u16, bool)>,
-) -> bool {
-    let held = || looks.lock().unwrap_or_else(|error| error.into_inner());
-    let mut asked: InputMap<u64, u32> = InputMap::default();
-    let mut waiting = vec![(entry, u32::from(code.arguments()) | RETURNS)];
-    let mut looked = 0;
-    while let Some((at, wanted)) = waiting.pop() {
-        let before = asked.entry(at).or_insert(0);
-        let wanted = wanted & !*before;
-        *before |= wanted;
-        let (without, wide) = {
-            let looks = held();
-            let without = looks.without.get(&at).copied().unwrap_or(0);
-            (without, looks.wide.contains(&at))
-        };
-        let wanted = wanted & !without;
-        if wanted == 0 {
-            continue;
-        }
-        let has = |(takes, returns): (u16, bool)| {
-            wanted & (u32::from(takes) | if returns { RETURNS } else { 0 }) != 0
-        };
-        if let Some(declared) = known(at, false) {
-            if has(declared) {
-                return true;
-            }
-            continue;
-        }
-        let start = crate::analysis::plt_export_definition(image, at).unwrap_or(at);
-        if !image.is_executable_address(start) {
-            continue;
-        }
-        looked += 1;
-        if wide || looked > MAX_FOLLOWED {
-            let mut looks = held();
-            if looks.wide.len() < MAX_KNOWN {
-                looks.wide.insert(entry);
-            }
-            return true;
-        }
-        let found = looked_at(looks, image, start, code);
-        if has((found.reads, found.leaves)) {
-            if at == entry || known(at, true).is_none_or(has) {
-                return true;
-            }
-            continue;
-        }
-        for &(to, registers) in &found.first {
-            let taken = wanted & u32::from(registers);
-            if taken != 0 {
-                waiting.push((to, taken));
-            }
-        }
-        if wanted & RETURNS != 0 {
-            waiting.extend(found.last.iter().map(|&to| (to, RETURNS)));
-        }
-    }
-    if image.capture_failure().is_none() {
-        let mut looks = held();
-        if looks.without.len() < MAX_KNOWN {
-            for (at, none) in asked {
-                *looks.without.entry(at).or_insert(0) |= none;
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

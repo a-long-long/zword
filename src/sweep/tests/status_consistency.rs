@@ -29,9 +29,14 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         assert!(semantic_profile_of(Some(&fresh)).has_ssa_provenance());
         let listed = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert_eq!(listed[0], fresh);
-        // Bit 60 heads every list here, over bit 99 where the key has it,
-        // with one key for each CPU whose plans take the name.
-        let outputs = outputs_025_cpus(name).len();
+        // Bit 89 heads the lists of the x86-64 names. Bit 60 heads the rest of
+        // every list, over bit 99 where the key has it, with one key for each
+        // CPU whose plans take the name.
+        let x64 = usize::from(cpu == X64);
+        let marked = |key: &&ProfileKey| key.semantic_profile & (1 << 89) != 0;
+        assert_eq!(listed.iter().filter(marked).count(), x64);
+        assert_eq!(listed[..x64].iter().filter(marked).count(), x64);
+        let outputs = outputs_025_cpus(name).len() + x64;
         assert_eq!(
             listed
                 .iter()
@@ -94,6 +99,8 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
                     fresh,
                     with_outputs_025(with_explicit_returns(expected.clone()))
                 );
+            } else if cpu == X64 {
+                assert_eq!(fresh, with_outputs_026(with_outputs_025(expected.clone())));
             } else {
                 assert_eq!(fresh, with_outputs_025(expected.clone()));
             }
@@ -202,8 +209,8 @@ fn detached_pe_x64_plans_keep_leaf_pins_without_the_call_layer() -> Result<()> {
     let after = read(&fresh)?;
     fixture.assert_only_the_analyzer_differs(entry, &before.0, &after.0)?;
     assert_ne!(after.1, before.1);
-    // Bit 60 stands over the status bit.
-    assert_eq!(after.2, before.2 | STATUS | (1 << 60));
+    // Bits 60 and 89 stand over the status bit.
+    assert_eq!(after.2, before.2 | STATUS | (1 << 60) | (1 << 89));
     assert_eq!(read(&old)?, before);
     Ok(())
 }
@@ -336,6 +343,7 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
         assert_eq!(
             stored(&status.1)? ^ stored(&after.1)?,
             (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 96)

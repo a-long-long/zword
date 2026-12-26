@@ -467,7 +467,9 @@ mod tests {
         assert!(selected.has_scalar_floats() && selected.renders_constant_literals());
         assert_eq!(
             selected.id ^ old.id,
-            SSA_PROVENANCE_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
+            SSA_PROVENANCE_PROFILE_OFFSET
+                | profile::OUTPUTS_025_PROFILE_OFFSET
+                | profile::OUTPUTS_026_PROFILE_OFFSET
         );
 
         let ask = |source: &dyn CalleeSource| {

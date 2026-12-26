@@ -84,6 +84,16 @@ fn stores(text: &str, value: u32) -> usize {
         .count()
 }
 
+/// The bits of the later output generations that `graph` selects.
+fn outputs(graph: &FunctionGraph) -> u128 {
+    let outputs = profile::OUTPUTS_025_PROFILE_OFFSET;
+    if graph.architecture == "x86_64" {
+        outputs | profile::OUTPUTS_026_PROFILE_OFFSET
+    } else {
+        outputs
+    }
+}
+
 /// Both writes print now. The profile 0.2.4 selected keeps its text, which
 /// misses the first.
 #[track_caller]
@@ -98,7 +108,7 @@ fn both_print(name: &str, graph: &FunctionGraph) {
         "{name}: {text}"
     );
     assert!(!text.contains("overwritten"), "{name}: {text}");
-    assert_eq!(id, before | profile::OUTPUTS_025_PROFILE_OFFSET, "{name}");
+    assert_eq!(id, before | outputs(graph), "{name}");
 }
 
 /// The text stays, under bit 60 as without it.
@@ -107,7 +117,7 @@ fn unchanged(name: &str, graph: &FunctionGraph) -> String {
     let (old, before) = shown(graph, profile::before_outputs_025());
     let (text, id) = shown(graph, profile::current());
     assert_eq!(old, text, "{name}");
-    assert_eq!(id, before | profile::OUTPUTS_025_PROFILE_OFFSET, "{name}");
+    assert_eq!(id, before | outputs(graph), "{name}");
     text
 }
 

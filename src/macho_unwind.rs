@@ -415,6 +415,8 @@ pub(crate) struct Row {
     pub(crate) table: Option<(u64, u64)>,
     /// The row says that the function has a table, and the index lists none.
     pub(crate) unlisted: bool,
+    /// The row names a personality routine.
+    pub(crate) personality: bool,
     /// The index leaves the function to its frame description: it says so
     /// (`in_frames`), or says nothing.
     pub(crate) framed: bool,
@@ -460,6 +462,7 @@ pub(crate) fn rows(image_base: u64, compact: Section<'_>) -> Result<Vec<Row>, &'
                 end,
                 table: own,
                 unlisted: own.is_none() && row.encoding & HAS_LSDA != 0,
+                personality: row.encoding & PERSONALITY_MASK != 0,
                 framed: matches!(row.encoding & MODE_MASK, 0 | MODE_DWARF),
                 in_frames: row.encoding & MODE_MASK == MODE_DWARF,
             });
@@ -474,6 +477,7 @@ pub(crate) fn rows(image_base: u64, compact: Section<'_>) -> Result<Vec<Row>, &'
                 end: image_address(image_base, end)?,
                 table: Some(table),
                 unlisted: false,
+                personality: false,
                 framed: false,
                 in_frames: false,
             });

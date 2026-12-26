@@ -1,0 +1,31 @@
+Sweep and export of a generated program, 26 December 2026, 13:45:27 to 13:50:10
+Program: 0.2.6 release build (commit 8f356c4188c3, SHA-256 cdbb5e4a9f218451d14875480a2e80393df24651c0bcabec1467eddf57efdde7)
+File: python3 gen.py 400000 g400000.s; gcc -shared -nostdlib -o g400000.so g400000.s (25497944 bytes, SHA-256 967641482e7d1f3bef348f341ddbde938c82ac65be9841681c8fa330c8a01190)
+It has 400,000 small functions of which each calls three others at random. The symbols are hidden, so Zword finds those that another one calls: 379,892.
+Command: zword sweep-export g400000.so --output NEW_FILE --store NEW_STORE --workers 8
+Open files: soft limit 1,024, hard limit 1,048,576. Load average before 1.07 2.23 4.81. One run. Same computer as in single-decompile.txt.
+
+exit 0: 270.51 s wall, 692.54 s user, 285.80 s system, 836912 KB
+analysis done after 268,427 ms (the last progress line), export finished with the run
+379,892 rows; every text and status field as in two earlier builds of 0.2.6
+
+Progress, one line of 15:
+{"candidate_count":379892,"elapsed_ms":13483,"event":"sweep_progress","in_flight":12415,"pending":379891,"published":1}
+{"candidate_count":379892,"elapsed_ms":31414,"event":"sweep_progress","in_flight":373875,"pending":373875,"published":6017}
+{"candidate_count":379892,"elapsed_ms":48215,"event":"sweep_progress","in_flight":364787,"pending":364787,"published":15105}
+{"candidate_count":379892,"elapsed_ms":64698,"event":"sweep_progress","in_flight":353139,"pending":353139,"published":26753}
+{"candidate_count":379892,"elapsed_ms":80858,"event":"sweep_progress","in_flight":338547,"pending":338547,"published":41345}
+{"candidate_count":379892,"elapsed_ms":96625,"event":"sweep_progress","in_flight":321139,"pending":321139,"published":58753}
+{"candidate_count":379892,"elapsed_ms":112294,"event":"sweep_progress","in_flight":300787,"pending":300787,"published":79105}
+{"candidate_count":379892,"elapsed_ms":127936,"event":"sweep_progress","in_flight":275443,"pending":275443,"published":104449}
+{"candidate_count":379892,"elapsed_ms":143535,"event":"sweep_progress","in_flight":246003,"pending":246003,"published":133889}
+{"candidate_count":379892,"elapsed_ms":159231,"event":"sweep_progress","in_flight":225395,"pending":225395,"published":154497}
+{"candidate_count":379892,"elapsed_ms":175058,"event":"sweep_progress","in_flight":205811,"pending":205811,"published":174081}
+{"candidate_count":379892,"elapsed_ms":190827,"event":"sweep_progress","in_flight":186099,"pending":186099,"published":193793}
+{"candidate_count":379892,"elapsed_ms":206782,"event":"sweep_progress","in_flight":165235,"pending":165235,"published":214657}
+{"candidate_count":379892,"elapsed_ms":222540,"event":"sweep_progress","in_flight":144115,"pending":144115,"published":235777}
+{"candidate_count":379892,"elapsed_ms":237974,"event":"sweep_progress","in_flight":96883,"pending":96883,"published":283009}
+{"candidate_count":379892,"elapsed_ms":253262,"event":"sweep_progress","in_flight":46963,"pending":46963,"published":332929}
+{"candidate_count":379892,"elapsed_ms":268427,"event":"sweep_progress","in_flight":0,"pending":0,"published":379892}
+
+0.2.5 on the same file: one run earlier on 26 December, not in a quiet window and not alternating, with 100,000 open files allowed: analysis done after 1,919 s. The run was stopped by hand after 2,260 s, with 12,288 rows of the export written. With 10,240 open files allowed it ended after 272 s with "Too many open files". The two times are not a like-for-like comparison.

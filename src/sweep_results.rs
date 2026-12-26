@@ -193,6 +193,32 @@ pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether an operation failed because the process or the system has no more
+/// files to open. That says nothing about the function being analyzed, so no
+/// attempt is counted for it.
+pub(crate) fn out_of_open_files(error: &anyhow::Error) -> bool {
+    // ERROR_TOO_MANY_OPEN_FILES, or ENFILE and EMFILE.
+    let codes: &[i32] = if cfg!(windows) { &[4] } else { &[23, 24] };
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error())
+        .any(|code| codes.contains(&code))
+}
+
+/// `error`, which ended a sweep, with what to do where the limit of open
+/// files is the reason.
+pub(crate) fn explain_open_files(error: anyhow::Error) -> anyhow::Error {
+    if out_of_open_files(&error) {
+        error.context(
+            "the sweep stopped because no more files can be opened: raise the limit of open \
+             files (ulimit -n) or use fewer workers, then run the sweep again. Functions \
+             already saved stay saved, and none was recorded as failed for this reason",
+        )
+    } else {
+        error
+    }
+}
+
 fn is_transient_kind(kind: ErrorKind) -> bool {
     !matches!(
         kind,

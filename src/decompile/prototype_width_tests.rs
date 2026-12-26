@@ -56,6 +56,7 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
     assert_eq!(
         current.profile.id ^ status.profile.id,
         (1 << 60)
+            | (1 << 89)
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

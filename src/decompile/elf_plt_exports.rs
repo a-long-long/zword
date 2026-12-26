@@ -935,11 +935,11 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bits 60 and 98 select every ELF x86-64 graph; these names are
-            // C's.
+            // Bits 60, 89 and 98 select every ELF x86-64 graph; these names
+            // are C's.
             assert_eq!(
                 now.profile.id ^ prior.profile.id,
-                (1 << 105) | (1 << 98) | (1 << 60)
+                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 89)
             );
             assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();
@@ -1038,11 +1038,11 @@ mod tests {
                 names.as_ref(),
             );
             assert_eq!(old.profile.id ^ prior.profile.id, 1 << 103);
-            // Bits 60 and 98 select every ELF x86-64 graph; these names are
-            // C's.
+            // Bits 60, 89 and 98 select every ELF x86-64 graph; these names
+            // are C's.
             assert_eq!(
                 now.profile.id ^ prior.profile.id,
-                (1 << 105) | (1 << 98) | (1 << 60)
+                (1 << 105) | (1 << 98) | (1 << 60) | (1 << 89)
             );
             assert_eq!(prior.decompilation.text(), now.decompilation.text());
             let old_text = old.decompilation.text();

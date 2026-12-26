@@ -485,8 +485,8 @@ const V205_ID: &str = "ad466924cd1685def9557bb6e642540a412f1184c35ad5db20d8e5b6a
 const V206_ID: &str = "da6a2bbf11ecaca77b6153b90ed661ca4faea2ab3394901c29a4389f0bc9d144";
 
 /// What every one of v204 to v206, v209 and v210 holds: the one key it began
-/// with, under a sealed name of its own, and over it the bit 60 key of new
-/// plans.
+/// with, under a sealed name of its own, and over it the bit 60 key of 0.2.5.
+/// Over that a name of x86-64 code has the bit 89 key of new plans.
 fn assert_one_key(name: &str, model: &str, fresh: &ProfileKey) -> Result<()> {
     let limits = DiscoveryLimits::default();
     assert!(is_sealed_profile(name));
@@ -497,22 +497,28 @@ fn assert_one_key(name: &str, model: &str, fresh: &ProfileKey) -> Result<()> {
     renamed.name = model.to_owned();
     assert_eq!(renamed, profile(model));
     let outputs = with_outputs_025(fresh.clone());
+    let x64 = [
+        COFF_X64_OBJECT_SWEEP_PROFILE,
+        MACHO_X64_DISPATCH_SWEEP_PROFILE,
+    ];
+    let mut keys = vec![outputs.clone(), fresh.clone()];
+    if x64.contains(&name) {
+        keys.insert(0, with_outputs_026(outputs.clone()));
+    }
     // The input's CPU is the name's own.
     for cpu in [SnapshotCpu::Other, SnapshotCpu::X64, SnapshotCpu::I386] {
         assert_eq!(&cpu.prior_rendering_key(name), fresh);
-        assert_eq!(cpu.rendering_key(name), outputs);
+        assert_eq!(cpu.outputs_025_rendering_key(name), outputs);
+        assert_eq!(cpu.rendering_key(name), keys[0]);
     }
     assert_eq!(one_function_key(name).as_ref(), Some(fresh));
     let semantic = semantic_profile_of(Some(fresh));
     assert_eq!(semantic.id, fresh.semantic_profile);
     assert_eq!(semantic.ir_schema, fresh.ir_schema_version);
-    assert_eq!(
-        expression_keys(&profile(name)).collect::<Vec<_>>(),
-        [outputs.clone(), fresh.clone()]
-    );
+    assert_eq!(expression_keys(&profile(name)).collect::<Vec<_>>(), keys);
     assert_eq!(
         detached_semantic_keys(profile(name)).collect::<Vec<_>>(),
-        [outputs, fresh.clone()]
+        keys
     );
     // No key another name lists has this sweep id, and none of them is
     // this key under another spelling.
@@ -739,13 +745,15 @@ fn beside(
         let old = plan(root, binary, released.clone())?;
         assert_eq!(old.sweep_id, profile_id_for(limits, released)?);
         let fresh = fixture.prepare();
-        // The plan of 0.2.4 has the id `id`; a new one has bit 60 over it.
+        // The plan of 0.2.4 has the id `id`; a new one has bit 60 over it, and
+        // one of x86-64 code bit 89 too.
         let cpu = snapshot_sweep_profile(root, &snapshot)?.2;
         assert_eq!(profile_id_for(limits, &cpu.prior_rendering_key(name))?, id);
-        assert_eq!(
-            fresh.sweep_id,
-            profile_id_for(limits, &with_outputs_025(cpu.prior_rendering_key(name)))?
-        );
+        let mut expected = with_outputs_025(cpu.prior_rendering_key(name));
+        if cpu == SnapshotCpu::X64 {
+            expected = with_outputs_026(expected);
+        }
+        assert_eq!(fresh.sweep_id, profile_id_for(limits, &expected)?);
         let (_, manifest) = open_sweep_page_manifest(root, binary, &fresh.sweep_id)?;
         assert_eq!(manifest.profile_version.as_deref(), Some(name));
         assert_eq!(fresh.discovery_status, old.discovery_status);

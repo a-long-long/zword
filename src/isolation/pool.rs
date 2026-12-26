@@ -1148,8 +1148,7 @@ impl Pool {
     }
 
     fn start_process(&self, mut command: Command) -> Result<Child, String> {
-        command
-            .spawn()
+        super::os_limits::spawn(&mut command)
             .map_err(|error| format!("starting {}: {error}", self.config.program.display()))
     }
 
@@ -1188,7 +1187,7 @@ impl Pool {
         unsafe {
             command.pre_exec(move || super::cgroup::enter(&procs));
         }
-        match command.spawn() {
+        match super::os_limits::spawn(&mut command) {
             Ok(child) => Ok((child, Ok(group))),
             Err(error) => {
                 let note = format!(

@@ -86,6 +86,7 @@ fn a_parameter_compared_with_a_byte_pointer_takes_its_type() {
             | profile::FORWARDED_POINTERS_PROFILE_OFFSET
             | profile::ITANIUM_NAMES_PROFILE_OFFSET
             | profile::OUTPUTS_025_PROFILE_OFFSET
+            | profile::OUTPUTS_026_PROFILE_OFFSET
     );
     let (before, text) = (old.decompilation.text(), new.decompilation.text());
     assert!(before.contains("uint64_t rdi"), "{before}");

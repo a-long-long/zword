@@ -77,6 +77,14 @@ const NORETURN_PROOF_LIMITS: Limits = Limits {
     max_instructions: 256,
     max_blocks: 64,
 };
+/// The same where one of [`NORETURN_PROOF_LIMITS`] may have stopped inside the
+/// function (`noreturn_closure::Search::traverse`). Every panic of a Rust
+/// program ends in `std::panicking::panic_with_hook`, which has 261
+/// instructions in one build of the library and 281 in another, and 60 blocks.
+const WIDE_PROOF_LIMITS: Limits = Limits {
+    max_instructions: 1024,
+    max_blocks: 256,
+};
 /// Callees examined below the analyzed function for a return path.
 const MAX_NORETURN_DEPTH: u32 = 2;
 /// Rounds of refinement by noreturn calls and recovered tables.
@@ -2586,7 +2594,8 @@ pub(crate) enum AnalysisProfile {
     PreMachoTypedLsda,
     /// XBE sweeps before kernel import attribution.
     PreXbeKernelImports,
-    /// Sweep v88, with a loader-verified Intel stack-failure edge cut.
+    /// Sweep v88 before 0.2.6, with a loader-verified Intel stack-failure edge
+    /// cut.
     MachoEarlyStackFailure,
     /// Mach-O graphs before nonstandard preserved-register call evidence.
     PreAarch64CalleeWrites,
@@ -2685,6 +2694,14 @@ pub(crate) enum AnalysisProfile {
     /// Identical to `Current` for every other format and architecture;
     /// these keep the analyzer names they had.
     PreOutputs025,
+    /// `Current` as sweeps and one-function commands of 0.2.5 saved it. Plans
+    /// whose semantic key has bit 60 and lacks bit 89 arrive here. In the
+    /// images of [`takes_outputs_026`] calls that do not return are proven at
+    /// most two calls deep and only where nothing continues behind the call.
+    ///
+    /// Identical to `Current` for every other format and architecture; the
+    /// graphs keep the analyzer names they had.
+    PreOutputs026,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2832,6 +2849,7 @@ impl AnalysisProfile {
                 | Self::PreLinuxSyscalls
                 | Self::PreArm32ApcsFrames
                 | Self::PreOutputs025
+                | Self::PreOutputs026
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2875,6 +2893,7 @@ impl AnalysisProfile {
             | Self::PreLinuxSyscalls
             | Self::PreArm32ApcsFrames
             | Self::PreOutputs025
+            | Self::PreOutputs026
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -2920,13 +2939,14 @@ impl AnalysisProfile {
     /// so and every other one as v124 does; sweep v124 arrives as
     /// `PrePeAnySizeDirectory` and keeps the limits its plans were saved
     /// with. On an image of at most `LEGACY_DIRECTORY_ROWS` rows with no
-    /// such row the rules read the same rows. `PreOutputs025` is `Current`
-    /// here: a sweep asks before its profile is resolved
-    /// (`sweep::analyze_candidate`).
+    /// such row the rules read the same rows. `PreOutputs025` and
+    /// `PreOutputs026` are `Current` here: a sweep asks before its profile is
+    /// resolved (`sweep::analyze_candidate`).
     pub(crate) fn pe_unwind_rule(self, image: &Image) -> PeUnwindRule {
         match self {
             Self::Current
             | Self::PreOutputs025
+            | Self::PreOutputs026
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
@@ -3442,10 +3462,10 @@ fn analyze_function_for(
     // sweep of such an image plans a key without the explicit-returns layer
     // and asks for an earlier profile (`PreXbeKernelImports`, which
     // analyzes it as `Current` does), so its graphs keep their bytes.
-    // `PreOutputs025` is what `Current` was before 0.2.5.
+    // `PreOutputs025` and `PreOutputs026` are what `Current` was.
     if matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PreOutputs025
+        AnalysisProfile::Current | AnalysisProfile::PreOutputs025 | AnalysisProfile::PreOutputs026
     ) && graph.format == "elf"
         && matches!(graph.architecture.as_str(), "aarch64" | "arm")
         && !image.elf_sweep_states_returns()
@@ -3464,6 +3484,14 @@ fn analyze_whole_function(
     inferred_arm_mode: Option<ArmMode>,
     code_only: bool,
 ) -> Result<FunctionGraph> {
+    // Only `Current` itself has the rules of 0.2.6. Plans without semantic
+    // bit 89 arrive as `PreOutputs026` or an earlier profile.
+    let outputs_026 = profile == AnalysisProfile::Current
+        && takes_outputs_026(&image.info.format, &image.info.architecture);
+    let profile = match profile {
+        AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
+        profile => profile,
+    };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
     // `PreUnguardedTables`, every other profile that is `Current` here as
@@ -3658,17 +3686,19 @@ fn analyze_whole_function(
     // Only `Current`, `PreAuthSlots`, `PreSystemSummaries` and `PreCalleeKeeps` examine a
     // Mach-O arm64 callee
     // whose first no-return traversal stops at its limits (sweeps from
-    // v158, one-function commands; [`closure_limits`]).
+    // v158, one-function commands; [`closure_limits`]). Code whose calls are
+    // settled since 0.2.6 does from the start.
     let _closure_limits_scope = closure_limits::enter(
-        matches!(
-            profile,
-            AnalysisProfile::Current
-                | AnalysisProfile::PreSystemSummaries
-                | AnalysisProfile::PreAuthSlots
-                | AnalysisProfile::PreBranchProofs
-                | AnalysisProfile::PreDylinkerTables
-                | AnalysisProfile::PreCalleeKeeps
-        ) && macho_arm64,
+        outputs_026
+            || matches!(
+                profile,
+                AnalysisProfile::Current
+                    | AnalysisProfile::PreSystemSummaries
+                    | AnalysisProfile::PreAuthSlots
+                    | AnalysisProfile::PreBranchProofs
+                    | AnalysisProfile::PreDylinkerTables
+                    | AnalysisProfile::PreCalleeKeeps
+            ) && macho_arm64,
     );
     // Mach-O arm64 reads a callee's register summary under the same
     // profile as the caller from v162. Later analyzers model barriers
@@ -3798,9 +3828,11 @@ fn analyze_whole_function(
     // the bounded proof; so do the PE x64 profiles of sweeps v124 and v129,
     // which no ELF input plans.
     // ELF i386, RISC-V, PowerPC and ARM32 images have both from 0.2.5 on.
+    // Mach-O x86-64 settles its calls from 0.2.6 on.
     let noreturn_closure = (matches!(profile, AnalysisProfile::Current)
         && (settles_noreturn_closure(image) || pe_noreturn_closure))
         || macho_noreturn
+        || outputs_026
         || settles_later_elf_calls(image)
         || settles_arm32_calls(image);
     // Only `Current` itself (one-function commands, sweep v134 for ARM32
@@ -3903,8 +3935,8 @@ pub(crate) fn dispatch_forms(
 
 /// Whether an analysis under `profile` reads the jump tables of `image`, a
 /// Mach-O x86-64 file: `AnalysisProfile::Current` itself from 0.2.5 on
-/// (`PreOutputs025` is `Current` without them), and the profile of images
-/// with early stack-failure slots, whose plans are all of this release. A
+/// (`PreOutputs025` is `Current` without them), and the profile of the plans
+/// 0.2.5 made for images with early stack-failure slots. A
 /// member of a fileset or a dyld cache keeps its jumps unresolved
 /// (`Image::read_static_dispatch_table`).
 fn reads_intel_macho_tables(image: &Image, profile: AnalysisProfile) -> bool {
@@ -4101,6 +4133,17 @@ pub(crate) fn settles_call_cycles(format: &str, architecture: &str) -> bool {
     )
 }
 
+/// Whether 0.2.6 changes the graphs of such an image: one analyzer id
+/// (`store::OUTPUTS_026_ANALYZER`) and one bit of the plans (semantic bit 89)
+/// stand for every change of the release, so a kind of image whose graphs
+/// change belongs here and in `sweep::takes_outputs_026`.
+///
+/// Mach-O x86-64: calls that do not return are settled over the direct-call
+/// graph (`noreturn_closure`), as in Mach-O arm64 code.
+pub(crate) fn takes_outputs_026(format: &str, architecture: &str) -> bool {
+    matches!((format, architecture), ("macho", "x86_64"))
+}
+
 /// Whether a call that only reads its own address ([`only_reads_own_address`])
 /// enters no function in the current graphs of such an image, and starts none
 /// in its indexes and sweeps. PowerPC is not among them: its decoder takes a
@@ -4285,6 +4328,13 @@ fn analyze_function_as(
             "early Mach-O analysis has no verified loader evidence"
         );
         Some(slots)
+    } else if noreturn_closure
+        && image.info.format == "macho"
+        && image.info.architecture == "x86_64"
+    {
+        // The name of the import ends such a call too, after a traversal
+        // that went on behind it. The graph is the same.
+        Some(image.macho_early_stack_failure_slots()).filter(|slots| !slots.is_empty())
     } else {
         None
     };
@@ -5645,8 +5695,8 @@ fn refine(
                 changed |= noreturn.insert(address, evidence).is_none();
             }
         }
-        // Mach-O arm64 settles its calls over the closure but does not end
-        // a path at a call that is not proven.
+        // Mach-O code settles its calls over the closure but does not end a
+        // path at a call that is not proven.
         if closure && image.info.format != "macho" {
             // After the calls proved not to return: a call whose callee is
             // not proven, and whose fallthrough is another function's.
@@ -7022,20 +7072,32 @@ pub(crate) fn has_noreturn_name(image: &Image, target: u64, current: bool) -> bo
 /// The evidence a callee's proof gives, and whether it also needs the call
 /// site to show that nothing continues after the call.
 fn proof_evidence(image: &Image, proof: NoReturnProof) -> (String, bool) {
+    let from = if proof.landing_pads {
+        "it and its landing pads"
+    } else {
+        "it"
+    };
     let reason = if !proof.call_free && proof.grounded {
-        // What the tables of a Mach-O image say ([`Image::macho_handler_free`]).
-        let tables = if image.info.format == "macho" {
-            "; LC_FUNCTION_STARTS lists it, and its compact unwind rows name no exception table"
-        } else {
-            ""
+        // What the tables of a Mach-O image say ([`Image::macho_handlers`]).
+        let tables = match (&*image.info.format, &*image.info.architecture) {
+            ("macho", "x86_64") if proof.landing_pads => {
+                "; LC_FUNCTION_STARTS lists it, and its exception table was read"
+            }
+            ("macho", "x86_64") => {
+                "; LC_FUNCTION_STARTS lists it, and its unwind rows name no exception table"
+            }
+            ("macho", _) => {
+                "; LC_FUNCTION_STARTS lists it, and its compact unwind rows name no exception table"
+            }
+            _ => "",
         };
         format!(
-            "every path of the {} instructions reachable from it ends in a call that does not return{tables}",
+            "every path of the {} instructions reachable from {from} ends in a call that does not return{tables}",
             proof.instructions
         )
     } else {
         format!(
-            "none of the {} instructions reachable from it returns",
+            "none of the {} instructions reachable from {from} returns",
             proof.instructions
         )
     };
@@ -7073,6 +7135,10 @@ pub(crate) struct NoReturnProof {
     /// function that itself never returns (GNU `xalloc_die`: `error`,
     /// then `abort`).
     pub grounded: bool,
+    /// The function has an exception table, and the code reached from its
+    /// landing pads was traversed too (Mach-O x86-64, see
+    /// `noreturn_closure`).
+    pub landing_pads: bool,
 }
 
 impl NoReturnProof {
@@ -7735,11 +7801,12 @@ fn proves_no_return(
         if isa.arm_mode().is_some() || !isa.is_aligned(target) {
             return None;
         }
-        let graph = proof_graph(image, target, isa, &BTreeMap::new()).ok()?;
+        let graph = proof_graph(image, target, Reach::default(), isa, &BTreeMap::new()).ok()?;
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
         examine_no_return(
             image,
             target,
+            Reach::default(),
             isa,
             &graph,
             false,
@@ -7759,13 +7826,33 @@ thread_local! {
     static PROOF_GRAPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The graph a no-return proof inspects: the code reachable from `target`
-/// within small bounds, with the calls named in `noreturn` not falling
-/// through. These private graphs are inspected only for bytes, flow and
-/// edges. A published graph always uses the rendering traversal.
+/// Where a no-return proof looks for a return besides the entry of the
+/// function, and how far.
+#[derive(Clone, Copy)]
+struct Reach<'a> {
+    /// The landing pads of a function that has an exception table.
+    pads: Option<&'a [u64]>,
+    limits: Limits,
+}
+
+impl Default for Reach<'_> {
+    fn default() -> Self {
+        Self {
+            pads: None,
+            limits: NORETURN_PROOF_LIMITS,
+        }
+    }
+}
+
+/// The graph a no-return proof inspects: the code reachable from `target` and
+/// from its landing pads within the bounds of `reach`, with the calls named in
+/// `noreturn` not falling through. These private graphs are inspected only for
+/// bytes, flow and edges. A published graph always uses the rendering
+/// traversal.
 fn proof_graph(
     image: &Image,
     target: u64,
+    reach: Reach<'_>,
     isa: InstructionSet,
     noreturn: &BTreeMap<u64, String>,
 ) -> Result<FunctionGraph> {
@@ -7774,8 +7861,8 @@ fn proof_graph(
     analyze_seeded_with_text::<false, false>(
         image,
         target,
-        &[],
-        NORETURN_PROOF_LIMITS,
+        reach.pads.unwrap_or_default(),
+        reach.limits,
         isa,
         &[],
         noreturn,
@@ -7804,6 +7891,7 @@ fn proof_graph(
 fn examine_no_return(
     image: &Image,
     target: u64,
+    reach: Reach<'_>,
     isa: InstructionSet,
     first: &FunctionGraph,
     ended: bool,
@@ -7820,7 +7908,7 @@ fn examine_no_return(
     let graph = if ended || noreturn.is_empty() {
         first
     } else {
-        cut = proof_graph(image, target, isa, &noreturn).ok()?;
+        cut = proof_graph(image, target, reach, isa, &noreturn).ok()?;
         &cut
     };
     let ends = darwin_ends.then(|| darwin_ends::Ends::of(image, isa, graph));
@@ -7951,6 +8039,7 @@ fn examine_no_return(
         instructions: graph.instruction_count,
         call_free,
         grounded,
+        landing_pads: reach.pads.is_some(),
     })
 }
 

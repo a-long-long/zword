@@ -219,8 +219,8 @@ struct ImageTables {
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
-    /// See [`Image::macho_handler_free`].
-    macho_handler_free: OnceLock<Option<MachoHandlerFree>>,
+    /// See [`Image::macho_handlers`].
+    macho_handlers: OnceLock<Option<MachoHandlers>>,
     /// See [`Image::pe_x64_handler_cover`].
     pe_x64_handler_cover: OnceLock<Option<crate::unwind_fragments::PeHandlerCover>>,
     /// See [`Image::noreturn_closure_proof`]: one closure for each
@@ -323,27 +323,53 @@ struct MachoCleanupIndex {
     data_in_code: Vec<Range<u64>>,
 }
 
-/// The functions of an AArch64 Mach-O image that no exception handler covers,
-/// by two of its tables ([`Image::macho_handler_free`]).
+/// What two tables of a Mach-O image say about the exception handlers of its
+/// functions ([`Image::macho_handlers`]).
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct MachoHandlerFree {
+pub(crate) struct MachoHandlers {
     /// `LC_FUNCTION_STARTS`, in address order.
     starts: Box<[u64]>,
-    /// See [`crate::macho_unwind::without_handlers`].
-    ranges: Box<[(u64, u64)]>,
+    /// The code without one: see [`crate::macho_unwind::without_handlers`] and
+    /// [`Image::macho_x64_handler_rows`].
+    free: Box<[(u64, u64)]>,
+    /// The other rows of an x86-64 image.
+    handled: Box<[MachoHandled]>,
 }
 
-impl MachoHandlerFree {
-    /// Whether the image lists a function at `entry`, and that function and
-    /// each of `calls` lie in rows without an exception table.
+/// Unwind information of an x86-64 Mach-O image that names an exception table
+/// for the code of `range`, or does not say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MachoHandled {
+    pub(crate) range: std::ops::Range<u64>,
+    /// The table, where it is known.
+    pub(crate) table: Option<u64>,
+}
+
+impl MachoHandlers {
+    /// Whether the image lists a function at `entry`, and it is known of that
+    /// function and each of `calls` what handles an exception there: nothing,
+    /// or landing pads that the caller has looked at, those of the row that
+    /// starts with the function ([`Self::handled`]).
     pub(crate) fn covers(&self, entry: u64, mut calls: impl Iterator<Item = u64>) -> bool {
-        let free = |address: u64| {
-            let after = self.ranges.partition_point(|range| range.0 <= address);
-            after
-                .checked_sub(1)
-                .is_some_and(|index| address < self.ranges[index].1)
+        let own = self.handled(entry).filter(|row| row.range.start == entry);
+        let known = |address: u64| {
+            let after = self.free.partition_point(|range| range.0 <= address);
+            own.is_some_and(|row| row.range.contains(&address))
+                || after
+                    .checked_sub(1)
+                    .is_some_and(|index| address < self.free[index].1)
         };
-        self.starts.binary_search(&entry).is_ok() && free(entry) && calls.all(free)
+        self.starts.binary_search(&entry).is_ok() && known(entry) && calls.all(known)
+    }
+
+    /// The row with an exception table, or with one that is not known, that
+    /// covers `address`.
+    pub(crate) fn handled(&self, address: u64) -> Option<&MachoHandled> {
+        let after = self
+            .handled
+            .partition_point(|row| row.range.start <= address);
+        let row = &self.handled[after.checked_sub(1)?];
+        row.range.contains(&address).then_some(row)
     }
 }
 
@@ -5269,23 +5295,27 @@ impl Image {
         })
     }
 
-    /// The code of a standalone AArch64 Mach-O image that no exception handler
-    /// covers, as two of its tables say it: a function that
+    /// The code of a standalone AArch64 or x86-64 Mach-O image that no
+    /// exception handler covers, as two of its tables say it: a function that
     /// `LC_FUNCTION_STARTS` lists, in rows of the compact-unwind index that
     /// describe its frame and name no exception table
-    /// ([`crate::macho_unwind::without_handlers`]). None where one of the
-    /// tables is missing or does not read. Read once; only the no-return
-    /// closure of `analysis::settles_call_cycles` asks.
-    pub(crate) fn macho_handler_free(&self) -> Option<&MachoHandlerFree> {
+    /// ([`crate::macho_unwind::without_handlers`]); in x86-64 code also where a
+    /// frame description says it, and with the rows that name a table
+    /// ([`Self::macho_x64_handler_rows`]). None where one of the tables is
+    /// missing or does not read. Read once; only the no-return closure asks.
+    pub(crate) fn macho_handlers(&self) -> Option<&MachoHandlers> {
         self.function_evidence
-            .macho_handler_free
+            .macho_handlers
             .get_or_init(|| {
-                let ranges = self
-                    .with_macho_compact_unwind(|base, compact, _| {
+                let (free, handled) = if self.info.architecture == "x86_64" {
+                    self.macho_x64_handler_rows()?
+                } else {
+                    let free = self.with_macho_compact_unwind(|base, compact, _| {
                         crate::macho_unwind::without_handlers(base, compact)
                             .map_err(|reason| anyhow!(reason))
-                    })
-                    .ok()??;
+                    });
+                    (free.ok()??, Vec::new())
+                };
                 let mut starts: Vec<u64> = self
                     .runtime_function_rows(
                         crate::discovery::MAX_DISCOVERY_CANDIDATES,
@@ -5297,12 +5327,86 @@ impl Image {
                     .map(|start| start.address)
                     .collect();
                 starts.sort_unstable();
-                Some(MachoHandlerFree {
+                Some(MachoHandlers {
                     starts: starts.into(),
-                    ranges: ranges.into(),
+                    free: free.into(),
+                    handled: handled.into(),
                 })
             })
             .as_ref()
+    }
+
+    /// The code of an x86-64 Mach-O image by what its unwind information says
+    /// about exception tables: the ranges it names none for, where a call has
+    /// no landing pad in its own function, and the others. Both are in address
+    /// order.
+    ///
+    /// A row of the compact-unwind index says so where it describes the frame
+    /// itself and names neither a table nor a personality routine. One that
+    /// leaves the frame to the `.eh_frame` section, or has no unwind
+    /// information, says nothing: there, and in an image without an index, the
+    /// frame description that starts at the same address does, if it names no
+    /// language-specific data area.
+    fn macho_x64_handler_rows(&self) -> Option<(Vec<(u64, u64)>, Vec<MachoHandled>)> {
+        use crate::unwind_fragments::{CieCache, describe_with};
+        const UNKNOWN: Result<Option<u64>, ()> = Err(());
+        let tables = self.macho_exception_rows().ok()??;
+        let compact = tables.compact.ok()?;
+        let frames = tables.frames.ok().flatten();
+        let frames = frames.as_ref().map_or(&[][..], |frames| &frames.rows);
+        let mut cies = CieCache::default();
+        let mut framed = |start: u64, fde: u64| {
+            let read = |at: u64, limit: usize| {
+                self.read_mapped_prefix(at, limit)
+                    .ok()
+                    .map(|mapped| mapped.bytes)
+            };
+            let frame = describe_with(&mut cies, start, fde, read)?;
+            Some((frame.end, frame.lsda.transpose().or(UNKNOWN)))
+        };
+        let (mut free, mut handled) = (Vec::new(), Vec::new());
+        let mut put = |start: u64, end: u64, table: Result<Option<u64>, ()>| match table {
+            Ok(None) => free.push((start, end)),
+            known => handled.push(MachoHandled {
+                range: start..end,
+                table: known.ok().flatten(),
+            }),
+        };
+        let Some(rows) = compact else {
+            for (index, &(start, fde)) in frames.iter().enumerate() {
+                // One that does not read reaches to the next.
+                let next = frames.get(index + 1).map_or(start + 1, |next| next.0);
+                let (end, table) = framed(start, fde).unwrap_or((next, UNKNOWN));
+                put(start, end, table);
+            }
+            return Some((free, handled));
+        };
+        for row in rows {
+            let listed = row.table.map(|(_, table)| table);
+            let named = row.unlisted || row.personality;
+            // The unwinder takes the table of a function that the index
+            // leaves to its frame description from there.
+            let frame = row.framed.then(|| {
+                let at = frames.binary_search_by_key(&row.start, |frame| frame.0);
+                at.ok().and_then(|at| framed(row.start, frames[at].1))
+            });
+            match frame.flatten() {
+                Some((end, table)) => {
+                    let table = table.and_then(|table| {
+                        let agrees = listed.is_none_or(|listed| table == Some(listed))
+                            && !(named && table.is_none());
+                        if agrees { Ok(table) } else { UNKNOWN }
+                    });
+                    put(row.start, end, table);
+                }
+                None if row.in_frames || named && listed.is_none() => {
+                    put(row.start, row.end, UNKNOWN);
+                }
+                None if listed.is_some() || !row.framed => put(row.start, row.end, Ok(listed)),
+                None => {}
+            }
+        }
+        Some((free, handled))
     }
 
     fn macho_compact_unwind_starts(

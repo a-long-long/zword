@@ -123,15 +123,10 @@ fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &
     for (earlier, later) in before.iter().zip(&after) {
         assert_eq!(earlier.address, later.address);
         assert_eq!(earlier.status, later.status);
-        // The v194 plan with bit 60 reads jump tables: its graphs, and the
-        // texts that name them, are its own. The analysis of v88 has one
-        // name.
-        let one_analysis = name == MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE;
+        // New plans analyze as 0.2.6 does: their graphs, and the texts that
+        // name them, are their own.
         assert!(earlier.graph_artifact_id.is_some());
-        assert_eq!(
-            earlier.graph_artifact_id == later.graph_artifact_id,
-            one_analysis
-        );
+        assert_ne!(earlier.graph_artifact_id, later.graph_artifact_id);
         if later.address == address {
             assert_eq!(later.status, SweepResultStatus::Complete);
             assert_ne!(
@@ -184,7 +179,7 @@ fn dyld_v194_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<()> 
 }
 
 #[test]
-fn verified_v88_reuses_a_saved_graph_but_recovers_the_scalar_return() -> Result<()> {
+fn verified_v88_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<()> {
     let mut bytes = include_bytes!("../../../tests/fixtures/macho_scalar/stack.macho").to_vec();
     // The only chained word is a plain bind. Its representation is the
     // same in formats 2 and 6. The early verifier requires format 6.
@@ -308,7 +303,7 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         // are checked here, and the v206 plan beside them at the end.
         let name = if view { name } else { SWEEP_PROFILE };
         let [current, system, first, old] = &scalar_keys(name);
-        let current = &with_outputs_025(current.clone());
+        let current = &with_outputs_026(with_outputs_025(current.clone()));
         assert_eq!(*current, current_rendering(cpu.newest_key(name)));
         assert_eq!(*first, with_scalar_floats(old.clone()));
         assert_eq!(first.semantic_profile ^ old.semantic_profile, 1 << 118);

@@ -71,6 +71,102 @@ pub fn process_exists(pid: u32) -> Option<bool> {
 /// platform has one and reports it. `RLIM_INFINITY` reads as `u64::MAX`.
 #[cfg(unix)]
 pub fn open_file_limit() -> Option<u64> {
+    open_file_limits().map(|limit| descriptors(limit.rlim_cur))
+}
+
+/// The soft limit on open file descriptors this process started with, once
+/// [`raise_open_file_limit`] has raised it.
+#[cfg(unix)]
+static STARTED_WITH: std::sync::Mutex<Option<libc::rlim_t>> = std::sync::Mutex::new(None);
+
+/// Raise the soft limit on open file descriptors of this process to `wanted`,
+/// or as far towards it as the system allows, and return the soft limit that
+/// then holds. It is never lowered, and the hard limit is left alone. The
+/// processes [`spawn`] starts do not inherit it.
+#[cfg(unix)]
+pub fn raise_open_file_limit(wanted: u64) -> Option<u64> {
+    // Held throughout: two threads that read the old limit could set the
+    // lower one last.
+    let mut started_with = STARTED_WITH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let held = open_file_limits()?;
+    let raised = raise_towards(held, wanted, |limit| {
+        // SAFETY: setrlimit reads one rlimit through the pointer, which
+        // names a live value of that type.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) == 0 }
+    });
+    if raised {
+        started_with.get_or_insert(held.rlim_cur);
+    }
+    // macOS may take a limit and hold less.
+    open_file_limit()
+}
+
+/// Whether `set` took a soft limit above that of `held`: `wanted`, or what
+/// macOS takes.
+#[cfg(unix)]
+fn raise_towards(
+    held: libc::rlimit,
+    wanted: u64,
+    mut set: impl FnMut(&libc::rlimit) -> bool,
+) -> bool {
+    /// `OPEN_MAX` of macOS, which reports an unlimited hard limit and has
+    /// refused a soft one above this.
+    const TAKEN_BY_MACOS: u64 = 10_240;
+    [wanted, wanted.min(TAKEN_BY_MACOS)]
+        .into_iter()
+        .map(|wanted| wanted.min(descriptors(held.rlim_max)))
+        .filter(|&wanted| wanted > descriptors(held.rlim_cur))
+        .any(|wanted| {
+            set(&libc::rlimit {
+                rlim_cur: wanted as libc::rlim_t,
+                rlim_max: held.rlim_max,
+            })
+        })
+}
+
+/// Start `command`. The process gets the soft limit on open file descriptors
+/// this one started with, also where [`raise_open_file_limit`] raised it.
+pub fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    // Held until the process has started, so that no other thread raises the
+    // limit in between.
+    #[cfg(unix)]
+    let started_with = STARTED_WITH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    #[cfg(unix)]
+    if let Some(soft) = *started_with {
+        use std::os::unix::process::CommandExt;
+        let restore = move || {
+            if let Some(mut limit) = open_file_limits() {
+                limit.rlim_cur = soft;
+                // SAFETY: setrlimit reads one rlimit through the pointer,
+                // which names a live value of that type.
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+            }
+            Ok(())
+        };
+        // SAFETY: the hook runs in the forked child before exec and only
+        // calls getrlimit and setrlimit on a value of its own (system calls,
+        // no allocation and no lock).
+        unsafe { command.pre_exec(restore) };
+    }
+    command.spawn()
+}
+
+#[cfg(unix)]
+fn descriptors(limit: libc::rlim_t) -> u64 {
+    if limit == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        limit as u64
+    }
+}
+
+/// `RLIMIT_NOFILE`, when the platform reports it.
+#[cfg(unix)]
+fn open_file_limits() -> Option<libc::rlimit> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit writes one rlimit through the pointer, which names
     // a live local of that type.
@@ -79,12 +175,89 @@ pub fn open_file_limit() -> Option<u64> {
         return None;
     }
     // SAFETY: getrlimit succeeded and filled the value.
-    let limit = unsafe { limit.assume_init() };
-    Some(if limit.rlim_cur == libc::RLIM_INFINITY {
-        u64::MAX
-    } else {
-        limit.rlim_cur as u64
-    })
+    Some(unsafe { limit.assume_init() })
+}
+
+#[cfg(all(test, unix))]
+mod open_file_tests {
+    use super::*;
+
+    /// Other tests of the process may raise the limit meanwhile, so nothing
+    /// here relies on it staying as it is.
+    #[test]
+    fn the_open_file_limit_is_raised_and_never_lowered() {
+        let before = open_file_limits().unwrap();
+        let (soft, hard) = (descriptors(before.rlim_cur), descriptors(before.rlim_max));
+        let wanted = soft.saturating_add(8);
+        let raised = raise_open_file_limit(wanted).unwrap();
+        assert!(raised >= soft);
+        if soft < 10_000 {
+            assert!(raised >= wanted.min(hard), "{soft} {hard} {raised}");
+        }
+        assert!(open_file_limit().unwrap() >= raised);
+        assert!(raise_open_file_limit(1).unwrap() >= raised);
+        let after = open_file_limits().unwrap();
+        assert_eq!(descriptors(after.rlim_max), hard);
+    }
+
+    #[test]
+    fn a_refused_limit_leaves_the_old_one() {
+        let held = |soft, hard| libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: hard,
+        };
+        let asked = |held, wanted, most: u64| {
+            let mut asked = Vec::new();
+            let raised = raise_towards(held, wanted, |limit| {
+                assert_eq!(limit.rlim_max, held.rlim_max);
+                asked.push(descriptors(limit.rlim_cur));
+                descriptors(limit.rlim_cur) <= most
+            });
+            (raised, asked)
+        };
+        // Taken as asked for, and as far as the hard limit.
+        assert_eq!(
+            asked(held(1024, 524_288), 24_000, u64::MAX),
+            (true, vec![24_000])
+        );
+        assert_eq!(
+            asked(held(1024, 4096), 24_000, u64::MAX),
+            (true, vec![4096])
+        );
+        // macOS: no hard limit, and none above `OPEN_MAX` taken.
+        assert_eq!(
+            asked(held(256, libc::RLIM_INFINITY), 24_000, 10_240),
+            (true, vec![24_000, 10_240])
+        );
+        // Refused altogether.
+        assert_eq!(
+            asked(held(1024, 524_288), 24_000, 0),
+            (false, vec![24_000, 10_240])
+        );
+        // Nothing to raise.
+        assert_eq!(asked(held(1024, 1024), 24_000, u64::MAX), (false, vec![]));
+        assert_eq!(asked(held(1024, 524_288), 1024, u64::MAX), (false, vec![]));
+    }
+
+    /// A process started after the limit was raised has the old one.
+    #[test]
+    fn a_started_process_has_the_limit_this_one_started_with() {
+        let shown = || {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "ulimit -Sn"])
+                .stdout(std::process::Stdio::piped());
+            let output = spawn(&mut command).unwrap().wait_with_output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let before = shown();
+        let raised = raise_open_file_limit(open_file_limit().unwrap().saturating_add(8));
+        assert_eq!(shown(), before);
+        if STARTED_WITH.lock().unwrap().is_some() {
+            assert_ne!(raised.unwrap().to_string(), before);
+        }
+    }
 }
 
 /// How often the parent samples a macOS worker's physical footprint while

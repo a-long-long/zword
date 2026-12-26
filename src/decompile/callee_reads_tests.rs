@@ -867,6 +867,39 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(!remembered(&reads));
 }
 
+/// Answers whose callers have all been started are forgotten, and those of
+/// functions without a known caller stay. The pass over them comes again
+/// once a quarter as many have come to those that stayed: 10,000 answers
+/// that never settle are looked at a few times each, not once per call.
+#[test]
+fn settled_signatures_are_forgotten_in_time_proportional_to_their_number() {
+    const KEPT: usize = 100;
+    let reads = StoredReads::new(PathBuf::from("unused"), "unused".to_owned());
+    let profile: ProfileId = 1;
+    // Every fourth function settles, once 50 later ones have come.
+    let settles = |entry: u64| entry.is_multiple_of(4);
+    let mut looked_at = 0;
+    let mut most = 0;
+    for entry in 0..10_000 {
+        reads.publish_signature(entry, &[profile], None);
+        reads.forget_signatures(KEPT, |known| {
+            looked_at += 1;
+            settles(known) && known + 50 <= entry
+        });
+        most = most.max(reads.signatures.lock().unwrap().len());
+        if entry < KEPT as u64 {
+            assert_eq!(looked_at, 0, "a small reader keeps every answer");
+        }
+    }
+    assert!(looked_at < 10 * 10_000, "{looked_at} looks");
+    // Past those that stay, a quarter of them and the 50 not settled yet.
+    assert!(most <= 7_500 * 5 / 4 + 50, "{most} answers held");
+    for entry in 0..10_000 {
+        assert!(reads.knows_signature(entry, profile) || settles(entry));
+    }
+    assert!(!reads.knows_signature(0, profile));
+}
+
 #[test]
 fn arm32_tail_evidence_matches_the_v134_fallback_with_or_without_user_entries() {
     use crate::annotations::{Source, tools::Writer};
@@ -1627,6 +1660,78 @@ fn a_function_that_hands_floats_on_passes_them() {
             .unwrap();
         assert!(raised.read != 0 || raised.open != 0, "{raised:?}");
         assert!(reads.passes_floats(address("own_raised"), sysv, &mut |_| None));
+    }
+}
+
+/// Which functions of a call cycle pass a floating-point value
+/// (`tests/fixtures/float_calls/cycle.s`) does not depend on what was asked
+/// before, nor on the number of threads that ask. `pick` hands its argument on
+/// to `many` and to `store`, which takes it; `many` calls so many others that
+/// the reads of `pick` as a whole end in front of `store`.
+#[test]
+fn a_call_cycle_passes_floats_whatever_was_asked_first() {
+    const FILE: &[u8] = include_bytes!("../../tests/fixtures/float_calls/cycle.so");
+    const SYSV: CallConvention = CallConvention::SysvAmd64;
+    fn passes(reads: &StoredReads, at: u64) -> bool {
+        reads.passes_floats(at, SYSV, &mut |_| None)
+    }
+    fn whole(reads: &StoredReads, at: u64) -> bool {
+        let reads = reads.vector_argument_reads(at, SYSV, &mut |_| None);
+        reads.unwrap().passes()
+    }
+    let open = || Image::open_snapshot_bytes("cycle.so".as_ref(), FILE.into()).unwrap();
+    let symbols = open().function_symbols(1 << 10).unwrap();
+    let address = |name: &str| {
+        let mut all = symbols.entries.values();
+        let found = all.find(|symbol| symbol.name.as_deref() == Some(name));
+        found.unwrap_or_else(|| panic!("{name}")).address
+    };
+    let names = [
+        "alone", "beside", "behind", "pick", "many", "store", "step_0",
+    ];
+    let entries = names.map(address);
+    let expected = [true, false, true, true, false, true, false];
+    for (&entry, expected) in entries.iter().zip(expected) {
+        assert_eq!(
+            passes(&StoredReads::of_image(open()), entry),
+            expected,
+            "0x{entry:x}"
+        );
+    }
+    assert!(!whole(&StoredReads::of_image(open()), address("pick")));
+    for first in 0..entries.len() {
+        let questions: [fn(&StoredReads, u64) -> bool; 2] = [passes, whole];
+        for asked in questions {
+            let reads = StoredReads::of_image(open());
+            asked(&reads, entries[first]);
+            for step in 1..=entries.len() {
+                let at = (first + step) % entries.len();
+                assert_eq!(
+                    passes(&reads, entries[at]),
+                    expected[at],
+                    "{} behind {}",
+                    names[at],
+                    names[first]
+                );
+            }
+        }
+        for threads in [2, 3, 8] {
+            let reads = StoredReads::of_image(open());
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let (reads, entries) = (&reads, &entries);
+                    scope.spawn(move || {
+                        for step in 0..entries.len() {
+                            let at = (first + thread * 3 + step) % entries.len();
+                            if step % 2 == 1 {
+                                whole(reads, entries[at]);
+                            }
+                            assert_eq!(passes(reads, entries[at]), expected[at], "{}", names[at]);
+                        }
+                    });
+                }
+            });
+        }
     }
 }
 

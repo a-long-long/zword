@@ -143,16 +143,22 @@ const CURRENT_SINCE_024: [&str; 4] = [
 
 /// The names whose plans analyze as one-function commands do since 0.2.5
 /// only: with semantic bit 60. 0.2.4 analyzed them under an earlier profile.
+/// A plan of 0.2.5 has that of its release (`PreOutputs026`).
 const CURRENT_WITH_THE_OUTPUTS: [&str; 3] = [
     MACHO_VIEW_SWEEP_PROFILE,
     MACHO_SLICE_SWEEP_PROFILE,
     PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
 ];
 
+/// The name whose plans do so since 0.2.6 only: with semantic bit 89.
+const CURRENT_WITH_THE_LATER_OUTPUTS: &str = MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE;
+
 /// Every sweep version from v46 on, and what its plans analyze under. A plan
 /// without semantic bit 60 never analyzes under `Current`, which has moved
 /// since it was made: the names 0.2.4 analyzed under its own keep that one
-/// (`PreOutputs025`), and the others the earlier analyzer they name.
+/// (`PreOutputs025`), and the others the earlier analyzer they name. Nor does
+/// one of 0.2.5, which has bit 60 and lacks bit 89 (`PreOutputs026`), or a new
+/// one of code that takes no bit 89.
 ///
 /// The names are read from the source, so a version added later fails here
 /// until it is decided what its plans analyze under. One that the match in
@@ -196,7 +202,7 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
             prior == AnalysisProfile::PreOutputs025,
             decided.is_some(),
             "{at}: decide what its plans keep when `Current` moves, and list it here. If \
-             `Current` has moved since 0.2.5, `callee_reads::landing_pad_analysis_profile` \
+             `Current` has moved since 0.2.6, `callee_reads::landing_pad_analysis_profile` \
              needs a step of its own: it reads the landing pads of every plan"
         );
         // Only the v134 name has plans of two analyzers without the bit.
@@ -212,12 +218,26 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
             // Of the plans under the v70 name only those of ELF i386 images
             // read `Current`: the one CPU whose keys have bit 104.
             let i386 = name == SWEEP_PROFILE && *cpu == SnapshotCpu::I386;
-            let expected =
-                if decided.is_some() || i386 || CURRENT_WITH_THE_OUTPUTS.contains(&&*name) {
-                    AnalysisProfile::Current
-                } else {
-                    prior
-                };
+            let current = decided.is_some() || i386 || CURRENT_WITH_THE_OUTPUTS.contains(&&*name);
+            let at_025 = if current {
+                AnalysisProfile::PreOutputs026
+            } else {
+                prior
+            };
+            let released = cpu.outputs_025_rendering_key(&name);
+            let marked = takes_outputs_026(&released);
+            assert_eq!(marked, cpu.rendering_key(&name) != released, "{at}");
+            assert!(
+                analysis(released)? == at_025,
+                "{at} {cpu:?}: a plan of 0.2.5 moves with `Current`"
+            );
+            let later = name == CURRENT_WITH_THE_LATER_OUTPUTS;
+            assert!(marked || !later);
+            let expected = if marked && (current || later) {
+                AnalysisProfile::Current
+            } else {
+                at_025
+            };
             assert!(fresh == expected, "{at} {cpu:?}");
             if i386 {
                 let without = analysis(cpu.prior_rendering_key(&name))?;
@@ -341,7 +361,7 @@ fn pad_of(text: &str) -> (String, bool) {
 
 /// The analyzer version and the text of the function at `address` in the
 /// sweep `id`, which is run to its end.
-fn swept(fixture: &Fixture, id: &str, address: u64) -> Result<(String, String)> {
+pub(super) fn swept(fixture: &Fixture, id: &str, address: u64) -> Result<(String, String)> {
     let (root, binary_id) = (&fixture.root, &fixture.binary_id);
     while run_sweep_slice(root, binary_id, id, 32)?.pending > 0 {}
     let row = read_sweep_page(root, binary_id, id, 0, 64)?
@@ -455,7 +475,12 @@ fn closure_plans_settle_call_cycles_with_the_bit_alone() -> Result<()> {
     ] {
         let fresh = cpu.rendering_key(name);
         assert_ne!(fresh.semantic_profile & BIT, 0, "{name}");
-        assert!(analysis(fresh)? == AnalysisProfile::Current, "{name}");
+        let current = if cpu == SnapshotCpu::X64 {
+            AnalysisProfile::Current
+        } else {
+            AnalysisProfile::PreOutputs026
+        };
+        assert!(analysis(fresh)? == current, "{name}");
         assert!(
             analysis(cpu.prior_rendering_key(name))? == AnalysisProfile::PreOutputs025,
             "{name}"
@@ -565,7 +590,9 @@ fn every_new_plan_carries_the_outputs_over_its_024_key() {
         assert!(!cpus.is_empty(), "{name}");
         for cpu in cpus {
             let at = format!("{name} {cpu:?}");
-            let fresh = cpu.rendering_key(name);
+            // Bit 89 stands over the bit where a plan has it
+            // (`outputs_026_keys`).
+            let fresh = cpu.outputs_025_rendering_key(name);
             let prior = cpu.prior_rendering_key(name);
             assert_eq!(prior.semantic_profile & BIT, 0, "{at}");
             // The key of i386 ELF plans takes the readable layout as well.
@@ -627,7 +654,10 @@ fn every_new_plan_carries_the_outputs_over_its_024_key() {
                     .iter()
                     .position(|key| key.semantic_profile & BIT == 0)
                     .unwrap();
-                assert_eq!(first_old, cpus.len(), "{at}");
+                let newer =
+                    |cpu: &&SnapshotCpu| takes_outputs_026(&cpu.outputs_025_rendering_key(name));
+                let later = cpus.iter().filter(newer).count();
+                assert_eq!(first_old, cpus.len() + later, "{at}");
                 assert!(
                     keys[first_old..]
                         .iter()
@@ -723,7 +753,7 @@ fn sweeps_of_intel_macho_files_show_the_switches_of_one_function_alone() -> Resu
         fixture.binary_id = id;
         for entry in [GUARDED, MASKED] {
             let (analyzer, swept) = swept(&fixture, &plan.sweep_id, entry)?;
-            assert!(analyzer.ends_with("+reachable-disassembly-outputs-025-v1"));
+            assert!(analyzer.ends_with("+reachable-disassembly-outputs-026-v1"));
             assert_eq!(swept.matches("switch (").count(), 1, "{swept}");
             assert_eq!(swept.matches("case ").count(), 4, "{swept}");
             assert!(!swept.contains("__jump_indirect"), "{swept}");

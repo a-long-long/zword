@@ -669,7 +669,7 @@ impl PendingSpool {
     }
 
     fn append(&mut self, encoded: &[u8]) -> Result<SpilledRow> {
-        const MAX_SPOOL_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_SPOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
         let bytes = encoded.len() as u64;
         let end = self
             .bytes
@@ -805,9 +805,13 @@ impl StagedPseudocodeExport {
             // Other workers can finish later candidates before the row the
             // writer needs. Keep the existing memory budget for encoded rows.
             // Only a private file export can spill additional bodies.
+            // A sweep that analyzes callees before their callers can keep most
+            // rows of a large image back until an early one is done: about 60
+            // bytes of memory for each, and its row in the scratch file.
             const MAX_PENDING_ROWS: usize = 256;
             const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
-            const MAX_SPOOLED_ROWS: usize = if cfg!(test) { 400 } else { 65_536 };
+            const MAX_SPOOLED_ROWS: usize = if cfg!(test) { 400 } else { 1 << 20 };
+            const MAX_CHECKED_ROWS: usize = 1 << 14;
             let spill = committed.is_some() && matches!(&self.sink, ExportSink::File(_));
             let row_limit = if spill {
                 MAX_SPOOLED_ROWS
@@ -840,7 +844,12 @@ impl StagedPseudocodeExport {
                 // The committed pack owns the text. Bound these heap-backed
                 // descriptors separately from the offset-only spool index.
                 ensure!(
-                    self.checked_pending < MAX_PENDING_ROWS,
+                    self.checked_pending
+                        < if spill {
+                            MAX_CHECKED_ROWS
+                        } else {
+                            MAX_PENDING_ROWS
+                        },
                     "fresh export checked row limit reached"
                 );
                 self.checked_pending += 1;
@@ -960,7 +969,7 @@ impl StagedPseudocodeExport {
     }
 
     pub(super) fn record_pack(&mut self, pack: ExportPackDigest) -> Result<()> {
-        const MAX_FRESH_PACKS: usize = 4_096;
+        const MAX_FRESH_PACKS: usize = 1 << 16;
         ensure!(
             self.evidence.packs.len() < MAX_FRESH_PACKS,
             "fresh export pack limit reached"
@@ -973,7 +982,7 @@ impl StagedPseudocodeExport {
         archive: &mut Option<Self>,
         batch: &sweep_results::StagedBatch,
     ) -> Result<()> {
-        const MAX_FRESH_BATCHES: usize = 4_096;
+        const MAX_FRESH_BATCHES: usize = 1 << 16;
         if let Some(staged) = archive {
             ensure!(
                 staged.evidence.results.len() < MAX_FRESH_BATCHES,

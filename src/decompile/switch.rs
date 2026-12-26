@@ -73,6 +73,11 @@ pub struct Switch {
     pub image: Vec<(u64, u8)>,
     /// The evidence takes something beyond its bytes for granted.
     pub assumed: bool,
+    /// The selector is read at the jump, so nothing defined in front of it
+    /// may take over its variable (`emit::coalesce`, semantic profile bit
+    /// 89). The jump itself reads only the address, which is often computed in
+    /// the selector's register.
+    pub read_at_jump: bool,
 }
 
 /// The switches of a function, by dispatch block.
@@ -628,6 +633,7 @@ fn recover_one(
         cases,
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
     })
 }
 
@@ -711,6 +717,7 @@ fn recover_masked(
         cases,
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
     })
 }
 

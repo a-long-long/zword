@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use crate::analysis::{AnalysisStatus, Limits};
 use crate::decompile::hir::{Op, Terminator, VarId};
+use crate::decompile::id_hash::make_room_and;
 use crate::decompile::ssa_build::{self, BuildOptions};
 use crate::ir::{
     CallConvention, ControlTarget, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value,
@@ -123,8 +124,8 @@ pub(crate) struct Summary {
 
 /// Summaries one capture keeps, for one image at a time.
 const MAX_CACHED_SUMMARIES: usize = 1 << 16;
-/// Fingerprint bytes one capture keeps; the cache starts over beyond it, so
-/// that callees of hostile size cannot grow it without bound.
+/// Fingerprint bytes one capture keeps, so that callees of hostile size
+/// cannot grow the cache without bound.
 const MAX_CACHED_BYTES: usize = 16 << 20;
 /// Bytes at a callee's start read for the cache's image key.
 const CHECKED_BYTES: usize = 64;
@@ -169,7 +170,7 @@ impl Cache {
     }
 
     /// Keep `summary` of `target`, within [`MAX_CACHED_SUMMARIES`] and
-    /// [`MAX_CACHED_BYTES`]: the cache starts over when either would be
+    /// [`MAX_CACHED_BYTES`]: the cache drops others until neither would be
     /// exceeded, and a fingerprint larger than the byte bound is not kept.
     fn remember(&mut self, target: (u64, u32), fingerprint: Arc<Fingerprint>, summary: Summary) {
         let size = fingerprint_bytes(&fingerprint);
@@ -179,9 +180,14 @@ impl Cache {
         if let Some((old, _)) = self.summaries.remove(&target) {
             self.bytes -= fingerprint_bytes(&old);
         }
-        if self.summaries.len() >= MAX_CACHED_SUMMARIES || self.bytes + size > MAX_CACHED_BYTES {
-            self.summaries.clear();
-            self.bytes = 0;
+        while !self.summaries.is_empty()
+            && (self.summaries.len() >= MAX_CACHED_SUMMARIES
+                || self.bytes + size > MAX_CACHED_BYTES)
+        {
+            let bytes = &mut self.bytes;
+            make_room_and(&mut self.summaries, |(fingerprint, _)| {
+                *bytes -= fingerprint_bytes(fingerprint);
+            });
         }
         self.summaries
             .insert(target, (fingerprint, Held::from(summary)));

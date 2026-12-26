@@ -12,7 +12,7 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-Keep your store when upgrading from 0.2.4. You must [prepare sweeps again](release-0.2.5.md#upgrading-a-store) to use them with 0.2.5.
+Keep your store when upgrading from 0.2.5. You must [prepare sweeps again](release-0.2.6.md#upgrading-a-store) to use them with 0.2.6.
 
 The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
@@ -131,9 +131,9 @@ and extraction commands work for both public and private builds.
 
 ## Desktop preview
 
-`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.5 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.6 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
 
-**Windows.** Download the separate desktop preview from the 0.2.5 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the separate desktop preview from the 0.2.6 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
 
@@ -188,7 +188,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.5 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.6 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 

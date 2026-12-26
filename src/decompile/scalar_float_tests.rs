@@ -50,6 +50,7 @@ fn arithmetic_reads_two_scalar_arguments_and_returns_their_lane() {
                     status.profile.id ^ now.profile.id,
                     if format == "elf" {
                         (1 << 60)
+                            | (1 << 89)
                             | (1 << 93)
                             | (1 << 94)
                             | (1 << 96)
@@ -58,7 +59,7 @@ fn arithmetic_reads_two_scalar_arguments_and_returns_their_lane() {
                             | (1 << 107)
                             | (1 << 108)
                     } else {
-                        1 << 60
+                        (1 << 60) | (1 << 89)
                     }
                 );
                 assert_eq!(status.decompilation.text(), now.decompilation.text());
@@ -158,7 +159,10 @@ fn visible_upper_lanes_mixed_precision_and_calls_keep_the_full_registers() {
         &pipeline::Context::for_profile(profile::before_ssa_provenance()),
     );
     assert_eq!(old.profile.id, prior.profile.id);
-    assert_eq!(prior.profile.id ^ now.profile.id, (1 << 105) | (1 << 60));
+    assert_eq!(
+        prior.profile.id ^ now.profile.id,
+        (1 << 105) | (1 << 60) | (1 << 89)
+    );
     assert_eq!(prior.decompilation.text(), now.decompilation.text());
     assert_eq!(old.decompilation.text(), now.decompilation.text());
 }

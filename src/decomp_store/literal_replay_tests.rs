@@ -408,6 +408,7 @@ fn named_load(
         status.profile.id ^ new.profile.id,
         if version == 7 {
             (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 96)
@@ -415,6 +416,8 @@ fn named_load(
                 | (1 << 106)
                 | (1 << 107)
                 | (1 << 108)
+        } else if graph.architecture == "x86_64" {
+            (1 << 60) | (1 << 89)
         } else {
             1 << 60
         }

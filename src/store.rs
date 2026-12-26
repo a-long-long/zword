@@ -291,6 +291,13 @@ const CALL_CYCLES_ANALYZER: &str =
 const OUTPUTS_025_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-outputs-025-v1");
 
+/// `AnalysisProfile::Current` from 0.2.6 on, for the images whose graphs the
+/// release changes (`analysis::takes_outputs_026`): again one name for all its
+/// changes, as semantic bit 89 is one bit for its text and its plans. Plans of
+/// 0.2.5 arrive as `AnalysisProfile::PreOutputs026` and keep the name they had.
+const OUTPUTS_026_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-outputs-026-v1");
+
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
 // the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
 // (`analysis::noreturn_closure_applies`) together when renumbering. ----
@@ -632,6 +639,16 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    // Only `Current` itself has the graphs of 0.2.6; below it is that of 0.2.5.
+    if profile == AnalysisProfile::Current
+        && crate::analysis::takes_outputs_026(format, architecture)
+    {
+        return OUTPUTS_026_ANALYZER;
+    }
+    let profile = match profile {
+        AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
+        profile => profile,
+    };
     // Only `Current` itself settles call cycles to the end; every profile
     // below, also one that is `Current` for this format, names what it was.
     if profile == AnalysisProfile::Current
@@ -4279,6 +4296,7 @@ fn current_manifest(
                     | R5900_ANALYZER
                     | RISCV_ANALYZER
                     | OUTPUTS_025_ANALYZER
+                    | OUTPUTS_026_ANALYZER
                     | POWER_ANALYZER
                     | MIPS_ANALYZER
                     | SPARC_ANALYZER
@@ -4523,6 +4541,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreArm32ApcsFrames
             | AnalysisProfile::PreOutputs025
+            | AnalysisProfile::PreOutputs026
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
             | AnalysisProfile::PreClampedTables
@@ -6378,17 +6397,15 @@ mod derived {
         if encoded.manifest_digest != artifact_id {
             let alternatives: &[AnalysisProfile] = match encoded.manifest.analyzer_version.as_str()
             {
-                // `Current` names a Mach-O x86-64 graph with the 0.2.5
-                // analyzer; that of a plan without semantic bit 60 keeps the
-                // function-bounds name (`PreOutputs025`).
-                OUTPUTS_025_ANALYZER
-                    if graph.format == "macho" && graph.architecture == "x86_64" =>
-                {
-                    &[
-                        AnalysisProfile::MachoEarlyStackFailure,
-                        AnalysisProfile::PreOutputs025,
-                    ]
-                }
+                // `Current` names a Mach-O x86-64 graph with the 0.2.6
+                // analyzer; that of a plan without semantic bit 89 keeps the
+                // name of 0.2.5 (`PreOutputs026`), and that of one without bit
+                // 60 the function-bounds name (`PreOutputs025`).
+                OUTPUTS_026_ANALYZER => &[
+                    AnalysisProfile::PreOutputs026,
+                    AnalysisProfile::MachoEarlyStackFailure,
+                    AnalysisProfile::PreOutputs025,
+                ],
                 EXTENDED_DISPATCH_ANALYZER
                 | MACHO_CLEANUP_ANALYZER
                 | GO_PANIC_RECOVERY_ANALYZER
@@ -7840,7 +7857,8 @@ mod tests {
         };
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, OUTPUTS_025_ANALYZER),
+            (AnalysisProfile::Current, OUTPUTS_026_ANALYZER),
+            (AnalysisProfile::PreOutputs026, OUTPUTS_025_ANALYZER),
             (
                 AnalysisProfile::MachoEarlyStackFailure,
                 MACHO_EARLY_STACK_FAILURE_ANALYZER,
@@ -7858,9 +7876,8 @@ mod tests {
             assert!(located[0].is_derived());
             rows.push((pin, version, expected_pack));
         }
-        assert_ne!(rows[0].0, rows[1].0);
-        assert_ne!(rows[0].0, rows[2].0);
-        assert_ne!(rows[1].0, rows[2].0);
+        let pins: std::collections::BTreeSet<_> = rows.iter().map(|(pin, ..)| pin).collect();
+        assert_eq!(pins.len(), rows.len());
 
         let damaged_pin = "f".repeat(64);
         publish(derived::stage(&graph, &damaged_pin)?.context("missing staged wrong-pin graph")?)?;
@@ -7989,6 +8006,49 @@ mod tests {
             assert_eq!(
                 name(new, "raw_firmware", architecture),
                 name(before, "raw_firmware", architecture)
+            );
+        }
+    }
+
+    /// 0.2.6 has one name for the graphs it changes, and `Current` alone gives
+    /// it: a graph of 0.2.5 (`PreOutputs026`) keeps the name it had then. The
+    /// name of every other image is the same in both.
+    #[test]
+    fn graphs_of_0_2_6_have_an_analyzer_of_their_own() {
+        let name = |profile, format, architecture| {
+            let known = analyzer_version(profile, format, architecture, None);
+            known.split_once("+reachable-disassembly-").unwrap().1
+        };
+        for (format, architecture, before, changed) in [
+            ("macho", "x86_64", "outputs-025-v1", true),
+            ("macho", "aarch64", "call-cycles-v1", false),
+            ("elf", "x86_64", "call-cycles-v1", false),
+            ("elf", "aarch64", "call-cycles-v1", false),
+            ("pe", "x86_64", "call-cycles-v1", false),
+            ("pe", "i386", "outputs-025-v1", false),
+            ("elf", "i386", "outputs-025-v1", false),
+            ("elf", "riscv64", "outputs-025-v1", false),
+            ("elf", "ppc64", "outputs-025-v1", false),
+        ] {
+            let at = format!("{format} {architecture}");
+            let new = name(AnalysisProfile::Current, format, architecture);
+            assert_eq!(new == "outputs-026-v1", changed, "{at}");
+            assert_eq!(
+                changed,
+                crate::analysis::takes_outputs_026(format, architecture)
+            );
+            assert_eq!(
+                name(AnalysisProfile::PreOutputs026, format, architecture),
+                before,
+                "{at}"
+            );
+            if !changed {
+                assert_eq!(new, before, "{at}");
+            }
+            assert_ne!(
+                name(AnalysisProfile::PreOutputs025, format, architecture),
+                "outputs-026-v1",
+                "{at}"
             );
         }
     }

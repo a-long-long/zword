@@ -198,11 +198,11 @@ impl Link {
                 }
             }
         }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = crate::isolation::os_limits::spawn(&mut command)
             .with_context(|| format!("cannot start the pipe command {:?}", argv[0]))?;
         let stdin = child.stdin.take().context("pipe command has no stdin")?;
         let stdout = child.stdout.take().context("pipe command has no stdout")?;

@@ -10913,12 +10913,15 @@ fn emit_with(
         earlier
     });
     let summary = earlier.as_deref().unwrap_or(summary);
-    let switches = switch::recover_with(
+    let mut switches = switch::recover_with(
         function,
         jump_tables,
         profile.has_unoptimized_switches(),
         profile.has_guarded_clamps(),
     );
+    for switch in switches.values_mut() {
+        switch.read_at_jump = profile.has_outputs_026();
+    }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
     let params: Vec<&str> = summary

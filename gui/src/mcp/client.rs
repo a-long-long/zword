@@ -1308,7 +1308,7 @@ mod tests {
         }
         assert!(parse_server_info(&init("another-server", "1.0.0")).is_err());
         for version in [
-            "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.10", "0.10.0", "1.0.0",
+            "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.10", "0.10.0", "1.0.0",
         ] {
             assert!(parse_server_info(&init("zword-mcp", version)).is_ok());
         }

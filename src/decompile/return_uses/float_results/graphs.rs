@@ -26,6 +26,7 @@ use super::super::super::abi::AbiId;
 use super::super::super::arm_vectors;
 use super::super::super::calls::Callee;
 use super::super::super::hir::{PointerResult, ResultOf};
+use super::super::super::id_hash::keep;
 use super::super::super::lifted_callees::LiftedCallees;
 use super::super::super::recent::Recent;
 use super::super::{MAX_CALL_SITES, MAX_JUMPS, MAX_KNOWN_USES, Sites};
@@ -665,9 +666,7 @@ impl Steps for Graphs<'_> {
         }
         let known = self.known.beside.lock();
         let mut known = known.unwrap_or_else(|error| error.into_inner());
-        if known.len() < MAX_KNOWN_USES {
-            known.insert((entry, self.analysis), found);
-        }
+        keep(&mut known, MAX_KNOWN_USES, (entry, self.analysis), found);
     }
 
     fn full(&self) -> bool {

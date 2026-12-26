@@ -36,6 +36,7 @@ use crate::ssa::Variable;
 
 use super::calls::{UsedReads, argument_registers};
 use super::hir::{ArgLoc, CondCode, Function, IssueKind, Op, Target, Terminator, Value, ValueId};
+use super::id_hash::{keep, make_room};
 use super::library_types::{BodyReturn, BodySignature};
 use super::lifted_callees::LiftedCallees;
 use super::pair_results::{A64Callers, A64Taken, ResultsRead, SecondResult};
@@ -61,7 +62,7 @@ pub const MAX_DEPTH: usize = 3;
 /// body may forward to many functions, so the depth alone does not bound
 /// the work of one query.
 pub const MAX_BODIES: usize = 64;
-/// Answers one process keeps per image.
+/// Answers of each kind one process keeps per image ([`keep`]).
 const MAX_CACHED: usize = 1 << 18;
 /// Exported addresses one image's tables are read for
 /// (`StoredReads::exported_entry`).
@@ -997,6 +998,8 @@ std::thread_local! {
     /// Whether that plan was made with the outputs of 0.2.5 (semantic bit
     /// 60, [`PlanAnalysis::made_with_outputs_025`]).
     static PLAN_OUTPUTS_025: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same of the outputs of 0.2.6 (semantic bit 89).
+    static PLAN_OUTPUTS_026: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While the returned guard lives, the callee-types layer's reads under the
@@ -1011,6 +1014,7 @@ pub(crate) fn plan_analysis(analysis: crate::analysis::AnalysisProfile) -> PlanA
     PlanAnalysis {
         analysis: PLAN_ANALYSIS.with(|plan| plan.replace(Some(analysis))),
         outputs_025: PLAN_OUTPUTS_025.with(|made| made.replace(false)),
+        outputs_026: PLAN_OUTPUTS_026.with(|made| made.replace(false)),
     }
 }
 
@@ -1018,6 +1022,7 @@ pub(crate) fn plan_analysis(analysis: crate::analysis::AnalysisProfile) -> PlanA
 pub(crate) struct PlanAnalysis {
     analysis: Option<crate::analysis::AnalysisProfile>,
     outputs_025: bool,
+    outputs_026: bool,
 }
 
 impl PlanAnalysis {
@@ -1027,12 +1032,20 @@ impl PlanAnalysis {
         PLAN_OUTPUTS_025.with(|outputs| outputs.set(made));
         self
     }
+
+    /// The same of semantic bit 89. Without this it is a plan of 0.2.5 or
+    /// earlier.
+    pub(crate) fn made_with_outputs_026(self, made: bool) -> Self {
+        PLAN_OUTPUTS_026.with(|outputs| outputs.set(made));
+        self
+    }
 }
 
 impl Drop for PlanAnalysis {
     fn drop(&mut self) {
         PLAN_ANALYSIS.with(|plan| plan.set(self.analysis));
         PLAN_OUTPUTS_025.with(|made| made.set(self.outputs_025));
+        PLAN_OUTPUTS_026.with(|made| made.set(self.outputs_026));
     }
 }
 
@@ -1207,11 +1220,19 @@ fn question_analysis_profile() -> crate::analysis::AnalysisProfile {
 }
 
 /// Whether the function this thread decompiles is analyzed by `Current`
-/// itself: one of a one-function command, or of a plan made with it.
+/// itself or by that of 0.2.5: one of a one-function command, or of a plan made
+/// with it. What 0.2.6 changes is not asked for here: which calls do not return
+/// by the code of the function they enter.
 pub(crate) fn analyzes_as_current() -> bool {
+    use crate::analysis::AnalysisProfile;
     PLAN_ANALYSIS
         .with(std::cell::Cell::get)
-        .is_none_or(|analysis| analysis == crate::analysis::AnalysisProfile::Current)
+        .is_none_or(|analysis| {
+            matches!(
+                analysis,
+                AnalysisProfile::Current | AnalysisProfile::PreOutputs026
+            )
+        })
 }
 
 /// The analyzer the callee-types layer reads a callee's graph with when the
@@ -1248,18 +1269,23 @@ fn vector_analysis_profile() -> crate::analysis::AnalysisProfile {
 /// its plans, those with an earlier analyzer included (v74, Orbis), so that
 /// a sweep shows the same code at a pad as one function alone. A plan
 /// without semantic bit 60 is of 0.2.4 or earlier: its pads are read with
-/// the `Current` of 0.2.4, `PreOutputs025`.
+/// the `Current` of 0.2.4, `PreOutputs025`. One without bit 89 is of 0.2.5,
+/// or of code whose graphs 0.2.6 does not change: `PreOutputs026`.
 ///
 /// A later release that changes `Current` has to add a step here for the
-/// plans of 0.2.5: the analyzer of a v74 plan does not say which `Current`
+/// plans of 0.2.6: the analyzer of a v74 plan does not say which `Current`
 /// its pads were read with.
 fn landing_pad_analysis_profile() -> crate::analysis::AnalysisProfile {
     use crate::analysis::AnalysisProfile;
-    let in_plan = PLAN_ANALYSIS.with(std::cell::Cell::get).is_some();
-    if in_plan && !PLAN_OUTPUTS_025.with(std::cell::Cell::get) {
-        AnalysisProfile::PreOutputs025
-    } else {
+    let made = |outputs: &'static std::thread::LocalKey<std::cell::Cell<bool>>| {
+        outputs.with(std::cell::Cell::get)
+    };
+    if PLAN_ANALYSIS.with(std::cell::Cell::get).is_none() || made(&PLAN_OUTPUTS_026) {
         AnalysisProfile::Current
+    } else if made(&PLAN_OUTPUTS_025) {
+        AnalysisProfile::PreOutputs026
+    } else {
+        AnalysisProfile::PreOutputs025
     }
 }
 
@@ -2499,30 +2525,48 @@ type VectorBodies = HashMap<VectorKey, Option<Arc<super::arm_vectors::Flow>>>;
 /// The partitions of [`StoredReads::signatures`]: nearly always one (a
 /// sweep's plan analyzer, or `Current`), so a list, not a map.
 #[derive(Default)]
-struct Partitions(Vec<(SignaturePartition, Signatures)>);
+struct Partitions {
+    held: Vec<(SignaturePartition, Signatures)>,
+    /// The number of answers past which [`StoredReads::forget_signatures`]
+    /// looks through them again.
+    looked_through_at: usize,
+}
 
 impl Partitions {
     fn get(&self, partition: SignaturePartition) -> Option<&Signatures> {
-        self.0
+        self.held
             .iter()
             .find(|(held, _)| *held == partition)
             .map(|(_, signatures)| signatures)
     }
 
     fn entry(&mut self, partition: SignaturePartition) -> &mut Signatures {
-        let at = match self.0.iter().position(|(held, _)| *held == partition) {
+        let at = match self.held.iter().position(|(held, _)| *held == partition) {
             Some(at) => at,
             None => {
-                self.0.push((partition, Signatures::default()));
-                self.0.len() - 1
+                self.held.push((partition, Signatures::default()));
+                self.held.len() - 1
             }
         };
-        &mut self.0[at].1
+        &mut self.held[at].1
+    }
+
+    /// Drop some when they hold [`MAX_CACHED`] answers, as [`keep`] does.
+    fn make_room(&mut self) {
+        if self.len() >= MAX_CACHED {
+            for (_, signatures) in &mut self.held {
+                make_room(&mut signatures.by_entry);
+                make_room(&mut signatures.by_id);
+            }
+        }
     }
 
     /// Functions and profiles past the bits with answers, in all of them.
     fn len(&self) -> usize {
-        self.0.iter().map(|(_, signatures)| signatures.len()).sum()
+        self.held
+            .iter()
+            .map(|(_, signatures)| signatures.len())
+            .sum()
     }
 }
 
@@ -2706,9 +2750,7 @@ impl StoredReads {
             .bodies
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if bodies.len() < MAX_CACHED {
-            bodies.insert(key, found.clone());
-        }
+        keep(&mut bodies, MAX_CACHED, key, found.clone());
         found
     }
 
@@ -2732,20 +2774,14 @@ impl StoredReads {
                 .closed
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if known.len() < MAX_CACHED {
-                known.insert((entry, which, pe_zeroed), kept);
-            }
+            keep(&mut known, MAX_CACHED, (entry, which, pe_zeroed), kept);
         }
         {
             let mut bodies = self
                 .bodies
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if bodies.len() < MAX_CACHED {
-                bodies
-                    .entry((entry, which))
-                    .or_insert_with(|| plain.clone());
-            }
+            keep(&mut bodies, MAX_CACHED, (entry, which), plain.clone());
         }
         (plain, closed)
     }
@@ -2786,9 +2822,8 @@ impl StoredReads {
             .signatures
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if signatures.len() < MAX_CACHED {
-            signatures.entry(partition).insert(entry, &profiles, &found);
-        }
+        signatures.make_room();
+        signatures.entry(partition).insert(entry, &profiles, &found);
         found
     }
 
@@ -2828,18 +2863,26 @@ impl StoredReads {
     /// under every profile, once the reader holds more than `kept`
     /// functions and profiles: answers no caller still to be analyzed asks
     /// for. A later read of one works it out again, to the same answer.
+    /// Functions no caller is known for never settle. They are looked
+    /// through again only once a quarter as many answers have come to those
+    /// that stayed, so that all the passes of a sweep together take time in
+    /// proportion to its answers.
     pub(crate) fn forget_signatures(&self, kept: usize, mut settled: impl FnMut(u64) -> bool) {
         let mut partitions = self
             .signatures
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if partitions.len() <= kept {
+        if partitions.len() <= kept.max(partitions.looked_through_at) {
             return;
         }
-        for (_, signatures) in &mut partitions.0 {
+        for (_, signatures) in &mut partitions.held {
             signatures.by_entry.retain(|&entry, _| !settled(entry));
             signatures.by_id.retain(|&(entry, _), _| !settled(entry));
         }
+        // `Partitions::make_room` keeps them below `MAX_CACHED`: a number they
+        // never reach would end the passes.
+        let stayed = partitions.len();
+        partitions.looked_through_at = (stayed + stayed / 4).min(MAX_CACHED / 8 * 7);
     }
 
     /// Whether the signature of the function at `entry` under the profile
@@ -2880,12 +2923,11 @@ impl StoredReads {
             .signatures
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if signatures.len() < MAX_CACHED {
-            for (partition, profiles) in partitions {
-                signatures
-                    .entry(partition)
-                    .insert(entry, &profiles, &signature);
-            }
+        signatures.make_room();
+        for (partition, profiles) in partitions {
+            signatures
+                .entry(partition)
+                .insert(entry, &profiles, &signature);
         }
     }
 
@@ -3163,9 +3205,7 @@ impl StoredReads {
             return found;
         }
         let mut known = lock();
-        if known.len() < MAX_CACHED {
-            known.insert(key, found.clone());
-        }
+        keep(&mut known, MAX_CACHED, key, found.clone());
         found
     }
 
@@ -3241,9 +3281,7 @@ impl StoredReads {
             return None;
         }
         let mut known = lock();
-        if known.len() < MAX_CACHED {
-            known.insert(key, reads);
-        }
+        keep(&mut known, MAX_CACHED, key, reads);
         Some(reads)
     }
 
@@ -3332,18 +3370,14 @@ impl StoredReads {
                 };
                 Some((read, reads.result.floating()))
             };
-            super::float_look::may_pass(looks, image, at, code, &mut known)
+            let analysis = vector_analysis_profile();
+            super::float_look::may_pass(looks, image, at, code, analysis, &mut known)
         };
+        // The bounds of this walk hold for the functions that may pass one, so
+        // it comes further than `vector_answer`. That one's answer is not taken
+        // here where it is known already: which of the two was asked first
+        // must not matter.
         let passes = || {
-            let answers = || {
-                self.vector_answers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-            };
-            let whole = answers().get(&(key, true)).copied();
-            if let Some(whole) = whole {
-                return whole.passes();
-            }
             // Of one it calls only a number that is taken or returned counts.
             let mut body = |address| match address != entry && !may_pass(address) {
                 true => Some(Arc::default()),
@@ -3356,11 +3390,9 @@ impl StoredReads {
                 || super::arm_vectors::float_result(entry, vfp, &mut body, &mut import).floating()
         };
         let found = may_pass(entry) && passes();
-        if image.capture_failure().is_none() {
+        if image.capture_failure().is_none() && !super::float_look::cancelled() {
             let mut known = self.float_callees();
-            if known.len() < MAX_CACHED {
-                known.insert(key, found);
-            }
+            keep(&mut known, MAX_CACHED, key, found);
         }
         found
     }
@@ -3550,9 +3582,7 @@ impl StoredReads {
             .unread
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if unread.len() < MAX_CACHED {
-            unread.insert(entry, found.clone());
-        }
+        keep(&mut unread, MAX_CACHED, entry, found.clone());
         found
     }
 
@@ -3623,9 +3653,7 @@ impl StoredReads {
             .second
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if second.len() < MAX_CACHED {
-            second.insert(entry, found.clone());
-        }
+        keep(&mut second, MAX_CACHED, entry, found.clone());
         found
     }
 
@@ -3663,9 +3691,7 @@ impl StoredReads {
             .unread_handed_on
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if unread.len() < MAX_CACHED {
-            unread.insert(entry, found.clone());
-        }
+        keep(&mut unread, MAX_CACHED, entry, found.clone());
         found
     }
 
@@ -4151,9 +4177,7 @@ impl StoredReads {
         let answer = make();
         if !self.capture_failed() && !super::cancel::requested() {
             let mut held = held();
-            if held.len() < MAX_CACHED {
-                held.insert(key, answer.clone());
-            }
+            keep(&mut held, MAX_CACHED, key, answer.clone());
         }
         answer
     }
@@ -4191,9 +4215,7 @@ impl StoredReads {
                     .second_registers
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                if known.len() < MAX_CACHED {
-                    known.insert(key, found.clone());
-                }
+                keep(&mut known, MAX_CACHED, key, found.clone());
             }
             found
         };
@@ -4322,9 +4344,7 @@ impl StoredReads {
                 .image()
                 .is_some_and(|image| super::first_reads::reads(image, entry, convention, wanted));
             let mut known = known();
-            if known.len() < MAX_CACHED {
-                known.insert(key, first);
-            }
+            keep(&mut known, MAX_CACHED, key, first);
             first
         });
         first

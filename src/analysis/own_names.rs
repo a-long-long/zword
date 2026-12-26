@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::{
-    FunctionGraph, InstructionRecord, InstructionSet, arm32_elf_current, call_cycles,
+    FunctionGraph, InstructionRecord, InstructionSet, Reach, arm32_elf_current, call_cycles,
     called_function, declared_extents, direct_record_target, is_conditional_arm_call,
     is_noreturn_name, observed_arm_mode_with, own_slot_definition, own_slot_definitions,
     proof_graph, record_bytes, settles_arm32_calls, settles_call_cycles, settles_later_elf_calls,
@@ -180,7 +180,14 @@ impl Search<'_> {
                 next.map(|(&next, _)| next)
             })
             .unwrap_or(u64::MAX);
-        let graph = proof_graph(self.image, start, self.isa, &BTreeMap::new()).ok()?;
+        let graph = proof_graph(
+            self.image,
+            start,
+            Reach::default(),
+            self.isa,
+            &BTreeMap::new(),
+        )
+        .ok()?;
         for certain in [true, false] {
             if self.finds_return(&graph, start..end, depth, certain) {
                 return Some(if certain {

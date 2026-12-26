@@ -830,6 +830,92 @@ fn a_selector_read_again_from_the_compared_memory_is_a_switch_under_its_layer() 
     assert!(!source.contains("switch ("), "{source}");
 }
 
+/// A dispatch that computes the address of its jump in the selector's own
+/// register, and paths that return what the register holds: the selector
+/// behind the guard, the address behind entry 1.
+///
+/// ```text
+/// 0x00: rax = rdi & 3; if (rax > 3) goto 0x100      (never taken)
+/// 0x03: rax = [0x5000 + rax * 8]; jmp rax           0, 2 -> 0x10, 1 -> 0x20, 3 -> 0x30
+/// 0x10: rax = 1; goto 0x100
+/// 0x20: [0x6000] = 2; goto 0x100
+/// 0x30: rax = 3; goto 0x100
+/// 0x100: return
+/// ```
+fn dispatch_over_its_selector() -> FunctionIr {
+    let Effect::Branch {
+        target: ControlTarget::Indirect { value: row },
+        ..
+    } = dispatch("rax")
+    else {
+        unreachable!("an indirect jump");
+    };
+    let leave = |effect| vec![effect, branch(0x100, None)];
+    let absolute = EffectiveAddress::from(EffectiveAddressParts {
+        absolute: Some(0x6000),
+        ..based("rcx", 0).into_parts()
+    });
+    function(vec![
+        block(
+            0,
+            &[0x100, 3],
+            vec![
+                write("rax", and(read("rdi"), constant(3))),
+                compare(read("rax"), constant(3)),
+                branch(0x100, Some("a")),
+            ],
+        ),
+        block(
+            3,
+            &[0x10, 0x20, 0x30],
+            vec![
+                write("rax", row),
+                Effect::Branch {
+                    target: ControlTarget::Indirect { value: read("rax") },
+                    condition: None,
+                },
+            ],
+        ),
+        block(0x10, &[0x100], leave(write("rax", constant(1)))),
+        block(0x20, &[0x100], leave(store(absolute, constant(2)))),
+        block(0x30, &[0x100], leave(write("rax", constant(3)))),
+        block(0x100, &[], vec![ret()]),
+    ])
+}
+
+/// The jump reads the address alone, so the address could take over the
+/// variable of the selector, and `switch` then tested the address. A profile
+/// of 0.2.5 keeps that text; with semantic bit 89 the selector is read at the
+/// jump.
+#[test]
+fn the_address_of_a_jump_does_not_take_over_the_variable_its_switch_tests() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let ir = dispatch_over_its_selector();
+    let shown = |profile| run_profile(&ir, Some(reloaded_side()), profile);
+    // The seeds on which the tree does what the code does.
+    let right = |output: &Output| {
+        let emitted = output.emitted.as_ref().expect("the emitter ran");
+        let function = output.ssa.hir().expect("native HIR");
+        let runs = |seed: &u64| {
+            let expected = eval::run_ir_with_image(&ir, *seed, 64, &emitted.tree.image).unwrap();
+            eval::run_tree(function, &emitted.tree, &emitted.calls, *seed, 10_000)
+                .is_ok_and(|actual| eval::check_refines_tree(&expected, &actual).is_ok())
+        };
+        (1..=8).filter(runs).count()
+    };
+    let old = shown(profile::before_outputs_026());
+    let new = shown(profile::current());
+    for output in [&old, &new] {
+        let source = text(output);
+        assert_eq!(source.matches("switch (").count(), 1, "{source}");
+        assert!(source.contains("case 0: case 2:"), "{source}");
+    }
+    assert!(right(&old) < 8, "{}", text(&old));
+    assert_eq!(right(&new), 8, "{}", text(&new));
+    check_citations("dispatch_over_its_selector", &new);
+}
+
 /// `mfence` between the comparison and the second read: another thread may
 /// have written the variable, so the value that passed the guard is not
 /// known to be the one the jump uses. `sfence` orders no load.

@@ -39,6 +39,35 @@
 //! larger, proven one did not: a proven graph has no indirect jump, so each
 //! later one is a part of it.
 //!
+//! In Mach-O x86-64 code (from 0.2.6 on) the functions with an exception table
+//! are examined with their landing pads: each is a further entry of the
+//! traversal, and every rule above holds for the code it reaches as well.
+//! Elsewhere a call in such a function never gives a proof that stands alone
+//! ([`handler_free`]), because what the call raises may be caught there. Here a
+//! handler that returns is a path to a return like any other, and one that
+//! resumes the unwinding or ends the process is none. Every pad of the table
+//! is taken, whichever calls it is for. Where not all are known
+//! ([`Search::landing_pads`]) the function may return.
+//!
+//! And a component of such an image takes the greatest solution, not the least:
+//! every member starts as one that never returns, and those whose examination
+//! does not bear that out are dropped until none is left to drop. Landing pads
+//! make cycles that need it. In Rust's core library `panic_nounwind_fmt` has a
+//! pad that calls `panic_cannot_unwind`, which calls `panic_nounwind`, which
+//! calls `panic_nounwind_fmt`, and 17 more functions of the standard library
+//! that never return rest on these three. The greatest solution is no less a
+//! proof. Say a member returned, and take the first return of any member. Its
+//! function ran to a return instruction from its entry or a landing pad. The
+//! graph it was examined on holds no such path, so the path passed a call that
+//! is cut there, and the callee returned before. That callee is a member that
+//! returned earlier, or one of another component that was proven not to
+//! return.
+//!
+//! There is one greatest solution, by the same argument as for the least one:
+//! an examination under fewer answers never finds more. But the answers on the
+//! way to it are no proofs. Where the bound on the later rounds is reached, the
+//! least solution is taken instead.
+//!
 //! A component is settled only up to a size, and what the rounds after the
 //! first may traverse is bounded. Past either limit a member without a proof
 //! is answered "may return", which ends no path.
@@ -119,8 +148,9 @@
 //! function whose limits are spent behind any other call stays unproven.
 //!
 //! Bounds: traversals of at most [`super::NORETURN_PROOF_LIMITS`], three per
-//! function ([`MAX_NAMED_ROUNDS`] more where the first stops at its limits,
-//! and those again where they were not kept), and in the later rounds of a
+//! function ([`MAX_NAMED_ROUNDS`] more where the first stops at its limits, in
+//! Mach-O x86-64 code then one with [`super::WIDE_PROOF_LIMITS`] and the
+//! examination too, and those again where they were not kept), and in the later rounds of a
 //! component [`MAX_REPEATED_WORK`] times what its first round makes of them,
 //! which is at most [`MAX_CYCLE_WORK`] instructions. That also bounds the
 //! list of the calls between the members, one entry of eight bytes for each.
@@ -138,10 +168,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    FunctionGraph, InstructionRecord, InstructionSet, Literals, NoReturnProof, called_function,
-    closure_limits, direct_record_target, examine_no_return, hybrid_scope, is_conditional_arm_call,
-    named_noreturn_target, noreturn_calls_by, observed_arm_mode_with, proof_evidence, proof_graph,
-    record_reads_own_address, stays_in_isa, stub_slot,
+    FunctionGraph, InstructionRecord, InstructionSet, Limits, Literals, NoReturnProof, Reach,
+    called_function, closure_limits, direct_record_target, examine_no_return, hybrid_scope,
+    is_conditional_arm_call, named_noreturn_target, noreturn_calls_by, observed_arm_mode_with,
+    proof_evidence, proof_graph, record_reads_own_address, stays_in_isa, stub_slot,
 };
 use crate::arm32::ArmMode;
 use crate::image::{ClosureSlot, Image};
@@ -176,7 +206,8 @@ const PIECE: usize = 1024;
 /// scope. The caller decides which images use it at all
 /// (`AnalysisProfile::Current` on ELF; those neither x86-64 nor AArch64 from
 /// 0.2.5 on, [`super::settles_later_elf_calls`] and
-/// [`super::settles_arm32_calls`]).
+/// [`super::settles_arm32_calls`]; Mach-O x86-64 from 0.2.6 on,
+/// [`super::takes_outputs_026`]).
 pub(super) fn applies(isa: InstructionSet) -> bool {
     match isa {
         InstructionSet::X86
@@ -330,9 +361,13 @@ impl<T> Pieces<T> {
 /// What a function's callees and its examination are read from
 /// ([`Search::traverse`]).
 struct Traversal {
-    /// The code reached from the function, every call falling through but
-    /// those of `named`.
+    /// The code reached from the function and its landing pads, every call
+    /// falling through but those of `named`.
     graph: FunctionGraph,
+    /// See [`Search::landing_pads`].
+    pads: Option<Box<[u64]>>,
+    /// The bounds of `graph`, and of the traversals cut out of it.
+    limits: Limits,
     /// The calls known by name that end their paths in `graph`, as
     /// [`noreturn_calls_by`] reports them; none where the first traversal
     /// kept within its limits.
@@ -341,6 +376,15 @@ struct Traversal {
     /// those of each traversal up to it, and as many as the graph that is
     /// judged, which is cut out of it, can have.
     work: usize,
+}
+
+impl Traversal {
+    fn reach(&self) -> Reach<'_> {
+        Reach {
+            pads: self.pads.as_deref(),
+            limits: self.limits,
+        }
+    }
 }
 
 /// One function on the depth-first path.
@@ -433,12 +477,34 @@ impl Search<'_> {
     }
 
     /// Whether evidence that names a routine that raises leaves a proof
-    /// weak. A PE x64 callee is grounded only where no handler covers it
-    /// ([`handler_free`]): a call in it that raises (`_CxxThrowException`)
-    /// then leaves it as surely as one that exits, and counts. ELF callees
-    /// keep the rule they had.
+    /// weak. A PE x64 or Mach-O x86-64 callee is grounded only where no handler
+    /// covers it ([`handler_free`]): a call in it that raises
+    /// (`_CxxThrowException`, `__cxa_throw`) then leaves it as surely as one
+    /// that exits, and counts. ELF and Mach-O arm64 callees keep the rule they
+    /// had.
     fn catchable_weak(&self) -> bool {
-        self.image.info.format != "pe"
+        let info = &self.image.info;
+        info.format != "pe" && (&*info.format, &*info.architecture) != ("macho", "x86_64")
+    }
+
+    /// The landing pads of the function at `target`, from which code of it runs
+    /// that its entry need not reach; none where nothing says that it has an
+    /// exception table. Only x86-64 Mach-O images are asked. An error where it
+    /// has a table and its pads are not all known: such a function may return.
+    fn landing_pads(&self, target: u64) -> Result<Option<Box<[u64]>>, &'static str> {
+        if self.image.info.format != "macho" {
+            return Ok(None);
+        }
+        let row = (self.image.macho_handlers()).and_then(|tables| tables.handled(target));
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let table = row.table.ok_or("its exception table is not known")?;
+        if row.range.start != target {
+            return Err("its unwind row starts in front of it");
+        }
+        crate::decompile::unwind_parts::all_landing_pads(self.image, table, row.range.clone())
+            .map(Some)
     }
 
     /// The traversal of `target` that its callees and its examination are
@@ -454,17 +520,32 @@ impl Search<'_> {
     /// failed stack check alone is no reason to look again. Any function may
     /// make it, and one that does nearly always has a path that returns.
     ///
+    /// In Mach-O x86-64 code one that still stops is made once more with
+    /// [`super::WIDE_PROOF_LIMITS`], where no return was met.
+    ///
     /// A traversal that stops at its limits all the same says so, and
     /// [`examine_no_return`] proves nothing from one that is not whole.
     fn traverse(&self, target: u64) -> Option<Traversal> {
         let (image, isa) = (self.image, self.isa);
-        let mut graph = proof_graph(image, target, isa, &BTreeMap::new()).ok()?;
+        let pads = self.landing_pads(target).ok()?;
+        let entries = pads.as_deref().unwrap_or_default();
+        let mut reach = Reach {
+            pads: pads.as_deref(),
+            ..Reach::default()
+        };
+        let mut graph = proof_graph(image, target, reach, isa, &BTreeMap::new()).ok()?;
         let mut work = graph.instruction_count;
         let mut named: Vec<(u64, String, bool)> = Vec::new();
+        let ends = |named: &[(u64, String, bool)]| -> BTreeMap<u64, String> {
+            named
+                .iter()
+                .map(|(address, evidence, _)| (*address, evidence.clone()))
+                .collect()
+        };
         // Earlier releases neither made it again nor counted its work.
         let mut stopped = self.cycles && stopped_at_limit(&graph);
         for _ in 0..MAX_NAMED_ROUNDS {
-            if !stopped || self.returns_anyway(&graph, true) {
+            if !stopped || self.returns_anyway(&graph, entries, true) {
                 break;
             }
             let met = noreturn_calls_by(
@@ -481,14 +562,17 @@ impl Search<'_> {
                 break;
             }
             named.extend(met);
-            let ends = named
-                .iter()
-                .map(|(address, evidence, _)| (*address, evidence.clone()))
-                .collect();
-            graph = proof_graph(image, target, isa, &ends).ok()?;
+            graph = proof_graph(image, target, reach, isa, &ends(&named)).ok()?;
             work += graph.instruction_count;
             stopped = stopped_at_limit(&graph);
         }
+        if stopped && greatest(image) && !self.returns_anyway(&graph, entries, true) {
+            reach.limits = super::WIDE_PROOF_LIMITS;
+            graph = proof_graph(image, target, reach, isa, &ends(&named)).ok()?;
+            work += graph.instruction_count;
+            stopped = stopped_at_limit(&graph);
+        }
+        let limits = reach.limits;
         // A traversal that stopped can lack the path that makes the status
         // of an `error` unknown.
         if !named.is_empty() {
@@ -502,20 +586,27 @@ impl Search<'_> {
         // Cut at an end proven later, a traversal that stopped at its limits
         // can hold other code than before.
         work += if stopped {
-            super::NORETURN_PROOF_LIMITS.max_instructions
+            limits.max_instructions
         } else {
             graph.instruction_count
         };
-        Some(Traversal { graph, named, work })
+        Some(Traversal {
+            graph,
+            pads,
+            limits,
+            named,
+            work,
+        })
     }
 
     /// [`returns_whatever_its_callees_do`] for a traversal of this search.
-    fn returns_anyway(&self, graph: &FunctionGraph, truncated: bool) -> bool {
+    fn returns_anyway(&self, graph: &FunctionGraph, pads: &[u64], truncated: bool) -> bool {
         // A Mach-O arm64 path also ends at a branch to the stub of an
         // import that does not return (`super::darwin_ends`).
         let ends = super::darwin_ends::Ends::of(self.image, self.isa, graph);
         returns_whatever_its_callees_do(
             graph,
+            pads,
             self.isa,
             truncated,
             |record, callee| {
@@ -540,7 +631,12 @@ impl Search<'_> {
         }
         self.visited += 1;
         let traversal = self.traverse(target).filter(|first| {
-            !self.returns_anyway(&first.graph, self.limits && stopped_at_limit(&first.graph))
+            let stopped = self.limits && stopped_at_limit(&first.graph);
+            !self.returns_anyway(
+                &first.graph,
+                first.pads.as_deref().unwrap_or_default(),
+                stopped,
+            )
         });
         let Some(traversal) = traversal else {
             self.conclude(&[(target, None)]);
@@ -661,8 +757,9 @@ impl Search<'_> {
     }
 
     /// Settle the members of one component, callees of other components
-    /// being settled already ([`least_answers`]). `work` is that of its first
-    /// round, and one past [`MAX_CYCLE_WORK`] is not examined at all.
+    /// being settled already ([`least_answers`], or in Mach-O x86-64 code
+    /// [`greatest_answers`]). `work` is that of its first round, and one past
+    /// [`MAX_CYCLE_WORK`] is not examined at all.
     fn settle_component(&mut self, members: &[(u64, Option<Box<Traversal>>)], work: usize) {
         #[cfg(test)]
         tests::EVALUATED.with(|count| count.set(count.get() + 1));
@@ -676,7 +773,12 @@ impl Search<'_> {
             return;
         }
         let targets: Vec<u64> = members.iter().map(|(target, _)| *target).collect();
-        let answers = least_answers(&targets, |index, facts, asked| {
+        let settled = if greatest(self.image) {
+            greatest_answers
+        } else {
+            least_answers
+        };
+        let answers = settled(&targets, &mut |index, facts, asked| {
             let (target, kept) = &members[index];
             let again;
             let first = match kept {
@@ -779,15 +881,13 @@ impl Search<'_> {
         // them is this one.
         let ended = strengths.is_empty();
         strengths.extend(named.iter().cloned());
-        // Only a Mach-O arm64 image of `AnalysisProfile::Current` (or
-        // `PreSystemSummaries`, `PreCalleeKeeps`, `PreClosureLimits` or
-        // `PreTindexChanges`) settles its calls over
-        // the closure, and it also ends a path at the Darwin ends of
-        // `super::darwin_ends`.
+        // A Mach-O arm64 image also ends a path at the Darwin ends of
+        // `super::darwin_ends`, which finds none in x86-64 code.
         let darwin_ends = image.info.format == "macho";
         examine_no_return(
             image,
             target,
+            first.reach(),
             isa,
             graph,
             ended,
@@ -801,6 +901,17 @@ impl Search<'_> {
 
 /// The answers of a component's members, by address.
 type Answers = BTreeMap<u64, Option<NoReturnProof>>;
+
+/// Gives the proof of one member, by index, under the given answers, and its
+/// work.
+type Examine<'a> =
+    dyn FnMut(usize, &Answers, &mut Asked<'_>) -> (Option<NoReturnProof>, usize) + 'a;
+
+/// Whether a component of `image` takes the greatest solution (see the
+/// module's text): only where the landing pads of a function are read.
+fn greatest(image: &Image) -> bool {
+    (&*image.info.format, &*image.info.architecture) == ("macho", "x86_64")
+}
 
 /// Told a member that is asked about, with whether code goes on behind the
 /// call that asks.
@@ -825,30 +936,61 @@ fn max_cycle_work() -> usize {
 const CONTINUES: u32 = 1 << 31;
 
 /// Settle a component of `members`, sorted by address: the least solution
-/// (see the module's text). `examine` gives the proof of one member, by
-/// index, under the given answers, and its work, and names every member it
-/// asks about with whether code goes on behind the call; neither the work nor
-/// these calls depend on the answers.
+/// (see the module's text).
 ///
-/// Every member starts as "may return". The first round examines all of
-/// them, a later one those that a member whose [`rank`] rose in the round
-/// before is news to. That is every member that calls it, once its proof
-/// stands alone. While it needs the call site, it is only those with a call
-/// that nothing continues behind: at any other it is no evidence
-/// ([`noreturn_calls_by`]), as before the proof. Nothing else an examination
-/// reads has changed, so each proof left at the end is that of an
-/// examination with the final answers. A rank never falls and rises twice at
-/// most, so the rounds end by themselves, after one examination for each
-/// member and at most two for each member it calls.
+/// Every member starts as "may return". A rank never falls and rises twice at
+/// most, so the rounds of [`answers_from`] end by themselves, after one
+/// examination for each member and at most two for each member it calls. Where
+/// they end at the limit of their work instead, the answers of the round
+/// before are the result: valid, but not all there are.
+fn least_answers(members: &[u64], examine: &mut Examine<'_>) -> Answers {
+    answers_from(members, None, examine).0
+}
+
+/// Settle a component of `members`, sorted by address: the greatest solution
+/// (see the module's text).
 ///
-/// They also end before a round with which the work of all later rounds
-/// would pass [`MAX_REPEATED_WORK`] times that of the first. The answers of
-/// the round before are the result then: valid, but not all there are.
-fn least_answers(
+/// Every member starts as one that never returns, and a rank only falls. The
+/// answers of a round are no proof before the rounds have ended by themselves,
+/// so past the limit of their work the least solution is the result.
+fn greatest_answers(members: &[u64], examine: &mut Examine<'_>) -> Answers {
+    let never = NoReturnProof {
+        instructions: 0,
+        call_free: false,
+        grounded: true,
+        landing_pads: false,
+    };
+    let (answers, stopped) = answers_from(members, Some(never), examine);
+    if stopped {
+        least_answers(members, examine)
+    } else {
+        answers
+    }
+}
+
+/// Examine the members of a component, sorted by address, until no answer
+/// changes, and say whether the limit of the work came first. All answers are
+/// `start` before the first round. `examine` names every member it asks about
+/// with whether code goes on behind the call; neither its work nor these calls
+/// depend on the answers.
+///
+/// The first round examines all of them, a later one those that a member whose
+/// [`rank`] changed in the round before is news to. That is every member that
+/// calls it, once its proof stands alone or where it stood alone before. While
+/// it rises and needs the call site, it is only those with a call that nothing
+/// continues behind: at any other it is no evidence ([`noreturn_calls_by`]), as
+/// before the proof. Nothing else an examination reads has changed, so each
+/// proof left at the end is that of an examination with the final answers.
+///
+/// The rounds also end before one with which the work of all later rounds
+/// would pass [`MAX_REPEATED_WORK`] times that of the first.
+fn answers_from(
     members: &[u64],
-    mut examine: impl FnMut(usize, &Answers, &mut Asked<'_>) -> (Option<NoReturnProof>, usize),
-) -> Answers {
-    let mut answers: Answers = members.iter().map(|&target| (target, None)).collect();
+    start: Option<NoReturnProof>,
+    examine: &mut Examine<'_>,
+) -> (Answers, bool) {
+    let falls = start.is_some();
+    let mut answers: Answers = members.iter().map(|&target| (target, start)).collect();
     // Each member called and the member that calls it, by index, with
     // [`CONTINUES`] in the latter; sorted. A search holds fewer functions
     // than that bit ([`MAX_OPEN`]).
@@ -875,14 +1017,17 @@ fn least_answers(
         for (index, proof) in found.drain(..) {
             let target = members[index];
             let before = rank(answers.insert(target, proof).flatten());
-            debug_assert!(rank(proof) >= before, "0x{target:x} lost its proof");
-            if rank(proof) > before {
-                let risen = index as u32;
-                let start = callers.partition_point(|&(callee, _)| callee < risen);
-                let end = if rank(proof) == 1 {
-                    callers.partition_point(|&call| call < (risen, CONTINUES))
+            debug_assert!(
+                rank(proof) == before || (rank(proof) < before) == falls,
+                "0x{target:x} changed its proof the wrong way"
+            );
+            if rank(proof) != before {
+                let changed = index as u32;
+                let start = callers.partition_point(|&(callee, _)| callee < changed);
+                let end = if !falls && rank(proof) == 1 {
+                    callers.partition_point(|&call| call < (changed, CONTINUES))
                 } else {
-                    callers.partition_point(|&(callee, _)| callee <= risen)
+                    callers.partition_point(|&(callee, _)| callee <= changed)
                 };
                 due.extend(
                     callers[start..end]
@@ -891,7 +1036,7 @@ fn least_answers(
                 );
                 #[cfg(test)]
                 tests::PASSED_BY.with(|count| {
-                    let all = callers.partition_point(|&(callee, _)| callee <= risen);
+                    let all = callers.partition_point(|&(callee, _)| callee <= changed);
                     count.set(count.get() + all - end);
                 });
             }
@@ -903,7 +1048,7 @@ fn least_answers(
         if due.is_empty() || stopped {
             #[cfg(test)]
             tests::WORK.set((first, repeated, stopped));
-            return answers;
+            return (answers, stopped);
         }
         repeated += round;
         for index in due {
@@ -918,10 +1063,10 @@ fn least_answers(
 /// language-specific data area, or in none, by an unwind index that was
 /// read (see [`crate::unwind_fragments::UnwindCover`]); on PE x64, in a
 /// row of the exception directory whose `UNWIND_INFO` declares no handler
-/// and no chain, or in none (`Image::pe_x64_handler_cover`); in AArch64
-/// Mach-O code, from 0.2.5 on, in rows of the compact-unwind index that name no
-/// exception table, for a function that `LC_FUNCTION_STARTS` lists
-/// (`Image::macho_handler_free`). What a call
+/// and no chain, or in none (`Image::pe_x64_handler_cover`); in Mach-O code
+/// (AArch64 from 0.2.5 on, x86-64 from 0.2.6 on), in rows of its unwind tables
+/// that name no exception table, for a function that `LC_FUNCTION_STARTS`
+/// lists (`Image::macho_handlers`). What a call
 /// raises then leaves the function, so no landing pad or exception filter
 /// of its own can turn a path that ends in a call that does not return
 /// into one that returns.
@@ -935,7 +1080,7 @@ fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
     if image.info.format == "macho" {
         return super::call_cycles::active()
             && image
-                .macho_handler_free()
+                .macho_handlers()
                 .is_some_and(|tables| tables.covers(target, calls));
     }
     let Some(cover) = image
@@ -955,12 +1100,13 @@ pub(super) fn stopped_at_limit(graph: &FunctionGraph) -> bool {
     })
 }
 
-/// Whether `graph`, a traversal with every call falling through, reaches
-/// something other than a call that could end a path, without a direct
-/// call on the way that might not return: a return, a jump the traversal
-/// did not resolve, a successor outside the graph. No answer about a callee
-/// removes such a path, so the function is not proven whatever its callees
-/// do, and they need not be visited for it. `returns` names the direct
+/// Whether `graph`, a traversal with every call falling through, reaches from
+/// its entry or one of the landing pads `pads` something other than a call
+/// that could end a path, without a direct call on the way that might not
+/// return: a return, a jump the traversal did not resolve, a successor
+/// outside the graph. No answer about a callee removes such a path, so the
+/// function is not proven whatever its callees do, and they need not be
+/// visited for it. `returns` names the direct
 /// calls known to return, by record and target; `ends` names the indirect
 /// calls and the direct branches (by block and index) whose own evidence
 /// ends a path.
@@ -974,6 +1120,7 @@ pub(super) fn stopped_at_limit(graph: &FunctionGraph) -> bool {
 /// complete. Earlier profiles take such a function to return.
 fn returns_whatever_its_callees_do(
     graph: &FunctionGraph,
+    pads: &[u64],
     isa: InstructionSet,
     truncated: bool,
     returns: impl Fn(&InstructionRecord, u64) -> bool,
@@ -985,12 +1132,15 @@ fn returns_whatever_its_callees_do(
             .binary_search_by_key(&address, |block| block.start)
             .ok()
     };
-    let Some(entry) = block_at(graph.entry) else {
-        return true;
-    };
     let mut seen = vec![false; graph.blocks.len()];
-    let mut work = vec![entry];
-    seen[entry] = true;
+    let mut work = Vec::new();
+    for &entry in [graph.entry].iter().chain(pads) {
+        let Some(entry) = block_at(entry) else {
+            return true;
+        };
+        seen[entry] = true;
+        work.push(entry);
+    }
     while let Some(index) = work.pop() {
         let block = &graph.blocks[index];
         let mut ended = false;
@@ -1693,7 +1843,7 @@ mod tests {
             let mut examined = vec![false; length];
             let mut work = [0_usize; 2];
             // Nothing continues behind any call.
-            let answers = least_answers(&members, |index, answers, asked| {
+            let answers = least_answers(&members, &mut |index, answers, asked| {
                 let called = CALLS.min(length - 1 - index);
                 for step in 1..=called {
                     asked((index + step) as u64, &|| false);
@@ -1705,6 +1855,7 @@ mod tests {
                     instructions: called + 1,
                     call_free: false,
                     grounded: false,
+                    landing_pads: false,
                 };
                 (proven.then_some(proof), called + 1)
             });
@@ -1719,6 +1870,71 @@ mod tests {
             let proven = answers.values().filter(|proof| proof.is_some()).count();
             assert!(proven > 1 && proven < length, "{length}: {proven}");
         }
+    }
+
+    /// `greatest_answers` or `least_answers` for members that never return if
+    /// one of the members `callees` names for them does not.
+    fn solved(greatest: bool, callees: &[Vec<u64>]) -> Vec<bool> {
+        let strong = NoReturnProof {
+            instructions: 1,
+            call_free: false,
+            grounded: true,
+            landing_pads: false,
+        };
+        let members: Vec<u64> = (0..callees.len() as u64).collect();
+        let mut examine = |index: usize, answers: &Answers, asked: &mut Asked<'_>| {
+            let mut proven = false;
+            for &callee in &callees[index] {
+                asked(callee, &|| true);
+                proven |= rank(answers[&callee]) == 2;
+            }
+            (proven.then_some(strong), callees[index].len())
+        };
+        let answers = if greatest {
+            greatest_answers(&members, &mut examine)
+        } else {
+            least_answers(&members, &mut examine)
+        };
+        answers.values().map(Option::is_some).collect()
+    }
+
+    /// Only the greatest solution proves a ring, and it drops each member that
+    /// rests on one that can return.
+    #[test]
+    fn the_greatest_solution_proves_a_ring_and_nothing_that_can_return() {
+        // 0, 1 and 2 are a ring, 3 calls it, and 4 can return.
+        let ring = [vec![1], vec![2], vec![0], vec![0], vec![]];
+        assert_eq!(solved(true, &ring), [true, true, true, true, false]);
+        assert_eq!(solved(false, &ring), [false; 5]);
+        // Each member of the chain rests on the next, and the last can return.
+        let mut chain: Vec<Vec<u64>> = (1..100).map(|next| vec![next]).collect();
+        chain.push(Vec::new());
+        assert_eq!(solved(true, &chain), [false; 100]);
+        assert_eq!(WORK.get(), (99, 99, false));
+    }
+
+    /// Past the bound on the later rounds the least solution is the answer: the
+    /// answers on the way to the greatest one are no proofs.
+    #[test]
+    fn past_its_bound_the_greatest_solution_is_the_least_one() {
+        const LENGTH: usize = 40;
+        // Every member of the chain names all behind it, so that one that is
+        // dropped has every member before it examined again. They are proven as
+        // long as a single one is left, so the chain drops from its end.
+        let mut members: Vec<Vec<u64>> = (0..LENGTH)
+            .map(|index| (index as u64 + 1..LENGTH as u64).rev().collect())
+            .collect();
+        members.push(vec![LENGTH as u64]);
+        let answers = solved(true, &members);
+        let (first, repeated, stopped) = WORK.get();
+        assert_eq!(
+            (repeated, stopped),
+            (0, false),
+            "the least solution, {first}"
+        );
+        assert_eq!(answers, [false; LENGTH + 1]);
+        // Alone, the member that calls itself is proven.
+        assert_eq!(solved(true, &[vec![0]]), [true]);
     }
 
     /// And for proofs that stand alone: `exit`, then 300 functions in a
@@ -2171,7 +2387,7 @@ mod tests {
         }
         // Mach-O arm64 examines a traversal that stopped, too: `cbnz x0,
         // +8; bl _main`, then the `nop`s and the `ret`.
-        let mut bytes = truncated_image_bytes();
+        let mut bytes = truncated_image_bytes(true, 0);
         let at = (TRUNCATED - 0x1_0000_0000) as usize + 4;
         let never = 0x9400_0000 | ((NEVER.wrapping_sub(TRUNCATED + 4) >> 2) as u32 & 0x03ff_ffff);
         bytes[at..at + 4].copy_from_slice(&never.to_le_bytes());
@@ -2368,7 +2584,7 @@ mod tests {
                 .map(|index| search.traverse(at(index)).unwrap())
                 .map(|first| {
                     made_again += usize::from(!first.named.is_empty());
-                    (!search.returns_anyway(&first.graph, false)).then_some(first)
+                    (!search.returns_anyway(&first.graph, &[], false)).then_some(first)
                 })
                 .collect();
             let examine = |index: usize, answers: &Answers| -> Option<NoReturnProof> {
@@ -2621,6 +2837,33 @@ mod tests {
         assert_eq!(ends(), [true, true]);
     }
 
+    /// The same for Mach-O x86-64 code, whose calls are settled over the
+    /// closure from 0.2.6 on. `calls_dies` of the C++ fixture calls a function
+    /// that ends in `abort`, and code follows its call.
+    #[test]
+    fn a_landing_pad_of_intel_mac_code_is_read_as_its_plan_was_made() {
+        use crate::decompile::callee_reads::{StoredReads, plan_analysis};
+        const CALLS_DIES: u64 = 0x1_0000_0a00;
+        let root = fixtures::Scratch::new("closure-pad-mac");
+        let file = include_bytes!("../../tests/fixtures/noreturn/mac-x64-clang-O1.macho");
+        let binary_id = import_fixture(&root.0, file);
+        let reads = StoredReads::new(root.0.clone(), binary_id);
+        let ends = || {
+            let graph = reads.landing_pad_graph(CALLS_DIES).unwrap();
+            graph.noreturn_calls().len()
+        };
+        assert_eq!(ends(), 1);
+        for (analysis, outputs_026, expected) in [
+            (AnalysisProfile::Current, true, 1),
+            (AnalysisProfile::PreOutputs026, false, 0),
+        ] {
+            let _plan = plan_analysis(analysis)
+                .made_with_outputs_025(true)
+                .made_with_outputs_026(outputs_026);
+            assert_eq!(ends(), expected, "{outputs_026}");
+        }
+    }
+
     /// A closed closure settles nothing more: a function it had not settled
     /// is answered "may return", which ends no path, and a settled answer
     /// stays.
@@ -2676,8 +2919,8 @@ mod tests {
         assert!(stack.last_mut().is_none());
     }
 
-    /// A Mach-O arm64 image whose `__text` (0x100000300 to 0x1000013c0)
-    /// holds:
+    /// A Mach-O arm64 or x86-64 image whose `__text` (0x100000300 to
+    /// 0x1000013c0) holds:
     ///
     /// - `_main` (`NEVER`, 0x100000300): `brk #1`, which nothing returns
     ///   from;
@@ -2688,8 +2931,9 @@ mod tests {
     /// The first traversal of `TRUNCATED`, every call falling through,
     /// follows the taken branch first and runs on through the `nop`s past
     /// `NORETURN_PROOF_LIMITS` before it decodes the `nop` at 0x100000310,
-    /// as the one of dyld's `__assert_rtn` does.
-    fn truncated_image_bytes() -> Vec<u8> {
+    /// as the one of dyld's `__assert_rtn` does. The x86-64 code is the same,
+    /// with `ud2`, `call` and `jne`, behind `front` more `nop`s.
+    fn truncated_image_bytes(arm64: bool, front: usize) -> Vec<u8> {
         const TEXT_END: usize = 0x13c0;
         const LINKEDIT: usize = 0x1400;
         let put32 = |bytes: &mut [u8], at: usize, value: u32| {
@@ -2703,8 +2947,10 @@ mod tests {
         bytes.resize(LINKEDIT + 0x100, 0);
         bytes[0x300..LINKEDIT].fill(0);
         bytes[LINKEDIT..].copy_from_slice(&linkedit_data);
-        put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
-        put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
+        if arm64 {
+            put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
+            put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
+        }
         // __TEXT: vmsize and filesize; __text and __cstring.
         let text = 0x20;
         put64(&mut bytes, text + 32, 0x2000);
@@ -2722,6 +2968,21 @@ mod tests {
         // _local_helper's n_value.
         put64(&mut bytes, LINKEDIT + 8, CALLER);
         let at = |address: u64| (address - 0x1_0000_0000) as usize;
+        if !arm64 {
+            let trap = [0x0f, 0x0b];
+            let caller = [&call_to(TRUNCATED)(CALLER)[..], &trap].concat();
+            let call = call_to(NEVER)(TRUNCATED + front as u64 + 3);
+            let front = vec![0x90; front];
+            let truncated = [&front, &[0x75, 1, 0x90][..], &call, &[0x90; 300], &[0xc3]].concat();
+            for (start, code) in [
+                (NEVER, &trap[..]),
+                (CALLER, &caller),
+                (TRUNCATED, &truncated),
+            ] {
+                bytes[at(start)..at(start) + code.len()].copy_from_slice(code);
+            }
+            return bytes;
+        }
         let bl =
             |from: u64, to: u64| 0x9400_0000 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff);
         put32(&mut bytes, at(NEVER), 0xd420_0020);
@@ -2761,7 +3022,7 @@ mod tests {
     fn a_truncated_first_traversal_is_examined_only_under_current() {
         let with_macho = |name: &str, test: &mut dyn FnMut(&Image)| {
             let root = fixtures::Scratch::new(name);
-            let binary_id = import_fixture(&root.0, &truncated_image_bytes());
+            let binary_id = import_fixture(&root.0, &truncated_image_bytes(true, 0));
             let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
             test(&Image::open(&snapshot).unwrap());
         };
@@ -2787,5 +3048,39 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The same traversal in x86-64 code. Releases before 0.2.6 looked two
+    /// calls deep there and proved this one, so it must stay proven where the
+    /// calls are settled over the closure.
+    #[test]
+    fn a_truncated_first_traversal_is_examined_in_intel_mac_code() {
+        for profile in [AnalysisProfile::PreOutputs026, AnalysisProfile::Current] {
+            let root = fixtures::Scratch::new("closure-limits-intel");
+            let binary_id = import_fixture(&root.0, &truncated_image_bytes(false, 0));
+            let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+            let found = caller_noreturn(&Image::open(&snapshot).unwrap(), profile);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let call = format!("noreturn: call at 0x{CALLER:x} to 0x{TRUNCATED:x}: ");
+            assert!(found[0].starts_with(&call), "{found:?}");
+        }
+    }
+
+    /// A function of its own instructions past the limits of the first traversal
+    /// is looked at with wider ones, and one past those is not proven.
+    #[test]
+    fn a_long_function_of_intel_mac_code_is_examined_to_its_end() {
+        let found = |front: usize, profile| {
+            let root = fixtures::Scratch::new("closure-limits-wide");
+            let binary_id = import_fixture(&root.0, &truncated_image_bytes(false, front));
+            let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+            caller_noreturn(&Image::open(&snapshot).unwrap(), profile).len()
+        };
+        let narrow = super::super::NORETURN_PROOF_LIMITS.max_instructions;
+        let wide = super::super::WIDE_PROOF_LIMITS.max_instructions;
+        assert_eq!(found(narrow, AnalysisProfile::Current), 1);
+        assert_eq!(found(narrow, AnalysisProfile::PreOutputs026), 0);
+        assert_eq!(found(wide - 4, AnalysisProfile::Current), 1);
+        assert_eq!(found(wide, AnalysisProfile::Current), 0);
     }
 }

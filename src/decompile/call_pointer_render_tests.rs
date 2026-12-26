@@ -339,6 +339,7 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
     assert_eq!(
         new.profile.id ^ status.profile.id,
         (1 << 60)
+            | (1 << 89)
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

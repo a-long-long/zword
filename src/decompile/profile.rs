@@ -631,6 +631,12 @@ impl PassSet {
     /// (`emit_text`). AArch64: the address of a large result in X8 is shown
     /// on both sides of a call (`result_addresses`).
     pub const OUTPUTS_025_LATER: Self = Self(1 << 95);
+    /// Bit 89, the 0.2.6 output generation, for x86-64 code. The value a
+    /// `switch` tests keeps its variable up to the jump
+    /// (`switch::Switch::read_at_jump`). The bit also stands for the graphs of
+    /// the release (`analysis::takes_outputs_026`), which a sweep makes only
+    /// for a plan that has it.
+    pub const OUTPUTS_026: Self = Self(1 << 91);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1409,6 +1415,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_025_LATER)
     }
 
+    pub(crate) const fn has_outputs_026(&self) -> bool {
+        self.passes.contains(PassSet::OUTPUTS_026)
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -1963,6 +1973,16 @@ const OUTPUTS_025_PASSES: PassSet = PassSet::ARM32_PREDICATED_EFFECTS
     .union(PassSet::FRAMEWORK_IMPORTS)
     .union(PassSet::ARM32_IMPORT_STUBS)
     .union(PassSet::OUTPUTS_025_LATER);
+/// Bit 89: every output change of 0.2.6, over bit 60 and like it one bit for
+/// the changes of one release. A new layer adds its own pass to
+/// [`OUTPUTS_026_PASSES`]. So far they are for x86-64 code, where they change
+/// the variables of a `switch` and the graphs of Mach-O images, and no other
+/// graph takes the bit ([`with_outputs_026_for_graph`]): its id and its saved
+/// text stay. A layer for other code adds its graphs there and its plans to
+/// `sweep::takes_outputs_026`.
+pub(crate) const OUTPUTS_026_PROFILE_OFFSET: ProfileId = 1 << 89;
+/// The passes bit 89 stands for.
+const OUTPUTS_026_PASSES: PassSet = PassSet::OUTPUTS_026;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// Bit 116: argument evidence across ARM32 calls, over every layer of an
 /// ARM32 graph.
@@ -2092,6 +2112,7 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | STACK_STORE_COVERAGE_PROFILE_OFFSET
     | X64_CALL_EVIDENCE_PROFILE_OFFSET
     | OUTPUTS_025_PROFILE_OFFSET
+    | OUTPUTS_026_PROFILE_OFFSET
     | RENDERING_OFFSETS;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
@@ -2890,6 +2911,9 @@ fn lazy_twin_shared(
         }
         if lazy & OUTPUTS_025_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(OUTPUTS_025_PASSES);
+        }
+        if lazy & OUTPUTS_026_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(OUTPUTS_026_PASSES);
         }
         if lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SCALAR_FLOATS);
@@ -4291,7 +4315,9 @@ pub fn current() -> &'static SemanticProfile {
     CURRENT.get_or_init(|| {
         with_offsets(
             before_code_addresses(),
-            (RENDERING_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET) | OUTPUTS_025_PROFILE_OFFSET,
+            (RENDERING_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET)
+                | OUTPUTS_025_PROFILE_OFFSET
+                | OUTPUTS_026_PROFILE_OFFSET,
             0,
         )
     })
@@ -4842,7 +4868,13 @@ pub(crate) fn before_itanium_names() -> &'static SemanticProfile {
 /// The dispatcher before bit 60, the one 0.2.4 served.
 #[cfg(test)]
 pub(crate) fn before_outputs_025() -> &'static SemanticProfile {
-    with_offsets(current(), 0, OUTPUTS_025_PROFILE_OFFSET)
+    with_offsets(before_outputs_026(), 0, OUTPUTS_025_PROFILE_OFFSET)
+}
+
+/// The dispatcher before bit 89, the one 0.2.5 served.
+#[cfg(test)]
+pub(crate) fn before_outputs_026() -> &'static SemanticProfile {
+    without_outputs_026(current())
 }
 
 /// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other
@@ -4854,6 +4886,23 @@ fn with_later_outputs(base: &'static SemanticProfile) -> &'static SemanticProfil
 
 fn without_later_outputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, OUTPUTS_025_PROFILE_OFFSET)
+}
+
+/// The twin with the outputs of 0.2.6 (bit 89) for a graph of x86-64 code;
+/// every other graph keeps the profile it has.
+fn with_outputs_026_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph.architecture == "x86_64" && base.has_outputs_025_later() {
+        with_offsets(base, OUTPUTS_026_PROFILE_OFFSET, 0)
+    } else {
+        base
+    }
+}
+
+fn without_outputs_026(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, OUTPUTS_026_PROFILE_OFFSET)
 }
 
 /// The dispatcher before bit 99: a function with a result may print
@@ -6114,6 +6163,10 @@ fn select_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
+        let base = for_graph_with_callees(without_outputs_026(requested), graph, callees);
+        return with_outputs_026_for_graph(base, graph);
+    }
     if requested.id & OUTPUTS_025_PROFILE_OFFSET != 0 {
         return with_later_outputs(for_graph_with_callees(
             without_later_outputs(requested),
@@ -6524,6 +6577,10 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
+        let base = for_graph(without_outputs_026(requested), graph);
+        return with_outputs_026_for_graph(base, graph);
+    }
     if requested.id & OUTPUTS_025_PROFILE_OFFSET != 0 {
         return with_later_outputs(for_graph(without_later_outputs(requested), graph));
     }
@@ -7229,7 +7286,7 @@ mod tests {
             let chosen = for_graph(before_outputs_025(), body);
             assert_explicit_return_layer(old, chosen, selected);
             // Bit 60 stands over it.
-            assert_outputs_025_layer(chosen, for_graph(current(), body));
+            assert_outputs_025_layer(chosen, for_graph(before_outputs_026(), body));
             assert_eq!(chosen.has_explicit_returns(), selected);
             assert_eq!(profile(chosen.id), Some(chosen));
             assert_eq!(for_graph(chosen, body), chosen);
@@ -7310,18 +7367,19 @@ mod tests {
         assert_eq!(PassSet::WIN64_DECLARED_FLOATS, PassSet(1 << 81));
         assert_eq!(PassSet::WIN64_XMM0_JOINS, PassSet(1 << 85));
         let prior = before_outputs_025();
-        assert_outputs_025_layer(prior, current());
+        let latest = before_outputs_026();
+        assert_outputs_025_layer(prior, latest);
         assert_eq!(profile(prior.id), Some(prior));
         let check = |body: &crate::analysis::FunctionGraph| {
             let at = format!("{} {} {:?}", body.format, body.architecture, body.arm_mode);
             let old = for_graph(prior, body);
-            let chosen = for_graph(current(), body);
+            let chosen = for_graph(latest, body);
             assert_outputs_025_layer(old, chosen);
             assert_eq!(profile(chosen.id), Some(chosen), "{at}");
             assert_eq!(for_graph(chosen, body), chosen, "{at}");
             assert_eq!(for_graph(old, body), old, "{at}");
             let with_callees = |request| for_graph_with_callees(request, body, &NoCallees);
-            assert_eq!(with_callees(current()), chosen, "{at}");
+            assert_eq!(with_callees(latest), chosen, "{at}");
             assert_eq!(with_callees(prior), old, "{at}");
         };
         // call +0; ret, then the same without a call.
@@ -7379,6 +7437,71 @@ mod tests {
         }
     }
 
+    /// Bit 89, the 0.2.6 outputs, stands over bit 60 on the graphs of x86-64
+    /// code. Every other graph keeps its profile, and a profile without the bit
+    /// selects what 0.2.5 did.
+    #[test]
+    fn outputs_026_stand_over_those_of_025_on_x86_64_graphs() {
+        use super::super::{calls::NoCallees, system_float_values_tests::graph};
+
+        assert_eq!(OUTPUTS_026_PROFILE_OFFSET, 1 << 89);
+        assert_eq!(PassSet::OUTPUTS_026, PassSet(1 << 91));
+        let prior = before_outputs_026();
+        assert_outputs_026_layer(prior, current());
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(profile(current().id), Some(current()));
+        // The layer asks the callee source nothing it did not answer before,
+        // and a callee is read with the layer, as the run that prints it is.
+        assert_eq!(
+            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(prior.id)
+        );
+        assert!(callee_reader(current()).has_outputs_026());
+        for (format, architecture, taken) in [
+            ("pe", "i386", false),
+            ("elf", "i386", false),
+            ("xbe", "i386", false),
+            ("pe", "x86_64", true),
+            ("elf", "x86_64", true),
+            ("macho", "x86_64", true),
+            ("pe", "aarch64", false),
+            ("elf", "aarch64", false),
+            ("elf", "arm", false),
+        ] {
+            let words: [&[u8]; 1] = [&[0xc3]];
+            let body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
+            let at = format!("{format} {architecture}");
+            let old = for_graph(prior, &body);
+            let chosen = for_graph(current(), &body);
+            if taken {
+                assert_outputs_026_layer(old, chosen);
+            } else {
+                assert_eq!(chosen, old, "{at}");
+            }
+            assert_eq!(chosen.has_outputs_026(), taken, "{at}");
+            assert!(!old.has_outputs_026(), "{at}");
+            assert_eq!(profile(chosen.id), Some(chosen), "{at}");
+            assert_eq!(for_graph(chosen, &body), chosen, "{at}");
+            assert_eq!(for_graph(old, &body), old, "{at}");
+            let with_callees = |request| for_graph_with_callees(request, &body, &NoCallees);
+            assert_eq!(with_callees(current()), chosen, "{at}");
+            assert_eq!(with_callees(prior), old, "{at}");
+            // It stands on the 0.2.5 outputs only.
+            let without = with_offsets(current(), 0, OUTPUTS_025_PROFILE_OFFSET);
+            assert!(!for_graph(without, &body).has_outputs_026(), "{at}");
+        }
+    }
+
+    fn assert_outputs_026_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
+        assert_eq!(prior.id & (1 << 89), 0);
+        assert_eq!(prior.passes.0 & (1 << 91), 0);
+        assert!(prior.has_outputs_025_later());
+        let mut expected = *prior;
+        expected.id |= 1 << 89;
+        expected.passes = expected.passes.union(PassSet(1 << 91));
+        assert_eq!(*fresh, expected);
+    }
+
     /// Bit 97 is chosen for an ARM32 ELF graph whose lift it changes: A32
     /// code with a frame word of the ARM Procedure Call Standard, or a call
     /// the graph names a profiling call. Every other graph keeps the
@@ -7431,7 +7554,7 @@ mod tests {
             // Bit 60 stands over both.
             assert_outputs_025_layer(
                 for_graph(before_outputs_025(), body),
-                for_graph(current(), body),
+                for_graph(before_outputs_026(), body),
             );
             if body.architecture == "arm" {
                 assert_eq!(chosen, for_graph(before_outputs_025(), body));
@@ -7782,7 +7905,8 @@ mod tests {
                     let selected = for_graph(request, &graph);
                     let context = format!("{format} {architecture} {remove:#x}");
                     // Bit 60 stands over the selection.
-                    let latest = for_graph(with_offsets(current(), 0, remove), &graph);
+                    let latest = with_offsets(before_outputs_026(), 0, remove);
+                    let latest = for_graph(latest, &graph);
                     assert_outputs_025_layer(selected, latest);
                     assert_eq!(
                         for_graph_with_callees(request, &graph, &NoCallees),
@@ -8085,10 +8209,13 @@ mod tests {
             assert!(with(line).unwrap_err().contains("unreadable"), "{line}");
         }
 
-        // The passes of bit 60 are declared ones, and no profile without
-        // the bit has one: such a pass would change the text of old plans.
+        // The passes of bits 60 and 89 are declared ones, and no profile
+        // without the bit has one: such a pass would change the text of old
+        // plans.
         let declared = seen.keys().fold(0, |bits, bit| bits | 1_u128 << bit);
-        assert_eq!(OUTPUTS_025_PASSES.0 & !declared, 0);
+        let released = OUTPUTS_025_PASSES.union(OUTPUTS_026_PASSES);
+        assert_eq!(released.0 & !declared, 0);
+        assert_eq!(OUTPUTS_025_PASSES.0 & OUTPUTS_026_PASSES.0, 0);
         let single = |bits: ProfileId| {
             (0..ProfileId::BITS)
                 .map(|bit| 1 << bit)
@@ -8104,14 +8231,15 @@ mod tests {
                 older = older.union(row.passes);
             }
         }
-        for offset in single(LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET) {
+        let released_offsets = OUTPUTS_025_PROFILE_OFFSET | OUTPUTS_026_PROFILE_OFFSET;
+        for offset in single(LAZY_OFFSETS & !released_offsets) {
             older = older.union(lazy_twin(&BASE_ROWS[0], offset).passes);
             layers += 1;
         }
         assert!(layers > 60, "{layers}");
         let shared: Vec<&String> = seen
             .iter()
-            .filter(|(bit, _)| OUTPUTS_025_PASSES.0 & older.0 & 1 << **bit != 0)
+            .filter(|(bit, _)| released.0 & older.0 & 1 << **bit != 0)
             .map(|(_, name)| name)
             .collect();
         assert!(shared.is_empty(), "older profiles have {shared:?}");
@@ -8358,7 +8486,8 @@ mod tests {
         assert_eq!(returned, wide | (1 << 98));
         let outputs = before_outputs_025().id;
         assert_eq!(outputs, returned | (1 << 99));
-        assert_eq!(current().id, outputs | (1 << 60));
+        assert_eq!(before_outputs_026().id, outputs | (1 << 60));
+        assert_eq!(current().id, outputs | (1 << 60) | (1 << 89));
         assert_eq!(profile(outputs), Some(before_outputs_025()));
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
         assert_eq!(profile(forwarded | 1 << 88), None);
@@ -8430,7 +8559,7 @@ mod tests {
         // Bit 86 shows the registers an ARM32 supervisor call may read.
         // Bit 87 shows a return through another value as an indirect jump.
         // Bit 88 is never defined (the tests probe it as an id without a
-        // profile), and bit 89 is reserved and unused.
+        // profile), and bit 89 is the one bit of every 0.2.6 output change.
         // Bits 97, 98 and 99 are assigned: bit 97 lifts the APCS frames and
         // profiling calls of ARM32 ELF code, bit 98 prints Itanium C++ names
         // decoded in full on ELF x86-64, and bit 99 states the return
@@ -9309,7 +9438,8 @@ mod tests {
             before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
         );
         assert_explicit_return_layer(before_explicit_returns(), before_outputs_025(), true);
-        assert_outputs_025_layer(before_outputs_025(), current());
+        assert_outputs_025_layer(before_outputs_025(), before_outputs_026());
+        assert_outputs_026_layer(before_outputs_026(), current());
         assert!(before_itanium_names().has_qualified_abi_header());
         assert!(before_itanium_names().has_objc_arc_contracts());
         assert!(before_itanium_names().has_terminal_noreturn_abi());
@@ -10248,6 +10378,7 @@ mod tests {
             ITANIUM_NAMES_PROFILE_OFFSET,
             EXPLICIT_RETURNS_PROFILE_OFFSET,
             OUTPUTS_025_PROFILE_OFFSET,
+            OUTPUTS_026_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -10300,14 +10431,15 @@ mod tests {
             | SIMD_CONVERSIONS_PROFILE_OFFSET
             | STACK_STORE_COVERAGE_PROFILE_OFFSET
             | X64_CALL_EVIDENCE_PROFILE_OFFSET;
-        // Bit 60 is numbered among the high layers and stands over every
-        // layer: it takes the masks at the end only.
+        // Bits 60 and 89 are numbered among the high layers and stand over
+        // every layer: they take the masks at the end only.
         let high = LAZY_OFFSETS
             & !special
             & !0xffff_ffff
             & !newest
             & !RENDERING_OFFSETS
-            & !OUTPUTS_025_PROFILE_OFFSET;
+            & !OUTPUTS_025_PROFILE_OFFSET
+            & !OUTPUTS_026_PROFILE_OFFSET;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
             let mut subset = mask;
@@ -10627,12 +10759,17 @@ mod tests {
         ]);
         // Keep every pre-LDG combination, including the exact old all-bits row.
         for i in rendering_start..combinations.len() {
-            combinations[i] &= !(AARCH64_LDG_PROFILE_OFFSET | OUTPUTS_025_PROFILE_OFFSET);
+            combinations[i] &= !(AARCH64_LDG_PROFILE_OFFSET
+                | OUTPUTS_025_PROFILE_OFFSET
+                | OUTPUTS_026_PROFILE_OFFSET);
         }
         combinations.extend([
             OUTPUTS_025_PROFILE_OFFSET,
             OUTPUTS_025_PROFILE_OFFSET | ARM32_APCS_FRAMES_PROFILE_OFFSET,
-            LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET,
+            LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET & !OUTPUTS_026_PROFILE_OFFSET,
+            OUTPUTS_026_PROFILE_OFFSET,
+            OUTPUTS_025_PROFILE_OFFSET | OUTPUTS_026_PROFILE_OFFSET,
+            LAZY_OFFSETS & !OUTPUTS_026_PROFILE_OFFSET,
             LAZY_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET,
             AARCH64_LDG_PROFILE_OFFSET,
             ARM64E_X1_PROFILE_OFFSET | AARCH64_LDG_PROFILE_OFFSET,
@@ -11852,7 +11989,10 @@ mod tests {
         let outputs = before_outputs_025();
         assert_eq!(outputs.id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
         assert_eq!(profile(outputs.id), Some(outputs));
-        assert_eq!(current().id, outputs.id | OUTPUTS_025_PROFILE_OFFSET);
+        let latest = before_outputs_026();
+        assert_eq!(latest.id, outputs.id | OUTPUTS_025_PROFILE_OFFSET);
+        assert_eq!(profile(latest.id), Some(latest));
+        assert_eq!(current().id, latest.id | OUTPUTS_026_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -12104,8 +12244,10 @@ mod tests {
             outputs.passes,
             returned.passes.union(PassSet::EXPLICIT_RETURNS)
         );
-        assert_outputs_025_layer(outputs, current());
-        assert_eq!(current().passes, outputs.passes.union(OUTPUTS_025_PASSES));
+        let latest = before_outputs_026();
+        assert_outputs_025_layer(outputs, latest);
+        assert_eq!(latest.passes, outputs.passes.union(OUTPUTS_025_PASSES));
+        assert_outputs_026_layer(latest, current());
         let only = with_string_slots(before_code_addresses());
         assert!(
             only.has_string_slots()

@@ -296,11 +296,7 @@ struct Pool {
     containers: bool,
     fresh_export: AtomicBool,
     open_image: Box<dyn Fn() -> Result<Image> + Send + Sync>,
-    /// Worker threads that are not abandoned.
-    live: Mutex<usize>,
-    exited: Condvar,
-    /// Abandoned analyses that have not returned yet.
-    abandoned_running: AtomicUsize,
+    workers: Arc<WorkerCount>,
     /// Bytes of the staged packs in results the coordinator has not received.
     inbox_staged: AtomicUsize,
 }
@@ -309,20 +305,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// The worker threads of a run. Apart from the [`Pool`], so that a worker can
+/// release the pool before it is counted out.
+#[derive(Default)]
+struct WorkerCount {
+    /// Worker threads that are not abandoned.
+    live: Mutex<usize>,
+    exited: Condvar,
+    /// Abandoned analyses that have not returned yet.
+    abandoned_running: AtomicUsize,
+    /// How long a test keeps a worker's thread after it is counted out.
+    #[cfg(test)]
+    linger: Duration,
+}
+
 /// Settles a worker's accounting however its thread ends.
 struct WorkerExit {
-    pool: Arc<Pool>,
+    workers: Arc<WorkerCount>,
     abandoned: bool,
 }
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         if self.abandoned {
-            self.pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+            self.workers
+                .abandoned_running
+                .fetch_sub(1, Ordering::SeqCst);
         } else {
-            *lock(&self.pool.live) -= 1;
-            self.pool.exited.notify_all();
+            *lock(&self.workers.live) -= 1;
+            self.workers.exited.notify_all();
         }
+        #[cfg(test)]
+        thread::sleep(self.workers.linger);
     }
 }
 
@@ -336,6 +350,8 @@ thread_local! {
     static GROUP_STAGED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// As above, for [`MAX_PENDING_STAGED_BYTES`].
     static PENDING_STAGED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// [`WorkerCount::linger`] of the runs a test starts on its own thread.
+    static WORKER_LINGER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 fn pending_staged_bytes() -> usize {
@@ -392,27 +408,73 @@ fn queue_callee_first(pool: &Pool) {
 /// before its callers.
 const CALLEE_FIRST_MIN_SWEEP: usize = 1024;
 
-/// The candidates a run of `count` keeps claimed once the image's call
-/// order is known (see `CALLEE_FIRST_MIN_SWEEP`): all of them, but on Unix
-/// no more chunks than half the descriptors the process may open, less a
-/// reserve. `None` for a small sweep. The candidates not handed to a
-/// worker yet are held compactly ([`Backlog`]).
-fn callee_first_window(count: usize) -> Option<usize> {
+/// The candidates a run of `count` that has `claimed` of them keeps claimed
+/// once the image's call order is known (see `CALLEE_FIRST_MIN_SWEEP`): all
+/// of them, or as many as the further claim files hold that `free` finds room
+/// for when asked for those of the rest ([`free_claim_files`]). `None` for a
+/// small sweep. The candidates not handed to a worker yet are held compactly
+/// ([`Backlog`]).
+fn callee_first_window(
+    count: usize,
+    claimed: usize,
+    free: impl FnOnce(usize) -> Option<usize>,
+) -> Option<usize> {
     if count < CALLEE_FIRST_MIN_SWEEP {
         return None;
     }
+    let rest = count.saturating_sub(claimed).div_ceil(CLAIM_CHUNK);
+    Some(free(rest).map_or(count, |free| {
+        claimed
+            .saturating_add(free.saturating_mul(CLAIM_CHUNK))
+            .min(count)
+    }))
+}
+
+/// Claim files this process may open beside those it has open, where a
+/// process may have only so many files open: at most half of them, less a
+/// reserve. The file of a chunk stays open until its last candidate is
+/// published, which with every callee before its callers can be long after
+/// its first, so the files are counted and not the candidates.
+///
+/// The usual limits of 1,024 files on Linux and 256 on macOS are what a
+/// process starts with, not the most it may have. Where they do not hold
+/// `wanted` more claim files, the process raises its own: a run that claims
+/// a few thousand candidates at a time analyzes most callees again for their
+/// callers.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn free_claim_files(wanted: usize) -> Option<usize> {
     #[cfg(unix)]
     {
-        let descriptors = crate::isolation::os_limits::open_file_limit()
-            .map_or(256, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
-        Some(
-            (descriptors.saturating_sub(256) / 2)
-                .saturating_mul(CLAIM_CHUNK)
-                .min(count),
-        )
+        let open = super::OPEN_CLAIM_FILES.load(Ordering::Relaxed);
+        let descriptors = crate::isolation::os_limits::raise_open_file_limit(descriptors_for(
+            open.saturating_add(wanted),
+        ) as u64)
+        .map_or(256, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        Some(free_of(descriptors, open, wanted))
     }
     #[cfg(not(unix))]
-    Some(count)
+    None
+}
+
+/// The descriptors of a process that may have `claim_files` claim files open.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn descriptors_for(claim_files: usize) -> usize {
+    claim_files.saturating_mul(2).saturating_add(256)
+}
+
+/// [`free_claim_files`] of a process that may have `descriptors` files open
+/// and has `open` claim files. Less than the `wanted` ones and than an eighth
+/// of all is as none, so that a run does not scan for candidates with each
+/// chunk that is done.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn free_of(descriptors: usize, open: usize, wanted: usize) -> usize {
+    let most = descriptors.saturating_sub(256) / 2;
+    let free = most.saturating_sub(open);
+    if free < wanted && free < most.div_ceil(8) {
+        0
+    } else {
+        free
+    }
 }
 
 /// The queued job to analyze next, recorded as started in `order`.
@@ -427,11 +489,19 @@ fn take_callee_first(
     Some(job)
 }
 
-fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
+/// The thread of a worker. Whoever waits for the workers may be the last owner
+/// of the pool, and what the pool owns ends with it: the journals of the running
+/// analyses are locked files. So a worker is counted out after all it owns is
+/// gone.
+fn worker_thread(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
     let mut exit = WorkerExit {
-        pool: Arc::clone(&pool),
+        workers: Arc::clone(&pool.workers),
         abandoned: false,
     };
+    worker(pool, events, &mut exit);
+}
+
+fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>, exit: &mut WorkerExit) {
     let mut image: Option<Image> = None;
     // Candidates this worker analyzed.
     let mut finished = 0_usize;
@@ -547,11 +617,11 @@ impl Drop for PoolShutdown {
         drop(lock(&self.pool.queue));
         self.pool.ready.notify_all();
         let deadline = self.wait.map(|wait| Instant::now() + wait);
-        let mut live = lock(&self.pool.live);
+        let workers = &self.pool.workers;
+        let mut live = lock(&workers.live);
         while *live > 0 {
             live = match deadline {
-                None => self
-                    .pool
+                None => workers
                     .exited
                     .wait(live)
                     .unwrap_or_else(|error| error.into_inner()),
@@ -559,7 +629,7 @@ impl Drop for PoolShutdown {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
-                    self.pool
+                    workers
                         .exited
                         .wait_timeout(live, left)
                         .unwrap_or_else(|error| error.into_inner())
@@ -681,14 +751,17 @@ impl<'a> Backlog<'a> {
     }
 
     /// Put the candidates in `order`, callee first, when it is known and
-    /// they are not in it yet.
+    /// they are not in it yet. The candidates of the claims before are: the
+    /// sort is one that merges them with the new ones, as a run that claims
+    /// a large sweep a few thousand candidates at a time comes here with
+    /// each claim.
     fn sort(&mut self, order: Option<&crate::decompile::return_uses::CallOrder>) {
         if let Some(order) = order
             && !self.sorted
         {
             self.indexes
                 .make_contiguous()
-                .sort_unstable_by_key(|&index| (order.rank(index as usize), index));
+                .sort_by_key(|&index| (order.rank(index as usize), index));
             self.sorted = true;
         }
     }
@@ -953,6 +1026,10 @@ impl SweepRunner {
     ///   processes, a failed row starting with `retries_exhausted: ` is
     ///   recorded. Many consecutive transient errors end the run with an
     ///   error and record nothing, because the store itself is unavailable.
+    /// - Where no more files can be opened, which another sweep of the
+    ///   process may hold, the candidate waits as after a transient error,
+    ///   but no attempt is counted. As many such errors in a row as end a run
+    ///   above end this one too.
     /// - With `candidate_deadline`, a candidate still running at its
     ///   deadline is recorded as failed (`deadline: ...`). Analysis has no
     ///   cancellation points inside its graph, SSA, and rendering stages, so
@@ -1005,6 +1082,7 @@ impl SweepRunner {
         } else {
             self.run_to_completion_scoped(options, open_image, on_progress, export, None, workers)
         }
+        .map_err(sweep_results::explain_open_files)
     }
 
     fn run_to_completion_scoped<'scope, 'run: 'scope>(
@@ -1047,24 +1125,24 @@ impl SweepRunner {
         // every candidate claimed, as far as its descriptors allow, so that
         // its workers take each callee before its callers
         // (`queue_callee_first`). Chunked claims hold one lock per chunk.
-        let target = |pool: &Pool| match callee_first_window(self.addresses.len()) {
-            Some(window)
-                if self.chunked_claims() && pool.callee_names.known_call_order().is_some() =>
-            {
-                claimed_target.max(window)
+        let target = |pool: &Pool, held: usize| {
+            if !self.chunked_claims() || pool.callee_names.known_call_order().is_none() {
+                return claimed_target;
             }
-            _ => claimed_target,
+            callee_first_window(self.addresses.len(), held, free_claim_files)
+                .map_or(claimed_target, |window| claimed_target.max(window))
         };
         // Claims are taken once at most half of the target is held; a run
         // that claims the whole sweep claims the rest as soon as it can, so
         // that its workers take each callee before its callers.
-        let claim_below = |pool: &Pool| {
-            let target = target(pool);
-            if target > claimed_target {
+        let wanted = |pool: &Pool, held: usize| {
+            let target = target(pool, held);
+            let below = if target > claimed_target {
                 target - 1
             } else {
                 target / 2
-            }
+            };
+            if held <= below { target - held } else { 0 }
         };
         let cancelled = || {
             options
@@ -1122,9 +1200,11 @@ impl SweepRunner {
             containers: self.containers,
             fresh_export: AtomicBool::new(export.is_some()),
             open_image: Box::new(open_image),
-            live: Mutex::new(0),
-            exited: Condvar::new(),
-            abandoned_running: AtomicUsize::new(0),
+            workers: Arc::new(WorkerCount {
+                #[cfg(test)]
+                linger: WORKER_LINGER.with(std::cell::Cell::get),
+                ..WorkerCount::default()
+            }),
             inbox_staged: AtomicUsize::new(0),
         });
         let (events, inbox) = mpsc::channel();
@@ -1137,12 +1217,12 @@ impl SweepRunner {
         };
         let spawn = |pool: &Arc<Pool>| -> Result<()> {
             let (shared, sender) = (Arc::clone(pool), events.clone());
-            *lock(&pool.live) += 1;
+            *lock(&pool.workers.live) += 1;
             let spawned = thread::Builder::new()
                 .name("zword-sweep".to_owned())
-                .spawn(move || worker(shared, sender));
+                .spawn(move || worker_thread(shared, sender));
             if spawned.is_err() {
-                *lock(&pool.live) -= 1;
+                *lock(&pool.workers.live) -= 1;
             }
             spawned.map(drop).context("starting a sweep worker")
         };
@@ -1165,6 +1245,7 @@ impl SweepRunner {
         let mut next_claim = started;
         let mut foreign_since: Option<(Instant, usize)> = None;
         let mut consecutive_transient = 0_usize;
+        let mut consecutive_out_of_files = 0_usize;
         let mut last_flush = started;
         let mut last_update: Option<Instant> = None;
         // Worker threads to keep alive; zero until the first claim.
@@ -1225,15 +1306,15 @@ impl SweepRunner {
                         stop = Some(SweepStopReason::CandidateBudget);
                     }
                 } else if !nothing_left
-                    && in_flight.len() + backlog.len() <= claim_below(&pool)
                     && now >= next_claim
                     && (!use_pipeline
                         || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes())
+                    && let want @ 1.. = wanted(&pool, in_flight.len() + backlog.len())
                 {
-                    let want = (target(&pool) - in_flight.len() - backlog.len())
+                    let want = want
                         .min(budget_left)
                         .min(MAX_CLAIM_BATCH.max(claimed_target));
                     // Without a candidate budget, claim chunks are claimed
@@ -1335,7 +1416,9 @@ impl SweepRunner {
                 for index in expired {
                     let job = &in_flight[&index];
                     // Count the abandonment before the worker can observe it.
-                    pool.abandoned_running.fetch_add(1, Ordering::SeqCst);
+                    pool.workers
+                        .abandoned_running
+                        .fetch_add(1, Ordering::SeqCst);
                     if job
                         .state
                         .phase
@@ -1343,12 +1426,14 @@ impl SweepRunner {
                         .is_err()
                     {
                         // The worker finished first; its result is in the inbox.
-                        pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+                        pool.workers
+                            .abandoned_running
+                            .fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     // Stop the pipeline at its next stage boundary.
                     job.state.cancel.store(true, Ordering::SeqCst);
-                    *lock(&pool.live) -= 1;
+                    *lock(&pool.workers.live) -= 1;
                     if let Some(job) = in_flight.remove(&index) {
                         let row = SweepResult::failed(
                             self.addresses[index].0,
@@ -1360,13 +1445,13 @@ impl SweepRunner {
                 }
             }
             if pool_size != 0 && stop.is_none() {
-                while *lock(&pool.live) < pool_size
-                    && pool.abandoned_running.load(Ordering::SeqCst)
+                while *lock(&pool.workers.live) < pool_size
+                    && pool.workers.abandoned_running.load(Ordering::SeqCst)
                         < workers.max(MIN_ABANDONED_ANALYSES)
                 {
                     spawn(&pool)?;
                 }
-                if *lock(&pool.live) == 0 {
+                if *lock(&pool.workers.live) == 0 {
                     stop = Some(SweepStopReason::Stalled);
                     continue;
                 }
@@ -1611,14 +1696,27 @@ impl SweepRunner {
                             return Err(SweepInputFailed { cause }.into());
                         }
                         CandidateOutcome::Row(row) => {
-                            consecutive_transient = 0;
+                            (consecutive_transient, consecutive_out_of_files) = (0, 0);
                             ready_bytes += staged_bytes(&packs);
                             ready.insert(index, (row, job.held, packs, fresh));
                         }
                         CandidateOutcome::Panicked(row) => {
-                            consecutive_transient = 0;
+                            (consecutive_transient, consecutive_out_of_files) = (0, 0);
                             report.panicked += 1;
                             ready.insert(index, (row, job.held, StagedPacks::new(), None));
+                        }
+                        CandidateOutcome::OutOfFiles(error) => {
+                            consecutive_out_of_files += 1;
+                            if consecutive_out_of_files
+                                >= MIN_CONSECUTIVE_TRANSIENT_ERRORS.max(2 * workers)
+                            {
+                                return Err(error);
+                            }
+                            report.transient_retries += 1;
+                            let backoff = RETRY_BACKOFF
+                                .saturating_mul(consecutive_out_of_files as u32)
+                                .min(MAX_RETRY_BACKOFF);
+                            waiting.push((Instant::now() + backoff, index, job.held));
                         }
                         CandidateOutcome::Transient(error) => {
                             consecutive_transient += 1;
@@ -1690,7 +1788,7 @@ impl SweepRunner {
         }
         report.progress = finalize_progress(self.summary.clone(), &latest);
         report.progress.processed_this_call = Some(report.published);
-        report.abandoned_workers = pool.abandoned_running.load(Ordering::SeqCst);
+        report.abandoned_workers = pool.workers.abandoned_running.load(Ordering::SeqCst);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         on_progress(&SweepRunUpdate {
             progress: report.progress.clone(),
@@ -2675,6 +2773,98 @@ mod tests {
         Ok(())
     }
 
+    /// Whether a function of a call cycle passes a floating-point value
+    /// (`tests/fixtures/float_calls/cycle.s`) is asked by its callers, and the
+    /// stored answers show in the ID of an artifact. They are the same with any
+    /// number of workers, and where the first functions come last.
+    #[test]
+    fn the_rows_of_a_call_cycle_do_not_depend_on_the_order_of_the_functions() {
+        const FILE: &[u8] = include_bytes!("../../tests/fixtures/float_calls/cycle.so");
+        const FUNCTIONS: usize = 36;
+        let rows = |workers: usize, held: usize| {
+            let store = Store::from_elf(FILE, FUNCTIONS);
+            // The functions started so far; the first `held` wait until no
+            // more come.
+            let started = Arc::new(AtomicUsize::new(0));
+            let runner = store.runner(Some(Arc::new(move |index| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let mut before = 0;
+                while index < held && before != started.load(Ordering::SeqCst) {
+                    before = started.load(Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                None
+            })));
+            let options = SweepRunOptions {
+                workers: Some(workers),
+                ..SweepRunOptions::default()
+            };
+            let report = store.complete(&runner, &options);
+            assert_eq!(report.stop_reason, SweepStopReason::Finished);
+            store.rows()
+        };
+        let alone = rows(1, 0);
+        // The first five are the three callers of `pick`, itself, and `many`,
+        // which asks for it only through `behind`.
+        for held in 0..=5 {
+            for workers in [2, 3, 8] {
+                assert!(
+                    rows(workers, held) == alone,
+                    "{workers} workers, the first {held} held"
+                );
+            }
+        }
+    }
+
+    /// 300 rows whose text is read from the store wait for the first row, as in
+    /// a sweep of a large image, whose early functions can be the last ones
+    /// done. The export written during the sweep takes them all.
+    #[test]
+    fn an_export_keeps_many_long_rows_back() -> Result<()> {
+        const LONG: usize = 300;
+        let store = Store::new(LONG + 60);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_release = Arc::clone(&release);
+        let runner = store.runner(Some(Arc::new(move |index| {
+            if index == 0 {
+                let (released, signal) = &*hook_release;
+                let (released, _) = signal
+                    .wait_timeout_while(lock(released), Duration::from_secs(20), |ready| !*ready)
+                    .unwrap();
+                assert!(*released, "the later rows should be stored first");
+            }
+            (1..=LONG)
+                .contains(&index)
+                .then_some(Fault::OversizedExportText)
+        })));
+        let output = store.root.join("fresh.tsv");
+        let (report, staged) = runner.run_to_completion_with_export(
+            &SweepRunOptions {
+                workers: Some(4),
+                progress_interval: Duration::ZERO,
+                ..SweepRunOptions::default()
+            },
+            &mut |update| {
+                if update.published > LONG {
+                    let (released, signal) = &*release;
+                    *lock(released) = true;
+                    signal.notify_one();
+                }
+            },
+            &output,
+        )?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(runner.export_lost(), None);
+        assert_eq!(
+            staged.context("ordered archive")?.publish()?,
+            Some(store.candidates)
+        );
+        let again = store.root.join("again.tsv");
+        super::super::export_pseudocode(&store.root, &store.binary_id, &store.sweep_id, &again)?;
+        assert_eq!(fs::read(output)?, fs::read(again)?);
+        Ok(())
+    }
+
     /// More rows than an export written during the sweep may keep back wait
     /// for the first one. The run says so, the store has every row, and the
     /// export from it reports each page and equals one more export.
@@ -3059,13 +3249,58 @@ mod tests {
         Ok(())
     }
 
+    /// A run counts the claim files it has open, not the candidates: a chunk
+    /// with one candidate left holds its file as one with all of them does.
+    #[test]
+    fn a_run_claims_as_many_chunks_as_it_may_open_files() {
+        // The usual limit on Linux: half of what a reserve of 256 leaves.
+        assert_eq!(free_of(1024, 0, 3_125), 384);
+        assert_eq!(free_of(1024, 384 - 48, 3_125), 48);
+        // Under an eighth, and past the bound.
+        assert_eq!(free_of(1024, 384 - 47, 3_125), 0);
+        assert_eq!(free_of(1024, 1000, 3_125), 0);
+        // Under an eighth, and enough for the rest of the sweep.
+        assert_eq!(free_of(1024, 384 - 47, 47), 47);
+        // The usual limit on macOS leaves none.
+        assert_eq!(free_of(256, 0, 3_125), 0);
+        // A raised limit holds the claim files it was raised for, and a run
+        // that has some of them open gets the others.
+        for files in [1, 384, 3_125, 32_768] {
+            for open in [0, files / 2, files - 1, files] {
+                assert_eq!(
+                    free_of(descriptors_for(files), open, files - open),
+                    files - open
+                );
+            }
+        }
+
+        let window = |claimed, free| callee_first_window(100_000, claimed, |_| free);
+        assert_eq!(window(0, Some(384)), Some(384 * CLAIM_CHUNK));
+        // 384 chunks with one candidate left each: no further claim.
+        assert_eq!(window(384, Some(free_of(1024, 384, 3_125))), Some(384));
+        assert_eq!(window(99_000, Some(384)), Some(100_000));
+        assert_eq!(window(384, None), Some(100_000));
+        assert_eq!(
+            callee_first_window(CALLEE_FIRST_MIN_SWEEP - 1, 0, |_| unreachable!()),
+            None
+        );
+        // It asks for the chunks of the candidates it has not claimed.
+        callee_first_window(100_000, 100_000 - 33, |files| {
+            assert_eq!(files, 2);
+            None
+        });
+    }
+
     /// A sweep large enough to keep every candidate claimed once the call
     /// order is known takes callees before their callers, and publishes
     /// the rows the slice loop does.
     #[test]
     fn a_sweep_claimed_whole_publishes_the_slice_loops_rows() -> Result<()> {
         let store = Store::new(CALLEE_FIRST_MIN_SWEEP + 8);
-        assert!(callee_first_window(store.candidates).is_some());
+        assert_eq!(
+            callee_first_window(store.candidates, 0, free_claim_files),
+            Some(store.candidates)
+        );
         let runner = store.runner(None);
         let report = runner.run_to_completion_from_store(
             &SweepRunOptions {
@@ -4757,6 +4992,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_out_of_open_files_waits_and_then_stops_without_a_failed_row() {
+        // One function that finds no file for a while: every row in the end,
+        // however often it had to wait.
+        let store = Store::new(8);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let runner = store.runner(Some(Arc::new(move |index| {
+            (index == 4
+                && seen.fetch_add(1, Ordering::SeqCst) < MAX_TRANSIENT_ATTEMPTS as usize + 1)
+                .then_some(Fault::OutOfFiles)
+        })));
+        let options = SweepRunOptions {
+            workers: Some(2),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.retries_exhausted, 0);
+        assert_eq!((report.progress.pending, report.progress.failed), (0, 0));
+        assert_eq!(store.rows(), store.reference_rows());
+
+        // None ever: the run and the slice say why they stop, and the
+        // function is still to do.
+        let store = Store::new(3);
+        let runner = store.runner(fault_at(1, Fault::OutOfFiles));
+        let stopped = runner
+            .run_to_completion(&options, store.image(), &mut |_| {})
+            .unwrap_err();
+        let sliced = runner.run(4, store.image()).unwrap_err();
+        for error in [stopped, sliced] {
+            assert!(error.to_string().contains("limit of open files"), "{error}");
+            assert!(sweep_results::out_of_open_files(&error));
+        }
+        assert_eq!(store.rows()[1], "null");
+        store.assert_claims_released(&runner);
+        let report = store.complete(&store.runner(None), &options);
+        assert_eq!((report.progress.pending, report.progress.failed), (0, 0));
+        assert_eq!(store.rows(), store.reference_rows());
+    }
+
+    #[test]
     fn run_stops_without_recording_rows_when_every_candidate_is_transient() {
         let store = Store::new(20);
         let runner = store.runner(Some(Arc::new(|_| Some(Fault::Transient))));
@@ -4967,6 +5243,37 @@ mod tests {
         store.assert_claims_released(&runner);
     }
 
+    /// The run returns when the last worker is counted out, whose thread may
+    /// go on for a while. Nothing of the run is held by it then: the journals
+    /// are unlocked and gone with the runner.
+    #[test]
+    fn a_worker_counted_out_holds_nothing_of_the_run() {
+        let store = Store::new(12);
+        let claims = sweep_dir(&store.root, &store.binary_id, &store.sweep_id)
+            .unwrap()
+            .join("claims");
+        for candidate_deadline in [None, Some(Duration::from_secs(60))] {
+            let runner = store.runner(None);
+            let options = SweepRunOptions {
+                workers: Some(3),
+                max_candidates: Some(5),
+                candidate_deadline,
+                ..SweepRunOptions::default()
+            };
+            let context = Arc::downgrade(&runner.context);
+            WORKER_LINGER.with(|linger| linger.set(Duration::from_secs(2)));
+            let report = store.complete(&runner, &options);
+            WORKER_LINGER.with(|linger| linger.set(Duration::ZERO));
+            assert_eq!(report.stop_reason, SweepStopReason::CandidateBudget);
+            drop(runner);
+            assert_eq!(context.strong_count(), 0);
+            assert_eq!(
+                super::super::in_flight::journal_files(&claims),
+                [] as [PathBuf; 0]
+            );
+        }
+    }
+
     #[test]
     fn a_worker_whose_image_fails_to_open_settles_its_accounting() {
         let store = Store::new(1);
@@ -4983,9 +5290,11 @@ mod tests {
                 containers: runner.containers,
                 fresh_export: AtomicBool::new(false),
                 open_image: open,
-                live: Mutex::new(live),
-                exited: Condvar::new(),
-                abandoned_running: AtomicUsize::new(abandoned),
+                workers: Arc::new(WorkerCount {
+                    live: Mutex::new(live),
+                    abandoned_running: AtomicUsize::new(abandoned),
+                    ..WorkerCount::default()
+                }),
                 inbox_staged: AtomicUsize::new(0),
             })
         };
@@ -5000,7 +5309,7 @@ mod tests {
                 }),
             });
             let (events, inbox) = mpsc::channel();
-            worker(Arc::clone(pool), events);
+            worker_thread(Arc::clone(pool), events);
             let Ok(Event::ImageUnavailable(error)) = inbox.try_recv() else {
                 panic!("the worker must report the image");
             };
@@ -5009,21 +5318,24 @@ mod tests {
         // An ordinary worker leaves the live count.
         let ordinary = pool(Box::new(|| bail!("snapshot unavailable")), 1, 0);
         assert_eq!(run(&ordinary, RUNNING), "snapshot unavailable");
-        assert_eq!(*lock(&ordinary.live), 0);
-        assert_eq!(ordinary.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&ordinary.workers.live), 0);
+        assert_eq!(ordinary.workers.abandoned_running.load(Ordering::SeqCst), 0);
         // The coordinator abandoned this job while the image was opening:
         // it already took the worker out of the live count and counted an
         // abandoned analysis, which is the count this worker must settle.
         let abandoned = pool(Box::new(|| bail!("snapshot unavailable")), 0, 1);
         assert_eq!(run(&abandoned, ABANDONED), "snapshot unavailable");
-        assert_eq!(*lock(&abandoned.live), 0);
-        assert_eq!(abandoned.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&abandoned.workers.live), 0);
+        assert_eq!(
+            abandoned.workers.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // A panic while opening is reported the same way instead of
         // unwinding the worker with its job still claimed.
         let panicking = pool(Box::new(|| panic!("malformed header")), 1, 0);
         let error = run(&panicking, RUNNING);
         assert!(error.starts_with("panic: malformed header at "), "{error}");
-        assert_eq!(*lock(&panicking.live), 0);
+        assert_eq!(*lock(&panicking.workers.live), 0);
     }
 
     /// Older writable profiles keep their own result layout, rows, and

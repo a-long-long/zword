@@ -50,7 +50,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::sync::OnceLock;
 
 use foldhash::SharedSeed;
@@ -65,6 +65,44 @@ pub type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
 pub type InputMap<K, V> = HashMap<K, V, InputState>;
 /// A set of what the input shapes, hashed with [`InputState`].
 pub type InputSet<K> = HashSet<K, InputState>;
+
+/// Drop one in eight of the answers of a full cache whose answers can each be
+/// found again, wherever the hash of their keys put them.
+///
+/// A cache that only took no more would answer for the functions a sweep came
+/// to first, and for none of the others of a large binary. One that started
+/// over would have to find most answers again where a binary has more
+/// functions than the cache has room and its calls go all over it.
+pub fn make_room<K, V, S>(known: &mut HashMap<K, V, S>) {
+    make_room_and(known, |_| {});
+}
+
+/// [`make_room`], showing each answer it drops to `dropped`.
+pub fn make_room_and<K, V, S>(known: &mut HashMap<K, V, S>, mut dropped: impl FnMut(&V)) {
+    let mut seen = 0_usize;
+    known.retain(|_, answer| {
+        let stays = seen % 8 != 0;
+        seen += 1;
+        if !stays {
+            dropped(answer);
+        }
+        stays
+    });
+}
+
+/// Keep `answer` in a cache of at most `max` answers that can each be found
+/// again ([`make_room`]).
+pub fn keep<K: Eq + Hash, V, S: BuildHasher>(
+    known: &mut HashMap<K, V, S>,
+    max: usize,
+    key: K,
+    answer: V,
+) {
+    if known.len() >= max && !known.contains_key(&key) {
+        make_room(known);
+    }
+    known.insert(key, answer);
+}
 
 /// Builds the hashers of a map keyed by what the input shapes: foldhash
 /// under a secret seed drawn at random once per process, and a seed of its
@@ -192,6 +230,65 @@ impl Hasher for IdHasher {
 mod tests {
     use super::*;
     use std::hash::BuildHasher;
+
+    /// A cache takes the answer for the next key also when it is full, never
+    /// holds more than it may, and still has most of the others.
+    #[test]
+    fn a_full_cache_drops_one_answer_in_eight() {
+        let mut known: InputMap<u64, u64> = InputMap::default();
+        for key in 0..1_000 {
+            keep(&mut known, 64, key, key * 2);
+            assert_eq!(known.get(&key), Some(&(key * 2)));
+            assert!(known.len() <= 64 && known.len() >= 56.min(key as usize + 1));
+        }
+        // A key it has needs no room.
+        for key in 1_000.. {
+            if known.len() == 64 {
+                break;
+            }
+            keep(&mut known, 64, key, 0);
+        }
+        let held = *known.keys().next().unwrap();
+        keep(&mut known, 64, held, 1);
+        assert_eq!((known.len(), known.get(&held)), (64, Some(&1)));
+        // The smallest cache takes the next key as well.
+        let mut one: InputMap<u64, u64> = InputMap::default();
+        for key in 0..3 {
+            keep(&mut one, 1, key, key);
+            assert_eq!((one.len(), one.get(&key)), (1, Some(&key)));
+        }
+        // What is dropped is shown, and nothing else.
+        let before: u64 = known.values().sum();
+        let mut gone = 0;
+        make_room_and(&mut known, |answer| gone += answer);
+        assert_eq!(
+            (known.len(), known.values().sum::<u64>() + gone),
+            (56, before)
+        );
+    }
+
+    /// Where the calls of a binary go all over it and it has half as many
+    /// functions again as the cache has room, most answers are still there.
+    #[test]
+    fn a_cache_smaller_than_the_binary_keeps_answering() {
+        const ROOM: usize = 4_096;
+        let mut known: InputMap<u64, ()> = InputMap::default();
+        let (mut at, mut found, mut asked) = (1_u64, 0, 0);
+        for step in 0..200_000 {
+            at = at.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let function = (at >> 33) % (ROOM as u64 * 3 / 2);
+            let held = known.contains_key(&function);
+            if !held {
+                keep(&mut known, ROOM, function, ());
+            }
+            if step >= 20_000 {
+                asked += 1;
+                found += usize::from(held);
+            }
+        }
+        // 0.62 of them; a cache that starts over has about 0.4.
+        assert!(found * 100 > asked * 57, "{found} of {asked}");
+    }
 
     #[test]
     fn wide_identifiers_hash_as_two_words() {

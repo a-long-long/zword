@@ -95,7 +95,7 @@ use super::super::hir::{
     Block, FloatRegister, Function, Issue, IssueKind, Op, PointerResult, ResultOf, RetLoc,
     Terminator, ValueId,
 };
-use super::super::id_hash::InputSet;
+use super::super::id_hash::{InputSet, keep};
 use super::super::protos;
 use super::{
     CallerIndex, Kept, MAX_CALL_SITES, MAX_HANDED_ON_DEPTH, MAX_JUMPS, MAX_STEPS, Mode, RAX,
@@ -1294,9 +1294,7 @@ impl CallerIndex {
         }
         let found = self.follow_use(next, links);
         let mut uses = held();
-        if uses.len() < super::MAX_KNOWN_USES {
-            uses.insert(next, found.clone());
-        }
+        keep(&mut uses, super::MAX_KNOWN_USES, next, found.clone());
         drop(uses);
         found
     }
@@ -1395,9 +1393,7 @@ impl CallerIndex {
             .takers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if takers.len() < super::MAX_KNOWN_USES {
-            takers.insert((entry, state), taken);
-        }
+        keep(&mut takers, super::MAX_KNOWN_USES, (entry, state), taken);
         taken
     }
 
@@ -1615,9 +1611,7 @@ impl Steps for Reader<'_> {
     fn remember(&self, entry: u64, found: Beside) {
         let left = self.index.left.lock();
         let mut left = left.unwrap_or_else(|error| error.into_inner());
-        if left.len() < super::MAX_KNOWN_USES {
-            left.insert(entry, found);
-        }
+        keep(&mut left, super::MAX_KNOWN_USES, entry, found);
     }
 
     fn holder(&self, (own, address): Place) -> u64 {

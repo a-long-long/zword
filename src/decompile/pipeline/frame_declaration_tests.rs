@@ -114,6 +114,7 @@ fn a_shared_frame_keeps_both_groups_and_replays_without_the_pad_graph() -> anyho
     assert_eq!(
         old.profile.id ^ current.profile.id,
         (1 << 60)
+            | (1 << 89)
             | (1 << 93)
             | (1 << 94)
             | (1 << 96)

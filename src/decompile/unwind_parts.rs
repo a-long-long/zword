@@ -1472,6 +1472,41 @@ fn read_lsda(
     Ok((parsed?, bytes))
 }
 
+/// Every landing pad of the exception table at `table`, in address order, for
+/// a function whose unwind row covers `region`. An error where not all of them
+/// are known to be code of the function: the table does not read, or the
+/// reader stops before its end, or a pad lies outside the region.
+pub(crate) fn all_landing_pads(
+    image: &Image,
+    table: u64,
+    region: std::ops::Range<u64>,
+) -> Result<Box<[u64]>, &'static str> {
+    let (mut read_bytes, mut steps) = (MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS);
+    let (table, _) = read_lsda(
+        image,
+        table,
+        region.clone(),
+        Layout::LE64,
+        &mut read_bytes,
+        &mut steps,
+    )?;
+    if table.stopped_at.is_some() {
+        return Err(OWNER_TABLE_STOP);
+    }
+    let mut pads: Vec<u64> = table
+        .rows
+        .iter()
+        .filter_map(|row| row.landing_pad)
+        .collect();
+    pads.sort_unstable();
+    pads.dedup();
+    if pads.iter().all(|pad| region.contains(pad)) {
+        Ok(pads.into())
+    } else {
+        Err("a landing pad lies outside the function")
+    }
+}
+
 /// LLVM can include a cold part's header in the declared call-site span.
 /// Require the cold FDE to point to that very header and both tables to
 /// agree on LPStart and the start of the shared action table.

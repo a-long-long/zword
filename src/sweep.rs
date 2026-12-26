@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1574,15 +1574,18 @@ const LARGE_PE_IMPORTS: &str = concat!(identity_version!(), "+image-sweep-v214")
 
 /// The plans of an image with large import tables whose input is no longer
 /// in the store ([`prepare_sweep_without_snapshot`]).
-fn detached_large_pe_import_keys() -> [ProfileKey; 3] {
+fn detached_large_pe_import_keys() -> [ProfileKey; 4] {
+    let x64 = PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE;
     [
-        (SnapshotCpu::X64, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
-        (SnapshotCpu::I386, PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
-        (SnapshotCpu::Other, PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+        SnapshotCpu::X64.rendering_key(x64),
+        // As 0.2.5 planned.
+        SnapshotCpu::X64.outputs_025_rendering_key(x64),
+        SnapshotCpu::I386.rendering_key(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
+        SnapshotCpu::Other.rendering_key(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
     ]
-    .map(|(cpu, name)| ProfileKey {
+    .map(|key| ProfileKey {
         pe_imports: Some(LARGE_PE_IMPORTS.to_owned()),
-        ..cpu.rendering_key(name)
+        ..key
     })
 }
 
@@ -2461,9 +2464,21 @@ impl SnapshotCpu {
         }
     }
 
+    /// The key of new plans.
+    fn rendering_key(self, name: &str) -> ProfileKey {
+        let key = self.outputs_025_rendering_key(name);
+        if takes_outputs_026(&key) {
+            with_outputs_026(key)
+        } else {
+            key
+        }
+    }
+
+    /// The key 0.2.5 planned with, before bit 89.
+    ///
     /// Only ELF uses v70 together with the i386 snapshot CPU. The name
     /// alone also covers other CPUs, and PE and XBE have their own names.
-    fn rendering_key(self, name: &str) -> ProfileKey {
+    fn outputs_025_rendering_key(self, name: &str) -> ProfileKey {
         let mut key = self.prior_rendering_key(name);
         if self == Self::I386 && name == SWEEP_PROFILE {
             key = with_readable_layout(key);
@@ -4210,7 +4225,39 @@ fn with_outputs_025(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Whether new plans of `key` take the 0.2.6 outputs (bit 89): those of
+/// x86-64 code, whose graphs alone select the bit. Other CPUs share some of
+/// the names of these plans, but only a key for x86-64 code has the call
+/// evidence (bit 76). The bit asks the callee source nothing it did not answer
+/// before.
+///
+/// It also selects the graphs of 0.2.6: a plan without it is analyzed under
+/// `AnalysisProfile::PreOutputs026` or an earlier profile. Every kind of image
+/// whose graphs change (`analysis::takes_outputs_026`) has to take it here.
+fn takes_outputs_026(key: &ProfileKey) -> bool {
+    made_with_outputs_025(Some(key)) && semantic_profile_of(Some(key)).has_x64_call_evidence()
+}
+
+/// Whether a plan of `key` was made with the 0.2.6 outputs.
+fn made_with_outputs_026(key: Option<&ProfileKey>) -> bool {
+    key.is_some_and(|key| key.semantic_profile & semantic_profiles::OUTPUTS_026_PROFILE_OFFSET != 0)
+}
+
+fn with_outputs_026(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::OUTPUTS_026_PROFILE_OFFSET;
+    key
+}
+
 fn current_rendering(key: ProfileKey) -> ProfileKey {
+    let key = before_outputs_026(key);
+    if takes_outputs_026(&key) {
+        with_outputs_026(key)
+    } else {
+        key
+    }
+}
+
+fn before_outputs_026(key: ProfileKey) -> ProfileKey {
     let key = before_outputs_025(key);
     if takes_outputs_025(&key) {
         with_outputs_025(key)
@@ -4346,13 +4393,20 @@ fn before_ssa_provenance(key: ProfileKey) -> ProfileKey {
 fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
     // v204 to v206 began with one key each, the one new plans take.
     let fresh = one_function_key(&key.name);
-    // The 0.2.5 outputs (bit 60) stand over the keys 0.2.4 planned with.
-    let name = key.name.clone();
-    let outputs = outputs_025_cpus(&key.name)
-        .iter()
-        .map(move |cpu| cpu.rendering_key(&name));
+    // The 0.2.5 outputs (bit 60) stand over the keys 0.2.4 planned with, and
+    // the 0.2.6 outputs (bit 89) over those.
+    let keys = |of: fn(SnapshotCpu, &str) -> ProfileKey| {
+        let name = key.name.clone();
+        let cpus = outputs_025_cpus(&key.name).iter();
+        cpus.map(move |&cpu| of(cpu, &name))
+    };
+    let newest = keys(SnapshotCpu::rendering_key).filter(takes_outputs_026);
+    let outputs = keys(SnapshotCpu::outputs_025_rendering_key);
     let listed = fresh.is_none().then(|| listed_expression_keys(key));
-    outputs.chain(fresh).chain(listed.into_iter().flatten())
+    newest
+        .chain(outputs)
+        .chain(fresh)
+        .chain(listed.into_iter().flatten())
 }
 
 fn listed_expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
@@ -7618,6 +7672,9 @@ struct CandidateContext {
     pe32: Arc<crate::image::Pe32Evidence>,
     arm_modes: ArmModeCache,
     analysis_profile: AnalysisProfile,
+    /// The plan is one of an image whose loader binds the stub of
+    /// `__stack_chk_fail` at start (v88).
+    early_stack_failure: bool,
     fileset_x1: bool,
     semantic_profile: &'static SemanticProfile,
     function_limits: Limits,
@@ -7655,6 +7712,9 @@ enum CandidateOutcome {
     Panicked(SweepResult),
     /// A store or I/O error that may not repeat. Nothing is recorded.
     Transient(String),
+    /// No more files can be opened ([`sweep_results::out_of_open_files`]).
+    /// Nothing is recorded, and no attempt is counted.
+    OutOfFiles(anyhow::Error),
     /// The verified input could not be read back as verified while this
     /// candidate, or one before it, was analyzed (see
     /// [`Image::capture_failure`]). Whatever the analysis produced is
@@ -7704,6 +7764,8 @@ enum Fault {
     Panic,
     /// An operating-system error kind that can succeed when repeated.
     Transient,
+    /// The error of an open past the limit of open files.
+    OutOfFiles,
     /// The storage-limit error of the semantic pack writer, as the JSON
     /// serializer wraps it. It is shaped as I/O but repeats on every attempt.
     StorageLimit,
@@ -7731,10 +7793,7 @@ impl CandidateContext {
         let open = || {
             let mut image = open_image()?;
             verify_fileset_decoder(&image, &self.binary_id, self.fileset_x1)?;
-            if matches!(
-                self.analysis_profile,
-                AnalysisProfile::MachoEarlyStackFailure
-            ) {
+            if self.early_stack_failure {
                 // Full sweeps already supply checked owned bytes. A slice
                 // must reach the same verifier before using this key.
                 if !image.has_owned_snapshot() {
@@ -7870,10 +7929,38 @@ impl CandidateContext {
 /// [`SweepRunner::claim_pending`].
 const CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
 
+/// Claim files this process has open, over all its sweeps.
+static OPEN_CLAIM_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// An open claim file, counted in [`OPEN_CLAIM_FILES`]: a run claims no more
+/// than the descriptors of the process allow (`complete::free_claim_files`).
+struct ClaimFile(File);
+
+impl From<File> for ClaimFile {
+    fn from(file: File) -> Self {
+        OPEN_CLAIM_FILES.fetch_add(1, Ordering::Relaxed);
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for ClaimFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for ClaimFile {
+    fn drop(&mut self) {
+        OPEN_CLAIM_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The lock on one claim chunk's file, shared by every claim this runner
 /// took under it in one claim call.
 struct ChunkLock {
-    file: File,
+    file: ClaimFile,
     chunk: usize,
     /// Held exclusively: this runner owns every unfinished candidate of the
     /// chunk and no per-candidate claim file is needed. Shared: each claimed
@@ -7907,7 +7994,7 @@ impl Drop for ChunkLock {
 /// when a transient attempt has to be recorded, because the attempt count
 /// lives in it.
 pub(crate) struct Claim {
-    file: Option<File>,
+    file: Option<ClaimFile>,
     chunk: Option<Arc<ChunkLock>>,
 }
 
@@ -7937,7 +8024,7 @@ impl Claim {
 
     fn candidate(file: File) -> Self {
         Self {
-            file: Some(file),
+            file: Some(file.into()),
             chunk: None,
         }
     }
@@ -8376,6 +8463,12 @@ impl SweepRunner {
         let writable = writable && reads_imports;
         let batched = manifest.has_batch_results();
         let analysis_profile = match manifest.profile_version.as_deref() {
+            // From 0.2.6 on as one-function commands analyze these images.
+            Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE)
+                if made_with_outputs_026(manifest.profile.as_ref()) =>
+            {
+                AnalysisProfile::Current
+            }
             Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE) => {
                 AnalysisProfile::MachoEarlyStackFailure
             }
@@ -8713,6 +8806,14 @@ impl SweepRunner {
             }
             profile => profile,
         };
+        // Nor does a plan without semantic bit 89, one of 0.2.5 or of code
+        // that 0.2.6 changes nothing for, read `Current` itself.
+        let analysis_profile = match analysis_profile {
+            AnalysisProfile::Current if !made_with_outputs_026(manifest.profile.as_ref()) => {
+                AnalysisProfile::PreOutputs026
+            }
+            profile => profile,
+        };
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
             && addresses.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -8739,6 +8840,8 @@ impl SweepRunner {
                 pe32: Arc::default(),
                 arm_modes: ArmModeCache::default(),
                 analysis_profile,
+                early_stack_failure: manifest.profile_version.as_deref()
+                    == Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE),
                 fileset_x1: manifest.profile.as_ref().is_some_and(plans_fileset_x1),
                 semantic_profile,
                 function_limits: summary.function_limits,
@@ -8807,7 +8910,8 @@ impl SweepRunner {
     /// [`RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX`] is recorded. Eight consecutive
     /// transient errors in one batched slice mean the store is unavailable:
     /// the slice publishes the rows analyzed before them, records no
-    /// exhausted retries, and returns an error.
+    /// exhausted retries, and returns an error. A slice that can open no more
+    /// files ends the same way at once, and counts no attempt.
     pub fn run(
         &self,
         max_candidates: usize,
@@ -8837,6 +8941,7 @@ impl SweepRunner {
         } else {
             self.run_legacy_slice(max_candidates, open_image)
         }
+        .map_err(sweep_results::explain_open_files)
     }
 
     /// Find the candidates whose analysis ended an earlier process of this
@@ -9072,7 +9177,7 @@ impl SweepRunner {
                     // here, unless another claim of this runner holds some.
                     let covers = start == first && reservations.len() == unfinished;
                     let lock = Arc::new(ChunkLock {
-                        file,
+                        file: file.into(),
                         chunk,
                         exclusive: true,
                         unpublished: AtomicBool::new(!covers),
@@ -9101,7 +9206,7 @@ impl SweepRunner {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         let lock = Arc::new(ChunkLock {
-            file,
+            file: file.into(),
             chunk,
             exclusive: false,
             unpublished: AtomicBool::new(true),
@@ -9113,7 +9218,7 @@ impl SweepRunner {
             match io_stats::timed(Op::Lock, || file.try_lock()) {
                 Ok(()) => claims.push((
                     Claim {
-                        file: Some(file),
+                        file: Some(file.into()),
                         chunk: Some(Arc::clone(&lock)),
                     },
                     reservation,
@@ -9133,14 +9238,14 @@ impl SweepRunner {
         if claim.file.is_none() {
             let path = self.directory.join("claims").join(format!("{index}.lock"));
             match open_lock(&path) {
-                Ok(file) => claim.file = Some(file),
+                Ok(file) => claim.file = Some(file.into()),
                 Err(_) => return 1,
             }
         }
         claim
             .file
             .as_ref()
-            .map_or(1, sweep_results::record_transient_attempt)
+            .map_or(1, |file| sweep_results::record_transient_attempt(file))
     }
 
     /// Release one held claim. The claim file of a published candidate is
@@ -9418,6 +9523,10 @@ impl SweepRunner {
                             break;
                         }
                     }
+                    CandidateOutcome::OutOfFiles(error) => {
+                        stopped = Some(error);
+                        break;
+                    }
                     CandidateOutcome::InputFailed(cause) => {
                         // The rows before this one were finished while every
                         // read was answered with verified bytes.
@@ -9529,6 +9638,7 @@ impl SweepRunner {
                             None => continue,
                         }
                     }
+                    CandidateOutcome::OutOfFiles(error) => return Err(error),
                     CandidateOutcome::InputFailed(cause) => {
                         return Err(SweepInputFailed { cause }.into());
                     }
@@ -9830,7 +9940,8 @@ fn analyze_candidate(
     let _plan_analysis = crate::decompile::callee_reads::plan_analysis(profile)
         .made_with_outputs_025(
             semantic_profile.id & semantic_profiles::OUTPUTS_025_PROFILE_OFFSET != 0,
-        );
+        )
+        .made_with_outputs_026(semantic_profile.has_outputs_026());
     #[cfg(test)]
     let fault = {
         let hook = context
@@ -9879,6 +9990,10 @@ fn analyze_candidate(
             Some(Fault::Transient) => {
                 let kind = std::io::ErrorKind::TimedOut;
                 return Err(std::io::Error::new(kind, "injected transient fault").into());
+            }
+            Some(Fault::OutOfFiles) => {
+                let code = if cfg!(windows) { 4 } else { 24 };
+                return Err(std::io::Error::from_raw_os_error(code).into());
             }
             Some(Fault::StorageLimit) => {
                 struct Full;
@@ -10258,6 +10373,9 @@ fn analyze_candidate(
     })();
     match operation {
         Ok(status) => result.status = status,
+        Err(error) if sweep_results::out_of_open_files(&error) => {
+            return CandidateOutcome::OutOfFiles(error);
+        }
         // Repeating the candidate can succeed, so no row is recorded.
         Err(error) if sweep_results::is_transient(&error) => {
             return CandidateOutcome::Transient(bounded_error(&error));
@@ -10282,6 +10400,9 @@ fn analyze_candidate(
             sync_function_names(root, binary_id, address)
         };
         if let Err(error) = synced {
+            if sweep_results::out_of_open_files(&error) {
+                return CandidateOutcome::OutOfFiles(error);
+            }
             return CandidateOutcome::Transient(bounded_error(&error));
         }
     }
@@ -10295,12 +10416,13 @@ fn analyze_candidate(
 /// and for the rules `Current` alone applies to some ELF images
 /// (`analysis::current_adds_rules`; ELF x86-64 sweeps from v137 analyze
 /// under `Current`): there `Current` analyzes alike only with itself.
-/// `PreOutputs025` is the `Current` of the plans without semantic bit 60.
+/// `PreOutputs025` is the `Current` of the plans without semantic bit 60, and
+/// `PreOutputs026` that of the plans without bit 89.
 fn analyzes_alike(image: &Image, a: AnalysisProfile, b: AnalysisProfile) -> bool {
     let current = |profile| match profile {
-        AnalysisProfile::Current | AnalysisProfile::PreOutputs025 => {
-            !crate::analysis::current_adds_rules(image)
-        }
+        AnalysisProfile::Current
+        | AnalysisProfile::PreOutputs025
+        | AnalysisProfile::PreOutputs026 => !crate::analysis::current_adds_rules(image),
         AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreXbeKernelImports => true,
         _ => false,
     };
@@ -11414,6 +11536,7 @@ mod tests {
     mod fileset_x1;
     mod macho_scalar;
     mod outputs_025_keys;
+    mod outputs_026_keys;
     mod status_consistency;
 
     /// The keys `detached_semantic_keys` lists below the bit 98 key, which
@@ -11804,6 +11927,7 @@ user-definitions
     // one with bit 104, also takes the readable layout (0x2000). None changes
     // the limits.
     fn check_outputs_025_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let keys = check_outputs_026_prefix(keys);
         let count = outputs_025_cpus(&keys[0].name).len();
         assert_ne!(count, 0, "{}", keys[0].name);
         let (outputs, prior) = keys.split_at(count);
@@ -11875,6 +11999,36 @@ user-definitions
                 profile_id_for(limits, &former).unwrap()
             );
         }
+        prior
+    }
+
+    // Bit 89, the 0.2.6 outputs, heads the keys of x86-64 plans over the key
+    // 0.2.5 made plans with, and changes nothing else.
+    fn check_outputs_026_prefix(keys: &[ProfileKey]) -> &[ProfileKey] {
+        let bit = 1 << 89;
+        let prior = if keys[0].semantic_profile & bit == 0 {
+            assert!(!takes_outputs_026(&keys[0]));
+            keys
+        } else {
+            let (fresh, prior) = keys.split_first().unwrap();
+            assert!(takes_outputs_026(&prior[0]));
+            let mut expected = prior[0].clone();
+            expected.semantic_profile |= bit;
+            assert_eq!(*fresh, expected);
+            assert_eq!(*fresh, with_outputs_026(prior[0].clone()));
+            let mut semantic = *semantic_profile_of(Some(&prior[0]));
+            semantic.id |= bit;
+            semantic.passes = semantic.passes.union(semantic_profiles::PassSet(1 << 91));
+            assert_eq!(*semantic_profile_of(Some(fresh)), semantic);
+            let limits = DiscoveryLimits::default();
+            assert_eq!(plan_limits(limits, fresh), plan_limits(limits, &prior[0]));
+            assert_ne!(
+                profile_id_for(limits, fresh).unwrap(),
+                profile_id_for(limits, &prior[0]).unwrap()
+            );
+            prior
+        };
+        assert!(prior.iter().all(|key| key.semantic_profile & bit == 0));
         prior
     }
 
@@ -12264,7 +12418,13 @@ user-definitions
                 == 83;
             let string_slots = super::semantic_profiles::STRING_SLOTS_PROFILE_OFFSET;
             let plt = super::semantic_profiles::PLT_ARGUMENTS_PROFILE_OFFSET;
-            if key.semantic_profile & (1 << 60) != 0 {
+            if key.semantic_profile & (1 << 89) != 0 {
+                // Bit 89 stands over the key 0.2.5 made plans with.
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 89);
+                assert!(keys.contains(&former) && super::takes_outputs_026(&former));
+                assert_eq!(*key, super::with_outputs_026(former));
+            } else if key.semantic_profile & (1 << 60) != 0 {
                 // Bit 60 stands over the key 0.2.4 made plans with, and for
                 // i386 ELF plans, the ones with bit 104, the readable layout.
                 let mut former = key.clone();
@@ -12643,6 +12803,10 @@ user-definitions
                 }
                 if key.semantic_profile & (1 << 60) != 0 {
                     expected = super::with_outputs_025(expected);
+                }
+                if key.semantic_profile & (1 << 89) != 0 {
+                    assert!(super::takes_outputs_026(&expected));
+                    expected = super::with_outputs_026(expected);
                 }
                 assert_eq!(key, &expected);
                 assert_ne!(
@@ -16883,6 +17047,7 @@ user-definitions
                     matches!(
                         runner.context.analysis_profile,
                         AnalysisProfile::Current
+                            | AnalysisProfile::PreOutputs026
                             | AnalysisProfile::PreUnoptimizedDispatch
                             | AnalysisProfile::PreLinuxSyscalls
                     ),
@@ -17362,7 +17527,7 @@ user-definitions
             (&evidence_plan, evidence),
             (
                 &current,
-                &with_outputs_025(with_itanium_names(forwarded.clone())),
+                &with_outputs_026(with_outputs_025(with_itanium_names(forwarded.clone()))),
             ),
         ] {
             assert_eq!(
@@ -17564,14 +17729,14 @@ user-definitions
         assert_ne!(before.1, after.1);
         // This plan also takes bits 107 and 108, which change no text here.
         assert_eq!(before.2 ^ after.2, (1 << 106) | (1 << 107) | (1 << 108));
-        // The current plan adds bits 60, 93, 94, 96 and 98, which change nothing here, and
-        // its text is the one the graph's cache keeps.
+        // The current plan adds bits 60, 89, 93, 94, 96 and 98, which change nothing here,
+        // and its text is the one the graph's cache keeps.
         let latest = fixture.prepare();
         let newest = read(&latest)?;
         fixture.assert_only_the_analyzer_differs(0x1000, &after.0, &newest.0)?;
         assert_eq!(
             after.2 ^ newest.2,
-            (1 << 60) | (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
+            (1 << 60) | (1 << 89) | (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
         );
         assert_eq!(newest.3, after.3);
         assert_eq!(cached(&newest.0)?.unwrap().artifact_id, newest.1);
@@ -17650,11 +17815,11 @@ user-definitions
         let after = read(&current)?;
         fixture.assert_only_the_analyzer_differs(0x1000, &before.0, &after.0)?;
         assert_ne!(before.1, after.1);
-        // The current plan also takes bits 60, 94, 96 and 98, which change
+        // The current plan also takes bits 60, 89, 94, 96 and 98, which change
         // nothing here.
         assert_eq!(
             before.2 ^ after.2,
-            (1 << 60) | (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
+            (1 << 60) | (1 << 89) | (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98)
         );
         assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
         assert!(before.3.contains("v1 = 0;"), "{}", before.3);
@@ -17739,11 +17904,11 @@ user-definitions
         let after = read(&current)?;
         fixture.assert_only_the_analyzer_differs(0x1000, &before.0, &after.0)?;
         assert_ne!(before.1, after.1);
-        // The current plan also takes bits 60, 96 and 98, which change nothing
-        // here.
+        // The current plan also takes bits 60, 89, 96 and 98, which change
+        // nothing here.
         assert_eq!(
             before.2 ^ after.2,
-            (1 << 60) | (1 << 94) | (1 << 96) | (1 << 98)
+            (1 << 60) | (1 << 89) | (1 << 94) | (1 << 96) | (1 << 98)
         );
         assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
         assert!(before.3.contains("uint64_t rdi"), "{}", before.3);
@@ -17823,8 +17988,12 @@ user-definitions
         let after = read(&current)?;
         fixture.assert_only_the_analyzer_differs(0x1000, &before.0, &after.0)?;
         assert_ne!(before.1, after.1);
-        // The current plan also takes bits 60 and 98, which change nothing here.
-        assert_eq!(before.2 ^ after.2, (1 << 60) | (1 << 96) | (1 << 98));
+        // The current plan also takes bits 60, 89 and 98, which change nothing
+        // here.
+        assert_eq!(
+            before.2 ^ after.2,
+            (1 << 60) | (1 << 89) | (1 << 96) | (1 << 98)
+        );
         assert_eq!(before.3, after.3);
         assert_eq!(read(&old)?, before);
         assert_eq!(read(&current)?, after);
@@ -18468,7 +18637,8 @@ user-definitions
         assert_eq!(default.discovery_status, earlier.discovery_status);
         let mut rows = Vec::new();
         for (id, expected) in [
-            (&default.sweep_id, AnalysisProfile::Current),
+            // AArch64 plans carry no bit 89, and `Current` adds nothing there.
+            (&default.sweep_id, AnalysisProfile::PreOutputs026),
             (&earlier.sweep_id, AnalysisProfile::PreLinuxSyscalls),
         ] {
             let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, id)?;
@@ -18951,8 +19121,12 @@ user-definitions
             Some(default_key.clone())
         );
         let keys: Vec<_> = keys_before_itanium_names(profile(v185)).collect();
-        // The 0.2.5 outputs (bit 60) stand over the key 0.2.4 planned with.
-        assert_eq!(default_key, with_outputs_025(keys[0].clone()));
+        // The 0.2.5 outputs (bit 60) stand over the key 0.2.4 planned with, and
+        // the 0.2.6 outputs (bit 89) over those.
+        assert_eq!(
+            default_key,
+            with_outputs_026(with_outputs_025(keys[0].clone()))
+        );
         let keys = check_status_prefix(&keys);
         assert_eq!(
             keys[0],
@@ -19902,7 +20076,7 @@ user-definitions
                 .analysis_profile)
         };
         // The key new plans take carries bit 97 and analyzes under
-        // `Current`, with the APCS analyzer. Every v134 key below it, the
+        // `PreOutputs026`, as `Current` does ARM32 code, with the APCS analyzer. Every v134 key below it, the
         // plain v134 key included, keeps the analysis its graphs were
         // made with.
         let newest = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
@@ -19910,7 +20084,7 @@ user-definitions
         assert!(semantic_profile_of(Some(&newest)).has_explicit_returns());
         assert!(matches!(
             analysis_profile(newest.clone())?,
-            AnalysisProfile::Current
+            AnalysisProfile::PreOutputs026
         ));
         // The 0.2.5 outputs of bit 60 stand over the explicit returns, which
         // stand over the APCS key. Only bit 60 changes its callee sources,
@@ -23578,8 +23752,11 @@ user-definitions
             let prior_id = stored(&zeroed.1)?;
             assert_eq!(semantic_profiles::base_profile_id(prior_id), 81);
             assert_eq!(prior_id & (1 << 119), 1 << 119);
-            // The newest plan adds bit 60 too.
-            assert_eq!(prior_id ^ stored(&after.1)?, (1 << 105) | (1 << 60));
+            // The newest plan adds bits 60 and 89 too.
+            assert_eq!(
+                prior_id ^ stored(&after.1)?,
+                (1 << 105) | (1 << 60) | (1 << 89)
+            );
             assert!(
                 before.2.contains("sub_140001020(rcx, /*?*/ rdx, r8)"),
                 "{}",

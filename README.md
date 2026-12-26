@@ -58,6 +58,8 @@ Zword 0.2.5 has the highest Union score on all three sets among the six traditio
 
 We compared Zword 0.2.4 and 0.2.5 using only their stored C output. Union scores rose from 60.0% to **60.4%** on 34,260 eligible unoptimized functions and from 41.1% to **41.4%** on 35,173 eligible optimized functions, and stayed at **38.4%** on the 250-function sample. Exact type matches fell slightly, from 3,981 to 3,974 on unoptimized code and from 2,116 to 2,112 on optimized code; the results page says why.
 
+These scores hold for 0.2.6 too: the C it writes for all three sets is [byte-identical](benchmarks/results/whole-binary-0.2.6/README.md#the-text-is-the-same).
+
 This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, on Type for the sample set and on Byte for optimized code, and shares the Byte lead on the sample set with angr. angr leads on Type and Byte for unoptimized code, and Binary Ninja on Type for optimized code. See the [full tables and method](benchmarks/results/decbench-0.2.5/README.md).
 
 *Corrected 14 December 2026: the 0.2.2 scores first published here were up to 3.6 points too high (40.8%, 60.9% and 41.8%). The other tools' published scores were made with DecBench's September and October 2026 scoring rules; Zword had been scored with newer ones, which count `while (true)` as `for (;;)` and leave inlined callees' variables out of the type check. All tools are now compared under the same rules; no ranking among the six changed.*
@@ -71,6 +73,8 @@ This is a local run, not an official leaderboard entry. It uses DecBench's score
 The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword 0.2.5 finished all of them in **60 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**, Kuna 1.1017 **62 minutes** and Borer 0.3 **5.2 minutes**. That makes Zword **39 times faster than Ghidra**, with 42 times less CPU time and 36 times less memory. Zword never needed more than 83 MiB of memory; Ghidra peaked at 5.0 GiB. Every tool ran on the same machine, sandboxed and pinned to one CPU core. Zword and Borer were measured on 26 December 2026 with the [profile-guided 0.2.5 build `674ace3f9`](benchmarks/results/whole-binary-0.2.5/README.md). Ghidra was measured with the same harness on 9 December and Kuna on 10 December, when the machine was busier; neither was rerun ([their tables](benchmarks/results/kuna-compare-0.2.1/README.md)).
 
 When decompiled functions are recompiled and run against the original machine code, **1,229 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 7.7 to 30 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured, so part of the gap to Kuna comes from the day.
+
+**0.2.6 is as fast as 0.2.5.** Run in turn on the same machine, the two took 57.2 and 56.9 seconds, and 0.2.6 writes the same text for these binaries ([check](benchmarks/results/whole-binary-0.2.6/README.md)). So the figures above, measured with 0.2.5, hold for it.
 
 0.2.5 is slower than 0.2.4, which took **54.9 seconds** in the same session: it reads the body of each called function to show the right arguments and results. That costs 10% more time and 28% more memory. The results of earlier releases are in their own folders ([0.2.4](benchmarks/results/whole-binary-0.2.4/README.md), [0.2.3](benchmarks/results/whole-binary-0.2.3/README.md), [0.2.2](benchmarks/results/whole-binary-0.2.2/README.md)).
 
@@ -135,15 +139,15 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.4 or earlier again](docs/release-0.2.5.md#upgrading-a-store) to use them with 0.2.5.
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.5 or earlier again](docs/release-0.2.6.md#upgrading-a-store) to use them with 0.2.6.
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Desktop preview
 
-`zword-gui` is an optional desktop client for `zword-mcp` 0.2.5. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
+`zword-gui` is an optional desktop client for `zword-mcp` 0.2.6. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
 
-**Windows.** Download the desktop preview and matching engine archive from the 0.2.5 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the desktop preview and matching engine archive from the 0.2.6 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Install the [build prerequisites](docs/install.md#desktop-preview), then build both executables from the source root.
 
