@@ -5273,6 +5273,8 @@ impl<'a> Builder<'a> {
                                 || (self.keeps_darwin_stack_check_x12 && root == "x12")))
                 }
                 Variable::SegmentBase { segment } => convention.preserves_segment_base(segment),
+                Variable::Flags => convention.preserves_flags(),
+                Variable::DirectionFlag => convention.preserves_direction_flag(),
                 _ => false,
             };
             if !preserved {

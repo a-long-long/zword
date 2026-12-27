@@ -100,6 +100,11 @@ const FUNCTION_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-
 /// 16-bit NE graphs whose relocated direct far calls and jumps name their
 /// targets (sweep profile v219, and one-function commands on a fresh graph).
 const NE_FAR_CALLS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v51");
+/// 16-bit NE graphs that record the tracked caller state each direct callee's
+/// body leaves alone (sweep profile v220, and one-function commands on a
+/// fresh graph).
+const NE_CALLEE_PRESERVES_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-v52");
 const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
 const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
 const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
@@ -1113,12 +1118,13 @@ fn analyzer_version(
         profile
     };
     // 16-bit NE graphs resolve the targets of relocated far calls and jumps
-    // (sweep profile v219, and one-function commands on a fresh graph).
+    // (sweep profile v219, and one-function commands on a fresh graph) and
+    // record each direct callee's written state (v220).
     if matches!(profile, AnalysisProfile::Current)
         && format == crate::ne::FORMAT
         && architecture == crate::ne::ARCHITECTURE
     {
-        return NE_FAR_CALLS_ANALYZER;
+        return NE_CALLEE_PRESERVES_ANALYZER;
     }
     let profile = match profile {
         AnalysisProfile::Current if format == "macho" && architecture == "aarch64" => {
@@ -4454,6 +4460,7 @@ fn current_manifest(
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
                     | NE_FAR_CALLS_ANALYZER
+                    | NE_CALLEE_PRESERVES_ANALYZER
             ),
             |profile| {
                 manifest.analyzer_version

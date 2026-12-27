@@ -57,7 +57,7 @@ no target, and a fall-through that leaves a window ends the block.
   place patched already; `Offset8` and OS fixups do not chain. Internal
   targets outside every declared segment are dropped. A far pointer patched
   into a **code** segment seeds an inferred function start in discovery
-  (`ne_far_call` evidence; the v208 through v218 sweep plans carry the v208
+  (`ne_far_call` evidence; the v208 through v220 sweep plans carry the v208
   export discovery marker).
   A far pointer patched into a **data** segment is ordinarily a data address
   reported by `xrefs`, but when executable code loads its address into a
@@ -128,9 +128,10 @@ and segment-register writes define the matching `ds_base`, `es_base` or
 are lifted as explicit **bounded** boundaries (partial, with a named reason
 and the register/flag/memory effects they may have) instead of opaque
 instructions; `pushf`/`popf` adjust `sp` exactly, and `iret` defines
-`cs_base` from the stack. New NE decompilations use IR schema 72 and
-semantic profile 96, adding NE call argument recovery (below) on top of
-the profile-95 semantics: wider 32-bit operand/address forms, 386 bit
+`cs_base` from the stack. New NE decompilations use IR schema 73 and
+semantic profile 97, adding callee write summaries (below) on top of the
+profile-96 semantics (NE call argument recovery), which sit on the profile-95
+semantics: wider 32-bit operand/address forms, 386 bit
 tests, `fs`/`gs` and far-pointer loads, and named x87 and protected-mode
 boundaries, which sit on the profile-94 semantics: zero-filled segment-tail
 instruction recovery, single-write register-form `XCHG` between same-root
@@ -142,10 +143,10 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v219 profile, which pins the row-96 and
-IR-schema-72 semantics of v218, so a fresh plan writes the text of profile 96
+A sweep of an NE module plans the v220 profile, which pins the row-97 and
+IR-schema-73 semantics of v219, so a fresh plan writes the text of profile 97
 under it. The NE sweep profiles are named `+ne-sweep-v207` through
-`+ne-sweep-v219`, apart from
+`+ne-sweep-v220`, apart from
 the numeric `+image-sweep-vNNN` namespace of the other formats. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
@@ -421,6 +422,51 @@ partial functions from `decompile --detail full` most often reported
 resolution: after it, a relocated call no longer leaves an unaccounted graph
 gap and the partial reason counts for those functions drop accordingly.
 
+### Callee write summaries (sweep v220)
+
+The analysis graph (analyzer `+reachable-disassembly-v52`) summarizes the
+caller-visible state each direct internal callee may write, so a call no
+longer has to clobber registers the callee never touches:
+
+- `x86_16_abi::annotate` walks the callee's instructions from its target
+  within the same 64 KiB segment and records the registers and flags it may
+  write (`cx`, `dx`, `cs`, `cs_base`, `flags`, `df`) in the
+  `ne callee writes: 0x<target> <words...>` graph warning (`none` when the
+  callee writes none of them).
+- The walk is conservative: any `call` inside the callee clobbers
+  `flags`/`df`/`cx`/`dx` (and `cs`/`cs_base` for a far call), any `rep`-prefixed
+  instruction or `loop`/`loope`/`loopne` clobbers `cx`, and any
+  non-`ret`-terminated instruction clobbers the tracked registers its decoded
+  operand info writes and the flags it modifies. Unrecognized control flow
+  (indirect calls or branches, interrupts), an instruction outside the
+  supported small set or the 4,096-step bound yields no summary.
+- `X86_16Call::preserves` carries the six preserved-state bits: the caller's
+  `cx`/`dx`/`cs`/`cs_base` and flags/direction flag survive a call whose
+  callee never writes them, and segment selectors stay preserved at any call.
+  An import or an unresolved indirect call has `preserves: Some(0)` (only the
+  `DS`/`ES`/`SS` selectors are kept); earlier schema-73-unaware lifts keep
+  `None` and the old clobber set. `CallConvention::preserves_register`,
+  `preserves_segment_base`, `preserves_flags` and `preserves_direction_flag`
+  drive the SSA call mask and the evaluator's call recovery, and the
+  `ne callee writes:` warning is accounted for in the graph warnings.
+- Sweep plan v220 keeps the v208 export discovery marker and pins semantic
+  profile 97 and IR schema 73.
+
+A census of the v219 sweep over the corpus (488 modules, 122 zero-segment
+`.fon` resource-only modules reported as expected; 32,224 candidates, 0 failed)
+found 13,809 complete and 18,415 partial functions. The v220 census over the
+same corpus found 16,793 complete and 15,431 partial (both corpora, 0 failed):
+`ss` unknown variables in partial rows fell from 32,163 to 62, `ds` from
+26,683 to 320, `es` from 1,293 to 210; partial rows that name any unknown
+variable fell from 15,407 to 11,729 and their occurrences from 120,106 to
+60,355. In a sample of 240 partial functions of the v220 sweep, `N unknown values
+are read` remained the leading reason (182 functions, down from 200 of a 240
+sample of v219), followed by `instruction is not modeled` (42) and
+`block continuation is unresolved` (35); the remaining reasons are dominated
+by modeled boundaries such as port I/O, DOS interrupts, flag-control/`pushf`,
+protected-mode descriptor and x87 instructions, and the unrelocated literal
+`9a` far calls.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -488,8 +534,8 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v219), over the v70 one
-zword sweep-run <binary-id> <sweep-id>        # writes the profile-96 text
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v220), over the v70 one
+zword sweep-run <binary-id> <sweep-id>        # writes the profile-97 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations
 ```

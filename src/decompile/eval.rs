@@ -2349,15 +2349,23 @@ impl Machine {
                 }
                 self.segments
                     .retain(|segment, _| convention.preserves_segment_base(segment));
-                self.flags = FlagsValue::default();
+                self.flags = if convention.preserves_flags() {
+                    self.flags
+                } else {
+                    FlagsValue::default()
+                };
                 self.nzcv = FlagsValue::default();
                 // Both x86-64 conventions return with DF clear (System V
                 // ABI 3.2.1; Microsoft x64 calling convention).
-                self.direction = matches!(
-                    convention,
-                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
-                )
-                .then_some(0);
+                self.direction = if convention.preserves_direction_flag() {
+                    self.direction
+                } else {
+                    matches!(
+                        convention,
+                        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                    )
+                    .then_some(0)
+                };
                 self.clobber_memory();
                 if exact_link
                     && let [

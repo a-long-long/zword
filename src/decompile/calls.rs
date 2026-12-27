@@ -1383,6 +1383,7 @@ pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvent
             far: false,
             callee_pops: 0,
             stack_slots: None,
+            preserves: None,
             basis: crate::ir::X86_16Basis::Assumed,
         }));
     }

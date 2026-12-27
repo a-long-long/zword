@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    OpAccess, OpKind, Register, RflagsBits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,10 @@ pub const CALLEE_STACK_WARNING_PREFIX: &str = "ne callee stack: ";
 /// address width and the 2-byte stack argument slots its body reads
 /// (`far args2`).
 pub const CALLEE_ARGUMENTS_WARNING_PREFIX: &str = "ne callee arguments: ";
+/// Prefix of the graph warning that lists, per direct callee, the tracked
+/// caller state its body writes (`cx`, `dx`, `cs`, `cs_base`, `flags`, `df`),
+/// or `none`: IR schema 73 (`X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION`).
+pub const CALLEE_WRITES_WARNING_PREFIX: &str = "ne callee writes: ";
 
 const MAX_SUMMARIZED_CALLEES: usize = 32;
 const MAX_CALLEE_STEPS: usize = 512;
@@ -78,9 +82,26 @@ pub struct X86_16Call {
     /// or return fixes them (IR schema 72, `x86_16_call_argument_recovery`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_slots: Option<u8>,
+    /// Bits of caller state (CX, DX, CS, CS_BASE, FLAGS and the direction
+    /// flag) that a direct callee's own code never writes: IR schema 73
+    /// (`x86_16_callee_preserves`). `None` keeps the earlier convention's
+    /// preservation rules; `Some` also preserves the DS, ES and SS segment
+    /// selectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserves: Option<u32>,
     /// Evidence for the convention.
     pub basis: X86_16Basis,
 }
+
+/// Bits of [`X86_16Call::preserves`]: tracked caller state a summarized
+/// callee's body never writes.
+const KEEPS_CX: u32 = 1 << 0;
+const KEEPS_DX: u32 = 1 << 1;
+const KEEPS_CS: u32 = 1 << 2;
+const KEEPS_CS_BASE: u32 = 1 << 3;
+const KEEPS_FLAGS: u32 = 1 << 4;
+const KEEPS_DF: u32 = 1 << 5;
+const KEEPS_TRACKED: u32 = KEEPS_CX | KEEPS_DX | KEEPS_CS | KEEPS_CS_BASE | KEEPS_FLAGS | KEEPS_DF;
 
 impl X86_16Call {
     pub fn name(self) -> &'static str {
@@ -90,6 +111,39 @@ impl X86_16Call {
             (false, true) => "x86_16_pascal",
             (true, true) => "x86_16_pascal_far",
         }
+    }
+
+    /// Whether the new (IR schema 73) preservation rules apply: segment
+    /// selectors DS, ES and SS are preserved like their bases.
+    pub(crate) fn keeps_segment_selectors(self) -> bool {
+        self.preserves.is_some()
+    }
+
+    pub(crate) fn keeps_extra_register(self, root: &str) -> bool {
+        let Some(bits) = self.preserves else {
+            return false;
+        };
+        match root {
+            "cx" => bits & KEEPS_CX != 0,
+            "dx" => bits & KEEPS_DX != 0,
+            "cs" => bits & KEEPS_CS != 0,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn keeps_extra_segment_base(self, segment: &str) -> bool {
+        let Some(bits) = self.preserves else {
+            return false;
+        };
+        segment == "cs" && bits & KEEPS_CS_BASE != 0
+    }
+
+    pub(crate) fn keeps_flags(self) -> bool {
+        self.preserves.is_some_and(|bits| bits & KEEPS_FLAGS != 0)
+    }
+
+    pub(crate) fn keeps_direction_flag(self) -> bool {
+        self.preserves.is_some_and(|bits| bits & KEEPS_DF != 0)
     }
 }
 
@@ -116,6 +170,195 @@ impl CalleeSummary {
         let pops = words.get(1)?.strip_prefix("pops")?.parse::<u16>().ok()?;
         Some(Self { far, pops })
     }
+}
+
+/// The tracked caller state (`cx`, `dx`, `cs`, `cs_base`, `flags`, `df`)
+/// that every reachable instruction of a direct callee's body may write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CalleeWrites {
+    clobbers: u32,
+}
+
+impl CalleeWrites {
+    fn words(self) -> Vec<String> {
+        let mut words = Vec::new();
+        for (bit, name) in [
+            (KEEPS_CX, "cx"),
+            (KEEPS_DX, "dx"),
+            (KEEPS_CS, "cs"),
+            (KEEPS_CS_BASE, "cs_base"),
+            (KEEPS_FLAGS, "flags"),
+            (KEEPS_DF, "df"),
+        ] {
+            if self.clobbers & bit != 0 {
+                words.push(name.to_owned());
+            }
+        }
+        if words.is_empty() {
+            words.push("none".to_owned());
+        }
+        words
+    }
+
+    fn parse(words: &[String]) -> Option<Self> {
+        let mut clobbers = 0u32;
+        let mut known = false;
+        for word in words {
+            match word.as_str() {
+                "none" => known = true,
+                "cx" => {
+                    clobbers |= KEEPS_CX;
+                    known = true;
+                }
+                "dx" => {
+                    clobbers |= KEEPS_DX;
+                    known = true;
+                }
+                "cs" => {
+                    clobbers |= KEEPS_CS;
+                    known = true;
+                }
+                "cs_base" => {
+                    clobbers |= KEEPS_CS_BASE;
+                    known = true;
+                }
+                "flags" => {
+                    clobbers |= KEEPS_FLAGS;
+                    known = true;
+                }
+                "df" => {
+                    clobbers |= KEEPS_DF;
+                    known = true;
+                }
+                _ => return None,
+            }
+        }
+        known.then_some(Self { clobbers })
+    }
+
+    /// Bits of [`X86_16Call::preserves`] the callee hands back unchanged.
+    fn preserved(self) -> u32 {
+        !self.clobbers & KEEPS_TRACKED
+    }
+}
+
+/// The bits [`summarize_callee_writes`] tracks, or `None` for a register
+/// the summary does not name.
+fn tracked_register(register: Register) -> Option<u32> {
+    match register.full_register() {
+        Register::RCX | Register::ECX | Register::CX => Some(KEEPS_CX),
+        Register::RDX | Register::EDX | Register::DX => Some(KEEPS_DX),
+        Register::CS => Some(KEEPS_CS | KEEPS_CS_BASE),
+        _ => None,
+    }
+}
+
+/// The caller state a direct callee's body may write, from every instruction
+/// reachable inside its 64 KiB segment window. Any path the scan does not
+/// understand (an indirect or far branch, an interrupt, an unfamiliar return,
+/// a step bound) refuses the summary, and the call keeps the convention's
+/// assumptions. A nested call clobbers the convention's caller-saved state.
+fn summarize_callee_writes(image: &Image, target: u64) -> Option<CalleeWrites> {
+    let window = target & !0xffff;
+    if image.info.architecture != crate::ne::ARCHITECTURE {
+        return None;
+    }
+    let available = usize::try_from(0x1_0000_u64 - (target & 0xffff)).unwrap_or(0x1_0000);
+    let bytes = image.read_code(target, available).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![target];
+    let mut clobbers = 0u32;
+    let mut steps = 0usize;
+    while let Some(address) = pending.pop() {
+        if !seen.insert(address) {
+            continue;
+        }
+        steps += 1;
+        if steps > MAX_ARGUMENT_STEPS {
+            return None;
+        }
+        if address >> 16 != window >> 16 || address < window || address >= window + 0x1_0000 {
+            return None;
+        }
+        let offset = usize::try_from(address - window).ok()?;
+        if offset >= bytes.len() {
+            return None;
+        }
+        let instruction =
+            Decoder::with_ip(16, &bytes[offset..], address, DecoderOptions::NONE).decode();
+        if instruction.is_invalid() || instruction.len() == 0 {
+            return None;
+        }
+        let next = address + usize::try_from(instruction.len()).ok()? as u64;
+        let flow = instruction.flow_control();
+        match flow {
+            FlowControl::Return => {
+                match instruction.code() {
+                    Code::Retnw | Code::Retnw_imm16 | Code::Retfw | Code::Retfw_imm16 => {}
+                    _ => return None,
+                }
+                continue;
+            }
+            FlowControl::UnconditionalBranch => {
+                if instruction.op0_kind() == OpKind::NearBranch16 {
+                    pending.push(instruction.near_branch_target());
+                } else {
+                    return None;
+                }
+                continue;
+            }
+            FlowControl::ConditionalBranch => {
+                if instruction.op0_kind() != OpKind::NearBranch16 {
+                    return None;
+                }
+                pending.push(instruction.near_branch_target());
+                pending.push(next);
+            }
+            FlowControl::Next => pending.push(next),
+            FlowControl::Call => {
+                clobbers |= KEEPS_FLAGS | KEEPS_DF | KEEPS_CX | KEEPS_DX;
+                if matches!(instruction.code(), Code::Call_ptr1616 | Code::Call_m1616) {
+                    clobbers |= KEEPS_CS | KEEPS_CS_BASE;
+                }
+                pending.push(next);
+                continue;
+            }
+            _ => return None,
+        }
+        if matches!(
+            instruction.mnemonic(),
+            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne
+        ) || instruction.has_rep_prefix()
+            || instruction.has_repne_prefix()
+        {
+            clobbers |= KEEPS_CX;
+        }
+        let info = factory.info(&instruction);
+        for used in info.used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) && let Some(bit) = tracked_register(used.register())
+            {
+                clobbers |= bit;
+            }
+        }
+        let modified = instruction.rflags_modified();
+        if modified & !RflagsBits::DF != 0 {
+            clobbers |= KEEPS_FLAGS;
+        }
+        if modified & RflagsBits::DF != 0 {
+            clobbers |= KEEPS_DF;
+        }
+    }
+    Some(CalleeWrites { clobbers })
 }
 
 fn decode(record: &InstructionRecord) -> Option<Instruction> {
@@ -666,12 +909,16 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     }
     let mut summaries = BTreeMap::new();
     let mut arguments = BTreeMap::new();
+    let mut writes = BTreeMap::new();
     for target in targets.into_iter().take(MAX_SUMMARIZED_CALLEES) {
         if let Some(summary) = summarize_callee(image, target) {
             summaries.insert(target, summary.words());
         }
         if let Some(summary) = summarize_callee_arguments(image, target) {
             arguments.insert(target, summary.words());
+        }
+        if let Some(summary) = summarize_callee_writes(image, target) {
+            writes.insert(target, summary.words());
         }
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
@@ -680,6 +927,11 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         }
     }
     for warning in crate::callee_effects::warnings(CALLEE_ARGUMENTS_WARNING_PREFIX, &arguments) {
+        if !graph.warnings.contains(&warning) {
+            graph.warnings.push(warning);
+        }
+    }
+    for warning in crate::callee_effects::warnings(CALLEE_WRITES_WARNING_PREFIX, &writes) {
         if !graph.warnings.contains(&warning) {
             graph.warnings.push(warning);
         }
@@ -705,6 +957,20 @@ fn callee_arguments(graph: &FunctionGraph) -> HashMap<u64, CalleeArguments> {
             crate::callee_effects::parse_warning(CALLEE_ARGUMENTS_WARNING_PREFIX, warning)
         })
         .filter_map(|(target, words)| Some((target, CalleeArguments::parse(&words)?)))
+        .collect()
+}
+
+/// Per direct callee, the bits of [`X86_16Call::preserves`] its summary
+/// proves. A callee with no write summary is left out and keeps the
+/// convention's assumptions.
+fn callee_preserves(graph: &FunctionGraph) -> HashMap<u64, u32> {
+    graph
+        .warnings
+        .iter()
+        .flat_map(|warning| {
+            crate::callee_effects::parse_warning(CALLEE_WRITES_WARNING_PREFIX, warning)
+        })
+        .filter_map(|(target, words)| Some((target, CalleeWrites::parse(&words)?.preserved())))
         .collect()
 }
 
@@ -897,6 +1163,7 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         far,
         callee_pops: 0,
         stack_slots: None,
+        preserves: None,
         basis: X86_16Basis::OwnReturns,
     })
 }
@@ -917,6 +1184,7 @@ pub(crate) fn model_calls(
     }
     let summaries = callee_summaries(graph);
     let arguments = callee_arguments(graph);
+    let preserves = callee_preserves(graph);
     for (block, lifted) in graph.blocks.iter().zip(blocks.iter_mut()) {
         if block.instructions.len() != lifted.instructions.len() {
             continue;
@@ -1007,12 +1275,21 @@ pub(crate) fn model_calls(
                     _ => None,
                 })
                 .flatten();
+            let keeps = (schema_version
+                >= crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION)
+                .then(|| match &target {
+                    ControlTarget::Direct { address } => {
+                        preserves.get(address).copied().unwrap_or(0)
+                    }
+                    _ => 0,
+                });
             instruction.effects[position] = Effect::AbiCall {
                 target,
                 convention: CallConvention::X86_16(X86_16Call {
                     far,
                     callee_pops,
                     stack_slots,
+                    preserves: keeps,
                     basis,
                 }),
                 link_address,

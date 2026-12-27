@@ -172,6 +172,11 @@ pub(crate) const X86_16_WIDE_FORMS_IR_SCHEMA_VERSION: u32 = 71;
 /// (`X86_16Call::stack_slots`). Every other architecture lifts as under
 /// schema 71.
 pub(crate) const X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION: u32 = 72;
+/// NE calls carry which tracked caller state a direct internal callee's
+/// body never writes (`X86_16Call::preserves`) and preserve the DS, ES and
+/// SS segment selectors like their bases. Every other architecture lifts as
+/// under schema 72.
+pub(crate) const X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION: u32 = 73;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -256,6 +261,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_16_ZERO_FILLED_TAIL_IR_SCHEMA_VERSION
             | X86_16_WIDE_FORMS_IR_SCHEMA_VERSION
             | X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+            | X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
     )
 }
 
@@ -2568,9 +2574,16 @@ impl CallConvention {
                     })
             }
             // 16-bit Windows / OS/2 1.x: BX, SI, DI, BP and SP are
-            // callee-saved; AX, CX, DX, CS and the flags are not.
-            Self::X86_16Cdecl | Self::X86_16(_) => {
+            // callee-saved; AX, CX, DX, CS and the flags are not. Under
+            // IR schema 73 (`preserves` set) DS, ES and SS selectors are
+            // preserved like their bases, and a summarized callee adds the
+            // tracked state its body leaves alone.
+            Self::X86_16Cdecl => matches!(root, "sp" | "bx" | "si" | "di" | "bp"),
+            Self::X86_16(call) => {
                 matches!(root, "sp" | "bx" | "si" | "di" | "bp")
+                    || (call.keeps_segment_selectors()
+                        && matches!(root, "ds" | "es" | "ss"))
+                    || call.keeps_extra_register(root)
             }
         }
     }
@@ -2583,11 +2596,34 @@ impl CallConvention {
     /// callee-saved registers.
     pub(crate) fn preserves_segment_base(self, segment: &str) -> bool {
         // 32-bit Windows keeps the thread environment block in FS.
-        matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
+        if matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
             || matches!(self, Self::I386(_)) && segment == "fs"
+        {
+            return true;
+        }
+        match self {
             // Win16 callees preserve DS, ES and SS; CS may change on a far call.
-            || matches!(self, Self::X86_16Cdecl | Self::X86_16(_))
-                && matches!(segment, "ds" | "es" | "ss")
+            Self::X86_16Cdecl => matches!(segment, "ds" | "es" | "ss"),
+            Self::X86_16(call) => {
+                matches!(segment, "ds" | "es" | "ss")
+                    || call.keeps_extra_segment_base(segment)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a callee under this convention leaves the arithmetic flags as
+    /// it found them. Only a 16-bit NE call to a summarized callee does
+    /// (IR schema 73).
+    pub(crate) fn preserves_flags(self) -> bool {
+        matches!(self, Self::X86_16(call) if call.keeps_flags())
+    }
+
+    /// Whether a callee under this convention leaves the direction flag as
+    /// it found it. Only a 16-bit NE call to a summarized callee does
+    /// (IR schema 73).
+    pub(crate) fn preserves_direction_flag(self) -> bool {
+        matches!(self, Self::X86_16(call) if call.keeps_direction_flag())
     }
 }
 

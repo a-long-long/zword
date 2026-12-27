@@ -806,11 +806,11 @@ fn a_far_return_is_a_partial_return_not_an_opaque_block() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
+        crate::decompile::profile::X86_16_CALLEE_PRESERVES_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function(&graph);
     let ret = ir
@@ -1064,7 +1064,7 @@ fn a_sixteen_bit_count_branch_is_lowered_instead_of_degraded() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(profile.id),
-        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
+        crate::decompile::profile::X86_16_CALLEE_PRESERVES_PROFILE
     );
     let text = crate::decompile::listing::render(&ir, &build.function, profile).text();
     // The count branch is a condition, not an opaque effect.
@@ -2023,6 +2023,7 @@ fn sixteen_bit_calls_use_the_assumed_abi_only_from_schema_63() {
                         far: true,
                         callee_pops: 0,
                         stack_slots: None,
+                        preserves: None,
                         basis: crate::ir::X86_16Basis::Assumed,
                     }),
                     link_address: None,
@@ -2090,11 +2091,11 @@ fn profile_87_names_ne_calls_under_the_assumed_abi() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
+        crate::decompile::profile::X86_16_CALLEE_PRESERVES_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
     );
     let listing = decompiled(&graph);
     assert!(
@@ -2211,6 +2212,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
                         far: true,
                         callee_pops: 4,
                         stack_slots: None,
+                        preserves: None,
                         basis: crate::ir::X86_16Basis::CalleeReturns,
                     }),
                     ..
@@ -2227,6 +2229,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
             far: true,
             callee_pops: 4,
             stack_slots: None,
+            preserves: None,
             basis: crate::ir::X86_16Basis::CalleeReturns,
         }))
     );
@@ -2237,6 +2240,7 @@ fn pascal_callee_pops_its_arguments_and_far_functions_use_a_four_byte_return_add
             far: true,
             callee_pops: 0,
             stack_slots: None,
+            preserves: None,
             basis: crate::ir::X86_16Basis::OwnReturns,
         })
     );
@@ -2303,6 +2307,7 @@ fn caller_cleanup_prevents_double_counting_a_pascal_callee() {
                     far: true,
                     callee_pops: 0,
                     stack_slots: None,
+                    preserves: None,
                     basis: crate::ir::X86_16Basis::CallerCleanup,
                 }),
                 ..
@@ -2340,11 +2345,11 @@ fn extended_sixteen_bit_scalar_instructions_are_exact_in_ne_profile_89() {
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
     assert_eq!(
         crate::decompile::profile::base_profile_id(selected.id),
-        crate::decompile::profile::X86_16_CALL_ARGUMENT_RECOVERY_PROFILE
+        crate::decompile::profile::X86_16_CALLEE_PRESERVES_PROFILE
     );
     assert_eq!(
         selected.ir_schema,
-        crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
     );
     let ir = crate::ir::lift_function_for_schema(
         &graph,
@@ -3117,4 +3122,189 @@ fn truncated_ne_resource_table_is_reported_partial() {
     assert_eq!(table.groups, 1);
     assert_eq!(table.resources, 1);
     assert_eq!(table.status, "partial");
+}
+
+#[test]
+fn callee_write_summary_keeps_state_the_callee_never_writes() {
+    use crate::ir::CallConvention;
+    // call far 2:0000 (relocated); read CX, DX, DS and SS after it.
+    let one = [
+        0x9a, 0xff, 0xff, 0x00, 0x00, // 0x00 call far (2:0000)
+        0x8b, 0xc1, // 0x05 mov ax, cx
+        0x8b, 0xd3, // 0x07 mov dx, bx
+        0x8c, 0xd8, // 0x09 mov ax, ds
+        0x8c, 0xd0, // 0x0b mov ax, ss
+        0xcb, // 0x0d retf
+    ];
+    let two = [0xb8, 0x01, 0x00, 0xcb]; // mov ax, 1; retf
+    let file = module(
+        &[
+            code(&one, vec![far(0, 0x01, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: ") && warning.contains("0x20000 none")),
+        "{:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0000)
+        .expect("call");
+    let [crate::ir::Effect::AbiCall {
+        convention: CallConvention::X86_16(native),
+        ..
+    }] = call.effects.as_slice()
+    else {
+        panic!("unexpected call effects: {:?}", call.effects);
+    };
+    let convention = CallConvention::X86_16(*native);
+    for root in ["cx", "dx", "ds", "es", "ss", "cs"] {
+        assert!(convention.preserves_register(root), "{root}");
+    }
+    assert!(convention.preserves_register("ds"));
+    assert!(convention.preserves_segment_base("cs"));
+    assert!(convention.preserves_flags());
+    assert!(convention.preserves_direction_flag());
+    let text = decompiled(&graph);
+    assert!(!text.contains("unknown_"), "{text}");
+}
+
+#[test]
+fn callee_write_summary_names_written_registers_and_flags() {
+    use crate::ir::CallConvention;
+    // call far 2:0000 (relocated); store CX after it.
+    let one = [
+        0x9a, 0xff, 0xff, 0x00, 0x00, // 0x00 call far (2:0000)
+        0x89, 0x0e, 0x10, 0x00, // 0x05 mov [0x0010], cx
+        0xcb, // 0x09 retf
+    ];
+    let two = [0xb9, 0x07, 0x00, 0x42, 0xcb]; // mov cx, 7; inc dx; retf
+    let file = module(
+        &[
+            code(&one, vec![far(0, 0x01, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: 0x20000 cx dx flags")),
+        "{:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0000)
+        .expect("call");
+    let [crate::ir::Effect::AbiCall {
+        convention: CallConvention::X86_16(native),
+        ..
+    }] = call.effects.as_slice()
+    else {
+        panic!("unexpected call effects: {:?}", call.effects);
+    };
+    let convention = CallConvention::X86_16(*native);
+    assert!(!convention.preserves_register("cx"));
+    assert!(!convention.preserves_register("dx"));
+    assert!(convention.preserves_register("ds"));
+    assert!(!convention.preserves_flags());
+    assert!(convention.preserves_direction_flag());
+    let text = decompiled(&graph);
+    assert!(text.contains("unknown_cx_10000"), "{text}");
+}
+
+#[test]
+fn an_import_call_keeps_segment_selectors_but_not_caller_saved_state() {
+    use crate::ir::CallConvention;
+    let one = [
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far (KERNEL.91)
+        0xcb, // retf
+    ];
+    let file = module(
+        &[code(&one, vec![far(1, 0x01, 1, 91)])],
+        (1, 0),
+        &["KERNEL"],
+        &[0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0000)
+        .expect("call");
+    let [crate::ir::Effect::AbiCall {
+        convention: CallConvention::X86_16(native),
+        ..
+    }] = call.effects.as_slice()
+    else {
+        panic!("unexpected call effects: {:?}", call.effects);
+    };
+    let convention = CallConvention::X86_16(*native);
+    for root in ["ds", "es", "ss"] {
+        assert!(convention.preserves_register(root), "{root}");
+    }
+    for root in ["cx", "dx", "cs"] {
+        assert!(!convention.preserves_register(root), "{root}");
+    }
+    assert!(!convention.preserves_segment_base("cs"));
+    assert!(!convention.preserves_flags());
+    assert!(!convention.preserves_direction_flag());
 }
