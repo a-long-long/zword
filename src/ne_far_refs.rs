@@ -25,7 +25,7 @@ use iced_x86::{
 };
 
 use crate::image::Image;
-use crate::ne::{NeFixupSource, NeFixupTarget, NeRelocation};
+use crate::ne::{NeFixup, NeFixupSource, NeFixupTarget, NeRelocation};
 
 /// Decode one 16-bit x86 instruction from the start of `bytes`.
 pub(crate) fn decode_instruction(bytes: &[u8]) -> Option<Instruction> {
@@ -231,8 +231,126 @@ pub(crate) fn reconstructed_far_pointers(image: &Image) -> BTreeMap<u64, NeReloc
     pointers
 }
 
+/// The internal target a `Selector16` fixup names at `offset` inside its
+/// segment, when that segment holds executable code and the offset lies
+/// inside it.
+fn selector_segment_target(image: &Image, segment: u8, offset: u16) -> Option<u64> {
+    let base = u64::from(segment) << 16;
+    let offset = u64::from(offset);
+    image
+        .info
+        .segments
+        .iter()
+        .any(|entry| entry.address == base && entry.executable && offset < entry.memory_size)
+        .then_some(base | offset)
+}
+
+/// Direct far transfers (`9a` CALL, `ea` JMP) whose inline pointer is patched
+/// by `Selector16` (the selector field sits three bytes into the instruction)
+/// or `Offset16` records, keyed by the address of the pointer's low word
+/// (instruction + 1). A fixed-segment NE call stores a plain offset and only
+/// patches the selector through a relocation chain whose places end at the
+/// instruction's selector field.
+fn literal_far_transfers(
+    image: &Image,
+    fixups: &BTreeMap<u64, NeFixup>,
+) -> BTreeMap<u64, NeRelocation> {
+    let mut transfers = BTreeMap::new();
+    for (&place, fixup) in fixups {
+        let (start, pointer) = match fixup.source {
+            NeFixupSource::Selector16 => {
+                let Some(start) = place.checked_sub(3) else {
+                    continue;
+                };
+                (start, start + 1)
+            }
+            NeFixupSource::Offset16 => {
+                let Some(start) = place.checked_sub(1) else {
+                    continue;
+                };
+                (start, place)
+            }
+            _ => continue,
+        };
+        if !image.is_executable_address(start) || !image.is_executable_address(start + 4) {
+            continue;
+        }
+        let Ok(bytes) = image.read_code(start, 5) else {
+            continue;
+        };
+        if bytes.len() != 5 || !matches!(bytes[0], 0x9a | 0xea) {
+            continue;
+        }
+        let Some(instruction) = decode_instruction(&bytes) else {
+            continue;
+        };
+        if instruction.len() != 5
+            || !matches!(instruction.code(), Code::Call_ptr1616 | Code::Jmp_ptr1616)
+        {
+            continue;
+        }
+        let target = if fixup.source == NeFixupSource::Selector16 {
+            match &fixup.target {
+                NeFixupTarget::Segment { segment } => {
+                    match fixups.get(&pointer).map(|entry| (&entry.source, &entry.target)) {
+                        Some((NeFixupSource::Offset16, NeFixupTarget::Internal { address })) => {
+                            if *address >> 16 != u64::from(*segment)
+                                || !image.is_executable_address(*address)
+                            {
+                                continue;
+                            }
+                            NeRelocation::Internal { address: *address }
+                        }
+                        Some(_) => continue,
+                        None => match selector_segment_target(
+                            image,
+                            *segment,
+                            instruction.far_branch16(),
+                        ) {
+                            Some(address) => NeRelocation::Internal { address },
+                            None => continue,
+                        },
+                    }
+                }
+                NeFixupTarget::ModuleSelector { library } => {
+                    match fixups.get(&pointer).map(|entry| (&entry.source, &entry.target)) {
+                        Some((
+                            NeFixupSource::Offset16,
+                            NeFixupTarget::Import {
+                                library: import_library,
+                                name,
+                                ordinal,
+                            },
+                        )) if import_library == library => NeRelocation::Import {
+                            library: library.clone(),
+                            name: name.clone(),
+                            ordinal: *ordinal,
+                        },
+                        _ => NeRelocation::Import {
+                            library: library.clone(),
+                            name: None,
+                            ordinal: None,
+                        },
+                    }
+                }
+                _ => continue,
+            }
+        } else {
+            match &fixup.target {
+                NeFixupTarget::Internal { address } if image.is_executable_address(*address) => {
+                    NeRelocation::Internal { address: *address }
+                }
+                _ => continue,
+            }
+        };
+        transfers.entry(pointer).or_insert(target);
+    }
+    transfers
+}
+
 /// All relocated 16:16 far-pointer slots of an NE module: direct far-pointer
-/// records together with `Offset16` + `Selector16` reconstructions.
+/// records, `Offset16` + `Selector16` reconstructions and the inline pointers
+/// of literal `9a`/`ea` transfers whose selector a fixup patches.
 pub(crate) fn far_pointer_slots(image: &Image) -> BTreeMap<u64, NeRelocation> {
     let mut slots = reconstructed_far_pointers(image);
     if let Ok(Some(relocations)) = image.ne_relocation_index() {
@@ -241,6 +359,11 @@ pub(crate) fn far_pointer_slots(image: &Image) -> BTreeMap<u64, NeRelocation> {
                 .iter()
                 .map(|(address, target)| (*address, target.clone())),
         );
+    }
+    if let Ok(Some(fixups)) = image.ne_fixup_index() {
+        for (pointer, target) in literal_far_transfers(image, fixups) {
+            slots.entry(pointer).or_insert(target);
+        }
     }
     slots
 }

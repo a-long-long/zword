@@ -143,10 +143,10 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v220 profile, which pins the row-97 and
-IR-schema-73 semantics of v219, so a fresh plan writes the text of profile 97
+A sweep of an NE module plans the v221 profile, which pins the row-97 and
+IR-schema-73 semantics of v220, so a fresh plan writes the text of profile 97
 under it. The NE sweep profiles are named `+ne-sweep-v207` through
-`+ne-sweep-v220`, apart from
+`+ne-sweep-v221`, apart from
 the numeric `+image-sweep-vNNN` namespace of the other formats. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
@@ -433,13 +433,17 @@ longer has to clobber registers the callee never touches:
   write (`cx`, `dx`, `cs`, `cs_base`, `flags`, `df`) in the
   `ne callee writes: 0x<target> <words...>` graph warning (`none` when the
   callee writes none of them).
-- The walk is conservative: any `call` inside the callee clobbers
-  `flags`/`df`/`cx`/`dx` (and `cs`/`cs_base` for a far call), any `rep`-prefixed
-  instruction or `loop`/`loope`/`loopne` clobbers `cx`, and any
+- The walk is conservative: a nested `call` to a resolvable direct internal
+  callee contributes that callee's writes (a far call also clobbers `cs` and
+  `cs_base`), while an import, an indirect call or a callee with no summary
+  clobbers `flags`/`df`/`cx`/`dx` (and `cs`/`cs_base` for a far call). Any
+  `rep`-prefixed instruction or `loop`/`loope`/`loopne` clobbers `cx`, and any
   non-`ret`-terminated instruction clobbers the tracked registers its decoded
   operand info writes and the flags it modifies. Unrecognized control flow
-  (indirect calls or branches, interrupts), an instruction outside the
-  supported small set or the 4,096-step bound yields no summary.
+  (indirect branches, interrupts), an instruction outside the supported small
+  set or the 4,096-step bound yields no summary for the callee whose body is
+  being scanned. The scan reads the callee's whole 64 KiB segment window from
+  its base, so callees at nonzero segment offsets are summarized correctly.
 - `X86_16Call::preserves` carries the six preserved-state bits: the caller's
   `cx`/`dx`/`cs`/`cs_base` and flags/direction flag survive a call whose
   callee never writes them, and segment selectors stay preserved at any call.
@@ -466,6 +470,54 @@ sample of v219), followed by `instruction is not modeled` (42) and
 by modeled boundaries such as port I/O, DOS interrupts, flag-control/`pushf`,
 protected-mode descriptor and x87 instructions, and the unrelocated literal
 `9a` far calls.
+
+### Literal far-call fixups and transitive callee writes (sweep v221)
+
+The analysis graph (analyzer `+reachable-disassembly-v53`) makes two further
+NE improvements while keeping semantic profile 97 and IR schema 73:
+
+- **Literal far transfers through selector/offset fixups.** A direct `9a` far
+  call or `ea` far jump at a nonzero segment offset often stores a plain offset
+  in its inline pointer and patches only the selector word through an old-style
+  `Selector16` relocation chain (or patches the offset through `Offset16`).
+  `ne_far_refs::far_pointer_slots` now resolves those inline pointers too:
+  a `Selector16` place that lands three bytes into a decoded `9a`/`ea`
+  instruction names its `Segment` (with the instruction's offset) or
+  `ModuleSelector` (an import), and an `Offset16` internal place names the
+  target directly. The resolved slot is keyed by the pointer's low word, so the
+  analysis graph, discovery, the decompiler's relocation annotation, the
+  persistent xref index and the ABI summaries all see the same internal call
+  edge or unresolved import. A selector whose segment is not executable or
+  whose offset lies outside the segment stays unresolved.
+- **Transitive callee write summaries.** `summarize_callee_writes` now follows
+  a nested direct `call` (near `E8` or a literal/relocated `9a` far call) to
+  its internal target and adds that callee's write summary to the caller's,
+  with memoization, a recursion stack and a depth bound. A far call still
+  clobbers `cs` and `cs_base`; an import, an indirect call or a target whose
+  summary is refused falls back to the convention's caller-saved state. The
+  callee stack, argument and write summaries now read the whole 64 KiB segment
+  window from its base, so callees at nonzero segment offsets are no longer
+  skipped or decoded at the wrong offset.
+
+Sweep plan v221 keeps the v208 export discovery marker and pins semantic
+profile 97 with IR schema 73.
+
+A census of the v220 sweep over the corpus (488 modules, 122 zero-segment
+`.fon` resource-only modules reported as expected; 32,224 candidates, 0 failed)
+found 16,793 complete and 15,431 partial functions. The v221 census over the
+same corpus found 36,992 candidates, 20,474 complete and 16,518 partial
+functions, 0 failed (4,768 more candidates and 3,681 more complete functions):
+resolving the literal far targets adds call edges to functions discovery did
+not reach before. Discovery warnings naming an unrepresentable direct call
+target fell from 140 in 127 modules to 16 in 16 modules (keyboard and language
+DLLs whose call targets lie outside the executable mappings, and one
+unrepresentable direct branch target). Partial rows carry 13,170 rows and
+66,387 occurrences of unknown variables (`dx` 31,040, `cs` 13,936, `df` 9,247,
+`cx` 7,233, `flags` 3,663, `ax` 812, `es` 4, `ss`/`ds` 0) against the v220
+11,729 rows and 60,355 occurrences, with the additional partial functions of
+the larger candidate set; the leading partial reasons stay the modeled
+boundaries `int 0x21`, `out`/`in` port I/O, `pushf`/`popf`/`cli`/`sti` and
+`int 0x2f`/`int 0x31`.
 
 ### Segment-base SSA variables (profile 91)
 

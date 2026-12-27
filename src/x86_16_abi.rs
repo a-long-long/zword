@@ -53,6 +53,9 @@ const MAX_CALLEE_STEPS: usize = 512;
 const MAX_ARGUMENT_SLOTS: u8 = 12;
 /// Steps of one callee's argument analysis, across branches and loops.
 const MAX_ARGUMENT_STEPS: usize = 4096;
+/// Most nested direct callees one write summary follows before it falls back
+/// to the convention's caller-saved state.
+const MAX_CALLEE_WRITE_DEPTH: usize = 16;
 
 /// Where a 16-bit call's convention came from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,14 +260,80 @@ fn tracked_register(register: Register) -> Option<u32> {
 /// reachable inside its 64 KiB segment window. Any path the scan does not
 /// understand (an indirect or far branch, an interrupt, an unfamiliar return,
 /// a step bound) refuses the summary, and the call keeps the convention's
-/// assumptions. A nested call clobbers the convention's caller-saved state.
-fn summarize_callee_writes(image: &Image, target: u64) -> Option<CalleeWrites> {
+/// assumptions. A nested call to a resolvable direct callee contributes that
+/// callee's writes (a far call also changes CS); any other nested call keeps
+/// the convention's caller-saved state.
+fn summarize_callee_writes(
+    image: &Image,
+    target: u64,
+    memo: &mut BTreeMap<u64, Option<CalleeWrites>>,
+) -> Option<CalleeWrites> {
+    let mut active = BTreeSet::new();
+    summarize_callee_writes_seen(image, target, memo, &mut active)
+}
+
+/// The direct target of a nested 16-bit call, when its operand or inline far
+/// pointer names one.
+fn nested_call_target(
+    image: &Image,
+    window: u64,
+    address: u64,
+    instruction: &Instruction,
+) -> Option<u64> {
+    match instruction.code() {
+        Code::Call_ptr1616 => {
+            if instruction.len() != 5 {
+                return None;
+            }
+            match image.ne_far_pointer_slots()?.get(&(address + 1))? {
+                crate::ne::NeRelocation::Internal { address } => Some(*address),
+                crate::ne::NeRelocation::Import { .. } => None,
+            }
+        }
+        Code::Call_m1616 => None,
+        _ => match instruction.op0_kind() {
+            OpKind::NearBranch16 => {
+                let target = instruction.near_branch_target();
+                Some(window | (target.wrapping_sub(window) & 0xffff))
+            }
+            OpKind::NearBranch32 => {
+                let target = instruction.near_branch_target();
+                ((target >> 16) == (window >> 16)).then_some(target)
+            }
+            _ => None,
+        },
+    }
+}
+
+fn summarize_callee_writes_seen(
+    image: &Image,
+    target: u64,
+    memo: &mut BTreeMap<u64, Option<CalleeWrites>>,
+    active: &mut BTreeSet<u64>,
+) -> Option<CalleeWrites> {
+    if let Some(&cached) = memo.get(&target) {
+        return cached;
+    }
+    if active.len() >= MAX_CALLEE_WRITE_DEPTH || !active.insert(target) {
+        return None;
+    }
+    let result = summarize_callee_writes_body(image, target, memo, active);
+    active.remove(&target);
+    memo.insert(target, result);
+    result
+}
+
+fn summarize_callee_writes_body(
+    image: &Image,
+    target: u64,
+    memo: &mut BTreeMap<u64, Option<CalleeWrites>>,
+    active: &mut BTreeSet<u64>,
+) -> Option<CalleeWrites> {
     let window = target & !0xffff;
     if image.info.architecture != crate::ne::ARCHITECTURE {
         return None;
     }
-    let available = usize::try_from(0x1_0000_u64 - (target & 0xffff)).unwrap_or(0x1_0000);
-    let bytes = image.read_code(target, available).ok()?;
+    let bytes = image.read_code(window, 0x1_0000).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -320,9 +389,29 @@ fn summarize_callee_writes(image: &Image, target: u64) -> Option<CalleeWrites> {
             }
             FlowControl::Next => pending.push(next),
             FlowControl::Call => {
-                clobbers |= KEEPS_FLAGS | KEEPS_DF | KEEPS_CX | KEEPS_DX;
-                if matches!(instruction.code(), Code::Call_ptr1616 | Code::Call_m1616) {
-                    clobbers |= KEEPS_CS | KEEPS_CS_BASE;
+                let far = matches!(instruction.code(), Code::Call_ptr1616 | Code::Call_m1616);
+                let nested = nested_call_target(image, window, address, &instruction)
+                    .filter(|target| image.is_executable_address(*target))
+                    .and_then(|target| {
+                        if active.contains(&target) {
+                            None
+                        } else {
+                            summarize_callee_writes_seen(image, target, memo, active)
+                        }
+                    });
+                match nested {
+                    Some(nested) => {
+                        clobbers |= nested.clobbers;
+                        if far {
+                            clobbers |= KEEPS_CS | KEEPS_CS_BASE;
+                        }
+                    }
+                    None => {
+                        clobbers |= KEEPS_FLAGS | KEEPS_DF | KEEPS_CX | KEEPS_DX;
+                        if far {
+                            clobbers |= KEEPS_CS | KEEPS_CS_BASE;
+                        }
+                    }
                 }
                 pending.push(next);
                 continue;
@@ -385,8 +474,7 @@ fn summarize_callee(image: &Image, target: u64) -> Option<CalleeSummary> {
     if image.info.architecture != crate::ne::ARCHITECTURE {
         return None;
     }
-    let available = usize::try_from(0x1_0000_u64 - (target & 0xffff)).unwrap_or(0x1_0000);
-    let bytes = image.read_code(target, available).ok()?;
+    let bytes = image.read_code(window, 0x1_0000).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -561,8 +649,7 @@ fn summarize_callee_arguments(image: &Image, target: u64) -> Option<CalleeArgume
     if image.info.architecture != crate::ne::ARCHITECTURE {
         return None;
     }
-    let available = usize::try_from(0x1_0000_u64 - (target & 0xffff)).unwrap_or(0x1_0000);
-    let bytes = image.read_code(target, available).ok()?;
+    let bytes = image.read_code(window, 0x1_0000).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -910,6 +997,7 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     let mut summaries = BTreeMap::new();
     let mut arguments = BTreeMap::new();
     let mut writes = BTreeMap::new();
+    let mut writes_memo = BTreeMap::new();
     for target in targets.into_iter().take(MAX_SUMMARIZED_CALLEES) {
         if let Some(summary) = summarize_callee(image, target) {
             summaries.insert(target, summary.words());
@@ -917,7 +1005,7 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         if let Some(summary) = summarize_callee_arguments(image, target) {
             arguments.insert(target, summary.words());
         }
-        if let Some(summary) = summarize_callee_writes(image, target) {
+        if let Some(summary) = summarize_callee_writes(image, target, &mut writes_memo) {
             writes.insert(target, summary.words());
         }
     }

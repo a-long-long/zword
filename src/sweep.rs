@@ -992,6 +992,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
             | NE_FAR_CALL_TARGETS_SWEEP_PROFILE
             | NE_CALLEE_PRESERVES_SWEEP_PROFILE
+            | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE
             | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
             | COFF_X64_OBJECT_SWEEP_PROFILE
             | MACHO_X64_DISPATCH_SWEEP_PROFILE
@@ -1350,6 +1351,7 @@ impl Manifest {
                     | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
                     | NE_FAR_CALL_TARGETS_SWEEP_PROFILE
                     | NE_CALLEE_PRESERVES_SWEEP_PROFILE
+                    | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE
                     | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                     | COFF_X64_OBJECT_SWEEP_PROFILE
                     | MACHO_X64_DISPATCH_SWEEP_PROFILE
@@ -1732,6 +1734,15 @@ const NE_FAR_CALL_TARGETS_SWEEP_PROFILE: &str =
 const NE_CALLEE_PRESERVES_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+ne-sweep-v220");
 
+/// Sweep v221: new plans for a 16-bit NE module carry this name. The plan
+/// pins the callee-preserves semantics of v220 (semantic profile 97, IR
+/// schema 73), and the analysis resolves literal far transfers (`9a`/`ea`)
+/// whose inline pointer only a `Selector16` or `Offset16` fixup patches, and
+/// propagates a callee's write summary through its nested direct calls.
+/// Discovery keeps the v208 export and far-pointer seeds.
+const NE_LITERAL_FAR_CALLS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+ne-sweep-v221");
+
 /// Sweep v190: new plans for a 16-bit NE module carry this marker. Discovery
 /// seeds the internal targets of relocated far pointers
 /// (`DiscoveryPolicy::ne_far_calls`). The sweep name, analysis profile, graphs
@@ -1919,6 +1930,7 @@ fn with_ne_export_discovery(mut key: ProfileKey) -> ProfileKey {
         || key.name == NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
         || key.name == NE_FAR_CALL_TARGETS_SWEEP_PROFILE
         || key.name == NE_CALLEE_PRESERVES_SWEEP_PROFILE
+        || key.name == NE_LITERAL_FAR_CALLS_SWEEP_PROFILE
     {
         key.discovery = Some(NE_EXPORT_SWEEP_PROFILE.to_owned());
     }
@@ -2632,7 +2644,7 @@ impl SnapshotCpu {
 /// pointers; the semantics are the NE 16-bit calling convention of the
 /// one-function commands.
 fn ne_sweep_key(cpu: SnapshotCpu) -> ProfileKey {
-    cpu.newest_key(NE_CALLEE_PRESERVES_SWEEP_PROFILE)
+    cpu.newest_key(NE_LITERAL_FAR_CALLS_SWEEP_PROFILE)
 }
 
 /// Whether a sweep profile name is one of the 16-bit NE export plans.
@@ -2652,6 +2664,7 @@ fn is_ne_export_sweep_profile(name: &str) -> bool {
             | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
             | NE_FAR_CALL_TARGETS_SWEEP_PROFILE
             | NE_CALLEE_PRESERVES_SWEEP_PROFILE
+            | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE
     )
 }
 
@@ -5340,7 +5353,9 @@ fn profile(name: &str) -> ProfileKey {
         | NE_FAR_CALL_TARGETS_SWEEP_PROFILE => {
             crate::ir::X86_16_CALL_ARGUMENT_RECOVERY_IR_SCHEMA_VERSION
         }
-        NE_CALLEE_PRESERVES_SWEEP_PROFILE => crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+        NE_CALLEE_PRESERVES_SWEEP_PROFILE | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE => {
+            crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
+        }
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -5522,7 +5537,7 @@ fn profile(name: &str) -> ProfileKey {
         NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE | NE_FAR_CALL_TARGETS_SWEEP_PROFILE => {
             semantic_profiles::x86_16_call_argument_recovery_sweep()
         }
-        NE_CALLEE_PRESERVES_SWEEP_PROFILE => {
+        NE_CALLEE_PRESERVES_SWEEP_PROFILE | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE => {
             semantic_profiles::x86_16_callee_preserves_sweep()
         }
         SWEEP_PROFILE
@@ -5605,6 +5620,7 @@ fn profile(name: &str) -> ProfileKey {
                 | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
                 | NE_FAR_CALL_TARGETS_SWEEP_PROFILE
                 | NE_CALLEE_PRESERVES_SWEEP_PROFILE
+                | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 | RAW_ARM32_INDIRECT_SWEEP_PROFILE
                 | GBA_SWEEP_PROFILE
@@ -6779,7 +6795,7 @@ fn snapshot_sweep_profile_for_id(
         // A 16-bit NE module leads with an MZ header too: the `NE`
         // signature at the DOS `e_lfanew` names its own header.
         if matches!(crate::ne::probe(&mut file), Ok(Some(_))) {
-            return ordinary(NE_CALLEE_PRESERVES_SWEEP_PROFILE);
+            return ordinary(NE_LITERAL_FAR_CALLS_SWEEP_PROFILE);
         }
         return match snapshot_pe32_plus_machine(&mut file) {
             // Every x64 image plans v185, whatever its exception
@@ -8764,7 +8780,8 @@ impl SweepRunner {
                 | NE_WIDE_FORMS_SWEEP_PROFILE
                 | NE_CALL_ARGUMENT_RECOVERY_SWEEP_PROFILE
                 | NE_FAR_CALL_TARGETS_SWEEP_PROFILE
-                | NE_CALLEE_PRESERVES_SWEEP_PROFILE,
+                | NE_CALLEE_PRESERVES_SWEEP_PROFILE
+                | NE_LITERAL_FAR_CALLS_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // ELF x86-64 as one-function commands analyzed it before v191:
             // a jump no guard bounds stays unresolved.
@@ -13206,7 +13223,7 @@ user-definitions
         let (key, verified_image) =
             verified_snapshot_sweep_profile(&root, &path, "ne").unwrap();
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
-        assert_eq!(key.name, NE_CALLEE_PRESERVES_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_LITERAL_FAR_CALLS_SWEEP_PROFILE);
         assert!(verified_image.is_none());
         // A plan made before v208 keeps the far-call marker of v190 and its
         // own name, so its candidates stay.
@@ -13226,8 +13243,15 @@ user-definitions
         let (key, verified_image) =
             verified_snapshot_sweep_profile(&root, &path, "ne").unwrap();
         assert!(verified_image.is_none());
-        assert_eq!(key.name, NE_CALLEE_PRESERVES_SWEEP_PROFILE);
+        assert_eq!(key.name, NE_LITERAL_FAR_CALLS_SWEEP_PROFILE);
         assert_eq!(key.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
+        // The v220 plan keeps its own name, IR schema and semantic profile.
+        let v220 = super::profile(NE_CALLEE_PRESERVES_SWEEP_PROFILE);
+        assert_eq!(v220.name, NE_CALLEE_PRESERVES_SWEEP_PROFILE);
+        assert_eq!(
+            super::semantic_profile_of(Some(&v220)).ir_schema,
+            crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION
+        );
         // The v219 plan keeps its own name, IR schema and semantic profile.
         let v219 = super::profile(NE_FAR_CALL_TARGETS_SWEEP_PROFILE);
         assert_eq!(v219.name, NE_FAR_CALL_TARGETS_SWEEP_PROFILE);
@@ -13331,7 +13355,7 @@ user-definitions
         let rendered = super::current_rendering(super::ne_sweep_key(SnapshotCpu::Other));
         assert_eq!(rendered.discovery.as_deref(), Some(NE_EXPORT_SWEEP_PROFILE));
         assert!(
-            super::expression_keys(&super::profile(NE_CALLEE_PRESERVES_SWEEP_PROFILE))
+            super::expression_keys(&super::profile(NE_LITERAL_FAR_CALLS_SWEEP_PROFILE))
                 .any(|candidate| candidate == rendered)
         );
         // The plan of v207 keeps its own sweep id, so its candidates stay.

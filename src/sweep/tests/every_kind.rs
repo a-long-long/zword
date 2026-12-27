@@ -613,7 +613,7 @@ const PLAN_NAMES: [&str; 36] = [
     AVR_SWEEP_PROFILE,
     XTENSA_SWEEP_PROFILE,
     // A 16-bit NE module plans the newest NE sweep profile.
-    NE_CALLEE_PRESERVES_SWEEP_PROFILE,
+    NE_LITERAL_FAR_CALLS_SWEEP_PROFILE,
 ];
 
 #[test]

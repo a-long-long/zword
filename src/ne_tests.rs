@@ -3308,3 +3308,288 @@ fn an_import_call_keeps_segment_selectors_but_not_caller_saved_state() {
     assert!(!convention.preserves_flags());
     assert!(!convention.preserves_direction_flag());
 }
+
+#[test]
+fn a_literal_far_call_with_a_chained_selector_fixup_resolves_its_target() {
+    // call far 2:0010 with the selector field patched by a `Selector16` chain
+    // 0x08 -> 0x03 (the `ff ff` selector placeholder), then retf.
+    let one = [
+        0x9a, 0x10, 0x00, 0xff, 0xff, // 0x00 call far 2:0010
+        0xcb, // 0x05 retf
+        0x90, 0x90, // 0x06, 0x07 padding
+        0x03, 0x00, // 0x08 chain link to 0x03
+    ];
+    let mut two = vec![0x90; 0x10];
+    two.push(0xcb); // 2:0010 retf
+    let [p0, p1] = 8_u16.to_le_bytes();
+    let file = module(
+        &[
+            code(&one, vec![[2, 0, p0, p1, 2, 0, 0, 0]]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let slots = crate::ne_far_refs::far_pointer_slots(&image);
+    assert_eq!(
+        slots.get(&0x1_0001),
+        Some(&crate::ne::NeRelocation::Internal { address: 0x2_0010 }),
+        "{slots:?}"
+    );
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let call = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0000)
+        .expect("call");
+    assert_eq!(call.flow, "call");
+    assert_eq!(call.successors.as_slice(), [0x1_0005]);
+    assert!(graph.call_targets.contains(&0x2_0010), "{:?}", graph.call_targets);
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable direct call target")),
+        "{:?}",
+        graph.warnings
+    );
+    let transfer = call.pe_import.as_deref().expect("relocation annotation");
+    assert_eq!(transfer.target.library.text, "");
+    assert_eq!(transfer.target.slot_address, 0x2_0010);
+    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    assert!(
+        discovery.candidates.iter().any(|candidate| {
+            candidate.address == 0x2_0010
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::DirectCall { source: 0x1_0000 }
+                    )
+                })
+        }),
+        "{:?}",
+        discovery.candidates
+    );
+    assert!(
+        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        "{:?}",
+        discovery.warnings
+    );
+    let text = decompiled(&graph);
+    assert!(text.contains("sub_20010("), "{text}");
+    assert!(!text.contains("unrepresentable"), "{text}");
+}
+
+#[test]
+fn a_literal_far_call_with_a_patched_module_selector_is_an_import() {
+    // call far KERNEL selector (patched by a Selector16 import fixup); retf.
+    let one = [0x9a, 0xff, 0xff, 0x00, 0x00, 0xcb];
+    let [p0, p1] = 3_u16.to_le_bytes();
+    let file = module(
+        &[code(&one, vec![[2, 1, p0, p1, 1, 0, 0, 0]])],
+        (1, 0),
+        &["KERNEL"],
+        &[0],
+    );
+    let image = open(&file).unwrap();
+    let slots = crate::ne_far_refs::far_pointer_slots(&image);
+    assert_eq!(
+        slots.get(&0x1_0001),
+        Some(&crate::ne::NeRelocation::Import {
+            library: "KERNEL".to_owned(),
+            name: None,
+            ordinal: None,
+        }),
+        "{slots:?}"
+    );
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let call = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == 0x1_0000)
+        .expect("call");
+    assert_eq!(call.flow, "call");
+    let transfer = call.pe_import.as_deref().expect("import annotation");
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning == "unresolved indirect call at 0x10000"),
+        "{:?}",
+        graph.warnings
+    );
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable direct call target")),
+        "{:?}",
+        graph.warnings
+    );
+}
+
+#[test]
+fn a_nested_direct_call_contributes_its_callees_writes() {
+    use crate::ir::CallConvention;
+    // Segment 1 calls far 2:0000 (selector patched); 2:0000 calls near
+    // 2:0010; 2:0010 writes only DX.
+    let one = [
+        0x9a, 0x00, 0x00, 0xff, 0xff, // 0x00 call far 2:0000
+        0x89, 0x0e, 0x10, 0x00, // 0x05 mov [0x0010], cx
+        0xcb, // 0x09 retf
+    ];
+    let mut two = vec![0xe8, 0x0d, 0x00, 0xcb]; // 0x00 call 2:0010; retf
+    two.resize(0x10, 0x90);
+    two.extend_from_slice(&[0xba, 0x01, 0x00, 0xcb]); // 2:0010 mov dx,1; retf
+    let [p0, p1] = 3_u16.to_le_bytes();
+    let file = module(
+        &[
+            code(&one, vec![[2, 0, p0, p1, 2, 0, 0, 0]]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: 0x20000 dx")),
+        "{:?}",
+        graph.warnings
+    );
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: 0x20000 cx")),
+        "{:?}",
+        graph.warnings
+    );
+    let ir = crate::ir::lift_function_for_schema(
+        &graph,
+        crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION,
+    );
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|instruction| instruction.address == 0x1_0000)
+        .expect("call");
+    let [crate::ir::Effect::AbiCall {
+        convention: CallConvention::X86_16(native),
+        ..
+    }] = call.effects.as_slice()
+    else {
+        panic!("unexpected call effects: {:?}", call.effects);
+    };
+    let convention = CallConvention::X86_16(*native);
+    assert!(convention.preserves_register("cx"));
+    assert!(!convention.preserves_register("dx"));
+    assert!(convention.preserves_flags());
+    assert!(convention.preserves_direction_flag());
+    let text = decompiled(&graph);
+    assert!(!text.contains("unknown_"), "{text}");
+}
+
+#[test]
+fn a_nested_import_call_keeps_the_conservative_write_set() {
+    // 2:0000 calls the relocated KERNEL.91 far import and returns.
+    let one = [0x9a, 0x00, 0x00, 0xff, 0xff, 0xcb];
+    let two = [0x9a, 0xff, 0xff, 0x00, 0x00, 0xcb];
+    let [p0, p1] = 3_u16.to_le_bytes();
+    let file = module(
+        &[
+            code(&one, vec![[2, 0, p0, p1, 2, 0, 0, 0]]),
+            code(&two, vec![far(1, 0x01, 1, 91)]),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: 0x20000 cx dx cs cs_base flags df")),
+        "{:?}",
+        graph.warnings
+    );
+}
+
+#[test]
+fn a_recursive_callee_write_summary_terminates() {
+    // 2:0000 calls itself near and returns.
+    let one = [0x9a, 0x00, 0x00, 0xff, 0xff, 0xcb];
+    let two = [0xe8, 0xfd, 0xff, 0xcb]; // call 2:0000; retf
+    let [p0, p1] = 3_u16.to_le_bytes();
+    let file = module(
+        &[
+            code(&one, vec![[2, 0, p0, p1, 2, 0, 0, 0]]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &[],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ne callee writes: 0x20000 cx dx flags df")),
+        "{:?}",
+        graph.warnings
+    );
+}

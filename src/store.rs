@@ -105,6 +105,12 @@ const NE_FAR_CALLS_ANALYZER: &str = concat!(identity_version!(), "+reachable-dis
 /// fresh graph).
 const NE_CALLEE_PRESERVES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v52");
+/// 16-bit NE graphs that resolve literal far transfers through their
+/// `Selector16` / `Offset16` fixups and propagate callee write summaries
+/// through nested direct calls (sweep profile v221, and one-function commands
+/// on a fresh graph).
+const NE_LITERAL_FAR_CALLS_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-v53");
 const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
 const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
 const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
@@ -1118,13 +1124,14 @@ fn analyzer_version(
         profile
     };
     // 16-bit NE graphs resolve the targets of relocated far calls and jumps
-    // (sweep profile v219, and one-function commands on a fresh graph) and
-    // record each direct callee's written state (v220).
+    // (sweep profile v219, and one-function commands on a fresh graph), record
+    // each direct callee's written state (v220), resolve literal far transfers
+    // through selector/offset fixups and propagate nested callee writes (v221).
     if matches!(profile, AnalysisProfile::Current)
         && format == crate::ne::FORMAT
         && architecture == crate::ne::ARCHITECTURE
     {
-        return NE_CALLEE_PRESERVES_ANALYZER;
+        return NE_LITERAL_FAR_CALLS_ANALYZER;
     }
     let profile = match profile {
         AnalysisProfile::Current if format == "macho" && architecture == "aarch64" => {
@@ -4461,6 +4468,7 @@ fn current_manifest(
                     | PE_DISPATCH_REENTRY_ANALYZER
                     | NE_FAR_CALLS_ANALYZER
                     | NE_CALLEE_PRESERVES_ANALYZER
+                    | NE_LITERAL_FAR_CALLS_ANALYZER
             ),
             |profile| {
                 manifest.analyzer_version
