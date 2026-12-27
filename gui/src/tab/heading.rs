@@ -16,7 +16,7 @@
 use super::nav::{HISTORY_MENU, HistoryEntry};
 use super::*;
 use crate::labels;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use file_summary::{FailureAction, FileBytes};
 
 /// Width of the analysis progress bar in the toolbar.
@@ -36,6 +36,20 @@ pub(super) struct HeadingState {
 /// "131 complete · 2 partial", with unsupported and failed counts only
 /// when there are any.
 pub(crate) fn totals_text([complete, partial, unsupported, failed]: [u64; 4]) -> String {
+    if crate::i18n::is_chinese() {
+        let mut text = format!(
+            "{} 完整 · {} 部分",
+            text::grouped(complete),
+            text::grouped(partial)
+        );
+        if unsupported > 0 {
+            text.push_str(&format!(" · {} 不支持", text::grouped(unsupported)));
+        }
+        if failed > 0 {
+            text.push_str(&format!(" · {} 失败", text::grouped(failed)));
+        }
+        return text;
+    }
     let mut text = format!(
         "{} complete · {} partial",
         text::grouped(complete),
@@ -52,6 +66,15 @@ pub(crate) fn totals_text([complete, partial, unsupported, failed]: [u64; 4]) ->
 
 /// Every count, for the tooltip.
 fn totals_tip([complete, partial, unsupported, failed]: [u64; 4]) -> String {
+    if crate::i18n::is_chinese() {
+        return format!(
+            "{} 完整 · {} 部分 · {} 不支持 · {} 失败",
+            text::grouped(complete),
+            text::grouped(partial),
+            text::grouped(unsupported),
+            text::grouped(failed)
+        );
+    }
     format!(
         "{} complete · {} partial · {} unsupported · {} failed",
         text::grouped(complete),
@@ -65,10 +88,18 @@ fn totals_tip([complete, partial, unsupported, failed]: [u64; 4]) -> String {
 /// complete · 2 partial", "Analysis canceled · …", "Analysis paused · time
 /// budget · …".
 pub(crate) fn finished_text(reason: &str, totals: Option<[u64; 4]>) -> String {
-    let mut text = match reason {
-        "finished" => "Analyzed".to_owned(),
-        "cancelled" | "canceled" => "Analysis canceled".to_owned(),
-        other => format!("Analysis paused · {}", other.replace('_', " ")),
+    let mut text = if crate::i18n::is_chinese() {
+        match reason {
+            "finished" => "已分析".to_owned(),
+            "cancelled" | "canceled" => "分析已取消".to_owned(),
+            other => format!("分析已暂停 · {}", other.replace('_', " ")),
+        }
+    } else {
+        match reason {
+            "finished" => "Analyzed".to_owned(),
+            "cancelled" | "canceled" => "Analysis canceled".to_owned(),
+            other => format!("Analysis paused · {}", other.replace('_', " ")),
+        }
     };
     if let Some(totals) = totals {
         text.push_str(" · ");
@@ -95,6 +126,12 @@ pub(crate) fn format_name(format: &str) -> String {
 
 /// Progress of a running analysis: "12 of 133 functions".
 pub(crate) fn running_text(done: u64, total: u64) -> String {
+    if crate::i18n::is_chinese() {
+        return format!(
+            "{} 个函数",
+            text::progress(done as usize, Some(total as usize))
+        );
+    }
     format!(
         "{} functions",
         text::progress(done as usize, Some(total as usize))
@@ -283,11 +320,19 @@ impl Tab {
         if self.analysis.is_some() {
             return match self.analysis_progress.as_ref().and_then(|p| p.counts) {
                 Some((done, total)) => (
-                    format!("Analyzing · {}", running_text(done, total)),
+                    if crate::i18n::is_chinese() {
+                        format!("分析中 · {}", running_text(done, total))
+                    } else {
+                        format!("Analyzing · {}", running_text(done, total))
+                    },
                     Tone::Normal,
                 ),
                 None => (
-                    format!("Preparing analysis{}", text::ELLIPSIS),
+                    if crate::i18n::is_chinese() {
+                        format!("准备分析{}", text::ELLIPSIS)
+                    } else {
+                        format!("Preparing analysis{}", text::ELLIPSIS)
+                    },
                     Tone::Normal,
                 ),
             };
@@ -301,7 +346,14 @@ impl Tab {
         let Some(progress) = &self.analysis_progress else {
             return match &self.session.analysis_label {
                 Some(label) => (text::sentence_case(label), Tone::Normal),
-                None => ("Not analyzed".to_owned(), Tone::Muted),
+                None => (
+                    if crate::i18n::is_chinese() {
+                        "未分析".to_owned()
+                    } else {
+                        "Not analyzed".to_owned()
+                    },
+                    Tone::Muted,
+                ),
             };
         };
         match &progress.outcome {
@@ -317,7 +369,14 @@ impl Tab {
                 format!("Failed · {}", text::error_text(message).message),
                 Tone::Bad,
             ),
-            Outcome::Running => ("Analyzing".to_owned(), Tone::Normal),
+            Outcome::Running => (
+                if crate::i18n::is_chinese() {
+                    "分析中".to_owned()
+                } else {
+                    "Analyzing".to_owned()
+                },
+                Tone::Normal,
+            ),
         }
     }
 
@@ -338,7 +397,7 @@ impl Tab {
                 let bar = ui.add(
                     egui::ProgressBar::new(done as f32 / total.max(1) as f32)
                         .desired_width(PROGRESS_W)
-                        .text(text::caption(words).color(DARK.text)),
+                        .text(text::caption(words).color(palette().text)),
                 );
                 if let Some(totals) = progress.and_then(|p| p.totals) {
                     bar.on_hover_text(totals_tip(totals));
@@ -366,7 +425,7 @@ impl Tab {
             && reason == "finished"
         {
             let totals = self.analysis_progress.as_ref().and_then(|p| p.totals);
-            let status = ui.label(text::caption(finished_text(reason, totals)).color(DARK.text));
+            let status = ui.label(text::caption(finished_text(reason, totals)).color(palette().text));
             if let Some(totals) = totals {
                 status.on_hover_text(totals_tip(totals));
             }
@@ -383,7 +442,7 @@ impl Tab {
         }
         let failed = |ui: &mut Ui, message: &str| {
             let error = text::error_text(message);
-            ui.label(text::caption(format!("{} Analysis failed", text::BAD_GLYPH)).color(DARK.bad))
+            ui.label(text::caption(format!("{} Analysis failed", text::BAD_GLYPH)).color(palette().bad))
                 .on_hover_text(match error.detail {
                     Some(detail) => format!("{}\n{detail}", error.message),
                     None => error.message,
@@ -649,7 +708,7 @@ impl Tab {
                         let display = text::display_label(annotated_name.unwrap_or(&name));
                         let mut title = text::title(&display);
                         if annotated_name.is_some() {
-                            title = title.color(DARK.comment);
+                            title = title.color(palette().comment);
                         }
                         let title = ui.add(egui::Label::new(title).truncate());
                         let raw = raw_name
@@ -670,7 +729,7 @@ impl Tab {
                 },
             );
             ui.horizontal(|ui| {
-                ui.label(text::code(text::addr(address)).color(DARK.observed));
+                ui.label(text::code(text::addr(address)).color(palette().observed));
                 pseudocode::summary(ui, view);
                 if let Some(revert) = &self.session.annotation_revert
                     && revert.selection == view.selection
@@ -707,7 +766,7 @@ fn history_menu(ui: &mut Ui, entries: &[HistoryEntry], count: usize) -> Option<u
     for (index, entry) in entries.iter().enumerate() {
         let mut row = egui::Button::new(text::code(&entry.label));
         if let Some(address) = entry.address {
-            row = row.shortcut_text(text::code_meta(text::addr(address)).color(DARK.observed));
+            row = row.shortcut_text(text::code_meta(text::addr(address)).color(palette().observed));
         }
         if ui.add(row).clicked() {
             picked = Some(index + 1);
@@ -720,7 +779,7 @@ fn history_menu(ui: &mut Ui, entries: &[HistoryEntry], count: usize) -> Option<u
                 "{} earlier places not listed",
                 count - HISTORY_MENU
             ))
-            .color(DARK.text_muted),
+            .color(palette().text_muted),
         );
     }
     picked
@@ -1024,10 +1083,10 @@ mod tests {
     /// colour (the ▾ beside each is narrower and left out).
     fn arrows(output: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
         let colours = [
-            DARK.nav_arrow,
-            DARK.nav_arrow_hover,
-            DARK.nav_arrow_pressed,
-            DARK.nav_arrow_disabled,
+            palette().nav_arrow,
+            palette().nav_arrow_hover,
+            palette().nav_arrow_pressed,
+            palette().nav_arrow_disabled,
         ];
         let mut found: Vec<(egui::Rect, egui::Color32)> = output
             .shapes
@@ -1098,7 +1157,7 @@ mod tests {
         assert!(
             painted
                 .iter()
-                .all(|(_, colour)| *colour == DARK.nav_arrow_disabled),
+                .all(|(_, colour)| *colour == palette().nav_arrow_disabled),
             "{painted:?}"
         );
         // Square, one row high, Back left of Forward.
@@ -1136,8 +1195,8 @@ mod tests {
         let away = vec![egui::Event::PointerGone];
         let output = toolbar_frames(&ctx, &mut tab, vec![away.clone(), away]);
         let painted = arrows(&output);
-        assert_eq!(painted[0].1, DARK.nav_arrow);
-        assert_eq!(painted[1].1, DARK.nav_arrow_disabled);
+        assert_eq!(painted[0].1, palette().nav_arrow);
+        assert_eq!(painted[1].1, palette().nav_arrow_disabled);
         let update = output.platform_output.accesskit_update.expect("tree");
         assert!(update.nodes.iter().any(|(_, node)| {
             node.role() == Role::Button && node.label() == Some(labels::BACK) && !node.is_disabled()
@@ -1149,26 +1208,26 @@ mod tests {
         let output = toolbar_frames(&ctx, &mut tab, vec![vec![egui::Event::PointerGone]]);
         let painted = arrows(&output);
         assert!(
-            [DARK.nav_arrow, DARK.nav_arrow_hover].contains(&painted[1].1),
+            [palette().nav_arrow, palette().nav_arrow_hover].contains(&painted[1].1),
             "Forward is green now: {painted:?}"
         );
     }
 
     #[test]
     fn the_hover_and_pressed_arrows_change_shade() {
-        assert_eq!(widgets::nav_arrow_color(true, false, false), DARK.nav_arrow);
+        assert_eq!(widgets::nav_arrow_color(true, false, false), palette().nav_arrow);
         assert_eq!(
             widgets::nav_arrow_color(true, true, false),
-            DARK.nav_arrow_hover
+            palette().nav_arrow_hover
         );
         assert_eq!(
             widgets::nav_arrow_color(true, true, true),
-            DARK.nav_arrow_pressed
+            palette().nav_arrow_pressed
         );
         for hovered in [false, true] {
             assert_eq!(
                 widgets::nav_arrow_color(false, hovered, hovered),
-                DARK.nav_arrow_disabled
+                palette().nav_arrow_disabled
             );
         }
     }

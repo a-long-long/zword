@@ -5,7 +5,7 @@
 use egui::{Key, KeyboardShortcut, Modifiers};
 
 use super::*;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 
 impl ZwordApp {
     pub(super) fn help_windows(&mut self, ctx: &egui::Context, menus: &[menu::Menu]) {
@@ -238,7 +238,7 @@ fn shortcut_table(ui: &mut Ui, column: usize, rows: &[ShortcutRow]) {
                     }
                     ShortcutRow::Key(label, keys) => {
                         ui.label(text::ui(label));
-                        let keys: RichText = text::ui(keys).color(DARK.text_muted);
+                        let keys: RichText = text::ui(keys).color(palette().text_muted);
                         ui.label(keys);
                     }
                 }

@@ -24,14 +24,15 @@ use egui::{
     WidgetInfo, pos2, vec2,
 };
 
-use super::{DARK, fonts, text, tokens};
+use super::{fonts, palette, text, tokens};
+use crate::i18n;
 
 // ---- Rules and headers -----------------------------------------------------
 
 /// A 1px horizontal rule across the available width, with no spacing
 /// (never `ui.separator()`).
 pub fn rule(ui: &mut Ui) {
-    rule_colored(ui, DARK.line);
+    rule_colored(ui, palette().line);
 }
 
 /// A rule in a given colour (`focus` under a focused pane's header).
@@ -52,7 +53,7 @@ pub fn vrule(ui: &mut Ui) {
     ui.painter().vline(
         rect.center().x,
         rect.y_range(),
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
 }
 
@@ -87,7 +88,7 @@ pub fn pane_header_with<R>(
             (title, actions)
         },
     );
-    rule_colored(ui, if focused { DARK.focus } else { DARK.line });
+    rule_colored(ui, if focused { palette().focus } else { palette().line });
     inner.inner
 }
 
@@ -138,13 +139,13 @@ impl TabVariant {
     /// Text colour for a tab state.
     pub fn text_color(self, look: TabLook) -> Color32 {
         if look.selected {
-            DARK.text_strong
+            palette().text_strong
         } else if look.hovered {
-            DARK.text
+            palette().text
         } else {
             match self {
-                TabVariant::File | TabVariant::View => DARK.text_muted,
-                TabVariant::Sub => DARK.text_muted,
+                TabVariant::File | TabVariant::View => palette().text_muted,
+                TabVariant::Sub => palette().text_muted,
             }
         }
     }
@@ -165,24 +166,24 @@ pub struct TabLook {
 /// bottom rule; others a hover fill, a short right divider and the bottom
 /// rule. Never a filled selection box, never colour-only.
 pub fn paint_tab(painter: &egui::Painter, rect: Rect, look: TabLook) {
-    let hair = Stroke::new(tokens::HAIRLINE, DARK.line);
+    let hair = Stroke::new(tokens::HAIRLINE, palette().line);
     if look.selected {
-        painter.rect_filled(rect, 0.0, DARK.active_fill);
+        painter.rect_filled(rect, 0.0, palette().active_fill);
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(rect.width(), tokens::ACTIVE_LINE)),
             0.0,
-            DARK.text_strong,
+            palette().text_strong,
         );
         for x in [rect.left() + 0.5, rect.right() - 0.5] {
             painter.vline(
                 x,
                 rect.y_range(),
-                Stroke::new(tokens::HAIRLINE, DARK.line_strong),
+                Stroke::new(tokens::HAIRLINE, palette().line_strong),
             );
         }
     } else {
         if look.hovered {
-            painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, DARK.hover);
+            painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, palette().hover);
         }
         painter.hline(rect.x_range(), rect.bottom() - 0.5, hair);
         painter.vline(rect.right() - 0.5, rect.y_range().shrink(5.0), hair);
@@ -243,11 +244,13 @@ pub fn tab_row<T: Copy + PartialEq>(
     let pad = variant.pad();
     let widths: Vec<f32> = tabs
         .iter()
-        .map(|(_, label)| (text_width(ui, label, &font) + 2.0 * pad).ceil())
+        .map(|(_, label)| (text_width(ui, i18n::tr(label), &font) + 2.0 * pad).ceil())
         .collect();
     let cells: Vec<f32> = tabs
         .iter()
-        .map(|(_, label)| (text_width(ui, &format!("» {label}"), &font) + 2.0 * pad).ceil())
+        .map(|(_, label)| {
+            (text_width(ui, &format!("» {}", i18n::tr(label)), &font) + 2.0 * pad).ceil()
+        })
         .collect();
     let active_index = tabs.iter().position(|(tab, _)| *tab == active);
     let available = ui.available_width();
@@ -257,7 +260,7 @@ pub fn tab_row<T: Copy + PartialEq>(
     painter.hline(
         row.x_range(),
         row.bottom() - 0.5,
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
     let mut picked = None;
     let mut x = row.left();
@@ -272,8 +275,8 @@ pub fn tab_row<T: Copy + PartialEq>(
             stripe: None,
         };
         paint_tab(&painter, rect, look);
-        paint_label(&painter, rect, label, &font, variant.text_color(look), pad);
-        report_tab(ui, &response, label, look.selected);
+        paint_label(&painter, rect, i18n::tr(label), &font, variant.text_color(look), pad);
+        report_tab(ui, &response, i18n::tr(label), look.selected);
         if response.clicked() {
             picked = Some(*tab);
         }
@@ -282,7 +285,7 @@ pub fn tab_row<T: Copy + PartialEq>(
         let overflowed_active = active_index.filter(|&index| index >= shown);
         let rect = Rect::from_min_max(pos2(x, row.top()), pos2(row.right(), row.bottom()));
         let label = match overflowed_active {
-            Some(index) => format!("» {}", tabs[index].1),
+            Some(index) => format!("» {}", i18n::tr(tabs[index].1)),
             None => "»".to_owned(),
         };
         let natural = (text_width(ui, &label, &font) + 2.0 * pad).ceil();
@@ -331,6 +334,7 @@ pub fn tab_row<T: Copy + PartialEq>(
 /// One sub tab (Sub variant) in a horizontal row of them. Selected state
 /// is drawn with the active marker and reported to accessibility.
 pub fn sub_tab(ui: &mut Ui, selected: bool, label: &str) -> Response {
+    let label = i18n::tr(label);
     let variant = TabVariant::Sub;
     let font = variant.font();
     let pad = variant.pad();
@@ -476,7 +480,7 @@ pub fn cell(ui: &mut Ui, text: impl Into<RichText>) -> Response {
 pub fn addr_cell(ui: &mut Ui, addr: u64, width: usize) -> Response {
     cell(
         ui,
-        text::code(text::addr_col(addr, width)).color(DARK.observed),
+        text::code(text::addr_col(addr, width)).color(palette().observed),
     )
 }
 
@@ -529,11 +533,11 @@ pub struct RowState {
 /// The one painter for pseudocode, disassembly, IR, hex and graph lines.
 pub fn code_row(painter: &egui::Painter, rect: Rect, state: RowState) {
     let fill = if state.selected {
-        Some(DARK.select)
+        Some(palette().select)
     } else if state.highlighted {
-        Some(DARK.highlight)
+        Some(palette().highlight)
     } else if state.hovered {
-        Some(DARK.hover)
+        Some(palette().hover)
     } else {
         None
     };
@@ -552,7 +556,7 @@ pub fn code_row_height(ui: &Ui) -> f32 {
 
 /// The frame of a code or listing surface: `bg_code`, flush with the pane.
 pub fn code_frame() -> Frame {
-    Frame::NONE.fill(DARK.bg_code)
+    Frame::NONE.fill(palette().bg_code)
 }
 
 // ---- Buttons ---------------------------------------------------------------
@@ -564,15 +568,15 @@ pub fn action(label: &str) -> Button<'static> {
 
 /// A small frameless action in headers and rows: CAPTION text.
 pub fn small_action(label: &str) -> Button<'static> {
-    Button::new(RichText::new(label).text_style(egui::TextStyle::Small))
+    Button::new(RichText::new(i18n::tr(label)).text_style(egui::TextStyle::Small))
         .frame_when_inactive(false)
         .small()
 }
 
 /// The primary action of a dialog has a solid fill at rest.
 pub fn primary(label: &str) -> Button<'static> {
-    Button::new(text::ui(label).color(DARK.text_strong))
-        .fill(DARK.select)
+    Button::new(text::ui(label).color(palette().text_strong))
+        .fill(palette().select)
         .stroke(Stroke::NONE)
         .corner_radius(tokens::S2)
 }
@@ -638,10 +642,10 @@ pub enum Arrow {
 /// while pressed, the disabled grey when it cannot go anywhere.
 pub fn nav_arrow_color(enabled: bool, hovered: bool, pressed: bool) -> Color32 {
     match (enabled, pressed, hovered) {
-        (false, _, _) => DARK.nav_arrow_disabled,
-        (true, true, _) => DARK.nav_arrow_pressed,
-        (true, false, true) => DARK.nav_arrow_hover,
-        (true, false, false) => DARK.nav_arrow,
+        (false, _, _) => palette().nav_arrow_disabled,
+        (true, true, _) => palette().nav_arrow_pressed,
+        (true, false, true) => palette().nav_arrow_hover,
+        (true, false, false) => palette().nav_arrow,
     }
 }
 
@@ -669,7 +673,7 @@ pub fn nav_arrow(
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
         if hovered || pressed {
-            painter.rect_filled(response.rect, 0.0, DARK.hover);
+            painter.rect_filled(response.rect, 0.0, palette().hover);
         }
         paint_arrow(
             painter,
@@ -741,12 +745,12 @@ pub fn nav_chevron(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         let painter = ui.painter();
         let hovered = enabled && response.hovered();
         if hovered {
-            painter.rect_filled(response.rect, 0.0, DARK.hover);
+            painter.rect_filled(response.rect, 0.0, palette().hover);
         }
         let color = match (enabled, hovered) {
-            (false, _) => DARK.text_disabled,
-            (true, true) => DARK.text_strong,
-            (true, false) => DARK.text_muted,
+            (false, _) => palette().text_disabled,
+            (true, true) => palette().text_strong,
+            (true, false) => palette().text_muted,
         };
         let c = response.rect.center();
         let w = tokens::S1 + 0.5;
@@ -776,7 +780,7 @@ fn paint_focus(painter: &egui::Painter, rect: Rect) {
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(tokens::HAIRLINE, DARK.focus),
+        Stroke::new(tokens::HAIRLINE, palette().focus),
         StrokeKind::Inside,
     );
 }
@@ -942,14 +946,14 @@ pub fn dialog_header(ui: &mut Ui, title: &str) -> bool {
             let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
             let painter = ui.painter();
             if response.hovered() {
-                painter.rect_filled(rect, 0.0, DARK.line);
+                painter.rect_filled(rect, 0.0, palette().line);
             }
             let center = rect.center();
             let r = 3.5;
             let color = if response.hovered() {
-                DARK.text_strong
+                palette().text_strong
             } else {
-                DARK.text_muted
+                palette().text_muted
             };
             let stroke = Stroke::new(1.2, color);
             painter.line_segment([center - Vec2::splat(r), center + Vec2::splat(r)], stroke);
@@ -1118,11 +1122,11 @@ impl egui::Plugin for FlashPlugin {
             .interactable(false)
             .show(&ctx, |ui| {
                 Frame::NONE
-                    .fill(DARK.bg_window)
-                    .stroke(Stroke::new(tokens::HAIRLINE, DARK.line_strong))
+                    .fill(palette().bg_window)
+                    .stroke(Stroke::new(tokens::HAIRLINE, palette().line_strong))
                     .inner_margin(egui::Margin::symmetric(tokens::S4 as i8, tokens::S2 as i8))
                     .show(ui, |ui| {
-                        let response = ui.label(text::ui(&notice.text).color(DARK.text_strong));
+                        let response = ui.label(text::ui(&notice.text).color(palette().text_strong));
                         response
                             .widget_info(|| WidgetInfo::labeled(Role::Status, true, &notice.text));
                     });
@@ -1346,7 +1350,7 @@ mod tests {
             .iter()
             .filter(|clipped| match &clipped.shape {
                 egui::Shape::Rect(rect) => {
-                    rect.fill == DARK.text_strong
+                    rect.fill == palette().text_strong
                         && (rect.rect.height() - tokens::ACTIVE_LINE).abs() < 0.01
                 }
                 _ => false,

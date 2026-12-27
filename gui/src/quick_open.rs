@@ -36,7 +36,7 @@ use crate::menu::{Command, TabEntry};
 use crate::model::NameSource;
 use crate::remote::Remote;
 use crate::theme::widgets::{self, RowState};
-use crate::theme::{DARK, fonts, text, tokens};
+use crate::theme::{palette, fonts, text, tokens};
 use crate::views::{function_list, pseudocode};
 use crate::worker::Worker;
 
@@ -1282,7 +1282,7 @@ impl QuickOpen {
         };
         let bad = |ui: &mut Ui, message: &str| {
             let error = text::error_text(message);
-            let label = ui.label(text::caption(&error.message).color(DARK.bad));
+            let label = ui.label(text::caption(&error.message).color(palette().bad));
             if let Some(detail) = error.detail {
                 label.on_hover_text(detail);
             }
@@ -1377,7 +1377,7 @@ impl RowLayout {
         let caption = fonts::caption();
         let width = |text: String, font: &FontId| {
             ui.painter()
-                .layout_no_wrap(text, font.clone(), DARK.text)
+                .layout_no_wrap(text, font.clone(), palette().text)
                 .size()
                 .x
         };
@@ -1422,17 +1422,17 @@ fn address_text(hit: &Hit, digits: usize) -> String {
 /// UI text.
 fn title_color(hit: &Hit) -> Color32 {
     if hit.target.is_none() {
-        return DARK.text_disabled;
+        return palette().text_disabled;
     }
     match (hit.kind, hit.source) {
         (_, Some(source)) => function_list::name_color(source),
-        (HitKind::String, None) => DARK.literal,
-        _ if hit.ui => DARK.text,
+        (HitKind::String, None) => palette().literal,
+        _ if hit.ui => palette().text,
         (
             HitKind::Import | HitKind::Export | HitKind::Bookmark | HitKind::Recent | HitKind::Data,
             None,
-        ) => DARK.code_text,
-        _ => DARK.text_muted,
+        ) => palette().code_text,
+        _ => palette().text_muted,
     }
 }
 
@@ -1482,11 +1482,11 @@ fn append_highlighted(
     };
     let strong = TextFormat {
         font_id: FontId::new(plain.font_id.size, bold),
-        color: DARK.text_strong,
+        color: palette().text_strong,
         background: if selected {
             Color32::TRANSPARENT
         } else {
-            DARK.highlight
+            palette().highlight
         },
         ..plain.clone()
     };
@@ -1518,9 +1518,9 @@ fn ui_format(color: Color32) -> TextFormat {
 fn address_job(style: &egui::Style, hit: &Hit, layout: &RowLayout, selected: bool) -> LayoutJob {
     let shown = address_text(hit, layout.digits);
     let color = match (hit.address, hit.observed) {
-        (None, _) => DARK.text_muted,
-        (Some(_), true) => DARK.observed,
-        (Some(_), false) => DARK.inferred,
+        (None, _) => palette().text_muted,
+        (Some(_), true) => palette().observed,
+        (Some(_), false) => palette().inferred,
     };
     let matched = layout
         .address_term
@@ -1568,13 +1568,13 @@ fn name_job(
         selected,
     );
     if let Some(offset) = hit.offset {
-        job.append(&format!("+0x{offset:x}"), 0.0, format(DARK.text_muted));
+        job.append(&format!("+0x{offset:x}"), 0.0, format(palette().text_muted));
     }
     if let Some(checked) = hit.checked {
         let state = if checked { "On" } else { "Off" };
         let format = TextFormat {
             font_id: fonts::caption(),
-            ..format(DARK.text_muted)
+            ..format(palette().text_muted)
         };
         job.append(state, tokens::S4, format);
     }
@@ -1626,17 +1626,17 @@ fn result_row(ui: &mut Ui, hit: &Hit, selected: bool, layout: &RowLayout) -> Res
         let name_width = keys_left - tokens::S5 - name_left;
         let name = painter.layout_job(name_job(style, hit, layout, selected, name_width));
         let kind =
-            painter.layout_no_wrap(hit.column().to_owned(), fonts::caption(), DARK.text_muted);
+            painter.layout_no_wrap(hit.column().to_owned(), fonts::caption(), palette().text_muted);
         let top = (rect.center().y - name.size().y / 2.0).round();
         let bottom = top + name.size().y;
-        painter.galley(pos2(left, top), address, DARK.text);
-        painter.galley(pos2(name_left, top), name, DARK.text);
+        painter.galley(pos2(left, top), address, palette().text);
+        painter.galley(pos2(name_left, top), name, palette().text);
         let caption_top = |height: f32| (bottom - height).round();
         if let Some(keys) = &hit.keys {
             let color = if enabled {
-                DARK.text_muted
+                palette().text_muted
             } else {
-                DARK.text_disabled
+                palette().text_disabled
             };
             let keys = painter.layout_no_wrap(keys.clone(), fonts::caption(), color);
             // Right-aligned, as a menu writes its keys.
@@ -1646,7 +1646,7 @@ fn result_row(ui: &mut Ui, hit: &Hit, selected: bool, layout: &RowLayout) -> Res
         painter.galley(
             pos2(kind_left, caption_top(kind.size().y)),
             kind,
-            DARK.text_muted,
+            palette().text_muted,
         );
     }
     let label = match hit.kind {
@@ -2014,7 +2014,7 @@ mod tests {
         let lit: Vec<_> = job
             .sections
             .iter()
-            .filter(|section| section.format.background == DARK.highlight)
+            .filter(|section| section.format.background == crate::theme::palette().highlight)
             .collect();
         assert_eq!(lit.len(), 1);
         let range = |section: &egui::text::LayoutSection| {
@@ -2022,10 +2022,10 @@ mod tests {
         };
         assert_eq!(&job.text[range(lit[0])], "coll");
         assert_eq!(lit[0].format.font_id.family, fonts::mono_bold_family());
-        assert_eq!(lit[0].format.color, DARK.text_strong);
+        assert_eq!(lit[0].format.color, crate::theme::palette().text_strong);
         let plain = &job.sections[0];
         assert_eq!(&job.text[range(plain)], "str");
-        assert_eq!(plain.format.color, DARK.text, "a file symbol in `text`");
+        assert_eq!(plain.format.color, crate::theme::palette().text, "a file symbol in `text`");
         assert_eq!(plain.format.font_id, text::code_font(&ctx.global_style()));
         assert_eq!(plain.format.font_id.size, tokens::CODE);
         let address = address.unwrap();
@@ -2034,7 +2034,7 @@ mod tests {
             address
                 .sections
                 .iter()
-                .any(|section| section.format.background == DARK.highlight)
+                .any(|section| section.format.background == crate::theme::palette().highlight)
         );
     }
 
@@ -2113,7 +2113,7 @@ mod tests {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::Rect(rect)
-                    if rect.fill == DARK.select
+                    if rect.fill == crate::theme::palette().select
                         && (rect.rect.height() - tokens::ROW).abs() < 0.01 =>
                 {
                     Some(rect.rect)

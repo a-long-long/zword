@@ -36,6 +36,10 @@ pub struct Settings {
     pub follow_agents: bool,
     /// The CODE size in points (`theme::tokens::CODE_MIN..=CODE_MAX`).
     pub code_size: f32,
+    /// The interface theme: light (default) or dark.
+    pub theme: crate::theme::ThemeChoice,
+    /// The interface language: English or Simplified Chinese.
+    pub language: crate::i18n::Language,
     /// Tabs whose documents (and engines) stay loaded; beyond this the
     /// least recently shown idle tab is released, keeping its place and
     /// function list, and read again when shown.
@@ -65,6 +69,8 @@ impl Default for Settings {
             private_session: false,
             follow_agents: false,
             code_size: crate::theme::tokens::CODE,
+            theme: crate::theme::ThemeChoice::Light,
+            language: crate::i18n::Language::Chinese,
             live_tabs: LIVE_TABS,
             release_after_secs: RELEASE_AFTER.as_secs(),
             recent: Vec::new(),

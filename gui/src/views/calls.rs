@@ -30,7 +30,7 @@ use crate::mcp::calls::CallDirection;
 use crate::mcp::tools::{ReferenceRow, Status};
 use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, cell};
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::calls::{Level, Levels};
 
@@ -776,14 +776,14 @@ impl TreeView<'_> {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(GLYPH_W, tokens::ROW), sense);
                 let glyph = match (expandable, expanded, cycle) {
-                    (_, _, true) => Some((CYCLE_GLYPH, DARK.inferred)),
-                    (true, true, _) => Some(("▼", DARK.text_muted)),
-                    (true, false, _) => Some(("▶", DARK.text_muted)),
+                    (_, _, true) => Some((CYCLE_GLYPH, palette().inferred)),
+                    (true, true, _) => Some(("▼", palette().text_muted)),
+                    (true, false, _) => Some(("▶", palette().text_muted)),
                     _ => None,
                 };
                 if let Some((glyph, color)) = glyph {
                     let color = if response.hovered() && *expandable {
-                        DARK.text_strong
+                        palette().text_strong
                     } else {
                         color
                     };
@@ -806,30 +806,30 @@ impl TreeView<'_> {
                     .is_some_and(|e| e.annotated_name.is_some());
                 let color = if self.address(index).is_some() && !annotated {
                     if row.parent.is_some() && !self.entry(index).is_some_and(|e| e.navigable) {
-                        DARK.observed_bytes
+                        palette().observed_bytes
                     } else {
-                        DARK.code_text
+                        palette().code_text
                     }
                 } else if annotated {
-                    DARK.comment
+                    palette().comment
                 } else {
-                    DARK.code_text
+                    palette().code_text
                 };
                 let code = text::code_font(ui.style());
                 let suffix = kind.as_ref().map(|kind| format!(" · {kind}"));
                 let level = self.level(index);
                 let mark = level.and_then(|level| {
                     if level.error.is_some() {
-                        Some((format!("  {} Failed", text::BAD_GLYPH), DARK.bad))
+                        Some((format!("  {} Failed", text::BAD_GLYPH), palette().bad))
                     } else if level.partial() {
-                        Some((format!("  {} Partial", text::WARN_GLYPH), DARK.warn))
+                        Some((format!("  {} Partial", text::WARN_GLYPH), palette().warn))
                     } else {
                         None
                     }
                 });
                 let mut parts = vec![(name.as_str(), code, color)];
                 if let Some(suffix) = &suffix {
-                    parts.push((suffix.as_str(), fonts::caption(), DARK.text_muted));
+                    parts.push((suffix.as_str(), fonts::caption(), palette().text_muted));
                 }
                 if let Some((mark, color)) = &mark {
                     parts.push((mark.as_str(), fonts::caption(), *color));
@@ -854,7 +854,7 @@ impl TreeView<'_> {
                 if ui.add(widgets::small_action("Retry")).clicked() {
                     pick = Some(CellPick::Meta);
                 }
-                cell(ui, text::caption(name).color(DARK.bad), Some(raw));
+                cell(ui, text::caption(name).color(palette().bad), Some(raw));
             }
             RowKind::More(_) => {
                 ui.add_space(GLYPH_W);
@@ -877,11 +877,11 @@ impl TreeView<'_> {
         let slot = self.entry(index).is_some_and(|entry| !entry.navigable);
         let (color, hover) = if slot {
             (
-                DARK.observed_bytes,
+                palette().observed_bytes,
                 format!("{}: an import slot, not code", text::addr(address)),
             )
         } else {
-            (DARK.observed, text::addr(address))
+            (palette().observed, text::addr(address))
         };
         cell(
             ui,
@@ -932,7 +932,7 @@ impl TreeView<'_> {
             let (_, many) = self.direction.noun();
             tip.push_str(&format!(
                 "\n{} {many}: the engine's index is bounded",
-                text::sentence_case(status.label())
+                crate::i18n::tr(&text::sentence_case(status.label())).to_owned()
             ));
         }
         for warning in &level.warnings {

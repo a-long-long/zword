@@ -25,7 +25,7 @@ use crate::mcp::types::{
     is_identifier, is_inferred_name, rename_field,
 };
 use crate::remote::Remote;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::types::TypeWrite;
 
@@ -427,7 +427,7 @@ impl SetTypeDialog {
                 if widgets::dialog_header(ui, &target.title()) {
                     close = true;
                 }
-                ui.label(text::caption(target.describe()).color(DARK.text_muted));
+                ui.label(text::caption(target.describe()).color(palette().text_muted));
                 if let Some(current) = &self.current {
                     current_line(ui, current, target.takes_prototype());
                 }
@@ -435,7 +435,7 @@ impl SetTypeDialog {
                 let enter = self.fields(ui, &target);
                 if !self.choices.is_empty() && !target.takes_prototype() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(text::caption("Stored:").color(DARK.text_muted));
+                        ui.label(text::caption("Stored:").color(palette().text_muted));
                         for choice in self.choices.iter().take(CHOICES).cloned().collect::<Vec<_>>() {
                             let ty = target.type_for(&choice).unwrap_or(choice);
                             if ui.add(widgets::small_action(&ty)).clicked() {
@@ -447,7 +447,7 @@ impl SetTypeDialog {
                 if let Some(prototype) = target.prototype_for(&self.text) {
                     ui.label(
                         text::caption(format!("Stored as the signature: {prototype}"))
-                            .color(DARK.text_muted),
+                            .color(palette().text_muted),
                     )
                     .on_hover_text(
                         "A declared signature shows the parameter's type at every use and at the callers. If the engine rejects it, the parameter is typed as a variable.",
@@ -515,7 +515,7 @@ impl SetTypeDialog {
             TextEdit::singleline(&mut self.text)
                 .id(id)
                 .font(code.clone())
-                .hint_text(text::code(hint).color(DARK.text_weak))
+                .hint_text(text::code(hint).color(palette().text_weak))
                 .desired_width(f32::INFINITY),
         );
         if field.has_focus() && !self.select_all {
@@ -553,8 +553,8 @@ impl SetTypeDialog {
             return;
         };
         let color = match answer.status {
-            ApplyStatus::Partial | ApplyStatus::Unchanged => DARK.warn,
-            _ => DARK.bad,
+            ApplyStatus::Partial | ApplyStatus::Unchanged => palette().warn,
+            _ => palette().bad,
         };
         let glyph = match answer.status {
             ApplyStatus::Partial => text::WARN_GLYPH,
@@ -575,7 +575,7 @@ impl SetTypeDialog {
                     "The type is stored; Undo ({}) takes it back.",
                     crate::shortcuts::native(crate::shortcuts::UNDO)
                 ))
-                .color(DARK.text_muted),
+                .color(palette().text_muted),
             );
         }
         if let Some(request) = &self.answered
@@ -586,7 +586,7 @@ impl SetTypeDialog {
                 text::caption(format!(
                     "The engine rejected the prototype; {variable} was typed as a variable."
                 ))
-                .color(DARK.text_muted),
+                .color(palette().text_muted),
             );
         }
     }
@@ -612,12 +612,12 @@ fn buttons(
 fn current_line(ui: &mut Ui, current: &str, prototype: bool) {
     ui.horizontal_wrapped(|ui| {
         let lead = if prototype { "Shown as" } else { "Now" };
-        ui.label(text::caption(lead).color(DARK.text_muted));
+        ui.label(text::caption(lead).color(palette().text_muted));
         ui.label(text::code(current));
         if let Some((_, name)) = crate::mcp::types::struct_name(current)
             && is_inferred_name(&name)
         {
-            ui.label(text::caption("Inferred").color(DARK.inferred)).on_hover_text(
+            ui.label(text::caption("Inferred").color(palette().inferred)).on_hover_text(
                 "The decompiler inferred this struct from the accesses in the code; it is not stored.",
             );
         }
@@ -823,20 +823,20 @@ impl FieldRename {
                                 target.kind.label(),
                                 target.name
                             ))
-                            .color(DARK.text_muted),
+                            .color(palette().text_muted),
                         );
                     }
                     Some(inferred) => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(text::code(format!("{} {}", target.kind.label(), target.name)));
-                            ui.label(text::caption("Inferred").color(DARK.inferred));
+                            ui.label(text::caption("Inferred").color(palette().inferred));
                         });
                         ui.label(
                             text::caption(format!(
                                 "The decompiler inferred this struct; it is not stored. Saving stores it under the name below with the field renamed, and sets {} to point to it.",
                                 inferred.shown
                             ))
-                            .color(DARK.text_muted),
+                            .color(palette().text_muted),
                         );
                         ui.add_space(tokens::S2);
                         widgets::subheader(ui, "Struct name");
@@ -875,7 +875,7 @@ impl FieldRename {
                 }
                 let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                 if !self.new_name.trim().is_empty() && !is_identifier(self.new_name.trim()) {
-                    ui.label(text::caption("A field name is a C identifier.").color(DARK.warn));
+                    ui.label(text::caption("A field name is a C identifier.").color(palette().warn));
                 }
                 if let Some(error) = &self.error {
                     crate::overview::error_line(ui, error);

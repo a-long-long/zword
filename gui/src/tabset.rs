@@ -313,7 +313,7 @@ impl TagColor {
     /// The tag's color from the theme: at least 4.5:1 as text on the
     /// panels (see the test).
     pub fn color(self) -> Color32 {
-        crate::theme::DARK.tag(self.palette_tag())
+        crate::theme::palette().tag(self.palette_tag())
     }
 
     fn palette_tag(self) -> Tag {
@@ -492,12 +492,12 @@ mod tests {
 
     #[test]
     fn palette_is_distinct_and_readable() {
-        use crate::theme::{DARK, palette::contrast};
+        use crate::theme::{palette, palette::contrast};
         let mut shapes = Vec::new();
         let mut names = Vec::new();
         for color in TagColor::ALL {
             // Group headers and Files sections draw their names in it.
-            for (surface, bg) in [("panel", DARK.bg_panel), ("code", DARK.bg_code)] {
+            for (surface, bg) in [("panel", palette().bg_panel), ("code", palette().bg_code)] {
                 let ratio = contrast(color.color(), bg);
                 assert!(ratio >= 4.5, "{color:?} on {surface}: {ratio:.2}");
             }
@@ -507,8 +507,8 @@ mod tests {
             names.push(color.name());
         }
         // Red and Purple were below AA before.
-        assert!(contrast(TagColor::Red.color(), DARK.bg_panel) >= 4.5);
-        assert!(contrast(TagColor::Purple.color(), DARK.bg_panel) >= 4.5);
+        assert!(contrast(TagColor::Red.color(), palette().bg_panel) >= 4.5);
+        assert!(contrast(TagColor::Purple.color(), palette().bg_panel) >= 4.5);
     }
 
     #[test]

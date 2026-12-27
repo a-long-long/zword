@@ -22,7 +22,7 @@ use egui::{
 };
 
 use crate::model::{Activity, AppState, BinaryState, ServerState};
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 
 /// What the window adds to a tab's own state.
 #[derive(Clone, Debug, Default)]
@@ -77,7 +77,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, show_log: &mut bool, extra: &Extr
                 let analysis = analysis_words(analysis);
                 if *attention {
                     ui.label(
-                        text::caption(format!("{} {analysis}", text::WARN_GLYPH)).color(DARK.warn),
+                        text::caption(format!("{} {analysis}", text::WARN_GLYPH)).color(palette().warn),
                     );
                 } else {
                     ui.label(text::caption(analysis));
@@ -87,7 +87,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, show_log: &mut bool, extra: &Extr
                 widgets::vrule(ui);
                 ui.label(
                     text::caption(text::counted(extra.agents, "agent", "agents"))
-                        .color(DARK.observed),
+                        .color(palette().observed),
                 )
                 .on_hover_text("Agent sessions with this file open (Window > Agents)");
             }
@@ -111,16 +111,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState, show_log: &mut bool, extra: &Extr
                         || (state.activity.last_error.is_none() && notice.is_none()))
                 {
                     widgets::vrule(ui);
-                    ui.label(text::caption("Inferred").color(DARK.inferred))
+                    ui.label(text::caption("Inferred").color(palette().inferred))
                         .on_hover_text(
                             "Analysis results such as function boundaries, types and pseudocode.",
                         );
-                    ui.label(text::caption("Observed").color(DARK.observed))
+                    ui.label(text::caption("Observed").color(palette().observed))
                         .on_hover_text("Bytes and metadata read from the file.");
                 }
                 if let Some(notice) = notice {
                     widgets::vrule(ui);
-                    let response = ui.label(text::caption(&notice).color(DARK.text_strong));
+                    let response = ui.label(text::caption(&notice).color(palette().text_strong));
                     response.widget_info(|| WidgetInfo::labeled(Role::Status, true, &notice));
                 }
                 // A file that failed to list already reads "Failed: file"
@@ -151,12 +151,12 @@ fn server(ui: &mut Ui, server: &ServerState, health: &EngineHealth) {
         let (message, color, tip) = match health.stopped.as_deref() {
             Some(stopped) => (
                 stopped,
-                DARK.bad,
+                palette().bad,
                 "The engine for this tab ended. Its last output is in the Log.",
             ),
             None => (
                 "Engine delayed",
-                DARK.warn,
+                palette().warn,
                 "An engine operation is taking longer than expected or timed out. You can wait or restart the engine.",
             ),
         };
@@ -173,7 +173,7 @@ fn server(ui: &mut Ui, server: &ServerState, health: &EngineHealth) {
     }
     match server {
         ServerState::Stopped => {
-            mark(ui, DARK.text_weak);
+            mark(ui, palette().text_weak);
             ui.label(text::caption("Server stopped"));
         }
         ServerState::Starting(exe) => {
@@ -205,23 +205,23 @@ fn server(ui: &mut Ui, server: &ServerState, health: &EngineHealth) {
                     no_session_title(),
                     missing.reason
                 );
-                mark(ui, DARK.warn);
+                mark(ui, palette().warn);
             } else {
-                mark(ui, DARK.ok);
+                mark(ui, palette().ok);
             }
             let version = info.version.split_whitespace().next().unwrap_or_default();
-            ui.label(text::caption(format!("{} {version}", info.name)).color(DARK.text))
+            ui.label(text::caption(format!("{} {version}", info.name)).color(palette().text))
                 .on_hover_text(tip);
         }
         ServerState::Failed { message } => {
-            mark(ui, DARK.bad);
+            mark(ui, palette().bad);
             let shown = text::error_text(message);
-            ui.label(text::caption("Server failed").color(DARK.bad))
+            ui.label(text::caption("Server failed").color(palette().bad))
                 .on_hover_text(shown.detail.unwrap_or(shown.message));
         }
         ServerState::Attached { info, session_id } => {
-            mark(ui, DARK.ok);
-            ui.label(text::caption("Local session").color(DARK.text))
+            mark(ui, palette().ok);
+            ui.label(text::caption("Local session").color(palette().text))
                 .on_hover_text(format!(
                     "Session {session_id}\n{} {}",
                     info.name, info.version
@@ -305,6 +305,7 @@ pub fn take_request(ctx: &Context, action: HealthAction) -> bool {
 /// frame or fill in any state. Hover and keyboard focus brighten it and
 /// underline it; focus also draws the focus ring.
 fn text_action(ui: &mut Ui, label: &str) -> Response {
+    let label = crate::i18n::tr(label);
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), fonts::caption(), Color32::PLACEHOLDER);
@@ -314,11 +315,11 @@ fn text_action(ui: &mut Ui, label: &str) -> Response {
     if ui.is_rect_visible(rect) {
         let lit = response.hovered() || response.has_focus();
         let color = if !enabled {
-            DARK.text_disabled
+            palette().text_disabled
         } else if lit {
-            DARK.text_strong
+            palette().text_strong
         } else {
-            DARK.text
+            palette().text
         };
         let painter = ui.painter();
         painter.galley(rect.min, galley, color);
@@ -376,12 +377,12 @@ fn file(ui: &mut Ui, binary: &BinaryState) -> bool {
         let reason = super::file_summary::failure_reason(error);
         let label = failed_label(&name);
         let response = ui
-            .add(egui::Label::new(text::caption(&label).color(DARK.bad)).sense(Sense::click()))
+            .add(egui::Label::new(text::caption(&label).color(palette().bad)).sense(Sense::click()))
             .on_hover_text(format!("{reason}\n{tip}\nClick to open the log"));
         response.widget_info(|| WidgetInfo::labeled(Role::Status, true, &label));
         return response.clicked();
     }
-    ui.label(text::caption(name).color(DARK.text))
+    ui.label(text::caption(name).color(palette().text))
         .on_hover_text(tip);
     false
 }
@@ -396,6 +397,36 @@ fn failed_label(name: &str) -> String {
 /// (that is in the toolbar's tooltip and the Log).
 fn analysis_words(raw: &str) -> String {
     let raw = raw.trim();
+    if crate::i18n::is_chinese() {
+        if let Some(rest) = raw.strip_prefix("analyzing ")
+            && let Some((counts, _unit)) = rest.split_once(' ')
+            && let Some((done, total)) = counts.split_once('/')
+            && let (Ok(done), Ok(total)) = (done.parse::<usize>(), total.parse::<usize>())
+        {
+            return format!("分析中 {}", text::progress(done, Some(total)));
+        }
+        if raw.starts_with("failed: ") || raw == "failed" {
+            return "分析失败".to_owned();
+        }
+        if raw == "preparing analysis" {
+            return format!("准备分析{}", text::ELLIPSIS);
+        }
+        if let Some(rest) = raw.strip_prefix("paused (")
+            && let Some((reason, totals)) = rest.split_once(')')
+        {
+            let totals = totals.trim_start_matches(':').trim();
+            let mut words = format!("分析已暂停 · {reason}");
+            if !totals.is_empty() {
+                words.push_str(" · ");
+                words.push_str(totals);
+            }
+            return words;
+        }
+        if let Some(totals) = raw.strip_prefix("analyzed: ") {
+            return format!("已分析 · {totals}");
+        }
+        return crate::i18n::tr(&text::sentence_case(raw)).to_owned();
+    }
     if let Some(rest) = raw.strip_prefix("analyzing ")
         && let Some((counts, unit)) = rest.split_once(' ')
         && let Some((done, total)) = counts.split_once('/')
@@ -436,7 +467,7 @@ fn progress(ui: &mut Ui, task: &str, fraction: Option<f32>) {
                     .desired_width(PROGRESS_W)
                     .desired_height(tokens::S2)
                     .corner_radius(tokens::RADIUS)
-                    .fill(DARK.observed),
+                    .fill(palette().observed),
             );
             ui.label(text::caption(text::percent(fraction)));
         }
@@ -468,7 +499,7 @@ fn error_label(ui: &mut Ui, raw: &str) -> Option<ErrorClick> {
     let line = one_line(&shown.message);
     let response = ui
         .add(
-            egui::Label::new(text::caption(format!("{} {line}", text::BAD_GLYPH)).color(DARK.bad))
+            egui::Label::new(text::caption(format!("{} {line}", text::BAD_GLYPH)).color(palette().bad))
                 .truncate()
                 .show_tooltip_when_elided(false)
                 .sense(Sense::click()),
@@ -536,9 +567,9 @@ impl Level {
 
     fn color(self) -> Color32 {
         match self {
-            Level::Info => DARK.text_muted,
-            Level::Warn => DARK.warn,
-            Level::Error => DARK.bad,
+            Level::Info => palette().text_muted,
+            Level::Warn => palette().warn,
+            Level::Error => palette().bad,
         }
     }
 }
@@ -866,7 +897,7 @@ fn table(ui: &mut Ui, activity: &Activity, lines: &[LogLine<'_>]) {
     let pad = tokens::CELL_PAD_X;
     let measure = |ui: &Ui, s: &str| {
         ui.painter()
-            .layout_no_wrap(s.to_owned(), font.clone(), DARK.text)
+            .layout_no_wrap(s.to_owned(), font.clone(), palette().text)
             .size()
             .x
     };
@@ -944,7 +975,7 @@ fn table(ui: &mut Ui, activity: &Activity, lines: &[LogLine<'_>]) {
                         Align2::LEFT_CENTER,
                         time,
                         font.clone(),
-                        DARK.text_weak,
+                        palette().text_weak,
                     );
                     x += columns.time;
                     painter.text(
@@ -956,9 +987,9 @@ fn table(ui: &mut Ui, activity: &Activity, lines: &[LogLine<'_>]) {
                     );
                     x += columns.level;
                     let color = if line.level == Level::Error {
-                        DARK.bad
+                        palette().bad
                     } else {
-                        DARK.code_text
+                        palette().code_text
                     };
                     painter.text(
                         pos2(x, y),
@@ -973,11 +1004,11 @@ fn table(ui: &mut Ui, activity: &Activity, lines: &[LogLine<'_>]) {
                     pos2(rect.left(), rect.top() + viewport.min.y),
                     vec2(width, header_h),
                 );
-                painter.rect_filled(head, 0.0, DARK.bg_faint);
+                painter.rect_filled(head, 0.0, palette().bg_faint);
                 painter.hline(
                     head.x_range(),
                     head.bottom() - tokens::HAIRLINE / 2.0,
-                    Stroke::new(tokens::HAIRLINE, DARK.line),
+                    Stroke::new(tokens::HAIRLINE, palette().line),
                 );
                 let mut x = head.left() + pad;
                 for (title, w) in [
@@ -990,7 +1021,7 @@ fn table(ui: &mut Ui, activity: &Activity, lines: &[LogLine<'_>]) {
                         Align2::LEFT_CENTER,
                         title,
                         crate::theme::fonts::caption(),
-                        DARK.text_muted,
+                        palette().text_muted,
                     );
                     x += w;
                 }
@@ -1325,7 +1356,7 @@ mod tests {
         );
         assert!(texts.iter().any(|label| label == "Engine delayed"));
         assert!(texts.iter().any(|label| label == "Restart"));
-        assert!(fills.contains(&DARK.warn));
+        assert!(fills.contains(&palette().warn));
     }
 
     #[test]
@@ -1355,7 +1386,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(fills.contains(&DARK.bad));
+        assert!(fills.contains(&palette().bad));
         // Without a published health (no tab), a failed server reads as before.
         let (texts, _) = bar(&ctx, &mut state, EngineHealth::default());
         assert!(
@@ -1445,7 +1476,7 @@ mod tests {
         let mut state = AppState::default();
         state.server = ready();
         let (_, fills) = bar(&ctx, &mut state, EngineHealth::default());
-        assert!(fills.contains(&DARK.ok) && !fills.contains(&DARK.warn));
+        assert!(fills.contains(&palette().ok) && !fills.contains(&palette().warn));
         let health = EngineHealth {
             stopped: None,
             overdue: false,
@@ -1455,7 +1486,7 @@ mod tests {
             }),
         };
         let (texts, fills) = bar(&ctx, &mut state, health);
-        assert!(fills.contains(&DARK.warn) && !fills.contains(&DARK.ok));
+        assert!(fills.contains(&palette().warn) && !fills.contains(&palette().ok));
         assert!(
             texts.iter().any(|text| text == "zword-mcp 0.2.2"),
             "{texts:?}"

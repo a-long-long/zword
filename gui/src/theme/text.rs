@@ -7,7 +7,7 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Key, KeyboardShortcut, RichText, TextStyle};
 
-use super::{fonts, palette::DARK};
+use super::{fonts, palette};
 
 /// The warning glyph, always shown with `warn` coloured text.
 pub const WARN_GLYPH: &str = "▲";
@@ -88,30 +88,34 @@ fn labels_escape_invisible_text_tags_and_icon_glyphs_within_the_budget() {
 
 /// CAPTION: 11 sans, text_muted (meta, counts, hints, column headers).
 pub fn caption(text: impl Into<String>) -> RichText {
-    RichText::new(text)
+    let text = text.into();
+    RichText::new(crate::i18n::tr(&text))
         .text_style(TextStyle::Small)
-        .color(DARK.text_muted)
+        .color(palette().text_muted)
 }
 
 /// SUBHEADER: 11 sans semibold, text_muted (groups inside a pane).
 pub fn subheader(text: impl Into<String>) -> RichText {
-    RichText::new(text)
+    let text = text.into();
+    RichText::new(crate::i18n::tr(&text))
         .text_style(TextStyle::Small)
         .family(fonts::sans_semibold_family())
-        .color(DARK.text_muted)
+        .color(palette().text_muted)
 }
 
 /// UI: 12 sans, body text colour (tabs, buttons, rows, prose).
 pub fn ui(text: impl Into<String>) -> RichText {
-    RichText::new(text).text_style(TextStyle::Body)
+    let text = text.into();
+    RichText::new(crate::i18n::tr(&text)).text_style(TextStyle::Body)
 }
 
 /// HEADER: 12 sans semibold, text_strong (pane, section, dialog headers).
 pub fn header(text: impl Into<String>) -> RichText {
-    RichText::new(text)
+    let text = text.into();
+    RichText::new(crate::i18n::tr(&text))
         .text_style(TextStyle::Body)
         .family(fonts::sans_semibold_family())
-        .color(DARK.text_strong)
+        .color(palette().text_strong)
 }
 
 /// CODE: the code size (13 by default), mono.
@@ -130,14 +134,14 @@ pub fn code_bold(text: impl Into<String>) -> RichText {
 pub fn code_meta(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .font(fonts::code_meta())
-        .color(DARK.text_muted)
+        .color(palette().text_muted)
 }
 
 /// TITLE: 15 mono, heaviest weight (the pane's subject).
 pub fn title(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .font(fonts::title())
-        .color(DARK.text_strong)
+        .color(palette().text_strong)
 }
 
 /// The code font at the current code size setting.
@@ -200,8 +204,11 @@ pub fn offset(offset: u64) -> String {
 
 // ---- Counts and progress ---------------------------------------------------
 
-/// "1 tab", "2 tabs", "0 tabs".
+/// "1 tab", "2 tabs", "0 tabs" ("2 个标签页" in Chinese).
 pub fn counted(n: usize, one: &str, many: &str) -> String {
+    if let Some(translated) = crate::i18n::counted(n, one, many) {
+        return translated;
+    }
     format!("{} {}", grouped(n as u64), if n == 1 { one } else { many })
 }
 
@@ -221,6 +228,9 @@ pub fn grouped(n: u64) -> String {
 /// Progress through a known or unknown total: "64 of 223", "64".
 pub fn progress(done: usize, total: Option<usize>) -> String {
     match total {
+        Some(total) if crate::i18n::is_chinese() => {
+            format!("{} / {}", grouped(done as u64), grouped(total as u64))
+        }
         Some(total) => format!("{} of {}", grouped(done as u64), grouped(total as u64)),
         None => grouped(done as u64),
     }

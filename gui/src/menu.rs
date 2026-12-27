@@ -14,6 +14,7 @@
 
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 
+use crate::i18n;
 use crate::mcp::interop::Export;
 use crate::shortcuts;
 use crate::tabset::TagColor;
@@ -683,7 +684,7 @@ impl Builder {
         let shortcut = self.key(command);
         self.entries.push(Entry::Item(Item {
             command,
-            label,
+            label: i18n::tr(&label).to_owned(),
             shortcut,
             alternate: command.alternate(),
             enabled,
@@ -731,7 +732,8 @@ impl Builder {
     }
 
     fn submenu(&mut self, title: impl Into<String>, entries: Vec<Entry>) -> &mut Self {
-        self.entries.push(Entry::Submenu(title.into(), entries));
+        let title = title.into();
+        self.entries.push(Entry::Submenu(i18n::tr(&title).to_owned(), entries));
         self
     }
 
@@ -795,7 +797,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         recent.named(Command::OpenRecent(index), recent_label(path), !modal, None);
     }
     if state.recent.is_empty() {
-        recent.named(Command::OpenRecent(0), "No recent files", false, None);
+        recent.named(Command::OpenRecent(0), i18n::tr("No recent files").to_owned(), false, None);
     }
     file.submenu(Command::OpenRecent(0).label(), recent.done());
     file.separator()
@@ -815,7 +817,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         );
     }
     if state.sessions.is_empty() {
-        sessions.named(Command::AttachSession(0), "No active sessions", false, None);
+        sessions.named(Command::AttachSession(0), i18n::tr("No active sessions").to_owned(), false, None);
     }
     let interop = doc && !state.interop_busy;
     file.item(Command::ImportInterop, interop)
@@ -846,7 +848,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
             .item(Command::Quit, true);
     }
     menus.push(Menu {
-        title: "File".into(),
+        title: i18n::tr("File").to_owned(),
         entries: file.done(),
     });
 
@@ -856,7 +858,10 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     for (command, next) in [(Command::Undo, &state.undo), (Command::Redo, &state.redo)] {
         let (label, enabled) = match next {
             _ if state.typing => (command.label().to_owned(), true),
-            Some(next) => (format!("{} {next}", command.label()), !modal),
+            Some(next) => (
+                format!("{} {}", i18n::tr(command.label()), i18n::tr(next)),
+                !modal,
+            ),
             None => (command.label().to_owned(), false),
         };
         edit.push(command, label, enabled, None);
@@ -882,7 +887,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         .item(Command::FindInView, function)
         .item(Command::Search, doc);
     menus.push(Menu {
-        title: "Edit".into(),
+        title: i18n::tr("Edit").to_owned(),
         entries: edit.done(),
     });
 
@@ -914,7 +919,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         .item(Command::ZoomOut, can_zoom(zoom, false))
         .item(Command::ZoomReset, (zoom - 1.0).abs() > ZOOM_NEAR);
     menus.push(Menu {
-        title: "View".into(),
+        title: i18n::tr("View").to_owned(),
         entries: view.done(),
     });
 
@@ -936,7 +941,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         .item(Command::NextTab, state.tabs.len() > 1 && !modal)
         .item(Command::PreviousTab, state.tabs.len() > 1 && !modal);
     menus.push(Menu {
-        title: "Go".into(),
+        title: i18n::tr("Go").to_owned(),
         entries: go.done(),
     });
 
@@ -950,7 +955,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         .separator()
         .item(Command::ApplySignatures, interop);
     menus.push(Menu {
-        title: "Analysis".into(),
+        title: i18n::tr("Analysis").to_owned(),
         entries: analysis.done(),
     });
 
@@ -971,7 +976,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     let mut colors = Builder::new(state);
     colors.named(
         Command::TagColor(None),
-        "None",
+        i18n::tr("None").to_owned(),
         has_tab,
         Some(state.active_color.is_none()),
     );
@@ -989,7 +994,11 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     for (id, name) in &state.groups {
         group.named(
             Command::AddToGroup(*id),
-            format!("Add to “{name}”"),
+            if i18n::is_chinese() {
+                format!("添加到“{name}”")
+            } else {
+                format!("Add to “{name}”")
+            },
             tab,
             None,
         );
@@ -1008,7 +1017,9 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     window.separator();
     for n in 1..=9 {
         let label = if n == 9 {
-            "Last Tab".to_owned()
+            i18n::tr("Last Tab").to_owned()
+        } else if i18n::is_chinese() {
+            format!("标签页 {n}")
         } else {
             format!("Tab {n}")
         };
@@ -1034,10 +1045,17 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     if state.tabs.len() > WINDOW_MENU_TABS {
         window.named(
             Command::ToggleFiles,
-            format!(
-                "{} more in the Files sidebar…",
-                state.tabs.len() - WINDOW_MENU_TABS
-            ),
+            if i18n::is_chinese() {
+                format!(
+                    "文件侧栏中还有 {} 个标签页…",
+                    state.tabs.len() - WINDOW_MENU_TABS
+                )
+            } else {
+                format!(
+                    "{} more in the Files sidebar…",
+                    state.tabs.len() - WINDOW_MENU_TABS
+                )
+            },
             true,
             None,
         );
@@ -1046,7 +1064,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         window.separator().system(SystemItem::BringAllToFront);
     }
     menus.push(Menu {
-        title: "Window".into(),
+        title: i18n::tr("Window").to_owned(),
         entries: window.done(),
     });
 
@@ -1057,7 +1075,7 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         help.separator().item(Command::About, true);
     }
     menus.push(Menu {
-        title: "Help".into(),
+        title: i18n::tr("Help").to_owned(),
         entries: help.done(),
     });
     menus
@@ -1231,8 +1249,21 @@ pub fn keys_label(item: &Item, mac: bool) -> Option<String> {
     })?;
     let primary = shortcuts::label(shortcut, mac);
     Some(match (item.command, item.alternate) {
-        (Command::FindInView, _) => format!("{primary} in a code pane"),
-        (_, Some(alternate)) => format!("{primary} or {}", shortcuts::label(alternate, mac)),
+        (Command::FindInView, _) => {
+            if i18n::is_chinese() {
+                format!("{primary}（代码窗格中）")
+            } else {
+                format!("{primary} in a code pane")
+            }
+        }
+        (_, Some(alternate)) => {
+            let alternate = shortcuts::label(alternate, mac);
+            if i18n::is_chinese() {
+                format!("{primary} 或 {alternate}")
+            } else {
+                format!("{primary} or {alternate}")
+            }
+        }
         (_, None) => primary,
     })
 }

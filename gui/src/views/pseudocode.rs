@@ -24,7 +24,7 @@ use crate::item_menu::{self, ItemAction, ItemTarget};
 use crate::mcp::states::Unknowns;
 use crate::mcp::tools::{Decompilation, PseudoLine, Status};
 use crate::model::FunctionView;
-use crate::theme::{self, DARK, text, tokens, widgets};
+use crate::theme::{self, palette, text, tokens, widgets};
 
 /// What the pseudocode pane asks its owner to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +114,31 @@ pub fn status_row(d: &Decompilation, page_error: Option<&str>) -> Option<StatusR
     let worst = layers.iter().map(|(_, s)| *s).max_by_key(|s| severity(s))?;
     let body = layers
         .iter()
-        .map(|(name, status)| format!("{name} {}", status.label()))
+        .map(|(name, status)| {
+            if crate::i18n::is_chinese() {
+                let layer: &str = match *name {
+                    "Pseudocode" => "伪代码",
+                    "graph" => "控制流图",
+                    "analysis" => "分析",
+                    "IR" | "SSA" | "HIR" => name,
+                    other => other,
+                };
+                let word = match status.label().to_ascii_lowercase().as_str() {
+                    "partial" => "部分",
+                    "complete" => "完整",
+                    "failed" => "失败",
+                    "unsupported" => "不支持",
+                    "missing" => "缺失",
+                    "not_found" | "notfound" => "未找到",
+                    "preparing" => "准备中",
+                    "busy" => "忙碌",
+                    _ => return format!("{layer} {}", status.label()),
+                };
+                format!("{layer} {word}")
+            } else {
+                format!("{name} {}", status.label())
+            }
+        })
         .collect::<Vec<_>>()
         .join(" · ");
     let body = text::sentence_case(&body);
@@ -192,27 +216,27 @@ fn unknown_details(ui: &mut Ui, unknowns: &Unknowns) {
             text::WARN_GLYPH,
             text::counted(unknowns.total, "effect", "effects")
         ))
-        .color(DARK.warn),
+        .color(palette().warn),
     );
     // One row each: the address, then the reason wrapped in what is left
     // of the window's width.
     for row in &unknowns.rows {
         ui.horizontal(|ui| {
             match row.address {
-                Some(address) => ui.label(text::code(text::addr(address)).color(DARK.observed)),
-                None => ui.label(text::caption("no address").color(DARK.text_muted)),
+                Some(address) => ui.label(text::code(text::addr(address)).color(palette().observed)),
+                None => ui.label(text::caption("no address").color(palette().text_muted)),
             };
-            ui.add(egui::Label::new(text::caption(&row.reason).color(DARK.text)).wrap());
+            ui.add(egui::Label::new(text::caption(&row.reason).color(palette().text)).wrap());
         });
     }
     let more = unknowns.more(unknowns.rows.len());
     if more > 0 && !unknowns.rows.is_empty() {
-        ui.label(text::caption(format!("and {more} more")).color(DARK.text_muted));
+        ui.label(text::caption(format!("and {more} more")).color(palette().text_muted));
     }
     if let Some(error) = &unknowns.error {
         ui.add(
             egui::Label::new(
-                text::caption(format!("The reasons were not read ({error})")).color(DARK.warn),
+                text::caption(format!("The reasons were not read ({error})")).color(palette().warn),
             )
             .wrap(),
         );
@@ -279,13 +303,13 @@ pub fn refine_notice(view: &FunctionView) -> Option<RefineNotice> {
     }
     let (text, color, refining) = match &view.refine {
         RefineState::Final | RefineState::Refined { .. } => return None,
-        RefineState::FirstPass => ("First-pass answer".to_owned(), DARK.inferred, false),
+        RefineState::FirstPass => ("First-pass answer".to_owned(), palette().inferred, false),
         RefineState::Retrying { attempt, of } => (
             format!(
                 "First-pass answer, refining{} (repeat {attempt} of {of})",
                 text::ELLIPSIS
             ),
-            DARK.inferred,
+            palette().inferred,
             true,
         ),
         RefineState::Ended { attempts, reason } => {
@@ -297,7 +321,7 @@ pub fn refine_notice(view: &FunctionView) -> Option<RefineNotice> {
                     text::WARN_GLYPH,
                     text::counted(*attempts as usize, "repeat", "repeats")
                 ),
-                DARK.warn,
+                palette().warn,
                 false,
             )
         }
@@ -323,7 +347,7 @@ fn refinement_details(ui: &mut Ui, view: &FunctionView, d: &Decompilation) {
                     "Refined answer: replaced the first pass after {}.",
                     text::counted(*attempts as usize, "repeat", "repeats")
                 ))
-                .color(DARK.text_muted),
+                .color(palette().text_muted),
             );
         }
         return;
@@ -348,10 +372,10 @@ fn refinement_details(ui: &mut Ui, view: &FunctionView, d: &Decompilation) {
         if let (Some(budget), Some(elapsed)) = (r.budget_ms, r.elapsed_ms) {
             facts.push(format!("{elapsed} ms of a {budget} ms budget"));
         }
-        ui.add(egui::Label::new(text::caption(facts.join(" · ")).color(DARK.text_muted)).wrap());
+        ui.add(egui::Label::new(text::caption(facts.join(" · ")).color(palette().text_muted)).wrap());
     }
     for reason in &notice.reasons {
-        ui.add(egui::Label::new(text::caption(reason).color(DARK.text_muted)).wrap());
+        ui.add(egui::Label::new(text::caption(reason).color(palette().text_muted)).wrap());
     }
     widgets::rule(ui);
 }
@@ -373,16 +397,16 @@ fn relocation_details(ui: &mut Ui, d: &Decompilation) {
     } else {
         format!("{} Unapplied relocations", text::WARN_GLYPH)
     };
-    ui.label(text::caption(title).color(DARK.warn));
+    ui.label(text::caption(title).color(palette().warn));
     if !relocations.sites.is_empty() {
         egui::Grid::new("unapplied_relocations")
             .spacing([tokens::S6, tokens::S1])
             .show(ui, |ui| {
                 for site in &relocations.sites {
-                    ui.label(text::code(&site.kind).color(DARK.text));
+                    ui.label(text::code(&site.kind).color(palette().text));
                     match site.address {
                         Some(address) => {
-                            ui.label(text::code(text::addr(address)).color(DARK.observed))
+                            ui.label(text::code(text::addr(address)).color(palette().observed))
                         }
                         None => ui.label(text::caption("address not given")),
                     };
@@ -402,7 +426,7 @@ fn relocation_details(ui: &mut Ui, d: &Decompilation) {
                     "What is read at these sites is the object's stored bytes or the \
                      layout's marker, not a linked target or address.",
                 )
-                .color(DARK.text_muted),
+                .color(palette().text_muted),
             )
             .wrap(),
         );
@@ -420,7 +444,7 @@ fn relocation_details(ui: &mut Ui, d: &Decompilation) {
         None => {}
     }
     if relocations.sites.is_empty() && !relocations.text.is_empty() {
-        ui.add(egui::Label::new(text::caption(&relocations.text).color(DARK.warn)).wrap());
+        ui.add(egui::Label::new(text::caption(&relocations.text).color(palette().warn)).wrap());
     }
 }
 
@@ -443,22 +467,22 @@ pub fn errors(ui: &mut Ui, view: &FunctionView) {
         }
     };
     if let Some(error) = &view.decompile_error {
-        plain(ui, error, DARK.bad, "");
+        plain(ui, error, palette().bad, "");
     }
     if let Some(error) = &view.pseudocode_page_error {
         let prefix = format!("{} Pseudocode paging stopped. ", text::WARN_GLYPH);
-        plain(ui, error, DARK.warn, &prefix);
+        plain(ui, error, palette().warn, &prefix);
     }
     if let Some(d) = &view.decompilation
         && !d.status.has_answer()
         && let Some(message) = &d.message
     {
-        plain(ui, message, DARK.bad, "");
+        plain(ui, message, palette().bad, "");
     }
 }
 
 fn status_label(ui: &mut Ui, status: &Status) {
-    let label = text::sentence_case(status.label());
+    let label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     let label = if theme::status_warns(status) {
         format!("{} {label}", text::WARN_GLYPH)
     } else {
@@ -509,10 +533,10 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
         ui.label(text::caption(body).color(color));
     };
     if let Some(note) = &d.note {
-        line(ui, note.clone(), DARK.text_muted);
+        line(ui, note.clone(), palette().text_muted);
     }
     for reason in &d.partial_reasons {
-        line(ui, format!("{} {reason}", text::WARN_GLYPH), DARK.warn);
+        line(ui, format!("{} {reason}", text::WARN_GLYPH), palette().warn);
     }
     if !d.index.warnings.is_empty() {
         line(
@@ -526,7 +550,7 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
                 },
                 text::counted(d.index.warnings.len(), "warning", "warnings"),
             ),
-            DARK.warn,
+            palette().warn,
         );
     }
     if let Some(unknowns) = &d.unknowns {
@@ -545,7 +569,7 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
                     .map(|note| format!(" · {note}"))
                     .unwrap_or_default()
             ),
-            DARK.warn,
+            palette().warn,
         );
     }
     if d.abi_assumed_calls > 0 || d.heuristic_arity_calls > 0 {
@@ -556,33 +580,33 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
                 text::counted(d.abi_assumed_calls, "call", "calls"),
                 text::grouped(d.heuristic_arity_calls as u64),
             ),
-            DARK.inferred,
+            palette().inferred,
         );
     }
     if d.declared_elf_start {
-        line(ui, "Declared ELF function start".into(), DARK.observed);
+        line(ui, "Declared ELF function start".into(), palette().observed);
     }
     if let Some(source) = &d.name_inferred_from {
-        line(ui, format!("Name inferred from {source}"), DARK.inferred);
+        line(ui, format!("Name inferred from {source}"), palette().inferred);
     } else if !d.named_by.is_empty() {
         line(
             ui,
             format!("Name from {}", d.named_by.join(", ")),
-            DARK.text_muted,
+            palette().text_muted,
         );
     }
     for u in &d.unmodeled {
         line(
             ui,
             format!("{} Unmodeled instruction {u}", text::WARN_GLYPH),
-            DARK.warn,
+            palette().warn,
         );
     }
     if let Some(store) = &d.store_note {
-        line(ui, format!("Saved records · {store}"), DARK.text_muted);
+        line(ui, format!("Saved records · {store}"), palette().text_muted);
     }
     for warning in &d.warnings {
-        line(ui, warning.clone(), DARK.text_muted);
+        line(ui, warning.clone(), palette().text_muted);
     }
 }
 
@@ -1073,14 +1097,14 @@ pub fn lines_with(
             let spans = if line.is_some() {
                 highlight(&mut job, shown, &font, &bold, &layout.identified)
             } else {
-                job.append(shown, 0.0, TextFormat::simple(font.clone(), DARK.comment));
+                job.append(shown, 0.0, TextFormat::simple(font.clone(), palette().comment));
                 Vec::new()
             };
             if let Some(comment) = line_index.and_then(|i| layout.comment(i, dec, ctx)) {
                 job.append(
                     &comment_suffix(&comment),
                     0.0,
-                    TextFormat::simple(font.clone(), DARK.comment),
+                    TextFormat::simple(font.clone(), palette().comment),
                 );
             }
             let galley = ui.painter().layout_job(job);
@@ -1121,13 +1145,13 @@ pub fn lines_with(
                         pos2(text_pos.x + start.min.x, rect.top()),
                         pos2(text_pos.x + end.min.x, rect.bottom()),
                     );
-                    ui.painter().rect_filled(mark, 0.0, DARK.highlight);
+                    ui.painter().rect_filled(mark, 0.0, palette().highlight);
                     // On the selected row the fill is darker than the
                     // row's own: the edge carries the mark there.
                     let edge = if is_selected {
-                        DARK.focus
+                        palette().focus
                     } else {
-                        DARK.line_strong
+                        palette().line_strong
                     };
                     ui.painter().rect_stroke(
                         mark,
@@ -1149,7 +1173,7 @@ pub fn lines_with(
                 );
             }
             ui.painter()
-                .galley(text_pos, galley.clone(), DARK.code_text);
+                .galley(text_pos, galley.clone(), palette().code_text);
 
             // The word under the pointer (never under the gutter).
             let hovered_span = pointer
@@ -1174,7 +1198,7 @@ pub fn lines_with(
                             return;
                         }
                         ui.label(text::code(name));
-                        ui.label(text::code_meta(text::addr(address)).color(DARK.observed));
+                        ui.label(text::code_meta(text::addr(address)).color(palette().observed));
                     })
                 }
                 None => response,
@@ -1237,15 +1261,15 @@ pub fn lines_with(
         // The gutter: a fixed column over whatever scrolled under it.
         let painter = ui.painter();
         let gutter = Rect::from_min_max(clip.left_top(), pos2(gutter_right, clip.bottom()));
-        painter.rect_filled(gutter, 0.0, DARK.bg_faint);
+        painter.rect_filled(gutter, 0.0, palette().bg_faint);
         for (rect, row_state, label) in gutter_rows {
             let cell = Rect::from_x_y_ranges(gutter.x_range(), rect.y_range());
             widgets::code_row(painter, cell, row_state);
             if let Some((label, repeated)) = label {
                 let color = if repeated {
-                    DARK.text_weak
+                    palette().text_weak
                 } else {
-                    DARK.observed
+                    palette().observed
                 };
                 let galley = painter.layout_no_wrap(label, font.clone(), color);
                 let at = Pos2::new(
@@ -1258,7 +1282,7 @@ pub fn lines_with(
         painter.vline(
             gutter_right - tokens::HAIRLINE / 2.0,
             gutter.y_range(),
-            Stroke::new(tokens::HAIRLINE, DARK.line),
+            Stroke::new(tokens::HAIRLINE, palette().line),
         );
         if let Some(rect) = cursor_row {
             let rect = Rect::from_min_max(pos2(clip.left(), rect.top()), rect.max);
@@ -1429,10 +1453,10 @@ impl Token {
     /// The colour and weight of a word of this kind.
     fn format(self, font: &FontId, bold: &FontId) -> TextFormat {
         match self {
-            Token::Keyword => TextFormat::simple(bold.clone(), DARK.keyword),
-            Token::Type => TextFormat::simple(font.clone(), DARK.inferred_type),
-            Token::InferredName => TextFormat::simple(font.clone(), DARK.inferred),
-            Token::Plain => TextFormat::simple(font.clone(), DARK.code_text),
+            Token::Keyword => TextFormat::simple(bold.clone(), palette().keyword),
+            Token::Type => TextFormat::simple(font.clone(), palette().inferred_type),
+            Token::InferredName => TextFormat::simple(font.clone(), palette().inferred),
+            Token::Plain => TextFormat::simple(font.clone(), palette().code_text),
         }
     }
 }
@@ -1454,9 +1478,9 @@ fn highlight(
             text,
             0.0,
             fmt(if assumption {
-                DARK.assumption
+                palette().assumption
             } else {
-                DARK.comment
+                palette().comment
             }),
         );
         return spans;
@@ -1467,14 +1491,14 @@ fn highlight(
         let (start, c) = chars[i];
         let end_of = |j: usize| chars.get(j).map_or(text.len(), |(p, _)| *p);
         if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
-            job.append(&text[start..], 0.0, fmt(DARK.comment));
+            job.append(&text[start..], 0.0, fmt(palette().comment));
             return spans;
         }
         if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
             let close = text[start + 2..]
                 .find("*/")
                 .map_or(text.len(), |p| start + 2 + p + 2);
-            job.append(&text[start..close], 0.0, fmt(DARK.comment));
+            job.append(&text[start..close], 0.0, fmt(palette().comment));
             while i < chars.len() && chars[i].0 < close {
                 i += 1;
             }
@@ -1489,7 +1513,7 @@ fn highlight(
                 j += 1;
             }
             let end = end_of((j + 1).min(chars.len()));
-            job.append(&text[start..end], 0.0, fmt(DARK.literal));
+            job.append(&text[start..end], 0.0, fmt(palette().literal));
             i = j + 1;
             continue;
         }
@@ -1498,7 +1522,7 @@ fn highlight(
             while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '.') {
                 j += 1;
             }
-            job.append(&text[start..end_of(j)], 0.0, fmt(DARK.literal));
+            job.append(&text[start..end_of(j)], 0.0, fmt(palette().literal));
             i = j;
             continue;
         }
@@ -1527,7 +1551,7 @@ fn highlight(
             j += 1;
         }
         let j = j.max(i + 1);
-        job.append(&text[start..end_of(j)], 0.0, fmt(DARK.code_text));
+        job.append(&text[start..end_of(j)], 0.0, fmt(palette().code_text));
         i = j;
     }
     spans
@@ -1783,19 +1807,19 @@ mod tests {
         };
         let row = status_row(&d, None).unwrap();
         assert_eq!(row.text, "▲ Pseudocode complete · graph partial");
-        assert_eq!(row.color, DARK.warn);
+        assert_eq!(row.color, palette().warn);
         assert_eq!(row.reasons, ["Indirect branch at 0x1000"]);
         d.graph_status = Status::Complete;
         let row = status_row(&d, None).unwrap();
         assert_eq!(row.text, "Pseudocode complete");
-        assert_eq!(row.color, DARK.ok);
+        assert_eq!(row.color, palette().ok);
         let row = status_row(&d, Some("timed out")).unwrap();
         assert!(row.text.contains("Pseudocode partial"), "{}", row.text);
         assert!(row.reasons[0].contains("paging stopped"));
         d.analysis_status = Status::Failed;
         let row = status_row(&d, None).unwrap();
         assert_eq!(row.text, "Pseudocode complete · analysis failed");
-        assert_eq!(row.color, DARK.bad);
+        assert_eq!(row.color, palette().bad);
         assert!(status_row(&Decompilation::default(), None).is_none());
     }
 
@@ -1843,8 +1867,8 @@ mod tests {
 
     #[test]
     fn keywords_are_bold_in_their_own_colour() {
-        assert_ne!(DARK.keyword, DARK.code_text);
-        assert_ne!(DARK.keyword, DARK.observed);
+        assert_ne!(palette().keyword, palette().code_text);
+        assert_ne!(palette().keyword, palette().observed);
         let (font, bold) = code_fonts();
         let mut job = LayoutJob::default();
         highlight(&mut job, "  return v3;", &font, &bold, &HashSet::new());
@@ -1853,14 +1877,14 @@ mod tests {
             .iter()
             .find(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == "return")
             .unwrap();
-        assert_eq!(section.format.color, DARK.keyword);
+        assert_eq!(section.format.color, palette().keyword);
         assert_eq!(section.format.font_id.family, fonts::mono_bold_family());
         let v3 = job
             .sections
             .iter()
             .find(|s| job.text[s.byte_range.start.0..s.byte_range.end.0].contains("v3"))
             .unwrap();
-        assert_eq!(v3.format.color, DARK.code_text);
+        assert_eq!(v3.format.color, palette().code_text);
         assert_eq!(v3.format.font_id.family, egui::FontFamily::Monospace);
     }
 
@@ -1964,7 +1988,7 @@ mod tests {
             .iter()
             .filter(|clipped| match &clipped.shape {
                 egui::Shape::Rect(rect) => {
-                    rect.fill == DARK.highlight && rect.rect.width() < char_width * 3.0
+                    rect.fill == palette().highlight && rect.rect.width() < char_width * 3.0
                 }
                 _ => false,
             })
@@ -2024,7 +2048,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(colors, [DARK.observed, DARK.text_weak]);
+        assert_eq!(colors, [palette().observed, palette().text_weak]);
     }
 
     #[test]
@@ -2131,7 +2155,7 @@ mod tests {
             let marks = out
                 .shapes
                 .iter()
-                .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == DARK.highlight))
+                .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == palette().highlight))
                 .count();
             (action, offset, marks)
         };

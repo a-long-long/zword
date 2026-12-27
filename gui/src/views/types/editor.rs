@@ -24,7 +24,7 @@ use crate::mcp::types::{
     bytes,
 };
 use crate::remote::Remote;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::types::TypeWrite;
 
@@ -463,7 +463,7 @@ impl TypeEditor {
                 // The declaration stays in view while the foot asks whether
                 // to discard it.
                 if self.confirm_discard {
-                    ui.label(text::ui("Discard the unsaved declaration?").color(DARK.text));
+                    ui.label(text::ui("Discard the unsaved declaration?").color(palette().text));
                     let pressed = ui.scope(|ui| {
                         ui.set_max_height(buttons_height);
                         widgets::dialog_buttons(ui, "Keep Editing", "Discard", true)
@@ -535,7 +535,7 @@ impl TypeEditor {
                 text::key_hint(save)
             ),
         };
-        ui.label(text::caption(line).color(DARK.text_muted));
+        ui.label(text::caption(line).color(palette().text_muted));
     }
 
     fn text_field(&mut self, ui: &mut Ui) {
@@ -588,7 +588,7 @@ impl TypeEditor {
         {
             _ if self.text.trim().is_empty() => {
                 ui.label(
-                    text::caption("Write a struct, union, enum or typedef.").color(DARK.text_muted),
+                    text::caption("Write a struct, union, enum or typedef.").color(palette().text_muted),
                 );
             }
             Some((_, Err(message))) => {
@@ -599,7 +599,7 @@ impl TypeEditor {
                     let line = format!("{} {}", text::BAD_GLYPH, error.text());
                     let response = ui
                         .add(
-                            egui::Label::new(text::caption(line).color(DARK.bad))
+                            egui::Label::new(text::caption(line).color(palette().bad))
                                 .sense(egui::Sense::click()),
                         )
                         .on_hover_text("Click to put the cursor there");
@@ -610,7 +610,7 @@ impl TypeEditor {
                 for warning in &reply.warnings {
                     ui.label(
                         text::caption(format!("{} {}", text::WARN_GLYPH, warning.text()))
-                            .color(DARK.warn),
+                            .color(palette().warn),
                     );
                 }
                 for refused in &reply.refused {
@@ -622,7 +622,7 @@ impl TypeEditor {
                             refused.name,
                             refused.message
                         ))
-                        .color(DARK.warn),
+                        .color(palette().warn),
                     );
                 }
                 if (reply.needs_replace() || self.ask_replace)
@@ -643,7 +643,7 @@ impl TypeEditor {
                         text::caption(
                             "Prototypes and variables are checked, not stored: apply them with Set Type… (Y).",
                         )
-                        .color(DARK.text_muted),
+                        .color(palette().text_muted),
                     );
                 }
                 if reply.errors.is_empty() && reply.refused.is_empty() && current && !pending {
@@ -652,7 +652,7 @@ impl TypeEditor {
                             "Laid out {}",
                             text::counted(reply.types.len(), "type", "types")
                         ))
-                        .color(DARK.ok),
+                        .color(palette().ok),
                     );
                 }
             }
@@ -702,20 +702,20 @@ impl TypeEditor {
             ui.add_space(tokens::S2);
             ui.horizontal(|ui| {
                 ui.label(text::code_bold(layout.title()));
-                ui.label(text::caption(layout.summary()).color(DARK.text_muted));
+                ui.label(text::caption(layout.summary()).color(palette().text_muted));
             });
             match layout.kind {
                 TypeKind::Struct | TypeKind::Union => field_table(ui, index, layout),
                 TypeKind::Enum => enum_table(ui, index, layout),
                 _ => {
                     if let Some(target) = &layout.target {
-                        ui.label(text::code(format!("= {target}")).color(DARK.text_muted));
+                        ui.label(text::code(format!("= {target}")).color(palette().text_muted));
                     }
                 }
             }
         }
         if stale && !reply.types.is_empty() {
-            ui.label(text::caption("Laid out before the last change.").color(DARK.text_weak));
+            ui.label(text::caption("Laid out before the last change.").color(palette().text_weak));
         }
     }
 }
@@ -725,12 +725,12 @@ impl TypeEditor {
 pub fn marked_job(source: &str, marked: Option<usize>, font: egui::FontId) -> LayoutJob {
     if source.is_empty() {
         // An empty field still has a line of the code font's height.
-        return LayoutJob::simple(String::new(), font, DARK.text, f32::INFINITY);
+        return LayoutJob::simple(String::new(), font, palette().text, f32::INFINITY);
     }
     let mut job = LayoutJob::default();
     for (index, line) in source.split_inclusive('\n').enumerate() {
         let background = if marked == Some(index + 1) {
-            DARK.bad.gamma_multiply(0.25)
+            palette().bad.gamma_multiply(0.25)
         } else {
             Color32::TRANSPARENT
         };
@@ -739,7 +739,7 @@ pub fn marked_job(source: &str, marked: Option<usize>, font: egui::FontId) -> La
             0.0,
             TextFormat {
                 font_id: font.clone(),
-                color: DARK.text,
+                color: palette().text,
                 background,
                 ..Default::default()
             },
@@ -756,7 +756,7 @@ fn field_table(ui: &mut Ui, index: usize, layout: &TypeLayout) {
         .spacing([tokens::S5, tokens::S1])
         .show(ui, |ui| {
             for header in ["Offset", "Size", "Name", "Type"] {
-                ui.label(text::caption(header).color(DARK.text_muted));
+                ui.label(text::caption(header).color(palette().text_muted));
             }
             ui.end_row();
             for row in layout.rows() {
@@ -773,16 +773,16 @@ fn field_table(ui: &mut Ui, index: usize, layout: &TypeLayout) {
                             (None, Some(size)) => text::addr(size),
                             (None, None) => String::new(),
                         };
-                        ui.label(text::code(size).color(DARK.text_muted));
+                        ui.label(text::code(size).color(palette().text_muted));
                         ui.label(text::code(&field.name));
-                        ui.label(text::code(&field.ty).color(DARK.inferred_type));
+                        ui.label(text::code(&field.ty).color(palette().inferred_type));
                     }
                     LayoutRow::Padding { offset, size } => {
-                        ui.label(text::code(text::addr(offset)).color(DARK.text_weak));
-                        ui.label(text::code(text::addr(size)).color(DARK.text_weak));
+                        ui.label(text::code(text::addr(offset)).color(palette().text_weak));
+                        ui.label(text::code(text::addr(size)).color(palette().text_weak));
                         ui.label(
                             text::caption(format!("padding, {}", bytes(size)))
-                                .color(DARK.text_weak),
+                                .color(palette().text_weak),
                         );
                         ui.label("");
                     }
@@ -799,12 +799,12 @@ fn enum_table(ui: &mut Ui, index: usize, layout: &TypeLayout) {
         .spacing([tokens::S5, tokens::S1])
         .show(ui, |ui| {
             for header in ["Name", "Value"] {
-                ui.label(text::caption(header).color(DARK.text_muted));
+                ui.label(text::caption(header).color(palette().text_muted));
             }
             ui.end_row();
             for (name, value) in &layout.enumerators {
                 ui.label(text::code(name));
-                ui.label(text::code(value.to_string()).color(DARK.text_muted));
+                ui.label(text::code(value.to_string()).color(palette().text_muted));
                 ui.end_row();
             }
         });

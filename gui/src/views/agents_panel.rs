@@ -16,7 +16,7 @@
 use egui::{Align, CursorIcon, Label, Layout, Sense, Ui, vec2};
 
 use crate::mcp::session::DiscoveryError;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::views::status_bar::{self, HealthAction, NoSession};
 
 /// A filter appears above the list once there are more sessions than this.
@@ -343,7 +343,7 @@ fn filter(ui: &mut Ui, sessions: usize) -> String {
 fn error_block(ui: &mut Ui, raw: &str) {
     let error = DiscoveryError::parse(raw);
     ui.add(
-        Label::new(text::header(format!("{} {}", text::BAD_GLYPH, error.title)).color(DARK.bad))
+        Label::new(text::header(format!("{} {}", text::BAD_GLYPH, error.title)).color(palette().bad))
             .truncate(),
     );
     if !error.detail.is_empty() {
@@ -362,7 +362,7 @@ fn error_block(ui: &mut Ui, raw: &str) {
 /// Log, where the engine's own words are.
 fn no_session_block(ui: &mut Ui, missing: &NoSession) {
     let title = format!("{} {}", text::WARN_GLYPH, status_bar::no_session_title());
-    ui.add(Label::new(text::header(&title).color(DARK.warn)).truncate());
+    ui.add(Label::new(text::header(&title).color(palette().warn)).truncate());
     ui.add(Label::new(text::caption(&missing.reason)).wrap());
     if let Some(folder) = &missing.folder {
         ui.add(Label::new(text::code_meta(folder)).truncate())
@@ -383,7 +383,7 @@ fn no_session_block(ui: &mut Ui, missing: &NoSession) {
         if log.clicked() {
             status_bar::request(ui.ctx(), HealthAction::ShowLog);
         }
-        ui.label(text::caption("Engine output: Window > Log").color(DARK.text_muted));
+        ui.label(text::caption("Engine output: Window > Log").color(palette().text_muted));
     });
     widgets::rule(ui);
 }
@@ -446,9 +446,9 @@ fn header(ui: &mut Ui, session: &AgentSession, actions: &mut Vec<AgentsAction>) 
     let width = ui.available_width();
     let names = client_line(session);
     let color = if session.agents > 0 {
-        DARK.text_strong
+        palette().text_strong
     } else {
-        DARK.text
+        palette().text
     };
     let files = &session.binaries;
     // Names take at most 60 % while files follow, the whole row otherwise.
@@ -501,7 +501,7 @@ fn more_files(ui: &mut Ui, files: &[SessionFile]) {
 
 fn text_width(ui: &Ui, text: &str) -> f32 {
     ui.painter()
-        .layout_no_wrap(text.to_owned(), fonts::ui(), DARK.text)
+        .layout_no_wrap(text.to_owned(), fonts::ui(), palette().text)
         .size()
         .x
 }
@@ -526,7 +526,7 @@ fn file_link(
     let color = if action.is_some() {
         ui.visuals().hyperlink_color
     } else {
-        DARK.text_muted
+        palette().text_muted
     };
     let label = if named {
         text::ui(shown).color(color)
@@ -630,7 +630,7 @@ fn own_engine_row(ui: &mut Ui, session: &AgentSession, aged: u64, actions: &mut 
             let name = session.own.as_deref().unwrap_or_default();
             let response = ui
                 .add(
-                    Label::new(text::ui(name).color(DARK.text))
+                    Label::new(text::ui(name).color(palette().text))
                         .truncate()
                         .sense(Sense::click())
                         .selectable(false),

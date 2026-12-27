@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use super::panes::Pane;
 use super::*;
 use crate::remote::Remote;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::views::hex::{
     self as dump, DataFacts, DataSummary, DumpInput, DumpMemory, HexSource, Layout, MAX_IN_FLIGHT,
     PageCache, PageKey, PageReply, Space,
@@ -364,7 +364,7 @@ impl Tab {
             }
         }
         if let Some(error) = &self.hex.go_to_error {
-            ui.label(text::caption(error).color(DARK.bad));
+            ui.label(text::caption(error).color(palette().bad));
         }
     }
 
@@ -380,7 +380,7 @@ impl Tab {
             }
             Some(Err(error)) => {
                 let error = text::error_text(error);
-                let shown = ui.label(text::caption(&error.message).color(DARK.bad));
+                let shown = ui.label(text::caption(&error.message).color(palette().bad));
                 if let Some(detail) = &error.detail {
                     shown.on_hover_text(detail);
                 }
@@ -406,7 +406,7 @@ impl Tab {
                         text::BAD_GLYPH,
                         error.message
                     ))
-                    .color(DARK.bad),
+                    .color(palette().bad),
                 );
                 if let Some(detail) = &error.detail {
                     line.on_hover_text(detail);

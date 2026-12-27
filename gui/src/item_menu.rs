@@ -22,7 +22,7 @@
 use egui::{Button, Key, KeyboardShortcut, Modifiers, Response, Ui};
 
 use crate::shortcuts;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 
 /// What was right-clicked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,7 +364,7 @@ pub fn menu_width(ctx: &egui::Context, target: &ItemTarget) -> f32 {
 /// [`menu_width`] for a menu opened in `scope`.
 pub fn menu_width_in(ctx: &egui::Context, target: &ItemTarget, scope: MenuScope) -> f32 {
     let measure = |text: String, font: egui::FontId| {
-        ctx.fonts_mut(|f| f.layout_no_wrap(text, font, DARK.text).size().x)
+        ctx.fonts_mut(|f| f.layout_no_wrap(text, font, palette().text).size().x)
     };
     let widest = target
         .actions_at(&parameters(ctx), &calls(ctx), scope)

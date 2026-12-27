@@ -17,7 +17,7 @@ use egui::containers::panel::PanelState;
 use egui::{Id, Rect, Role, Sense, Ui, WidgetInfo, pos2, vec2};
 
 use crate::rails::{self, Rail};
-use crate::theme::{DARK, fonts, tokens, widgets};
+use crate::theme::{palette, fonts, tokens, widgets};
 
 /// Width of a folded side pane: a strip with its name.
 pub const FOLD_W: f32 = tokens::HEADER_H;
@@ -367,7 +367,7 @@ pub fn side_panel(ui: &mut Ui, rail: Rail, fit: Fit, add_contents: impl FnOnce(&
             panel(folded_salt(rail))
                 .resizable(false)
                 .exact_size(FOLD_W)
-                .frame(egui::Frame::NONE.fill(DARK.bg_panel))
+                .frame(egui::Frame::NONE.fill(palette().bg_panel))
                 .show(ui, |ui| {
                     let by_user = user_folded(&ctx, rail);
                     if folded_strip(ui, rail, by_user).clicked() {
@@ -486,7 +486,7 @@ fn folded_strip(ui: &mut Ui, rail: Rail, by_user: bool) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
-            painter.rect_filled(rect, 0.0, DARK.hover);
+            painter.rect_filled(rect, 0.0, palette().hover);
         }
         // The rule on the code pane's side.
         let edge = match rail {
@@ -496,12 +496,12 @@ fn folded_strip(ui: &mut Ui, rail: Rail, by_user: bool) -> egui::Response {
         painter.vline(
             edge,
             rect.y_range(),
-            egui::Stroke::new(tokens::HAIRLINE, DARK.line),
+            egui::Stroke::new(tokens::HAIRLINE, palette().line),
         );
         let color = if response.hovered() {
-            DARK.text_strong
+            palette().text_strong
         } else {
-            DARK.text_muted
+            palette().text_muted
         };
         let glyph = match rail {
             Rail::Functions => "»",

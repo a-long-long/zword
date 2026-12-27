@@ -20,7 +20,7 @@ use egui::{
 
 use crate::mcp::inspection::{GRAPH_BLOCK_LIMIT, GraphBlock, GraphDocument};
 use crate::mcp::tools::Status;
-use crate::theme::{self, DARK, fonts, text, tokens, widgets};
+use crate::theme::{self, palette, fonts, text, tokens, widgets};
 
 pub use layout::{EdgeRole, Layout, Metrics};
 
@@ -217,7 +217,7 @@ pub fn show(
     }
 
     let painter = ui.painter_at(canvas);
-    painter.rect_filled(canvas, 0.0, DARK.bg_panel);
+    painter.rect_filled(canvas, 0.0, palette().bg_panel);
     draw_grid(&painter, canvas, viewport);
     let view = Rect::from_min_max(
         viewport.to_layout(canvas, canvas.min),
@@ -332,7 +332,7 @@ fn header(
                 // so their text shares a baseline.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(text::caption("Inferred").color(DARK.inferred))
+                    ui.label(text::caption("Inferred").color(palette().inferred))
                         .on_hover_text(
                             "Control flow is inferred. Block addresses and \
                              instructions are observed, from the saved graph.",
@@ -352,7 +352,7 @@ fn header(
                                 text::WARN_GLYPH,
                                 text::counted(hidden_blocks, "block", "blocks")
                             ))
-                            .color(DARK.warn),
+                            .color(palette().warn),
                         )
                         .on_hover_text(format!(
                             "The graph has {}; the view holds the first {}.",
@@ -398,7 +398,7 @@ fn header(
     widgets::rule(ui);
     if let Some(error) = &graph.read_error {
         let error = text::error_text(error);
-        let label = ui.label(text::caption(&error.message).color(DARK.bad));
+        let label = ui.label(text::caption(&error.message).color(palette().bad));
         if let Some(detail) = &error.detail {
             label.on_hover_text(detail);
         }
@@ -407,7 +407,7 @@ fn header(
         for warning in graph.warnings.iter().take(LISTED_WARNINGS) {
             widgets::elided(
                 ui,
-                text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(DARK.warn),
+                text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn),
             );
         }
         if graph.warnings.len() > LISTED_WARNINGS {
@@ -450,7 +450,7 @@ fn warnings_label(ui: &mut Ui, graph: &GraphDocument, viewport: &mut GraphViewpo
         text::counted(count, "warning", "warnings")
     );
     let response = ui
-        .add(egui::Label::new(text::caption(label).color(DARK.warn)).sense(Sense::click()))
+        .add(egui::Label::new(text::caption(label).color(palette().warn)).sense(Sense::click()))
         .on_hover_text(hover);
     response.widget_info(|| {
         WidgetInfo::labeled(
@@ -465,7 +465,7 @@ fn warnings_label(ui: &mut Ui, graph: &GraphDocument, viewport: &mut GraphViewpo
 }
 
 fn status_badge(ui: &mut Ui, status: &Status) {
-    let label = text::sentence_case(status.label());
+    let label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     let label = if theme::status_warns(status) {
         format!("{} {label}", text::WARN_GLYPH)
     } else {
@@ -563,7 +563,7 @@ fn draw_grid(painter: &egui::Painter, canvas: Rect, viewport: &GraphViewport) {
     while x < canvas.right() {
         let mut y = canvas.top() + viewport.pan.y.rem_euclid(pitch);
         while y < canvas.bottom() {
-            painter.rect_filled(Rect::from_min_size(pos2(x, y), dot), 0.0, DARK.grid);
+            painter.rect_filled(Rect::from_min_size(pos2(x, y), dot), 0.0, palette().grid);
             y += pitch;
         }
         x += pitch;
@@ -573,12 +573,12 @@ fn draw_grid(painter: &egui::Painter, canvas: Rect, viewport: &GraphViewport) {
 /// The colour of an edge: back edges first, then the successor's role.
 pub fn edge_color(role: EdgeRole, back: bool) -> Color32 {
     if back {
-        return DARK.edge_back;
+        return palette().edge_back;
     }
     match role {
-        EdgeRole::FallThrough => DARK.edge_false,
-        EdgeRole::Taken => DARK.edge_true,
-        EdgeRole::Unconditional => DARK.edge_jump,
+        EdgeRole::FallThrough => palette().edge_false,
+        EdgeRole::Taken => palette().edge_true,
+        EdgeRole::Unconditional => palette().edge_jump,
     }
 }
 
@@ -625,16 +625,16 @@ struct CardView<'a> {
 }
 
 fn card_frame(painter: &egui::Painter, rect: Rect, card: &CardView) {
-    painter.rect_filled(rect, f32::from(tokens::RADIUS), DARK.bg_code);
+    painter.rect_filled(rect, f32::from(tokens::RADIUS), palette().bg_code);
     painter.rect_stroke(
         rect,
         f32::from(tokens::RADIUS),
         Stroke::new(
             tokens::HAIRLINE,
             if card.active {
-                DARK.focus
+                palette().focus
             } else {
-                DARK.line_strong
+                palette().line_strong
             },
         ),
         StrokeKind::Outside,
@@ -646,7 +646,7 @@ fn card_frame(painter: &egui::Painter, rect: Rect, card: &CardView) {
 fn draw_title_only(painter: &egui::Painter, rect: Rect, card: &CardView) {
     card_frame(painter, rect, card);
     if card.active || card.hovered_row.is_some() {
-        let fill = if card.active { DARK.select } else { DARK.hover };
+        let fill = if card.active { palette().select } else { palette().hover };
         painter.rect_filled(rect.shrink(tokens::HAIRLINE), 0.0, fill);
     }
     let inner = rect.shrink(tokens::S1);
@@ -656,10 +656,10 @@ fn draw_title_only(painter: &egui::Painter, rect: Rect, card: &CardView) {
     let galley = painter.layout_no_wrap(
         text::addr(card.block.address),
         fonts::code_meta(),
-        DARK.observed,
+        palette().observed,
     );
     if galley.size().x <= inner.width() && galley.size().y <= inner.height() {
-        painter.galley(inner.min, galley, DARK.observed);
+        painter.galley(inner.min, galley, palette().observed);
     }
 }
 
@@ -680,15 +680,15 @@ fn draw_card(
     let pad = metrics.pad() * zoom;
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), metrics.header_h() * zoom));
     let header_fill = if card.hovered_row == Some(None) {
-        DARK.hover
+        palette().hover
     } else {
-        DARK.bg_faint
+        palette().bg_faint
     };
     painter.rect_filled(header, 0.0, header_fill);
     painter.hline(
         rect.x_range(),
         header.bottom(),
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
     let mono = fonts::mono(font_size);
     let bold = fonts::mono_bold(font_size);
@@ -697,10 +697,10 @@ fn draw_card(
         &mut title,
         &text::addr(card.block.address),
         &bold,
-        DARK.observed,
+        palette().observed,
     );
     if card.entry {
-        push(&mut title, "  Entry", &mono, DARK.text_muted);
+        push(&mut title, "  Entry", &mono, palette().text_muted);
     }
     let galley = painter.layout_job(title);
     painter.galley(
@@ -709,7 +709,7 @@ fn draw_card(
             header.center().y - galley.size().y / 2.0,
         ),
         galley,
-        DARK.observed,
+        palette().observed,
     );
 
     for (row, instruction) in card.block.instructions.iter().enumerate() {
@@ -732,10 +732,10 @@ fn draw_card(
         );
         let (shown, _) = row_text(instruction, layout.addr_digits);
         let mut job = LayoutJob::default();
-        push(&mut job, &shown.address, &mono, DARK.observed);
-        push(&mut job, "  ", &mono, DARK.code_text);
-        push(&mut job, &shown.mnemonic, &bold, DARK.keyword);
-        push(&mut job, &shown.operands, &mono, DARK.code_text);
+        push(&mut job, &shown.address, &mono, palette().observed);
+        push(&mut job, "  ", &mono, palette().code_text);
+        push(&mut job, &shown.mnemonic, &bold, palette().keyword);
+        push(&mut job, &shown.operands, &mono, palette().code_text);
         let galley = painter.layout_job(job);
         painter.galley(
             pos2(
@@ -743,7 +743,7 @@ fn draw_card(
                 row_rect.center().y - galley.size().y / 2.0,
             ),
             galley,
-            DARK.code_text,
+            palette().code_text,
         );
     }
     if card.successors > 2 {
@@ -754,11 +754,11 @@ fn draw_card(
             vec2(rect.width(), metrics.line_h * zoom),
         );
         let galley =
-            painter.layout_no_wrap(layout::switch_note(card.successors), mono, DARK.inferred);
+            painter.layout_no_wrap(layout::switch_note(card.successors), mono, palette().inferred);
         painter.galley(
             pos2(note.left() + pad, note.center().y - galley.size().y / 2.0),
             galley,
-            DARK.inferred,
+            palette().inferred,
         );
     }
 }
@@ -950,7 +950,7 @@ mod tests {
         for (index, colour) in colours.iter().enumerate() {
             assert!(!colours[..index].contains(colour));
         }
-        assert_eq!(colours[3], DARK.edge_back);
+        assert_eq!(colours[3], palette().edge_back);
     }
 
     #[test]

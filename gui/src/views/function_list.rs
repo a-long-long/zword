@@ -22,7 +22,7 @@ use egui_extras::Column;
 use crate::item_menu::{self, ItemAction, ItemTarget};
 use crate::mcp::tools::{FunctionRow, Status};
 use crate::model::{AppState, BinaryState, FilterMode, ListColumn, NameSource};
-use crate::theme::{self, DARK, fonts, text, tokens, widgets};
+use crate::theme::{self, palette, fonts, text, tokens, widgets};
 
 /// What the user did in the list.
 pub enum ListAction {
@@ -75,7 +75,7 @@ pub fn show_with(
             ui.label(text::caption(empty_list_line(binary)));
         }
         if let Some(note) = bounded_search_note(state) {
-            ui.add(egui::Label::new(text::caption(note).color(DARK.warn)).wrap());
+            ui.add(egui::Label::new(text::caption(note).color(palette().warn)).wrap());
         }
         return action;
     }
@@ -250,7 +250,7 @@ pub fn index_details(ui: &mut Ui, binary: &BinaryState) {
     }
     ui.horizontal(|ui| {
         widgets::subheader(ui, "Index");
-        let mut label = text::sentence_case(status.label());
+        let mut label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
         if theme::status_warns(status) {
             label = format!("{} {label}", text::WARN_GLYPH);
         }
@@ -280,12 +280,12 @@ pub fn index_details(ui: &mut Ui, binary: &BinaryState) {
         wrapped(
             ui,
             format!("{} {}. {warning}", text::WARN_GLYPH, number + 1),
-            DARK.warn,
+            palette().warn,
         );
     }
     if binary.index.warnings.is_empty() {
         for reason in &binary.partial_reasons {
-            wrapped(ui, format!("{} {reason}", text::WARN_GLYPH), DARK.warn);
+            wrapped(ui, format!("{} {reason}", text::WARN_GLYPH), palette().warn);
         }
     }
     if let Some(details) = named {
@@ -293,19 +293,19 @@ pub fn index_details(ui: &mut Ui, binary: &BinaryState) {
         wrapped(
             ui,
             format!("{} C++ name details · {state}", text::WARN_GLYPH),
-            DARK.warn,
+            palette().warn,
         );
         if let Some(note) = &details.note
             && !binary.index.warnings.contains(note)
         {
-            wrapped(ui, note.clone(), DARK.text_muted);
+            wrapped(ui, note.clone(), palette().text_muted);
         }
     }
     if !binary.not_read.is_empty() {
         wrapped(
             ui,
             format!("Tables not read · {}", binary.not_read.join("; ")),
-            DARK.text_muted,
+            palette().text_muted,
         );
     }
 }
@@ -353,7 +353,11 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
                 .clicked();
         }
         if !matches!(status, Status::Missing | Status::Complete) {
-            let mut label = text::sentence_case(&format!("{} index", status.label()));
+            let mut label = if crate::i18n::is_chinese() {
+                format!("{}索引", crate::i18n::tr(&crate::i18n::tr(&text::sentence_case(status.label())).to_owned()))
+            } else {
+                text::sentence_case(&format!("{} index", status.label()))
+            };
             if theme::status_warns(&status) {
                 label = format!("{} {label}", text::WARN_GLYPH);
             }
@@ -382,7 +386,7 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
 /// A CAPTION word in a 1px frame; clickable.
 fn badge(ui: &mut Ui, label: &str) -> egui::Response {
     egui::Frame::NONE
-        .stroke(Stroke::new(tokens::HAIRLINE, DARK.line_strong))
+        .stroke(Stroke::new(tokens::HAIRLINE, palette().line_strong))
         .inner_margin(Margin::symmetric(tokens::S2 as i8, 0))
         .show(ui, |ui| {
             ui.add(egui::Label::new(text::caption(label)).sense(Sense::click()))
@@ -419,15 +423,13 @@ fn filter_row(
         if mode != state.filter_mode {
             state.filter_mode = mode;
         }
-        let hint = format!(
-            "{} ({})",
-            if mode == FilterMode::Regex {
-                "Regex"
-            } else {
-                "Filter"
-            },
-            text::key_hint(crate::shortcuts::FIND)
-        );
+        let mode_word = if mode == FilterMode::Regex { "Regex" } else { "Filter" };
+        let key = text::key_hint(crate::shortcuts::FIND);
+        let hint = if crate::i18n::is_chinese() {
+            format!("{}（{key}）", crate::i18n::tr(mode_word))
+        } else {
+            format!("{mode_word} ({key})")
+        };
         // × first, from the right, so the field takes exactly what is left
         // (a field that overshoots would widen the panel every frame).
         let edit = ui
@@ -499,7 +501,7 @@ fn filter_row(
 
 fn text_width(ui: &Ui, font: FontId, label: &str) -> f32 {
     ui.painter()
-        .layout_no_wrap(label.to_owned(), font, DARK.text)
+        .layout_no_wrap(label.to_owned(), font, palette().text)
         .size()
         .x
 }
@@ -711,9 +713,9 @@ fn item_action(action: ItemAction, target: ItemTarget) -> ListAction {
 
 fn address_cell(ui: &mut Ui, binary: &BinaryState, f: &FunctionRow, digits: usize) {
     let (color, provenance) = if f.start_is_observed() {
-        (DARK.observed, "Observed start")
+        (palette().observed, "Observed start")
     } else {
-        (DARK.inferred, "Inferred start")
+        (palette().inferred, "Inferred start")
     };
     let mut tip = format!("{} · {provenance}", text::addr(f.address));
     if let Some(confidence) = &f.confidence {
@@ -736,11 +738,11 @@ fn address_cell(ui: &mut Ui, binary: &BinaryState, f: &FunctionRow, digits: usiz
 /// The colour of a shown name by where it comes from.
 pub fn name_color(source: NameSource) -> egui::Color32 {
     match source {
-        NameSource::User | NameSource::Store => DARK.comment,
-        NameSource::Agent => DARK.inferred_type,
-        NameSource::File | NameSource::Import => DARK.text,
-        NameSource::Engine => DARK.inferred,
-        NameSource::Auto => DARK.text_muted,
+        NameSource::User | NameSource::Store => palette().comment,
+        NameSource::Agent => palette().inferred_type,
+        NameSource::File | NameSource::Import => palette().text,
+        NameSource::Engine => palette().inferred,
+        NameSource::Auto => palette().text_muted,
     }
 }
 
@@ -792,11 +794,11 @@ fn size_cell(ui: &mut Ui, f: &FunctionRow) {
     };
     let declared = f.extent.as_deref() == Some("declared");
     let (color, extent) = if declared {
-        (DARK.text, "declared by the file")
+        (palette().text, "declared by the file")
     } else if f.extent.as_deref() == Some("next_start") {
-        (DARK.text_muted, "inferred to the next start")
+        (palette().text_muted, "inferred to the next start")
     } else {
-        (DARK.text_muted, "reported extent")
+        (palette().text_muted, "reported extent")
     };
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         widgets::cell(ui, text::code(text::grouped(size)).color(color)).on_hover_text(format!(
@@ -818,7 +820,7 @@ fn status_cell(ui: &mut Ui, binary: &BinaryState, address: u64) {
     let Some(status) = binary.function_status(address) else {
         return;
     };
-    let mut label = text::sentence_case(status.label());
+    let mut label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     if theme::status_warns(status) {
         label = format!("{} {label}", text::WARN_GLYPH);
     }
@@ -850,10 +852,10 @@ pub fn by_label(source: NameSource, author: Option<&str>) -> (&str, egui::Color3
             author
                 .filter(|by| !by.trim().is_empty())
                 .unwrap_or(source.by_label()),
-            DARK.inferred_type,
+            palette().inferred_type,
         ),
-        NameSource::Store => (source.by_label(), DARK.text_muted),
-        _ => (source.by_label(), DARK.comment),
+        NameSource::Store => (source.by_label(), palette().text_muted),
+        _ => (source.by_label(), palette().comment),
     }
 }
 
@@ -881,9 +883,9 @@ fn flags_cell(ui: &mut Ui, f: &FunctionRow) {
     let tip: Vec<&str> = flags.iter().map(|(_, tip)| *tip).collect();
     let inferred_only = flags.iter().all(|(flag, _)| *flag == '~');
     let color = if inferred_only {
-        DARK.inferred
+        palette().inferred
     } else {
-        DARK.text_muted
+        palette().text_muted
     };
     widgets::cell(
         ui,
@@ -1264,10 +1266,12 @@ mod tests {
         assert_eq!(main, NameSource::File);
         assert_eq!(plt, NameSource::Import);
         assert_eq!(renamed, NameSource::User);
-        let luminance = |c: egui::Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        let luminance = |c: egui::Color32| {
+            crate::theme::palette::contrast(c, palette().bg_panel)
+        };
         assert!(luminance(name_color(main)) > luminance(name_color(auto)));
         assert!(luminance(name_color(plt)) > luminance(name_color(auto)));
-        assert_eq!(name_color(renamed), DARK.comment);
+        assert_eq!(name_color(renamed), palette().comment);
     }
 
     #[test]
@@ -1282,17 +1286,17 @@ mod tests {
         let store = NameSource::of(&renamed, None);
         assert_eq!(agent, NameSource::Agent);
         assert_ne!(name_color(agent), name_color(user));
-        assert_eq!(name_color(agent), DARK.inferred_type);
+        assert_eq!(name_color(agent), palette().inferred_type);
         assert_eq!(
             by_label(agent, Some("birch")),
-            ("birch", DARK.inferred_type)
+            ("birch", palette().inferred_type)
         );
-        assert_eq!(by_label(agent, Some("")), ("Agent", DARK.inferred_type));
-        assert_eq!(by_label(user, Some("user")), ("User", DARK.comment));
-        assert_eq!(by_label(store, None), ("Store", DARK.text_muted));
+        assert_eq!(by_label(agent, Some("")), ("Agent", palette().inferred_type));
+        assert_eq!(by_label(user, Some("user")), ("User", palette().comment));
+        assert_eq!(by_label(store, None), ("Store", palette().text_muted));
         // Both stay readable on the selection fill.
         for color in [name_color(agent), name_color(user)] {
-            assert!(theme::palette::contrast(color, DARK.select) >= 4.5);
+            assert!(theme::palette::contrast(color, palette().select) >= 4.5);
         }
     }
 
@@ -1648,7 +1652,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(rule_colors(true).contains(&DARK.focus));
-        assert!(!rule_colors(false).contains(&DARK.focus));
+        assert!(rule_colors(true).contains(&palette().focus));
+        assert!(!rule_colors(false).contains(&palette().focus));
     }
 }

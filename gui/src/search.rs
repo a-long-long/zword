@@ -15,7 +15,7 @@ use crate::item_menu::{ItemAction, ItemTarget, item_menu};
 use crate::mcp::tools::{Status, parse_address};
 use crate::overview::Col;
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, widgets};
+use crate::theme::{palette, fonts, text, widgets};
 use crate::views::inspection::{Action, ByteRange};
 use crate::worker::Worker;
 
@@ -747,12 +747,12 @@ fn hit_cell(ui: &mut Ui, hit: &Hit, column: HitColumn, digits: usize, section_sh
             match (hit.address, hit.file_offset) {
                 (Some(address), _) => cell(
                     ui,
-                    text::code(text::addr_col(address, digits)).color(DARK.observed),
+                    text::code(text::addr_col(address, digits)).color(palette().observed),
                     section.as_deref(),
                 ),
                 (None, Some(offset)) => cell(
                     ui,
-                    text::code_meta(text::offset(offset)).color(DARK.observed_bytes),
+                    text::code_meta(text::offset(offset)).color(palette().observed_bytes),
                     Some("No address: the bytes are outside every mapped segment"),
                 ),
                 (None, None) => return,
@@ -760,12 +760,12 @@ fn hit_cell(ui: &mut Ui, hit: &Hit, column: HitColumn, digits: usize, section_sh
         }
         HitColumn::Bytes => {
             if let Some(bytes) = &hit.bytes {
-                cell(ui, text::code(bytes).color(DARK.observed_bytes), None);
+                cell(ui, text::code(bytes).color(palette().observed_bytes), None);
             }
         }
         HitColumn::Text => {
             if let Some(text) = &hit.text {
-                cell(ui, text::code(text).color(DARK.code_text), None);
+                cell(ui, text::code(text).color(palette().code_text), None);
             }
         }
         HitColumn::Function => match (&hit.function_name, hit.function) {
@@ -776,7 +776,7 @@ fn hit_cell(ui: &mut Ui, hit: &Hit, column: HitColumn, digits: usize, section_sh
                 };
                 cell(
                     ui,
-                    text::code(name).color(DARK.inferred),
+                    text::code(name).color(palette().inferred),
                     Some(&format!("{hover}\nInferred")),
                 );
             }
@@ -784,8 +784,8 @@ fn hit_cell(ui: &mut Ui, hit: &Hit, column: HitColumn, digits: usize, section_sh
                 // "in" is prose, the address is code: two runs on one
                 // baseline.
                 let job = text::baseline_job(&[
-                    ("in ", fonts::caption(), DARK.text_muted),
-                    (&text::addr(function), fonts::code_meta(), DARK.inferred),
+                    ("in ", fonts::caption(), palette().text_muted),
+                    (&text::addr(function), fonts::code_meta(), palette().inferred),
                 ]);
                 cell(ui, job, Some("The function that holds it (inferred)"));
             }

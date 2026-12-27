@@ -13,7 +13,7 @@ use egui::text_edit::TextEditState;
 use egui::{Id, Key, KeyboardShortcut, Modifiers, Pos2, Rect, TextEdit, Ui, pos2, vec2};
 
 use crate::mcp::tools::{AnnotationTarget, FunctionAnnotations};
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 
 /// Width of a popup that edits a name.
 const NAME_WIDTH: f32 = 300.0;
@@ -362,7 +362,7 @@ impl AnnotationEditor {
                 self.status_ui(ui, &mut action);
                 if self.confirm_discard {
                     ui.add_space(tokens::S2);
-                    ui.label(text::caption("Discard the unsaved change?").color(DARK.text));
+                    ui.label(text::caption("Discard the unsaved change?").color(palette().text));
                     match buttons(ui, "Keep Editing", "Discard", true) {
                         Some(widgets::DialogButton::Primary) => close = true,
                         Some(widgets::DialogButton::Cancel) => self.keep_editing(),
@@ -537,7 +537,7 @@ impl AnnotationEditor {
         };
         let error = text::error_text(error);
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label(text::caption(&error.message).color(DARK.bad));
+            let label = ui.label(text::caption(&error.message).color(palette().bad));
             if let Some(detail) = &error.detail {
                 label.on_hover_text(detail);
             }
@@ -559,7 +559,7 @@ pub(crate) fn changed_elsewhere(ui: &mut Ui, field: &str, value: Option<&str>) {
         ),
         None => format!("{field} removed elsewhere"),
     };
-    ui.add(egui::Label::new(text::caption(&change).color(DARK.warn)).truncate())
+    ui.add(egui::Label::new(text::caption(&change).color(palette().warn)).truncate())
         .on_hover_text(change);
 }
 

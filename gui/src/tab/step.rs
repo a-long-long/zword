@@ -26,7 +26,7 @@ use crate::item_menu;
 use crate::mcp::calls::CallDirection;
 use crate::mcp::tools::{Instruction, ReferenceRow, Status};
 use crate::remote::Remote;
-use crate::theme::{DARK, text, widgets};
+use crate::theme::{palette, text, widgets};
 use crate::views::disassembly::{self, TokenKind};
 use crate::worker::sync::is_call;
 
@@ -551,7 +551,7 @@ impl Tab {
             .show(ctx, |ui| {
                 close = widgets::dialog_header(ui, &picker.title);
                 if let Some(note) = &picker.note {
-                    ui.label(text::caption(note).color(DARK.text_muted));
+                    ui.label(text::caption(note).color(palette().text_muted));
                 }
                 let front = widgets::is_front_dialog(ui);
                 if front {
@@ -591,7 +591,7 @@ impl Tab {
                 } else {
                     format!("{enter} steps in · Back returns to the call")
                 };
-                ui.label(text::caption(hint).color(DARK.text_weak));
+                ui.label(text::caption(hint).color(palette().text_weak));
             });
         if let Some(open) = self.nav.step.picker.as_mut() {
             open.selected = selected;

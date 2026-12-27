@@ -22,7 +22,7 @@ use egui::{
     StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 
 /// The most matches a pane keeps; the count then reads "100,000+".
 pub const MAX_HITS: usize = 100_000;
@@ -378,11 +378,11 @@ pub fn paint_marks(
 ) {
     for (chars, current) in marks {
         let rect = span(&chars);
-        painter.rect_filled(rect, 0.0, DARK.highlight);
+        painter.rect_filled(rect, 0.0, palette().highlight);
         let edge = if current {
-            DARK.focus
+            palette().focus
         } else {
-            DARK.line_strong
+            palette().line_strong
         };
         painter.rect_stroke(
             rect,
@@ -541,7 +541,7 @@ pub fn bar(
     }
     let width = ui.available_width();
     let band = Rect::from_min_size(ui.cursor().min, vec2(width, tokens::HEADER_H));
-    ui.painter().rect_filled(band, 0.0, DARK.bg_faint);
+    ui.painter().rect_filled(band, 0.0, palette().bg_faint);
     ui.allocate_ui_with_layout(
         vec2(width, tokens::HEADER_H),
         Layout::left_to_right(Align::Center),
@@ -640,7 +640,7 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str, tooltip: &str) -> bool {
 fn count_label(ui: &mut Ui, query: &str, summary: Option<Summary>, error: Option<&str>) {
     if let Some(error) = error {
         let short = error.lines().next().unwrap_or_default();
-        ui.label(text::caption(format!("{} {short}", text::BAD_GLYPH)).color(DARK.bad))
+        ui.label(text::caption(format!("{} {short}", text::BAD_GLYPH)).color(palette().bad))
             .on_hover_text(error);
         return;
     }
@@ -649,13 +649,13 @@ fn count_label(ui: &mut Ui, query: &str, summary: Option<Summary>, error: Option
     }
     match summary {
         Some(summary) if summary.total == 0 => {
-            ui.label(text::caption(summary.label()).color(DARK.text_weak));
+            ui.label(text::caption(summary.label()).color(palette().text_weak));
         }
         Some(summary) => {
-            ui.label(text::caption(summary.label()).color(DARK.text_muted));
+            ui.label(text::caption(summary.label()).color(palette().text_muted));
         }
         None => {
-            ui.label(text::caption(text::ELLIPSIS).color(DARK.text_weak));
+            ui.label(text::caption(text::ELLIPSIS).color(palette().text_weak));
         }
     }
 }

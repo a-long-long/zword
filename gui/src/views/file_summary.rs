@@ -16,7 +16,7 @@ use egui::{Align, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Ui
 
 use crate::labels;
 use crate::shortcuts;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 
 /// One row: a label, its value, and whether the engine observed it (as
 /// opposed to this window's own state).
@@ -77,10 +77,10 @@ impl Row {
 
 fn tone_color(tone: Tone) -> egui::Color32 {
     match tone {
-        Tone::Normal => DARK.text,
-        Tone::Muted => DARK.text_muted,
-        Tone::Warn => DARK.warn,
-        Tone::Bad => DARK.bad,
+        Tone::Normal => palette().text,
+        Tone::Muted => palette().text_muted,
+        Tone::Warn => palette().warn,
+        Tone::Bad => palette().bad,
     }
 }
 
@@ -145,7 +145,7 @@ pub fn show(ui: &mut Ui, title: &str, rows: &[Row], hint: &str) {
 
 fn text_width(ui: &Ui, font: egui::FontId, label: &str) -> f32 {
     ui.painter()
-        .layout_no_wrap(label.to_owned(), font, DARK.text)
+        .layout_no_wrap(label.to_owned(), font, palette().text)
         .size()
         .x
 }
@@ -289,7 +289,7 @@ pub fn failure(ui: &mut Ui, failure: &Failure) -> Option<FailureAction> {
         // Prose lines stay a readable length in a wide pane.
         ui.set_max_width(ui.available_width().min(PANEL_MAX_W));
         ui.horizontal(|ui| {
-            ui.label(text::header(text::BAD_GLYPH).color(DARK.bad));
+            ui.label(text::header(text::BAD_GLYPH).color(palette().bad));
             ui.add(
                 egui::Label::new(text::header(format!("Cannot analyze {}", failure.file)))
                     .truncate(),
@@ -332,7 +332,7 @@ pub fn failure(ui: &mut Ui, failure: &Failure) -> Option<FailureAction> {
         match failure.bytes {
             Some(Ok(bytes)) => byte_dump(ui, bytes),
             Some(Err(error)) => {
-                ui.label(text::caption(error).color(DARK.bad));
+                ui.label(text::caption(error).color(palette().bad));
             }
             None => {}
         }
@@ -367,7 +367,7 @@ fn byte_dump(ui: &mut Ui, bytes: &FileBytes) {
                 let chunk = &bytes.bytes[start..(start + 16).min(shown)];
                 ui.add(
                     egui::Label::new(
-                        text::code(dump_line(start, chunk)).color(DARK.observed_bytes),
+                        text::code(dump_line(start, chunk)).color(palette().observed_bytes),
                     )
                     .extend(),
                 );

@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::mcp::inspection::{SemanticDocument, SemanticKind};
 use crate::mcp::tools::Status;
 use crate::theme::widgets::{self, RowState};
-use crate::theme::{self, DARK, text, tokens};
+use crate::theme::{self, palette, text, tokens};
 
 /// Show a document with no selection (the signature callers already use).
 pub fn show(ui: &mut Ui, document: &SemanticDocument) {
@@ -163,7 +163,7 @@ fn content<'a>(
 }
 
 fn badge_text(status: &Status) -> String {
-    let label = text::sentence_case(status.label());
+    let label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     if theme::status_warns(status) {
         format!("{} {label}", text::WARN_GLYPH)
     } else {
@@ -172,12 +172,12 @@ fn badge_text(status: &Status) -> String {
 }
 
 fn warn_caption(message: &str) -> egui::RichText {
-    text::caption(format!("{} {message}", text::WARN_GLYPH)).color(DARK.warn)
+    text::caption(format!("{} {message}", text::WARN_GLYPH)).color(palette().warn)
 }
 
 fn status_caption(message: &str, status: &Status) -> egui::RichText {
     match status {
-        Status::Failed => text::caption(message).color(DARK.bad),
+        Status::Failed => text::caption(message).color(palette().bad),
         Status::Partial | Status::Unsupported => warn_caption(message),
         _ => text::caption(message),
     }
@@ -1426,15 +1426,15 @@ fn plain_words(out: &mut Line, value: &Value) {
 
 fn tone_format(tone: Tone, font: &FontId, bold: &FontId) -> TextFormat {
     let (font, color) = match tone {
-        Tone::Plain => (font, DARK.code_text),
-        Tone::Label => (bold, DARK.text_strong),
-        Tone::Keyword => (bold, DARK.keyword),
-        Tone::Literal => (font, DARK.literal),
-        Tone::Address => (font, DARK.observed),
-        Tone::Muted => (font, DARK.text_muted),
-        Tone::Comment => (font, DARK.comment),
-        Tone::Inferred => (font, DARK.inferred),
-        Tone::Warn => (font, DARK.warn),
+        Tone::Plain => (font, palette().code_text),
+        Tone::Label => (bold, palette().text_strong),
+        Tone::Keyword => (bold, palette().keyword),
+        Tone::Literal => (font, palette().literal),
+        Tone::Address => (font, palette().observed),
+        Tone::Muted => (font, palette().text_muted),
+        Tone::Comment => (font, palette().comment),
+        Tone::Inferred => (font, palette().inferred),
+        Tone::Warn => (font, palette().warn),
     };
     TextFormat::simple(font.clone(), color)
 }
@@ -1443,20 +1443,20 @@ fn row_job(listing: &Listing, row: &Row, font: &FontId, bold: &FontId) -> Layout
     let mut job = LayoutJob::default();
     let gutter = listing.gutter(row);
     let gutter_color = if row.continued {
-        DARK.text_muted
+        palette().text_muted
     } else {
-        DARK.observed
+        palette().observed
     };
     job.append(&gutter, 0.0, TextFormat::simple(font.clone(), gutter_color));
     job.append(
         GUTTER_GAP,
         0.0,
-        TextFormat::simple(font.clone(), DARK.code_text),
+        TextFormat::simple(font.clone(), palette().code_text),
     );
     job.append(
         indent(row.kind),
         0.0,
-        TextFormat::simple(font.clone(), DARK.code_text),
+        TextFormat::simple(font.clone(), palette().code_text),
     );
     for (text, tone) in &row.spans {
         job.append(text, 0.0, tone_format(*tone, font, bold));
@@ -1529,7 +1529,7 @@ fn listing_rows(
                 ui.max_rect().left()..=ui.max_rect().left() + gutter_width + tokens::S2,
                 clip.y_range(),
             );
-            ui.painter().rect_filled(band, 0.0, DARK.bg_faint);
+            ui.painter().rect_filled(band, 0.0, palette().bg_faint);
             for index in range {
                 let row = &listing.rows[index];
                 let galley = ui.painter().layout_job(row_job(listing, row, &font, &bold));
@@ -1553,13 +1553,13 @@ fn listing_rows(
                     painter.hline(
                         rect.x_range(),
                         rect.top() + 0.5,
-                        Stroke::new(tokens::HAIRLINE, DARK.line),
+                        Stroke::new(tokens::HAIRLINE, palette().line),
                     );
                 }
                 painter.galley(
                     rect.min + vec2(tokens::S1, ((row_height - galley.size().y) / 2.0).max(0.0)),
                     galley,
-                    DARK.code_text,
+                    palette().code_text,
                 );
                 let response = match &row.hint {
                     Some(hint) => response.on_hover_text(hint),
@@ -1590,14 +1590,14 @@ fn json_rows(ui: &mut Ui, kind: SemanticKind, lines: &[String]) {
                 for line in &lines[range] {
                     let galley =
                         ui.painter()
-                            .layout_no_wrap(line.clone(), font.clone(), DARK.code_text);
+                            .layout_no_wrap(line.clone(), font.clone(), palette().code_text);
                     let size = vec2(width.max(galley.size().x + tokens::S4), row_height);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     ui.painter().galley(
                         rect.min
                             + vec2(tokens::S1, ((row_height - galley.size().y) / 2.0).max(0.0)),
                         galley,
-                        DARK.code_text,
+                        palette().code_text,
                     );
                 }
             });

@@ -13,7 +13,7 @@ use egui::{Rect, Shape, Ui, pos2};
 use super::panes::{Pane, Viewport};
 use super::*;
 use crate::mcp::tools::{Instruction, PseudoLine};
-use crate::theme::{DARK, text, widgets};
+use crate::theme::{palette, text, widgets};
 use crate::views::disassembly::{self, CopyLabels};
 
 /// The code pane a range is in.
@@ -276,7 +276,7 @@ impl Tab {
         .intersect(viewport.rect);
         if rect.is_positive() {
             ui.painter()
-                .set(slot, Shape::rect_filled(rect, 0.0, DARK.select));
+                .set(slot, Shape::rect_filled(rect, 0.0, palette().select));
         }
     }
 

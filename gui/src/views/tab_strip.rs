@@ -12,7 +12,7 @@ use egui::{
 
 use crate::tabset::{TagColor, paint_marker};
 use crate::theme::widgets::{self, TabLook, TabVariant};
-use crate::theme::{DARK, fonts, text, tokens};
+use crate::theme::{palette, fonts, text, tokens};
 
 /// Marks a tab that follows an agent session. Drawn before the title and
 /// never cut.
@@ -54,12 +54,12 @@ impl TabState {
     /// The glyph for a state column, and its color.
     pub fn glyph(self) -> (String, Color32) {
         match self {
-            TabState::Live => ("●".into(), DARK.ok),
-            TabState::Dormant => ("○".into(), DARK.text_weak),
-            TabState::Loading => ("↻".into(), DARK.text_muted),
-            TabState::Failed => (text::BAD_GLYPH.into(), DARK.bad),
-            TabState::Analyzing(Some(done)) => (text::percent(done), DARK.observed),
-            TabState::Analyzing(None) => ("↻".into(), DARK.observed),
+            TabState::Live => ("●".into(), palette().ok),
+            TabState::Dormant => ("○".into(), palette().text_weak),
+            TabState::Loading => ("↻".into(), palette().text_muted),
+            TabState::Failed => (text::BAD_GLYPH.into(), palette().bad),
+            TabState::Analyzing(Some(done)) => (text::percent(done), palette().observed),
+            TabState::Analyzing(None) => ("↻".into(), palette().observed),
         }
     }
 
@@ -248,7 +248,7 @@ pub fn show(
     painter.hline(
         row.x_range(),
         row.bottom() - 0.5,
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
 
     // Widths: titles fit, and a full row shrinks the wide tabs evenly
@@ -670,9 +670,9 @@ fn chevron(ui: &mut Ui, id: Id, rect: Rect, glyph: &str, hidden: usize, left: bo
     };
     let response = ui.interact(rect, id, sense);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, DARK.bg_panel);
+    painter.rect_filled(rect, 0.0, palette().bg_panel);
     if hidden > 0 && response.hovered() {
-        painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, DARK.hover);
+        painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, palette().hover);
     }
     let edge = if left {
         rect.right() - 0.5
@@ -682,24 +682,24 @@ fn chevron(ui: &mut Ui, id: Id, rect: Rect, glyph: &str, hidden: usize, left: bo
     painter.vline(
         edge,
         rect.y_range(),
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
     painter.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(tokens::HAIRLINE, DARK.line),
+        Stroke::new(tokens::HAIRLINE, palette().line),
     );
     let (label, color) = if hidden == 0 {
-        (glyph.to_owned(), DARK.text_disabled)
+        (glyph.to_owned(), palette().text_disabled)
     } else if left {
         (
             format!("{glyph} {}", text::grouped(hidden as u64)),
-            DARK.text,
+            palette().text,
         )
     } else {
         (
             format!("{} {glyph}", text::grouped(hidden as u64)),
-            DARK.text,
+            palette().text,
         )
     };
     let galley = painter.layout_no_wrap(label, fonts::caption(), color);
@@ -918,7 +918,7 @@ fn tab_cell(
         painter.circle_filled(
             pos2(rect.left() + tokens::S2, rect.top() + 7.0),
             2.5,
-            DARK.warn,
+            palette().warn,
         );
     }
     if let Some(color) = tab.color {
@@ -930,8 +930,8 @@ fn tab_cell(
         x += MARKER_W;
     }
     for (glyph, color, shown) in [
-        (text::BAD_GLYPH, DARK.bad, tab.state == TabState::Failed),
-        (SESSION_GLYPH, DARK.text_muted, tab.session),
+        (text::BAD_GLYPH, palette().bad, tab.state == TabState::Failed),
+        (SESSION_GLYPH, palette().text_muted, tab.session),
     ] {
         if shown {
             let galley = painter.layout_no_wrap(glyph.to_owned(), font.clone(), color);
@@ -949,7 +949,7 @@ fn tab_cell(
         let width = badge_width(ui, tab.agents);
         let badge = Rect::from_min_max(pos2(right - width, rect.top()), pos2(right, rect.bottom()));
         let pulse = tab.pulse.clamp(0.0, 1.0);
-        let color = DARK.observed.lerp_to_gamma(DARK.warn, pulse);
+        let color = palette().observed.lerp_to_gamma(palette().warn, pulse);
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(badge)
@@ -971,11 +971,11 @@ fn tab_cell(
     if let Some(close) = &close {
         if show_close {
             if close_hovered {
-                painter.rect_filled(close_rect, 0.0, DARK.line);
+                painter.rect_filled(close_rect, 0.0, palette().line);
             }
             let center = close_rect.center();
             let r = 3.5;
-            let stroke = Stroke::new(1.2, DARK.text_muted);
+            let stroke = Stroke::new(1.2, palette().text_muted);
             painter.line_segment([center - Vec2::splat(r), center + Vec2::splat(r)], stroke);
             painter.line_segment([center + vec2(-r, r), center + vec2(r, -r)], stroke);
             widgets::focus_ring(ui, close);
@@ -1185,7 +1185,7 @@ fn drag_feedback(
         ui.painter().vline(
             x,
             egui::Rangef::new(top, top + HEIGHT),
-            Stroke::new(tokens::ACTIVE_LINE, DARK.focus),
+            Stroke::new(tokens::ACTIVE_LINE, palette().focus),
         );
         if ui.input(|i| i.pointer.any_released()) {
             state.dragging = None;
@@ -1249,12 +1249,12 @@ fn all_tabs(
     let response = ui.interact(rect, base.with("all_tabs"), Sense::click());
     let painter = ui.painter_at(rect);
     if response.hovered() {
-        painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, DARK.hover);
+        painter.rect_filled(rect.shrink2(vec2(0.0, 0.5)), 0.0, palette().hover);
     }
     let color = if response.hovered() {
-        DARK.text
+        palette().text
     } else {
-        DARK.text_muted
+        palette().text_muted
     };
     let galley = painter.layout_no_wrap(label.to_owned(), fonts::caption(), color);
     painter.galley(
@@ -1373,15 +1373,15 @@ fn list_row(
         ui.allocate_exact_size(vec2(ui.available_width(), tokens::ROW), Sense::click());
     let painter = ui.painter_at(rect);
     if highlighted {
-        painter.rect_filled(rect, 0.0, DARK.select);
+        painter.rect_filled(rect, 0.0, palette().select);
     } else if response.hovered() {
-        painter.rect_filled(rect, 0.0, DARK.hover);
+        painter.rect_filled(rect, 0.0, palette().hover);
     }
     if tab.active {
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(tokens::ACTIVE_LINE, rect.height())),
             0.0,
-            DARK.text_strong,
+            palette().text_strong,
         );
     }
     let center_y = |height: f32| (rect.center().y - height / 2.0 + 0.5).round();
@@ -1414,13 +1414,13 @@ fn list_row(
     let mut right = rect.right() - tokens::S3;
     let mut tail = Vec::new();
     if tab.agents > 0 {
-        tail.push((text::counted(tab.agents, "agent", "agents"), DARK.observed));
+        tail.push((text::counted(tab.agents, "agent", "agents"), palette().observed));
     }
     if let Some(group) = group {
         tail.push((group.name.clone(), group.color.color()));
     }
     if tab.pinned {
-        tail.push(("Pinned".to_owned(), DARK.text_muted));
+        tail.push(("Pinned".to_owned(), palette().text_muted));
     }
     for (label, color) in tail {
         let galley = painter.layout_no_wrap(label, fonts::caption(), color);
@@ -1433,9 +1433,9 @@ fn list_row(
         title = format!("{SESSION_GLYPH} {title}");
     }
     let color = if tab.active || highlighted {
-        DARK.text_strong
+        palette().text_strong
     } else {
-        DARK.text
+        palette().text
     };
     let mut job = egui::text::LayoutJob::simple_singleline(title, fonts::ui(), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(0.0));
@@ -1501,11 +1501,15 @@ mod tests {
         // The kit's File tab: a lighter fill than the strip and a bright,
         // neutral top line, brighter than any tag color.
         let luma = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
-        assert!(luma(DARK.active_fill) > luma(DARK.bg_panel));
-        let line = DARK.text_strong;
+        assert!(luma(palette().active_fill) > luma(palette().bg_panel));
+        let line = palette().text_strong;
         assert!(line.r().abs_diff(line.g()) < 20 && line.g().abs_diff(line.b()) < 20);
         for color in TagColor::ALL {
-            assert!(luma(line) > luma(color.color()) + 150, "{color:?}");
+            assert!(
+                crate::theme::palette::contrast(line, palette().bg_panel)
+                    > crate::theme::palette::contrast(color.color(), palette().bg_panel),
+                "{color:?}"
+            );
         }
     }
 

@@ -23,7 +23,7 @@ use egui::{Rect, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2}
 use super::*;
 use crate::mcp::inspection::GraphDocument;
 use crate::model::Activity;
-use crate::theme::{DARK, tokens, widgets};
+use crate::theme::{palette, tokens, widgets};
 use crate::views::graph;
 
 /// A pane that can have its own window.
@@ -496,7 +496,7 @@ fn window_panel(ui: &mut Ui, inset: bool, contents: impl FnOnce(&mut Ui)) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(DARK.bg_panel)
+                .fill(palette().bg_panel)
                 .inner_margin(egui::Margin::same(margin)),
         )
         .show(ui, contents);

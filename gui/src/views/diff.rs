@@ -40,7 +40,7 @@ use crate::mcp::xrefs::XrefTarget;
 use crate::model::BinaryState;
 use crate::overview::{Col, Measure, cell, error_line, status_badge, warning_line};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::worker::Worker;
 
 /// Another open tab, as the app lists it each frame.
@@ -1017,7 +1017,7 @@ impl DiffPane {
                     0 => {
                         cell(
                             ui,
-                            text::code(&peer.label).color(DARK.code_text),
+                            text::code(&peer.label).color(palette().code_text),
                             Some(&peer.tip),
                         );
                     }
@@ -1025,18 +1025,18 @@ impl DiffPane {
                         if let Some(id) = &peer.binary_id {
                             cell(
                                 ui,
-                                text::code_meta(id.get(..16).unwrap_or(id)).color(DARK.observed),
+                                text::code_meta(id.get(..16).unwrap_or(id)).color(palette().observed),
                                 Some(&format!("Binary {id}")),
                             );
                         }
                     }
                     _ => {
                         let (state, color) = if peer.failed {
-                            ("Failed", DARK.bad)
+                            ("Failed", palette().bad)
                         } else if peer.binary_id.is_none() {
-                            ("Not opened yet", DARK.text_muted)
+                            ("Not opened yet", palette().text_muted)
                         } else {
-                            ("Open", DARK.text_muted)
+                            ("Open", palette().text_muted)
                         };
                         cell(ui, text::caption(state).color(color), None);
                     }
@@ -1061,7 +1061,7 @@ impl DiffPane {
                 .meta
                 .as_ref()
                 .map_or_else(|| DiffMeta::default().provenance(), DiffMeta::provenance);
-            ui.label(text::caption("Inferred").color(DARK.inferred))
+            ui.label(text::caption("Inferred").color(palette().inferred))
                 .on_hover_text(provenance);
             if let Some(meta) = &self.meta
                 && meta.status != Status::Complete
@@ -1096,10 +1096,10 @@ impl DiffPane {
         let mut close = false;
         ui.horizontal(|ui| {
             widgets::subheader(ui, "Old");
-            widgets::elided(ui, text::code(&old).color(DARK.code_text));
-            ui.label(text::caption("→").color(DARK.text_muted));
+            widgets::elided(ui, text::code(&old).color(palette().code_text));
+            ui.label(text::caption("→").color(palette().text_muted));
             widgets::subheader(ui, "New");
-            widgets::elided(ui, text::code(&new).color(DARK.code_text));
+            widgets::elided(ui, text::code(&new).color(palette().code_text));
         });
         // The provenance marks sit at the right of the actions; a narrow
         // inspector puts them on a line of their own rather than over
@@ -1394,7 +1394,7 @@ impl DiffPane {
                         text::grouped(loaded as u64),
                         text::ELLIPSIS
                     ))
-                    .color(DARK.text_muted),
+                    .color(palette().text_muted),
                 );
             } else {
                 warning_line(
@@ -1561,11 +1561,11 @@ impl DiffPane {
                 .add(widgets::small_action(&format!("‹ {}", list.label())))
                 .on_hover_text("Back to the list (Esc)")
                 .clicked();
-            widgets::elided(ui, text::code(&old_name).color(DARK.code_text)).on_hover_text(
+            widgets::elided(ui, text::code(&old_name).color(palette().code_text)).on_hover_text(
                 format!("Old: {old_name} at {}", text::addr(pair.row.old.address)),
             );
-            ui.label(text::caption("↔").color(DARK.text_muted));
-            widgets::elided(ui, text::code(&new_name).color(DARK.code_text)).on_hover_text(
+            ui.label(text::caption("↔").color(palette().text_muted));
+            widgets::elided(ui, text::code(&new_name).color(palette().code_text)).on_hover_text(
                 format!("New: {new_name} at {}", text::addr(pair.row.new.address)),
             );
         });
@@ -1609,7 +1609,7 @@ impl DiffPane {
                         pair.row.basis_label()
                     )
                 };
-                ui.label(text::caption(label).color(DARK.inferred))
+                ui.label(text::caption(label).color(palette().inferred))
                     .on_hover_text(pair.row.tip());
             });
         });
@@ -1790,7 +1790,7 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
     let address = |ui: &mut Ui, function: &FunctionRef| {
         cell(
             ui,
-            text::code(text::addr_col(function.address, digits)).color(DARK.observed),
+            text::code(text::addr_col(function.address, digits)).color(palette().observed),
             Some(&text::addr(function.address)),
         );
     };
@@ -1805,7 +1805,7 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
         if function.import_thunk {
             tip.push_str("\nAn import thunk");
         }
-        cell(ui, text::code(shown).color(DARK.code_text), Some(&tip));
+        cell(ui, text::code(shown).color(palette().code_text), Some(&tip));
     };
     match row {
         DiffRow::Pair(pair) => match column {
@@ -1818,7 +1818,7 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cell(
                         ui,
-                        text::code(pair.similarity_text()).color(DARK.inferred),
+                        text::code(pair.similarity_text()).color(palette().inferred),
                         Some(&tip),
                     );
                 });
@@ -1826,7 +1826,7 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
             5 => {
                 cell(
                     ui,
-                    text::caption(pair.basis_label()).color(DARK.inferred),
+                    text::caption(pair.basis_label()).color(palette().inferred),
                     Some(&pair.tip()),
                 );
             }
@@ -1834,7 +1834,7 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
                 let changes = pair.changes_text();
                 cell(
                     ui,
-                    text::caption(&changes).color(DARK.text_muted),
+                    text::caption(&changes).color(palette().text_muted),
                     Some(&changes),
                 );
             }
@@ -1850,13 +1850,13 @@ fn draw_cell(ui: &mut Ui, row: &DiffRow, cells: &Cells<'_>, column: usize) {
             if column == 0 || column == 2 {
                 cell(
                     ui,
-                    text::code(&cells.group.addresses[side]).color(DARK.observed),
+                    text::code(&cells.group.addresses[side]).color(palette().observed),
                     Some(tip),
                 );
             } else {
                 cell(
                     ui,
-                    text::code(&names[side]).color(DARK.code_text),
+                    text::code(&names[side]).color(palette().code_text),
                     Some(tip),
                 );
             }

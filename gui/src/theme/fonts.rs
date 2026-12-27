@@ -76,7 +76,36 @@ pub fn title() -> FontId {
     mono_bold(tokens::TITLE)
 }
 
-/// The font set: the bundled faces first, egui's defaults as fallbacks.
+/// The system's CJK face, when one is installed: the bundled faces carry
+/// no Chinese glyphs, so Chinese labels fall back to this.
+fn cjk_fallback() -> Option<Arc<FontData>> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        for name in ["msyh.ttc", "msyh.ttf", "Deng.ttf", "simhei.ttf"] {
+            candidates.push(std::path::Path::new(&windir).join("Fonts").join(name));
+        }
+    }
+    for path in [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ] {
+        candidates.push(std::path::PathBuf::from(path));
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return Some(Arc::new(FontData::from_owned(bytes)));
+        }
+    }
+    None
+}
+
+/// The font set: the bundled faces first, a system CJK fallback for
+/// Chinese, egui's defaults as fallbacks.
 pub fn definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     for (name, bytes) in [
@@ -87,6 +116,10 @@ pub fn definitions() -> FontDefinitions {
     ] {
         defs.font_data
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    let cjk = cjk_fallback();
+    if let Some(data) = &cjk {
+        defs.font_data.insert("CJK-Fallback".to_owned(), data.clone());
     }
     let fallback_sans = defs
         .families
@@ -100,6 +133,9 @@ pub fn definitions() -> FontDefinitions {
         .unwrap_or_default();
     let chain = |first: &[&str], rest: &[String]| -> Vec<String> {
         let mut names: Vec<String> = first.iter().map(|name| (*name).to_owned()).collect();
+        if cjk.is_some() && !names.iter().any(|name| name == "CJK-Fallback") {
+            names.push("CJK-Fallback".to_owned());
+        }
         for name in rest {
             if !names.contains(name) {
                 names.push(name.clone());
@@ -108,8 +144,8 @@ pub fn definitions() -> FontDefinitions {
         names
     };
     let sans = chain(&["Inter-Regular"], &fallback_sans);
-    // Code falls back to Inter for symbols the mono face lacks, before the
-    // egui defaults.
+    // Code falls back to Inter for symbols the mono face lacks, then the
+    // CJK face, before the egui defaults.
     let mono = chain(
         &["JetBrainsMonoNL-Regular", "Inter-Regular"],
         &fallback_mono,

@@ -20,7 +20,7 @@ use crate::mcp::tools::{
 use crate::mcp::xrefs::{Users, XrefTarget};
 use crate::overview::{Col, Measure, cell, error_line, status_badge, warning_line};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::xrefs::{Lookup, LookupFn, read_strings, read_users};
 
@@ -342,7 +342,7 @@ impl<T> Paged<T> {
                     status_badge(ui, status, &self.warnings.join("\n"));
                 } else if !self.warnings.is_empty() {
                     ui.label(
-                        text::caption(format!("{} Warnings", text::WARN_GLYPH)).color(DARK.warn),
+                        text::caption(format!("{} Warnings", text::WARN_GLYPH)).color(palette().warn),
                     )
                     .on_hover_text(self.warnings.join("\n"));
                 }
@@ -790,7 +790,7 @@ pub fn name_with_suffix(
     match suffix {
         Some(suffix) => text::baseline_job(&[
             (name, code, color),
-            (&format!(" · {suffix}"), fonts::caption(), DARK.text_muted),
+            (&format!(" · {suffix}"), fonts::caption(), palette().text_muted),
         ]),
         None => text::baseline_job(&[(name, code, color)]),
     }
@@ -807,7 +807,7 @@ pub fn reference_modes(ui: &mut Ui, mode: RefMode) -> Option<Action> {
                 action = Some(Action::ReferenceMode(choice));
             }
         }
-        ui.label(text::caption("Inferred").color(DARK.inferred))
+        ui.label(text::caption("Inferred").color(palette().inferred))
             .on_hover_text("References come from decoded direct transfers and operands");
     });
     action
@@ -915,10 +915,10 @@ pub fn references_with(
                 0 => {
                     if let Some(address) = entry.address {
                         let (color, hover) = if entry.navigable {
-                            (DARK.observed, text::addr(address))
+                            (palette().observed, text::addr(address))
                         } else {
                             (
-                                DARK.observed_bytes,
+                                palette().observed_bytes,
                                 format!("{}: an import slot, not code", text::addr(address)),
                             )
                         };
@@ -931,9 +931,9 @@ pub fn references_with(
                 }
                 1 => {
                     let color = if entry.annotated_name.is_some() {
-                        DARK.comment
+                        palette().comment
                     } else {
-                        DARK.code_text
+                        palette().code_text
                     };
                     let job = name_with_suffix(ui, name, kind.as_deref(), color);
                     cell(ui, job, Some(&reference_tip(entry, name, kind.as_deref())));
@@ -1081,7 +1081,7 @@ fn call_site_cell(ui: &mut Ui, row: &ReferenceRow, digits: usize) -> Option<u64>
         &[site] if count == 1 => {
             cell(
                 ui,
-                text::code(text::addr_col(site, digits)).color(DARK.observed),
+                text::code(text::addr_col(site, digits)).color(palette().observed),
                 Some(&format!("{}: the one site", text::addr(site))),
             );
             None
@@ -1720,26 +1720,26 @@ fn string_cell(
             Some(address) => {
                 cell(
                     ui,
-                    text::code(text::addr_col(address, digits)).color(DARK.observed),
+                    text::code(text::addr_col(address, digits)).color(palette().observed),
                     Some(&format!("{} · observed", text::addr(address))),
                 );
             }
             None => {
                 cell(
                     ui,
-                    text::caption("unmapped").color(DARK.text_weak),
+                    text::caption("unmapped").color(palette().text_weak),
                     Some("No address: the bytes are outside every mapped segment"),
                 );
             }
         },
         StringColumn::Offset => right(
             ui,
-            text::code(format!("{:x}", string.file_offset)).color(DARK.observed_bytes),
+            text::code(format!("{:x}", string.file_offset)).color(palette().observed_bytes),
             &text::offset(string.file_offset),
         ),
         StringColumn::Length => right(
             ui,
-            text::code(text::grouped(string.byte_length)).color(DARK.code_text),
+            text::code(text::grouped(string.byte_length)).color(palette().code_text),
             &text::counted(string.byte_length as usize, "byte", "bytes"),
         ),
         StringColumn::Encoding => {
@@ -1762,7 +1762,7 @@ fn string_cell(
                     "\nThat these bytes are a string: {confidence} confidence (inferred)"
                 ));
             }
-            cell(ui, text::code(shown).color(DARK.literal), Some(&hover));
+            cell(ui, text::code(shown).color(palette().literal), Some(&hover));
         }
     }
 }
@@ -1792,10 +1792,10 @@ fn refs_cell(ui: &mut Ui, string: &StringRow, users: &Lookup<Users>) {
     let (shown, color, hover) = match users.get(address) {
         None => (
             text::ELLIPSIS.to_owned(),
-            DARK.text_weak,
+            palette().text_weak,
             "Counting…".to_owned(),
         ),
-        Some(Err(error)) => ("?".to_owned(), DARK.bad, text::error_text(error).message),
+        Some(Err(error)) => ("?".to_owned(), palette().bad, text::error_text(error).message),
         Some(Ok(users)) => {
             let mut hover = match users.single() {
                 Some((site, _)) => format!(
@@ -1814,9 +1814,9 @@ fn refs_cell(ui: &mut Ui, string: &StringRow, users: &Lookup<Users>) {
                 );
             }
             let color = if users.total == 0 {
-                DARK.text_weak
+                palette().text_weak
             } else {
-                DARK.inferred
+                palette().inferred
             };
             (text::grouped(users.total as u64), color, hover)
         }

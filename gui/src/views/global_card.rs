@@ -23,7 +23,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::{XrefPage, XrefTarget};
 use crate::model::{BinaryState, FunctionView};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, tokens};
+use crate::theme::{palette, fonts, text, tokens};
 use crate::worker::Worker;
 use crate::worker::xrefs::read_xrefs;
 
@@ -110,12 +110,12 @@ pub fn rows(facts: &GlobalFacts, xrefs: Option<&Result<XrefCount, String>>) -> V
             Ok(count) => (
                 count.label(),
                 if count.total == 0 {
-                    DARK.text_muted
+                    palette().text_muted
                 } else {
-                    DARK.code_text
+                    palette().code_text
                 },
             ),
-            Err(message) => (text::error_text(message).message, DARK.bad),
+            Err(message) => (text::error_text(message).message, palette().bad),
         };
         rows.push(FactRow {
             label: "Xrefs",
@@ -179,8 +179,8 @@ pub fn show(
 ) {
     ui.set_max_width(CARD_WIDTH);
     ui.horizontal(|ui| {
-        ui.label(text::code_bold(name).color(DARK.code_text));
-        ui.label(text::code_meta(text::addr(address)).color(DARK.observed));
+        ui.label(text::code_bold(name).color(palette().code_text));
+        ui.label(text::code_meta(text::addr(address)).color(palette().observed));
     });
     match card {
         None => {
@@ -193,14 +193,14 @@ pub fn show(
             });
         }
         Some(Err(message)) => {
-            ui.label(text::caption(text::error_text(message).message).color(DARK.bad));
-            ui.label(text::caption(RETRY_HINT).color(DARK.text_muted));
+            ui.label(text::caption(text::error_text(message).message).color(palette().bad));
+            ui.label(text::caption(RETRY_HINT).color(palette().text_muted));
         }
         Some(Ok(card)) => {
             let rows = rows(&card.facts, Some(&card.xrefs));
             // The value column fits the widest value, within the card.
             let measure = |ui: &Ui, text: &str, font: egui::FontId| {
-                ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, DARK.text).size().x)
+                ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, palette().text).size().x)
             };
             let code = text::code_font(ui.style());
             let labels = rows
@@ -222,7 +222,7 @@ pub fn show(
                 .spacing([tokens::S5, tokens::S0])
                 .show(ui, |ui| {
                     for row in &rows {
-                        ui.label(text::caption(row.label).color(DARK.text_muted));
+                        ui.label(text::caption(row.label).color(palette().text_muted));
                         let value = if row.code {
                             text::code(&row.value)
                         } else {
@@ -234,10 +234,10 @@ pub fn show(
                         });
                         match row.basis {
                             Some(Basis::Observed) => {
-                                ui.label(text::caption("Observed").color(DARK.observed))
+                                ui.label(text::caption("Observed").color(palette().observed))
                             }
                             Some(Basis::Inferred) => {
-                                ui.label(text::caption("Inferred").color(DARK.inferred))
+                                ui.label(text::caption("Inferred").color(palette().inferred))
                             }
                             None => ui.label(""),
                         };
@@ -250,12 +250,12 @@ pub fn show(
                         "{} Partial index: a missing name or reference is not evidence of none.",
                         text::WARN_GLYPH
                     ))
-                    .color(DARK.warn),
+                    .color(palette().warn),
                 );
             }
         }
     }
-    ui.label(text::caption(hint).color(DARK.text_muted));
+    ui.label(text::caption(hint).color(palette().text_muted));
 }
 
 /// The widest the card grows: long values are cut (their row's tooltip in

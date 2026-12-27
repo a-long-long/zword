@@ -35,7 +35,7 @@ use super::{autoscroll, find, style};
 use crate::item_menu::{ItemAction, ItemTarget, code_item_menu};
 use crate::mcp::tools::Instruction;
 use crate::model::FunctionView;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::{DisasmSource, ExactInstructionReply};
 
 /// What the user did in the listing.
@@ -109,11 +109,11 @@ fn warnings_text(view: &FunctionView) -> String {
 /// The header's warning count: the first warnings on hover, a click shows
 /// or hides the list under the header.
 fn warnings_label(ui: &mut Ui, view: &FunctionView, open: bool) -> Response {
-    ui.add(Label::new(text::caption(warnings_text(view)).color(DARK.warn)).sense(Sense::click()))
+    ui.add(Label::new(text::caption(warnings_text(view)).color(palette().warn)).sense(Sense::click()))
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
             for warning in view.disasm_warnings.iter().take(12) {
-                ui.label(text::caption(warning).color(DARK.warn));
+                ui.label(text::caption(warning).color(palette().warn));
             }
             if view.disasm_warnings.len() > 12 {
                 ui.label(text::caption(text::counted(
@@ -154,13 +154,13 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
             let fits = |ui: &mut Ui, fact: &str, dotted: bool| {
                 let caption = crate::theme::fonts::caption();
                 let mut need = ui.fonts_mut(|f| {
-                    f.layout_no_wrap(fact.to_owned(), caption.clone(), DARK.text)
+                    f.layout_no_wrap(fact.to_owned(), caption.clone(), palette().text)
                         .size()
                         .x
                 }) + ui.spacing().item_spacing.x;
                 if dotted {
                     need += ui.fonts_mut(|f| {
-                        f.layout_no_wrap(SEPARATOR.to_owned(), caption, DARK.text)
+                        f.layout_no_wrap(SEPARATOR.to_owned(), caption, palette().text)
                             .size()
                             .x
                     }) + ui.spacing().item_spacing.x;
@@ -168,15 +168,19 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
                 ui.available_width() >= need
             };
             let dot = |ui: &mut Ui| {
-                ui.label(text::caption(SEPARATOR).color(DARK.text_muted));
+                ui.label(text::caption(SEPARATOR).color(palette().text_muted));
             };
             const OBSERVED: &str = "Observed bytes";
             const SAVED: &str = "Saved graph";
-            let linear = format!("{} Linear decode", text::WARN_GLYPH);
+            let linear = if crate::i18n::is_chinese() {
+                format!("{} 线性解码", text::WARN_GLYPH)
+            } else {
+                format!("{} Linear decode", text::WARN_GLYPH)
+            };
             let count = instruction_count(view.instructions.len());
             let observed = fits(ui, OBSERVED, false);
             if observed {
-                ui.label(text::caption(OBSERVED).color(DARK.observed));
+                ui.label(text::caption(OBSERVED).color(palette().observed));
             } else {
                 dropped.push(OBSERVED);
             }
@@ -190,7 +194,7 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
                 Some(DisasmSource::PinnedGraph) => dropped.push(SAVED),
                 Some(DisasmSource::Linear) if observed && fits(ui, &linear, true) => {
                     dot(ui);
-                    ui.label(text::caption(&linear).color(DARK.warn))
+                    ui.label(text::caption(&linear).color(palette().warn))
                         .on_hover_text(
                             "No saved graph. Linear decoding may include data or neighbouring functions.",
                         );
@@ -216,7 +220,7 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
                     f.layout_no_wrap(
                         warnings_text(view),
                         crate::theme::fonts::caption(),
-                        DARK.warn,
+                        palette().warn,
                     )
                     .size()
                     .x
@@ -246,14 +250,14 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
             .show(ui, |ui| {
                 for warning in &view.disasm_warnings {
                     ui.label(
-                        text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(DARK.warn),
+                        text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn),
                     );
                 }
             });
     }
     if let Some(error) = &view.disasm_error {
         let error = text::error_text(error);
-        let response = ui.label(text::caption(&error.message).color(DARK.bad));
+        let response = ui.label(text::caption(&error.message).color(palette().bad));
         if let Some(detail) = error.detail {
             response.on_hover_text(detail);
         }
@@ -869,18 +873,18 @@ impl<'f> JobBuilder<'f> {
     fn pad_to(&mut self, column: usize) {
         if self.chars < column {
             let spaces = " ".repeat(column - self.chars);
-            self.push(&spaces, DARK.code_text);
+            self.push(&spaces, palette().code_text);
         }
     }
 }
 
 fn token_color(kind: TokenKind) -> Color32 {
     match kind {
-        TokenKind::Mnemonic => DARK.keyword,
-        TokenKind::Register | TokenKind::Name => DARK.code_text,
-        TokenKind::Immediate => DARK.literal,
-        TokenKind::Target(_) => DARK.observed,
-        TokenKind::Word | TokenKind::Punct | TokenKind::Space => DARK.text_muted,
+        TokenKind::Mnemonic => palette().keyword,
+        TokenKind::Register | TokenKind::Name => palette().code_text,
+        TokenKind::Immediate => palette().literal,
+        TokenKind::Target(_) => palette().observed,
+        TokenKind::Word | TokenKind::Punct | TokenKind::Space => palette().text_muted,
     }
 }
 
@@ -895,9 +899,9 @@ fn instruction_line(
     let mut b = JobBuilder::new(fonts);
     b.push(
         &text::addr_col(ins.address, columns.addr_width),
-        DARK.observed,
+        palette().observed,
     );
-    b.push(GAP, DARK.code_text);
+    b.push(GAP, palette().code_text);
     let mut bytes = None;
     if let Some(width) = columns.bytes_chars {
         let start = b.chars;
@@ -905,13 +909,13 @@ fn instruction_line(
         if cell.ends_with('+') {
             bytes = Some(start..start + cell.chars().count());
         }
-        b.push(&cell, DARK.observed_bytes);
+        b.push(&cell, palette().observed_bytes);
         b.pad_to(start + width);
-        b.push(GAP, DARK.code_text);
+        b.push(GAP, palette().code_text);
     }
     let tokens = &listing.tokens[index];
     let operands_at = b.chars + columns.mnemonic_chars + 1;
-    b.push_font(&tokens[0].text, DARK.keyword, true);
+    b.push_font(&tokens[0].text, palette().keyword, true);
     let mut links = Vec::new();
     for token in &tokens[1..] {
         match token.kind {
@@ -919,7 +923,7 @@ fn instruction_line(
             TokenKind::Space if b.chars < operands_at => b.pad_to(operands_at),
             TokenKind::Target(target) => {
                 let start = b.chars;
-                b.push(&listing.target_label(target, context), DARK.observed);
+                b.push(&listing.target_label(target, context), palette().observed);
                 links.push(Link {
                     chars: start..b.chars,
                     target,
@@ -931,8 +935,8 @@ fn instruction_line(
     }
     if let Some(comment) = (context.comments)(ins.address) {
         let first = text::display_label(comment.lines().next().unwrap_or_default());
-        b.push(GAP, DARK.code_text);
-        b.push(&format!("; {first}"), DARK.comment);
+        b.push(GAP, palette().code_text);
+        b.push(&format!("; {first}"), palette().comment);
     }
     Line {
         job: b.job,
@@ -951,17 +955,17 @@ fn label_line(
     fonts: &Fonts,
 ) -> Line {
     let mut b = JobBuilder::new(fonts);
-    b.push(&text::addr_col(address, columns.addr_width), DARK.text_weak);
-    b.push(GAP, DARK.code_text);
+    b.push(&text::addr_col(address, columns.addr_width), palette().text_weak);
+    b.push(GAP, palette().code_text);
     let name = format!("{}:", listing.target_label(address, context));
     if entry {
-        b.push_font(&name, DARK.text_strong, true);
+        b.push_font(&name, palette().text_strong, true);
     } else {
-        b.push(&name, DARK.code_text);
+        b.push(&name, palette().code_text);
     }
     if chunk {
-        b.push(GAP, DARK.code_text);
-        b.push("; chunk", DARK.comment);
+        b.push(GAP, palette().code_text);
+        b.push("; chunk", palette().comment);
     }
     Line {
         job: b.job,
@@ -1342,9 +1346,9 @@ fn paint_row(
         && (row_index > 0 || chunk)
     {
         let color = if chunk {
-            DARK.line_strong
+            palette().line_strong
         } else {
-            style::DIVIDER
+            palette().line
         };
         painter.hline(
             rect.x_range(),
@@ -1358,7 +1362,7 @@ fn paint_row(
             egui::Align2::LEFT_CENTER,
             "▶",
             fonts.code.clone(),
-            DARK.keyword,
+            palette().keyword,
         );
     }
     let span = |chars: &Range<usize>| {
@@ -1380,7 +1384,7 @@ fn paint_row(
         painter.hline(
             r.x_range(),
             r.bottom(),
-            Stroke::new(tokens::HAIRLINE, DARK.observed),
+            Stroke::new(tokens::HAIRLINE, palette().observed),
         );
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1409,7 +1413,7 @@ fn paint_row(
         );
     }
     let text_width = galley.size().x;
-    painter.galley(origin, galley, DARK.code_text);
+    painter.galley(origin, galley, palette().code_text);
     response.widget_info(|| WidgetInfo::labeled(Role::Row, true, &plain));
 
     let target = match (row, hovered_link) {
@@ -1548,7 +1552,7 @@ pub fn selection_summary(ui: &mut Ui, view: &FunctionView) {
             ui.label(text::caption(format!("Line {}", index + 1)));
         }
         if let Some(address) = view.selected_instruction {
-            ui.label(text::code_meta(text::addr(address)).color(DARK.observed));
+            ui.label(text::code_meta(text::addr(address)).color(palette().observed));
         }
     });
 }
@@ -1613,7 +1617,7 @@ pub fn source_details(ui: &mut Ui, view: &FunctionView) -> Option<u64> {
         widgets::rule(ui);
         widgets::subheader(ui, "Disassembly warnings");
         for warning in &view.disasm_warnings {
-            ui.label(text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(DARK.warn));
+            ui.label(text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn));
         }
     }
     selected
@@ -1629,7 +1633,7 @@ fn source_row(
 ) -> bool {
     ui.horizontal_wrapped(|ui| {
         ui.label(text::caption(kind));
-        let label = text::code(text::addr(address)).color(DARK.observed);
+        let label = text::code(text::addr(address)).color(palette().observed);
         let clicked = if clickable {
             ui.add(
                 egui::Button::selectable(view.citation_address() == Some(address), label)
@@ -1641,9 +1645,9 @@ fn source_row(
             ui.label(label);
             false
         };
-        ui.label(text::code(style::spaced_bytes(bytes)).color(DARK.observed_bytes));
+        ui.label(text::code(style::spaced_bytes(bytes)).color(palette().observed_bytes));
         if let Some(instruction) = view.loaded_instruction(address) {
-            ui.label(text::code(&instruction.text).color(DARK.code_text));
+            ui.label(text::code(&instruction.text).color(palette().code_text));
         }
         clicked
     })
@@ -1673,21 +1677,21 @@ fn citation_evidence(ui: &mut Ui, view: &FunctionView) {
                 ui.label(text::caption(label)).on_hover_text(
                     "Decoded at the cited address. Saved control-flow coverage is unchanged.",
                 );
-                ui.label(text::code(text::addr(instruction.address)).color(DARK.observed));
+                ui.label(text::code(text::addr(instruction.address)).color(palette().observed));
                 ui.label(
-                    text::code(style::spaced_bytes(&instruction.bytes)).color(DARK.observed_bytes),
+                    text::code(style::spaced_bytes(&instruction.bytes)).color(palette().observed_bytes),
                 );
-                ui.label(text::code(&instruction.text).color(DARK.code_text));
+                ui.label(text::code(&instruction.text).color(palette().code_text));
             });
             return;
         }
-        Some(Missing(message)) => ("No instruction at", message.as_str(), DARK.warn),
-        Some(Unsupported(message)) => ("Decoding unsupported at", message.as_str(), DARK.warn),
-        Some(Failed(message)) => ("Could not read instruction at", message.as_str(), DARK.bad),
-        None => ("Reading cited instruction at", "", DARK.text_muted),
+        Some(Missing(message)) => ("No instruction at", message.as_str(), palette().warn),
+        Some(Unsupported(message)) => ("Decoding unsupported at", message.as_str(), palette().warn),
+        Some(Failed(message)) => ("Could not read instruction at", message.as_str(), palette().bad),
+        None => ("Reading cited instruction at", "", palette().text_muted),
     };
     ui.horizontal_wrapped(|ui| {
-        let glyph = if color == DARK.warn {
+        let glyph = if color == palette().warn {
             format!("{} ", text::WARN_GLYPH)
         } else {
             String::new()
@@ -2187,7 +2191,7 @@ mod tests {
             .shapes
             .iter()
             .filter(|clipped| {
-                matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == DARK.highlight)
+                matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == palette().highlight)
             })
             .count();
         (action, count, marks)

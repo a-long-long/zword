@@ -15,7 +15,7 @@ use super::*;
 use crate::item_menu::ItemAction;
 use crate::pane_layout::{self, Fit};
 use crate::rails::Rail;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 
 /// The pane that takes the cursor keys. Set by a click in the pane or by
 /// Tab / Shift+Tab, and drawn as the focus rule under its header.
@@ -274,14 +274,14 @@ impl Tab {
                 .exact_size(tokens::HEADER_H)
                 .frame(
                     egui::Frame::NONE
-                        .fill(DARK.bg_faint)
+                        .fill(palette().bg_faint)
                         .inner_margin(egui::Margin::symmetric(tokens::S3 as i8, tokens::S1 as i8)),
                 )
                 .show(ui, |ui| {
                     if view.selected_line.is_some() || view.selected_instruction.is_some() {
                         disassembly::selection_summary(ui, view);
                     } else {
-                        ui.label(text::caption("No selection").color(DARK.text_weak));
+                        ui.label(text::caption("No selection").color(palette().text_weak));
                     }
                 });
         }
@@ -341,7 +341,7 @@ impl Tab {
                         file_summary::show(ui, &title, &rows, &file_summary::hint());
                     } else {
                         ui.centered_and_justified(|ui| {
-                            ui.label(text::ui("Open or drop a binary").color(DARK.text_muted));
+                            ui.label(text::ui("Open or drop a binary").color(palette().text_muted));
                         });
                     }
                 });
@@ -358,7 +358,7 @@ impl Tab {
         let meta = self.find_meta(ui, find::FindPane::Pseudocode, meta);
         let pinned = self.pinned_pseudocode();
         let (graph, pin) = code_pane_header(ui, "Pseudocode", &meta, focused, |ui| {
-            ui.label(text::caption("Inferred").color(DARK.inferred))
+            ui.label(text::caption("Inferred").color(palette().inferred))
                 .on_hover_text("Pseudocode is inferred from the observed bytes.");
             let graph = ui
                 .add(widgets::small_action("Graph"))
@@ -459,7 +459,7 @@ impl Tab {
         self.request_main_graph();
         // The graph is a canvas, not a listing: the panel surface, with the
         // inset the inspector's copy has.
-        ui.painter().rect_filled(ui.max_rect(), 0.0, DARK.bg_panel);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, palette().bg_panel);
         let focused = self.panes.focus == Pane::Pseudocode && !self.pinned_has_keys();
         let (back, window) = code_pane_header(ui, "Graph", "", focused, |ui| {
             let back = ui
@@ -689,7 +689,7 @@ impl Tab {
                                 ui.add(
                                     egui::Label::new(
                                         text::caption(format!("Symbol {symbol}"))
-                                            .color(DARK.observed),
+                                            .color(palette().observed),
                                     )
                                     .wrap(),
                                 );
@@ -770,7 +770,7 @@ pub(super) fn paint_focus_rule(ui: &Ui, y: f32) {
     ui.painter().hline(
         rect.x_range(),
         y,
-        egui::Stroke::new(tokens::HAIRLINE, DARK.focus),
+        egui::Stroke::new(tokens::HAIRLINE, palette().focus),
     );
 }
 
@@ -1279,7 +1279,7 @@ mod tests {
             found = output.shapes.iter().any(|shape| matches!(
                 &shape.shape,
                 egui::Shape::Rect(rect)
-                    if rect.fill == DARK.bg_code && rect.rect.left() >= 690.0 && rect.rect.right() >= 999.0
+                    if rect.fill == palette().bg_code && rect.rect.left() >= 690.0 && rect.rect.right() >= 999.0
             ));
         }
         assert!(found, "no code background under the disassembly");

@@ -24,6 +24,7 @@ use crate::menu::{self, Command, MenuState};
 use crate::model::{AppState, Settings};
 use crate::session_view::Navigation;
 use crate::shortcuts;
+use crate::theme;
 use crate::tab::{Tab, WindowBounds, Workspace};
 use crate::tabset::{self, Groups, TabMeta, Tabbed};
 use crate::views::agents_panel::{self, AgentSession, AgentsAction, SessionFile};
@@ -200,6 +201,8 @@ impl ZwordApp {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        crate::i18n::set_language(settings.language);
+        theme::set_choice(settings.theme);
         style::install(&cc.egui_ctx);
         crate::file_dialog::set_parent(cc);
         let mut app = Self::with_context(&cc.egui_ctx, settings, options.clone());

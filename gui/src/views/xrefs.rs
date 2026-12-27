@@ -20,7 +20,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::{XrefKind, XrefPage, XrefRow, XrefTarget};
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, widgets};
+use crate::theme::{palette, fonts, text, widgets};
 use crate::worker::Worker;
 use crate::worker::xrefs::{Lookup, LookupFn, read_preview, read_xrefs};
 
@@ -371,7 +371,7 @@ impl Xrefs {
                         let galley = ui.painter().layout_no_wrap(
                             address.clone(),
                             fonts::code_meta(),
-                            DARK.observed,
+                            palette().observed,
                         );
                         galley.size().x + ui.spacing().item_spacing.x
                     });
@@ -383,12 +383,12 @@ impl Xrefs {
                     ui.scope(|ui| {
                         ui.set_max_width(room);
                         ui.add(
-                            egui::Label::new(text::code(&name).color(DARK.code_text)).truncate(),
+                            egui::Label::new(text::code(&name).color(palette().code_text)).truncate(),
                         )
                         .on_hover_text(hover);
                     });
                     if let Some(address) = shown_address {
-                        ui.label(text::code_meta(address).color(DARK.observed));
+                        ui.label(text::code_meta(address).color(palette().observed));
                     }
                 });
             });
@@ -652,10 +652,10 @@ fn xref_cell(
     match column {
         XrefColumn::Kind => {
             let color = match row.kind {
-                XrefKind::Write | XrefKind::ReadWrite => DARK.warn,
-                XrefKind::Read => DARK.ok,
-                XrefKind::Call | XrefKind::ImportCall => DARK.keyword,
-                _ => DARK.text_muted,
+                XrefKind::Write | XrefKind::ReadWrite => palette().warn,
+                XrefKind::Read => palette().ok,
+                XrefKind::Call | XrefKind::ImportCall => palette().keyword,
+                _ => palette().text_muted,
             };
             cell(
                 ui,
@@ -667,7 +667,7 @@ fn xref_cell(
             if let Some(site) = row.site {
                 cell(
                     ui,
-                    text::code(text::addr_col(site, digits)).color(DARK.observed),
+                    text::code(text::addr_col(site, digits)).color(palette().observed),
                     Some(&format!(
                         "{}: the {} that refers to the target (observed)",
                         text::addr(site),
@@ -687,14 +687,14 @@ fn xref_cell(
                     None => (function, None),
                 };
                 let color = if row.annotated {
-                    DARK.comment
+                    palette().comment
                 } else {
-                    DARK.inferred
+                    palette().inferred
                 };
                 let job = match offset {
                     Some(offset) => text::baseline_job(&[
                         (name, text::code_font(ui.style()), color),
-                        (&format!("+{offset}"), fonts::code_meta(), DARK.text_muted),
+                        (&format!("+{offset}"), fonts::code_meta(), palette().text_muted),
                     ]),
                     None => name_with_suffix(ui, name, None, color),
                 };
@@ -721,17 +721,17 @@ fn xref_cell(
             }
             match row.site.and_then(|site| previews.get(site)) {
                 Some(Ok(preview)) => {
-                    cell(ui, text::code(preview).color(DARK.code_text), None);
+                    cell(ui, text::code(preview).color(palette().code_text), None);
                 }
                 Some(Err(error)) => {
                     cell(
                         ui,
-                        text::caption(text::ELLIPSIS).color(DARK.text_weak),
+                        text::caption(text::ELLIPSIS).color(palette().text_weak),
                         Some(&text::error_text(error).message),
                     );
                 }
                 None => {
-                    ui.label(text::caption(text::ELLIPSIS).color(DARK.text_weak));
+                    ui.label(text::caption(text::ELLIPSIS).color(palette().text_weak));
                 }
             }
         }

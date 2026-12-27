@@ -20,7 +20,7 @@ use crate::item_menu::{ItemAction, ItemTarget};
 use crate::mcp::tools::Status;
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, widgets};
+use crate::theme::{palette, fonts, text, widgets};
 use crate::worker::Worker;
 use crate::worker::flow::{FlowKind, FlowPage, FlowQuestion, FlowRow, ROW_LIMIT, read_flow};
 
@@ -444,11 +444,11 @@ impl Flow {
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(text::caption(request.verb()));
-                    ui.label(text::code(&request.subject).color(DARK.code_text));
+                    ui.label(text::code(&request.subject).color(palette().code_text));
                     if let Some(function) = request.function {
                         ui.label(text::caption("in"));
                         let name = function_name(cx, function, None);
-                        ui.add(egui::Label::new(text::code(&name).color(DARK.inferred)).truncate())
+                        ui.add(egui::Label::new(text::code(&name).color(palette().inferred)).truncate())
                             .on_hover_text(format!("{name}\n{}", text::addr(function)));
                     }
                 });
@@ -614,16 +614,16 @@ fn row_line(row: &FlowRow, function: &str, digits: usize) -> String {
 
 fn kind_color(kind: Option<&FlowKind>) -> egui::Color32 {
     match kind {
-        Some(FlowKind::Constant) => DARK.literal,
-        Some(FlowKind::Parameter(_) | FlowKind::EntryRegister) => DARK.inferred_type,
+        Some(FlowKind::Constant) => palette().literal,
+        Some(FlowKind::Parameter(_) | FlowKind::EntryRegister) => palette().inferred_type,
         Some(FlowKind::CallResult | FlowKind::CallArgument(_) | FlowKind::CallTarget) => {
-            DARK.keyword
+            palette().keyword
         }
         // Warn is kept for warnings (with ▲): a store is not one.
-        Some(FlowKind::StoreValue | FlowKind::StoreAddress) => DARK.text,
-        Some(FlowKind::Unknown) => DARK.text_weak,
-        Some(FlowKind::CallSite) => DARK.keyword,
-        _ => DARK.text_muted,
+        Some(FlowKind::StoreValue | FlowKind::StoreAddress) => palette().text,
+        Some(FlowKind::Unknown) => palette().text_weak,
+        Some(FlowKind::CallSite) => palette().keyword,
+        _ => palette().text_muted,
     }
 }
 
@@ -648,7 +648,7 @@ fn flow_cell(ui: &mut Ui, row: &FlowRow, column: FlowColumn, function: &str, dig
             if let Some(site) = row.site {
                 cell(
                     ui,
-                    text::code(text::addr_col(site, digits)).color(DARK.observed),
+                    text::code(text::addr_col(site, digits)).color(palette().observed),
                     Some(&format!(
                         "{}: the instruction (observed){}",
                         text::addr(site),
@@ -677,10 +677,10 @@ fn flow_cell(ui: &mut Ui, row: &FlowRow, column: FlowColumn, function: &str, dig
                 };
                 let job = match offset {
                     Some(offset) => text::baseline_job(&[
-                        (name, text::code_font(ui.style()), DARK.inferred),
-                        (&format!("+{offset}"), fonts::code_meta(), DARK.text_muted),
+                        (name, text::code_font(ui.style()), palette().inferred),
+                        (&format!("+{offset}"), fonts::code_meta(), palette().text_muted),
                     ]),
-                    None => name_with_suffix(ui, name, None, DARK.inferred),
+                    None => name_with_suffix(ui, name, None, palette().inferred),
                 };
                 cell(
                     ui,
@@ -699,7 +699,7 @@ fn flow_cell(ui: &mut Ui, row: &FlowRow, column: FlowColumn, function: &str, dig
             };
             cell(
                 ui,
-                text::code(&row.value).color(DARK.code_text),
+                text::code(&row.value).color(palette().code_text),
                 Some(&hover),
             );
         }

@@ -34,7 +34,7 @@ use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, error_line, warning_line};
 use crate::remote::Remote;
 use crate::theme::widgets::DialogButton;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::views::inspection::{
     Action, ListColumn, ListCommand, ListContext, ListState, context_keys, list_table_with,
     take_pointer,
@@ -559,7 +559,7 @@ impl ChangesFeed {
         }
         match &self.message {
             Some((false, notice)) => {
-                ui.label(text::caption(notice).color(DARK.ok));
+                ui.label(text::caption(notice).color(palette().ok));
             }
             Some((true, notice)) => {
                 warning_line(ui, notice);
@@ -574,7 +574,7 @@ impl ChangesFeed {
                     text::grouped(read.entries.len() as u64),
                     text::counted(read.total, "entry", "entries")
                 ))
-                .color(DARK.warn),
+                .color(palette().warn),
             );
         }
         if let Some(error) = &self.olds_error {
@@ -667,7 +667,7 @@ impl ChangesFeed {
         let counts = authors(&read.entries);
         let mut ask = None;
         ui.horizontal(|ui| {
-            ui.label(text::caption("Author").color(DARK.text_muted));
+            ui.label(text::caption("Author").color(palette().text_muted));
             let shown = match &self.filter {
                 Some(author) => author_choice(author, counts.get(author).copied().unwrap_or(0)),
                 None => "All authors".to_owned(),
@@ -832,7 +832,7 @@ impl ChangesFeed {
                     2 => {
                         crate::overview::cell(
                             ui,
-                            text::caption(kind_label(entry)).color(DARK.text_muted),
+                            text::caption(kind_label(entry)).color(palette().text_muted),
                             None,
                         );
                     }
@@ -942,9 +942,9 @@ fn author_choice(author: &Author, count: usize) -> String {
 /// function list marks them).
 pub fn author_color(author: &Author) -> egui::Color32 {
     if author.agent {
-        DARK.inferred_type
+        palette().inferred_type
     } else {
-        DARK.comment
+        palette().comment
     }
 }
 
@@ -1148,7 +1148,7 @@ fn time_cell(ui: &mut Ui, entry: &ChangedEntry) {
     };
     crate::overview::cell(
         ui,
-        text::caption(&shown).color(DARK.text_muted),
+        text::caption(&shown).color(palette().text_muted),
         Some(&format!(
             "{clock} · {} · revision {}",
             crate::views::agents_panel::ago(ago),
@@ -1164,12 +1164,12 @@ fn change_cell(ui: &mut Ui, entry: &ChangedEntry, earlier: Option<&Earlier>, cx:
     let (font, color) = if is_name(&entry.kind) {
         (text::code_font(ui.style()), author_color(&entry.author))
     } else {
-        (fonts::caption(), DARK.comment)
+        (fonts::caption(), palette().comment)
     };
     let arrow = " → ";
     let job = text::baseline_job(&[
-        (&old, font.clone(), DARK.text_muted),
-        (arrow, fonts::caption(), DARK.text_weak),
+        (&old, font.clone(), palette().text_muted),
+        (arrow, fonts::caption(), palette().text_weak),
         (&new, font, color),
     ]);
     let mut hover = format!("Now: {}", full_value(&entry.kind, &entry.value));
@@ -1217,7 +1217,7 @@ fn function_cell(ui: &mut Ui, entry: &ChangedEntry, cx: &FeedContext<'_>) {
     let name = (cx.list.names)(function).unwrap_or_else(|| format!("sub_{function:x}"));
     crate::overview::cell(
         ui,
-        text::code(&name).color(DARK.text),
+        text::code(&name).color(palette().text),
         Some(&format!("{name} at {}", text::addr(function))),
     );
 }
@@ -1380,8 +1380,8 @@ mod tests {
         assert_eq!(by_name, vec![3, 1, 0, 2]);
         assert_eq!(entries[3].author.label(), "Agent");
         assert_eq!(entries[1].author.label(), "User");
-        assert_eq!(author_color(&entries[0].author), DARK.inferred_type);
-        assert_eq!(author_color(&entries[1].author), DARK.comment);
+        assert_eq!(author_color(&entries[0].author), palette().inferred_type);
+        assert_eq!(author_color(&entries[1].author), palette().comment);
     }
 
     #[test]

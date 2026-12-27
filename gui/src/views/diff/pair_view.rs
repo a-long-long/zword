@@ -28,7 +28,7 @@ pub(super) fn code_facts(ui: &mut Ui, detail: &PairDetail) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let shown = ui.label(text::caption(blocks).color(DARK.text_muted));
+    let shown = ui.label(text::caption(blocks).color(palette().text_muted));
     if !block_tip.is_empty() {
         shown.on_hover_text(format!("Changed blocks:\n{block_tip}"));
     }
@@ -41,8 +41,8 @@ pub(super) fn code_facts(ui: &mut Ui, detail: &PairDetail) {
             continue;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(text::caption(what).color(DARK.text_muted));
-            for (glyph, listed, color) in [("+", added, DARK.ok), ("−", removed, DARK.bad)] {
+            ui.label(text::caption(what).color(palette().text_muted));
+            for (glyph, listed, color) in [("+", added, palette().ok), ("−", removed, palette().bad)] {
                 for item in &listed.items {
                     ui.label(text::code_meta(format!("{glyph} {item}")).color(color));
                 }
@@ -77,11 +77,11 @@ pub(super) fn pseudocode_heading(ui: &mut Ui, detail: &PairDetail) {
         if !lines.equal && lines.message.is_none() {
             ui.label(
                 text::caption(format!("+{}", text::grouped(lines.lines_added as u64)))
-                    .color(DARK.ok),
+                    .color(palette().ok),
             );
             ui.label(
                 text::caption(format!("−{}", text::grouped(lines.lines_removed as u64)))
-                    .color(DARK.bad),
+                    .color(palette().bad),
             );
             ui.label(text::caption(format!(
                 "{} → {}",
@@ -99,7 +99,7 @@ pub(super) fn pseudocode_heading(ui: &mut Ui, detail: &PairDetail) {
                     text::WARN_GLYPH,
                     text::grouped(cut as u64)
                 ))
-                .color(DARK.warn),
+                .color(palette().warn),
             );
         }
     });
@@ -120,16 +120,16 @@ pub(super) fn pair_wants_more(pair: &PairPane) -> bool {
 fn line_fill(kind: LineKind) -> Option<egui::Color32> {
     match kind {
         LineKind::Same => None,
-        LineKind::Removed => Some(DARK.bad.gamma_multiply(0.16)),
-        LineKind::Added => Some(DARK.ok.gamma_multiply(0.16)),
+        LineKind::Removed => Some(palette().bad.gamma_multiply(0.16)),
+        LineKind::Added => Some(palette().ok.gamma_multiply(0.16)),
     }
 }
 
 fn line_glyph(kind: LineKind) -> (&'static str, egui::Color32) {
     match kind {
-        LineKind::Same => (" ", DARK.text_muted),
-        LineKind::Removed => ("−", DARK.bad),
-        LineKind::Added => ("+", DARK.ok),
+        LineKind::Same => (" ", palette().text_muted),
+        LineKind::Removed => ("−", palette().bad),
+        LineKind::Added => ("+", palette().ok),
     }
 }
 
@@ -167,7 +167,7 @@ fn paint_side(
     let painter = ui.painter().with_clip_rect(clip);
     let Some(line) = line else {
         if !filled {
-            painter.rect_filled(rect, 0.0, DARK.bg_faint);
+            painter.rect_filled(rect, 0.0, palette().bg_faint);
         }
         return;
     };
@@ -183,7 +183,7 @@ fn paint_side(
             egui::Align2::RIGHT_CENTER,
             number.to_string(),
             meta,
-            DARK.text_weak,
+            palette().text_weak,
         );
     }
     let (glyph, glyph_color) = line_glyph(line.kind);
@@ -196,9 +196,9 @@ fn paint_side(
         glyph_color,
     );
     let color = match line.kind {
-        LineKind::Same => DARK.code_text,
-        LineKind::Removed => DARK.bad,
-        LineKind::Added => DARK.ok,
+        LineKind::Same => palette().code_text,
+        LineKind::Removed => palette().bad,
+        LineKind::Added => palette().ok,
     };
     let glyph_width = ui.ctx().fonts_mut(|fonts| fonts.glyph_width(&code, '0'));
     let start = rect.left() + code_inset(number_width, glyph_width);
@@ -216,14 +216,14 @@ fn paint_side(
 /// A hunk's header row: where it starts in each text.
 fn paint_hunk(ui: &Ui, rect: Rect, old_line: Option<usize>, new_line: Option<usize>) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    painter.rect_filled(rect, 0.0, DARK.bg_faint);
+    painter.rect_filled(rect, 0.0, palette().bg_faint);
     let at = |line: Option<usize>| line.map_or_else(|| "–".to_owned(), |line| line.to_string());
     painter.text(
         pos2(rect.left() + tokens::S2, rect.center().y),
         egui::Align2::LEFT_CENTER,
         format!("@@ old line {} · new line {}", at(old_line), at(new_line)),
         fonts::code_meta(),
-        DARK.text_muted,
+        palette().text_muted,
     );
 }
 
@@ -329,7 +329,7 @@ pub(super) fn diff_lines(
             let galley = painter.layout_no_wrap(
                 format!("{label} · {name}"),
                 fonts::caption(),
-                DARK.text_muted,
+                palette().text_muted,
             );
             painter
                 .with_clip_rect(Rect::from_x_y_ranges(
@@ -339,7 +339,7 @@ pub(super) fn diff_lines(
                 .galley(
                     pos2(left, rect.center().y - galley.size().y / 2.0),
                     galley,
-                    DARK.text_muted,
+                    palette().text_muted,
                 );
         }
     }
@@ -420,7 +420,7 @@ pub(super) fn diff_lines(
                             ui.painter().vline(
                                 half.right(),
                                 rect.y_range(),
-                                egui::Stroke::new(tokens::HAIRLINE, DARK.line),
+                                egui::Stroke::new(tokens::HAIRLINE, palette().line),
                             );
                             [left, right_line]
                                 .iter()
@@ -446,7 +446,7 @@ pub(super) fn diff_lines(
                     if response.hovered() && !shown.is_empty() {
                         let tip = shown.join("\n").replace('\t', "    ");
                         response.clone().on_hover_ui(|ui| {
-                            ui.label(text::code(tip).color(DARK.code_text));
+                            ui.label(text::code(tip).color(palette().code_text));
                         });
                     }
                     if response.clicked() || response.double_clicked() {

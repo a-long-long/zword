@@ -7,7 +7,8 @@ use super::windows::Detachable;
 use super::*;
 use crate::pane_layout;
 use crate::rails::Rail;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::i18n;
+use crate::theme::{palette, fonts, text, tokens, widgets};
 
 impl ZwordApp {
     pub(super) fn status_extra(&self) -> status_bar::Extra {
@@ -50,8 +51,13 @@ impl ZwordApp {
                     ),
                 )
             }),
-            tabs: (self.tabs.len() > 1)
-                .then(|| format!("{loaded} of {} tabs loaded", self.tabs.len())),
+            tabs: (self.tabs.len() > 1).then(|| {
+                if i18n::is_chinese() {
+                    format!("已加载 {loaded}/{} 个标签页", self.tabs.len())
+                } else {
+                    format!("{loaded} of {} tabs loaded", self.tabs.len())
+                }
+            }),
         }
     }
 
@@ -126,33 +132,44 @@ impl ZwordApp {
         ui.label(
             RichText::new("Zword")
                 .font(fonts::sans_semibold(29.0))
-                .color(DARK.text_strong),
+                .color(palette().text_strong),
         );
         ui.add_space(tokens::S6);
         let shortcut = shortcuts::native(shortcuts::OPEN);
         let open = ui.add_sized(
             [196.0_f32.min(ui.available_width()), 38.0],
             egui::Button::new(
-                RichText::new("Open a binary…")
+                RichText::new(i18n::tr("Open a binary…"))
                     .font(fonts::sans_semibold(14.0))
-                    .color(DARK.bg_code),
+                    .color(palette().bg_code),
             )
-            .fill(DARK.text_strong)
+            .fill(palette().text_strong)
             .stroke(egui::Stroke::NONE)
             .corner_radius(5.0),
         );
         widgets::focus_ring(ui, &open);
         if open
-            .on_hover_text(format!("Open a binary ({shortcut})"))
+            .on_hover_text(if i18n::is_chinese() {
+                format!("打开二进制文件（{shortcut}）")
+            } else {
+                format!("Open a binary ({shortcut})")
+            })
             .clicked()
         {
             self.pick_files();
         }
         ui.add_space(tokens::S2);
-        ui.label(text::ui(format!("Drop files here or press {shortcut}")).color(DARK.text_muted));
+        ui.label(
+            text::ui(if i18n::is_chinese() {
+                format!("将文件拖放到此处，或按 {shortcut}")
+            } else {
+                format!("Drop files here or press {shortcut}")
+            })
+            .color(palette().text_muted),
+        );
         if let Some(error) = &self.home.activity.last_error {
             ui.add_space(tokens::S5);
-            ui.label(text::ui(error).color(DARK.bad));
+            ui.label(text::ui(error).color(palette().bad));
             if ui.add(widgets::action("Engine settings…")).clicked() {
                 self.show_settings = true;
             }
@@ -220,7 +237,7 @@ impl ZwordApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 refresh = ui
                     .add(widgets::small_action("Refresh"))
-                    .on_hover_text("Look for agent sessions again")
+                    .on_hover_text(i18n::tr("Look for agent sessions again"))
                     .clicked();
             });
         });
@@ -231,11 +248,19 @@ impl ZwordApp {
             let session = ui.add(widgets::action(&label));
             widgets::focus_ring(ui, &session);
             if session
-                .on_hover_text(format!(
-                    "{}, {}. Click to attach.",
-                    text::counted(entry.clients.len(), "client", "clients"),
-                    text::counted(entry.open_binaries.len(), "artifact", "artifacts")
-                ))
+                .on_hover_text(if i18n::is_chinese() {
+                    format!(
+                        "{}，{}。点击连接。",
+                        text::counted(entry.clients.len(), "client", "clients"),
+                        text::counted(entry.open_binaries.len(), "artifact", "artifacts")
+                    )
+                } else {
+                    format!(
+                        "{}, {}. Click to attach.",
+                        text::counted(entry.clients.len(), "client", "clients"),
+                        text::counted(entry.open_binaries.len(), "artifact", "artifacts")
+                    )
+                })
                 .clicked()
             {
                 chosen = Some(entry.session_id.clone());
@@ -509,7 +534,11 @@ fn section(ui: &mut Ui, title: &str) {
 
 /// "Drop to open 3 files".
 pub(super) fn drop_label(files: usize) -> String {
-    format!("Drop to open {}", text::counted(files, "file", "files"))
+    if i18n::is_chinese() {
+        format!("拖放以打开 {}", text::counted(files, "file", "files"))
+    } else {
+        format!("Drop to open {}", text::counted(files, "file", "files"))
+    }
 }
 
 /// While files are dragged over the window: dim it, outline it in
@@ -527,11 +556,11 @@ pub(super) fn drop_overlay(ctx: &egui::Context) {
 }
 
 fn paint_drop_overlay(painter: &egui::Painter, rect: egui::Rect, files: usize) {
-    painter.rect_filled(rect, 0.0, DARK.bg_code.gamma_multiply(0.86));
+    painter.rect_filled(rect, 0.0, palette().bg_code.gamma_multiply(0.86));
     painter.rect_stroke(
         rect.shrink(tokens::S4),
         0.0,
-        egui::Stroke::new(tokens::HAIRLINE, DARK.focus),
+        egui::Stroke::new(tokens::HAIRLINE, palette().focus),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -539,7 +568,7 @@ fn paint_drop_overlay(painter: &egui::Painter, rect: egui::Rect, files: usize) {
         egui::Align2::CENTER_CENTER,
         drop_label(files),
         fonts::header(),
-        DARK.text_strong,
+        palette().text_strong,
     );
 }
 
@@ -578,6 +607,7 @@ impl eframe::App for ZwordApp {
         let ctx = ui.ctx().clone();
         self.track_window(frame);
         self.zoom = ctx.zoom_factor();
+        crate::i18n::set_language(self.settings.language);
         settings::apply_appearance(&ctx, &self.settings);
         self.poll_discovery();
         self.poll_tabs(&ctx);
@@ -625,7 +655,7 @@ impl eframe::App for ZwordApp {
             });
             // Flush: the panes draw their own surfaces and insets.
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(DARK.bg_panel))
+                .frame(egui::Frame::NONE.fill(palette().bg_panel))
                 .show(ui, |ui| {
                     ui.push_id(("tab", tab.uid), |ui| tab.panes_with(ui, plan.inspector));
                 });
@@ -644,7 +674,7 @@ impl eframe::App for ZwordApp {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::central_panel(ui.style())
-                        .fill(DARK.bg_code)
+                        .fill(palette().bg_code)
                         .inner_margin(egui::Margin::symmetric(tokens::S6 as i8, tokens::S5 as i8)),
                 )
                 .show(ui, |ui| self.start_screen(ui));
@@ -734,7 +764,7 @@ mod tests {
         assert!(out.shapes.iter().any(|clipped| matches!(
             &clipped.shape,
             egui::Shape::Rect(rect)
-                if rect.stroke == egui::Stroke::new(tokens::HAIRLINE, DARK.focus)
+                if rect.stroke == egui::Stroke::new(tokens::HAIRLINE, palette().focus)
         )));
         // Nothing while no file is dragged over.
         let mut out = ctx.run_ui(input(0), |ui| drop_overlay(ui.ctx()));

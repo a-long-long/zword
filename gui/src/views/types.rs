@@ -30,7 +30,7 @@ use crate::mcp::types::{
 };
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::types::TypeWrite;
 
@@ -94,11 +94,11 @@ impl TypesEvent {
 /// The provenance mark for a source, its color and tooltip.
 pub fn source_mark(ui: &mut Ui, source: TypeSource) -> egui::Response {
     let color = match source {
-        TypeSource::DebugInfo => DARK.observed,
-        TypeSource::Inferred => DARK.inferred,
-        TypeSource::DebugInfoForced | TypeSource::Unverified => DARK.warn,
-        TypeSource::Builtin => DARK.text_weak,
-        TypeSource::Declared | TypeSource::Imported => DARK.text_muted,
+        TypeSource::DebugInfo => palette().observed,
+        TypeSource::Inferred => palette().inferred,
+        TypeSource::DebugInfoForced | TypeSource::Unverified => palette().warn,
+        TypeSource::Builtin => palette().text_weak,
+        TypeSource::Declared | TypeSource::Imported => palette().text_muted,
     };
     ui.label(text::caption(source_text(source)).color(color))
         .on_hover_text(source.tip())
@@ -396,7 +396,7 @@ impl TypesView {
                     }
                     (None, true) => format!("No {} are stored.", self.filter.label().to_lowercase()),
                 };
-                ui.add(egui::Label::new(text::caption(message).color(DARK.text_muted)).wrap());
+                ui.add(egui::Label::new(text::caption(message).color(palette().text_muted)).wrap());
             }
             return event;
         }
@@ -588,7 +588,7 @@ impl TypesView {
                     0 => {
                         cell(
                             ui,
-                            text::caption(row.kind.label()).color(DARK.text_muted),
+                            text::caption(row.kind.label()).color(palette().text_muted),
                             None,
                         );
                     }
@@ -605,7 +605,7 @@ impl TypesView {
                     }
                     _ => {
                         let by = row.by.as_deref().unwrap_or_default();
-                        cell(ui, text::caption(by).color(DARK.text_weak), None);
+                        cell(ui, text::caption(by).color(palette().text_weak), None);
                     }
                 }
             },
@@ -718,7 +718,7 @@ impl TypesView {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 source_mark(ui, row.source);
                 if let Some(revision) = row.revision {
-                    ui.label(text::caption(format!("revision {revision}")).color(DARK.text_weak));
+                    ui.label(text::caption(format!("revision {revision}")).color(palette().text_weak));
                 }
             });
         });
@@ -783,8 +783,8 @@ impl TypesView {
         } else {
             format!("The pseudocode shows the engine's own type again; Undo ({undo}) puts it back.")
         };
-        ui.label(text::caption(note).color(DARK.text_muted));
-        ui.label(text::ui(format!("Remove {}?", row_title(&row))).color(DARK.text_strong));
+        ui.label(text::caption(note).color(palette().text_muted));
+        ui.label(text::ui(format!("Remove {}?", row_title(&row))).color(palette().text_strong));
         match pressed {
             Some(widgets::DialogButton::Primary) => {
                 self.remove_error = None;

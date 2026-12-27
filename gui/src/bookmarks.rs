@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::mcp::tools::{AnnotationQuery, Status, hex, parse_address};
 use crate::remote::Remote;
 use crate::theme::widgets::DialogButton;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::views::annotation::{changed_elsewhere, conflict_buttons};
 use crate::views::inspection::Action;
 use crate::worker::Worker;
@@ -635,7 +635,7 @@ impl Bookmarks {
             .spacing([tokens::S4, tokens::S2])
             .show(ui, |ui| {
                 ui.label(text::ui("Address"));
-                ui.label(text::code(text::addr(draft.address)).color(DARK.observed));
+                ui.label(text::code(text::addr(draft.address)).color(palette().observed));
                 ui.end_row();
                 ui.label(text::ui("Label"));
                 let label = ui.add(
@@ -691,7 +691,7 @@ impl Bookmarks {
 fn ui_width(ui: &Ui, label: &str) -> f32 {
     let galley =
         ui.painter()
-            .layout_no_wrap(label.to_owned(), crate::theme::fonts::ui(), DARK.text);
+            .layout_no_wrap(label.to_owned(), crate::theme::fonts::ui(), palette().text);
     (galley.size().x + 2.0).ceil()
 }
 
@@ -762,7 +762,7 @@ fn bookmark_table(ui: &mut Ui, bookmarks: &[Bookmark]) -> (Option<Action>, RowPi
                         cell(
                             ui,
                             text::code(text::addr_col(bookmark.address, digits))
-                                .color(DARK.observed),
+                                .color(palette().observed),
                             Some(&format!("Go to {}", text::addr(bookmark.address))),
                         );
                     }
@@ -781,7 +781,7 @@ fn bookmark_table(ui: &mut Ui, bookmarks: &[Bookmark]) -> (Option<Action>, RowPi
                                 Layout::left_to_right(Align::Center),
                                 |ui| cell(ui, text::ui(label), hover.as_deref()),
                             );
-                            ui.label(text::caption("Agent").color(DARK.inferred))
+                            ui.label(text::caption("Agent").color(palette().inferred))
                                 .on_hover_text("An agent stated this");
                         } else {
                             cell(ui, text::ui(label), hover.as_deref());
@@ -789,7 +789,7 @@ fn bookmark_table(ui: &mut Ui, bookmarks: &[Bookmark]) -> (Option<Action>, RowPi
                     }
                     2 => {
                         if let Some(note) = &bookmark.note {
-                            cell(ui, text::caption(note).color(DARK.comment), None);
+                            cell(ui, text::caption(note).color(palette().comment), None);
                         }
                     }
                     _ => {

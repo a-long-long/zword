@@ -14,7 +14,7 @@ use egui::{Align, Context, Id, Layout, RichText, Ui};
 
 use crate::mcp::locate::{self, Found};
 use crate::model::Settings;
-use crate::theme::{self, DARK, fonts, text, tokens, widgets};
+use crate::theme::{self, palette, fonts, text, tokens, widgets};
 
 /// The width of the path fields.
 const FIELD_W: f32 = 440.0;
@@ -76,12 +76,21 @@ impl Effective {
 
     /// [`Effective::line`] with the path written as `path`.
     fn line_with(&self, what: &str, path: &str) -> String {
-        if self.found {
-            format!("Using {path} ({})", self.source.note())
+        let note = crate::i18n::tr(self.source.note());
+        if crate::i18n::is_chinese() {
+            if self.found {
+                format!("正在使用 {path}（{note}）")
+            } else if matches!(self.source, Source::Search(_)) {
+                format!("{path} 未找到（不在 zword-gui 旁，也不在 PATH 中）")
+            } else {
+                format!("{what} 未找到于 {path}（{note}）")
+            }
+        } else if self.found {
+            format!("Using {path} ({note})")
         } else if matches!(self.source, Source::Search(_)) {
             format!("{path} not found next to zword-gui or on PATH")
         } else {
-            format!("{what} not found at {path} ({})", self.source.note())
+            format!("{what} not found at {path} ({note})")
         }
     }
 }
@@ -181,11 +190,15 @@ pub fn discard_draft(ctx: &Context) {
 }
 
 /// Apply the appearance settings: the code size (CODE, CODE_BOLD and the
-/// Monospace text style). Cheap when nothing changed; call every frame.
+/// Monospace text style) and the theme. Cheap when nothing changed; call
+/// every frame.
 pub fn apply_appearance(ctx: &Context, settings: &Settings) {
     let size = settings.code_size();
     if theme::code_size(ctx) != size {
         theme::set_code_size(ctx, size);
+    }
+    if theme::theme_choice() != settings.theme {
+        theme::set_theme(ctx, settings.theme);
     }
 }
 
@@ -254,7 +267,7 @@ fn section(ui: &mut Ui, title: &str) {
 fn note(ui: &mut Ui, line: &str, bad: bool) {
     let caption = text::caption(line);
     let caption = if bad {
-        caption.color(DARK.bad)
+        caption.color(palette().bad)
     } else {
         caption
     };
@@ -268,7 +281,7 @@ fn path_note(ui: &mut Ui, effective: &Effective, what: &str) {
     let width = ui.available_width();
     let fits = |line: &str| {
         ui.painter()
-            .layout_no_wrap(line.to_owned(), fonts::caption(), DARK.text_muted)
+            .layout_no_wrap(line.to_owned(), fonts::caption(), palette().text_muted)
             .size()
             .x
             <= width
@@ -293,7 +306,7 @@ fn path_note(ui: &mut Ui, effective: &Effective, what: &str) {
     let caption = if effective.found {
         caption
     } else {
-        caption.color(DARK.bad)
+        caption.color(palette().bad)
     };
     ui.add(egui::Label::new(caption).truncate())
         .on_hover_text(full);
@@ -445,6 +458,19 @@ fn contents(ui: &mut Ui, draft: &mut Settings, overrides: Overrides<'_>) {
 
     section(ui, "Appearance");
     ui.horizontal(|ui| {
+        ui.label(text::ui("Theme"));
+        for theme in theme::ThemeChoice::ALL {
+            ui.selectable_value(&mut draft.theme, theme, text::ui(theme.label()));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(text::ui("Language"));
+        for language in crate::i18n::Language::ALL {
+            ui.selectable_value(&mut draft.language, language, text::ui(language.label()));
+        }
+    });
+    ui.add_space(tokens::S4);
+    ui.horizontal(|ui| {
         ui.label(text::ui("Code font size"));
         let size = ui.add(
             egui::DragValue::new(&mut draft.code_size)
@@ -465,7 +491,7 @@ fn contents(ui: &mut Ui, draft: &mut Settings, overrides: Overrides<'_>) {
     draft.code_size = draft.code_size.round();
     // A sample at the draft size, so the change shows before Apply.
     egui::Frame::NONE
-        .fill(DARK.bg_code)
+        .fill(palette().bg_code)
         .inner_margin(egui::Margin::symmetric(tokens::S3 as i8, tokens::S1 as i8))
         .show(ui, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
@@ -473,17 +499,17 @@ fn contents(ui: &mut Ui, draft: &mut Settings, overrides: Overrides<'_>) {
                 ui.label(
                     RichText::new("100000638")
                         .font(fonts::mono(size))
-                        .color(DARK.observed),
+                        .color(palette().observed),
                 );
                 ui.label(
                     RichText::new("bl")
                         .font(fonts::mono_bold(size))
-                        .color(DARK.keyword),
+                        .color(palette().keyword),
                 );
                 ui.label(
                     RichText::new("_compare_names(v1, v2);")
                         .font(fonts::mono(size))
-                        .color(DARK.code_text),
+                        .color(palette().code_text),
                 );
             });
         });

@@ -34,7 +34,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::XrefTarget;
 use crate::overview::{Col, Measure, cell, error_line, status_badge};
 use crate::remote::Remote;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 use crate::worker::Worker;
 
 /// The pages of one source's class list.
@@ -543,7 +543,7 @@ impl ClassBrowser {
                 widgets::subheader(ui, self.source.label());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(text::caption("Partly inferred").color(DARK.inferred))
+                ui.label(text::caption("Partly inferred").color(palette().inferred))
                     .on_hover_text(self.source.provenance());
                 let list = self.list();
                 if list.pending.is_some() {
@@ -1004,9 +1004,9 @@ impl View<'_> {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(GLYPH_W, tokens::ROW), Sense::click());
                 let color = if response.hovered() {
-                    DARK.text_strong
+                    palette().text_strong
                 } else {
-                    DARK.text_muted
+                    palette().text_muted
                 };
                 ui.painter().text(
                     rect.center(),
@@ -1018,16 +1018,16 @@ impl View<'_> {
                 if response.clicked() {
                     pick = Some(CellPick::Toggle);
                 }
-                let mut parts = vec![(name.as_str(), code, DARK.code_text)];
+                let mut parts = vec![(name.as_str(), code, palette().code_text)];
                 let suffix = suffix.as_ref().map(|s| format!("  {s}"));
                 if let Some(suffix) = &suffix {
-                    parts.push((suffix.as_str(), fonts::caption(), DARK.text_muted));
+                    parts.push((suffix.as_str(), fonts::caption(), palette().text_muted));
                 }
                 let mark = class
                     .partial
                     .then(|| format!("  {} Partial", text::WARN_GLYPH));
                 if let Some(mark) = &mark {
-                    parts.push((mark.as_str(), fonts::caption(), DARK.warn));
+                    parts.push((mark.as_str(), fonts::caption(), palette().warn));
                 }
                 cell(ui, text::baseline_job(&parts), Some(&class_tip(class)));
             }
@@ -1035,19 +1035,19 @@ impl View<'_> {
                 ui.add_space(GLYPH_W);
                 let color = match member.kind {
                     MemberKind::Base | MemberKind::Derived if member.class.is_some() => {
-                        DARK.text_strong
+                        palette().text_strong
                     }
-                    MemberKind::VTable | MemberKind::Record => DARK.observed_bytes,
-                    _ if member.function => DARK.code_text,
-                    _ => DARK.text,
+                    MemberKind::VTable | MemberKind::Record => palette().observed_bytes,
+                    _ if member.function => palette().code_text,
+                    _ => palette().text,
                 };
                 let mut parts = vec![(name.as_str(), code, color)];
                 let suffix = suffix.as_ref().map(|s| format!("  {s}"));
                 if let Some(suffix) = &suffix {
                     let tone = if member.inferred && member.kind == MemberKind::Slot {
-                        DARK.inferred
+                        palette().inferred
                     } else {
-                        DARK.text_muted
+                        palette().text_muted
                     };
                     parts.push((suffix.as_str(), fonts::caption(), tone));
                 }
@@ -1067,7 +1067,7 @@ impl View<'_> {
                 if ui.add(widgets::small_action("Retry")).clicked() {
                     pick = Some(CellPick::Meta);
                 }
-                cell(ui, text::caption(name).color(DARK.bad), Some(message));
+                cell(ui, text::caption(name).color(palette().bad), Some(message));
             }
             RowKind::More { .. } => {
                 ui.add_space(GLYPH_W);
@@ -1090,21 +1090,21 @@ impl View<'_> {
                 match (class.source, class.inferred) {
                     (_, true) => (
                         "Inferred",
-                        DARK.inferred,
+                        palette().inferred,
                         "A vtable without RTTI, found from code that stores its address",
                     ),
                     (ClassSource::Cpp, false) => (
                         "RTTI",
-                        DARK.observed,
+                        palette().observed,
                         "Read from the image's RTTI structures and symbols",
                     ),
-                    _ => ("Metadata", DARK.observed, "Read from the image's metadata"),
+                    _ => ("Metadata", palette().observed, "Read from the image's metadata"),
                 }
             }
             RowKind::Member(member) if member.inferred => {
-                ("Inferred", DARK.inferred, inferred_why(member))
+                ("Inferred", palette().inferred, inferred_why(member))
             }
-            RowKind::Member(_) => ("Observed", DARK.observed, "Read from the image"),
+            RowKind::Member(_) => ("Observed", palette().observed, "Read from the image"),
             _ => return,
         };
         cell(ui, text::caption(word).color(color), Some(tip));
@@ -1116,9 +1116,9 @@ impl View<'_> {
         };
         let code = matches!(&self.rows[index].kind, RowKind::Member(m) if m.function);
         let color = if code {
-            DARK.observed
+            palette().observed
         } else {
-            DARK.observed_bytes
+            palette().observed_bytes
         };
         cell(
             ui,

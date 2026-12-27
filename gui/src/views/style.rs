@@ -7,37 +7,14 @@
 use egui::{Button, Color32, Context, Response, RichText, Ui};
 
 use crate::mcp::tools::Status;
-use crate::theme::{self, DARK, text, tokens, widgets};
+use crate::theme::{self, text, tokens, widgets};
 
-pub const CODE_BG: Color32 = DARK.bg_code;
-pub const DIVIDER: Color32 = DARK.line;
-pub const FOCUS: Color32 = DARK.focus;
-
-pub const OBSERVED: Color32 = DARK.observed;
-pub const OBSERVED_BYTES: Color32 = DARK.observed_bytes;
-pub const INFERRED: Color32 = DARK.inferred;
-pub const INFERRED_TYPE: Color32 = DARK.inferred_type;
-pub const INFERRED_TEXT: Color32 = DARK.code_text;
-pub const COMMENT: Color32 = DARK.comment;
-pub const ASSUMPTION: Color32 = DARK.assumption;
-pub const LITERAL: Color32 = DARK.literal;
-pub const HIGHLIGHT: Color32 = DARK.highlight;
-pub const SELECT: Color32 = DARK.select;
-
-pub const OK: Color32 = DARK.ok;
-/// A warning: a distinct hue from `INFERRED`, shown with ▲.
-pub const WARN: Color32 = DARK.warn;
-pub const BAD: Color32 = DARK.bad;
-pub const MUTED: Color32 = DARK.text_muted;
+pub const HEADER_SIZE: f32 = tokens::HEADER;
 
 /// Fonts, type scale, spacing and colours, in both theme slots.
 pub fn install(ctx: &Context) {
     theme::install(ctx);
 }
-
-/// Section headers: small, left-aligned, over a 1px rule.
-pub const HEADER_SIZE: f32 = tokens::HEADER;
-pub const HEADER_TEXT: Color32 = DARK.text_strong;
 
 /// A section or dialog header in the classic look: HEADER text on the
 /// left, then a 1px rule across the width (no big centred titles).
@@ -68,15 +45,7 @@ pub fn rule(ui: &mut Ui) {
     widgets::rule(ui);
 }
 
-/// Tabs: the active one is marked by a bright 2px line on top, a lighter
-/// fill and 1px edges, in the file tab strip and in view tab rows. The
-/// line is neutral (near white) so it never reads as a group's colour.
-pub const ACTIVE_LINE: Color32 = DARK.text_strong;
-pub const ACTIVE_FILL: Color32 = DARK.active_fill;
-pub const ACTIVE_EDGE: Color32 = DARK.line_strong;
 pub const ACTIVE_LINE_WIDTH: f32 = tokens::ACTIVE_LINE;
-pub const TAB_TEXT: Color32 = DARK.text_muted;
-pub const TAB_TEXT_ACTIVE: Color32 = DARK.text_strong;
 
 /// The view tabs that stay in place: a fixed prefix (see
 /// [`widgets::fit_tabs`]).
@@ -137,7 +106,7 @@ pub fn badge_label(prefix: &str, status: &Status) -> egui::Label {
 
 /// "Partial", "▲ Analysis: Partial".
 pub fn badge_text(prefix: &str, status: &Status) -> String {
-    let label = text::sentence_case(status.label());
+    let label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     let text = if prefix.is_empty() {
         label
     } else {
@@ -169,6 +138,7 @@ pub fn spaced_bytes(hex: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::palette;
 
     #[test]
     fn widgets_windows_and_menus_are_square_and_flat() {
@@ -186,7 +156,7 @@ mod tests {
         assert_eq!(visuals.window_corner_radius, egui::CornerRadius::ZERO);
         assert_eq!(visuals.menu_corner_radius, egui::CornerRadius::ZERO);
         assert_eq!(visuals.popup_shadow, egui::Shadow::NONE);
-        assert_eq!(visuals.panel_fill, DARK.bg_panel);
+        assert_eq!(visuals.panel_fill, palette().bg_panel);
     }
 
     #[test]
@@ -257,7 +227,7 @@ mod tests {
                 .iter()
                 .map(|(_, label)| {
                     ui.painter()
-                        .layout_no_wrap((*label).to_owned(), theme::fonts::ui(), TAB_TEXT)
+                        .layout_no_wrap((*label).to_owned(), theme::fonts::ui(), palette().text_muted)
                         .size()
                         .x
                         + 2.0 * tokens::TAB_PAD_X

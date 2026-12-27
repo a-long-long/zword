@@ -1,8 +1,8 @@
 //! The "classic" look: dense, square, 1px rules, small left-aligned
-//! headers, a dark theme.
+//! headers, in a light theme by default (with a dark alternative).
 //!
 //! - [`tokens`]: the type scale, spacing and metrics.
-//! - [`palette`]: colour tokens ([`palette::DARK`]).
+//! - [`palette`]: colour tokens ([`palette::LIGHT`], [`palette::DARK`]).
 //! - [`fonts`]: the bundled faces and font IDs.
 //! - [`text`]: `RichText` for each step of the type scale, and formatters
 //!   for addresses, counts, key hints, statuses and errors.
@@ -11,9 +11,9 @@
 //!
 //! The item context menu (`crate::item_menu`) builds on these.
 //!
-//! [`install`] puts all of it into both egui theme slots, so a system
-//! appearance switch keeps the look. Views never set a size, family or
-//! colour of their own: they take them from here.
+//! [`install`] puts the active palette into both egui theme slots, so a
+//! system appearance switch keeps the look. Views never set a size, family
+//! or colour of their own: they take them from here.
 
 pub mod fonts;
 #[cfg(test)]
@@ -23,23 +23,98 @@ pub mod text;
 pub mod tokens;
 pub mod widgets;
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use egui::{Color32, Context, CornerRadius, FontId, Margin, Shadow, Stroke, Style, TextStyle};
+use serde::{Deserialize, Serialize};
 
-pub use palette::{DARK, Palette};
+pub use palette::{DARK, LIGHT, Palette};
 
-/// The palette in use.
-pub const fn palette() -> &'static Palette {
-    &DARK
+/// The interface theme the user picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    #[default]
+    Light,
+    Dark,
 }
 
-/// Install fonts, text styles, spacing and colours. Both the dark and the
-/// light slot get the same classic dark style, and the theme is pinned to
-/// dark.
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 2] = [ThemeChoice::Light, ThemeChoice::Dark];
+
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            ThemeChoice::Light => &LIGHT,
+            ThemeChoice::Dark => &DARK,
+        }
+    }
+
+    pub fn egui_theme(self) -> egui::Theme {
+        match self {
+            ThemeChoice::Light => egui::Theme::Light,
+            ThemeChoice::Dark => egui::Theme::Dark,
+        }
+    }
+
+    /// The theme's name in the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::Light => "Light",
+            ThemeChoice::Dark => "Dark",
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+/// The theme in use. Light is the default.
+pub fn theme_choice() -> ThemeChoice {
+    if ACTIVE_THEME.load(Ordering::Relaxed) == 1 {
+        ThemeChoice::Dark
+    } else {
+        ThemeChoice::Light
+    }
+}
+
+/// The palette in use.
+pub fn palette() -> &'static Palette {
+    theme_choice().palette()
+}
+
+/// Install fonts, text styles, spacing and colours. Both theme slots get
+/// the active palette, and the theme follows [`theme_choice`].
 pub fn install(ctx: &Context) {
     ctx.set_fonts(fonts::definitions());
-    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_theme(theme_preference());
     ctx.all_styles_mut(apply);
     ctx.add_plugin(widgets::FlashPlugin);
+}
+
+fn theme_preference() -> egui::ThemePreference {
+    match theme_choice() {
+        ThemeChoice::Light => egui::ThemePreference::Light,
+        ThemeChoice::Dark => egui::ThemePreference::Dark,
+    }
+}
+
+/// Remember the theme choice without touching any context, for the next
+/// [`install`].
+pub fn set_choice(theme: ThemeChoice) {
+    ACTIVE_THEME.store(
+        match theme {
+            ThemeChoice::Light => 0,
+            ThemeChoice::Dark => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Switch the palette in use and repaint every style slot with it.
+pub fn set_theme(ctx: &Context, theme: ThemeChoice) {
+    set_choice(theme);
+    ctx.set_theme(theme_preference());
+    ctx.all_styles_mut(apply);
+    ctx.request_repaint();
 }
 
 /// Apply the classic look to one style.
@@ -107,11 +182,20 @@ pub fn code_size(ctx: &Context) -> f32 {
     code_size_of(&ctx.global_style())
 }
 
-/// The classic visuals.
+/// The classic visuals for the palette in use.
 pub fn visuals() -> egui::Visuals {
-    let p = &DARK;
-    let mut v = egui::Visuals::dark();
-    v.dark_mode = true;
+    visuals_for(palette(), theme_choice())
+}
+
+/// The classic visuals for a palette and theme.
+pub fn visuals_for(p: &Palette, theme: ThemeChoice) -> egui::Visuals {
+    let light = theme == ThemeChoice::Light;
+    let mut v = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.dark_mode = !light;
     v.override_text_color = None;
     v.weak_text_color = Some(p.text_weak);
     v.panel_fill = p.bg_panel;
@@ -192,19 +276,20 @@ pub fn visuals() -> egui::Visuals {
 /// Text colour of a status: `ok`, `warn`, `bad` or muted.
 pub fn status_color(status: &crate::mcp::tools::Status) -> Color32 {
     use crate::mcp::tools::Status;
+    let p = palette();
     match status {
-        Status::Complete => DARK.ok,
-        Status::Partial | Status::Preparing | Status::Busy => DARK.warn,
-        Status::Failed => DARK.bad,
+        Status::Complete => p.ok,
+        Status::Partial | Status::Preparing | Status::Busy => p.warn,
+        Status::Failed => p.bad,
         Status::Unsupported | Status::NotFound | Status::Missing | Status::Other(_) => {
-            DARK.text_muted
+            p.text_muted
         }
     }
 }
 
 /// Whether a status is shown with the warning glyph.
 pub fn status_warns(status: &crate::mcp::tools::Status) -> bool {
-    status_color(status) == DARK.warn
+    status_color(status) == palette().warn
 }
 
 #[cfg(test)]
@@ -235,10 +320,10 @@ mod tests {
         assert_eq!(v.menu_corner_radius, CornerRadius::ZERO);
         assert_eq!(v.window_shadow, Shadow::NONE);
         assert_eq!(v.popup_shadow, Shadow::NONE);
-        assert_eq!(v.panel_fill, DARK.bg_panel);
+        assert_eq!(v.panel_fill, palette().bg_panel);
         // Body text is the `text` token, not egui's grey 140.
-        assert_eq!(v.text_color(), DARK.text);
-        assert_eq!(v.weak_text_color(), DARK.text_weak);
+        assert_eq!(v.text_color(), palette().text);
+        assert_eq!(v.weak_text_color(), palette().text_weak);
         assert_eq!(style.spacing.item_spacing, egui::vec2(6.0, 2.0));
         assert_eq!(style.spacing.interact_size.y, 18.0);
     }
@@ -247,12 +332,28 @@ mod tests {
     fn both_theme_slots_carry_the_classic_scale() {
         let ctx = Context::default();
         install(&ctx);
-        assert_classic(&ctx.style_of(egui::Theme::Dark));
         assert_classic(&ctx.style_of(egui::Theme::Light));
+        assert_classic(&ctx.style_of(egui::Theme::Dark));
         assert_classic(&ctx.global_style());
-        // A system switch to light keeps the look.
-        ctx.set_theme(egui::Theme::Light);
+        // A system switch to the other theme keeps the look.
+        ctx.set_theme(egui::Theme::Dark);
         assert_classic(&ctx.global_style());
+    }
+
+    #[test]
+    fn theme_choice_switches_the_palette_and_restores_light() {
+        let ctx = Context::default();
+        install(&ctx);
+        assert_eq!(theme_choice(), ThemeChoice::Light);
+        assert_eq!(palette(), &LIGHT);
+        set_theme(&ctx, ThemeChoice::Dark);
+        assert_eq!(theme_choice(), ThemeChoice::Dark);
+        assert_eq!(palette(), &DARK);
+        assert_eq!(ctx.global_style().visuals.panel_fill, DARK.bg_panel);
+        set_theme(&ctx, ThemeChoice::Light);
+        assert_eq!(theme_choice(), ThemeChoice::Light);
+        assert_eq!(palette(), &LIGHT);
+        assert_eq!(ctx.global_style().visuals.panel_fill, LIGHT.bg_panel);
     }
 
     #[test]
@@ -298,6 +399,6 @@ mod tests {
         use crate::mcp::tools::Status;
         assert!(status_warns(&Status::Partial));
         assert!(!status_warns(&Status::Complete));
-        assert_ne!(status_color(&Status::Partial), DARK.inferred);
+        assert_ne!(status_color(&Status::Partial), palette().inferred);
     }
 }

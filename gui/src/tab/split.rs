@@ -18,7 +18,7 @@ use super::input::CursorKey;
 use super::panes::{Pane, Viewport, code_pane_header, plate_rows};
 use super::*;
 use crate::item_menu::{ItemAction, ItemTarget};
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 
 /// The shortest a half may get: its view tabs, a header and a few rows.
 pub(super) const MIN_HALF: f32 = tokens::VIEW_TAB_H + tokens::HEADER_H + 4.0 * tokens::ROW;
@@ -109,7 +109,7 @@ pub(super) fn split_rule(ui: &mut Ui, whole: Rect, upper: f32, fraction: &mut f3
         y + tokens::HAIRLINE / 2.0,
         egui::Stroke::new(
             tokens::HAIRLINE,
-            if active { DARK.line_strong } else { DARK.line },
+            if active { palette().line_strong } else { palette().line },
         ),
     );
 }
@@ -311,7 +311,7 @@ impl Tab {
                 (rect.top() + tokens::VIEW_TAB_H)..=rect.bottom().min(outer.bottom()),
             );
             ui.painter()
-                .set(surface, egui::Shape::rect_filled(rect, 0.0, DARK.bg_code));
+                .set(surface, egui::Shape::rect_filled(rect, 0.0, palette().bg_code));
         }
         action
     }

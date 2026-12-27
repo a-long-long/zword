@@ -20,7 +20,7 @@ use super::*;
 use crate::item_menu::{self, ItemAction, ItemTarget};
 use crate::mcp::tools::PseudoLine;
 use crate::remote::Remote;
-use crate::theme::{DARK, text, widgets};
+use crate::theme::{palette, text, widgets};
 use crate::views::flow::{Flow, FlowRequest};
 use crate::views::inspection::RefMode;
 use crate::worker::flow::{Defined, FlowKind, FlowQuestion, FlowRow, define_function};
@@ -724,7 +724,7 @@ impl Tab {
                 ui.horizontal(|ui| {
                     ui.label(
                         text::caption("No function holds this executable address.")
-                            .color(DARK.text_muted),
+                            .color(palette().text_muted),
                     );
                     let busy = self.nav.flow.defining.is_some();
                     let create = ui

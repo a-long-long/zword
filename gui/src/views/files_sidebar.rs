@@ -13,7 +13,7 @@ use egui::{pos2, vec2};
 use super::tab_strip::{self, MenuTab, SESSION_GLYPH, StripAction, StripGroup, TabState};
 use crate::tabset::{TagColor, paint_marker};
 use crate::theme::widgets::{self, TabVariant};
-use crate::theme::{DARK, fonts, text, tokens};
+use crate::theme::{palette, fonts, text, tokens};
 
 #[derive(Clone, Debug, Default)]
 pub struct FileRow {
@@ -311,7 +311,7 @@ pub fn show_with(
 /// Wide enough for "100%", the widest state.
 fn state_width(ui: &Ui) -> f32 {
     ui.painter()
-        .layout_no_wrap("100%".to_owned(), fonts::caption(), DARK.text)
+        .layout_no_wrap("100%".to_owned(), fonts::caption(), palette().text)
         .size()
         .x
         + tokens::S3
@@ -353,9 +353,9 @@ fn row(
     let (rect, response) = ui.allocate_exact_size(vec2(width, tokens::ROW), Sense::click());
     let painter = ui.painter_at(rect);
     if row.active {
-        painter.rect_filled(rect, 0.0, DARK.select);
+        painter.rect_filled(rect, 0.0, palette().select);
     } else if response.hovered() {
-        painter.rect_filled(rect, 0.0, DARK.hover);
+        painter.rect_filled(rect, 0.0, palette().hover);
     }
     let center_y = |height: f32| (rect.center().y - height / 2.0 + 0.5).round();
     // State column.
@@ -385,21 +385,21 @@ fn row(
     let font = fonts::ui();
     if row.session {
         let galley =
-            painter.layout_no_wrap(SESSION_GLYPH.to_owned(), font.clone(), DARK.text_muted);
+            painter.layout_no_wrap(SESSION_GLYPH.to_owned(), font.clone(), palette().text_muted);
         let advance = galley.size().x + tokens::S1;
-        painter.galley(pos2(x, center_y(galley.size().y)), galley, DARK.text_muted);
+        painter.galley(pos2(x, center_y(galley.size().y)), galley, palette().text_muted);
         x += advance;
     }
     // Right side: unread, agents, "Pinned" (by folder).
     let mut right = rect.right() - tokens::S2;
     if row.unread > 0 {
-        painter.circle_filled(pos2(right - 2.5, rect.center().y), 2.5, DARK.warn);
+        painter.circle_filled(pos2(right - 2.5, rect.center().y), 2.5, palette().warn);
         right -= 5.0 + tokens::S2;
     }
     if row.agents > 0 {
         let label = text::grouped(row.agents as u64);
         let badge_w = painter
-            .layout_no_wrap(label, fonts::caption(), DARK.observed)
+            .layout_no_wrap(label, fonts::caption(), palette().observed)
             .size()
             .x
             + 2.0 * tokens::S2;
@@ -412,25 +412,25 @@ fn row(
                 .max_rect(badge)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        widgets::count_badge(&mut child, row.agents, DARK.observed);
+        widgets::count_badge(&mut child, row.agents, palette().observed);
         right -= badge_w + tokens::S2;
     }
     if context.arrange == Arrange::Folders && row.pinned {
-        let galley = painter.layout_no_wrap("Pinned".to_owned(), fonts::caption(), DARK.text_muted);
+        let galley = painter.layout_no_wrap("Pinned".to_owned(), fonts::caption(), palette().text_muted);
         right -= galley.size().x;
         painter.galley(
             pos2(right, center_y(galley.size().y)),
             galley,
-            DARK.text_muted,
+            palette().text_muted,
         );
         right -= tokens::S2;
     }
     // The title, cut with "…" (in the middle when another row would read
     // the same).
     let color = if row.active {
-        DARK.text_strong
+        palette().text_strong
     } else {
-        DARK.text
+        palette().text
     };
     let room = (right - x).max(0.0);
     let shown = tab_strip::elide_label(&row.label, context.others, |candidate| {
@@ -492,7 +492,7 @@ fn tab_menu_width(ctx: &egui::Context) -> f32 {
     .into_iter()
     .map(|label| {
         ctx.fonts_mut(|f| {
-            f.layout_no_wrap(label.to_owned(), fonts::ui(), DARK.text)
+            f.layout_no_wrap(label.to_owned(), fonts::ui(), palette().text)
                 .size()
                 .x
         })

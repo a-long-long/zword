@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::mcp::tools::{Status, hex, parse_address};
 use crate::remote::Remote;
-use crate::theme::{self, DARK, fonts, text, tokens, widgets};
+use crate::theme::{self, palette, fonts, text, tokens, widgets};
 use crate::views::inspection::{Action, ByteRange};
 use crate::worker::Worker;
 
@@ -396,10 +396,10 @@ impl TableState {
 
     pub fn color(&self) -> egui::Color32 {
         match self.state.as_str() {
-            "present" => DARK.observed,
-            "absent" => DARK.text_muted,
-            "partial" | "unsupported" => DARK.warn,
-            _ => DARK.bad,
+            "present" => palette().observed,
+            "absent" => palette().text_muted,
+            "partial" | "unsupported" => palette().warn,
+            _ => palette().bad,
         }
     }
 }
@@ -935,7 +935,7 @@ impl Overview {
                     self.tab = tab;
                 }
             }
-            ui.label(text::caption("Observed").color(DARK.observed))
+            ui.label(text::caption("Observed").color(palette().observed))
                 .on_hover_text("Read from the file's own tables");
         });
         let summary = match &self.summary {
@@ -989,7 +989,7 @@ impl Overview {
 /// the tool that failed) on hover.
 pub(crate) fn error_line(ui: &mut Ui, raw: &str) -> egui::Response {
     let error = text::error_text(raw);
-    let response = ui.label(text::caption(&error.message).color(DARK.bad));
+    let response = ui.label(text::caption(&error.message).color(palette().bad));
     match error.detail {
         Some(detail) => response.on_hover_text(detail),
         None => response,
@@ -999,7 +999,7 @@ pub(crate) fn error_line(ui: &mut Ui, raw: &str) -> egui::Response {
 /// A status word in sentence case ("Partial"), ▲ when it warns, with an
 /// optional tooltip.
 pub(crate) fn status_badge(ui: &mut Ui, status: &Status, tooltip: &str) -> egui::Response {
-    let mut label = text::sentence_case(status.label());
+    let mut label = crate::i18n::tr(&text::sentence_case(status.label())).to_owned();
     if theme::status_warns(status) {
         label = format!("{} {label}", text::WARN_GLYPH);
     }
@@ -1013,7 +1013,7 @@ pub(crate) fn status_badge(ui: &mut Ui, status: &Status, tooltip: &str) -> egui:
 
 /// A warning line under a pane: ▲ and CAPTION text in `warn`.
 pub(crate) fn warning_line(ui: &mut Ui, warning: &str) -> egui::Response {
-    ui.label(text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(DARK.warn))
+    ui.label(text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn))
 }
 
 /// A group heading inside a pane: SUBHEADER, then its count in CAPTION.
@@ -1066,7 +1066,7 @@ fn summary_view(ui: &mut Ui, summary: &Summary) -> Option<Action> {
             ui.end_row();
             if let Some(base) = summary.image_base {
                 ui.label(text::ui("Image base"));
-                ui.label(text::code(text::addr(base)).color(DARK.observed))
+                ui.label(text::code(text::addr(base)).color(palette().observed))
                     .on_hover_text("The preferred load address the file declares");
                 ui.end_row();
             }
@@ -1116,7 +1116,7 @@ fn mono_column(
 /// An address in a listing column: bare hex zero-padded to the binary's
 /// width, in `observed`.
 fn address_text(address: u64, digits: usize) -> RichText {
-    text::code(text::addr_col(address, digits)).color(DARK.observed)
+    text::code(text::addr_col(address, digits)).color(palette().observed)
 }
 
 const SEGMENT_HEADERS: [(&str, bool); 5] = [
@@ -1224,7 +1224,7 @@ fn segments_view(ui: &mut Ui, summary: &Summary, digits: usize) -> Option<Action
                     3 => {
                         right_cell(
                             ui,
-                            text::code(offset_text(segment.file_offset)).color(DARK.observed_bytes),
+                            text::code(offset_text(segment.file_offset)).color(palette().observed_bytes),
                             None,
                         );
                     }
@@ -1448,7 +1448,7 @@ fn sections_view(ui: &mut Ui, summary: &Summary, digits: usize) -> Option<Action
                     3 => {
                         right_cell(
                             ui,
-                            text::code(offset_text(section.file_offset)).color(DARK.observed_bytes),
+                            text::code(offset_text(section.file_offset)).color(palette().observed_bytes),
                             None,
                         );
                     }
@@ -1824,7 +1824,7 @@ fn address_column(ui: &mut Ui, row: &SymbolRow, exports: bool, digits: usize) {
             let hover = row.hint.as_ref().map(|hint| format!("{detail}\n{hint}"));
             cell(
                 ui,
-                text::caption(detail).color(DARK.observed),
+                text::caption(detail).color(palette().observed),
                 hover.as_deref(),
             );
         }
@@ -1870,13 +1870,13 @@ fn name_column(
         },
     );
     for flag in &row.flags {
-        ui.label(text::caption(flag_label(flag)).color(DARK.focus))
+        ui.label(text::caption(flag_label(flag)).color(palette().focus))
             .on_hover_text(flag);
     }
     if let Some(resolver) = row.resolver {
         let job = text::baseline_job(&[
-            ("resolver ", fonts::caption(), DARK.text_muted),
-            (&hex(resolver), fonts::code_meta(), DARK.observed),
+            ("resolver ", fonts::caption(), palette().text_muted),
+            (&hex(resolver), fonts::code_meta(), palette().observed),
         ]);
         if ui
             .add(egui::Label::new(job).sense(egui::Sense::click()))
@@ -2084,7 +2084,7 @@ mod tests {
                 "indirect_symbols 174"
             ]
         );
-        assert!(page.tables.iter().all(|t| t.color() == DARK.observed));
+        assert!(page.tables.iter().all(|t| t.color() == palette().observed));
         assert!(page.warnings.is_empty());
         // Only a pointer slot: open the slot.
         let data = &page.rows[0];
@@ -2149,7 +2149,7 @@ mod tests {
         let page = SymbolPage::parse_symbols(&fixture("constructed_exports_partial.json")).unwrap();
         assert_eq!(page.status, Status::Partial);
         assert_eq!(page.tables[2].label(), "export_trie partial");
-        assert_eq!(page.tables[2].color(), DARK.warn);
+        assert_eq!(page.tables[2].color(), palette().warn);
         assert_eq!(page.warnings.len(), 1);
         let reexport = &page.rows[0];
         assert_eq!(reexport.address, None);

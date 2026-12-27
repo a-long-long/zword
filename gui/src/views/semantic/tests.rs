@@ -383,8 +383,8 @@ fn the_header_reads_saved_document_in_muted_text() {
         })
         .expect("the saved document meta");
     let color = meta.galley.job.sections[0].format.color;
-    assert_eq!(color, DARK.text_muted);
-    assert_ne!(color, DARK.inferred);
+    assert_eq!(color, palette().text_muted);
+    assert_ne!(color, palette().inferred);
     assert!(
         meta.galley.text().contains("schema 9"),
         "{}",

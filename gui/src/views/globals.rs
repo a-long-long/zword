@@ -31,7 +31,7 @@ use crate::mcp::classes::{
 use crate::mcp::xrefs::{XrefPage, XrefTarget};
 use crate::overview::{Col, Measure, cell, error_line};
 use crate::remote::Remote;
-use crate::theme::{DARK, text, tokens, widgets};
+use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::xrefs::read_xrefs;
 
@@ -644,7 +644,7 @@ impl GlobalsView {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(text::caption("Partly inferred").color(DARK.inferred))
+                ui.label(text::caption("Partly inferred").color(palette().inferred))
                     .on_hover_text(
                         "Bytes, sections and symbols are read from the image. That a site \
                          refers to a global, its kind and what a pointer points to are inferred.",
@@ -674,8 +674,8 @@ impl GlobalsView {
             return None;
         }
         ui.horizontal(|ui| {
-            ui.label(text::caption("Used by").color(DARK.text_muted));
-            ui.label(text::code(function_name(cx, function, None)).color(DARK.code_text));
+            ui.label(text::caption("Used by").color(palette().text_muted));
+            ui.label(text::code(function_name(cx, function, None)).color(palette().code_text));
             if matches!(self.refs, Some(Ok(_))) {
                 let mut line = text::counted(self.used.len(), "global", "globals");
                 let mut tip = String::from("From the function's saved graph (inferred)");
@@ -688,7 +688,7 @@ impl GlobalsView {
                 }
                 ui.label(text::caption(line)).on_hover_text(tip);
                 if matches!(&self.refs, Some(Ok(read)) if read.cut) {
-                    ui.label(text::caption(format!("{} Cut", text::WARN_GLYPH)).color(DARK.warn))
+                    ui.label(text::caption(format!("{} Cut", text::WARN_GLYPH)).color(palette().warn))
                         .on_hover_text("The function has more blocks than were read");
                 }
             }
@@ -760,12 +760,12 @@ impl GlobalsView {
                 let response = match column {
                     0 => cell(
                         ui,
-                        text::code(text::addr_col(global.address, digits)).color(DARK.observed),
+                        text::code(text::addr_col(global.address, digits)).color(palette().observed),
                         Some(&tip),
                     ),
                     1 => cell(
                         ui,
-                        text::code(&names[index]).color(DARK.code_text),
+                        text::code(&names[index]).color(palette().code_text),
                         Some(&tip),
                     ),
                     _ => {
@@ -849,7 +849,7 @@ impl GlobalsView {
             let line = count_line(shown.len(), Some(rows.len()), ("global", "globals"));
             let response = ui.label(text::caption(line));
             if cut {
-                ui.label(text::caption(format!("{} Cut", text::WARN_GLYPH)).color(DARK.warn))
+                ui.label(text::caption(format!("{} Cut", text::WARN_GLYPH)).color(palette().warn))
                     .on_hover_text("The symbol table has more pages than were read");
             }
             response.on_hover_text("Data symbols are observed; saved names are annotations");
@@ -915,14 +915,14 @@ impl GlobalsView {
                 let response = match column {
                     0 => cell(
                         ui,
-                        text::code(text::addr_col(row.address, digits)).color(DARK.observed),
+                        text::code(text::addr_col(row.address, digits)).color(palette().observed),
                         Some(&tip),
                     ),
                     1 => {
                         let color = if row.saved {
-                            DARK.comment
+                            palette().comment
                         } else {
-                            DARK.code_text
+                            palette().code_text
                         };
                         cell(ui, text::code(&names[index]).color(color), Some(&tip))
                     }
@@ -930,7 +930,7 @@ impl GlobalsView {
                     _ => match row.size {
                         Some(size) => crate::overview::right_cell(
                             ui,
-                            text::code(size.to_string()).color(DARK.observed),
+                            text::code(size.to_string()).color(palette().observed),
                             Some("From the symbol table"),
                         ),
                         None => cell(ui, text::caption(""), None),
@@ -1001,7 +1001,7 @@ impl GlobalsView {
             ui.add_space(tokens::S2);
             ui.label(
                 text::caption("Select a global to see its section, size, type and value.")
-                    .color(DARK.text_muted),
+                    .color(palette().text_muted),
             );
             return None;
         };
@@ -1013,8 +1013,8 @@ impl GlobalsView {
         let mut action = None;
         // The actions follow the name and wrap under it in a narrow pane.
         ui.horizontal_wrapped(|ui| {
-            ui.label(text::code_bold(&name).color(DARK.code_text));
-            ui.label(text::code_meta(text::addr(address)).color(DARK.observed));
+            ui.label(text::code_bold(&name).color(palette().code_text));
+            ui.label(text::code_meta(text::addr(address)).color(palette().observed));
             ui.add_space(tokens::S2);
             if ui
                 .add(widgets::small_action("Rename…"))
@@ -1081,7 +1081,7 @@ impl GlobalsView {
             .spacing([tokens::S5, tokens::S0])
             .show(ui, |ui| {
                 for row in &rows {
-                    ui.label(text::caption(row.label).color(DARK.text_muted));
+                    ui.label(text::caption(row.label).color(palette().text_muted));
                     ui.scope(|ui| {
                         ui.set_max_width(value_width);
                         let value = if row.code {
@@ -1096,19 +1096,19 @@ impl GlobalsView {
                     });
                     match row.basis {
                         Some(Basis::Observed) => {
-                            ui.label(text::caption("Observed").color(DARK.observed))
+                            ui.label(text::caption("Observed").color(palette().observed))
                         }
                         Some(Basis::Inferred) => {
-                            ui.label(text::caption("Inferred").color(DARK.inferred))
+                            ui.label(text::caption("Inferred").color(palette().inferred))
                         }
                         None => ui.label(""),
                     };
                     ui.end_row();
                 }
                 // References, read from the reference index.
-                ui.label(text::caption("Xrefs").color(DARK.text_muted));
+                ui.label(text::caption("Xrefs").color(palette().text_muted));
                 let picked = self.uses_cell(ui, address, cx, value_width);
-                ui.label(text::caption("Inferred").color(DARK.inferred));
+                ui.label(text::caption("Inferred").color(palette().inferred));
                 ui.end_row();
                 if picked.is_some() {
                     action = picked;
@@ -1120,7 +1120,7 @@ impl GlobalsView {
                     "{} Partial index: a missing name or reference is not evidence of none.",
                     text::WARN_GLYPH
                 ))
-                .color(DARK.warn),
+                .color(palette().warn),
             );
         }
         action
@@ -1242,7 +1242,7 @@ fn fact(label: &'static str, value: impl Into<String>, basis: Option<Basis>) -> 
     FactRow {
         label,
         value: value.into(),
-        color: DARK.code_text,
+        color: palette().code_text,
         basis,
         tip: None,
         code: true,
@@ -1276,7 +1276,7 @@ pub fn fact_rows(facts: &GlobalFacts) -> Vec<FactRow> {
         }
         None if facts.mapped == Some(false) => {
             let mut row = prose(fact("Section", "Not mapped by any segment", None));
-            row.color = DARK.text_muted;
+            row.color = palette().text_muted;
             rows.push(row);
         }
         None => {}
@@ -1293,7 +1293,7 @@ pub fn fact_rows(facts: &GlobalFacts) -> Vec<FactRow> {
     ));
     if why.starts_with("No ") {
         row.basis = None;
-        row.color = DARK.text_muted;
+        row.color = palette().text_muted;
     } else if why.starts_with("Declared") {
         // A stored type's size is stated, neither observed nor inferred.
         row.basis = None;
@@ -1311,7 +1311,7 @@ pub fn fact_rows(facts: &GlobalFacts) -> Vec<FactRow> {
                 .is_some_and(|source| source.contains("debug"))
                 .then_some(Basis::Observed);
             let mut row = fact("Type", &declared.c, basis);
-            row.color = DARK.inferred_type;
+            row.color = palette().inferred_type;
             row.tip = Some(match declared.source.as_deref() {
                 Some("declared") | None => {
                     "A stored type (Set Type…), not read from the file".to_owned()
@@ -1322,7 +1322,7 @@ pub fn fact_rows(facts: &GlobalFacts) -> Vec<FactRow> {
         }
         None => {
             let mut row = prose(fact("Type", "None declared", None));
-            row.color = DARK.text_muted;
+            row.color = palette().text_muted;
             row.tip = Some("No saved type or debug information gives its type".into());
             rows.push(row);
         }
@@ -1339,7 +1339,7 @@ pub fn fact_rows(facts: &GlobalFacts) -> Vec<FactRow> {
     }
     if let Some(bytes) = &facts.bytes {
         let mut row = fact("Bytes", spaced_hex(bytes), Some(Basis::Observed));
-        row.color = DARK.observed_bytes;
+        row.color = palette().observed_bytes;
         row.tip = facts
             .file_offset
             .map(|offset| format!("At file offset 0x{offset:x}"));

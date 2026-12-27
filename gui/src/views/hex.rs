@@ -16,7 +16,7 @@ use egui::{Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui, UiBuilder, 
 use super::inspection::{Action, ByteRange};
 use crate::item_menu::{ItemAction, ItemTarget, item_menu};
 use crate::mcp::tools::HexBytes;
-use crate::theme::{DARK, fonts, text, tokens, widgets};
+use crate::theme::{palette, fonts, text, tokens, widgets};
 
 /// Bytes per row.
 pub const COLUMNS: u64 = 16;
@@ -503,9 +503,9 @@ pub fn byte_class(byte: u8) -> ByteClass {
 
 pub fn byte_color(class: ByteClass) -> Color32 {
     match class {
-        ByteClass::Zero => DARK.text_weak,
-        ByteClass::Printable => DARK.code_text,
-        ByteClass::Other => DARK.observed_bytes,
+        ByteClass::Zero => palette().text_weak,
+        ByteClass::Printable => palette().code_text,
+        ByteClass::Other => palette().observed_bytes,
     }
 }
 
@@ -682,7 +682,7 @@ impl Metrics {
 fn column_band(ui: &mut Ui, metrics: &Metrics, scroll_x: f32) {
     let width = ui.available_width();
     let (band, _) = ui.allocate_exact_size(vec2(width, tokens::ROW), Sense::hover());
-    ui.painter().rect_filled(band, 0.0, DARK.bg_faint);
+    ui.painter().rect_filled(band, 0.0, palette().bg_faint);
     let columns = metrics.columns;
     let mut cells = vec![("Address".to_owned(), 0, columns.addr_width)];
     cells
@@ -733,8 +733,8 @@ fn region_job(layout: &Layout, region: &Region, metrics: &Metrics) -> LayoutJob 
     }
     let meta = format!("  {}", meta.join("  "));
     text::baseline_job(&[
-        (&region.name, metrics.font.clone(), DARK.text_strong),
-        (&meta, fonts::code_meta(), DARK.text_muted),
+        (&region.name, metrics.font.clone(), palette().text_strong),
+        (&meta, fonts::code_meta(), palette().text_muted),
     ])
 }
 
@@ -763,8 +763,8 @@ fn bytes_job(
         Space::Address => text::addr_col(base, layout.addr_width),
         Space::FileOffset => format!("{base:0width$x}", width = layout.addr_width),
     };
-    append(&mut job, &address, font, DARK.observed);
-    append(&mut job, "  ", font, DARK.code_text);
+    append(&mut job, &address, font, palette().observed);
+    append(&mut job, "  ", font, palette().code_text);
     let mut ascii: Vec<(char, Color32)> = Vec::with_capacity(COLUMNS as usize);
     for index in 0..COLUMNS {
         let address = base + index;
@@ -782,22 +782,22 @@ fn bytes_job(
                     '.'
                 };
                 let glyph_color = if class == ByteClass::Printable {
-                    DARK.code_text
+                    palette().code_text
                 } else {
-                    DARK.text_weak
+                    palette().text_weak
                 };
                 (format!("{byte:02x}"), glyph, byte_color(class), glyph_color)
             }
-            ByteState::Failed => ("??".into(), '?', DARK.text_disabled, DARK.text_disabled),
+            ByteState::Failed => ("??".into(), '?', palette().text_disabled, palette().text_disabled),
             ByteState::Loading | ByteState::Missing => {
-                ("  ".into(), ' ', DARK.text_disabled, DARK.text_disabled)
+                ("  ".into(), ' ', palette().text_disabled, palette().text_disabled)
             }
         };
         append(&mut job, &cell, font, color);
         append(&mut job, if index == 7 { "  " } else { " " }, font, color);
         ascii.push((glyph, glyph_color));
     }
-    append(&mut job, " ", font, DARK.code_text);
+    append(&mut job, " ", font, palette().code_text);
     for (glyph, color) in ascii {
         append(&mut job, glyph.encode_utf8(&mut [0; 4]), font, color);
     }
@@ -883,12 +883,12 @@ pub fn dump(ui: &mut Ui, input: DumpInput<'_>, memory: &mut DumpMemory) -> DumpO
                 match layout.row(index) {
                     Some(Row::Header(region)) => {
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 0.0, DARK.bg_faint);
+                        painter.rect_filled(rect, 0.0, palette().bg_faint);
                         if index > 0 {
                             painter.hline(
                                 rect.x_range(),
                                 rect.top() + 0.5,
-                                Stroke::new(tokens::HAIRLINE, DARK.line),
+                                Stroke::new(tokens::HAIRLINE, palette().line),
                             );
                         }
                         let galley = ui.painter().layout_job(region_job(
@@ -900,7 +900,7 @@ pub fn dump(ui: &mut Ui, input: DumpInput<'_>, memory: &mut DumpMemory) -> DumpO
                         ui.painter().galley(
                             pos2(rect.left() + metrics.x(0), y),
                             galley,
-                            DARK.code_text,
+                            palette().code_text,
                         );
                     }
                     Some(Row::Bytes { region, base }) => {
@@ -933,9 +933,9 @@ pub fn dump(ui: &mut Ui, input: DumpInput<'_>, memory: &mut DumpMemory) -> DumpO
                                         .as_ref()
                                         .is_some_and(|selected| selected.contains(&address))
                                 {
-                                    Some(DARK.select)
+                                    Some(palette().select)
                                 } else if pointer == Some(address) {
-                                    Some(DARK.highlight)
+                                    Some(palette().highlight)
                                 } else {
                                     None
                                 }
@@ -963,7 +963,7 @@ pub fn dump(ui: &mut Ui, input: DumpInput<'_>, memory: &mut DumpMemory) -> DumpO
                         ui.painter().galley(
                             pos2(rect.left() + metrics.x(0), y),
                             galley,
-                            DARK.code_text,
+                            palette().code_text,
                         );
                         let response = match pointer {
                             Some(address) => {
@@ -1043,7 +1043,7 @@ pub fn hex(
         }
         Some(Err(message)) => {
             let error = text::error_text(message);
-            let shown = ui.label(text::caption(&error.message).color(DARK.bad));
+            let shown = ui.label(text::caption(&error.message).color(palette().bad));
             if let Some(detail) = &error.detail {
                 shown.on_hover_text(detail);
             }
@@ -1270,10 +1270,10 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                     Some(permissions) => format!("{segment}  {permissions}"),
                     None => segment.clone(),
                 };
-                rows.push(("Segment", segment, DARK.code_text, Some("Observed")));
+                rows.push(("Segment", segment, palette().code_text, Some("Observed")));
             }
             if let Some(section) = summary.section_name() {
-                rows.push(("Section", section, DARK.code_text, Some("Observed")));
+                rows.push(("Section", section, palette().code_text, Some("Observed")));
             }
             if let Some(offset) = summary
                 .file_offset
@@ -1282,7 +1282,7 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                 rows.push((
                     "File offset",
                     format!("0x{offset:x}"),
-                    DARK.observed,
+                    palette().observed,
                     Some("Observed"),
                 ));
             }
@@ -1298,12 +1298,12 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                         } else {
                             Some("Observed")
                         };
-                        rows.push(("Symbol", value, DARK.code_text, provenance));
+                        rows.push(("Symbol", value, palette().code_text, provenance));
                     }
                     None => rows.push((
                         "Symbol",
                         "No symbol names this address".into(),
-                        DARK.text_muted,
+                        palette().text_muted,
                         None,
                     )),
                 }
@@ -1311,18 +1311,18 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                     rows.push((
                         "Kind",
                         text::sentence_case(kind),
-                        DARK.code_text,
+                        palette().code_text,
                         Some("Inferred"),
                     ));
                 }
                 if let Some(value) = &facts.value {
-                    rows.push(("Holds", value.clone(), DARK.code_text, Some("Inferred")));
+                    rows.push(("Holds", value.clone(), palette().code_text, Some("Inferred")));
                 }
                 if let Some(bytes) = &facts.bytes {
                     rows.push((
                         "Bytes",
                         bytes.clone(),
-                        DARK.observed_bytes,
+                        palette().observed_bytes,
                         Some("Observed"),
                     ));
                 }
@@ -1350,7 +1350,7 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                             "{} Partial index: a missing name is not evidence of none.",
                             text::WARN_GLYPH
                         ))
-                        .color(DARK.warn),
+                        .color(palette().warn),
                     );
                 }
                 Some(Ok(_)) => {}
@@ -1393,9 +1393,9 @@ pub fn data_summary(ui: &mut Ui, summary: &DataSummary) {
                         });
                         match provenance {
                             Some(word @ ("Inferred" | "End inferred")) => {
-                                ui.label(text::caption(word).color(DARK.inferred))
+                                ui.label(text::caption(word).color(palette().inferred))
                             }
-                            Some(word) => ui.label(text::caption(word).color(DARK.observed)),
+                            Some(word) => ui.label(text::caption(word).color(palette().observed)),
                             None => ui.label(""),
                         };
                         ui.end_row();
@@ -1758,9 +1758,9 @@ mod tests {
         let zero = byte_color(ByteClass::Zero);
         let printable = byte_color(ByteClass::Printable);
         let other = byte_color(ByteClass::Other);
-        let lum = crate::theme::palette::luminance;
-        assert!(lum(zero) < lum(other), "zero bytes are dimmed");
-        assert!(lum(other) < lum(printable), "printable bytes are brighter");
+        let contrast = |c: egui::Color32| crate::theme::palette::contrast(c, palette().bg_code);
+        assert!(contrast(zero) < contrast(other), "zero bytes are dimmed");
+        assert!(contrast(other) < contrast(printable), "printable bytes are brighter");
         assert_ne!(zero, printable);
     }
 
