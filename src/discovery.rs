@@ -2784,6 +2784,18 @@ impl Traversal<'_> {
                 } else {
                     flow
                 };
+                // A relocated NE far call (`9a`) or far jump (`ea`) names its
+                // target in the relocation record, an internal address or an
+                // import.
+                let ne_far = if direct_target.is_none() {
+                    self.ne_far_transfer(cursor, &instruction, discovery_flow)
+                } else {
+                    None
+                };
+                let direct_target = direct_target.or_else(|| match ne_far {
+                    Some(Some(target)) => Some(target),
+                    _ => None,
+                });
                 match discovery_flow {
                     // The path goes on there, and no function starts there.
                     FlowControl::Call
@@ -2832,7 +2844,7 @@ impl Traversal<'_> {
                                     target_isa,
                                 );
                             }
-                        } else {
+                        } else if ne_far != Some(None) {
                             self.warnings.insert(if self.code_ranges.is_some() {
                                 if isa == InstructionSet::R5900 {
                                     "direct call target is outside R5900 discovery code ranges or unrepresentable"
@@ -2912,7 +2924,7 @@ impl Traversal<'_> {
                                 self.observe_objc_tail_stub(cursor, target);
                             }
                             self.enqueue(target, confidence, isa);
-                        } else {
+                        } else if ne_far != Some(None) {
                             self.warnings.insert(if direct_target.is_some() {
                                 if isa == InstructionSet::R5900 {
                                     "direct branch target is outside R5900 discovery code ranges"
@@ -3623,6 +3635,40 @@ impl Traversal<'_> {
             u32::from_le_bytes([e, f, g, h]),
         )
         .is_some()
+    }
+
+    /// The relocation target of an NE direct far transfer at `cursor`: the
+    /// outer `None` when the instruction is no relocated `9a` far call or
+    /// `ea` far jump, `Some(Some(address))` for an internal target and
+    /// `Some(None)` for an import.
+    fn ne_far_transfer(
+        &self,
+        cursor: u64,
+        instruction: &DecodedInstruction,
+        flow: FlowControl,
+    ) -> Option<Option<u64>> {
+        if self.isa != InstructionSet::X86_16 {
+            return None;
+        }
+        let DecodedInstruction::X86(x86) = instruction else {
+            return None;
+        };
+        let expected = match flow {
+            FlowControl::Call => iced_x86::Code::Call_ptr1616,
+            FlowControl::UnconditionalBranch => iced_x86::Code::Jmp_ptr1616,
+            _ => return None,
+        };
+        if x86.code() != expected || x86.len() != 5 {
+            return None;
+        }
+        let target = self
+            .image
+            .ne_far_pointer_slots()?
+            .get(&(cursor + 1))?;
+        Some(match target {
+            crate::ne::NeRelocation::Internal { address } => Some(*address),
+            crate::ne::NeRelocation::Import { .. } => None,
+        })
     }
 
     fn decode(

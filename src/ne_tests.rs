@@ -618,6 +618,178 @@ fn the_entry_decompiles_with_its_relocated_far_calls() {
 }
 
 #[test]
+fn relocated_far_calls_and_jumps_name_their_graph_targets() {
+    // call far 2:0000 (internal); call far KERNEL.91 (import); jmp far 2:0010
+    let one = [
+        0x9a, 0xff, 0xff, 0x00, 0x00, // 0x00 call far (2:0000)
+        0x9a, 0xff, 0xff, 0x00, 0x00, // 0x05 call far (KERNEL.91)
+        0xea, 0xff, 0xff, 0x00, 0x00, // 0x0a jmp far (2:0010)
+    ];
+    let mut two = vec![0xb8, 0x01, 0x00, 0xcb]; // 2:0000 mov ax,1; retf
+    two.resize(0x10, 0x90);
+    two.extend_from_slice(&[0x31, 0xc0, 0xcb]); // 2:0010 xor ax,ax; retf
+    let file = module(
+        &[
+            code(
+                &one,
+                vec![
+                    far(0, 0x01, 2, 0x0000),
+                    far(1, 0x06, 1, 91),
+                    far(0, 0x0b, 2, 0x0010),
+                ],
+            ),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    let record = |address: u64| {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == address)
+            .unwrap_or_else(|| panic!("missing instruction at 0x{address:x}"))
+    };
+    // A relocated internal far call is a call edge of the graph.
+    let call = record(0x1_0000);
+    assert_eq!(call.flow, "call");
+    assert_eq!(call.successors.as_slice(), [0x1_0005]);
+    assert!(graph.call_targets.contains(&0x2_0000), "{:?}", graph.call_targets);
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable direct call target")),
+        "{:?}",
+        graph.warnings
+    );
+    // A relocated far call to an import is an indirect call, not an
+    // unrepresentable direct one.
+    let import = record(0x1_0005);
+    assert_eq!(import.flow, "call");
+    assert_eq!(
+        import.pe_import.as_deref().unwrap().target.library.text,
+        "KERNEL"
+    );
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning == "unresolved indirect call at 0x10005"),
+        "{:?}",
+        graph.warnings
+    );
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable direct call target")),
+        "{:?}",
+        graph.warnings
+    );
+    // A relocated internal far jump keeps its target as the block successor,
+    // and the target block is part of the graph.
+    let jump = record(0x1_000a);
+    assert_eq!(jump.flow, "branch");
+    assert_eq!(jump.successors.as_slice(), [0x2_0010]);
+    assert!(
+        graph.blocks.iter().any(|block| block.start == 0x2_0010),
+        "{:?}",
+        graph.blocks.iter().map(|block| block.start).collect::<Vec<_>>()
+    );
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable branch target")),
+        "{:?}",
+        graph.warnings
+    );
+    let text = decompiled(&graph);
+    assert!(text.contains("sub_20000("), "{text}");
+    assert!(text.contains("KERNEL_ordinal_91("), "{text}");
+    assert!(!text.contains("unrepresentable"), "{text}");
+    // Discovery follows the same direct far targets and no longer reports
+    // them as unrepresentable.
+    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    assert!(
+        discovery.candidates.iter().any(|candidate| {
+            candidate.address == 0x2_0000
+                && candidate.evidence.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::discovery::CandidateEvidence::DirectCall { source: 0x1_0000 }
+                    )
+                })
+        }),
+        "{:?}",
+        discovery.candidates
+    );
+    assert!(
+        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        "{:?}",
+        discovery.warnings
+    );
+}
+
+#[test]
+fn a_relocated_far_jump_to_an_import_is_an_unresolved_indirect_branch() {
+    let file = module(
+        &[code(
+            &[0xea, 0xff, 0xff, 0x00, 0x00], // jmp far (KERNEL.91)
+            vec![far(1, 0x01, 1, 91)],
+        )],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1_0000,
+        Limits {
+            max_instructions: 100,
+            max_blocks: 20,
+        },
+    )
+    .unwrap();
+    assert!(
+        graph
+            .warnings
+            .iter()
+            .any(|warning| warning == "unresolved indirect branch at 0x10000"),
+        "{:?}",
+        graph.warnings
+    );
+    assert!(
+        !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unrepresentable branch target")),
+        "{:?}",
+        graph.warnings
+    );
+    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    assert!(
+        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        "{:?}",
+        discovery.warnings
+    );
+}
+
+#[test]
 fn a_far_return_is_a_partial_return_not_an_opaque_block() {
     let file = entry_module();
     let image = open(&file).unwrap();

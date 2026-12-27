@@ -474,6 +474,7 @@ pub struct Image {
     pe_import_index: PeImportCache,
     ne_relocations: NeRelocationCache,
     ne_fixups: NeFixupCache,
+    ne_far_slots: NeFarSlotCache,
     xbe_kernel_imports: Vec<xbe::XbeKernelImport>,
     /// Entry points of a raw 68000-family image besides its entry: exception
     /// vectors that name code, and addresses the user gave.
@@ -679,6 +680,9 @@ pub(crate) type NeRelocationCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 pub(crate) type NeFixupCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeFixup>>>, String>>;
+/// Every relocated 16:16 far-pointer slot of an NE module, direct records
+/// and `Offset16` + `Selector16` reconstructions together, by slot address.
+pub(crate) type NeFarSlotCache = OnceLock<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>;
 /// What is read once of a linked ARM ELF and shared by the views of one
 /// image: its ARM/Thumb modes, and, for the layout of a relocatable object,
 /// the relocation sites the layout left unapplied. The two are read apart,
@@ -1476,6 +1480,7 @@ impl Image {
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
             ne_fixups: OnceLock::new(),
+            ne_far_slots: OnceLock::new(),
             xbe_kernel_imports,
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -1704,6 +1709,7 @@ impl Image {
                 pe_import_index: OnceLock::new(),
                 ne_relocations: OnceLock::new(),
                 ne_fixups: OnceLock::new(),
+                ne_far_slots: OnceLock::new(),
                 xbe_kernel_imports: Vec::new(),
                 vector_entries: Vec::new(),
                 macho_slice: Some(range),
@@ -1824,6 +1830,7 @@ impl Image {
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
             ne_fixups: OnceLock::new(),
+            ne_far_slots: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -1908,6 +1915,7 @@ impl Image {
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
             ne_fixups: OnceLock::new(),
+            ne_far_slots: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: view.entries.iter().map(|entry| entry.address).collect(),
             macho_slice: None,
@@ -2129,6 +2137,7 @@ impl Image {
             pe_import_index: OnceLock::new(),
             ne_relocations: OnceLock::new(),
             ne_fixups: OnceLock::new(),
+            ne_far_slots: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             vector_entries: Vec::new(),
             macho_slice: None,
@@ -4887,6 +4896,21 @@ impl Image {
             .as_ref()
             .map(|index| index.as_deref())
             .map_err(String::as_str)
+    }
+
+    /// Every relocated 16:16 far-pointer slot of a 16-bit NE module
+    /// ([`crate::ne_far_refs::far_pointer_slots`]), read once. `None` for any
+    /// other format.
+    pub(crate) fn ne_far_pointer_slots(
+        &self,
+    ) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
+        if self.info.format != crate::ne::FORMAT {
+            return None;
+        }
+        Some(
+            self.ne_far_slots
+                .get_or_init(|| Arc::new(crate::ne_far_refs::far_pointer_slots(self))),
+        )
     }
 
     fn open_ne_relocations(

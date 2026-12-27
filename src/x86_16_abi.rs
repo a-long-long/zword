@@ -640,20 +640,23 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     }
     let mut targets = BTreeSet::new();
     for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
-        if record.flow != "call" {
+        if !matches!(record.flow.as_str(), "call" | "indirect_call") {
             continue;
         }
-        // A relocation-patched `9a` far call carries its internal linearized
-        // target in the transfer; a near call has a single successor.
+        // A relocation-patched far call (`9a` or `call far [slot]`) carries
+        // its internal linearized target in the transfer; a near call has a
+        // single successor.
         let target = if let Some(transfer) = record.pe_import.as_deref() {
-            (transfer.use_site.slot_address == record.address + 1
+            (transfer.target.table == crate::pe_metadata::PeImportTable::NeRelocation
                 && transfer.target.library.text.is_empty())
             .then_some(transfer.target.slot_address)
-        } else {
+        } else if record.flow == "call" {
             match record.successors.as_slice() {
                 [target] => Some(*target),
                 _ => None,
             }
+        } else {
+            None
         };
         if let Some(target) = target
             && image.is_executable_address(target)

@@ -142,9 +142,10 @@ the inferred `__pascal` argument bytes on relocated import calls and the
 interned segment-base pseudo-registers of profile 91. NE functions analyzed
 before this support need a fresh sweep to replace cached decompilations.
 
-A sweep of an NE module plans the v218 profile, which pins that row and that
-IR schema, so a fresh plan writes the text of profile 96 under it. The NE
-sweep profiles are named `+ne-sweep-v207` through `+ne-sweep-v218`, apart from
+A sweep of an NE module plans the v219 profile, which pins the row-96 and
+IR-schema-72 semantics of v218, so a fresh plan writes the text of profile 96
+under it. The NE sweep profiles are named `+ne-sweep-v207` through
+`+ne-sweep-v219`, apart from
 the numeric `+image-sweep-vNNN` namespace of the other formats. The
 decompilations stored under the v70 baseline keep their own files: they are
 no longer selected, because the semantic profile and the IR schema in their
@@ -385,6 +386,41 @@ Earlier profiles keep their saved text.
 A fresh sweep of the Windows 3.1 and 3.11 corpus (243 and 245 modules, 0 failed) with the
 profile 95 / IR schema 71 plans, compared with the v213 sweep: partial functions 24,940 → 24,246; `/* unknown arguments */` occurrences in partial rows 178,535 → 133,448 (functions 22,069 → 15,124); `unmodeled instruction` 2,523 → 0; generic `instruction or operand form is not modeled for 16-bit x86` 18,062 → 0, leaving 75 specific memory-shift-by-`CL` boundaries; and `far call or jump target is not modeled for 16-bit x86` 11,725 → 0.
 
+### Relocated far call and jump targets (sweep v219)
+
+The analysis graph (analyzer `+reachable-disassembly-v51`) resolves the
+targets that NE relocation records patch on direct far transfers:
+
+- A relocated `9a` far call to an internal address is a call edge: the target
+  is in the graph's `call_targets`, and no `unrepresentable direct call
+  target` gap is recorded.
+- A relocated `9a` far call to an import stays a call through the patched far
+  pointer, recorded as `unresolved indirect call` instead of
+  `unrepresentable direct call target`; the import annotation still names it.
+- A relocated `ea` far jump to an internal address keeps its target as the
+  block successor (the target block is decoded in the graph, and the SSA
+  continuation is resolved). A relocated `ea` to an import is an
+  `unresolved indirect branch`.
+- Discovery follows the same direct far targets during traversal (a relocated
+  internal `9a` is a `DirectCall` candidate edge) and no longer records the
+  unrepresentable-target warnings for them.
+- `x86_16_abi::annotate` takes the internal target of a relocated `9a` far
+  call and of an indirect far call (`FF /3`) through a relocated internal
+  far pointer from the transfer, so the callee stack and argument summaries
+  also apply to them.
+
+Sweep plan v219 keeps the v208 discovery marker, the row-96 semantic profile
+and IR schema 72, and changes only the graph analyzer name.
+
+A census of the v218 sweep over the corpus (488 modules, 122 zero-segment
+`.fon` resource-only modules reported as expected; 32,224 candidates) found
+7,978 complete and 24,246 partial functions, 0 failed. A sample of 240
+partial functions from `decompile --detail full` most often reported
+`unrepresentable direct call target` (190, 65 of them alone) and
+`N unknown values are read` (151), which motivated the v219 far-call target
+resolution: after it, a relocated call no longer leaves an unaccounted graph
+gap and the partial reason counts for those functions drop accordingly.
+
 ### Segment-base SSA variables (profile 91)
 
 Profile 91 / IR schema 67 interns `cs_base`, `ds_base`, `es_base`, `ss_base`,
@@ -452,7 +488,7 @@ zword decompile LIB.DLL ExportName             # an exported entry point
 zword decompile LIB.DLL 0x20000 --assume-entry # segment 2, offset 0
 zword xrefs APP.EXE 0x20000
 zword sweep-export APP.EXE --output app.tsv    # includes relocated far-call targets
-zword sweep-prepare <binary-id> --store DIR   # a new plan (v218), over the v70 one
+zword sweep-prepare <binary-id> --store DIR   # a new plan (v219), over the v70 one
 zword sweep-run <binary-id> <sweep-id>        # writes the profile-96 text
 cargo run --example decode_ne -- APP.EXE       # header dump and entry disassembly
 cargo run --example ne_relocs -- APP.EXE       # resolved far-pointer relocations

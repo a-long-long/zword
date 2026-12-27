@@ -97,6 +97,9 @@ const ARM32_PARALLEL_ANALYZER: &str = concat!(identity_version!(), "+reachable-d
 /// Sweep profile v46: evidence-based noreturn calls, table guards outside
 /// the entry block, several tables per function, classified boundaries.
 const FUNCTION_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v14");
+/// 16-bit NE graphs whose relocated direct far calls and jumps name their
+/// targets (sweep profile v219, and one-function commands on a fresh graph).
+const NE_FAR_CALLS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v51");
 const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
 const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
 const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
@@ -1109,6 +1112,14 @@ fn analyzer_version(
     } else {
         profile
     };
+    // 16-bit NE graphs resolve the targets of relocated far calls and jumps
+    // (sweep profile v219, and one-function commands on a fresh graph).
+    if matches!(profile, AnalysisProfile::Current)
+        && format == crate::ne::FORMAT
+        && architecture == crate::ne::ARCHITECTURE
+    {
+        return NE_FAR_CALLS_ANALYZER;
+    }
     let profile = match profile {
         AnalysisProfile::Current if format == "macho" && architecture == "aarch64" => {
             return MACHO_CLEANUP_ANALYZER;
@@ -4442,6 +4453,7 @@ fn current_manifest(
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
+                    | NE_FAR_CALLS_ANALYZER
             ),
             |profile| {
                 manifest.analyzer_version

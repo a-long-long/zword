@@ -2355,6 +2355,12 @@ trait CodeSource {
     fn lazy_jump_site(&self, _instruction: &DecodedInstruction, _address: u64) -> Option<u64> {
         None
     }
+
+    /// Every relocated 16:16 far-pointer slot of an NE module, by the address
+    /// of the pointer's low word, when the source is one.
+    fn ne_far_pointer_slots(&self) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
+        None
+    }
 }
 
 impl CodeSource for Image {
@@ -2364,6 +2370,10 @@ impl CodeSource for Image {
 
     fn lazy_jump_site(&self, instruction: &DecodedInstruction, address: u64) -> Option<u64> {
         power_lazy_jump_site(self, instruction, address)
+    }
+
+    fn ne_far_pointer_slots(&self) -> Option<&BTreeMap<u64, crate::ne::NeRelocation>> {
+        self.ne_far_pointer_slots()
     }
 
     fn windows_system_services(&self) -> bool {
@@ -5462,7 +5472,9 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
         ));
         return;
     }
-    let relocations = crate::ne_far_refs::far_pointer_slots(image);
+    let Some(relocations) = image.ne_far_pointer_slots() else {
+        return;
+    };
     if relocations.is_empty() {
         return;
     }
@@ -5510,7 +5522,7 @@ fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
             };
             crate::ne_far_refs::advance_state(&mut state, &insn);
             let Some((slot, target)) =
-                crate::ne_far_refs::resolve_static_slot(image, &relocations, disp16)
+                crate::ne_far_refs::resolve_static_slot(image, relocations, disp16)
             else {
                 continue;
             };
@@ -8825,6 +8837,14 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     };
     let arm32_extra_loads = arm32_extra_loads::active();
     let riscv_plt_jumps = riscv_plt_jumps::active();
+    // The relocated 16:16 far pointers of a 16-bit NE module: a direct far
+    // call (`9a`) or far jump (`ea`) whose inline pointer one patches goes to
+    // a known target, an internal address or an import.
+    let ne_far_slots = if isa == InstructionSet::X86_16 {
+        source.ne_far_pointer_slots()
+    } else {
+        None
+    };
     let mut saw_thumb_it = false;
 
     'work: while let Some(start) = queue.pop_front() {
@@ -9180,7 +9200,20 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                             "next"
                         }
                         FlowControl::Call => {
-                            let target = instruction.direct_target(current);
+                            // A relocated NE far call (`9a`): its inline 4-byte
+                            // pointer (one byte in) names an internal target or
+                            // an import.
+                            let ne_transfer = ne_far_slots.and_then(|slots| {
+                                (source_bytes.len() == 5 && source_bytes[0] == 0x9a)
+                                    .then(|| slots.get(&(current + 1)))
+                                    .flatten()
+                            });
+                            let target = instruction.direct_target(current).or(match ne_transfer {
+                                Some(crate::ne::NeRelocation::Internal { address }) => {
+                                    Some(*address)
+                                }
+                                _ => None,
+                            });
                             if let Some(target) = target {
                                 calls.insert(current, target);
                                 if let Some(mode) = instruction.arm_target_mode()
@@ -9195,6 +9228,14 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                         ),
                                     );
                                 }
+                            } else if ne_transfer.is_some() {
+                                // An NE import: the relocation annotation names
+                                // it, and it is no address in this image.
+                                partial = true;
+                                push_warning(
+                                    &mut warnings,
+                                    format!("unresolved indirect call at 0x{current:x}"),
+                                );
                             } else {
                                 partial = true;
                                 push_warning(
@@ -9263,9 +9304,31 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         }
                         FlowControl::UnconditionalBranch => {
                             let switched_to = switched.map(|(target, _)| target);
-                            if let Some(target) = instruction.direct_target(current).or(switched_to)
-                            {
+                            // A relocated NE far jump (`ea`): its inline 4-byte
+                            // pointer (one byte in) names an internal target or
+                            // an import.
+                            let ne_transfer = ne_far_slots.and_then(|slots| {
+                                (source_bytes.len() == 5 && source_bytes[0] == 0xea)
+                                    .then(|| slots.get(&(current + 1)))
+                                    .flatten()
+                            });
+                            let target = instruction
+                                .direct_target(current)
+                                .or(switched_to)
+                                .or(match ne_transfer {
+                                    Some(crate::ne::NeRelocation::Internal { address }) => {
+                                        Some(*address)
+                                    }
+                                    _ => None,
+                                });
+                            if let Some(target) = target {
                                 successors.push(target);
+                            } else if ne_transfer.is_some() {
+                                partial = true;
+                                push_warning(
+                                    &mut warnings,
+                                    format!("unresolved indirect branch at 0x{current:x}"),
+                                );
                             } else {
                                 partial = true;
                                 push_warning(
