@@ -1,0 +1,93 @@
+# GUI 动态调试功能方案（进度记录）
+
+状态：方案已确认方向，尚未实现代码。本文记录目标、现有能力、缺口与分期实施计划，供后续开发逐步勾选进度。
+
+## 目标
+
+在 `zword-gui` 中提供可用的动态调试体验：对已打开二进制文件，启动或连接外部调试服务器，在 GUI 里设置断点、运行/暂停/单步、查看寄存器、内存、线程与程序输出，并把当前 PC 映射回静态分析视图（伪代码行、反汇编地址、函数），支持从调试位置跳转到代码。
+
+不改变现有的静态分析定位：引擎从进程读到的内容归为 `observed`，把运行地址映射到静态地址、函数、伪代码行的结果归为 `inferred`，界面按现有颜色语义（观测/推断）显示。
+
+## 现有基础（已核实）
+
+引擎侧已经具备大部分底层能力，GUI 尚未接入：
+
+- **GDB RSP 调试客户端**：`src/debugger.rs`、`src/debugger/`（`client`、`link`、`rsp`、`tdesc`）。支持 stdio 管道与 Unix-domain socket 两种传输（不做网络连接）；断点（软件/硬件）、观察点（write/read/access）、寄存器/内存读写、线程列表、`continue`/`step`（含单线程 `step`）/`wait`/`interrupt`、`close`（kill 或 detach）；支持架构 `X86_64`、`Aarch64`（其他架构回退为通用处理）；支持从 `auxv`、svr4 库表、`qOffsets` 或显式参数推导 slide / load address。
+- **MCP 工具**（`src/bin/zword-mcp.rs` + `src/bin/zword_mcp/debugger.rs`，实现位于 `src/onecall/debugger.rs`）：
+  - `debug_open`：`profile`（服务端配置的命名命令）或 `socket`，可用 `slide` / `load_address` / `module` / `advance` 覆盖；每个二进制每个会话一个连接。
+  - `debug_read`：`what` = `stop` / `registers` / `memory` / `threads` / `breakpoints` / `state`。
+  - `debug_breakpoint`：`action` = `set` / `clear`；`kind` = `software` / `hardware` / `write` / `read` / `access`；位置为运行地址 `address`、静态地址 `static_address` 或函数名 `function`。
+  - `debug_run`：`action` = `continue` / `step` / `wait` / `interrupt`，带 `timeout_ms`（默认 2000，最大 30000）。
+  - `debug_write`：`what` = `memory` / `register`（保留 `caller_change` 与 `observed.before/after` 的区分）。
+  - `debug_close`：`kill` 显式指定；默认对 profile 启动的进程 kill，对 socket 连接 detach。
+- **安全约束（必须保持）**：`debug_*` 默认关闭，需 `zword-mcp --enable-debugger`；客户端只能选 `--debug-profile NAME=["/abs/program", ...]` 配置好的命令或 `--debug-socket-dir` 下的 socket 文件名，不能传任意命令行或路径；命令使用绝对程序路径、无 shell、最小环境。GUI 必须沿用这一模型，不能让用户输入直接拼进命令行。
+- **命令行**：`zword debug <target> --socket PATH` 或 `zword debug <target> -- gdbserver - ./prog`；`--do` 支持 `break:`、`hbreak:`、`clear:`、`continue`、`step`、`wait`、`interrupt`、`regs`、`mem:`、`wmem:`、`wreg:`、`stop`、`detach`、`kill` 等。
+- **函数级模拟器**（`src/emulate.rs`，MCP `emulate_function` / `emulate_until`，CLI `zword emulate` / `zword emulate-until`）：按内部 IR 解释执行单个函数，支持 `("pe", x86_64)`、`("elf"|"macho", x86_64)`、`("elf"|"macho"|"pe", aarch64)`；可传参数、限制指令数/深度/内存/时间，返回停止原因、返回寄存器、调用记录、写入内存、assumptions 与 partial reasons。与实时调试互补，但不支持 16 位 NE。
+
+## 缺口
+
+1. **GUI MCP 客户端没有调试方法**：`gui/src/mcp/` 只有静态分析工具封装（`tools.rs`、`types.rs`、`classes.rs`、`interop.rs`、`diff.rs` 等），没有 `debug_*` 请求/响应类型。
+2. **没有调试界面**：无 Debug 面板、断点列表、寄存器/内存视图、线程与输出视图，也没有快捷键与命令。
+3. **引擎启动参数不完整**：`gui/src/mcp/client.rs` 的 `ServerConfig::args()` 目前只传 `--store`、`--import-root`、`--jobs`；`gui/src/model.rs` 的 `Settings` 没有调试开关、profile 列表或 socket 目录字段。
+4. **PC 与静态视图未联动**：停靠回答已包含 `mapping`（slide、静态地址、函数、伪代码行、`stored_bytes_match`），但没有驱动伪代码/反汇编高亮、跳转与选中。
+5. **Windows 本地调试后端缺失**：引擎依赖外部 GDB RSP 服务器（`gdbserver`、`lldb-server gdbserver`、QEMU gdbstub）。Windows 上需要用户提供带 GDB RSP 的可执行程序（例如 LLDB 的 `lldb-server.exe gdbserver` 或 MSYS2 的 `gdbserver`），通过 stdio 管道配置为 debug profile；Unix socket 仅 Unix 主机可用。引擎自身不直接使用 Win32 Debug API 或 Linux ptrace。
+
+## 分期实施计划
+
+### 第 1 期：GUI 接入现有 GDB RSP 调试器（MVP）
+
+改动集中在 `gui/`，引擎与 MCP 安全模型保持不变。
+
+- **MCP 封装**：在 `gui/src/mcp/` 新增加 `debug.rs`（或并入 `tools.rs`），封装 `debug_open` / `debug_read` / `debug_breakpoint` / `debug_run` / `debug_write` / `debug_close` 的类型化请求与解析；错误信息沿用现有 `CallError` 处理。
+- **设置**：`Settings` 增加：
+  - `debug_enabled: bool`（默认 false，对应 `--enable-debugger`）；
+  - `debug_profiles: Vec<DebugProfile { name, args: Vec<String> }>`（序列化为 `--debug-profile NAME=["/abs/prog", ...]`，仅存绝对路径参数，启动前校验）；
+  - `debug_socket_dir: Option<String>`（`--debug-socket-dir`，Unix 有效）。
+  修改 `Settings::differs` / `needs_restart` / `commit`；设置窗口增加“调试”节（开关、profile 列表编辑、socket 目录）；`ServerConfig::args()` 按设置追加参数，并保证未启用时不传 `--enable-debugger`。已有测试 `code_font_16_sets_monospace_and_code_only` 等不依赖这些字段，可加新测试覆盖参数拼装与 profile JSON 格式。
+- **调试会话状态**：在 `model.rs` 增加每二进制的 `DebugSession`（连接状态、停止原因、`pc`、寄存器、断点列表、线程、输出、最近一次 `mapping`、错误），事件经 `worker` 通道回到 UI；连接按二进制 ID 复用，切换标签页时不丢断点。
+- **Debug 界面**：在活动标签页增加“调试”侧栏/检查器视图（与 `views/inspection.rs` 的 `DetailPanel` 体系一致，或独立停靠面板），包含：
+  - 连接区：选择已配置 profile 或 socket，打开/关闭，显示连接状态与 slide；
+  - 控制条：继续、暂停、单步、重启/关闭（kill/detach），可放在工具栏或面板顶部；
+  - 断点区：按函数名、静态地址、运行地址增删断点，支持硬件断点；列出已设断点与命中情况；
+  - 观测区：寄存器表、内存十六进制视图（运行地址或静态地址）、线程列表、控制台输出；
+  - 状态提示：`status: running`、`lost`、`partial`（PC 不在二进制内、索引准备中等）按现有 `Status`/警告样式显示；
+  - 所有动态观察值用 `observed` 色，`mapping` 结果用 `inferred` 色并带说明。
+- **PC 联动**：收到 stop 后，用停靠回答的 `mapping` 在伪代码视图高亮对应行、在反汇编视图定位对应指令（`mapping.function` 决定是否切换函数/选中函数）；若 `stored_bytes_match` 为 false，明确提示静态字节与运行内存不一致。点击伪代码/反汇编行也可请求以该静态地址或运行地址设断点。
+- **验收**：
+  - 单元测试：MCP 请求序列化、profile 设置校验、调试会话状态机、错误/超时展示；
+  - 手工验证：Unix 上用 `gdbserver - ./prog` 或 QEMU `-g`；Windows 上用 LLDB/MSYS2 `gdbserver` 配置 profile，打开匹配的二进制，设函数断点→继续→命中→查看寄存器/内存→单步→关闭；确认修改运行内存/寄存器会标注为调用者修改；
+  - 未启用调试时界面不显示或明确禁用，并提示需要 `--enable-debugger`。
+
+### 第 2 期：交互增强
+
+- 反汇编/伪代码行断点与条件断点（在客户端按条件反复 continue + 评估，或只在支持的服务器上透传）。
+- 变量监视与表达式求值（基于停靠时的寄存器和内存读，复用伪代码中的符号名）。
+- 数据观察点（`debug_breakpoint` 的 `write`/`read`/`access`）在内存视图上选中设点。
+- 断点命中历史与调用栈（由线程/寄存器追踪，或扩展 MCP 工具近似提供）。
+- 调试会话的保存与恢复（按二进制记录 profile、断点与最近停止位置）。
+
+### 第 3 期：可选后端与模拟执行视图
+
+- **原生调试后端**（可选，独立 crate/模块）：Windows 用 Win32 Debug API（`DebugActiveProcess`、`WaitForDebugEvent`、`GetThreadContext`/`SetThreadContext`、`ReadProcessMemory`/`WriteProcessMemory`、硬件断点），Linux 用 ptrace；统一抽象成现有 `debugger::client` 的操作接口，从而不依赖外部 gdbserver。工作量大，需按平台分别测试与安全评审。
+- **模拟执行视图**：把 `emulate_function` / `emulate_until` 接到 GUI，在伪代码视图上逐步展示寄存器、内存写入和停止原因；适用于无法原生调试的目标（但当前模拟器不支持 NE，NE 支持需另评估）。
+- **16 位 NE 动态分析**：没有现实的原生调试通道（需 NTVDM/DOSBox/OTVDM 之类环境），不建议用 GDB RSP；如需要，只能走提升 IR 的模拟执行路线，并与 NE 语义覆盖度绑定。
+
+## 风险与约束
+
+- 安全模型不可放宽：GUI 只允许把用户配置的 profile 名传给引擎，不拼接任意命令行；启动引擎时保持 `--store`、`--import-root` 等现有隔离参数。
+- 平台差异：Unix socket 仅 Unix；Windows 需要可用的 GDB RSP 服务器可执行文件，并在文档/设置提示中说明；架构仅支持 x86-64/aarch64，其他架构会返回 `unsupported` 或映射失败。
+- `zword-gui` 每个标签页各自持有引擎进程，调试连接绑定在对应引擎与二进制上；切换标签页、释放休眠标签页时需先关闭或保留调试连接（第 1 期规则：调试连接未关闭的标签页不进入休眠释放）。
+- 调试会运行、修改、终止被调试进程；界面必须有明确的状态提示与关闭确认（kill 与 detach 区分），默认行为沿用 MCP 工具文档。
+
+## 进度记录
+
+- [x] 核实引擎调试器、MCP `debug_*` 工具、CLI `zword debug`、函数级模拟器能力与安全约束
+- [x] 确定分期方案并写入本文档
+- [ ] 第 1 期：GUI MCP 调试封装与类型
+- [ ] 第 1 期：Settings 调试配置与引擎参数
+- [ ] 第 1 期：调试会话状态与 worker 事件
+- [ ] 第 1 期：Debug 面板（连接/控制/断点/寄存器/内存/线程/输出）
+- [ ] 第 1 期：PC 映射与伪代码/反汇编联动
+- [ ] 第 1 期：测试与手工验证（Windows 与 Unix）
+- [ ] 第 2 期：条件断点、变量监视、观察点 UI、历史与恢复
+- [ ] 第 3 期（可选）：原生调试后端；模拟执行视图
