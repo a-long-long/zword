@@ -696,6 +696,7 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
             "search_instructions",
             "search_constants",
             "annotate",
+            "auto_name",
             "define_function",
             "annotations",
             "export_annotations",
@@ -13554,6 +13555,49 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
+        description = "Suggest functional names offline and return a compact evidence bundle (pseudocode, called names, string literals, parameter/local identifiers) for refining them with an agent, by path or binary_id. zword makes no network connection: the offline rules only name unnamed functions whose calls match exactly one unambiguous API family, and error-like strings are advisory comments. Review `suggestions` and `evidence`, then pass refined `edits` (same format as `annotate`) with `apply` true to write them back; with `apply` false nothing is saved. `limit` (default 64, max 256) bounds the functions examined. Returns status ok (or applied / no_edits), suggestions, the edits that would be applied, and the evidence rows. Saved names are annotations, never observed or inferred, and show beside observed names in decompile, callers, callees, xrefs, find_function, function_at and list_functions."
+    )]
+    async fn auto_name(
+        &self,
+        Parameters(request): Parameters<annotation_tools::AutoNameRequest>,
+    ) -> CallToolResult {
+        let writer = match request.writer() {
+            Ok(writer) => writer,
+            Err(error) => return failure(error),
+        };
+        let limit = request
+            .limit
+            .unwrap_or(zword::annotations::auto_name::DEFAULT_FUNCTIONS);
+        let apply = request.apply.unwrap_or(false);
+        let edits = request.edits;
+        let arguments = json!({
+            "limit": limit, "apply": apply, "edits": edits,
+            "by": writer.by.as_str(), "author": writer.author,
+            "expected_revision": writer.expected_revision,
+        });
+        let options = zword::annotations::auto_name::Options {
+            limit,
+            apply,
+            edits,
+        };
+        self.one_call(
+            "auto_name",
+            request.binary,
+            arguments,
+            Needs::FUNCTIONS,
+            Answer::CHANGE,
+            None,
+            move |session| zword::annotations::auto_name::run(session, &options, &writer),
+        )
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        ),
         description = "Define function starts you know (a trusted symbol list, a Ghidra function list), by path or binary_id, so discovery seeds them and the function index, function_at, find_function, decompile, list_functions and new sweeps treat them as functions. functions: 1 to 4096 entries {\"address\":\"0x...\",\"name\":\"...\"} or address strings (on ARM32 bit 0 selects Thumb). Each address is checked: inside an executable segment and the code discovery reads, aligned for the architecture, and not inside a decoded instruction; refused entries are listed with reasons and the rest are saved together. A start on a known function's decoded body or declared extent is a conflict reported under inside_function: it becomes a function start and the enclosing function keeps its start; follows_function names a function whose inferred extent now ends there. Starts are labelled confidence user and evidence user_definition: stated by the user, neither observed nor inferred. A name is saved as the function's annotated name. remove true deletes definitions. Saved with the binary's annotations (kind function_definition, listed by annotations); every process on the store sees them. The function index is rebuilt on its next use; start_sweep plans a new sweep that includes them."
     )]
     async fn define_function(
@@ -24693,6 +24737,7 @@ mod tests {
                 "annotate",
                 "apply_signatures",
                 "apply_type",
+                "auto_name",
                 "cancel_sweep",
                 "debug_breakpoint",
                 "debug_close",

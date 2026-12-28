@@ -103,6 +103,47 @@ fn read_bounded(path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Arguments for `auto-name`: offline naming suggestions plus an evidence
+/// bundle for refining names with an agent, applied through `annotate`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct AutoNameArgs {
+    /// How many functions to examine (1 to 256).
+    #[arg(long, default_value_t = super::auto_name::DEFAULT_FUNCTIONS)]
+    pub limit: usize,
+    /// Apply the resulting edits (offline suggestions, or --edits) with annotate.
+    #[arg(long)]
+    pub apply: bool,
+    /// A JSON array of edits (or @FILE) from an agent refining the names,
+    /// applied instead of the offline suggestions when --apply is set.
+    #[arg(long)]
+    pub edits: Option<String>,
+    #[command(flatten)]
+    pub writer: WriterArgs,
+}
+
+pub fn auto_name(session: &Session<'_>, args: &AutoNameArgs) -> Result<Value> {
+    let edits = match &args.edits {
+        Some(text) => {
+            let bytes = match text.strip_prefix('@') {
+                Some(path) => read_bounded(path)?,
+                None => text.as_bytes().to_vec(),
+            };
+            match serde_json::from_slice::<Value>(&bytes).context("--edits is not JSON")? {
+                Value::Array(items) => Some(items),
+                item @ Value::Object(_) => Some(vec![item]),
+                _ => anyhow::bail!("--edits is a JSON array of edit objects"),
+            }
+        }
+        None => None,
+    };
+    let options = super::auto_name::Options {
+        limit: args.limit,
+        apply: args.apply,
+        edits,
+    };
+    super::auto_name::run(session, &options, &args.writer.writer()?)
+}
+
 pub fn annotate(session: &Session<'_>, args: &AnnotateArgs) -> Result<Value> {
     let items = match &args.edits {
         Some(text) => {

@@ -41,6 +41,32 @@ impl AnnotateRequest {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub(crate) struct AutoNameRequest {
+    #[serde(flatten)]
+    pub binary: BinaryRef,
+    /// How many functions to examine (1 to 256).
+    pub limit: Option<usize>,
+    /// Apply the resulting edits with annotate (offline suggestions, or
+    /// `edits` when given).
+    pub apply: Option<bool>,
+    /// Agent-refined edits applied instead of the offline suggestions when
+    /// `apply` is true. Same format as `annotate`'s `edits`.
+    pub edits: Option<Vec<Value>>,
+    /// agent (default) or user: who states the applied annotations.
+    pub by: Option<String>,
+    /// Optional writer label (1 to 64 bytes).
+    pub author: Option<String>,
+    /// Apply only at this revision; otherwise status conflict.
+    pub expected_revision: Option<u64>,
+}
+
+impl AutoNameRequest {
+    pub fn writer(&self) -> anyhow::Result<Writer> {
+        writer(self.by.as_deref(), &self.author, self.expected_revision)
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
 
 pub(crate) struct DefineFunctionRequest {
     #[serde(flatten)]

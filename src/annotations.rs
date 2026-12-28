@@ -115,6 +115,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
+pub mod auto_name;
 pub mod cli;
 pub mod present;
 pub mod tools;

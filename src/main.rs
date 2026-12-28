@@ -2292,6 +2292,15 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::AnnotateArgs,
     },
+    /// Suggest functional names offline and return an evidence bundle for
+    /// refining them with an agent, applied through the same annotations as
+    /// `annotate` (use --apply to write the suggestions back).
+    AutoName {
+        #[command(flatten)]
+        target: OneCallTarget,
+        #[command(flatten)]
+        args: zword::annotations::cli::AutoNameArgs,
+    },
     /// Define function starts you know (from a trusted symbol list, say) so
     /// the function index, function-at, decompile and new sweeps treat them
     /// as functions. Saved with the binary's annotations, labelled user.
@@ -5116,6 +5125,9 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Annotate { target, args } => {
             target.run(|session| zword::annotations::cli::annotate(session, &args))?
+        }
+        Command::AutoName { target, args } => {
+            target.run(|session| zword::annotations::cli::auto_name(session, &args))?
         }
         Command::DefineFunction { target, args } => {
             let requests = args.list.requests(args.name.as_deref())?;
