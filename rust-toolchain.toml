@@ -7,6 +7,6 @@
 # it: `cargo +stable build`, or set RUSTUP_TOOLCHAIN. Fuzzing needs nightly:
 # `cargo +nightly fuzz run <target>`.
 [toolchain]
-channel = "1.98.1"
+channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
