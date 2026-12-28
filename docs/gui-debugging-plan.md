@@ -1,6 +1,6 @@
 # GUI 动态调试功能方案（进度记录）
 
-状态：第 1 期（MVP）代码已实现，单元测试与 clippy 通过；手工连接外部 GDB RSP 服务器验证待进行。本文记录目标、现有能力、缺口与分期实施计划。
+状态：第 1 期（MVP）代码已实现，单元测试（Windows 本机 929 项全过）与 clippy 通过；已在本机用真实 gdbserver（经 operator 配置的 stdio↔loopback 桥接）验证引擎侧 GUI 调试调用序列（打开→断点→继续命中→寄存器/线程/断点/状态→内存与寄存器写→单步→kill 关闭）；GUI 窗口内手工点按与 Unix 验证待进行。本文记录目标、现有能力、缺口与分期实施计划。
 
 ## 目标
 
@@ -88,6 +88,14 @@
 - [x] 第 1 期：调试会话状态与 worker 事件
 - [x] 第 1 期：Debug 面板（连接/控制/断点/寄存器/内存/线程/输出）
 - [x] 第 1 期：PC 映射与伪代码/反汇编联动
-- [ ] 第 1 期：测试与手工验证（Windows 与 Unix）
+- [x] 第 1 期：GUI 单元测试（Windows 本机 929 项全过）
+- [x] 第 1 期：Windows 上经 stdio↔loopback 桥接真实 gdbserver 验证引擎侧 GUI 调试调用序列
+- [ ] 第 1 期：GUI 窗口内手工点按验证与 Unix（gdbserver / QEMU）验证
 - [ ] 第 2 期：条件断点、变量监视、观察点 UI、历史与恢复
 - [ ] 第 3 期（可选）：原生调试后端；模拟执行视图
+
+## Windows 手工验证备注（2026-12-28）
+
+- **gdbserver 的 Windows 传输限制**：MinGW / MSYS2 的 `gdbserver.exe` 只接受 `HOST:PORT`，不支持 `-`/`stdio` 管道（Qt MinGW 13.1 版在 stdio 模式以 0xc0000374 崩溃，MSYS2 版报 `Only HOST:PORT is supported on this platform.`）。引擎按安全模型不连 TCP，只支持 stdio 管道与 Unix socket。本次验证用一个 operator 配置的 stdio↔`127.0.0.1` 桥接程序作为 debug profile 连接真实 gdbserver；若要 Windows 原生可用，需要桥接或第 3 期原生后端。
+- **profile 路径的 ACL 要求**：Windows 上 `--debug-profile` 的程序路径要通过既有 ACL 检查，带 `Authenticated Users` 修改权限的路径（通常是盘符根目录及其子目录）会被拒绝，需放在 owner-only 目录（如 `%LOCALAPPDATA%` 下），且 `--trust-windows-sid` 不接受 `S-1-5-11` 这类 broad group。gdbserver 依赖的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll` 必须与它同目录。
+- **load_address 与 PE 符号**：Windows gdbserver 不提供 auxv，`debug_open` 不传 `load_address` 时 `mapping.status` 为 `unmapped`；传入最低段的运行时地址（`load_address`，不是映像基址，否则 slide 偏差一个段偏移）后 `slide`、函数、伪代码行与 `stored_bytes_match` 映射正常。MinGW PE 的函数索引只有 unwind 表地址、没有名字，函数名断点会 `not_found`，需用 `static_address`。

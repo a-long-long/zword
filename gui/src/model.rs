@@ -1968,15 +1968,24 @@ mod tests {
 
     #[test]
     fn debug_settings_validate_profiles_and_gate_the_engine_flag() {
+        #[cfg(unix)]
+        let (program, target, expected) = (
+            "/usr/bin/gdbserver",
+            "/abs/prog",
+            r#"gdb=["/usr/bin/gdbserver","-","/abs/prog"]"#,
+        );
+        #[cfg(windows)]
+        let (program, target, expected) = (
+            r"C:\gdbserver.exe",
+            r"C:\abs\prog.exe",
+            r#"gdb=["C:\\gdbserver.exe","-","C:\\abs\\prog.exe"]"#,
+        );
         let clean = DebugProfile {
             name: "gdb".into(),
-            args: vec!["/usr/bin/gdbserver".into(), "-".into(), "/abs/prog".into()],
+            args: vec![program.into(), "-".into(), target.into()],
         };
         assert!(clean.validate().is_ok());
-        assert_eq!(
-            clean.as_arg().unwrap(),
-            r#"gdb=["/usr/bin/gdbserver","-","/abs/prog"]"#
-        );
+        assert_eq!(clean.as_arg().unwrap(), expected);
         // A relative program or an '=' in the name is refused.
         let relative = DebugProfile {
             name: "gdb".into(),
@@ -1985,7 +1994,7 @@ mod tests {
         assert!(relative.validate().is_err());
         let bad_name = DebugProfile {
             name: "a=b".into(),
-            args: vec!["/usr/bin/gdbserver".into()],
+            args: vec![program.into()],
         };
         assert!(bad_name.validate().is_err());
 
@@ -1995,10 +2004,7 @@ mod tests {
         settings.debug_profiles = vec![clean];
         settings.debug_socket_dir = "/tmp/socks".into();
         let args = settings.debug_server_args().unwrap();
-        assert_eq!(
-            args.profiles,
-            [r#"gdb=["/usr/bin/gdbserver","-","/abs/prog"]"#.to_string()]
-        );
+        assert_eq!(args.profiles, [expected.to_string()]);
         assert_eq!(args.socket_dir, Some(PathBuf::from("/tmp/socks")));
 
         // Changing the debug switch or a profile restarts open tabs.
