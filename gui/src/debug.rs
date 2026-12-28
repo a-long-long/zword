@@ -11,14 +11,36 @@
 //! ([`crate::tab`]) to move the code views.
 
 use crate::mcp::debug::{
-    BreakpointList, BreakpointReply, CloseReport, Connection, DebugState, Mapping, MemoryView,
-    RegisterList, StopReport, ThreadList, WriteReport,
+    BreakpointList, BreakpointReply, BreakpointRow, CloseReport, Connection, DebugState, Mapping,
+    MemoryView, RegisterList, StopReport, ThreadList, WriteReport,
 };
 use crate::mcp::tools::Status;
-use crate::worker::debug::{DebugCall, DebugReply};
+use crate::worker::debug::{BreakpointAt, DebugCall, DebugReply};
 
 /// How many stops the session remembers for the history list.
 pub const MAX_HISTORY: usize = 64;
+/// How many automatic continues one condition may cause before the session
+/// stops and says so (a guard against a condition that never becomes true).
+pub const MAX_AUTO_CONTINUES: u32 = 256;
+
+/// A breakpoint condition: the stop at `at` is kept only when `expr` is
+/// true over the registers observed at that stop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionPoint {
+    pub at: BreakpointAt,
+    pub expr: String,
+}
+
+/// What the tab should do after a stop with breakpoint conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionAction {
+    /// No condition decided this stop; refresh the observed state as usual.
+    None,
+    /// The registers of this stop were asked for; evaluate when they arrive.
+    WaitRegisters,
+    /// The condition is false: continue the target without stopping.
+    Continue,
+}
 
 /// One recorded stop: what the process reported and zword's inferred mapping,
 /// kept so the history list can show it and move the code views back to it.
@@ -96,6 +118,20 @@ pub struct DebugSession {
     /// Stops in order, oldest first, deduplicated by `sequence` and capped at
     /// [`MAX_HISTORY`]. Kept across a closed connection until the tab resets.
     pub history: Vec<StopEntry>,
+    /// Breakpoint conditions, keyed by the location they were set at.
+    pub conditions: Vec<ConditionPoint>,
+    /// Automatic continues issued for false conditions since the last kept
+    /// stop; reset when a stop is kept or the connection closes.
+    pub auto_continues: u32,
+    /// A serial number for each applied stop reply, so conditions are
+    /// evaluated once per stop.
+    stop_serial: u64,
+    /// The stop whose conditions were already evaluated.
+    checked_stop: Option<u64>,
+    /// The stop whose registers were asked for a condition evaluation.
+    waiting_registers_for: Option<u64>,
+    /// The stop the `registers` field was read for.
+    registers_stop_serial: Option<u64>,
     /// The request in flight, if any (the panel shows it as activity).
     pub pending: Option<DebugCall>,
     /// How many debugger calls are in flight.
@@ -113,11 +149,12 @@ pub struct DebugSession {
 
 impl DebugSession {
     /// A request was sent: show it as the activity until its reply lands.
+    /// A notice from the previous reply stays until a stop or a new reply
+    /// replaces it, so a follow-up refresh does not wipe it the next frame.
     pub fn begin(&mut self, call: DebugCall) {
         self.awaiting = self.awaiting.saturating_add(1);
         self.pending = Some(call);
         self.error = None;
-        self.notice = None;
     }
 
     /// Whether a debugger call is in flight.
@@ -224,6 +261,7 @@ impl DebugSession {
             }
         }
         self.stop = Some(report);
+        self.stop_serial = self.stop_serial.wrapping_add(1);
         match call {
             DebugCall::Open | DebugCall::Run | DebugCall::Stop => mapping,
             _ => None,
@@ -235,6 +273,7 @@ impl DebugSession {
         self.partial_reasons = list.partial_reasons.clone();
         if list.status.has_answer() {
             self.registers = list.registers;
+            self.registers_stop_serial = Some(self.stop_serial);
             self.error = None;
         } else {
             self.error = Some(fallback(&list.message, list.status.label()));
@@ -344,6 +383,9 @@ impl DebugSession {
         self.connection = None;
         self.stop = None;
         self.registers.clear();
+        self.registers_stop_serial = None;
+        self.conditions.clear();
+        self.auto_continues = 0;
         self.threads = ThreadList::default();
         self.memory = None;
         self.breakpoints = BreakpointList::default();
@@ -374,9 +416,192 @@ impl DebugSession {
         self.notice = Some(line);
     }
 
+    /// Record the condition of the breakpoint at `at`: an empty expression
+    /// removes it, a new one replaces the old.
+    pub fn set_condition(&mut self, at: BreakpointAt, expr: &str) {
+        let expr = expr.trim();
+        let key = location_key(&at);
+        self.conditions
+            .retain(|condition| location_key(&condition.at) != key);
+        if !expr.is_empty() {
+            self.conditions.push(ConditionPoint {
+                at,
+                expr: expr.to_owned(),
+            });
+        }
+    }
+
+    /// Forget the condition of the breakpoint at `at`.
+    pub fn remove_condition(&mut self, at: &BreakpointAt) {
+        let key = location_key(at);
+        self.conditions
+            .retain(|condition| location_key(&condition.at) != key);
+    }
+
+    /// The condition set at `at`, if any.
+    pub fn condition_at(&self, at: &BreakpointAt) -> Option<&str> {
+        let key = location_key(at);
+        self.conditions
+            .iter()
+            .find(|condition| location_key(&condition.at) == key)
+            .map(|condition| condition.expr.as_str())
+    }
+
+    /// The condition attached to a listed breakpoint row, if any.
+    pub fn condition_for_row(&self, row: &BreakpointRow) -> Option<&str> {
+        if let Some(function) = row.function.as_ref().filter(|name| !name.is_empty())
+            && let Some(expr) = self.condition_at(&BreakpointAt::Function(function.clone()))
+        {
+            return Some(expr);
+        }
+        if let Some(address) = row.static_address
+            && let Some(expr) = self.condition_at(&BreakpointAt::Static(format!("0x{address:x}")))
+        {
+            return Some(expr);
+        }
+        if let Some(address) = row.address
+            && let Some(expr) = self.condition_at(&BreakpointAt::Address(format!("0x{address:x}")))
+        {
+            return Some(expr);
+        }
+        None
+    }
+
+    /// Decide what to do with the stop just applied because of breakpoint
+    /// conditions. Acts at most once per stop; a stop whose condition is
+    /// false asks for a continue (up to [`MAX_AUTO_CONTINUES`] in a row).
+    pub fn condition_action(&mut self) -> ConditionAction {
+        if !self.open() || self.running() || self.ended.is_some() {
+            if !self.open() {
+                self.auto_continues = 0;
+            }
+            return ConditionAction::None;
+        }
+        let Some(stop) = self.stop.clone() else {
+            return ConditionAction::None;
+        };
+        let matching: Vec<ConditionPoint> = self
+            .conditions
+            .iter()
+            .filter(|condition| stop_has_location(&stop, &condition.at))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            self.auto_continues = 0;
+            return ConditionAction::None;
+        }
+        if self.checked_stop == Some(self.stop_serial) {
+            return ConditionAction::None;
+        }
+        let registers: Vec<(String, String)> = if !stop.registers.is_empty() {
+            stop.registers.clone()
+        } else if self.registers_stop_serial == Some(self.stop_serial) && !self.registers.is_empty()
+        {
+            self.registers.clone()
+        } else {
+            if self.waiting_registers_for == Some(self.stop_serial) {
+                return ConditionAction::None;
+            }
+            self.waiting_registers_for = Some(self.stop_serial);
+            return ConditionAction::WaitRegisters;
+        };
+        self.checked_stop = Some(self.stop_serial);
+        self.waiting_registers_for = None;
+        for condition in &matching {
+            match crate::debug_expr::evaluate(&condition.expr, &registers) {
+                Ok(value) if value != 0 => {}
+                Ok(_) => {
+                    if self.auto_continues >= MAX_AUTO_CONTINUES {
+                        self.auto_continues = 0;
+                        self.notice = Some(format!(
+                            "condition `{}` stayed false after {MAX_AUTO_CONTINUES} automatic continues; stopped",
+                            condition.expr
+                        ));
+                        return ConditionAction::None;
+                    }
+                    self.auto_continues += 1;
+                    self.notice = Some(format!(
+                        "condition `{}` is false at this stop; continuing",
+                        condition.expr
+                    ));
+                    return ConditionAction::Continue;
+                }
+                Err(error) => {
+                    self.auto_continues = 0;
+                    self.notice = Some(format!(
+                        "condition `{}` could not be evaluated: {error}",
+                        condition.expr
+                    ));
+                    return ConditionAction::None;
+                }
+            }
+        }
+        self.auto_continues = 0;
+        self.notice = Some(format!(
+            "condition `{}` is true at this stop",
+            matching[0].expr
+        ));
+        ConditionAction::None
+    }
+
     /// Drop everything when the tab opens another file.
     pub fn reset(&mut self) {
         *self = DebugSession::default();
+    }
+}
+
+fn location_key(at: &BreakpointAt) -> String {
+    match at {
+        BreakpointAt::Address(address) => format!("address:{}", normalize_address(address)),
+        BreakpointAt::Static(address) => format!("static:{}", normalize_address(address)),
+        BreakpointAt::Function(function) => format!("function:{}", function.trim()),
+    }
+}
+
+fn normalize_address(text: &str) -> String {
+    match parse_location_u64(text) {
+        Some(value) => format!("0x{value:x}"),
+        None => text.trim().to_ascii_lowercase(),
+    }
+}
+
+fn parse_location_u64(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return u64::from_str_radix(trimmed, 16).ok();
+    }
+    None
+}
+
+fn stop_has_location(stop: &StopReport, at: &BreakpointAt) -> bool {
+    match at {
+        BreakpointAt::Address(address) => {
+            parse_location_u64(address).is_some_and(|address| stop.pc == Some(address))
+        }
+        BreakpointAt::Static(address) => {
+            let Some(address) = parse_location_u64(address) else {
+                return false;
+            };
+            stop.pc == Some(address)
+                || stop
+                    .mapping
+                    .as_ref()
+                    .and_then(|mapping| mapping.static_address)
+                    == Some(address)
+        }
+        BreakpointAt::Function(name) => {
+            stop.mapping
+                .as_ref()
+                .and_then(|mapping| mapping.function.as_ref())
+                .and_then(|function| function.name.as_deref())
+                == Some(name.trim())
+        }
     }
 }
 
@@ -612,6 +837,296 @@ mod tests {
         assert_eq!(session.history.len(), 1);
         session.reset();
         assert!(session.history.is_empty());
+    }
+
+    fn stop_with_registers(reason: &str, pc: &str, rax: &str) -> serde_json::Value {
+        json!({
+            "status": "complete",
+            "action": "run",
+            "connection": {"state": "stopped", "transport": "pipe", "architecture": "x86_64"},
+            "observed": {
+                "stop": {"reason": reason, "thread": "1"},
+                "pc": pc,
+                "registers": {"rax": rax, "rip": pc}
+            },
+            "mapping": {
+                "status": "mapped",
+                "static_address": pc,
+                "stored_bytes_match": true,
+                "function": {"name": "main", "address": "0x401200", "offset": 0x34},
+                "line": {"status": "exact", "index": 1, "text": "x = 1"}
+            }
+        })
+    }
+
+    #[test]
+    fn conditions_follow_the_location_and_replace_per_point() {
+        let mut session = DebugSession::default();
+        let at = BreakpointAt::Static("0x401000".into());
+        assert!(session.condition_at(&at).is_none());
+        session.set_condition(at.clone(), " rax == 1 ");
+        assert_eq!(session.condition_at(&at), Some("rax == 1"));
+        // The same address written differently is the same condition point.
+        assert_eq!(
+            session.condition_at(&BreakpointAt::Static("401000".into())),
+            Some("rax == 1")
+        );
+        // A new condition replaces the old one at that location.
+        session.set_condition(at.clone(), "rax == 2");
+        assert_eq!(session.conditions.len(), 1);
+        assert_eq!(session.condition_at(&at), Some("rax == 2"));
+        // An empty expression removes it.
+        session.set_condition(at.clone(), "   ");
+        assert!(session.conditions.is_empty());
+
+        // A row resolves its condition through function, static or run-time
+        // address, in that order.
+        session.set_condition(BreakpointAt::Function("main".into()), "rcx > 0");
+        session.set_condition(at.clone(), "rax == 2");
+        session.set_condition(BreakpointAt::Address("0x5000".into()), "rdx == 1");
+        let named = BreakpointRow {
+            address: Some(0x5000),
+            static_address: Some(0x401000),
+            kind: "software".into(),
+            function: Some("main".into()),
+            length: None,
+        };
+        assert_eq!(session.condition_for_row(&named), Some("rcx > 0"));
+        let static_row = BreakpointRow {
+            address: Some(0x5000),
+            static_address: Some(0x401000),
+            kind: "software".into(),
+            function: None,
+            length: None,
+        };
+        assert_eq!(session.condition_for_row(&static_row), Some("rax == 2"));
+        let runtime_row = BreakpointRow {
+            address: Some(0x5000),
+            static_address: None,
+            kind: "software".into(),
+            function: None,
+            length: None,
+        };
+        assert_eq!(session.condition_for_row(&runtime_row), Some("rdx == 1"));
+
+        session.remove_condition(&at);
+        assert!(session.condition_at(&at).is_none());
+        assert_eq!(session.conditions.len(), 2);
+    }
+
+    #[test]
+    fn a_false_condition_asks_to_continue_and_a_true_one_keeps_the_stop() {
+        let mut session = DebugSession::default();
+        let mut open = stop_reply();
+        open["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&open))),
+        );
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rax == 0x1234");
+
+        // False at 0x401234: continue without keeping the stop.
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401234",
+                "0x1",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::Continue);
+        assert_eq!(session.auto_continues, 1);
+        assert!(
+            session.notice.as_deref().is_some_and(
+                |notice| notice.contains("is false") && notice.contains("rax == 0x1234")
+            )
+        );
+
+        // True at 0x401234: the stop is kept.
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401234",
+                "0x1234",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::None);
+        assert_eq!(session.auto_continues, 0);
+        assert!(
+            session
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("is true"))
+        );
+
+        // A stop elsewhere does not consult this condition.
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401240",
+                "0x1",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::None);
+        assert!(session.notice.is_none());
+    }
+
+    #[test]
+    fn a_condition_without_registers_waits_for_the_registers_reply() {
+        let mut session = DebugSession::default();
+        let mut open = stop_reply();
+        open["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&open))),
+        );
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rax == 1");
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_reply()))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::WaitRegisters);
+        // Asking again for the same stop does not repeat the request.
+        assert_eq!(session.condition_action(), ConditionAction::None);
+
+        let registers = json!({
+            "status": "complete",
+            "observed": {"registers": {"rax": "0x0", "rip": "0x401234"}, "thread": "1"}
+        });
+        session.apply(
+            DebugCall::Registers,
+            Ok(DebugReply::Registers(RegisterList::parse(&registers))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::Continue);
+        assert_eq!(session.auto_continues, 1);
+    }
+
+    #[test]
+    fn a_condition_error_and_the_continue_limit_keep_the_stop_with_a_notice() {
+        let mut session = DebugSession::default();
+        let mut open = stop_reply();
+        open["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&open))),
+        );
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rbx == 0");
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401234",
+                "0x1",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::None);
+        assert_eq!(session.auto_continues, 0);
+        assert!(session.notice.as_deref().is_some_and(|notice| {
+            notice.contains("could not be evaluated") && notice.contains("rbx")
+        }));
+
+        // A condition that is never true stops at the limit.
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rax == 0");
+        for _ in 0..MAX_AUTO_CONTINUES {
+            session.apply(
+                DebugCall::Run,
+                Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                    "breakpoint",
+                    "0x401234",
+                    "0x1",
+                )))),
+            );
+            assert_eq!(session.condition_action(), ConditionAction::Continue);
+        }
+        assert_eq!(session.auto_continues, MAX_AUTO_CONTINUES);
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401234",
+                "0x1",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::None);
+        assert_eq!(session.auto_continues, 0);
+        assert!(
+            session
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("stayed false after 256"))
+        );
+    }
+
+    #[test]
+    fn a_condition_notice_survives_the_follow_up_refresh() {
+        let mut session = DebugSession::default();
+        let mut open = stop_reply();
+        open["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&open))),
+        );
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rax == 0x1234");
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401234",
+                "0x1234",
+            )))),
+        );
+        assert_eq!(session.condition_action(), ConditionAction::None);
+        // The tab refreshes registers, breakpoints and threads after a kept
+        // stop; those requests must not clear the condition notice.
+        for call in [
+            DebugCall::Registers,
+            DebugCall::Breakpoints,
+            DebugCall::Threads,
+        ] {
+            session.begin(call);
+            assert!(
+                session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("is true"))
+            );
+        }
+        // A new stop clears it before the next condition decides.
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&stop_with_registers(
+                "breakpoint",
+                "0x401240",
+                "0x1",
+            )))),
+        );
+        assert!(session.notice.is_none());
+    }
+
+    #[test]
+    fn conditions_clear_when_the_connection_closes() {
+        let mut session = DebugSession::default();
+        let mut open = stop_reply();
+        open["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&open))),
+        );
+        session.set_condition(BreakpointAt::Static("0x401234".into()), "rax == 1");
+        let close = json!({
+            "status": "complete",
+            "action": "close",
+            "closed_by": "kill",
+            "target": "kill_requested"
+        });
+        session.apply(
+            DebugCall::Close,
+            Ok(DebugReply::Closed(CloseReport::parse(&close))),
+        );
+        assert!(session.conditions.is_empty());
+        assert_eq!(session.auto_continues, 0);
     }
 
     /// Quieten the unused import warning while keeping the shape documented.

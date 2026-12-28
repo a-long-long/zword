@@ -69,6 +69,12 @@ pub struct DebugViewState {
     pub breakpoint: String,
     /// Hardware breakpoint instead of a software one.
     pub hardware: bool,
+    /// A condition for the next breakpoint set (`rax == 0x1234`); empty sets
+    /// the breakpoint unconditionally.
+    pub condition: String,
+    /// Watch expressions evaluated against the observed registers.
+    pub watch_exprs: Vec<String>,
+    pub watch_input: String,
     /// A data watchpoint: address, kind (write/read/access) and byte length.
     pub watch_address: String,
     pub watch_kind: String,
@@ -92,6 +98,9 @@ impl Default for DebugViewState {
             advance: false,
             breakpoint: String::new(),
             hardware: false,
+            condition: String::new(),
+            watch_exprs: Vec::new(),
+            watch_input: String::new(),
             watch_address: String::new(),
             watch_kind: "write".into(),
             watch_length: "8".into(),
@@ -151,6 +160,7 @@ pub enum DebugAction {
         kind: String,
         at: BreakpointAt,
         length: Option<u64>,
+        condition: String,
     },
     ClearBreakpoint {
         kind: String,
@@ -265,6 +275,8 @@ pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> O
             history_section(ui, session, &mut action);
             ui.add_space(tokens::S3);
             breakpoints_section(ui, session, view, &mut action);
+            ui.add_space(tokens::S3);
+            watch_section(ui, session, view);
             ui.add_space(tokens::S3);
             observed_section(ui, session, view, &mut action);
             ui.add_space(tokens::S3);
@@ -567,6 +579,7 @@ fn breakpoints_section(
                 kind: kind.into(),
                 at,
                 length: None,
+                condition: view.condition.trim().to_owned(),
             });
         }
         if ui
@@ -588,6 +601,18 @@ fn breakpoints_section(
         {
             view.breakpoint = format!("0x{address:x}");
         }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text::caption("Condition"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.condition)
+                .hint_text(text::caption("optional, e.g. rax == 0x1234"))
+                .desired_width(220.0),
+        )
+        .on_hover_text(
+            "A breakpoint set with a condition stops only when the expression \
+             is true over the stop's registers; otherwise the target continues",
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(text::caption("Watchpoint"));
@@ -626,6 +651,7 @@ fn breakpoints_section(
                 kind: view.watch_kind.clone(),
                 at,
                 length: Some(length),
+                condition: view.condition.trim().to_owned(),
             });
         }
         if ui
@@ -671,12 +697,12 @@ fn breakpoints_section(
 
 fn breakpoint_row(
     ui: &mut Ui,
-    _session: &DebugSession,
+    session: &DebugSession,
     row: &BreakpointRow,
     open: bool,
     action: &mut Option<DebugAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let place = match (row.function.as_deref(), row.address.or(row.static_address)) {
             (Some(function), Some(address)) => format!("{function} @ 0x{address:x}"),
             (Some(function), None) => function.to_owned(),
@@ -687,6 +713,9 @@ fn breakpoint_row(
         ui.label(text::caption(row.kind.clone()));
         if let Some(length) = row.length {
             ui.label(text::caption(format!("{length} bytes")));
+        }
+        if let Some(condition) = session.condition_for_row(row) {
+            ui.label(text::caption(format!("if {condition}")));
         }
         if ui
             .add_enabled(open, widgets::small_action("×"))
@@ -705,6 +734,74 @@ fn breakpoint_row(
             });
         }
     });
+}
+
+fn watch_section(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) {
+    ui.label(text::subheader("Watch"));
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut view.watch_input)
+                .hint_text(text::caption("register or expression, e.g. rax + 1"))
+                .desired_width(200.0),
+        );
+        let ready = !view.watch_input.trim().is_empty()
+            && crate::debug_expr::check(view.watch_input.trim()).is_ok();
+        if ui
+            .add_enabled(ready, widgets::small_action("Add"))
+            .on_hover_text("Evaluate this expression over the observed registers at each stop")
+            .clicked()
+        {
+            let expr = view.watch_input.trim().to_owned();
+            if !view.watch_exprs.contains(&expr) {
+                view.watch_exprs.push(expr);
+            }
+            view.watch_input.clear();
+        }
+    });
+    if view.watch_exprs.is_empty() {
+        return;
+    }
+    let stop_registers = session
+        .stop
+        .as_ref()
+        .map(|stop| stop.registers.as_slice())
+        .unwrap_or(&[]);
+    let registers: &[(String, String)] = if stop_registers.is_empty() {
+        &session.registers
+    } else {
+        stop_registers
+    };
+    let palette = palette();
+    let mut remove = None;
+    for (index, expr) in view.watch_exprs.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(widgets::small_action("×"))
+                .on_hover_text("Remove this watch")
+                .clicked()
+            {
+                remove = Some(index);
+            }
+            ui.label(text::code(expr.clone()));
+            if registers.is_empty() {
+                ui.label(text::caption("— (no registers observed yet)"));
+                return;
+            }
+            match crate::debug_expr::evaluate(expr, registers) {
+                Ok(value) => {
+                    ui.label(
+                        text::code(crate::debug_expr::formatted(value)).color(palette.observed),
+                    );
+                }
+                Err(error) => {
+                    ui.label(text::caption(error));
+                }
+            }
+        });
+    }
+    if let Some(index) = remove {
+        view.watch_exprs.remove(index);
+    }
 }
 
 fn observed_section(

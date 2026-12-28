@@ -7,6 +7,7 @@
 //! the glue to the tab (worker, navigation, view).
 
 use super::*;
+use crate::debug::ConditionAction;
 use crate::mcp::debug::Mapping;
 use crate::views::debug::DebugAction;
 use crate::worker::debug::{DebugCall, DebugReply, DebugRequest};
@@ -66,10 +67,17 @@ impl Tab {
                 self.debug_request(DebugRequest::Breakpoints);
                 self.debug_request(DebugRequest::State);
             }
-            DebugAction::SetBreakpoint { kind, at, length } => {
+            DebugAction::SetBreakpoint {
+                kind,
+                at,
+                length,
+                condition,
+            } => {
+                self.state.debug.set_condition(at.clone(), &condition);
                 self.debug_request(DebugRequest::SetBreakpoint { kind, at, length });
             }
             DebugAction::ClearBreakpoint { kind, at, length } => {
+                self.state.debug.remove_condition(&at);
                 self.debug_request(DebugRequest::ClearBreakpoint { kind, at, length });
             }
             DebugAction::FollowStop { index } => {
@@ -115,6 +123,24 @@ impl Tab {
         let mapping = self.state.debug.apply(call, result);
         if let Some(mapping) = mapping {
             self.link_debug_pc(&mapping);
+        }
+        if self.state.debug.open() && !self.state.debug.running() && self.state.debug.stop.is_some()
+        {
+            match self.state.debug.condition_action() {
+                ConditionAction::Continue => {
+                    self.debug_request(DebugRequest::Run {
+                        action: "continue".into(),
+                    });
+                    return;
+                }
+                ConditionAction::WaitRegisters => {
+                    self.debug_request(DebugRequest::Registers);
+                    self.debug_request(DebugRequest::Breakpoints);
+                    self.debug_request(DebugRequest::Threads);
+                    return;
+                }
+                ConditionAction::None => {}
+            }
         }
         if matches!(call, DebugCall::Open | DebugCall::Run)
             && self.state.debug.open()

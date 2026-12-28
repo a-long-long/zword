@@ -1,6 +1,6 @@
 # GUI 动态调试功能方案（进度记录）
 
-状态：第 1 期（MVP）代码已实现，单元测试（Windows 本机 934 项全过）与 clippy 通过；已在本机用真实 gdbserver（经 operator 配置的 stdio↔loopback 桥接）验证引擎侧 GUI 调试调用序列，并用带 `qa` 特性的 GUI 脚本在真实窗口内完成点按验证（连接→断点→继续命中→伪代码联动→单步→历史→寄存器/内存读写→kill，见下方“GUI 窗口内验证备注”）；Unix（gdbserver / QEMU）验证待进行。第 2 期已实现数据观察点 UI 与停止/命中断点历史。本文记录目标、现有能力、缺口与分期实施计划。
+状态：第 1 期（MVP）代码已实现，单元测试（Windows 本机 945 项全过）与 clippy 通过；已在本机用真实 gdbserver（经 operator 配置的 stdio↔loopback 桥接）验证引擎侧 GUI 调试调用序列，并用带 `qa` 特性的 GUI 脚本在真实窗口内完成点按验证（连接→断点→继续命中→伪代码联动→单步→历史→寄存器/内存读写→条件断点自动继续→变量监视→kill，见下方“GUI 窗口内验证备注”）；Unix（gdbserver / QEMU）验证待进行。第 2 期已实现数据观察点 UI、停止/命中断点历史、条件断点（客户端求值并自动继续）与变量监视列表。本文记录目标、现有能力、缺口与分期实施计划。
 
 ## 目标
 
@@ -88,13 +88,15 @@
 - [x] 第 1 期：调试会话状态与 worker 事件
 - [x] 第 1 期：Debug 面板（连接/控制/断点/寄存器/内存/线程/输出）
 - [x] 第 1 期：PC 映射与伪代码/反汇编联动
-- [x] 第 1 期：GUI 单元测试（Windows 本机 934 项全过）
+- [x] 第 1 期：GUI 单元测试（Windows 本机 945 项全过）
 - [x] 第 1 期：Windows 上经 stdio↔loopback 桥接真实 gdbserver 验证引擎侧 GUI 调试调用序列
 - [x] 第 1 期：Windows 上 GUI 窗口内验证（`--features qa` + `ZWORD_GUI_QA_SCRIPT` + `--panel debug` 驱动真实 gdbserver 桥接，见下）
 - [ ] 第 1 期：Unix（gdbserver / QEMU）验证；观察点命中触发在 Unix 侧确认（Windows gdbserver 不报告命中）
 - [x] 第 2 期：数据观察点 UI（write/read/access，长度 1/2/4/8 字节，静态地址设置与清除）
 - [x] 第 2 期：停止/命中断点历史（按 `sequence` 去重、保留最近 64 条，点击跳回对应 PC）
-- [ ] 第 2 期：条件断点、变量监视、调用栈、调试会话保存与恢复
+- [x] 第 2 期：条件断点（客户端在停靠点用观测寄存器求值，false 自动继续，见下）
+- [x] 第 2 期：变量监视（表达式列表，停靠时基于观测寄存器求值并以观测色显示）
+- [ ] 第 2 期：调用栈近似、调试会话保存与恢复
 - [ ] 第 3 期（可选）：原生调试后端；模拟执行视图
 
 ## Windows 手工验证备注（2026-12-28）
@@ -122,3 +124,12 @@
   - 停止历史在引擎未给出函数名时回退显示函数地址（原仅显示 `[mapped]` 而没有位置），并补充对应单元测试。
 - **Windows gdbserver 观察点限制**：数据观察点（`write`，4 字节）在 GUI 中可设并可列出（`0x14000c030 write 4 bytes`），但继续运行后目标直接执行到退出，未报告命中（Qt MinGW 13.1 的 gdbserver 应答了设置）。观察点命中需要在 Unix 的 gdbserver 上另做验证。
 - **Windows gdbserver + PE 的初停位置**：Open 后的首停位于加载器/系统代码（`mapping: outside_image`），需继续到设在被测映像内的断点才有 `mapped` 的伪代码联动。
+
+## 条件断点与变量监视备注（2026-12-28）
+
+- **表达式求值**（`gui/src/debug_expr.rs`，条件断点与监视共用）：寄存器名（大小写不敏感，取停靠时的观测值）、`0x`/`0b`/十进制字面量、括号、一元 `- ~ ! +`、二元 `* / % + - << >> & ^ |` 与比较 `== != < <= > >=`（比较结果为 0/1）；64 位回绕运算。**不支持** `&&`/`||` 与内存解引用；`check()` 只校验语法（监视输入框用它启用 Add），`evaluate()` 报错会指明原因（未知寄存器、除零、移位 ≥64、字面量越界等）。
+- **条件断点**（`DebugSession::conditions`，按归一化位置 静态/运行地址、函数名 保存）：Set 时把当前 Condition 输入随断点记录（空则无条件），Clear 时移除；断点列表的行尾显示 `if <expr>`。停靠时若停靠报告的 `registers` 为空，先请求 `debug_read registers` 再求值；条件为 false → 自动发 `continue`（连续自动继续上限 `MAX_AUTO_CONTINUES = 256`，到达后停住并提示）；求值错误 → 保留停止并提示原因；条件为 true → 保留停止并显示提示；连接关闭时清除全部条件与计数。
+- **变量监视**：Watch 区的表达式列表保存在 `DebugViewState::watch_exprs`，每次停靠用该次停靠的 `registers`（没有则用最近一次读到的寄存器）求值；结果以观测色显示，值 ≥10 时附带十进制（如 `0x70 (112)`），求值失败显示原因。
+- **窗口内验证**（qa 脚本驱动真实 gdbserver 桥接）：设断点 `0x1400014d1`（`main`）条件 `1 == 2`（恒假）与 `0x1400014a4`（`helper`）条件 `rcx == 3`（命中时 `rcx=3` 为真）；Watch 加入 `rdx` 与 `rcx * rdx + 100`，初停时显示 `rdx 0x0`、`rcx * rdx + 100 0x64 (100)`。点 Continue 后：`main` 处命中条件为假被自动继续，最终停在 `helper`，`Stops (3)`，提示行显示 “condition `rcx == 3` is true at this stop”，断点列表显示 `0x1400014a4 software if rcx == 3` 与 `0x1400014d1 software if 1 == 2`，Watch 更新为 `rdx 0x4`、`rcx * rdx + 100 0x70 (112)`。
+- **验证中发现并修复的问题**：停靠后的寄存器/断点/线程刷新请求（`DebugSession::begin`）会清空 `notice`，导致条件与断点提示只存在一帧、界面上看不到；现改为 `begin` 不再清空提示（新停止或新回复才替换），并新增单测 `a_condition_notice_survives_the_follow_up_refresh`。
+- **QA 脚本注意**：提示行出现后会把下方控件整体下移约一行，脚本后续点按坐标需按实际截图校准；控件 `Add`/`Set` 的合成点击偶发未命中，可在同一坐标间隔连点两次（第一次已生效时第二次落在禁用按钮上无副作用）。

@@ -14,6 +14,7 @@ mod analysis_job;
 pub mod app;
 pub mod bookmarks;
 pub mod debug;
+pub mod debug_expr;
 mod file_dialog;
 pub mod i18n;
 mod import_stage;
