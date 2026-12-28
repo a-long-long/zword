@@ -305,6 +305,7 @@ impl Tab {
         let Some(workspace) = self.pending_workspace.take() else {
             return;
         };
+        self.details.debug.apply_plan(&workspace.debug);
         // What the command line gave wins, once: the first place restored
         // for this open.
         let launch = std::mem::take(&mut self.lifecycle.launch);
@@ -421,6 +422,7 @@ impl Tab {
             graph: self.details.graph_viewport.snapshot(),
             window,
             panes: self.saved_panes(),
+            debug: self.details.debug.plan(),
         })
     }
 
@@ -1262,5 +1264,44 @@ mod tests {
         );
         assert_eq!(running.analysis_summary().0, "12 / 133 functions");
         assert!(running.analysis_progress.is_none());
+    }
+
+    #[test]
+    fn the_debug_plan_comes_back_with_the_workspace() {
+        use crate::worker::debug::BreakpointAt;
+        let mut tab = loaded(LaunchOptions::default());
+        tab.details.panel = DetailPanel::Debug;
+        tab.details.debug.profile = "gdb".into();
+        tab.details.debug.load_address = "0x140001000".into();
+        tab.details.debug.advance = true;
+        tab.details.debug.watch_exprs = vec!["rcx + rdx".into()];
+        tab.details.debug.plan_breakpoint(
+            "software",
+            &BreakpointAt::Static("0x1400014a4".into()),
+            None,
+            "rcx == 3",
+        );
+        let saved = tab.workspace(1.0, None).unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        let saved: Workspace = serde_json::from_str(&json).unwrap();
+        let mut again = loaded(LaunchOptions::default());
+        again.pending_workspace = Some(saved);
+        again.apply_workspace();
+        assert_eq!(again.details.debug.profile, "gdb");
+        assert_eq!(again.details.debug.load_address, "0x140001000");
+        assert!(again.details.debug.advance);
+        assert_eq!(
+            again.details.debug.watch_exprs,
+            vec!["rcx + rdx".to_owned()]
+        );
+        assert_eq!(again.details.debug.planned.len(), 1);
+        assert_eq!(again.details.debug.planned[0].condition, "rcx == 3");
+        assert_eq!(again.details.panel, DetailPanel::Debug);
+        // A workspace saved before the debug plan existed still reads.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("debug");
+        let old: Workspace = serde_json::from_value(old).unwrap();
+        assert!(old.debug.breakpoints.is_empty());
+        assert!(old.debug.profile.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 # GUI 动态调试功能方案（进度记录）
 
-状态：第 1 期（MVP）代码已实现，单元测试（Windows 本机 945 项全过）与 clippy 通过；已在本机用真实 gdbserver（经 operator 配置的 stdio↔loopback 桥接）验证引擎侧 GUI 调试调用序列，并用带 `qa` 特性的 GUI 脚本在真实窗口内完成点按验证（连接→断点→继续命中→伪代码联动→单步→历史→寄存器/内存读写→条件断点自动继续→变量监视→kill，见下方“GUI 窗口内验证备注”）；Unix（gdbserver / QEMU）验证待进行。第 2 期已实现数据观察点 UI、停止/命中断点历史、条件断点（客户端求值并自动继续）与变量监视列表。本文记录目标、现有能力、缺口与分期实施计划。
+状态：第 1 期（MVP）代码已实现，单元测试（Windows 本机 950 项全过）与 clippy 通过；已在本机用真实 gdbserver（经 operator 配置的 stdio↔loopback 桥接）验证引擎侧 GUI 调试调用序列，并用带 `qa` 特性的 GUI 脚本在真实窗口内完成点按验证（连接→断点→继续命中→伪代码联动→单步→历史→寄存器/内存读写→条件断点自动继续→变量监视→kill，见下方“GUI 窗口内验证备注”）；Unix（gdbserver / QEMU）验证待进行。第 2 期已实现数据观察点 UI、停止/命中断点历史、条件断点（客户端求值并自动继续）、变量监视列表与调试会话保存与恢复。本文记录目标、现有能力、缺口与分期实施计划。
 
 ## 目标
 
@@ -88,7 +88,7 @@
 - [x] 第 1 期：调试会话状态与 worker 事件
 - [x] 第 1 期：Debug 面板（连接/控制/断点/寄存器/内存/线程/输出）
 - [x] 第 1 期：PC 映射与伪代码/反汇编联动
-- [x] 第 1 期：GUI 单元测试（Windows 本机 945 项全过）
+- [x] 第 1 期：GUI 单元测试（Windows 本机 950 项全过）
 - [x] 第 1 期：Windows 上经 stdio↔loopback 桥接真实 gdbserver 验证引擎侧 GUI 调试调用序列
 - [x] 第 1 期：Windows 上 GUI 窗口内验证（`--features qa` + `ZWORD_GUI_QA_SCRIPT` + `--panel debug` 驱动真实 gdbserver 桥接，见下）
 - [ ] 第 1 期：Unix（gdbserver / QEMU）验证；观察点命中触发在 Unix 侧确认（Windows gdbserver 不报告命中）
@@ -96,7 +96,8 @@
 - [x] 第 2 期：停止/命中断点历史（按 `sequence` 去重、保留最近 64 条，点击跳回对应 PC）
 - [x] 第 2 期：条件断点（客户端在停靠点用观测寄存器求值，false 自动继续，见下）
 - [x] 第 2 期：变量监视（表达式列表，停靠时基于观测寄存器求值并以观测色显示）
-- [ ] 第 2 期：调用栈近似、调试会话保存与恢复
+- [x] 第 2 期：调试会话保存与恢复（按二进制的 workspace 记录 profile/Load address/断点与条件/监视表达式，连接后自动重设断点，见下）
+- [ ] 第 2 期：调用栈近似
 - [ ] 第 3 期（可选）：原生调试后端；模拟执行视图
 
 ## Windows 手工验证备注（2026-12-28）
@@ -133,3 +134,11 @@
 - **窗口内验证**（qa 脚本驱动真实 gdbserver 桥接）：设断点 `0x1400014d1`（`main`）条件 `1 == 2`（恒假）与 `0x1400014a4`（`helper`）条件 `rcx == 3`（命中时 `rcx=3` 为真）；Watch 加入 `rdx` 与 `rcx * rdx + 100`，初停时显示 `rdx 0x0`、`rcx * rdx + 100 0x64 (100)`。点 Continue 后：`main` 处命中条件为假被自动继续，最终停在 `helper`，`Stops (3)`，提示行显示 “condition `rcx == 3` is true at this stop”，断点列表显示 `0x1400014a4 software if rcx == 3` 与 `0x1400014d1 software if 1 == 2`，Watch 更新为 `rdx 0x4`、`rcx * rdx + 100 0x70 (112)`。
 - **验证中发现并修复的问题**：停靠后的寄存器/断点/线程刷新请求（`DebugSession::begin`）会清空 `notice`，导致条件与断点提示只存在一帧、界面上看不到；现改为 `begin` 不再清空提示（新停止或新回复才替换），并新增单测 `a_condition_notice_survives_the_follow_up_refresh`。
 - **QA 脚本注意**：提示行出现后会把下方控件整体下移约一行，脚本后续点按坐标需按实际截图校准；控件 `Add`/`Set` 的合成点击偶发未命中，可在同一坐标间隔连点两次（第一次已生效时第二次落在禁用按钮上无副作用）。
+
+## 调试会话保存与恢复备注（2026-12-28）
+
+- **保存内容**（`DebugPlan` / `PlannedBreakpoint`，随标签页的 `Workspace.debug` 存入既有 `app.ron` 工作区；旧存档缺少该字段时按空计划读取）：所选 profile、socket 文件名、Load address、advance、hardware 开关、观察点 kind/length 默认值、断点计划（kind、位置 `BreakpointAt`、length、条件表达式）与监视表达式列表。不保存寄存器/内存输入、停止历史等运行期数据；最近停止位置仍由既有 `Workspace.location`（含 `panel: Debug` 与伪代码行/指令定位）恢复。
+- **恢复与应用**：打开二进制（恢复工作区）时 `DebugViewState::apply_plan` 回填上述输入并恢复 planned 列表与监视表达式；下次点 Open 收到连接首个停靠后，标签页调用 `DebugSession::adopt_plan`（清空旧条件、按计划重新登记条件）并对每条计划依次发 `debug_breakpoint set`（与手动 Set 完全相同的类型化请求，安全模型不变），随后既有的 Breakpoints 刷新把引擎列表与 `if <条件>` 显示出来。
+- **未连接时的 planned 列表**：断点区标题计数含 planned 条目，并在下方以 `planned (set again when a session opens)` 列出每条计划的地址/kind/长度/条件，`×` 触发 `DebugAction::RemovePlanned` 只从计划与本地条件中移除，不发引擎请求（会保留同位置其他计划条目的条件）。
+- **同步规则**：手动 Set 时写入/替换计划（同 kind、同 length、同归一化位置视为同一条），Clear（表单或列表行 `×`）同时移除计划；空位置的条目不会进入计划。
+- **测试**：`a_saved_plan_round_trips_and_old_saves_default`、`adopting_a_plan_replaces_conditions_and_returns_what_to_set`、`a_plan_round_trips_the_inputs_breakpoints_and_watches`、`planning_replaces_the_same_place_and_unplanning_removes_it`、`the_debug_plan_comes_back_with_the_workspace`（含旧工作区无 `debug` 字段的兼容读取）。

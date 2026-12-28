@@ -110,6 +110,9 @@ pub(crate) struct Workspace {
     /// The split inspector and the pinned pseudocode.
     #[serde(default)]
     panes: split::SavedPanes,
+    /// The Debug view's saved plan (profile, breakpoints, watches).
+    #[serde(default)]
+    debug: crate::debug::DebugPlan,
 }
 
 impl crate::shelf::Keyed for Workspace {

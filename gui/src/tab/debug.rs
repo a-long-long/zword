@@ -74,11 +74,30 @@ impl Tab {
                 condition,
             } => {
                 self.state.debug.set_condition(at.clone(), &condition);
+                self.details
+                    .debug
+                    .plan_breakpoint(&kind, &at, length, &condition);
                 self.debug_request(DebugRequest::SetBreakpoint { kind, at, length });
             }
             DebugAction::ClearBreakpoint { kind, at, length } => {
                 self.state.debug.remove_condition(&at);
+                self.details.debug.unplan_breakpoint(&kind, &at, length);
                 self.debug_request(DebugRequest::ClearBreakpoint { kind, at, length });
+            }
+            DebugAction::RemovePlanned { index } => {
+                if index < self.details.debug.planned.len() {
+                    let entry = self.details.debug.planned.remove(index);
+                    let key = crate::debug::location_key(&entry.at);
+                    let still_planned = self
+                        .details
+                        .debug
+                        .planned
+                        .iter()
+                        .any(|planned| crate::debug::location_key(&planned.at) == key);
+                    if !still_planned {
+                        self.state.debug.remove_condition(&entry.at);
+                    }
+                }
             }
             DebugAction::FollowStop { index } => {
                 let mapping = self
@@ -123,6 +142,22 @@ impl Tab {
         let mapping = self.state.debug.apply(call, result);
         if let Some(mapping) = mapping {
             self.link_debug_pc(&mapping);
+        }
+        if call == DebugCall::Open
+            && self.state.debug.open()
+            && !self.state.debug.running()
+            && self.state.debug.stop.is_some()
+        {
+            // A saved plan's breakpoints are set again on the new connection.
+            let planned = self.details.debug.planned.clone();
+            let to_set = self.state.debug.adopt_plan(&planned);
+            for entry in to_set {
+                self.debug_request(DebugRequest::SetBreakpoint {
+                    kind: entry.kind,
+                    at: entry.at,
+                    length: entry.length,
+                });
+            }
         }
         if self.state.debug.open() && !self.state.debug.running() && self.state.debug.stop.is_some()
         {

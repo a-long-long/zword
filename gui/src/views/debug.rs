@@ -11,7 +11,7 @@
 
 use egui::Ui;
 
-use crate::debug::DebugSession;
+use crate::debug::{DebugPlan, DebugSession, PlannedBreakpoint};
 use crate::mcp::debug::BreakpointRow;
 use crate::theme::{palette, text, tokens, widgets};
 use crate::worker::debug::BreakpointAt;
@@ -75,6 +75,9 @@ pub struct DebugViewState {
     /// Watch expressions evaluated against the observed registers.
     pub watch_exprs: Vec<String>,
     pub watch_input: String,
+    /// Breakpoints set through this view, kept so the binary's saved plan
+    /// can set them again when a session opens (and shown before that).
+    pub planned: Vec<PlannedBreakpoint>,
     /// A data watchpoint: address, kind (write/read/access) and byte length.
     pub watch_address: String,
     pub watch_kind: String,
@@ -101,6 +104,7 @@ impl Default for DebugViewState {
             condition: String::new(),
             watch_exprs: Vec::new(),
             watch_input: String::new(),
+            planned: Vec::new(),
             watch_address: String::new(),
             watch_kind: "write".into(),
             watch_length: "8".into(),
@@ -134,6 +138,75 @@ impl DebugViewState {
             _ => 8,
         }
     }
+
+    /// The persistent plan this view holds (saved with the tab's workspace).
+    pub fn plan(&self) -> DebugPlan {
+        DebugPlan {
+            profile: self.profile.clone(),
+            socket: self.socket.clone(),
+            load_address: self.load_address.clone(),
+            advance: self.advance,
+            hardware: self.hardware,
+            watch_kind: self.watch_kind.clone(),
+            watch_length: self.watch_length.clone(),
+            breakpoints: self.planned.clone(),
+            watches: self.watch_exprs.clone(),
+        }
+    }
+
+    /// Restore a saved plan into the view's inputs; an empty watch kind or
+    /// length keeps the defaults.
+    pub fn apply_plan(&mut self, plan: &DebugPlan) {
+        self.profile = plan.profile.clone();
+        self.socket = plan.socket.clone();
+        self.load_address = plan.load_address.clone();
+        self.advance = plan.advance;
+        self.hardware = plan.hardware;
+        if !plan.watch_kind.trim().is_empty() {
+            self.watch_kind = plan.watch_kind.clone();
+        }
+        if !plan.watch_length.trim().is_empty() {
+            self.watch_length = plan.watch_length.clone();
+        }
+        self.planned = plan.breakpoints.clone();
+        self.watch_exprs = plan.watches.clone();
+    }
+
+    /// Record a planned breakpoint, replacing one at the same kind, length
+    /// and normalized location.
+    pub fn plan_breakpoint(
+        &mut self,
+        kind: &str,
+        at: &BreakpointAt,
+        length: Option<u64>,
+        condition: &str,
+    ) {
+        let key = crate::debug::location_key(at);
+        self.planned.retain(|entry| {
+            !(entry.kind == kind
+                && entry.length == length
+                && crate::debug::location_key(&entry.at) == key)
+        });
+        if !crate::debug::at_text(at).trim().is_empty() {
+            self.planned.push(PlannedBreakpoint {
+                kind: kind.to_owned(),
+                at: at.clone(),
+                length,
+                condition: condition.trim().to_owned(),
+            });
+        }
+    }
+
+    /// Remove the planned breakpoint at this kind, length and normalized
+    /// location.
+    pub fn unplan_breakpoint(&mut self, kind: &str, at: &BreakpointAt, length: Option<u64>) {
+        let key = crate::debug::location_key(at);
+        self.planned.retain(|entry| {
+            !(entry.kind == kind
+                && entry.length == length
+                && crate::debug::location_key(&entry.at) == key)
+        });
+    }
 }
 
 /// The engine's largest memory read (matches `MAX_MEMORY_READ` in the engine).
@@ -166,6 +239,10 @@ pub enum DebugAction {
         kind: String,
         at: BreakpointAt,
         length: Option<u64>,
+    },
+    /// Forget a planned breakpoint while no session is open.
+    RemovePlanned {
+        index: usize,
     },
     /// Move the code views back to the stop at this history index.
     FollowStop {
@@ -552,9 +629,15 @@ fn breakpoints_section(
     view: &mut DebugViewState,
     action: &mut Option<DebugAction>,
 ) {
+    let listed = session.breakpoints.breakpoints.len() + session.breakpoints.watchpoints.len();
+    let planned = if session.open() {
+        0
+    } else {
+        view.planned.len()
+    };
     ui.label(text::subheader(format!(
         "Breakpoints ({})",
-        session.breakpoints.breakpoints.len() + session.breakpoints.watchpoints.len()
+        listed + planned
     )));
     let open = session.open() && !session.busy();
     ui.horizontal_wrapped(|ui| {
@@ -692,6 +775,34 @@ fn breakpoints_section(
             "pending {}",
             row.function.as_deref().unwrap_or("?")
         )));
+    }
+    if !session.open() && !view.planned.is_empty() {
+        ui.label(text::caption("planned (set again when a session opens)"));
+        let mut remove = None;
+        for (index, entry) in view.planned.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text::code(entry.place()));
+                if !entry.kind.trim().is_empty() {
+                    ui.label(text::caption(entry.kind.clone()));
+                }
+                if let Some(length) = entry.length {
+                    ui.label(text::caption(format!("{length} bytes")));
+                }
+                if !entry.condition.trim().is_empty() {
+                    ui.label(text::caption(format!("if {}", entry.condition.trim())));
+                }
+                if ui
+                    .add(widgets::small_action("×"))
+                    .on_hover_text("Forget this planned breakpoint")
+                    .clicked()
+                {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            *action = Some(DebugAction::RemovePlanned { index });
+        }
     }
 }
 
@@ -1071,5 +1182,92 @@ mod tests {
             row_target(&runtime_row),
             Some(BreakpointAt::Address("0x7f1000".into()))
         );
+    }
+
+    #[test]
+    fn a_plan_round_trips_the_inputs_breakpoints_and_watches() {
+        let mut view = DebugViewState {
+            profile: "gdb".into(),
+            load_address: "0x140001000".into(),
+            advance: true,
+            watch_kind: "read".into(),
+            watch_length: "4".into(),
+            watch_exprs: vec!["rcx + rdx".into()],
+            ..DebugViewState::default()
+        };
+        view.plan_breakpoint(
+            "software",
+            &BreakpointAt::Static("0x1400014a4".into()),
+            None,
+            "rcx == 3",
+        );
+        view.plan_breakpoint(
+            "write",
+            &BreakpointAt::Static("0x14000c030".into()),
+            Some(4),
+            "",
+        );
+        let plan = view.plan();
+        assert_eq!(plan.breakpoints.len(), 2);
+        assert_eq!(plan.breakpoints[0].condition, "rcx == 3");
+        let json = serde_json::to_string(&plan).unwrap();
+        let back: DebugPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, plan);
+        let mut again = DebugViewState::default();
+        again.apply_plan(&back);
+        assert_eq!(again.profile, "gdb");
+        assert_eq!(again.load_address, "0x140001000");
+        assert!(again.advance);
+        assert_eq!(again.watch_kind, "read");
+        assert_eq!(again.watch_length, "4");
+        assert_eq!(again.watch_exprs, vec!["rcx + rdx".to_owned()]);
+        assert_eq!(again.planned, plan.breakpoints);
+        // An empty plan keeps the view's defaults for the watch inputs.
+        let mut fresh = DebugViewState::default();
+        fresh.apply_plan(&DebugPlan::default());
+        assert_eq!(fresh.watch_kind, "write");
+        assert_eq!(fresh.watch_length, "8");
+    }
+
+    #[test]
+    fn planning_replaces_the_same_place_and_unplanning_removes_it() {
+        let mut view = DebugViewState::default();
+        view.plan_breakpoint(
+            "software",
+            &BreakpointAt::Static("0x1400014a4".into()),
+            None,
+            "rax == 1",
+        );
+        // The same place written differently replaces the old plan entry.
+        view.plan_breakpoint(
+            "software",
+            &BreakpointAt::Static("0X1400014A4".into()),
+            None,
+            "rax == 2",
+        );
+        assert_eq!(view.planned.len(), 1);
+        assert_eq!(view.planned[0].condition, "rax == 2");
+        // A watchpoint at the same address is its own plan entry.
+        view.plan_breakpoint(
+            "write",
+            &BreakpointAt::Static("0x1400014a4".into()),
+            Some(4),
+            "",
+        );
+        assert_eq!(view.planned.len(), 2);
+        view.unplan_breakpoint(
+            "software",
+            &BreakpointAt::Static("0x1400014a4".into()),
+            None,
+        );
+        assert_eq!(view.planned.len(), 1);
+        assert_eq!(view.planned[0].kind, "write");
+        // An empty location is never planned.
+        view.plan_breakpoint("software", &BreakpointAt::Function("  ".into()), None, "");
+        assert_eq!(view.planned.len(), 1);
+        // Function names compare trimmed.
+        view.plan_breakpoint("software", &BreakpointAt::Function("main".into()), None, "");
+        view.unplan_breakpoint("software", &BreakpointAt::Function(" main ".into()), None);
+        assert_eq!(view.planned.len(), 1);
     }
 }

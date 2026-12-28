@@ -16,6 +16,7 @@ use crate::mcp::debug::{
 };
 use crate::mcp::tools::Status;
 use crate::worker::debug::{BreakpointAt, DebugCall, DebugReply};
+use serde::{Deserialize, Serialize};
 
 /// How many stops the session remembers for the history list.
 pub const MAX_HISTORY: usize = 64;
@@ -29,6 +30,51 @@ pub const MAX_AUTO_CONTINUES: u32 = 256;
 pub struct ConditionPoint {
     pub at: BreakpointAt,
     pub expr: String,
+}
+
+/// One breakpoint planned in the Debug view: what a Set asked for, kept so
+/// the binary's saved plan can set it again on a new connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedBreakpoint {
+    pub kind: String,
+    pub at: BreakpointAt,
+    #[serde(default)]
+    pub length: Option<u64>,
+    #[serde(default)]
+    pub condition: String,
+}
+
+impl PlannedBreakpoint {
+    /// How the planned location reads in the view.
+    pub fn place(&self) -> String {
+        at_text(&self.at).trim().to_owned()
+    }
+}
+
+/// The Debug view's per-binary plan, saved with the tab's workspace: the
+/// connection inputs, breakpoints (with conditions) and watch expressions.
+/// A reopened binary fills the view from it and the tab re-sets the
+/// breakpoints when a session opens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DebugPlan {
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub socket: String,
+    #[serde(default)]
+    pub load_address: String,
+    #[serde(default)]
+    pub advance: bool,
+    #[serde(default)]
+    pub hardware: bool,
+    #[serde(default)]
+    pub watch_kind: String,
+    #[serde(default)]
+    pub watch_length: String,
+    #[serde(default)]
+    pub breakpoints: Vec<PlannedBreakpoint>,
+    #[serde(default)]
+    pub watches: Vec<String>,
 }
 
 /// What the tab should do after a stop with breakpoint conditions.
@@ -544,17 +590,41 @@ impl DebugSession {
         ConditionAction::None
     }
 
+    /// Install the conditions of a saved plan for a new connection and
+    /// return the breakpoints the tab should set (entries without a location
+    /// are skipped). Existing conditions are replaced by the plan's.
+    pub fn adopt_plan(&mut self, planned: &[PlannedBreakpoint]) -> Vec<PlannedBreakpoint> {
+        self.conditions.clear();
+        let mut set = Vec::with_capacity(planned.len());
+        for entry in planned {
+            if at_text(&entry.at).trim().is_empty() {
+                continue;
+            }
+            self.set_condition(entry.at.clone(), &entry.condition);
+            set.push(entry.clone());
+        }
+        set
+    }
+
     /// Drop everything when the tab opens another file.
     pub fn reset(&mut self) {
         *self = DebugSession::default();
     }
 }
 
-fn location_key(at: &BreakpointAt) -> String {
+pub(crate) fn location_key(at: &BreakpointAt) -> String {
     match at {
         BreakpointAt::Address(address) => format!("address:{}", normalize_address(address)),
         BreakpointAt::Static(address) => format!("static:{}", normalize_address(address)),
         BreakpointAt::Function(function) => format!("function:{}", function.trim()),
+    }
+}
+
+pub(crate) fn at_text(at: &BreakpointAt) -> &str {
+    match at {
+        BreakpointAt::Address(text) | BreakpointAt::Static(text) | BreakpointAt::Function(text) => {
+            text
+        }
     }
 }
 
@@ -1127,6 +1197,91 @@ mod tests {
         );
         assert!(session.conditions.is_empty());
         assert_eq!(session.auto_continues, 0);
+    }
+
+    #[test]
+    fn a_saved_plan_round_trips_and_old_saves_default() {
+        let plan = DebugPlan {
+            profile: "gdb".into(),
+            socket: String::new(),
+            load_address: "0x140001000".into(),
+            advance: false,
+            hardware: false,
+            watch_kind: "write".into(),
+            watch_length: "8".into(),
+            breakpoints: vec![
+                PlannedBreakpoint {
+                    kind: "software".into(),
+                    at: BreakpointAt::Static("0x1400014a4".into()),
+                    length: None,
+                    condition: "rcx == 3".into(),
+                },
+                PlannedBreakpoint {
+                    kind: "write".into(),
+                    at: BreakpointAt::Static("0x14000c030".into()),
+                    length: Some(4),
+                    condition: String::new(),
+                },
+            ],
+            watches: vec!["rcx + rdx".into()],
+        };
+        let text = serde_json::to_string(&plan).unwrap();
+        let back: DebugPlan = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, plan);
+        let old: DebugPlan = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, DebugPlan::default());
+        // A breakpoint written without the optional fields still reads.
+        let short: PlannedBreakpoint =
+            serde_json::from_str(r#"{"kind":"software","at":{"Function":"main"}}"#).unwrap();
+        assert_eq!(short.at, BreakpointAt::Function("main".into()));
+        assert_eq!(short.length, None);
+        assert_eq!(short.condition, "");
+        assert_eq!(short.place(), "main");
+    }
+
+    #[test]
+    fn adopting_a_plan_replaces_conditions_and_returns_what_to_set() {
+        let mut session = DebugSession::default();
+        session.set_condition(BreakpointAt::Static("0x401000".into()), "old");
+        let planned = vec![
+            PlannedBreakpoint {
+                kind: "software".into(),
+                at: BreakpointAt::Static("0x1400014a4".into()),
+                length: None,
+                condition: "rcx == 3".into(),
+            },
+            PlannedBreakpoint {
+                kind: "write".into(),
+                at: BreakpointAt::Static("0x14000c030".into()),
+                length: Some(4),
+                condition: String::new(),
+            },
+            PlannedBreakpoint {
+                kind: "software".into(),
+                at: BreakpointAt::Static("  ".into()),
+                length: None,
+                condition: "rax == 1".into(),
+            },
+        ];
+        let set = session.adopt_plan(&planned);
+        assert_eq!(set.len(), 2);
+        // Only the entry with an expression contributes a condition.
+        assert_eq!(session.conditions.len(), 1);
+        assert!(
+            session
+                .condition_at(&BreakpointAt::Static("0x401000".into()))
+                .is_none()
+        );
+        assert_eq!(
+            session.condition_at(&BreakpointAt::Static("0x1400014a4".into())),
+            Some("rcx == 3")
+        );
+        assert!(
+            session
+                .condition_at(&BreakpointAt::Static("0x14000c030".into()))
+                .is_none()
+        );
+        assert_eq!(planned[0].place(), "0x1400014a4");
     }
 
     /// Quieten the unused import warning while keeping the shape documented.

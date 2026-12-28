@@ -7,6 +7,7 @@
 //! with a parsed reply or the transport error. The tab checks the generation
 //! before applying it to its [`crate::debug::DebugSession`].
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Event, Worker};
@@ -69,7 +70,7 @@ pub enum DebugReply {
 }
 
 /// Where a breakpoint goes: the three forms `debug_breakpoint` takes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BreakpointAt {
     /// Run-time address in the live process.
     Address(String),
