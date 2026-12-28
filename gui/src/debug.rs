@@ -39,10 +39,13 @@ pub struct StopEntry {
 impl StopEntry {
     fn from_report(report: &StopReport) -> Self {
         let mapping = report.mapping.clone();
-        let function = mapping
-            .as_ref()
-            .and_then(|m| m.function.as_ref())
-            .and_then(|f| f.name.clone());
+        let function = mapping.as_ref().and_then(|m| m.function.as_ref()).map(|f| {
+            f.name.clone().unwrap_or_else(|| {
+                f.address
+                    .map(|address| format!("0x{address:x}"))
+                    .unwrap_or_else(|| "?".into())
+            })
+        });
         let line_index = mapping
             .as_ref()
             .and_then(|m| m.line.as_ref())
@@ -574,6 +577,17 @@ mod tests {
             session.history.last().and_then(|entry| entry.sequence),
             Some(120)
         );
+    }
+
+    #[test]
+    fn history_names_an_unnamed_function_by_its_address() {
+        let mut reply = stop_reply();
+        reply["observed"]["stop"]["sequence"] = json!(1);
+        reply["mapping"]["function"] = json!({"address": "0x1400014a4", "offset": 0});
+        let entry = StopEntry::from_report(&StopReport::parse(&reply));
+        assert_eq!(entry.function.as_deref(), Some("0x1400014a4"));
+        assert_eq!(entry.line_index, Some(2));
+        assert_eq!(entry.mapping_status, "mapped");
     }
 
     #[test]

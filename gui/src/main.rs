@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use zword_gui::app::{DetailPanel, LaunchOptions, ZwordApp, parse_hex_address};
 
 const USAGE: &str = "usage: zword-gui [FILE... | --attach SESSION] [--select ADDRESS] [--line N] [--filter TEXT] \
-[--panel disassembly|references|callers|callees|strings|hex|graph|ir|ssa|hir|annotations] [--string-query TEXT] \
+[--panel disassembly|references|callers|callees|strings|hex|graph|ir|ssa|hir|annotations|debug] [--string-query TEXT] \
 [--server PATH] [--store DIR] [--profile DIR] [--screenshot OUT.png]";
 
 fn parse_args() -> Result<(LaunchOptions, Option<PathBuf>), String> {
@@ -69,6 +69,7 @@ fn parse_args() -> Result<(LaunchOptions, Option<PathBuf>), String> {
                     "ir" => DetailPanel::Ir,
                     "ssa" => DetailPanel::Ssa,
                     "hir" => DetailPanel::Hir,
+                    "debug" => DetailPanel::Debug,
                     _ => return Err(format!("Unknown panel {panel}\n{USAGE}")),
                 };
             }

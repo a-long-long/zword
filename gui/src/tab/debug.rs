@@ -47,10 +47,12 @@ impl Tab {
             DebugAction::Open {
                 profile,
                 socket,
+                load_address,
                 advance,
             } => self.debug_request(DebugRequest::Open {
                 profile,
                 socket,
+                load_address,
                 advance,
             }),
             DebugAction::Close { kill } => {

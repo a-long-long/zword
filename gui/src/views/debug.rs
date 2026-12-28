@@ -60,6 +60,9 @@ pub struct DebugViewState {
     pub profile: String,
     /// A socket file name (Unix hosts); takes over the profile when not empty.
     pub socket: String,
+    /// The run-time address of the binary's lowest segment, for servers that
+    /// report no load address (0x…, optional).
+    pub load_address: String,
     /// Advance to the module entry after connecting.
     pub advance: bool,
     /// The breakpoint location the user types: a function name or an address.
@@ -85,6 +88,7 @@ impl Default for DebugViewState {
         Self {
             profile: String::new(),
             socket: String::new(),
+            load_address: String::new(),
             advance: false,
             breakpoint: String::new(),
             hardware: false,
@@ -132,6 +136,7 @@ pub enum DebugAction {
     Open {
         profile: Option<String>,
         socket: Option<String>,
+        load_address: Option<String>,
         advance: bool,
     },
     Close {
@@ -316,7 +321,7 @@ fn connect(
             ui.label(text::caption("none in Settings > Debug"));
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(text::caption("Socket file"));
         ui.add(
             egui::TextEdit::singleline(&mut view.socket)
@@ -324,6 +329,18 @@ fn connect(
                 .desired_width(200.0),
         );
         ui.checkbox(&mut view.advance, text::caption("advance to module entry"));
+    });
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Load address"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.load_address)
+                .hint_text(text::caption("optional, 0x… lowest segment"))
+                .desired_width(200.0),
+        )
+        .on_hover_text(
+            "Run-time address of the binary's lowest segment, for a server \
+             that reports no load address (e.g. a PE target)",
+        );
     });
     let ready = view.socket.trim().is_empty() && settings.profiles.contains(&view.profile)
         || !view.socket.trim().is_empty();
@@ -336,6 +353,8 @@ fn connect(
         .clicked()
     {
         let socket = (!view.socket.trim().is_empty()).then(|| view.socket.trim().to_owned());
+        let load_address =
+            (!view.load_address.trim().is_empty()).then(|| view.load_address.trim().to_owned());
         *action = Some(DebugAction::Open {
             profile: if socket.is_none() {
                 Some(view.profile.clone())
@@ -343,6 +362,7 @@ fn connect(
                 None
             },
             socket,
+            load_address,
             advance: view.advance,
         });
     }
@@ -525,7 +545,7 @@ fn breakpoints_section(
         session.breakpoints.breakpoints.len() + session.breakpoints.watchpoints.len()
     )));
     let open = session.open() && !session.busy();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut view.breakpoint)
                 .hint_text(text::caption("function or 0xaddress"))
@@ -569,7 +589,7 @@ fn breakpoints_section(
             view.breakpoint = format!("0x{address:x}");
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(text::caption("Watchpoint"));
         ui.add(
             egui::TextEdit::singleline(&mut view.watch_address)

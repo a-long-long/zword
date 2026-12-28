@@ -85,6 +85,7 @@ pub enum DebugRequest {
     Open {
         profile: Option<String>,
         socket: Option<String>,
+        load_address: Option<String>,
         advance: bool,
     },
     Stop,
@@ -153,6 +154,7 @@ impl DebugRequest {
             DebugRequest::Open {
                 profile,
                 socket,
+                load_address,
                 advance,
             } => (
                 "debug_open",
@@ -161,7 +163,7 @@ impl DebugRequest {
                     profile: profile.clone(),
                     socket: socket.clone(),
                     slide: None,
-                    load_address: None,
+                    load_address: load_address.clone(),
                     module: None,
                     advance: Some(*advance),
                 }
@@ -320,6 +322,7 @@ mod tests {
         let (tool, args) = DebugRequest::Open {
             profile: Some("gdb".into()),
             socket: None,
+            load_address: None,
             advance: false,
         }
         .tool_and_arguments(BinaryRef::BinaryId(id()));
@@ -329,6 +332,16 @@ mod tests {
         assert_eq!(args["binary_id"], id());
         assert!(args.get("args").is_none());
         assert!(args.get("socket").is_none());
+        assert!(args.get("load_address").is_none());
+
+        let (_, args) = DebugRequest::Open {
+            profile: Some("gdb".into()),
+            socket: None,
+            load_address: Some("0x140001000".into()),
+            advance: false,
+        }
+        .tool_and_arguments(BinaryRef::BinaryId(id()));
+        assert_eq!(args["load_address"], "0x140001000");
     }
 
     #[test]
