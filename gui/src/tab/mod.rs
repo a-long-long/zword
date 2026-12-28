@@ -28,6 +28,7 @@ use crate::views::inspection::DetailPanel;
 
 mod annotate;
 mod changes;
+mod debug;
 mod decompile;
 #[cfg(test)]
 mod document_retry;
@@ -316,6 +317,11 @@ impl Tab {
 
     fn apply_event(&mut self, event: Event) {
         match event {
+            Event::Debug {
+                generation,
+                call,
+                result,
+            } => self.apply_debug(generation, call, result),
             Event::SessionList(_) => {}
             Event::LocalSession {
                 generation,

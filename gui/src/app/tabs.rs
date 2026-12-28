@@ -749,6 +749,7 @@ impl ZwordApp {
                         && !tab.needs_attention()
                         && !tab.writing()
                         && !interop::busy_for(&self.ctx, tab.uid)
+                        && !tab.debug_open()
                         && tab.binary_id().is_some()
                         && (sessions_known || tab.session.id.is_none())
                         && !self.agents_in_own_session(tab)

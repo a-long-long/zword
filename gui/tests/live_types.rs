@@ -108,6 +108,7 @@ fn define_apply_rename_undo_and_remove_types() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         PathBuf::from(sample),
     );

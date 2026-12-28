@@ -31,6 +31,7 @@ fn live_graph_and_archived_semantics() {
             executable: mcp.into(),
             store: store.into(),
             jobs: None,
+            debug: None,
         },
         PathBuf::from(sample),
     );

@@ -54,6 +54,7 @@ fn a_parameter_comes_from_the_callers_setup_and_a_defined_start_is_listed() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         path.clone(),
     );

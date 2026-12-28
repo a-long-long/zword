@@ -50,6 +50,7 @@ fn undo_and_redo_a_rename_and_refuse_after_an_agent_edit() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         path.clone(),
     );

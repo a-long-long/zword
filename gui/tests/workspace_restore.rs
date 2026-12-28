@@ -29,6 +29,7 @@ fn same_length_changed_file_is_rejected_before_server_start() {
         executable: executable.into(),
         store: store.path().to_owned(),
         jobs: Some(1),
+        debug: None,
     };
     let (worker, events) = Worker::new(|| {});
     let next = || events.recv_timeout(Duration::from_secs(30)).unwrap();

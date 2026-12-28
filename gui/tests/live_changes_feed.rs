@@ -65,6 +65,7 @@ fn an_agents_renames_are_listed_and_reverted_together() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         path.clone(),
     );

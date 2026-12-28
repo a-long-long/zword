@@ -84,7 +84,8 @@ impl From<DetailPanel> for View {
             | DetailPanel::Classes
             | DetailPanel::Globals
             | DetailPanel::Diff
-            | DetailPanel::Types => Self::Functions,
+            | DetailPanel::Types
+            | DetailPanel::Debug => Self::Functions,
         }
     }
 }
@@ -455,6 +456,7 @@ mod tests {
                 executable: executable.into(),
                 store: store.path().to_owned(),
                 jobs: Some(1),
+                debug: None,
             },
             sample.into(),
         );

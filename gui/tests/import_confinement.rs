@@ -35,6 +35,7 @@ fn mcp_sees_only_the_current_staged_copy() {
         executable: executable.into(),
         store: PathBuf::from(store).join("confinement"),
         jobs: None,
+        debug: None,
     };
     let (worker, events) = Worker::new(|| {});
     let mut state = AppState::default();

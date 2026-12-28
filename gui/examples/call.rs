@@ -18,6 +18,7 @@ fn main() {
         store: store.into(),
         import_root: root.into(),
         jobs: None,
+        debug: None,
     })
     .unwrap_or_else(|e| panic!("{e}"));
     let arguments = serde_json::from_str(arguments).expect("arguments must be JSON");

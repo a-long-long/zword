@@ -31,6 +31,7 @@ fn open(sample: &str) -> (Worker, std::sync::mpsc::Receiver<Event>, String, Vec<
             executable: mcp.into(),
             store: store.into(),
             jobs: None,
+            debug: None,
         },
         PathBuf::from(sample),
     );

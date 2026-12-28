@@ -44,6 +44,16 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How often a stopping server is checked.
 const STOP_POLL: Duration = Duration::from_millis(5);
 
+/// Debug-related engine startup arguments, present only when the GUI has
+/// enabled the debugger in Settings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DebugServerArgs {
+    /// `NAME=JSON-ARRAY` entries for `--debug-profile`.
+    pub profiles: Vec<String>,
+    /// Directory of Unix-domain sockets for `--debug-socket-dir`.
+    pub socket_dir: Option<PathBuf>,
+}
+
 /// How to start the server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
@@ -51,12 +61,14 @@ pub struct ServerConfig {
     pub store: PathBuf,
     pub import_root: PathBuf,
     pub jobs: Option<usize>,
+    pub debug: Option<DebugServerArgs>,
 }
 
 impl ServerConfig {
     /// Command-line arguments for `zword-mcp`. No `--tools`: a server started
     /// without it offers every tool, so the GUI can call any documented one
-    /// directly instead of through `invoke_tool`.
+    /// directly instead of through `invoke_tool`. `--enable-debugger` and the
+    /// profile/socket allow-list are passed only when debugging is enabled.
     pub fn args(&self) -> Vec<OsString> {
         let mut args = vec![
             "--store".into(),
@@ -67,6 +79,17 @@ impl ServerConfig {
         if let Some(jobs) = self.jobs {
             args.push("--jobs".into());
             args.push(jobs.to_string().into());
+        }
+        if let Some(debug) = &self.debug {
+            args.push("--enable-debugger".into());
+            for profile in &debug.profiles {
+                args.push("--debug-profile".into());
+                args.push(profile.into());
+            }
+            if let Some(dir) = &debug.socket_dir {
+                args.push("--debug-socket-dir".into());
+                args.push(dir.as_os_str().to_owned());
+            }
         }
         args
     }
@@ -519,7 +542,7 @@ impl McpClient {
         stage: StagedImport,
         current: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
-        Self::start_staged_with_session(executable, store, jobs, stage, true, current)
+        Self::start_staged_with_session(executable, store, jobs, stage, true, current, None)
     }
 
     pub(crate) fn start_staged_with_session(
@@ -529,12 +552,14 @@ impl McpClient {
         stage: StagedImport,
         local_session: bool,
         current: &dyn Fn() -> bool,
+        debug: Option<DebugServerArgs>,
     ) -> Result<Self, String> {
         let config = ServerConfig {
             executable,
             store,
             import_root: stage.root().to_path_buf(),
             jobs,
+            debug,
         };
         Self::launch(config, Some(stage), local_session, Some(current))
     }
@@ -1602,10 +1627,41 @@ mod tests {
             store: "S".into(),
             import_root: "R".into(),
             jobs: Some(2),
+            debug: None,
         };
         assert_eq!(
             config.args(),
             ["--store", "S", "--import-root", "R", "--jobs", "2"]
         );
+    }
+
+    #[test]
+    fn debug_args_are_only_passed_when_enabled() {
+        let mut config = ServerConfig {
+            executable: "zword-mcp".into(),
+            store: "S".into(),
+            import_root: "R".into(),
+            jobs: None,
+            debug: Some(DebugServerArgs {
+                profiles: vec!["gdb=[\"/usr/bin/gdbserver\",\"-\",\"/abs/prog\"]".into()],
+                socket_dir: Some("/tmp/socks".into()),
+            }),
+        };
+        assert_eq!(
+            config.args(),
+            [
+                "--store",
+                "S",
+                "--import-root",
+                "R",
+                "--enable-debugger",
+                "--debug-profile",
+                "gdb=[\"/usr/bin/gdbserver\",\"-\",\"/abs/prog\"]",
+                "--debug-socket-dir",
+                "/tmp/socks"
+            ]
+        );
+        config.debug = None;
+        assert!(!config.args().iter().any(|a| a == "--enable-debugger"));
     }
 }

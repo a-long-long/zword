@@ -609,6 +609,7 @@ impl eframe::App for ZwordApp {
         self.zoom = ctx.zoom_factor();
         crate::i18n::set_language(self.settings.language);
         settings::apply_appearance(&ctx, &self.settings);
+        crate::views::debug::publish_settings(&ctx, &self.settings);
         self.poll_discovery();
         self.poll_tabs(&ctx);
         self.open_dropped(&ctx);

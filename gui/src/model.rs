@@ -47,7 +47,53 @@ pub struct Settings {
     /// How long a tab must have been hidden before it is released, in
     /// seconds.
     pub release_after_secs: u64,
+    /// Enable the engine's `debug_*` tools (`--enable-debugger`).
+    pub debug_enabled: bool,
+    /// Named debug server commands clients may start by name
+    /// (`--debug-profile NAME=JSON-ARRAY`). The argument vector must be
+    /// absolute program paths with no shell.
+    pub debug_profiles: Vec<DebugProfile>,
+    /// Directory holding the Unix-domain sockets of debug servers
+    /// (`--debug-socket-dir`, Unix hosts only).
+    pub debug_socket_dir: String,
     pub recent: Vec<String>,
+}
+
+/// One configured debug profile: a name and the exact argument vector of an
+/// external GDB RSP server. The GUI sends only the name to the engine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DebugProfile {
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+impl DebugProfile {
+    /// Validate a profile before it is serialized for `--debug-profile`.
+    /// Returns a human-readable reason when invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        let name = self.name.trim();
+        if name.is_empty() || name.contains(['=', '\n', '\r']) || name.chars().any(char::is_whitespace) {
+            return Err("profile name must be a single word without '='".into());
+        }
+        if self.args.is_empty() {
+            return Err(format!("profile {name:?} has no command"));
+        }
+        let program = PathBuf::from(&self.args[0]);
+        if !program.is_absolute() {
+            return Err(format!("profile {name:?} must start with an absolute program path"));
+        }
+        Ok(())
+    }
+
+    /// Serialize as `NAME=JSON-ARRAY` for `--debug-profile`.
+    pub fn as_arg(&self) -> Result<String, String> {
+        self.validate()?;
+        Ok(format!(
+            "{}={}",
+            self.name.trim(),
+            serde_json::to_string(&self.args).map_err(|e| format!("{e}"))?
+        ))
+    }
 }
 
 /// Default for [`Settings::live_tabs`].
@@ -73,6 +119,9 @@ impl Default for Settings {
             language: crate::i18n::Language::Chinese,
             live_tabs: LIVE_TABS,
             release_after_secs: RELEASE_AFTER.as_secs(),
+            debug_enabled: false,
+            debug_profiles: Vec::new(),
+            debug_socket_dir: String::new(),
             recent: Vec::new(),
         }
     }
@@ -111,6 +160,26 @@ impl Settings {
         draft != *self
     }
 
+    /// Debug startup arguments for `zword-mcp`, or `None` when debugging is
+    /// disabled. Invalid profiles or socket directory are ignored here; the
+    /// Settings window validates them before committing.
+    pub fn debug_server_args(&self) -> Option<crate::mcp::client::DebugServerArgs> {
+        if !self.debug_enabled {
+            return None;
+        }
+        let profiles = self
+            .debug_profiles
+            .iter()
+            .filter_map(|p| p.as_arg().ok())
+            .collect();
+        let socket_dir = (!self.debug_socket_dir.trim().is_empty())
+            .then(|| PathBuf::from(self.debug_socket_dir.trim()));
+        Some(crate::mcp::client::DebugServerArgs {
+            profiles,
+            socket_dir,
+        })
+    }
+
     /// Whether `draft` changes how servers start, so open tabs restart.
     pub fn needs_restart(&self, draft: &Settings) -> bool {
         self.server_path.trim() != draft.server_path.trim()
@@ -118,6 +187,9 @@ impl Settings {
             || self.jobs != draft.jobs
             || self.auto_analysis != draft.auto_analysis
             || self.private_session != draft.private_session
+            || self.debug_enabled != draft.debug_enabled
+            || self.debug_profiles != draft.debug_profiles
+            || self.debug_socket_dir.trim() != draft.debug_socket_dir.trim()
     }
 
     /// Take the edited fields of `draft`; the recent list stays, since
@@ -659,6 +731,8 @@ pub struct AppState {
     pub selected_function: Option<u64>,
     pub view: Option<FunctionView>,
     pub activity: Activity,
+    /// Live-debugging state of this binary (the Debug view reads it).
+    pub debug: crate::debug::DebugSession,
 }
 
 impl AppState {
@@ -676,6 +750,7 @@ impl AppState {
         self.filtered_for = None;
         self.filter_error = None;
         self.activity.last_error = None;
+        self.debug.reset();
     }
 
     /// [`Self::begin_open`] for a tab shown again after its documents
@@ -1318,7 +1393,8 @@ impl AppState {
             | Event::Strings { .. }
             | Event::Hex { .. }
             | Event::Annotations { .. }
-            | Event::AnnotationSaved { .. } => {}
+            | Event::AnnotationSaved { .. }
+            | Event::Debug { .. } => {}
             Event::Log(line) => self.activity.log(line),
         }
     }
@@ -1888,6 +1964,53 @@ mod tests {
         draft.release_after_secs = 30;
         assert!(settings.differs(&draft));
         assert!(!settings.needs_restart(&draft));
+    }
+
+    #[test]
+    fn debug_settings_validate_profiles_and_gate_the_engine_flag() {
+        let clean = DebugProfile {
+            name: "gdb".into(),
+            args: vec!["/usr/bin/gdbserver".into(), "-".into(), "/abs/prog".into()],
+        };
+        assert!(clean.validate().is_ok());
+        assert_eq!(
+            clean.as_arg().unwrap(),
+            r#"gdb=["/usr/bin/gdbserver","-","/abs/prog"]"#
+        );
+        // A relative program or an '=' in the name is refused.
+        let relative = DebugProfile {
+            name: "gdb".into(),
+            args: vec!["gdbserver".into()],
+        };
+        assert!(relative.validate().is_err());
+        let bad_name = DebugProfile {
+            name: "a=b".into(),
+            args: vec!["/usr/bin/gdbserver".into()],
+        };
+        assert!(bad_name.validate().is_err());
+
+        let mut settings = Settings::default();
+        assert!(settings.debug_server_args().is_none(), "off by default");
+        settings.debug_enabled = true;
+        settings.debug_profiles = vec![clean];
+        settings.debug_socket_dir = "/tmp/socks".into();
+        let args = settings.debug_server_args().unwrap();
+        assert_eq!(
+            args.profiles,
+            [r#"gdb=["/usr/bin/gdbserver","-","/abs/prog"]"#.to_string()]
+        );
+        assert_eq!(args.socket_dir, Some(PathBuf::from("/tmp/socks")));
+
+        // Changing the debug switch or a profile restarts open tabs.
+        let mut draft = settings.clone();
+        draft.debug_profiles.clear();
+        assert!(settings.needs_restart(&draft));
+        draft = settings.clone();
+        draft.debug_enabled = false;
+        assert!(settings.needs_restart(&draft));
+        draft = settings.clone();
+        draft.debug_socket_dir = " /tmp/socks ".into();
+        assert!(!settings.needs_restart(&draft), "trims the directory");
     }
 
     #[test]

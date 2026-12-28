@@ -1,0 +1,761 @@
+// theme-lint: 0
+//! The Debug view: connect to a live process through the engine's debugger
+//! tools, control it, set breakpoints and read observed state.
+//!
+//! Everything this view paints from a process reply is *observed* and is
+//! coloured with [`palette().observed`](crate::theme::palette::Palette::observed);
+//! zword's mapping of the program counter back to the stored binary is
+//! *inferred* and is coloured with the inferred colour and labelled as such.
+//! The view returns a [`DebugAction`]; the tab (never the view) calls the
+//! engine.
+
+use egui::Ui;
+
+use crate::debug::DebugSession;
+use crate::mcp::debug::BreakpointRow;
+use crate::theme::{palette, text, tokens, widgets};
+use crate::worker::debug::BreakpointAt;
+
+/// The configured debug profiles and the master switch, published into egui
+/// memory by the app each frame (the tab does not hold `Settings`).
+#[derive(Debug, Clone, Default)]
+pub struct DebugSettings {
+    pub enabled: bool,
+    /// Names of the configured profiles (`--debug-profile` names only).
+    pub profiles: Vec<String>,
+}
+
+fn settings_id() -> egui::Id {
+    egui::Id::unique("zword.debug.settings")
+}
+
+/// Publish the Settings the Debug view needs to start a profile.
+pub fn publish_settings(ctx: &egui::Context, settings: &crate::model::Settings) {
+    let profiles = settings
+        .debug_profiles
+        .iter()
+        .filter(|profile| profile.validate().is_ok())
+        .map(|profile| profile.name.clone())
+        .collect();
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            settings_id(),
+            DebugSettings {
+                enabled: settings.debug_enabled,
+                profiles,
+            },
+        );
+    });
+}
+
+fn settings(ctx: &egui::Context) -> DebugSettings {
+    ctx.data(|data| data.get_temp::<DebugSettings>(settings_id()))
+        .unwrap_or_default()
+}
+
+/// The Debug view's inputs, kept across frames in `Details`.
+#[derive(Debug, Clone)]
+pub struct DebugViewState {
+    /// The selected profile name (one of the configured ones).
+    pub profile: String,
+    /// A socket file name (Unix hosts); takes over the profile when not empty.
+    pub socket: String,
+    /// Advance to the module entry after connecting.
+    pub advance: bool,
+    /// The breakpoint location the user types: a function name or an address.
+    pub breakpoint: String,
+    /// Hardware breakpoint instead of a software one.
+    pub hardware: bool,
+    pub memory_address: String,
+    pub memory_length: String,
+    pub write_address: String,
+    pub write_hex: String,
+    pub register_name: String,
+    pub register_value: String,
+    /// The rows scroll to the last fit.
+    pub scroll_memory: bool,
+}
+
+impl Default for DebugViewState {
+    fn default() -> Self {
+        Self {
+            profile: String::new(),
+            socket: String::new(),
+            advance: false,
+            breakpoint: String::new(),
+            hardware: false,
+            memory_address: String::new(),
+            memory_length: "64".into(),
+            write_address: String::new(),
+            write_hex: String::new(),
+            register_name: String::new(),
+            register_value: String::new(),
+            scroll_memory: false,
+        }
+    }
+}
+
+impl DebugViewState {
+    /// The memory read length typed, clamped to what the engine accepts.
+    fn memory_length(&self) -> usize {
+        self.memory_length
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(64)
+            .clamp(1, MAX_MEMORY_READ)
+    }
+}
+
+/// The engine's largest memory read (matches `MAX_MEMORY_READ` in the engine).
+pub const MAX_MEMORY_READ: usize = 4096;
+
+/// What the view asks the tab to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DebugAction {
+    Open {
+        profile: Option<String>,
+        socket: Option<String>,
+        advance: bool,
+    },
+    Close {
+        kill: bool,
+    },
+    Run {
+        action: String,
+    },
+    /// Read stop, registers, threads, breakpoints and state again.
+    Refresh,
+    SetBreakpoint {
+        kind: String,
+        at: BreakpointAt,
+    },
+    ClearBreakpoint {
+        kind: String,
+        at: BreakpointAt,
+    },
+    ReadMemory {
+        address: String,
+        length: usize,
+    },
+    WriteMemory {
+        address: String,
+        hex: String,
+    },
+    WriteRegister {
+        name: String,
+        value: String,
+    },
+}
+
+/// Parse a typed location into a breakpoint target: `0x…` or hex digits are
+/// a static address, anything else a function name.
+pub fn breakpoint_target(input: &str) -> Option<BreakpointAt> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(address) = parse_hex(trimmed) {
+        return Some(BreakpointAt::Static(format!("0x{address:x}")));
+    }
+    Some(BreakpointAt::Function(trimmed.to_owned()))
+}
+
+/// Clear a listed breakpoint by the form the engine listed it in.
+fn row_target(row: &BreakpointRow) -> Option<BreakpointAt> {
+    if let Some(function) = &row.function
+        && !function.is_empty()
+    {
+        return Some(BreakpointAt::Function(function.clone()));
+    }
+    if let Some(address) = row.static_address {
+        return Some(BreakpointAt::Static(format!("0x{address:x}")));
+    }
+    row.address
+        .map(|address| BreakpointAt::Address(format!("0x{address:x}")))
+}
+
+/// Accept `0x…` hex or a bare all-digit address (e.g. `140001230`).
+/// Bare strings with letters are left to function-name resolution.
+fn parse_hex(input: &str) -> Option<u64> {
+    if let Some(digits) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(digits, 16).ok();
+    }
+    if !input.is_empty() && input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return u64::from_str_radix(input, 16).ok();
+    }
+    None
+}
+
+/// Draw the Debug view and return what the user asked for.
+pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> Option<DebugAction> {
+    let settings = settings(ui.ctx());
+    let mut action = None;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            status_line(ui, session);
+            if !settings.enabled {
+                crate::overview::warning_line(
+                    ui,
+                    "Dynamic debugging is off. Turn on Settings > Debug \
+                     (starts zword-mcp with --enable-debugger), then reopen this tab.",
+                );
+            }
+            if let Some(error) = &session.error {
+                crate::overview::error_line(ui, error);
+            }
+            if let Some(notice) = &session.notice {
+                ui.label(text::ui(notice));
+            }
+            if let Some(ended) = &session.ended {
+                ui.label(text::caption(ended));
+            }
+
+            ui.add_space(tokens::S3);
+            if session.open() {
+                controls(ui, session, &mut action);
+            } else {
+                connect(ui, session, view, &settings, &mut action);
+            }
+            ui.add_space(tokens::S3);
+            mapping_section(ui, session);
+            ui.add_space(tokens::S3);
+            breakpoints_section(ui, session, view, &mut action);
+            ui.add_space(tokens::S3);
+            observed_section(ui, session, view, &mut action);
+            ui.add_space(tokens::S3);
+            console_section(ui, session);
+        });
+    action
+}
+
+fn status_line(ui: &mut Ui, session: &DebugSession) {
+    ui.horizontal(|ui| {
+        ui.label(text::subheader("Debug"));
+        if let Some(call) = session.pending {
+            ui.spinner();
+            ui.label(text::caption(format!("{}…", call.label())));
+        }
+        if let Some(connection) = &session.connection {
+            ui.label(text::caption(format!(
+                "{} · {} · {}",
+                connection.state, connection.transport, connection.architecture
+            )));
+            if let Some(slide) = &connection.slide {
+                ui.label(text::caption(format!("slide {slide}")));
+            }
+        } else if !session.open() {
+            ui.label(text::caption("not connected"));
+        }
+    });
+}
+
+fn connect(
+    ui: &mut Ui,
+    session: &DebugSession,
+    view: &mut DebugViewState,
+    settings: &DebugSettings,
+    action: &mut Option<DebugAction>,
+) {
+    ui.label(text::caption(
+        "Connect a process through a configured GDB RSP server",
+    ));
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Profile"));
+        egui::ComboBox::from_id_salt("zword-debug-profile")
+            .selected_text(if view.profile.is_empty() {
+                "—".to_owned()
+            } else {
+                view.profile.clone()
+            })
+            .show_ui(ui, |ui| {
+                for profile in &settings.profiles {
+                    ui.selectable_value(&mut view.profile, profile.clone(), profile);
+                }
+            });
+        if settings.profiles.is_empty() {
+            ui.label(text::caption("none in Settings > Debug"));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Socket file"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.socket)
+                .hint_text(text::caption("optional, Unix hosts"))
+                .desired_width(200.0),
+        );
+        ui.checkbox(&mut view.advance, text::caption("advance to module entry"));
+    });
+    let ready = view.socket.trim().is_empty() && settings.profiles.contains(&view.profile)
+        || !view.socket.trim().is_empty();
+    let can_open = settings.enabled && ready && !session.busy();
+    if ui
+        .add_enabled(can_open, widgets::primary("Open"))
+        .on_disabled_hover_text(
+            "Enable Settings > Debug, pick a configured profile, and wait for a reply",
+        )
+        .clicked()
+    {
+        let socket = (!view.socket.trim().is_empty()).then(|| view.socket.trim().to_owned());
+        *action = Some(DebugAction::Open {
+            profile: if socket.is_none() {
+                Some(view.profile.clone())
+            } else {
+                None
+            },
+            socket,
+            advance: view.advance,
+        });
+    }
+}
+
+fn controls(ui: &mut Ui, session: &DebugSession, action: &mut Option<DebugAction>) {
+    let busy = session.busy();
+    let running = session.running();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy && !running, widgets::action("Continue"))
+            .clicked()
+        {
+            *action = Some(DebugAction::Run {
+                action: "continue".into(),
+            });
+        }
+        if ui
+            .add_enabled(!busy && !running, widgets::action("Step"))
+            .clicked()
+        {
+            *action = Some(DebugAction::Run {
+                action: "step".into(),
+            });
+        }
+        if ui
+            .add_enabled(running, widgets::action("Interrupt"))
+            .clicked()
+        {
+            *action = Some(DebugAction::Run {
+                action: "interrupt".into(),
+            });
+        }
+        if ui.add_enabled(!busy, widgets::action("Refresh")).clicked() {
+            *action = Some(DebugAction::Refresh);
+        }
+        if ui
+            .add_enabled(!busy, widgets::action("Detach"))
+            .on_hover_text("Leave the process running with no debugger attached")
+            .clicked()
+        {
+            *action = Some(DebugAction::Close { kill: false });
+        }
+        if ui
+            .add_enabled(!busy, widgets::action("Kill"))
+            .on_hover_text("Kill the attached process")
+            .clicked()
+        {
+            *action = Some(DebugAction::Close { kill: true });
+        }
+    });
+    if let Some(stops) = session.connection.as_ref().and_then(|c| c.stops) {
+        ui.label(text::caption(format!("{stops} stops")));
+    }
+}
+
+fn mapping_section(ui: &mut Ui, session: &DebugSession) {
+    let Some(stop) = &session.stop else {
+        return;
+    };
+    ui.label(text::subheader("Program counter"));
+    let palette = palette();
+    ui.horizontal_wrapped(|ui| {
+        if let Some(pc) = stop.pc {
+            ui.label(text::code(format!("pc 0x{pc:x}")).color(palette.observed));
+        }
+        if !stop.stop_reason.is_empty() {
+            ui.label(text::caption(stop.stop_reason.clone()));
+        }
+        if !stop.thread.is_empty() {
+            ui.label(text::caption(format!("thread {}", stop.thread)));
+        }
+        if let Some(decoded) = &stop.decoded {
+            ui.label(text::code(decoded));
+        }
+    });
+    let Some(mapping) = &stop.mapping else {
+        return;
+    };
+    let inferred = palette.inferred;
+    ui.label(text::caption(format!("inferred mapping: {}", mapping.status)).color(inferred));
+    if mapping.stored_bytes_match == Some(false) {
+        crate::overview::warning_line(
+            ui,
+            "The stored bytes differ from the live memory at this address; the mapping is inferred only.",
+        );
+    }
+    if let Some(function) = &mapping.function {
+        let name = function.name.as_deref().unwrap_or("?");
+        let place = match (function.address, function.offset) {
+            (Some(address), Some(offset)) => format!(" ({name} at 0x{address:x}+0x{offset:x})"),
+            _ => format!(" ({name})"),
+        };
+        ui.label(text::caption(format!("function{place}")).color(inferred));
+    }
+    if let Some(line) = &mapping.line {
+        let index = line
+            .index
+            .map(|i| format!(" line {}", i + 1))
+            .unwrap_or_default();
+        let body = line.text.as_deref().unwrap_or("").trim();
+        ui.label(
+            text::caption(format!("pseudocode{index} [{}]: {body}", line.status)).color(inferred),
+        );
+    }
+    if let Some(reason) = &mapping.reason {
+        ui.label(text::caption(format!("reason: {reason}")).color(inferred));
+    }
+    if let Some(slide) = &mapping.slide {
+        ui.label(text::caption(format!("slide {slide}")).color(inferred));
+    }
+}
+
+fn breakpoints_section(
+    ui: &mut Ui,
+    session: &DebugSession,
+    view: &mut DebugViewState,
+    action: &mut Option<DebugAction>,
+) {
+    ui.label(text::subheader(format!(
+        "Breakpoints ({})",
+        session.breakpoints.breakpoints.len() + session.breakpoints.watchpoints.len()
+    )));
+    let open = session.open() && !session.busy();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut view.breakpoint)
+                .hint_text(text::caption("function or 0xaddress"))
+                .desired_width(180.0),
+        );
+        ui.checkbox(&mut view.hardware, text::caption("hardware"));
+        let target = breakpoint_target(&view.breakpoint);
+        let kind = if view.hardware {
+            "hardware"
+        } else {
+            "software"
+        };
+        if ui
+            .add_enabled(open && target.is_some(), widgets::small_action("Set"))
+            .clicked()
+            && let Some(at) = target.clone()
+        {
+            *action = Some(DebugAction::SetBreakpoint {
+                kind: kind.into(),
+                at,
+            });
+        }
+        if ui
+            .add_enabled(open && target.is_some(), widgets::small_action("Clear"))
+            .clicked()
+            && let Some(at) = target
+        {
+            *action = Some(DebugAction::ClearBreakpoint {
+                kind: kind.into(),
+                at,
+            });
+        }
+    });
+    if let Some(reason) = session
+        .partial_reasons
+        .iter()
+        .find(|reason| reason.contains("breakpoint"))
+    {
+        ui.label(text::caption(format!("partial: {reason}")));
+    }
+    for row in &session.breakpoints.breakpoints {
+        breakpoint_row(ui, session, row, open, action);
+    }
+    for row in &session.breakpoints.watchpoints {
+        breakpoint_row(ui, session, row, open, action);
+    }
+    for row in &session.breakpoints.pending {
+        ui.label(text::caption(format!(
+            "pending {}",
+            row.function.as_deref().unwrap_or("?")
+        )));
+    }
+}
+
+fn breakpoint_row(
+    ui: &mut Ui,
+    _session: &DebugSession,
+    row: &BreakpointRow,
+    open: bool,
+    action: &mut Option<DebugAction>,
+) {
+    ui.horizontal(|ui| {
+        let place = match (row.function.as_deref(), row.address.or(row.static_address)) {
+            (Some(function), Some(address)) => format!("{function} @ 0x{address:x}"),
+            (Some(function), None) => function.to_owned(),
+            (None, Some(address)) => format!("0x{address:x}"),
+            (None, None) => "?".into(),
+        };
+        ui.label(text::code(place));
+        ui.label(text::caption(row.kind.clone()));
+        if ui
+            .add_enabled(open, widgets::small_action("×"))
+            .on_hover_text("Clear this breakpoint")
+            .clicked()
+            && let Some(at) = row_target(row)
+        {
+            *action = Some(DebugAction::ClearBreakpoint {
+                kind: if row.kind.is_empty() {
+                    "software".into()
+                } else {
+                    row.kind.clone()
+                },
+                at,
+            });
+        }
+    });
+}
+
+fn observed_section(
+    ui: &mut Ui,
+    session: &DebugSession,
+    view: &mut DebugViewState,
+    action: &mut Option<DebugAction>,
+) {
+    let palette = palette();
+    let open = session.open() && !session.busy();
+
+    let registers = if session.registers.is_empty() {
+        session
+            .stop
+            .as_ref()
+            .map(|stop| stop.registers.clone())
+            .unwrap_or_default()
+    } else {
+        session.registers.clone()
+    };
+    if !registers.is_empty() {
+        ui.collapsing(
+            text::subheader(format!("Registers ({})", registers.len())),
+            |ui| {
+                egui::Grid::new("zword-debug-registers")
+                    .num_columns(3)
+                    .spacing([tokens::S5, tokens::S1])
+                    .show(ui, |ui| {
+                        for (name, value) in registers.iter().take(64) {
+                            ui.label(text::code(name.clone()));
+                            ui.label(text::code(value.clone()).color(palette.observed));
+                            if ui
+                                .add(widgets::small_action("Use"))
+                                .on_hover_text("Put this register in the write fields")
+                                .clicked()
+                            {
+                                view.register_name = name.clone();
+                                view.register_value = value.clone();
+                            }
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Write register"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.register_name)
+                .hint_text(text::caption("name"))
+                .desired_width(70.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut view.register_value)
+                .hint_text(text::caption("value"))
+                .desired_width(110.0),
+        );
+        let ready =
+            open && !view.register_name.trim().is_empty() && !view.register_value.trim().is_empty();
+        if ui
+            .add_enabled(ready, widgets::small_action("Write"))
+            .clicked()
+        {
+            *action = Some(DebugAction::WriteRegister {
+                name: view.register_name.trim().to_owned(),
+                value: view.register_value.trim().to_owned(),
+            });
+        }
+    });
+
+    ui.add_space(tokens::S2);
+    ui.horizontal(|ui| {
+        ui.label(text::subheader("Memory"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.memory_address)
+                .hint_text(text::caption("0xaddress"))
+                .desired_width(120.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut view.memory_length)
+                .hint_text(text::caption("bytes"))
+                .desired_width(50.0),
+        );
+        if ui
+            .add_enabled(
+                open && !view.memory_address.trim().is_empty(),
+                widgets::small_action("Read"),
+            )
+            .clicked()
+        {
+            *action = Some(DebugAction::ReadMemory {
+                address: view.memory_address.trim().to_owned(),
+                length: view.memory_length(),
+            });
+        }
+        if let Some(pc) = session.stop.as_ref().and_then(|stop| stop.pc)
+            && ui.add(widgets::small_action("Use PC")).clicked()
+        {
+            view.memory_address = format!("0x{pc:x}");
+        }
+    });
+    if let Some(memory) = &session.memory {
+        ui.label(text::caption(format!(
+            "0x{:x} ({} of {} bytes)",
+            memory.address.unwrap_or_default(),
+            memory.length,
+            memory.requested
+        )));
+        ui.label(text::code(memory.hex.clone()).color(palette.observed));
+        if !memory.ascii.is_empty() {
+            ui.label(text::code(memory.ascii.clone()).color(palette.observed));
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Write memory"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.write_address)
+                .hint_text(text::caption("0xaddress"))
+                .desired_width(110.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut view.write_hex)
+                .hint_text(text::caption("90 90 …"))
+                .desired_width(150.0),
+        );
+        let ready =
+            open && !view.write_address.trim().is_empty() && !view.write_hex.trim().is_empty();
+        if ui
+            .add_enabled(ready, widgets::small_action("Write"))
+            .clicked()
+        {
+            *action = Some(DebugAction::WriteMemory {
+                address: view.write_address.trim().to_owned(),
+                hex: view.write_hex.trim().to_owned(),
+            });
+        }
+    });
+    if let Some(change) = &session.caller_change {
+        ui.label(text::caption(change).color(palette.observed));
+    }
+
+    if session.threads.total > 0 || !session.threads.threads.is_empty() {
+        ui.add_space(tokens::S2);
+        ui.collapsing(
+            text::subheader(format!("Threads ({})", session.threads.total)),
+            |ui| {
+                for row in &session.threads.threads {
+                    ui.horizontal(|ui| {
+                        ui.label(text::code(row.id.clone()).color(palette.observed));
+                        if row.stop_thread {
+                            ui.label(text::caption("stopped"));
+                        }
+                        if let Some(pc) = row.pc {
+                            ui.label(text::code(format!("0x{pc:x}")));
+                        }
+                    });
+                }
+            },
+        );
+    }
+}
+
+fn console_section(ui: &mut Ui, session: &DebugSession) {
+    if session.console.is_empty() {
+        return;
+    }
+    ui.label(text::subheader("Console output"));
+    ui.label(text::code(session.console.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_breakpoint_locations_are_static_addresses_or_function_names() {
+        assert_eq!(
+            breakpoint_target(" 0x140001230 "),
+            Some(BreakpointAt::Static("0x140001230".into()))
+        );
+        assert_eq!(
+            breakpoint_target("140001230"),
+            Some(BreakpointAt::Static("0x140001230".into()))
+        );
+        assert_eq!(
+            breakpoint_target("decode_header"),
+            Some(BreakpointAt::Function("decode_header".into()))
+        );
+        assert_eq!(breakpoint_target("  "), None);
+    }
+
+    #[test]
+    fn memory_length_is_clamped_to_the_engine_limit() {
+        let mut view = DebugViewState::default();
+        assert_eq!(view.memory_length(), 64);
+        view.memory_length = "0".into();
+        assert_eq!(view.memory_length(), 1);
+        view.memory_length = "99999".into();
+        assert_eq!(view.memory_length(), MAX_MEMORY_READ);
+        view.memory_length = "junk".into();
+        assert_eq!(view.memory_length(), 64);
+    }
+
+    #[test]
+    fn listed_rows_clear_by_the_location_the_engine_listed() {
+        let function_row = BreakpointRow {
+            address: Some(0x401000),
+            static_address: Some(0x401000),
+            kind: "software".into(),
+            function: Some("main".into()),
+            length: None,
+        };
+        assert_eq!(
+            row_target(&function_row),
+            Some(BreakpointAt::Function("main".into()))
+        );
+        let static_row = BreakpointRow {
+            address: Some(0x7f1000),
+            static_address: Some(0x401000),
+            kind: "hardware".into(),
+            function: None,
+            length: None,
+        };
+        assert_eq!(
+            row_target(&static_row),
+            Some(BreakpointAt::Static("0x401000".into()))
+        );
+        let runtime_row = BreakpointRow {
+            address: Some(0x7f1000),
+            static_address: None,
+            kind: "software".into(),
+            function: None,
+            length: None,
+        };
+        assert_eq!(
+            row_target(&runtime_row),
+            Some(BreakpointAt::Address("0x7f1000".into()))
+        );
+    }
+}

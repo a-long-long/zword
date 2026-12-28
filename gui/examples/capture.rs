@@ -23,6 +23,7 @@ fn main() {
         store: store.into(),
         import_root: binary.parent().unwrap().to_path_buf(),
         jobs: None,
+        debug: None,
     })
     .expect("start");
     println!("server {:?}", client.info());

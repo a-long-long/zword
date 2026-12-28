@@ -537,6 +537,7 @@ mod tests {
                 executable: executable.into(),
                 store: store.path().to_owned(),
                 jobs: Some(1),
+                debug: None,
             },
             sample.into(),
         );

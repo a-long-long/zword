@@ -380,6 +380,99 @@ fn tab_limits(ui: &mut Ui, draft: &mut Settings) {
     );
 }
 
+/// The Debug section: the master switch, named debug-server profiles, and
+/// the Unix socket directory. Profiles are validated before they are sent to
+/// the engine as `--debug-profile NAME=JSON-ARRAY`.
+fn debug_section(ui: &mut Ui, draft: &mut Settings) {
+    check(
+        ui,
+        &mut draft.debug_enabled,
+        "Enable dynamic debugging",
+        "Starts zword-mcp with --enable-debugger so the Debug panel can control a live \
+         process. Off by default; debugging runs, modifies and can kill processes.",
+    );
+    ui.collapsing(text::ui("Debug server profiles"), |ui| {
+        note(
+            ui,
+            "A profile is the exact command that starts an external GDB RSP server \
+             (gdbserver, lldb-server gdbserver or QEMU gdbstub). The GUI sends only its \
+             name to the engine; it never builds a command from user input. The first \
+             argument must be an absolute program path (no shell, minimal environment).",
+            false,
+        );
+        ui.add_space(tokens::S2);
+        let mut remove = None;
+        for (index, profile) in draft.debug_profiles.iter_mut().enumerate() {
+            if profile.args.is_empty() {
+                profile.args.push(String::new());
+            }
+            let mut program = profile.args[0].clone();
+            let mut rest = profile.args[1..].join(" ");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut profile.name)
+                        .hint_text(text::caption("name"))
+                        .desired_width(90.0),
+                );
+                ui.label(text::caption("="));
+                ui.add(
+                    egui::TextEdit::singleline(&mut program)
+                        .hint_text(text::caption("/abs/gdbserver"))
+                        .desired_width(180.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut rest)
+                        .hint_text(text::caption("arguments"))
+                        .desired_width(220.0),
+                );
+                if ui
+                    .add(widgets::small_action("×"))
+                    .on_hover_text("Remove profile")
+                    .clicked()
+                {
+                    remove = Some(index);
+                }
+            });
+            profile.args.clear();
+            profile.args.push(program);
+            profile
+                .args
+                .extend(rest.split_whitespace().map(str::to_owned));
+            if let Err(error) = profile.validate() {
+                note(ui, &error, true);
+            }
+        }
+        if let Some(index) = remove {
+            draft.debug_profiles.remove(index);
+        }
+        if ui.add(widgets::small_action("Add profile")).clicked() {
+            draft.debug_profiles.push(crate::model::DebugProfile {
+                name: String::new(),
+                args: vec![String::new(), String::new()],
+            });
+        }
+        ui.add_space(tokens::S2);
+        note(
+            ui,
+            "Example: name \"gdb\", program \"/usr/bin/gdbserver\", arguments \"- /abs/prog\". \
+             Additional arguments are split on spaces.",
+            false,
+        );
+    });
+    path_row(
+        ui,
+        &mut draft.debug_socket_dir,
+        "Optional Unix socket directory",
+        "Directory holding Unix-domain sockets of debug servers started by the operator \
+         (--debug-socket-dir). Unix hosts only; leave empty on Windows.",
+        || {
+            crate::file_dialog::new()
+                .set_title("Debug socket directory")
+                .pick_folder()
+        },
+    );
+}
+
 fn contents(ui: &mut Ui, draft: &mut Settings, overrides: Overrides<'_>) {
     ui.spacing_mut().item_spacing.y = tokens::S2;
     section(ui, "Engine");
@@ -450,6 +543,10 @@ fn contents(ui: &mut Ui, draft: &mut Settings, overrides: Overrides<'_>) {
         "Switch to files that agents navigate to",
         "Off: an agent's file opens in a background tab and a notice offers to show it.",
     );
+    ui.add_space(tokens::S4);
+
+    section(ui, "Debug");
+    debug_section(ui, draft);
     ui.add_space(tokens::S4);
 
     section(ui, "Tabs");

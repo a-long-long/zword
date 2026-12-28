@@ -300,7 +300,7 @@ pub enum BinaryRef {
 }
 
 impl BinaryRef {
-    fn insert(&self, args: &mut Value) {
+    pub(crate) fn insert(&self, args: &mut Value) {
         match self {
             BinaryRef::Path(p) => args["path"] = json!(p),
             BinaryRef::BinaryId(id) => args["binary_id"] = json!(id),

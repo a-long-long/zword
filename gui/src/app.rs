@@ -309,6 +309,7 @@ impl ZwordApp {
             executable: found.path().to_path_buf(),
             store,
             jobs: (s.jobs > 0).then_some(s.jobs),
+            debug: s.debug_server_args(),
         })
     }
 }

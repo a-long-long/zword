@@ -394,6 +394,7 @@ mod tests {
                     executable: executable.clone().into(),
                     store: store.path().to_path_buf(),
                     jobs: None,
+                    debug: None,
                 },
                 file.clone(),
                 size,

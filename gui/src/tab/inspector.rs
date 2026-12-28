@@ -12,6 +12,7 @@ use crate::theme::{tokens, widgets};
 use crate::views::calls::CallTrees;
 use crate::views::changes::ChangesFeed;
 use crate::views::classes::ClassBrowser;
+use crate::views::debug::DebugViewState;
 use crate::views::diff::{DiffAction, DiffPane, DiffPeer};
 use crate::views::globals::{GlobalsContext, GlobalsView};
 use crate::views::inspection::{
@@ -79,6 +80,8 @@ pub(super) struct Details {
     pub(super) diff: DiffPane,
     /// The Types view: stored structs, signatures and variable types.
     pub(super) types: TypesView,
+    /// The Debug view's inputs (the session itself is in `AppState::debug`).
+    pub(super) debug: DebugViewState,
 }
 
 impl Details {
@@ -118,6 +121,7 @@ impl Details {
             globals: GlobalsView::default(),
             diff: DiffPane::default(),
             types: TypesView::default(),
+            debug: DebugViewState::default(),
         }
     }
 
@@ -330,6 +334,7 @@ impl Tab {
                     .is_some_and(|hex| hex.range == range && hex.result.is_some())
             }),
             DetailPanel::Graph => !matches!(self.details.graph, Document::Loading),
+            DetailPanel::Debug => true,
             panel => semantic_panel(panel).is_none_or(|(index, _)| {
                 !matches!(self.details.semantic[index], Document::Loading)
             }),
@@ -448,6 +453,10 @@ impl Tab {
             DetailPanel::Globals => self.globals_pane(ui, &queued),
             DetailPanel::Diff => self.diff_pane(ui, &queued),
             DetailPanel::Types => self.types_pane(ui, &queued),
+            DetailPanel::Debug => {
+                self.debug_pane(ui);
+                None
+            }
             panel => {
                 let (index, kind) = semantic_panel(panel)?;
                 let selected = self

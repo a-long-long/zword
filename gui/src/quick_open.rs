@@ -2150,6 +2150,7 @@ mod tests {
                 executable: mcp.into(),
                 store: store.into(),
                 jobs: None,
+                debug: None,
             },
             sample.into(),
         );

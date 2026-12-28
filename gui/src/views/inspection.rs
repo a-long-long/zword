@@ -55,11 +55,13 @@ pub enum DetailPanel {
     /// Stored structs, unions, enums, typedefs, signatures and variable
     /// types, with the declaration editor ([`super::types`]).
     Types,
+    /// Live debugging through the engine's `debug_*` tools ([`super::debug`]).
+    Debug,
 }
 
 impl DetailPanel {
     /// Every inspector pane with its label, in tab order.
-    pub const ALL: [(DetailPanel, &'static str); 16] = [
+    pub const ALL: [(DetailPanel, &'static str); 17] = [
         (DetailPanel::Disassembly, "Disassembly"),
         (DetailPanel::References, "References"),
         (DetailPanel::Strings, "Strings"),
@@ -76,6 +78,7 @@ impl DetailPanel {
         (DetailPanel::Globals, "Globals"),
         (DetailPanel::Diff, "Diff"),
         (DetailPanel::Types, "Types"),
+        (DetailPanel::Debug, "Debug"),
     ];
 
     pub fn label(self) -> &'static str {

@@ -39,6 +39,7 @@ fn open(mcp: &str, store: &str, path: &str) -> (Server, Receiver<Event>, String,
             executable: mcp.into(),
             store: store.into(),
             jobs: None,
+            debug: None,
         },
         PathBuf::from(path),
     );

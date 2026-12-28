@@ -217,7 +217,7 @@ mod tests {
             // One 22pt row (plus item spacing), never two.
             assert!(height < 30.0, "{width}: {height}");
         }
-        // All sixteen views fit in about 900 points (narrower strips put
+        // All seventeen views fit in about 950 points (narrower strips put
         // the rest in the overflow menu).
         let ctx = Context::default();
         install(&ctx);
@@ -235,7 +235,7 @@ mod tests {
                 .sum::<f32>();
         });
         out.textures_delta.clear();
-        assert!(total < 900.0, "{total}");
+        assert!(total < 950.0, "{total}");
     }
 
     #[test]

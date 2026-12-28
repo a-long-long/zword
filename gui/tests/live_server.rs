@@ -35,6 +35,7 @@ fn open_list_decompile_disassemble() {
         executable: mcp.into(),
         store: store.into(),
         jobs: None,
+        debug: None,
     };
     let path = PathBuf::from(sample);
     let started = Instant::now();

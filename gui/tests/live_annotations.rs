@@ -68,6 +68,7 @@ fn rename_locals_and_globals_and_comment_addresses() {
             executable: mcp.into(),
             store: store.path().to_path_buf(),
             jobs: None,
+            debug: None,
         },
         path.clone(),
     );

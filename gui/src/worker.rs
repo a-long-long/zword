@@ -32,6 +32,7 @@ use crate::mcp::tools::{
 pub mod annotate;
 pub mod calls;
 mod classes;
+pub mod debug;
 mod diff;
 pub mod flow;
 mod health;
@@ -223,6 +224,12 @@ pub enum Event {
         selection: u64,
         result: Result<(), String>,
     },
+    /// A live-debugger call's parsed reply, or why the call failed.
+    Debug {
+        generation: u64,
+        call: debug::DebugCall,
+        result: Result<debug::DebugReply, String>,
+    },
     Log(String),
 }
 
@@ -232,6 +239,7 @@ pub struct ServerSettings {
     pub executable: PathBuf,
     pub store: PathBuf,
     pub jobs: Option<usize>,
+    pub debug: Option<crate::mcp::client::DebugServerArgs>,
 }
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -569,6 +577,7 @@ impl Worker {
             stage,
             !self.private_session.load(Ordering::Relaxed),
             &|| self.open_is_current(generation),
+            settings.debug.clone(),
         )?);
         client.set_notification_waker({
             let repaint = self.repaint.clone();
@@ -1604,6 +1613,7 @@ mod tests {
             executable: PathBuf::new(),
             store: PathBuf::new(),
             jobs: None,
+            debug: None,
         };
         let generation = worker.open(settings, PathBuf::new());
         assert!(
