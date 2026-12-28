@@ -64,11 +64,22 @@ impl Tab {
                 self.debug_request(DebugRequest::Breakpoints);
                 self.debug_request(DebugRequest::State);
             }
-            DebugAction::SetBreakpoint { kind, at } => {
-                self.debug_request(DebugRequest::SetBreakpoint { kind, at });
+            DebugAction::SetBreakpoint { kind, at, length } => {
+                self.debug_request(DebugRequest::SetBreakpoint { kind, at, length });
             }
-            DebugAction::ClearBreakpoint { kind, at } => {
-                self.debug_request(DebugRequest::ClearBreakpoint { kind, at });
+            DebugAction::ClearBreakpoint { kind, at, length } => {
+                self.debug_request(DebugRequest::ClearBreakpoint { kind, at, length });
+            }
+            DebugAction::FollowStop { index } => {
+                let mapping = self
+                    .state
+                    .debug
+                    .history
+                    .get(index)
+                    .and_then(|entry| entry.mapping.clone());
+                if let Some(mapping) = mapping {
+                    self.link_debug_pc(&mapping);
+                }
             }
             DebugAction::ReadMemory { address, length } => {
                 self.debug_request(DebugRequest::Memory { address, length });

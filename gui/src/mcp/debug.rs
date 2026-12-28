@@ -332,6 +332,9 @@ pub struct StopReport {
     pub action: String,
     pub connection: Connection,
     pub stop_reason: String,
+    /// The engine's stop number (`observed.stop.sequence`), increasing per
+    /// stop; `None` when the reply does not carry one.
+    pub sequence: Option<u64>,
     pub thread: String,
     pub pc: Option<u64>,
     pub registers: Vec<(String, String)>,
@@ -368,6 +371,7 @@ impl StopReport {
             action: text(v, "action"),
             connection: Connection::parse(&v["connection"]),
             stop_reason: text(&observed["stop"], "reason"),
+            sequence: observed["stop"]["sequence"].as_u64(),
             thread: text(&observed["stop"], "thread"),
             pc: parse_address(&observed["pc"]),
             registers,
@@ -760,7 +764,7 @@ mod tests {
             "action": "open",
             "connection": {"state": "stopped", "transport": "pipe", "architecture": "x86_64"},
             "observed": {
-                "stop": {"reason": "breakpoint", "thread": "1"},
+                "stop": {"reason": "breakpoint", "thread": "1", "sequence": 4},
                 "pc": "0x7f1234",
                 "registers": {"rip": "0x7f1234", "rax": "0x0"},
                 "console_output": "hello\n"
@@ -778,6 +782,7 @@ mod tests {
         let stop = StopReport::parse(&reply);
         assert_eq!(stop.status, Status::Partial);
         assert_eq!(stop.stop_reason, "breakpoint");
+        assert_eq!(stop.sequence, Some(4));
         assert_eq!(stop.pc, Some(0x7f1234));
         assert_eq!(stop.console_output, "hello\n");
         assert_eq!(stop.decoded.as_deref(), Some("nop"));

@@ -66,6 +66,10 @@ pub struct DebugViewState {
     pub breakpoint: String,
     /// Hardware breakpoint instead of a software one.
     pub hardware: bool,
+    /// A data watchpoint: address, kind (write/read/access) and byte length.
+    pub watch_address: String,
+    pub watch_kind: String,
+    pub watch_length: String,
     pub memory_address: String,
     pub memory_length: String,
     pub write_address: String,
@@ -84,6 +88,9 @@ impl Default for DebugViewState {
             advance: false,
             breakpoint: String::new(),
             hardware: false,
+            watch_address: String::new(),
+            watch_kind: "write".into(),
+            watch_length: "8".into(),
             memory_address: String::new(),
             memory_length: "64".into(),
             write_address: String::new(),
@@ -103,6 +110,16 @@ impl DebugViewState {
             .parse::<usize>()
             .unwrap_or(64)
             .clamp(1, MAX_MEMORY_READ)
+    }
+
+    /// The watchpoint length typed, one of the engine's sizes (1, 2, 4, 8).
+    pub fn watch_length(&self) -> u64 {
+        match self.watch_length.trim().parse::<u64>() {
+            Ok(1) => 1,
+            Ok(2) => 2,
+            Ok(4) => 4,
+            _ => 8,
+        }
     }
 }
 
@@ -128,10 +145,16 @@ pub enum DebugAction {
     SetBreakpoint {
         kind: String,
         at: BreakpointAt,
+        length: Option<u64>,
     },
     ClearBreakpoint {
         kind: String,
         at: BreakpointAt,
+        length: Option<u64>,
+    },
+    /// Move the code views back to the stop at this history index.
+    FollowStop {
+        index: usize,
     },
     ReadMemory {
         address: String,
@@ -158,6 +181,16 @@ pub fn breakpoint_target(input: &str) -> Option<BreakpointAt> {
         return Some(BreakpointAt::Static(format!("0x{address:x}")));
     }
     Some(BreakpointAt::Function(trimmed.to_owned()))
+}
+
+/// Parse a typed watchpoint address: `0x…` or bare hex digits, a static
+/// address in the stored binary.
+pub fn watchpoint_target(input: &str) -> Option<BreakpointAt> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    parse_hex(trimmed).map(|address| BreakpointAt::Static(format!("0x{address:x}")))
 }
 
 /// Clear a listed breakpoint by the form the engine listed it in.
@@ -223,6 +256,8 @@ pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> O
             }
             ui.add_space(tokens::S3);
             mapping_section(ui, session);
+            ui.add_space(tokens::S3);
+            history_section(ui, session, &mut action);
             ui.add_space(tokens::S3);
             breakpoints_section(ui, session, view, &mut action);
             ui.add_space(tokens::S3);
@@ -421,6 +456,64 @@ fn mapping_section(ui: &mut Ui, session: &DebugSession) {
     }
 }
 
+/// The mapped static address of the current program counter, when it maps
+/// into the stored binary (the inferred colour, never a run-time address).
+fn mapped_static_address(session: &DebugSession) -> Option<u64> {
+    session
+        .stop
+        .as_ref()
+        .and_then(|stop| stop.mapping.as_ref())
+        .filter(|mapping| mapping.status == "mapped")
+        .and_then(|mapping| mapping.static_address)
+}
+
+fn history_section(ui: &mut Ui, session: &DebugSession, action: &mut Option<DebugAction>) {
+    if session.history.is_empty() {
+        return;
+    }
+    let palette = palette();
+    ui.collapsing(
+        text::subheader(format!("Stops ({})", session.history.len())),
+        |ui| {
+            for (index, entry) in session.history.iter().enumerate().rev() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(widgets::small_action("Go"))
+                        .on_hover_text("Move the code views to this stop")
+                        .clicked()
+                    {
+                        *action = Some(DebugAction::FollowStop { index });
+                    }
+                    if let Some(sequence) = entry.sequence {
+                        ui.label(text::caption(format!("#{sequence}")));
+                    }
+                    let pc = match entry.pc {
+                        Some(pc) => format!("0x{pc:x}"),
+                        None => "?".into(),
+                    };
+                    ui.label(text::code(pc).color(palette.observed));
+                    ui.label(text::caption(entry.reason.clone()));
+                    if let Some(function) = &entry.function {
+                        let line = entry
+                            .line_index
+                            .map(|line| format!(" line {}", line + 1))
+                            .unwrap_or_default();
+                        ui.label(
+                            text::caption(format!("{function}{line} [{}]", entry.mapping_status))
+                                .color(palette.inferred),
+                        );
+                    } else if !entry.mapping_status.is_empty() {
+                        ui.label(
+                            text::caption(format!("[{}]", entry.mapping_status))
+                                .color(palette.inferred),
+                        );
+                    }
+                });
+            }
+        },
+    );
+}
+
 fn breakpoints_section(
     ui: &mut Ui,
     session: &DebugSession,
@@ -453,6 +546,7 @@ fn breakpoints_section(
             *action = Some(DebugAction::SetBreakpoint {
                 kind: kind.into(),
                 at,
+                length: None,
             });
         }
         if ui
@@ -463,7 +557,75 @@ fn breakpoints_section(
             *action = Some(DebugAction::ClearBreakpoint {
                 kind: kind.into(),
                 at,
+                length: None,
             });
+        }
+        if let Some(address) = mapped_static_address(session)
+            && ui
+                .add(widgets::small_action("Use PC"))
+                .on_hover_text("Put the mapped static address of the program counter here")
+                .clicked()
+        {
+            view.breakpoint = format!("0x{address:x}");
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(text::caption("Watchpoint"));
+        ui.add(
+            egui::TextEdit::singleline(&mut view.watch_address)
+                .hint_text(text::caption("0xaddress"))
+                .desired_width(110.0),
+        );
+        egui::ComboBox::from_id_salt("zword-debug-watch-kind")
+            .selected_text(view.watch_kind.clone())
+            .show_ui(ui, |ui| {
+                for kind in ["write", "read", "access"] {
+                    ui.selectable_value(&mut view.watch_kind, kind.to_owned(), kind);
+                }
+            });
+        let length = view.watch_length();
+        egui::ComboBox::from_id_salt("zword-debug-watch-length")
+            .selected_text(format!("{length} bytes"))
+            .show_ui(ui, |ui| {
+                for n in [1u64, 2, 4, 8] {
+                    ui.selectable_value(
+                        &mut view.watch_length,
+                        n.to_string(),
+                        format!("{n} bytes"),
+                    );
+                }
+            });
+        let target = watchpoint_target(&view.watch_address);
+        if ui
+            .add_enabled(open && target.is_some(), widgets::small_action("Set"))
+            .on_hover_text("Set a data watchpoint at this static address")
+            .clicked()
+            && let Some(at) = target.clone()
+        {
+            *action = Some(DebugAction::SetBreakpoint {
+                kind: view.watch_kind.clone(),
+                at,
+                length: Some(length),
+            });
+        }
+        if ui
+            .add_enabled(open && target.is_some(), widgets::small_action("Clear"))
+            .clicked()
+            && let Some(at) = target
+        {
+            *action = Some(DebugAction::ClearBreakpoint {
+                kind: view.watch_kind.clone(),
+                at,
+                length: Some(length),
+            });
+        }
+        if let Some(address) = mapped_static_address(session)
+            && ui
+                .add(widgets::small_action("Use PC"))
+                .on_hover_text("Put the mapped static address of the program counter here")
+                .clicked()
+        {
+            view.watch_address = format!("0x{address:x}");
         }
     });
     if let Some(reason) = session
@@ -503,6 +665,9 @@ fn breakpoint_row(
         };
         ui.label(text::code(place));
         ui.label(text::caption(row.kind.clone()));
+        if let Some(length) = row.length {
+            ui.label(text::caption(format!("{length} bytes")));
+        }
         if ui
             .add_enabled(open, widgets::small_action("×"))
             .on_hover_text("Clear this breakpoint")
@@ -516,6 +681,7 @@ fn breakpoint_row(
                     row.kind.clone()
                 },
                 at,
+                length: row.length,
             });
         }
     });
@@ -708,6 +874,37 @@ mod tests {
             Some(BreakpointAt::Function("decode_header".into()))
         );
         assert_eq!(breakpoint_target("  "), None);
+    }
+
+    #[test]
+    fn watchpoint_targets_are_static_addresses_only() {
+        assert_eq!(
+            watchpoint_target(" 0x140002000 "),
+            Some(BreakpointAt::Static("0x140002000".into()))
+        );
+        assert_eq!(
+            watchpoint_target("140002000"),
+            Some(BreakpointAt::Static("0x140002000".into()))
+        );
+        assert_eq!(watchpoint_target("counter"), None);
+        assert_eq!(watchpoint_target("  "), None);
+        assert_eq!(watchpoint_target("0x1234 0x5678"), None);
+    }
+
+    #[test]
+    fn watchpoint_length_accepts_the_engine_sizes() {
+        let mut view = DebugViewState::default();
+        assert_eq!(view.watch_length(), 8);
+        view.watch_length = "1".into();
+        assert_eq!(view.watch_length(), 1);
+        view.watch_length = "2".into();
+        assert_eq!(view.watch_length(), 2);
+        view.watch_length = "4".into();
+        assert_eq!(view.watch_length(), 4);
+        view.watch_length = "3".into();
+        assert_eq!(view.watch_length(), 8);
+        view.watch_length = "junk".into();
+        assert_eq!(view.watch_length(), 8);
     }
 
     #[test]

@@ -17,6 +17,58 @@ use crate::mcp::debug::{
 use crate::mcp::tools::Status;
 use crate::worker::debug::{DebugCall, DebugReply};
 
+/// How many stops the session remembers for the history list.
+pub const MAX_HISTORY: usize = 64;
+
+/// One recorded stop: what the process reported and zword's inferred mapping,
+/// kept so the history list can show it and move the code views back to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopEntry {
+    pub sequence: Option<u64>,
+    pub reason: String,
+    pub thread: String,
+    pub pc: Option<u64>,
+    pub mapping_status: String,
+    pub function: Option<String>,
+    pub line_index: Option<usize>,
+    pub line_text: Option<String>,
+    /// The stop's inferred mapping, kept for following from the history list.
+    pub mapping: Option<Mapping>,
+}
+
+impl StopEntry {
+    fn from_report(report: &StopReport) -> Self {
+        let mapping = report.mapping.clone();
+        let function = mapping
+            .as_ref()
+            .and_then(|m| m.function.as_ref())
+            .and_then(|f| f.name.clone());
+        let line_index = mapping
+            .as_ref()
+            .and_then(|m| m.line.as_ref())
+            .and_then(|l| l.index);
+        let line_text = mapping
+            .as_ref()
+            .and_then(|m| m.line.as_ref())
+            .and_then(|l| l.text.clone());
+        let mapping_status = mapping
+            .as_ref()
+            .map(|m| m.status.clone())
+            .unwrap_or_default();
+        Self {
+            sequence: report.sequence,
+            reason: report.stop_reason.clone(),
+            thread: report.thread.clone(),
+            pc: report.pc,
+            mapping_status,
+            function,
+            line_index,
+            line_text,
+            mapping,
+        }
+    }
+}
+
 /// One tab's live-debugging state.
 #[derive(Debug, Default)]
 pub struct DebugSession {
@@ -38,6 +90,9 @@ pub struct DebugSession {
     pub state: Option<DebugState>,
     /// Observed console output, accumulated across stops.
     pub console: String,
+    /// Stops in order, oldest first, deduplicated by `sequence` and capped at
+    /// [`MAX_HISTORY`]. Kept across a closed connection until the tab resets.
+    pub history: Vec<StopEntry>,
     /// The request in flight, if any (the panel shows it as activity).
     pub pending: Option<DebugCall>,
     /// How many debugger calls are in flight.
@@ -156,6 +211,15 @@ impl DebugSession {
             self.console.push_str(&report.console_output);
         }
         let mapping = report.mapping.clone();
+        let duplicate = report.sequence.is_some()
+            && self.history.last().and_then(|last| last.sequence) == report.sequence;
+        if !duplicate {
+            self.history.push(StopEntry::from_report(&report));
+            if self.history.len() > MAX_HISTORY {
+                let excess = self.history.len() - MAX_HISTORY;
+                self.history.drain(0..excess);
+            }
+        }
         self.stop = Some(report);
         match call {
             DebugCall::Open | DebugCall::Run | DebugCall::Stop => mapping,
@@ -459,6 +523,81 @@ mod tests {
         session.apply(DebugCall::Registers, Err("zword-mcp is not running".into()));
         assert_eq!(session.error.as_deref(), Some("zword-mcp is not running"));
         assert!(!session.busy());
+    }
+
+    #[test]
+    fn stop_history_dedupes_by_sequence_and_keeps_the_newest_entries() {
+        let mut session = DebugSession::default();
+        let mut reply = stop_reply();
+        reply["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&reply))),
+        );
+        assert_eq!(session.history.len(), 1);
+        // Re-reading the same stop (debug_read what=stop) does not append.
+        session.apply(
+            DebugCall::Stop,
+            Ok(DebugReply::Stop(StopReport::parse(&reply))),
+        );
+        assert_eq!(session.history.len(), 1);
+
+        reply["observed"]["stop"]["sequence"] = json!(2);
+        reply["observed"]["stop"]["reason"] = json!("breakpoint");
+        reply["observed"]["pc"] = json!("0x401235");
+        session.apply(
+            DebugCall::Run,
+            Ok(DebugReply::Stop(StopReport::parse(&reply))),
+        );
+        assert_eq!(session.history.len(), 2);
+        let entry = &session.history[1];
+        assert_eq!(entry.reason, "breakpoint");
+        assert_eq!(entry.pc, Some(0x401235));
+        assert_eq!(entry.function.as_deref(), Some("main"));
+        assert_eq!(entry.line_index, Some(2));
+        assert_eq!(entry.mapping_status, "mapped");
+        assert!(entry.mapping.is_some());
+
+        for sequence in 3..=120u64 {
+            reply["observed"]["stop"]["sequence"] = json!(sequence);
+            session.apply(
+                DebugCall::Run,
+                Ok(DebugReply::Stop(StopReport::parse(&reply))),
+            );
+        }
+        assert_eq!(session.history.len(), MAX_HISTORY);
+        assert_eq!(
+            session.history.first().and_then(|entry| entry.sequence),
+            Some(120 - MAX_HISTORY as u64 + 1)
+        );
+        assert_eq!(
+            session.history.last().and_then(|entry| entry.sequence),
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn closing_keeps_the_stop_history_until_the_tab_resets() {
+        let mut session = DebugSession::default();
+        let mut reply = stop_reply();
+        reply["observed"]["stop"]["sequence"] = json!(1);
+        session.apply(
+            DebugCall::Open,
+            Ok(DebugReply::Stop(StopReport::parse(&reply))),
+        );
+        let close = json!({
+            "status": "complete",
+            "action": "close",
+            "closed_by": "kill",
+            "target": "kill_requested"
+        });
+        session.apply(
+            DebugCall::Close,
+            Ok(DebugReply::Closed(CloseReport::parse(&close))),
+        );
+        assert_eq!(session.history.len(), 1);
+        session.reset();
+        assert!(session.history.is_empty());
     }
 
     /// Quieten the unused import warning while keeping the shape documented.

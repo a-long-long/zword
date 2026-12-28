@@ -99,10 +99,12 @@ pub enum DebugRequest {
     SetBreakpoint {
         kind: String,
         at: BreakpointAt,
+        length: Option<u64>,
     },
     ClearBreakpoint {
         kind: String,
         at: BreakpointAt,
+        length: Option<u64>,
     },
     Run {
         action: String,
@@ -177,8 +179,8 @@ impl DebugRequest {
                 request.length = Some(*length);
                 ("debug_read", request.arguments())
             }
-            DebugRequest::SetBreakpoint { kind, at }
-            | DebugRequest::ClearBreakpoint { kind, at } => {
+            DebugRequest::SetBreakpoint { kind, at, length }
+            | DebugRequest::ClearBreakpoint { kind, at, length } => {
                 let action = match self {
                     DebugRequest::SetBreakpoint { .. } => "set",
                     _ => "clear",
@@ -187,7 +189,7 @@ impl DebugRequest {
                     binary,
                     action: action.into(),
                     kind: kind.clone(),
-                    length: None,
+                    length: *length,
                     address: None,
                     static_address: None,
                     function: None,
@@ -334,6 +336,7 @@ mod tests {
         let (tool, args) = DebugRequest::SetBreakpoint {
             kind: "software".into(),
             at: BreakpointAt::Static("0x401000".into()),
+            length: None,
         }
         .tool_and_arguments(BinaryRef::BinaryId(id()));
         assert_eq!(tool, "debug_breakpoint");
@@ -342,15 +345,29 @@ mod tests {
         assert_eq!(args["static_address"], "0x401000");
         assert!(args.get("address").is_none());
         assert!(args.get("function").is_none());
+        assert!(args.get("length").is_none());
 
         let (_, args) = DebugRequest::ClearBreakpoint {
             kind: "hardware".into(),
             at: BreakpointAt::Function("main".into()),
+            length: None,
         }
         .tool_and_arguments(BinaryRef::BinaryId(id()));
         assert_eq!(args["action"], "clear");
         assert_eq!(args["kind"], "hardware");
         assert_eq!(args["function"], "main");
+
+        let (tool, args) = DebugRequest::SetBreakpoint {
+            kind: "write".into(),
+            at: BreakpointAt::Static("0x404010".into()),
+            length: Some(4),
+        }
+        .tool_and_arguments(BinaryRef::BinaryId(id()));
+        assert_eq!(tool, "debug_breakpoint");
+        assert_eq!(args["action"], "set");
+        assert_eq!(args["kind"], "write");
+        assert_eq!(args["length"], 4);
+        assert_eq!(args["static_address"], "0x404010");
     }
 
     #[test]
