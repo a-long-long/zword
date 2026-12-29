@@ -15,7 +15,7 @@ use crate::item_menu::{ItemAction, ItemTarget, item_menu};
 use crate::mcp::tools::{Status, parse_address};
 use crate::overview::Col;
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, widgets};
+use crate::theme::{fonts, palette, text, widgets};
 use crate::views::inspection::{Action, ByteRange};
 use crate::worker::Worker;
 
@@ -785,7 +785,11 @@ fn hit_cell(ui: &mut Ui, hit: &Hit, column: HitColumn, digits: usize, section_sh
                 // baseline.
                 let job = text::baseline_job(&[
                     ("in ", fonts::caption(), palette().text_muted),
-                    (&text::addr(function), fonts::code_meta(), palette().inferred),
+                    (
+                        &text::addr(function),
+                        fonts::code_meta(),
+                        palette().inferred,
+                    ),
                 ]);
                 cell(ui, job, Some("The function that holds it (inferred)"));
             }

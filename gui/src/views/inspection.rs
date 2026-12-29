@@ -20,7 +20,7 @@ use crate::mcp::tools::{
 use crate::mcp::xrefs::{Users, XrefTarget};
 use crate::overview::{Col, Measure, cell, error_line, status_badge, warning_line};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 use crate::worker::Worker;
 use crate::worker::xrefs::{Lookup, LookupFn, read_strings, read_users};
 
@@ -345,7 +345,8 @@ impl<T> Paged<T> {
                     status_badge(ui, status, &self.warnings.join("\n"));
                 } else if !self.warnings.is_empty() {
                     ui.label(
-                        text::caption(format!("{} Warnings", text::WARN_GLYPH)).color(palette().warn),
+                        text::caption(format!("{} Warnings", text::WARN_GLYPH))
+                            .color(palette().warn),
                     )
                     .on_hover_text(self.warnings.join("\n"));
                 }
@@ -793,7 +794,11 @@ pub fn name_with_suffix(
     match suffix {
         Some(suffix) => text::baseline_job(&[
             (name, code, color),
-            (&format!(" · {suffix}"), fonts::caption(), palette().text_muted),
+            (
+                &format!(" · {suffix}"),
+                fonts::caption(),
+                palette().text_muted,
+            ),
         ]),
         None => text::baseline_job(&[(name, code, color)]),
     }
@@ -1798,7 +1803,11 @@ fn refs_cell(ui: &mut Ui, string: &StringRow, users: &Lookup<Users>) {
             palette().text_weak,
             "Counting…".to_owned(),
         ),
-        Some(Err(error)) => ("?".to_owned(), palette().bad, text::error_text(error).message),
+        Some(Err(error)) => (
+            "?".to_owned(),
+            palette().bad,
+            text::error_text(error).message,
+        ),
         Some(Ok(users)) => {
             let mut hover = match users.single() {
                 Some((site, _)) => format!(

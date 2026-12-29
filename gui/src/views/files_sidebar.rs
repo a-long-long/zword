@@ -13,7 +13,7 @@ use egui::{pos2, vec2};
 use super::tab_strip::{self, MenuTab, SESSION_GLYPH, StripAction, StripGroup, TabState};
 use crate::tabset::{TagColor, paint_marker};
 use crate::theme::widgets::{self, TabVariant};
-use crate::theme::{palette, fonts, text, tokens};
+use crate::theme::{fonts, palette, text, tokens};
 
 #[derive(Clone, Debug, Default)]
 pub struct FileRow {
@@ -387,7 +387,11 @@ fn row(
         let galley =
             painter.layout_no_wrap(SESSION_GLYPH.to_owned(), font.clone(), palette().text_muted);
         let advance = galley.size().x + tokens::S1;
-        painter.galley(pos2(x, center_y(galley.size().y)), galley, palette().text_muted);
+        painter.galley(
+            pos2(x, center_y(galley.size().y)),
+            galley,
+            palette().text_muted,
+        );
         x += advance;
     }
     // Right side: unread, agents, "Pinned" (by folder).
@@ -416,7 +420,8 @@ fn row(
         right -= badge_w + tokens::S2;
     }
     if context.arrange == Arrange::Folders && row.pinned {
-        let galley = painter.layout_no_wrap("Pinned".to_owned(), fonts::caption(), palette().text_muted);
+        let galley =
+            painter.layout_no_wrap("Pinned".to_owned(), fonts::caption(), palette().text_muted);
         right -= galley.size().x;
         painter.galley(
             pos2(right, center_y(galley.size().y)),

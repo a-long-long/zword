@@ -5,10 +5,10 @@
 
 use super::windows::Detachable;
 use super::*;
+use crate::i18n;
 use crate::pane_layout;
 use crate::rails::Rail;
-use crate::i18n;
-use crate::theme::{palette, fonts, text, tokens, widgets};
+use crate::theme::{fonts, palette, text, tokens, widgets};
 
 impl ZwordApp {
     pub(super) fn status_extra(&self) -> status_bar::Extra {

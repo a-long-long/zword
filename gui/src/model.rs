@@ -72,7 +72,10 @@ impl DebugProfile {
     /// Returns a human-readable reason when invalid.
     pub fn validate(&self) -> Result<(), String> {
         let name = self.name.trim();
-        if name.is_empty() || name.contains(['=', '\n', '\r']) || name.chars().any(char::is_whitespace) {
+        if name.is_empty()
+            || name.contains(['=', '\n', '\r'])
+            || name.chars().any(char::is_whitespace)
+        {
             return Err("profile name must be a single word without '='".into());
         }
         if self.args.is_empty() {
@@ -80,7 +83,9 @@ impl DebugProfile {
         }
         let program = PathBuf::from(&self.args[0]);
         if !program.is_absolute() {
-            return Err(format!("profile {name:?} must start with an absolute program path"));
+            return Err(format!(
+                "profile {name:?} must start with an absolute program path"
+            ));
         }
         Ok(())
     }

@@ -22,7 +22,7 @@ use egui_extras::Column;
 use crate::item_menu::{self, ItemAction, ItemTarget};
 use crate::mcp::tools::{FunctionRow, Status};
 use crate::model::{AppState, BinaryState, FilterMode, ListColumn, NameSource};
-use crate::theme::{self, palette, fonts, text, tokens, widgets};
+use crate::theme::{self, fonts, palette, text, tokens, widgets};
 
 /// What the user did in the list.
 pub enum ListAction {
@@ -354,7 +354,12 @@ fn header(ui: &mut Ui, state: &mut AppState, focused: bool) {
         }
         if !matches!(status, Status::Missing | Status::Complete) {
             let mut label = if crate::i18n::is_chinese() {
-                format!("{}索引", crate::i18n::tr(&crate::i18n::tr(&text::sentence_case(status.label())).to_owned()))
+                format!(
+                    "{}索引",
+                    crate::i18n::tr(
+                        &crate::i18n::tr(&text::sentence_case(status.label())).to_owned()
+                    )
+                )
             } else {
                 text::sentence_case(&format!("{} index", status.label()))
             };
@@ -423,7 +428,11 @@ fn filter_row(
         if mode != state.filter_mode {
             state.filter_mode = mode;
         }
-        let mode_word = if mode == FilterMode::Regex { "Regex" } else { "Filter" };
+        let mode_word = if mode == FilterMode::Regex {
+            "Regex"
+        } else {
+            "Filter"
+        };
         let key = text::key_hint(crate::shortcuts::FIND);
         let hint = if crate::i18n::is_chinese() {
             format!("{}（{key}）", crate::i18n::tr(mode_word))
@@ -1266,9 +1275,7 @@ mod tests {
         assert_eq!(main, NameSource::File);
         assert_eq!(plt, NameSource::Import);
         assert_eq!(renamed, NameSource::User);
-        let luminance = |c: egui::Color32| {
-            crate::theme::palette::contrast(c, palette().bg_panel)
-        };
+        let luminance = |c: egui::Color32| crate::theme::palette::contrast(c, palette().bg_panel);
         assert!(luminance(name_color(main)) > luminance(name_color(auto)));
         assert!(luminance(name_color(plt)) > luminance(name_color(auto)));
         assert_eq!(name_color(renamed), palette().comment);
@@ -1291,7 +1298,10 @@ mod tests {
             by_label(agent, Some("birch")),
             ("birch", palette().inferred_type)
         );
-        assert_eq!(by_label(agent, Some("")), ("Agent", palette().inferred_type));
+        assert_eq!(
+            by_label(agent, Some("")),
+            ("Agent", palette().inferred_type)
+        );
         assert_eq!(by_label(user, Some("user")), ("User", palette().comment));
         assert_eq!(by_label(store, None), ("Store", palette().text_muted));
         // Both stay readable on the selection fill.

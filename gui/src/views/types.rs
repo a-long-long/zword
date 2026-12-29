@@ -718,7 +718,9 @@ impl TypesView {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 source_mark(ui, row.source);
                 if let Some(revision) = row.revision {
-                    ui.label(text::caption(format!("revision {revision}")).color(palette().text_weak));
+                    ui.label(
+                        text::caption(format!("revision {revision}")).color(palette().text_weak),
+                    );
                 }
             });
         });

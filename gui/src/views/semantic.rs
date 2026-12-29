@@ -1588,9 +1588,11 @@ fn json_rows(ui: &mut Ui, kind: SemanticKind, lines: &[String]) {
             .show_rows(ui, row_height, lines.len(), |ui, range| {
                 let width = ui.available_width();
                 for line in &lines[range] {
-                    let galley =
-                        ui.painter()
-                            .layout_no_wrap(line.clone(), font.clone(), palette().code_text);
+                    let galley = ui.painter().layout_no_wrap(
+                        line.clone(),
+                        font.clone(),
+                        palette().code_text,
+                    );
                     let size = vec2(width.max(galley.size().x + tokens::S4), row_height);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     ui.painter().galley(

@@ -88,7 +88,14 @@ pub fn pane_header_with<R>(
             (title, actions)
         },
     );
-    rule_colored(ui, if focused { palette().focus } else { palette().line });
+    rule_colored(
+        ui,
+        if focused {
+            palette().focus
+        } else {
+            palette().line
+        },
+    );
     inner.inner
 }
 
@@ -275,7 +282,14 @@ pub fn tab_row<T: Copy + PartialEq>(
             stripe: None,
         };
         paint_tab(&painter, rect, look);
-        paint_label(&painter, rect, i18n::tr(label), &font, variant.text_color(look), pad);
+        paint_label(
+            &painter,
+            rect,
+            i18n::tr(label),
+            &font,
+            variant.text_color(look),
+            pad,
+        );
         report_tab(ui, &response, i18n::tr(label), look.selected);
         if response.clicked() {
             picked = Some(*tab);
@@ -1126,7 +1140,8 @@ impl egui::Plugin for FlashPlugin {
                     .stroke(Stroke::new(tokens::HAIRLINE, palette().line_strong))
                     .inner_margin(egui::Margin::symmetric(tokens::S4 as i8, tokens::S2 as i8))
                     .show(ui, |ui| {
-                        let response = ui.label(text::ui(&notice.text).color(palette().text_strong));
+                        let response =
+                            ui.label(text::ui(&notice.text).color(palette().text_strong));
                         response
                             .widget_info(|| WidgetInfo::labeled(Role::Status, true, &notice.text));
                     });

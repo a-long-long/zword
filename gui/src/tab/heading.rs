@@ -435,7 +435,8 @@ impl Tab {
             && reason == "finished"
         {
             let totals = self.analysis_progress.as_ref().and_then(|p| p.totals);
-            let status = ui.label(text::caption(finished_text(reason, totals)).color(palette().text));
+            let status =
+                ui.label(text::caption(finished_text(reason, totals)).color(palette().text));
             if let Some(totals) = totals {
                 status.on_hover_text(totals_tip(totals));
             }
@@ -452,11 +453,13 @@ impl Tab {
         }
         let failed = |ui: &mut Ui, message: &str| {
             let error = text::error_text(message);
-            ui.label(text::caption(format!("{} Analysis failed", text::BAD_GLYPH)).color(palette().bad))
-                .on_hover_text(match error.detail {
-                    Some(detail) => format!("{}\n{detail}", error.message),
-                    None => error.message,
-                });
+            ui.label(
+                text::caption(format!("{} Analysis failed", text::BAD_GLYPH)).color(palette().bad),
+            )
+            .on_hover_text(match error.detail {
+                Some(detail) => format!("{}\n{detail}", error.message),
+                None => error.message,
+            });
         };
         if let Some(message) = &self.analysis_error {
             failed(ui, message);
@@ -1247,7 +1250,10 @@ mod tests {
 
     #[test]
     fn the_hover_and_pressed_arrows_change_shade() {
-        assert_eq!(widgets::nav_arrow_color(true, false, false), palette().nav_arrow);
+        assert_eq!(
+            widgets::nav_arrow_color(true, false, false),
+            palette().nav_arrow
+        );
         assert_eq!(
             widgets::nav_arrow_color(true, true, false),
             palette().nav_arrow_hover

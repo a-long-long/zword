@@ -7,8 +7,8 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use zword::debugger::Placement;
 use zword::onecall::debugger::{
-    Action, DEFAULT_MEMORY_BYTES, DEFAULT_THREAD_PAGE, Location, parse_hex, parse_slide,
-    parse_write_bytes,
+    Action, DEFAULT_FRAME_COUNT, DEFAULT_MEMORY_BYTES, DEFAULT_THREAD_PAGE, Location, parse_hex,
+    parse_slide, parse_write_bytes,
 };
 
 use super::{BinaryRef, security};
@@ -56,8 +56,9 @@ pub(super) struct DebugReadRequest {
     pub binary: BinaryRef,
     /// stop (default: the last stop again with a fresh mapping to zword's
     /// function and pseudocode line), registers, memory, threads,
-    /// breakpoints (also watchpoints and pending ones), or state
-    /// (connection, load address and slide, the caller's writes).
+    /// breakpoints (also watchpoints and pending ones), frames (an
+    /// approximate call stack from the stack pointer and frame chain), or
+    /// state (connection, load address and slide, the caller's writes).
     pub what: Option<String>,
     /// registers: another thread than the stop's (an id from what
     /// threads).
@@ -233,12 +234,16 @@ pub(super) fn read_action(request: &DebugReadRequest) -> Result<Action> {
             offset: request.offset.unwrap_or(0),
             limit: request.limit.unwrap_or(DEFAULT_THREAD_PAGE),
         },
+        "frames" => Action::Frames {
+            thread: request.thread.clone(),
+            limit: request.limit.unwrap_or(DEFAULT_FRAME_COUNT),
+        },
         "memory" => Action::Memory {
             at: location(&request.address, &request.static_address, &request.function)?,
             length: request.length.unwrap_or(DEFAULT_MEMORY_BYTES),
         },
         other => bail!(
-            "what must be stop, registers, memory, threads, breakpoints or state, not {other:?}"
+            "what must be stop, registers, memory, threads, frames, breakpoints or state, not {other:?}"
         ),
     })
 }

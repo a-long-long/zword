@@ -109,25 +109,27 @@ fn warnings_text(view: &FunctionView) -> String {
 /// The header's warning count: the first warnings on hover, a click shows
 /// or hides the list under the header.
 fn warnings_label(ui: &mut Ui, view: &FunctionView, open: bool) -> Response {
-    ui.add(Label::new(text::caption(warnings_text(view)).color(palette().warn)).sense(Sense::click()))
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_ui(|ui| {
-            for warning in view.disasm_warnings.iter().take(12) {
-                ui.label(text::caption(warning).color(palette().warn));
-            }
-            if view.disasm_warnings.len() > 12 {
-                ui.label(text::caption(text::counted(
-                    view.disasm_warnings.len() - 12,
-                    "more warning",
-                    "more warnings",
-                )));
-            }
-            ui.label(text::caption(if open {
-                "Click to hide the list."
-            } else {
-                "Click to show the list under the header."
-            }));
-        })
+    ui.add(
+        Label::new(text::caption(warnings_text(view)).color(palette().warn)).sense(Sense::click()),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .on_hover_ui(|ui| {
+        for warning in view.disasm_warnings.iter().take(12) {
+            ui.label(text::caption(warning).color(palette().warn));
+        }
+        if view.disasm_warnings.len() > 12 {
+            ui.label(text::caption(text::counted(
+                view.disasm_warnings.len() - 12,
+                "more warning",
+                "more warnings",
+            )));
+        }
+        ui.label(text::caption(if open {
+            "Click to hide the list."
+        } else {
+            "Click to show the list under the header."
+        }));
+    })
 }
 
 /// The listing's pane header, as the other panes draw theirs (HEADER
@@ -250,7 +252,8 @@ pub fn header(ui: &mut Ui, view: &FunctionView) {
             .show(ui, |ui| {
                 for warning in &view.disasm_warnings {
                     ui.label(
-                        text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn),
+                        text::caption(format!("{} {warning}", text::WARN_GLYPH))
+                            .color(palette().warn),
                     );
                 }
             });
@@ -955,7 +958,10 @@ fn label_line(
     fonts: &Fonts,
 ) -> Line {
     let mut b = JobBuilder::new(fonts);
-    b.push(&text::addr_col(address, columns.addr_width), palette().text_weak);
+    b.push(
+        &text::addr_col(address, columns.addr_width),
+        palette().text_weak,
+    );
     b.push(GAP, palette().code_text);
     let name = format!("{}:", listing.target_label(address, context));
     if entry {
@@ -1617,7 +1623,9 @@ pub fn source_details(ui: &mut Ui, view: &FunctionView) -> Option<u64> {
         widgets::rule(ui);
         widgets::subheader(ui, "Disassembly warnings");
         for warning in &view.disasm_warnings {
-            ui.label(text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn));
+            ui.label(
+                text::caption(format!("{} {warning}", text::WARN_GLYPH)).color(palette().warn),
+            );
         }
     }
     selected
@@ -1679,7 +1687,8 @@ fn citation_evidence(ui: &mut Ui, view: &FunctionView) {
                 );
                 ui.label(text::code(text::addr(instruction.address)).color(palette().observed));
                 ui.label(
-                    text::code(style::spaced_bytes(&instruction.bytes)).color(palette().observed_bytes),
+                    text::code(style::spaced_bytes(&instruction.bytes))
+                        .color(palette().observed_bytes),
                 );
                 ui.label(text::code(&instruction.text).color(palette().code_text));
             });
@@ -1687,7 +1696,11 @@ fn citation_evidence(ui: &mut Ui, view: &FunctionView) {
         }
         Some(Missing(message)) => ("No instruction at", message.as_str(), palette().warn),
         Some(Unsupported(message)) => ("Decoding unsupported at", message.as_str(), palette().warn),
-        Some(Failed(message)) => ("Could not read instruction at", message.as_str(), palette().bad),
+        Some(Failed(message)) => (
+            "Could not read instruction at",
+            message.as_str(),
+            palette().bad,
+        ),
         None => ("Reading cited instruction at", "", palette().text_muted),
     };
     ui.horizontal_wrapped(|ui| {

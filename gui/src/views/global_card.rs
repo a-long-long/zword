@@ -23,7 +23,7 @@ use crate::mcp::tools::Status;
 use crate::mcp::xrefs::{XrefPage, XrefTarget};
 use crate::model::{BinaryState, FunctionView};
 use crate::remote::Remote;
-use crate::theme::{palette, fonts, text, tokens};
+use crate::theme::{fonts, palette, text, tokens};
 use crate::worker::Worker;
 use crate::worker::xrefs::read_xrefs;
 
@@ -200,7 +200,11 @@ pub fn show(
             let rows = rows(&card.facts, Some(&card.xrefs));
             // The value column fits the widest value, within the card.
             let measure = |ui: &Ui, text: &str, font: egui::FontId| {
-                ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, palette().text).size().x)
+                ui.fonts_mut(|f| {
+                    f.layout_no_wrap(text.to_owned(), font, palette().text)
+                        .size()
+                        .x
+                })
             };
             let code = text::code_font(ui.style());
             let labels = rows

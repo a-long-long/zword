@@ -42,7 +42,9 @@ pub(super) fn code_facts(ui: &mut Ui, detail: &PairDetail) {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(text::caption(what).color(palette().text_muted));
-            for (glyph, listed, color) in [("+", added, palette().ok), ("−", removed, palette().bad)] {
+            for (glyph, listed, color) in
+                [("+", added, palette().ok), ("−", removed, palette().bad)]
+            {
                 for item in &listed.items {
                     ui.label(text::code_meta(format!("{glyph} {item}")).color(color));
                 }

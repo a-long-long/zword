@@ -223,7 +223,9 @@ fn unknown_details(ui: &mut Ui, unknowns: &Unknowns) {
     for row in &unknowns.rows {
         ui.horizontal(|ui| {
             match row.address {
-                Some(address) => ui.label(text::code(text::addr(address)).color(palette().observed)),
+                Some(address) => {
+                    ui.label(text::code(text::addr(address)).color(palette().observed))
+                }
                 None => ui.label(text::caption("no address").color(palette().text_muted)),
             };
             ui.add(egui::Label::new(text::caption(&row.reason).color(palette().text)).wrap());
@@ -372,7 +374,9 @@ fn refinement_details(ui: &mut Ui, view: &FunctionView, d: &Decompilation) {
         if let (Some(budget), Some(elapsed)) = (r.budget_ms, r.elapsed_ms) {
             facts.push(format!("{elapsed} ms of a {budget} ms budget"));
         }
-        ui.add(egui::Label::new(text::caption(facts.join(" · ")).color(palette().text_muted)).wrap());
+        ui.add(
+            egui::Label::new(text::caption(facts.join(" · ")).color(palette().text_muted)).wrap(),
+        );
     }
     for reason in &notice.reasons {
         ui.add(egui::Label::new(text::caption(reason).color(palette().text_muted)).wrap());
@@ -587,7 +591,11 @@ pub fn coverage_details(ui: &mut Ui, view: &FunctionView) {
         line(ui, "Declared ELF function start".into(), palette().observed);
     }
     if let Some(source) = &d.name_inferred_from {
-        line(ui, format!("Name inferred from {source}"), palette().inferred);
+        line(
+            ui,
+            format!("Name inferred from {source}"),
+            palette().inferred,
+        );
     } else if !d.named_by.is_empty() {
         line(
             ui,
@@ -1097,7 +1105,11 @@ pub fn lines_with(
             let spans = if line.is_some() {
                 highlight(&mut job, shown, &font, &bold, &layout.identified)
             } else {
-                job.append(shown, 0.0, TextFormat::simple(font.clone(), palette().comment));
+                job.append(
+                    shown,
+                    0.0,
+                    TextFormat::simple(font.clone(), palette().comment),
+                );
                 Vec::new()
             };
             if let Some(comment) = line_index.and_then(|i| layout.comment(i, dec, ctx)) {
@@ -2155,7 +2167,9 @@ mod tests {
             let marks = out
                 .shapes
                 .iter()
-                .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == palette().highlight))
+                .filter(
+                    |c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == palette().highlight),
+                )
                 .count();
             (action, offset, marks)
         };

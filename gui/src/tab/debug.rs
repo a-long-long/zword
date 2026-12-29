@@ -15,7 +15,13 @@ use crate::worker::debug::{DebugCall, DebugReply, DebugRequest};
 impl Tab {
     /// Draw the Debug view and carry out what it asks for.
     pub(super) fn debug_pane(&mut self, ui: &mut Ui) {
-        let action = crate::views::debug::show(ui, &self.state.debug, &mut self.details.debug);
+        let binary_loaded = self.state.binary.is_some();
+        let action = crate::views::debug::show(
+            ui,
+            &self.state.debug,
+            &mut self.details.debug,
+            binary_loaded,
+        );
         if let Some(action) = action {
             self.debug_action(action);
         }
@@ -63,6 +69,7 @@ impl Tab {
             DebugAction::Refresh => {
                 self.debug_request(DebugRequest::Stop);
                 self.debug_request(DebugRequest::Registers);
+                self.debug_request(DebugRequest::Frames);
                 self.debug_request(DebugRequest::Threads);
                 self.debug_request(DebugRequest::Breakpoints);
                 self.debug_request(DebugRequest::State);
@@ -110,6 +117,18 @@ impl Tab {
                     self.link_debug_pc(&mapping);
                 }
             }
+            DebugAction::FollowFrame { index } => {
+                let mapping = self
+                    .state
+                    .debug
+                    .frames
+                    .frames
+                    .get(index)
+                    .and_then(|frame| frame.mapping.clone());
+                if let Some(mapping) = mapping {
+                    self.link_debug_pc(&mapping);
+                }
+            }
             DebugAction::ReadMemory { address, length } => {
                 self.debug_request(DebugRequest::Memory { address, length });
             }
@@ -118,6 +137,24 @@ impl Tab {
             }
             DebugAction::WriteRegister { name, value } => {
                 self.debug_request(DebugRequest::WriteRegister { name, value });
+            }
+            DebugAction::Emulate {
+                function,
+                args,
+                until,
+                hit,
+                show,
+            } => {
+                self.debug_request(DebugRequest::Emulate {
+                    function,
+                    args,
+                    until,
+                    hit,
+                    show,
+                });
+            }
+            DebugAction::FollowEmulate { address } => {
+                self.jump_to(address, None);
             }
         }
     }
@@ -172,6 +209,7 @@ impl Tab {
                     self.debug_request(DebugRequest::Registers);
                     self.debug_request(DebugRequest::Breakpoints);
                     self.debug_request(DebugRequest::Threads);
+                    self.debug_request(DebugRequest::Frames);
                     return;
                 }
                 ConditionAction::None => {}
@@ -184,6 +222,7 @@ impl Tab {
             self.debug_request(DebugRequest::Registers);
             self.debug_request(DebugRequest::Breakpoints);
             self.debug_request(DebugRequest::Threads);
+            self.debug_request(DebugRequest::Frames);
         }
         if call == DebugCall::Breakpoint && self.state.debug.open() && !self.state.debug.busy() {
             self.debug_request(DebugRequest::Breakpoints);

@@ -12,9 +12,10 @@ use serde_json::Value;
 
 use super::{Event, Worker};
 use crate::mcp::debug::{
-    Breakpoint, BreakpointList, BreakpointReply, Close, CloseReport, DebugState, MemoryView, Open,
-    Read, RegisterList, Run, StopReport, ThreadList, Write, WriteReport,
+    Breakpoint, BreakpointList, BreakpointReply, Close, CloseReport, DebugState, FrameList,
+    MemoryView, Open, Read, RegisterList, Run, StopReport, ThreadList, Write, WriteReport,
 };
+use crate::mcp::emulate::{Emulate, EmulateReport};
 use crate::mcp::tools::BinaryRef;
 
 /// Which call a reply answers, so the session can react to it.
@@ -25,10 +26,12 @@ pub enum DebugCall {
     Registers,
     Memory,
     Threads,
+    Frames,
     Breakpoints,
     State,
     Breakpoint,
     Run,
+    Emulate,
     WriteMemory,
     WriteRegister,
     Close,
@@ -42,10 +45,12 @@ impl DebugCall {
             DebugCall::Registers => "reading registers",
             DebugCall::Memory => "reading memory",
             DebugCall::Threads => "listing threads",
+            DebugCall::Frames => "reading frames",
             DebugCall::Breakpoints => "reading breakpoints",
             DebugCall::State => "reading state",
             DebugCall::Breakpoint => "changing a breakpoint",
             DebugCall::Run => "running",
+            DebugCall::Emulate => "simulating",
             DebugCall::WriteMemory => "writing memory",
             DebugCall::WriteRegister => "writing a register",
             DebugCall::Close => "closing",
@@ -62,6 +67,8 @@ pub enum DebugReply {
     Registers(RegisterList),
     Memory(MemoryView),
     Threads(ThreadList),
+    Frames(FrameList),
+    Emulate(EmulateReport),
     Breakpoints(BreakpointList),
     Breakpoint(BreakpointReply),
     State(DebugState),
@@ -96,6 +103,14 @@ pub enum DebugRequest {
         length: usize,
     },
     Threads,
+    Frames,
+    Emulate {
+        function: String,
+        args: Vec<String>,
+        until: Option<String>,
+        hit: u64,
+        show: Vec<String>,
+    },
     Breakpoints,
     State,
     SetBreakpoint {
@@ -132,6 +147,8 @@ impl DebugRequest {
             DebugRequest::Registers => DebugCall::Registers,
             DebugRequest::Memory { .. } => DebugCall::Memory,
             DebugRequest::Threads => DebugCall::Threads,
+            DebugRequest::Frames => DebugCall::Frames,
+            DebugRequest::Emulate { .. } => DebugCall::Emulate,
             DebugRequest::Breakpoints => DebugCall::Breakpoints,
             DebugRequest::State => DebugCall::State,
             DebugRequest::SetBreakpoint { .. } | DebugRequest::ClearBreakpoint { .. } => {
@@ -173,6 +190,25 @@ impl DebugRequest {
             DebugRequest::Stop => read("stop"),
             DebugRequest::Registers => read("registers"),
             DebugRequest::Threads => read("threads"),
+            DebugRequest::Frames => read("frames"),
+            DebugRequest::Emulate {
+                function,
+                args,
+                until,
+                hit,
+                show,
+            } => {
+                let request = Emulate {
+                    binary,
+                    function: function.clone(),
+                    args: args.clone(),
+                    until: until.clone(),
+                    hit: *hit,
+                    show: show.clone(),
+                    max_instructions: None,
+                };
+                (request.tool(), request.arguments())
+            }
             DebugRequest::Breakpoints => read("breakpoints"),
             DebugRequest::State => read("state"),
             DebugRequest::Memory { address, length } => {
@@ -270,6 +306,8 @@ impl DebugRequest {
             DebugRequest::Registers => DebugReply::Registers(RegisterList::parse(reply)),
             DebugRequest::Memory { .. } => DebugReply::Memory(MemoryView::parse(reply)),
             DebugRequest::Threads => DebugReply::Threads(ThreadList::parse(reply)),
+            DebugRequest::Frames => DebugReply::Frames(FrameList::parse(reply)),
+            DebugRequest::Emulate { .. } => DebugReply::Emulate(Emulate::parse(reply)),
             DebugRequest::Breakpoints => DebugReply::Breakpoints(BreakpointList::parse(reply)),
             DebugRequest::SetBreakpoint { .. } | DebugRequest::ClearBreakpoint { .. } => {
                 DebugReply::Breakpoint(BreakpointReply::parse(reply))
@@ -427,6 +465,91 @@ mod tests {
             DebugRequest::Close { kill: Some(false) }.tool_and_arguments(BinaryRef::BinaryId(id()));
         assert_eq!(tool, "debug_close");
         assert_eq!(args["kill"], false);
+    }
+
+    #[test]
+    fn frames_request_asks_for_frames_and_parses_the_walk() {
+        use serde_json::json;
+        let (tool, args) = DebugRequest::Frames.tool_and_arguments(BinaryRef::BinaryId(id()));
+        assert_eq!(tool, "debug_read");
+        assert_eq!(args["what"], "frames");
+
+        let reply = json!({
+            "status": "partial",
+            "action": "frames",
+            "observed": {
+                "thread": "1",
+                "count": 2,
+                "frames": [
+                    {"index": 0, "pc": "0x401000", "via": "stop", "mapping": {"status": "mapped", "function": {"address": 4198400, "name": "main"}}},
+                    {"index": 1, "pc": "0x401100", "via": "stack_scan", "frame_address": "0x7fff0008"}
+                ]
+            },
+            "partial_reasons": ["stack scan only"]
+        });
+        match DebugRequest::Frames.parse_reply(&reply) {
+            DebugReply::Frames(frames) => {
+                assert_eq!(frames.frames.len(), 2);
+                assert_eq!(frames.frames[0].function_text().as_deref(), Some("main"));
+                assert_eq!(frames.frames[1].via, "stack_scan");
+                assert_eq!(frames.frames[1].frame_address, Some(0x7fff0008));
+                assert_eq!(frames.partial_reasons, ["stack scan only"]);
+                assert_eq!(frames.thread.as_deref(), Some("1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn emulate_requests_pick_the_tool_and_parse_the_report() {
+        use serde_json::json;
+        let (tool, args) = DebugRequest::Emulate {
+            function: "decode".into(),
+            args: vec!["0x1".into()],
+            until: None,
+            hit: 1,
+            show: Vec::new(),
+        }
+        .tool_and_arguments(BinaryRef::BinaryId(id()));
+        assert_eq!(tool, "emulate_function");
+        assert_eq!(args["function"], "decode");
+        assert_eq!(args["args"], json!(["0x1"]));
+        assert!(args.get("until").is_none());
+
+        let (tool, args) = DebugRequest::Emulate {
+            function: "decode".into(),
+            args: Vec::new(),
+            until: Some("0x401000".into()),
+            hit: 2,
+            show: vec!["0x500000:16".into()],
+        }
+        .tool_and_arguments(BinaryRef::BinaryId(id()));
+        assert_eq!(tool, "emulate_until");
+        assert_eq!(args["until"], "0x401000");
+        assert_eq!(args["hit"], 2);
+        assert_eq!(args["show"], json!(["0x500000:16"]));
+
+        let reply = json!({
+            "status": "complete",
+            "function": {"address": "0x401000", "name": "decode"},
+            "stop": {"reason": "returned"},
+            "instructions": 3,
+            "return": {"rax": "0x7"}
+        });
+        let request = DebugRequest::Emulate {
+            function: String::new(),
+            args: Vec::new(),
+            until: None,
+            hit: 1,
+            show: Vec::new(),
+        };
+        match request.parse_reply(&reply) {
+            DebugReply::Emulate(report) => {
+                assert_eq!(report.returned, Some(7));
+                assert_eq!(report.instructions, 3);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

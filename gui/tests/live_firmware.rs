@@ -66,6 +66,7 @@ fn a_raw_image_opens_as_the_view_that_was_chosen() {
         executable: mcp.into(),
         store: store.path().to_path_buf(),
         jobs: None,
+        debug: None,
     };
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
     let image = fixtures.join("every_kind/a32.raw");

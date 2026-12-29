@@ -227,7 +227,11 @@ mod tests {
                 .iter()
                 .map(|(_, label)| {
                     ui.painter()
-                        .layout_no_wrap((*label).to_owned(), theme::fonts::ui(), palette().text_muted)
+                        .layout_no_wrap(
+                            (*label).to_owned(),
+                            theme::fonts::ui(),
+                            palette().text_muted,
+                        )
                         .size()
                         .x
                         + 2.0 * tokens::TAB_PAD_X

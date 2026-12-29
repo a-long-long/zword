@@ -281,9 +281,7 @@ pub fn status_color(status: &crate::mcp::tools::Status) -> Color32 {
         Status::Complete => p.ok,
         Status::Partial | Status::Preparing | Status::Busy => p.warn,
         Status::Failed => p.bad,
-        Status::Unsupported | Status::NotFound | Status::Missing | Status::Other(_) => {
-            p.text_muted
-        }
+        Status::Unsupported | Status::NotFound | Status::Missing | Status::Other(_) => p.text_muted,
     }
 }
 

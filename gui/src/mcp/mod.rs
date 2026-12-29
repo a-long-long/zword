@@ -8,6 +8,7 @@ pub mod classes;
 pub mod client;
 pub mod debug;
 pub mod diff;
+pub mod emulate;
 pub mod firmware;
 pub mod framing;
 pub mod inspection;

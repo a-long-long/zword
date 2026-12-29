@@ -109,7 +109,11 @@ pub(super) fn split_rule(ui: &mut Ui, whole: Rect, upper: f32, fraction: &mut f3
         y + tokens::HAIRLINE / 2.0,
         egui::Stroke::new(
             tokens::HAIRLINE,
-            if active { palette().line_strong } else { palette().line },
+            if active {
+                palette().line_strong
+            } else {
+                palette().line
+            },
         ),
     );
 }
@@ -310,8 +314,10 @@ impl Tab {
                 outer.x_range(),
                 (rect.top() + tokens::VIEW_TAB_H)..=rect.bottom().min(outer.bottom()),
             );
-            ui.painter()
-                .set(surface, egui::Shape::rect_filled(rect, 0.0, palette().bg_code));
+            ui.painter().set(
+                surface,
+                egui::Shape::rect_filled(rect, 0.0, palette().bg_code),
+            );
         }
         action
     }

@@ -88,6 +88,16 @@ pub struct DebugViewState {
     pub write_hex: String,
     pub register_name: String,
     pub register_value: String,
+    /// Function name or address for an emulation run.
+    pub emulate_function: String,
+    /// Its arguments, split on whitespace (`str:`, `wstr:`, `hex:`, `buf:`, integers).
+    pub emulate_args: String,
+    /// Stop at this static address (`emulate_until`); empty runs to return.
+    pub emulate_until: String,
+    /// Which hit of the until address to stop at.
+    pub emulate_hit: String,
+    /// Views `ADDR:LEN` read at the until stop.
+    pub emulate_show: String,
     /// The rows scroll to the last fit.
     pub scroll_memory: bool,
 }
@@ -114,6 +124,11 @@ impl Default for DebugViewState {
             write_hex: String::new(),
             register_name: String::new(),
             register_value: String::new(),
+            emulate_function: String::new(),
+            emulate_args: String::new(),
+            emulate_until: String::new(),
+            emulate_hit: "1".into(),
+            emulate_show: String::new(),
             scroll_memory: false,
         }
     }
@@ -248,6 +263,10 @@ pub enum DebugAction {
     FollowStop {
         index: usize,
     },
+    /// Move the code views to the inferred mapping of this stack frame.
+    FollowFrame {
+        index: usize,
+    },
     ReadMemory {
         address: String,
         length: usize,
@@ -259,6 +278,18 @@ pub enum DebugAction {
     WriteRegister {
         name: String,
         value: String,
+    },
+    /// Run `emulate_function` or `emulate_until` for the typed function.
+    Emulate {
+        function: String,
+        args: Vec<String>,
+        until: Option<String>,
+        hit: u64,
+        show: Vec<String>,
+    },
+    /// Move the code views to a static address of the emulation report.
+    FollowEmulate {
+        address: u64,
     },
 }
 
@@ -315,7 +346,12 @@ fn parse_hex(input: &str) -> Option<u64> {
 }
 
 /// Draw the Debug view and return what the user asked for.
-pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> Option<DebugAction> {
+pub fn show(
+    ui: &mut Ui,
+    session: &DebugSession,
+    view: &mut DebugViewState,
+    binary_loaded: bool,
+) -> Option<DebugAction> {
     let settings = settings(ui.ctx());
     let mut action = None;
 
@@ -349,6 +385,8 @@ pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> O
             ui.add_space(tokens::S3);
             mapping_section(ui, session);
             ui.add_space(tokens::S3);
+            frames_section(ui, session, &mut action);
+            ui.add_space(tokens::S3);
             history_section(ui, session, &mut action);
             ui.add_space(tokens::S3);
             breakpoints_section(ui, session, view, &mut action);
@@ -356,6 +394,8 @@ pub fn show(ui: &mut Ui, session: &DebugSession, view: &mut DebugViewState) -> O
             watch_section(ui, session, view);
             ui.add_space(tokens::S3);
             observed_section(ui, session, view, &mut action);
+            ui.add_space(tokens::S3);
+            emulate_section(ui, session, view, binary_loaded, &mut action);
             ui.add_space(tokens::S3);
             console_section(ui, session);
         });
@@ -574,6 +614,72 @@ fn mapped_static_address(session: &DebugSession) -> Option<u64> {
         .and_then(|stop| stop.mapping.as_ref())
         .filter(|mapping| mapping.status == "mapped")
         .and_then(|mapping| mapping.static_address)
+}
+
+fn frames_section(ui: &mut Ui, session: &DebugSession, action: &mut Option<DebugAction>) {
+    if session.frames.frames.is_empty() {
+        return;
+    }
+    let palette = palette();
+    ui.collapsing(
+        text::subheader(format!("Call stack ({})", session.frames.frames.len())),
+        |ui| {
+            ui.label(
+                text::caption(
+                    "Approximate: frame pointer chain and stack scan, not CFI unwinding. \
+                     Return addresses are observed; mappings are inferred.",
+                )
+                .color(palette.inferred),
+            );
+            for (index, frame) in session.frames.frames.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(widgets::small_action("Go"))
+                        .on_hover_text("Move the code views to this frame's inferred mapping")
+                        .clicked()
+                    {
+                        *action = Some(DebugAction::FollowFrame { index });
+                    }
+                    ui.label(text::caption(format!("#{index}")));
+                    if let Some(pc) = frame.pc {
+                        ui.label(text::code(format!("0x{pc:x}")).color(palette.observed));
+                    } else {
+                        ui.label(text::code("?").color(palette.observed));
+                    }
+                    let via = match frame.via.as_str() {
+                        "stop" => "stop",
+                        "frame_chain" => "frame pointer",
+                        "stack_scan" => "stack scan",
+                        other => other,
+                    };
+                    ui.label(text::caption(via).color(palette.observed));
+                    if let Some(function) = frame.function_text() {
+                        let line = frame
+                            .mapping
+                            .as_ref()
+                            .and_then(|mapping| mapping.line.as_ref())
+                            .and_then(|line| line.index)
+                            .map(|line| format!(" line {}", line + 1))
+                            .unwrap_or_default();
+                        let status = frame
+                            .mapping
+                            .as_ref()
+                            .map(|mapping| mapping.status.as_str())
+                            .unwrap_or("unmapped");
+                        ui.label(
+                            text::caption(format!("{function}{line} [{status}]"))
+                                .color(palette.inferred),
+                        );
+                    }
+                });
+            }
+            if !session.frames.partial_reasons.is_empty() {
+                for reason in &session.frames.partial_reasons {
+                    ui.label(text::caption(reason).color(palette.inferred));
+                }
+            }
+        },
+    );
 }
 
 fn history_section(ui: &mut Ui, session: &DebugSession, action: &mut Option<DebugAction>) {
@@ -1075,6 +1181,235 @@ fn observed_section(
     }
 }
 
+/// Whitespace-separated arguments, keeping quoted runs together.
+fn split_arguments(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for ch in text.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+fn emulate_section(
+    ui: &mut Ui,
+    session: &DebugSession,
+    view: &mut DebugViewState,
+    binary_loaded: bool,
+    action: &mut Option<DebugAction>,
+) {
+    let palette = palette();
+    ui.collapsing(text::subheader("Simulation"), |ui| {
+        ui.label(
+            text::caption(
+                "Run a function in zword's lifted emulator. Every value is inferred from the \
+                 model of the code, not observed from a process.",
+            )
+            .color(palette.inferred),
+        );
+        ui.horizontal(|ui| {
+            ui.label(text::caption("Function"));
+            ui.add(
+                egui::TextEdit::singleline(&mut view.emulate_function)
+                    .hint_text(text::caption("name or 0xaddress"))
+                    .desired_width(160.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(text::caption("Args"));
+            ui.add(
+                egui::TextEdit::singleline(&mut view.emulate_args)
+                    .hint_text(text::caption("42 str:text buf:16"))
+                    .desired_width(220.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(text::caption("Until"));
+            ui.add(
+                egui::TextEdit::singleline(&mut view.emulate_until)
+                    .hint_text(text::caption("0xaddress"))
+                    .desired_width(120.0),
+            );
+            ui.label(text::caption("Hit"));
+            ui.add(egui::TextEdit::singleline(&mut view.emulate_hit).desired_width(36.0));
+            ui.label(text::caption("Show"));
+            ui.add(
+                egui::TextEdit::singleline(&mut view.emulate_show)
+                    .hint_text(text::caption("arg:0:16 reg:rax:8"))
+                    .desired_width(140.0),
+            );
+        });
+        let function = view.emulate_function.trim().to_owned();
+        let until = view.emulate_until.trim().to_owned();
+        let until = (!until.is_empty()).then_some(until);
+        let ready = binary_loaded && !function.is_empty() && !session.busy();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(ready, widgets::small_action("Run"))
+                .on_hover_text("emulate_function: run until it returns")
+                .clicked()
+            {
+                *action = Some(DebugAction::Emulate {
+                    function: function.clone(),
+                    args: split_arguments(&view.emulate_args),
+                    until: None,
+                    hit: 1,
+                    show: Vec::new(),
+                });
+            }
+            if ui
+                .add_enabled(ready && until.is_some(), widgets::small_action("Run to"))
+                .on_hover_text("emulate_until: stop at the Until address")
+                .clicked()
+            {
+                *action = Some(DebugAction::Emulate {
+                    function,
+                    args: split_arguments(&view.emulate_args),
+                    until,
+                    hit: view.emulate_hit.trim().parse().unwrap_or(1),
+                    show: split_arguments(&view.emulate_show),
+                });
+            }
+        });
+        let Some(report) = &session.emulate else {
+            return;
+        };
+        widgets::rule(ui);
+        let place = match (report.function_address, report.function_name.as_str()) {
+            (Some(address), name) if !name.is_empty() => format!("{name} at 0x{address:x}"),
+            (Some(address), _) => format!("0x{address:x}"),
+            (None, name) if !name.is_empty() => name.to_owned(),
+            _ => "?".into(),
+        };
+        ui.label(
+            text::code(format!(
+                "stop {} · {} instructions · {place}",
+                report.stop_reason, report.instructions
+            ))
+            .color(palette.inferred),
+        );
+        if let Some(at) = report.stop_at {
+            ui.label(text::code(format!("at 0x{at:x}")).color(palette.inferred));
+        }
+        if !report.stop_detail.is_empty() {
+            ui.label(text::caption(report.stop_detail.clone()).color(palette.inferred));
+        }
+        if let Some(returned) = report.returned {
+            let printed = report
+                .returned_text
+                .as_deref()
+                .map(|printed| format!(" \"{printed}\""))
+                .unwrap_or_default();
+            ui.label(
+                text::code(format!(
+                    "return 0x{returned:x} ({}){printed}",
+                    returned as i64
+                ))
+                .color(palette.inferred),
+            );
+        }
+        if !report.message.is_empty() {
+            crate::overview::warning_line(ui, &report.message);
+        }
+        for reason in &report.partial_reasons {
+            ui.label(text::caption(format!("partial: {reason}")).color(palette.inferred));
+        }
+        if !report.calls.is_empty() {
+            ui.collapsing(
+                text::subheader(format!("Calls ({})", report.calls_total)),
+                |ui| {
+                    for call in report.calls.iter().take(64) {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(address) = call.at.or(call.target)
+                                && ui
+                                    .add(widgets::small_action("Go"))
+                                    .on_hover_text("Open this address in the code views")
+                                    .clicked()
+                            {
+                                *action = Some(DebugAction::FollowEmulate { address });
+                            }
+                            ui.label(text::caption(format!("d{}", call.depth)));
+                            ui.label(text::code(call.label()).color(palette.inferred));
+                            if let Some(at) = call.at {
+                                ui.label(text::caption(format!("from 0x{at:x}")));
+                            }
+                            if !call.kind.is_empty() {
+                                ui.label(text::caption(call.kind.clone()));
+                            }
+                            if let Some(returned) = call.returned {
+                                ui.label(
+                                    text::caption(format!("→ 0x{returned:x}"))
+                                        .color(palette.inferred),
+                                );
+                            }
+                        });
+                    }
+                },
+            );
+        }
+        if !report.memory.is_empty() {
+            ui.collapsing(
+                text::subheader(format!(
+                    "Memory written ({} ranges, {} bytes)",
+                    report.memory_total, report.memory_bytes_written
+                )),
+                |ui| {
+                    for row in report.memory.iter().take(32) {
+                        let at = row
+                            .address
+                            .map(|address| format!("0x{address:x}"))
+                            .unwrap_or_else(|| "?".into());
+                        let text = row.text.as_deref().unwrap_or("");
+                        let region = if row.region.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", row.region)
+                        };
+                        ui.label(
+                            text::code(format!(
+                                "{at} · {} bytes{region} · {} {text}",
+                                row.length, row.bytes
+                            ))
+                            .color(palette.inferred),
+                        );
+                    }
+                },
+            );
+        }
+        if !report.registers.is_empty() {
+            ui.collapsing(
+                text::subheader(format!("Registers ({})", report.registers.len())),
+                |ui| {
+                    egui::Grid::new("zword-emulate-registers")
+                        .num_columns(2)
+                        .spacing([tokens::S5, tokens::S1])
+                        .show(ui, |ui| {
+                            for (name, value) in report.registers.iter().take(64) {
+                                ui.label(text::code(name.clone()));
+                                ui.label(text::code(value.clone()).color(palette.inferred));
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
+    });
+}
+
 fn console_section(ui: &mut Ui, session: &DebugSession) {
     if session.console.is_empty() {
         return;
@@ -1086,6 +1421,19 @@ fn console_section(ui: &mut Ui, session: &DebugSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulate_arguments_keep_quoted_runs_together() {
+        assert_eq!(
+            split_arguments("42 str:abc buf:16"),
+            ["42", "str:abc", "buf:16"]
+        );
+        assert_eq!(
+            split_arguments(r#"str:"hello world" 0x10"#),
+            ["str:hello world", "0x10"]
+        );
+        assert!(split_arguments("   ").is_empty());
+    }
 
     #[test]
     fn typed_breakpoint_locations_are_static_addresses_or_function_names() {

@@ -106,7 +106,6 @@ fn noun(one: &str) -> Option<&'static str> {
     })
 }
 
-
 /// A count with its noun: "2 tabs" / "2 个标签页".
 pub fn counted(n: usize, one: &str, _many: &str) -> Option<String> {
     if !is_chinese() {
@@ -497,7 +496,9 @@ fn lookup(text: &str) -> Option<&'static str> {
         "No functions" => "没有函数",
         "No functions in the available index" => "可用索引中没有函数",
         "Function list unavailable" => "函数列表不可用",
-        "A saved filter hides some functions. Click to show them all." => "已保存的筛选隐藏了部分函数。点击显示全部。",
+        "A saved filter hides some functions. Click to show them all." => {
+            "已保存的筛选隐藏了部分函数。点击显示全部。"
+        }
         "T thunk · I import name · ~ inferred start" => "T 转发 · I 导入名 · ~ 推断起点",
         "Index" => "索引",
         "Observed start" => "观测起点",
@@ -505,8 +506,12 @@ fn lookup(text: &str) -> Option<&'static str> {
         "Inferred start: no table of the file lists it" => "推断起点：文件的表中未列出",
         "Import: the name comes from an import table" => "导入：名称来自导入表",
         "Thunk: jumps through an import" => "转发：通过导入跳转",
-        "The index is incomplete. Some functions may be missing." => "索引不完整，可能缺少部分函数。",
-        "The engine provided no further detail about the index." => "引擎未提供关于索引的更多细节。",
+        "The index is incomplete. Some functions may be missing." => {
+            "索引不完整，可能缺少部分函数。"
+        }
+        "The engine provided no further detail about the index." => {
+            "引擎未提供关于索引的更多细节。"
+        }
         "The engine reported no specific cause." => "引擎未报告具体原因。",
         "The index could not be built." => "无法构建索引。",
         "See Details for each warning in full." => "在“详情”中查看每条完整警告。",
@@ -522,12 +527,18 @@ fn lookup(text: &str) -> Option<&'static str> {
         "Show the tab that follows this session" => "显示跟随此会话的标签页",
         "Open a tab that follows this session" => "打开跟随此会话的标签页",
         "Close the tab that follows this session" => "关闭跟随此会话的标签页",
-        "Start this tab's engine again, at the same place" => "在此文件的同一位置重新启动此标签页的引擎",
+        "Start this tab's engine again, at the same place" => {
+            "在此文件的同一位置重新启动此标签页的引擎"
+        }
         "Engine output: Window > Log" => "引擎输出：窗口 > 日志",
         "Window > Log: the engine's output" => "窗口 > 日志：引擎的输出",
-        "This window's own engines, one per open tab, with no agent connected" => "此窗口自己的引擎，每个打开的标签页一个，未连接代理",
+        "This window's own engines, one per open tab, with no agent connected" => {
+            "此窗口自己的引擎，每个打开的标签页一个，未连接代理"
+        }
         "Later" => "稍后",
-        "This file is at least 50 MB. Analysis can run in the background." => "此文件至少 50 MB，分析可在后台运行。",
+        "This file is at least 50 MB. Analysis can run in the background." => {
+            "此文件至少 50 MB，分析可在后台运行。"
+        }
         "Unsaved drafts in the affected tabs will be lost." => "受影响标签页中未保存的草稿将丢失。",
         "Discard the unsaved change?" => "放弃未保存的更改？",
         "Discard the unsaved declaration?" => "放弃未保存的声明？",
@@ -538,7 +549,9 @@ fn lookup(text: &str) -> Option<&'static str> {
         "Label" => "标签",
         "An agent stated this" => "由代理声明",
         "Note at this address (an address comment)" => "此地址的备注（地址注释）",
-        "Stated by a user or an agent; not observed or inferred by Zword." => "由用户或代理声明；不是 Zword 观测或推断的。",
+        "Stated by a user or an agent; not observed or inferred by Zword." => {
+            "由用户或代理声明；不是 Zword 观测或推断的。"
+        }
         "Confidence" => "置信度",
         "Decompiled in" => "反编译用时",
         "Decompiling{}" => "反编译中{}",
@@ -555,14 +568,22 @@ fn lookup(text: &str) -> Option<&'static str> {
         "Reading the segment table…" => "正在读取段表…",
         "Resolving the address…" => "正在解析地址…",
         "Mapped only" => "仅映射的",
-        "Hide strings outside every mapped segment (no address)" => "隐藏所有映射段之外的字符串（无地址）",
+        "Hide strings outside every mapped segment (no address)" => {
+            "隐藏所有映射段之外的字符串（无地址）"
+        }
         "Show the sites" => "显示位置",
-        "References come from decoded direct transfers and operands" => "引用来自解码的直接跳转和操作数",
+        "References come from decoded direct transfers and operands" => {
+            "引用来自解码的直接跳转和操作数"
+        }
         "Filter globals" => "筛选全局变量",
-        "Select a global to see its section, size, type and value." => "选择一个全局变量以查看其节、大小、类型和值。",
+        "Select a global to see its section, size, type and value." => {
+            "选择一个全局变量以查看其节、大小、类型和值。"
+        }
         "Show its bytes in the Hex view" => "在十六进制视图中显示其字节",
         "Open in Hex" => "在十六进制中打开",
-        "Data symbols are observed; saved names are annotations" => "数据符号是观测到的；已保存的名称是注解",
+        "Data symbols are observed; saved names are annotations" => {
+            "数据符号是观测到的；已保存的名称是注解"
+        }
         "Partly inferred" => "部分推断",
         "Used by" => "使用者",
         "The function has more blocks than were read" => "函数的块数多于已读取的数量",
@@ -583,7 +604,9 @@ fn lookup(text: &str) -> Option<&'static str> {
         "Saving…" => "保存中…",
         "Stored:" => "已存储：",
         "Replace the stored definition" => "替换已存储的定义",
-        "Prototypes and variables are checked, not stored: apply them with Set Type… (Y)." => "原型和变量只检查不存储：请用“设置类型…” (Y) 应用。",
+        "Prototypes and variables are checked, not stored: apply them with Set Type… (Y)." => {
+            "原型和变量只检查不存储：请用“设置类型…” (Y) 应用。"
+        }
         "Laid out before the last change." => "在最后一次更改前布局。",
         "Click to put the cursor there" => "点击将光标移到此处",
         "padding, {}" => "填充，{}",
