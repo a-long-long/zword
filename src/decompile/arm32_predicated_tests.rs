@@ -152,7 +152,12 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
             DecompilationStatus::Partial,
             "{name}"
         );
-        assert_eq!(output.profile.id ^ before.profile.id, 1 << 60, "{name}");
+        // The later outputs of bit 88 stand over the layer.
+        assert_eq!(
+            output.profile.id ^ before.profile.id,
+            (1 << 60) | (1 << 88),
+            "{name}"
+        );
         assert_eq!(
             output.profile.passes,
             before
@@ -165,7 +170,8 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
                 .union(PassSet::SHOWN_STORES)
                 .union(PassSet::FRAMEWORK_IMPORTS)
                 .union(PassSet::ARM32_IMPORT_STUBS)
-                .union(PassSet::OUTPUTS_025_LATER),
+                .union(PassSet::OUTPUTS_025_LATER)
+                .union(PassSet::OUTPUTS_027),
             "{name}"
         );
     }
@@ -203,8 +209,8 @@ fn predicated_vfp_transfers_have_no_unmodeled_effect() {
 
 /// Code without one of the forms, a predicated return, the UNPREDICTABLE
 /// write-back forms and Thumb code keep their IR, and all but the predicated
-/// return their text. `ldrd_base` stores the word it leaves in R0, and the
-/// assumptions say so.
+/// return and the Thumb code their text. `ldrd_base` stores the word it leaves
+/// in R0, and the assumptions say so.
 #[test]
 fn other_code_keeps_its_ir_and_text() {
     for name in UNTOUCHED {
@@ -213,7 +219,7 @@ fn other_code_keeps_its_ir_and_text() {
         let (old_ir, old) = decompile(&graph, profile::before_outputs_025());
         assert_eq!(
             *output.profile,
-            profile::with_outputs_025(old.profile),
+            profile::with_outputs_027(profile::with_outputs_025(old.profile)),
             "{name}"
         );
         assert_eq!(
@@ -226,6 +232,16 @@ fn other_code_keeps_its_ir_and_text() {
             assert!(old.decompilation.text().contains("void "), "{name}");
             let text = output.decompilation.text();
             assert!(text.contains("return arm_r0;") && text.contains("return arm_r2;"));
+            continue;
+        }
+        // `mov r0, r2` is a result, also where R2 is not known behind the
+        // predicated load. It was dropped without a word until 0.2.7.
+        if name == "n_thumb" {
+            let expected = (old.decompilation.text())
+                .replace("void ", "uint32_t ")
+                .replace("\n}", "\n    return unknown_arm_r2_10300;\n}");
+            assert_eq!(output.decompilation.text(), expected, "{name}");
+            assert_eq!(output.decompilation.status, DecompilationStatus::Partial);
             continue;
         }
         let text = output.decompilation.text();

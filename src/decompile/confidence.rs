@@ -61,8 +61,13 @@ pub enum UncertainReason {
     /// may not take it (marked there too), and does nothing else with it.
     HandedOn,
     /// The text does not use the register. It keeps the place of the one
-    /// behind it, which is handed on.
+    /// behind it, which is handed on or stored.
     Position,
+    /// The function only stores what it received in the register, and only
+    /// behind a call whose code leaves the register alone. That can be an
+    /// argument, or a register pushed for the alignment of the stack, or the
+    /// padding of a structure (0.2.7 outputs).
+    Stored,
 }
 
 fn is_zero(value: &u32) -> bool {

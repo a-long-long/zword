@@ -534,6 +534,7 @@ impl OneCallTarget {
                     path: Some(self.target.clone()),
                     imported: false,
                     path_check: None,
+                    firmware_file: None,
                     snapshot: Some(opened.snapshot.clone()),
                 };
                 dyld_image = Some(opened);
@@ -4418,14 +4419,17 @@ fn run(command: Command) -> Result<()> {
                     discovery::DiscoveryStatus::Unsupported | discovery::DiscoveryStatus::Failed
                 ) {
                 let from_fresh = match staged {
-                    Some(archive) => archive.publish()?,
-                    None => None,
+                    Some(archive) => archive.publish_or_say()?,
+                    None => Err(runner
+                        .export_lost()
+                        .unwrap_or("this sweep does not write its rows while it runs")
+                        .to_owned()),
                 };
                 Some(match from_fresh {
-                    Some(rows) => rows,
-                    None => {
+                    Ok(rows) => rows,
+                    Err(reason) => {
                         if prepared.pending > 0 {
-                            report_export_from_store(&runner, &prepared);
+                            report_export_from_store(&reason, &prepared);
                         }
                         export_from_store(&store, &binary_id, &prepared.sweep_id, &output)?
                     }
@@ -4723,11 +4727,20 @@ fn run(command: Command) -> Result<()> {
             limit,
             store,
         } => {
-            let binary_id = navigation_id(&store, &binary_id)?;
+            let target =
+                onecall::resolve_cli_target(&store, &binary_id, store::default_max_input_bytes())?;
+            let (target, selection) = universal_slice(&store, target, None)?;
+            let binary_id = target.binary_id;
             let result = lookup::decompile_at(&store, &binary_id, address, limit, || {
                 lookup::open_image_in_store(&store, &binary_id)
             })?;
-            println!("{}", serde_json::to_string(&result)?);
+            if let Some(selection) = selection {
+                let mut reply = serde_json::to_value(&result)?;
+                reply["image_selection"] = selection;
+                println!("{reply}");
+            } else {
+                println!("{}", serde_json::to_string(&result)?);
+            }
         }
         Command::PreviewNativeFunctions {
             path,
@@ -5687,13 +5700,11 @@ fn whole_sweep_options(
 
 /// Say why the rows are read from the store after the sweep, where the reader
 /// of the progress may expect the command to be done.
-fn report_export_from_store(runner: &sweep::SweepRunner, prepared: &sweep::SweepProgress) {
+fn report_export_from_store(reason: &str, prepared: &sweep::SweepProgress) {
     let reason = if prepared.pending < prepared.candidate_count {
         "an earlier run stored part of the results"
     } else {
-        runner
-            .export_lost()
-            .unwrap_or("the rows written during the sweep did not pass the final check")
+        reason
     };
     report_event(&serde_json::json!({
         "event": "export_from_store",

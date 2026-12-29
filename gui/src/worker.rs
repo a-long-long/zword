@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::import_stage::StagedImport;
 use crate::mcp::client::{CallError, McpClient, ServerInfo};
+use crate::mcp::firmware::Choice;
 use crate::mcp::inspection::{
     GRAPH_BLOCK_LIMIT, GraphDocument, SemanticDocument, SemanticKind, SemanticReader,
 };
@@ -34,11 +35,13 @@ pub mod calls;
 mod classes;
 pub mod debug;
 mod diff;
+pub mod firmware;
 pub mod flow;
 mod health;
 mod hex;
 pub mod interop;
 pub mod refine;
+pub mod save;
 pub(crate) mod sync;
 pub mod types;
 pub mod xrefs;
@@ -623,7 +626,7 @@ impl Worker {
     /// Copy one artifact into a fresh import root, start its server, and
     /// load the function list page by page. Returns the open generation.
     pub fn open(&self, settings: ServerSettings, path: PathBuf) -> u64 {
-        self.open_file(settings, path, None)
+        self.open_file(settings, path, None, None)
     }
 
     pub fn open_verified(
@@ -632,7 +635,19 @@ impl Worker {
         path: PathBuf,
         expected: [u8; 32],
     ) -> u64 {
-        self.open_file(settings, path, Some(expected))
+        self.open_file(settings, path, Some(expected), None)
+    }
+
+    /// [`Worker::open`] (or, with `expected`, [`Worker::open_verified`]) for
+    /// a raw firmware image: lists the view `choice` makes of it.
+    pub fn open_firmware(
+        &self,
+        settings: ServerSettings,
+        path: PathBuf,
+        expected: Option<[u8; 32]>,
+        choice: Choice,
+    ) -> u64 {
+        self.open_file(settings, path, expected, Some(choice))
     }
 
     fn open_file(
@@ -640,6 +655,7 @@ impl Worker {
         settings: ServerSettings,
         path: PathBuf,
         expected: Option<[u8; 32]>,
+        firmware: Option<Choice>,
     ) -> u64 {
         let (generation, previous) = self.begin_open();
         let failed = move |w: &Worker, message| w.open_failed(generation, message);
@@ -672,7 +688,7 @@ impl Worker {
                 return;
             }
             w.emit(Event::SourceVerified { generation, digest });
-            let binary = BinaryRef::Path(stage.name().to_owned());
+            let name = stage.name().to_owned();
             let client = match w.start_server(&settings, stage, generation) {
                 Ok(Some(client)) => client,
                 Ok(None) => return,
@@ -680,13 +696,15 @@ impl Worker {
                     return w.open_failed(generation, message);
                 }
             };
-            w.list_on_client(
-                &client,
-                binary,
-                digest.iter().map(|byte| format!("{byte:02x}")).collect(),
-                generation,
-                started,
-            );
+            let digest = crate::tab::hex_digest(&digest);
+            let (binary, id) = match &firmware {
+                None => (BinaryRef::Path(name), digest),
+                Some(choice) => match w.firmware_view(&client, &name, &digest, choice, &current) {
+                    Ok(view) => (BinaryRef::BinaryId(view.clone()), view),
+                    Err(message) => return fail(&w, message),
+                },
+            };
+            w.list_on_client(&client, binary, id, generation, started);
         });
         generation
     }

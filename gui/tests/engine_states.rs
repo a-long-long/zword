@@ -109,15 +109,8 @@ fn a_first_pass_answer_is_shown_as_one_and_replaced_by_the_refined_answer() {
     assert_eq!(view.refine, RefineState::FirstPass);
     let notice = pseudocode::refine_notice(view).unwrap();
     assert_eq!(notice.text, "First-pass answer");
-    assert!(
-        state
-            .binary
-            .as_ref()
-            .unwrap()
-            .decompiled
-            .get(&0x4ac)
-            .is_none()
-    );
+    let binary = state.binary.as_ref().unwrap();
+    assert!(!binary.decompiled.contains_key(&0x4ac));
 
     // The worker repeats the engine's `retry`, reporting each step.
     let final_reply = fixture("refine-final");

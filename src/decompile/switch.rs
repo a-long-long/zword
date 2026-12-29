@@ -74,9 +74,9 @@ pub struct Switch {
     /// The evidence takes something beyond its bytes for granted.
     pub assumed: bool,
     /// The selector is read at the jump, so nothing defined in front of it
-    /// may take over its variable (`emit::coalesce`, semantic profile bit
-    /// 89). The jump itself reads only the address, which is often computed in
-    /// the selector's register.
+    /// may take over its variable (`emit::coalesce`, semantic profile bits 89
+    /// and 88). The jump itself reads only the address or the row, which are
+    /// often computed in the selector's register.
     pub read_at_jump: bool,
 }
 

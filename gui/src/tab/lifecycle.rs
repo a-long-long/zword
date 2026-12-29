@@ -202,10 +202,18 @@ impl Tab {
         auto_analysis: bool,
     ) {
         self.dormant = None;
-        self.shelf_lookup = restore.is_none();
+        // The shelf knows files by their digest, not views of them.
+        self.shelf_lookup = restore.is_none() && self.firmware.is_none();
         self.worker.set_private_session(private_session);
         self.session = SessionUi::default();
-        let generation = if let Some(workspace) = &restore {
+        let generation = if let Some(choice) = &self.firmware {
+            self.worker.open_firmware(
+                settings,
+                path.clone(),
+                restore.as_ref().map(|workspace| workspace.digest),
+                choice.clone(),
+            )
+        } else if let Some(workspace) = &restore {
             self.worker
                 .open_verified(settings, path.clone(), workspace.digest)
         } else {
@@ -216,6 +224,12 @@ impl Tab {
             self.state.begin_reopen(path, generation);
         } else {
             self.state.begin_open(path, generation);
+        }
+        if let Some(choice) = &self.firmware {
+            self.state.activity.log(format!(
+                "Opening as a raw firmware image: {}",
+                choice.describe()
+            ));
         }
         self.reset_open_view();
         self.pending_workspace = restore;
@@ -396,6 +410,15 @@ impl Tab {
         if modal.should_close() {
             self.changed_workspace = None;
         }
+    }
+
+    /// This tab's place for the shelf, which knows files by their digest:
+    /// none for a view of a firmware image, whose addresses are its own.
+    pub fn shelf_place(&self, zoom: f32, window: Option<WindowBounds>) -> Option<Workspace> {
+        if self.firmware.is_some() {
+            return None;
+        }
+        self.workspace(zoom, window)
     }
 
     /// This tab's place, to save (the window is the app's). `_zoom` is not
@@ -667,6 +690,7 @@ impl Tab {
         let shown_at = self.shown_at;
         let unread = self.agent_unread;
         let uid = self.uid;
+        let firmware = self.firmware.take();
         let kept = if self.dormant.is_some() {
             std::mem::take(&mut self.state)
         } else {
@@ -678,6 +702,7 @@ impl Tab {
         self.shown_at = shown_at;
         self.agent_unread = unread;
         self.state = kept;
+        self.firmware = firmware;
     }
 
     /// A tab like this dormant one that opens with the command line's
@@ -689,6 +714,7 @@ impl Tab {
         tab.shown_at = self.shown_at;
         tab.agent_unread = self.agent_unread;
         tab.dormant = self.dormant.take();
+        tab.firmware = self.firmware.take();
         tab.state.binary = self.state.binary.take();
         tab
     }

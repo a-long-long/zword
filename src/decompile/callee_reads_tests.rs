@@ -900,6 +900,48 @@ fn settled_signatures_are_forgotten_in_time_proportional_to_their_number() {
     assert!(!reads.knows_signature(0, profile));
 }
 
+/// A caller under another profile takes the answer that is there under the
+/// profile which the graph of the callee selects, and leaves its own there.
+#[test]
+fn a_signature_is_read_once_for_each_profile_the_callee_selects() {
+    use crate::{
+        decompile::{calls::NoCallees, profile},
+        strings::fixtures,
+    };
+    // mov dword ptr [rdi], 1; ret
+    let code = [0xc7, 0x07, 1, 0, 0, 0, 0xc3];
+    let scratch = fixtures::Scratch::new("signature-by-selection");
+    let path = fixtures::write(&scratch.0, &fixtures::elf64_code(&code));
+    let image = || Image::open(&path).unwrap();
+    let asked = profile::callee_reader(profile::current());
+    let analysis = signature_analysis_profile(&image(), asked);
+    let graph = crate::analysis::analyze_function_with_profile(
+        &image(),
+        0x1000,
+        SIGNATURE_LIMITS,
+        analysis,
+        None,
+    )
+    .unwrap();
+    let selected = profile::for_graph_with_callees(asked, &graph, &NoCallees);
+    assert_ne!(selected.id, asked.id);
+    let again = profile::for_graph_with_callees(selected, &graph, &NoCallees);
+    assert_eq!(again.id, selected.id);
+
+    let read = StoredReads::of_image(image());
+    let answer = read.body_signature(0x1000, asked, &NoCallees);
+    let answer = answer.expect("the body has a signature");
+    let same = read.body_signature(0x1000, selected, &NoCallees).unwrap();
+    assert!(Arc::ptr_eq(&answer, &same));
+
+    let reads = StoredReads::of_image(image());
+    reads.publish_signature(0x1000, &[selected.id], Some(answer.clone()));
+    assert!(!reads.knows_signature(0x1000, asked.id));
+    let same = reads.body_signature(0x1000, asked, &NoCallees).unwrap();
+    assert!(Arc::ptr_eq(&answer, &same));
+    assert!(reads.knows_signature(0x1000, asked.id));
+}
+
 #[test]
 fn arm32_tail_evidence_matches_the_v134_fallback_with_or_without_user_entries() {
     use crate::annotations::{Source, tools::Writer};
@@ -2025,4 +2067,158 @@ fn a_kept_stub_slot_is_the_one_of_its_target() {
     let behind = 0x1000 + 8 * u64::from(stubs);
     assert_eq!(import_stub_slot(&image, behind), None);
     assert_eq!(import_stub_slot(&image, u64::MAX), None);
+}
+
+/// The stubs of a library's own functions, and the definitions behind them.
+type OwnStubs = Vec<(u64, crate::image::ElfSlotDefinition)>;
+
+/// The two libraries of `fixtures/stub_reads`, and [`OwnStubs`] of each.
+fn stub_libraries() -> [(Image, CallConvention, OwnStubs); 2] {
+    let files: [(&[u8], CallConvention); 2] = [
+        (
+            include_bytes!("../../tests/fixtures/stub_reads/x86_64.so"),
+            CallConvention::SysvAmd64,
+        ),
+        (
+            include_bytes!("../../tests/fixtures/stub_reads/aarch64.so"),
+            CallConvention::Aapcs64,
+        ),
+    ];
+    files.map(|(bytes, convention)| {
+        let image = Image::open_snapshot_bytes("stubs".as_ref(), bytes.into()).unwrap();
+        let own = |stub| {
+            Some((
+                stub,
+                crate::analysis::plt_own_definition(&image, stub)?.clone(),
+            ))
+        };
+        let stubs = (0..0x2000).step_by(16).filter_map(own).collect();
+        (image, convention, stubs)
+    })
+}
+
+/// A library calls its own functions through stubs. With the 0.2.7 outputs a
+/// stub is asked like the function behind it, also where a function hands its
+/// arguments on to one. The code of an IFUNC chooses a function and is not it, a
+/// weak function is there to be replaced, and one with a variable argument list
+/// does not show all that it is given. That a stub reads nothing more is not said:
+/// another file can bring the function.
+#[test]
+fn the_function_behind_a_stub_says_what_the_stub_reads() {
+    let _taken = taken_reads(true);
+    for (image, convention, stubs) in stub_libraries() {
+        let reads = StoredReads::of_image(image);
+        let ask = |entry| {
+            let closed = reads.closed_argument_reads(entry, convention, |_| None);
+            let last = reads.reads_argument_from(entry, convention, 1);
+            (reads.argument_reads(entry, convention), closed, last)
+        };
+        for name in [
+            "ignores", "warns", "turns", "solves", "chosen", "weakly", "logs", "adds",
+        ] {
+            let found = stubs.iter().find(|(_, definition)| definition.name == name);
+            let (stub, _) = found.unwrap_or_else(|| panic!("no stub of {name}"));
+            let before = ask(*stub);
+            assert_eq!(before.0.unwrap_or(0), 0, "{convention:?} {name}");
+            assert_eq!((before.1, before.2), (None, false), "{convention:?} {name}");
+            let _behind = reads_behind_stubs(true);
+            let read = match (name, convention) {
+                ("ignores", _) => Some((0b1, false)),
+                ("warns", _) => Some((0b10, true)),
+                ("turns", _) => Some((0b11, true)),
+                ("solves", CallConvention::SysvAmd64) => Some((0b11_1111, true)),
+                ("solves", _) => Some((0b1111_1111, true)),
+                _ => None,
+            };
+            let Some((mask, last)) = read else {
+                assert_eq!(ask(*stub), before, "{convention:?} {name}");
+                continue;
+            };
+            assert_eq!(
+                ask(*stub),
+                (Some(mask), None, last),
+                "{convention:?} {name}"
+            );
+        }
+    }
+}
+
+/// The compiler keeps every register that may hold a variable argument, side by
+/// side up to the last one. Where it keeps one of them alone, that one counts as
+/// read, and nothing that is read is lost.
+#[test]
+fn a_function_with_a_variable_argument_list_keeps_the_registers_side_by_side() {
+    for (image, convention, stubs) in stub_libraries() {
+        let reads = StoredReads::of_image(image);
+        for (name, variadic) in [
+            ("logs", true),
+            ("adds", true),
+            ("opens", false),
+            ("solves", false),
+            ("takes_pair", false),
+            ("takes_parts", false),
+        ] {
+            let (_, definition) = (stubs.iter())
+                .find(|(_, definition)| definition.name == name)
+                .unwrap_or_else(|| panic!("no stub of {name}"));
+            let body = reads.body(definition.address, convention).unwrap();
+            assert_eq!(body.variadic, variadic, "{convention:?} {name}");
+            if name == "opens" {
+                assert_eq!(body.direct & 0b111, 0b111, "{convention:?} {name}");
+            }
+        }
+    }
+}
+
+/// The lift that the bodies are read with does not know `aese`, and says nothing
+/// of a register behind it. What the lift of today shows is added for a caller
+/// that asks a stub.
+#[test]
+fn a_body_with_an_unknown_instruction_is_read_with_the_lift_of_today_as_well() {
+    let [_, (image, convention, stubs)] = stub_libraries();
+    let (stub, definition) = (stubs.iter())
+        .find(|(_, definition)| definition.name == "encrypts")
+        .expect("a stub of it");
+    let reads = StoredReads::of_image(image);
+    let body = reads.body(definition.address, convention).unwrap();
+    assert!(body.opaque);
+    assert_eq!(body.direct, 0b11);
+    let _behind = reads_behind_stubs(true);
+    assert_eq!(reads.argument_reads(*stub, convention), Some(0b111));
+    assert_eq!(
+        reads.argument_reads(definition.address, convention),
+        Some(0b11)
+    );
+}
+
+/// What stands above the part of a register that an instruction writes is not
+/// read with the part, and CPUID looks at ECX for some leaves only.
+#[test]
+fn the_rest_of_a_register_is_not_read_with_the_part_that_was_written() {
+    let read = |code: &[u8]| {
+        let image = crate::decompile::float_look::tests::program(code, 62, &[]);
+        let body = analyze(&image, 0x1000, CallConvention::SysvAmd64).unwrap();
+        (body.direct, body.rest)
+    };
+    let (load, store) = ([0x66, 0x8b, 0x0f], [0x66, 0x89, 0x4c, 0x24, 0xf8]);
+    // mov cx, [rdi]; mov [rsp-8], cx; ret
+    assert_eq!(
+        read(&[&load[..], &store, &[0xc3]].concat()),
+        (0b1001, 0b1000)
+    );
+    // mov cx, [rdi]; mov [rsp-8], ecx; ret
+    assert_eq!(
+        read(&[&load[..], &store[1..], &[0xc3]].concat()),
+        (0b1001, 0)
+    );
+    // mov ch, [rdi]; mov [rsp-8], cl; ret
+    let low = [0x8a, 0x2f, 0x88, 0x4c, 0x24, 0xf8, 0xc3];
+    assert_eq!(read(&low), (0b1001, 0));
+    // mov eax, leaf; cpuid; mov [rdi], eax; ret
+    for (leaf, rest) in [(0, 0b1000), (1, 0b1000), (4, 0), (7, 0)] {
+        let code = [0xb8, leaf, 0, 0, 0, 0x0f, 0xa2, 0x89, 0x07, 0xc3];
+        assert_eq!(read(&code), (0b1001, rest), "leaf {leaf}");
+    }
+    // cpuid; mov [rdi], eax; ret: the leaf is not known.
+    assert_eq!(read(&[0x0f, 0xa2, 0x89, 0x07, 0xc3]), (0b1001, 0));
 }

@@ -1,8 +1,8 @@
-# Zword desktop 0.2.6 preview
+# Zword desktop 0.2.7 preview
 
 Zword's desktop preview is an optional egui client for static analysis.
 On Windows, download the unsigned desktop preview and the matching
-0.2.6 engine from the release. Keep `zword-gui.exe`, `zword-mcp.exe` and
+0.2.7 engine from the release. Keep `zword-gui.exe`, `zword-mcp.exe` and
 their notices together. Double-click `zword-gui.exe` to start. SmartScreen
 will warn you. If you trust the download, select **More info** and then
 **Run anyway**.
@@ -15,7 +15,7 @@ $trial = Join-Path $env:LOCALAPPDATA 'ZwordTrial'
 ```
 
 The engine is the **zword-mcp** executable from the Zword engine release
-or its source build. Use the matching 0.2.6 release. Versions before 0.2.2 lack
+or its source build. Use the matching 0.2.7 release. Versions before 0.2.2 lack
 the required session support. The desktop starts it over stdio or attaches
 to an existing session under the same user account. Choose an absolute path
 in **File → Settings** to override discovery. Otherwise the desktop looks
@@ -28,6 +28,8 @@ beside itself, then in absolute directories on `PATH`.
 3. Click a pseudocode line to inspect its cited instructions. The bytes are observed. Function boundaries, names and pseudocode can be inferred. Check the index and function status separately. An incomplete search can miss results.
 4. Use **References**, **Strings**, **Hex** and **Graph** to follow evidence. The IR, SSA and HIR views report which documents the engine can supply. **Analyze** starts a background sweep. A running sweep can be cancelled.
 5. Choose **Annotate** to rename or comment. If another client edits the same revision, reload and check its change before saving. Close and reopen the app to restore the workspace. A changed file needs confirmation.
+6. Choose **File → Save Pseudocode…** to write the open function to a `.c` file, or **Save All Pseudocode…** for every function of the last finished analysis. The file begins with the name and SHA-256 of the binary and the Zword version. Each function has its address and status above it; one that is partial, failed or was not analyzed says so. **Cancel Saving** stops a long save and leaves no file.
+7. Choose **File → Open Firmware Image…** for a raw image, such as the contents of a flash chip, which names neither its processor nor its address. The dialog shows what Zword inferred, with its confidence and evidence. Choose the architecture, type the load base and press **Open**. A file that fails to open because its format is unknown offers the same dialog.
 
 ## Share a session
 
@@ -37,7 +39,7 @@ Without a store override, Windows uses `%LOCALAPPDATA%\zword\store`. Other clien
 
 ## Build from source
 
-Run these commands from the root of the 0.2.6 source tree. The engine
+Run these commands from the root of the 0.2.7 source tree. The engine
 and GUI use separate Cargo workspaces and lock files. Both commands put
 their executables in `gui/target/release` so the GUI can find the server.
 

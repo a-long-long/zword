@@ -38,50 +38,10 @@ macro_rules! file {
 const MAC_X64: &[u8] = file!("every_kind/mx64.dylib");
 const MAC_ARM64: &[u8] = file!("every_kind/ma64.dylib");
 
-/// The kinds that still differ and join in 0.2.7. Each asks for its text by a
-/// row of its own, which in these functions writes the two arms of an `if` in
-/// the other order. In the Xbox program one function also has the lines behind
-/// the `if` in both arms. None is empty or loses a value, though each file has
-/// floating-point code. `later.txt` holds the texts of each of these functions
-/// from both routes, so that no other difference hides behind these.
-const LATER: [&str; 6] = [
-    "rv64.elf",
-    "ppc32.elf",
-    "ppc64.elf",
-    "ppc64le.elf",
-    "wiiu.elf",
-    "mix.xbe",
-];
-const LATER_TEXTS: &str = include_str!("../../../tests/fixtures/every_kind/later.txt");
-
-/// The two parts of a request in which a sweep that joins later may differ
-/// from one function alone, whatever the program: the record of the call's
-/// instruction beside a line (`has_call_site_evidence`), of which the text says
-/// nothing, and the layer that lays the text out to be read
-/// (`with_readable_layout`), which moves lines and changes none.
-const CALL_RECORDS: semantic_profiles::ProfileId = 0x1000;
-const LAYOUT: semantic_profiles::ProfileId = 0x2000;
-/// The kinds whose sweeps lack that layer. They join in 0.2.7.
-const WITHOUT_LAYOUT: [&str; 18] = [
-    "rv64.elf",
-    "ppc32.elf",
-    "ppc64.elf",
-    "ppc64le.elf",
-    "ppu.elf",
-    "spu.elf",
-    "mips1.elf",
-    "mips1.psx",
-    "mips2.elf",
-    "mips64el.elf",
-    "sparc64.elf",
-    "avr.elf",
-    "xtensa.elf",
-    "ne.exe",
-    "mix.xbe",
-    "wiiu.elf",
-    "r5900.elf",
-    "m68k.raw",
-];
+/// The [`digest`] of the plan 0.2.6 made of each file, and where its new plans
+/// shared the rules of one-function commands already, that of the plan which
+/// such a file had before.
+const PLANS_OF_026: &str = include_str!("../../../tests/fixtures/every_kind/plans-026.txt");
 
 /// What the file holds that is analyzed.
 #[derive(Clone, Copy)]
@@ -95,6 +55,8 @@ enum View {
     CacheImage(u64),
     Raw(crate::firmware_base::RawArch, u64),
     M68k(u64),
+    /// A DOS program without a header.
+    Com,
 }
 
 struct Kind {
@@ -109,6 +71,19 @@ fn kind(name: impl Into<String>, bytes: &[u8], view: View) -> Kind {
         bytes: bytes.to_vec(),
         view,
     }
+}
+
+/// A call that reads a string with `lodsb`, and an exit.
+const DOS_COM: &[u8] = &[
+    0xbe, 0x0e, 0x01, // mov si, 10e
+    0xe8, 0x04, 0x00, // call 10a
+    0xb8, 0x00, 0x4c, 0xcd, 0x21, // mov ax, 4c00; int 21h
+    0xfc, 0xac, 0xc3, // cld; lodsb; ret
+    b'H', b'i',
+];
+
+fn dos_program() -> crate::mz::tests::Dos {
+    crate::mz::tests::sample()
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
@@ -311,6 +286,8 @@ fn kinds() -> Vec<Kind> {
     kinds.push(kind("a32.raw", file!("every_kind/a32.raw"), a32));
     let m68k = file!("every_kind/m68k.raw");
     kinds.push(kind("m68k.raw", m68k, View::M68k(0x40_0000)));
+    kinds.push(kind("dos.exe", &dos_program().file(), View::File));
+    kinds.push(kind("dos.com", DOS_COM, View::Com));
 
     // The only chained word of this file is a plain bind, the same in formats
     // 2 and 6. With 6 its loader's slots are known early.
@@ -422,9 +399,15 @@ fn stored(kind: &Kind) -> Result<(Fixture, String)> {
                 arch: Some(arch),
                 child: None,
                 iv_key: None,
+                code: Vec::new(),
             };
             let view = crate::raw_firmware::select(root, &parent, id, &options)?;
             view.0.binary_id
+        }
+        View::Com => {
+            let path = root.join("fixture.elf");
+            let report = crate::dos_view::firmware(&path, Some((root, id)))?;
+            report["binary_id"].as_str().context("no view")?.to_owned()
         }
         View::M68k(base) => {
             let options = crate::raw_firmware::M68kOptions {
@@ -432,6 +415,7 @@ fn stored(kind: &Kind) -> Result<(Fixture, String)> {
                 base,
                 entries: &[base],
                 vectors: false,
+                others: &[],
             };
             let report = crate::raw_firmware::m68k(
                 &kind.bytes,
@@ -539,8 +523,8 @@ struct Compared {
     /// Both answers of each function they differ in.
     differ: Vec<String>,
     /// The pairs of requests the functions are shown under: by the sweep, and
-    /// alone. What they have in common holds for every program of the kind, not
-    /// only for this one.
+    /// alone. That they are equal holds for every program of the kind, not only
+    /// for this one.
     requests: BTreeSet<[semantic_profiles::ProfileId; 2]>,
 }
 
@@ -576,7 +560,7 @@ fn compared(kind: &Kind) -> Result<Compared> {
 }
 
 /// The names new plans have. Each must come out of a file above.
-const PLAN_NAMES: [&str; 36] = [
+pub(super) const PLAN_NAMES: [&str; 37] = [
     SWEEP_PROFILE,
     XBE_SWEEP_PROFILE,
     PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
@@ -605,6 +589,7 @@ const PLAN_NAMES: [&str; 36] = [
     PPU_SWEEP_PROFILE,
     SPU_SWEEP_PROFILE,
     R5900_QUADWORD_MEMORY_SWEEP_PROFILE,
+    DOS_SWEEP_PROFILE,
     RISCV_SWEEP_PROFILE,
     POWER_SWEEP_PROFILE,
     WIIU_RPX_SWEEP_PROFILE,
@@ -620,8 +605,6 @@ const PLAN_NAMES: [&str; 36] = [
 fn a_new_sweep_and_one_function_alone_give_the_same_answer_for_every_kind_of_file() {
     let mut names = BTreeSet::new();
     let mut wrong = Vec::new();
-    let mut later = String::new();
-    let mut layout = Vec::new();
     for kind in kinds() {
         let found = match compared(&kind) {
             Ok(found) => found,
@@ -638,27 +621,16 @@ fn a_new_sweep_and_one_function_alone_give_the_same_answer_for_every_kind_of_fil
             found.digest,
             differ.len()
         );
-        let other = found.requests.iter().fold(0, |all, [sweep, alone]| {
-            println!("request: {name} | {short} | {sweep:x} | {alone:x}");
-            all | (sweep ^ alone)
-        });
-        // Any other part of the request could lose a value in some program.
-        let allowed = if common_rules(&key).is_some() {
-            0
-        } else {
-            CALL_RECORDS | LAYOUT
-        };
-        if other & !allowed != 0 {
-            wrong.push(format!("{name} ({short}): other request, {other:x}"));
+        if common_rules(&key).is_none() {
+            wrong.push(format!("{name} ({short}): a request of its own"));
         }
-        if other & LAYOUT != 0 {
-            layout.push(name.clone());
-        }
-        if LATER.contains(&name.as_str()) {
-            for pair in differ {
-                later += &format!("=== {name} {pair}\n");
+        // Another request could lose a value in some other program.
+        for [sweep, alone] in &found.requests {
+            if sweep != alone {
+                wrong.push(format!("{name} ({short}): {sweep:x}, alone {alone:x}"));
             }
-        } else if !differ.is_empty() {
+        }
+        if !differ.is_empty() {
             wrong.push(format!(
                 "{name} ({short}): {} of {count} functions differ\n{}",
                 differ.len(),
@@ -675,156 +647,185 @@ fn a_new_sweep_and_one_function_alone_give_the_same_answer_for_every_kind_of_fil
             names.difference(&expected).collect::<Vec<_>>()
         ));
     }
-    if later != LATER_TEXTS.replace("\r\n", "\n") {
-        wrong.push(format!("later.txt should be:\n{later}<end>"));
-    }
-    if layout != WITHOUT_LAYOUT {
-        wrong.push(format!("WITHOUT_LAYOUT should be {layout:?}"));
-    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
-/// The key that plans of this image had before its kind shared the rules of
-/// one-function commands.
-fn key_before(key: &ProfileKey) -> Option<ProfileKey> {
-    common_rules(key)?;
-    common_rules_cpus(&key.name)
-        .iter()
-        .map(|cpu| cpu.own_rendering_key(&key.name))
-        .find(|before| before.discovery == key.discovery)
+/// What a new plan of this image was chosen by.
+fn cpu_of(root: &Path, id: &str, key: &ProfileKey) -> Result<SnapshotCpu> {
+    if *key == thumb_calls_key() {
+        return Ok(SnapshotCpu::ThumbElf);
+    }
+    let cpu = snapshot_sweep_profile_for_id(root, &open_snapshot(root, id)?, id)?.2;
+    ensure!(
+        cpu.rendering_key(&key.name) == *key,
+        "not chosen by {cpu:?}"
+    );
+    Ok(cpu)
 }
 
-/// A plan that was made before its kind shared the rules goes on by its own,
-/// beside a new plan in the same store. Neither takes a graph of the other:
-/// they have two analyzer names wherever the rules of the graphs differ. In
-/// x86-64 Mach-O code and in split kernelcaches they do not, and there the
-/// graphs are the same ones; only those of a program that proves its stack
-/// failure have a name of their own since.
+/// The key of the plan 0.2.6 made of such an image, and the one before its kind
+/// shared the rules of one-function commands, if it did in 0.2.6.
+fn keys_of_026(name: &str, cpu: SnapshotCpu) -> (ProfileKey, Option<ProfileKey>) {
+    let own = cpu.outputs_026_rendering_key(name);
+    if common_rules_cpus_026(name).contains(&cpu) {
+        (cpu.common_key(name, rules::releases()[1]), Some(own))
+    } else {
+        (own, None)
+    }
+}
+
+fn plan_with(root: &Path, id: &str, key: ProfileKey) -> Result<String> {
+    let snapshot = open_snapshot(root, id)?;
+    let limits = plan_limits(DiscoveryLimits::default(), &key);
+    let plan = prepare_sweep_profile(root, id, limits, key, Some(&snapshot), || {
+        ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored)
+    })?;
+    Ok(plan.sweep_id)
+}
+
+/// The analyzer and the pin of the graph a row was made from.
+fn graph_of(root: &Path, id: &str, entry: &SweepEntry) -> Result<(String, String)> {
+    let row = entry.result.as_ref().context("no row")?;
+    let pin = row.graph_artifact_id.clone().context("no graph")?;
+    let at = entry.candidate.address;
+    let page = crate::store::read_function_page_artifact(root, id, at, 0, 1, Some(&pin))?;
+    Ok((page.analyzer_version, pin))
+}
+
+/// A plan of 0.2.6 goes on by its own rules in a store where a new plan of the
+/// same image is finished: every graph and every text has the name it had in
+/// 0.2.6. So does one with the request its kind had before it shared the rules.
+/// Where the two releases read an image differently, their graphs have two
+/// analyzer names, and a graph under one name is the same for both.
 #[test]
-fn a_plan_made_before_goes_on_by_its_own_rules_and_shares_no_graph() -> Result<()> {
+fn a_plan_of_026_goes_on_by_its_own_rules_beside_a_new_one() -> Result<()> {
     let mut plans = BTreeSet::new();
+    let mut found = String::new();
     for kind in kinds() {
         let (fixture, id) = stored(&kind)?;
         let (root, name) = (&fixture.root, &kind.name);
-        let limits = DiscoveryLimits::default();
-        let new = prepare_sweep(root, &id, limits)?.sweep_id;
+        let new = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
         let key = open_sweep(root, &id, &new)?.1.profile.context("no key")?;
-        let Some(before) = key_before(&key) else {
+        // 0.2.6 did not open DOS programs.
+        if key.name == DOS_SWEEP_PROFILE {
             continue;
-        };
-        assert_ne!(before.semantic_profile, key.semantic_profile, "{name}");
-        let snapshot = open_snapshot(root, &id)?;
-        let old = prepare_sweep_profile(root, &id, limits, before, Some(&snapshot), || {
-            ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored)
-        })?
-        .sweep_id;
-        assert_ne!(old, new, "{name}");
+        }
+        let cpu = cpu_of(root, &id, &key).with_context(|| name.clone())?;
         let graphs = |plan: &str| -> Result<AnalysisProfile> {
             let runner = SweepRunner::open(root, &id, plan)?;
             assert!(runner.writable, "{name}");
             Ok(runner.context.analysis_profile)
         };
         assert!(graphs(&new)? == AnalysisProfile::Current, "{name}");
-        // The rules of the graphs were the same ones already: `Current` in
-        // x86-64 Mach-O code, and for a split kernelcache `PreOutputs026`,
-        // which is `Current` but for x86-64 Mach-O code.
-        let same = match key.name.as_str() {
-            MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE => {
-                assert!(graphs(&old)? == AnalysisProfile::Current, "{name}");
-                false
+        let rows = swept(root, &id, &new)?;
+        let (last, before) = keys_of_026(&key.name, cpu);
+        let shared = before.is_some();
+        found += name;
+        for (index, key) in [last].into_iter().chain(before).enumerate() {
+            let old = plan_with(root, &id, key)?;
+            assert_ne!(old, new, "{name}");
+            let profile = graphs(&old)?;
+            assert!(profile != AnalysisProfile::Current, "{name}");
+            if shared && index == 0 {
+                assert!(profile == AnalysisProfile::PreOutputs027, "{name}");
             }
-            MACHO_VIEW_SWEEP_PROFILE | MACHO_SLICE_SWEEP_PROFILE => {
-                assert!(graphs(&old)? == AnalysisProfile::Current, "{name}");
-                true
+            let old_rows = swept(root, &id, &old)?;
+            // Since 0.2.7 discovery reads a raw ARM32 image as its graphs do. In
+            // this one it reaches four more calls, behind floating-point
+            // instructions the plans of 0.2.6 end at.
+            let more = if name == "a32.raw" { 4 } else { 0 };
+            assert_eq!(rows.len(), old_rows.len() + more, "{name}");
+            let known: BTreeSet<_> = old_rows
+                .iter()
+                .map(|(earlier, _)| earlier.candidate.address)
+                .collect();
+            let same: Vec<_> = rows
+                .iter()
+                .filter(|(entry, _)| more == 0 || known.contains(&entry.candidate.address))
+                .collect();
+            assert_eq!(same.len(), old_rows.len(), "{name}");
+            for ((entry, _), (earlier, _)) in same.into_iter().zip(&old_rows) {
+                if more == 0 {
+                    assert_eq!(entry.candidate, earlier.candidate, "{name}");
+                } else {
+                    let start =
+                        |entry: &SweepEntry| (entry.candidate.address, entry.candidate.arm_mode);
+                    assert_eq!(start(entry), start(earlier), "{name}");
+                }
+                let new = graph_of(root, &id, entry)?;
+                let old = graph_of(root, &id, earlier)?;
+                assert_eq!(new.0 == old.0, new.1 == old.1, "{name}: {new:?} {old:?}");
             }
-            MACHO_BRANCH_PROOFS_SWEEP_PROFILE => {
-                assert!(graphs(&old)? == AnalysisProfile::PreOutputs026, "{name}");
-                assert!(!crate::analysis::takes_outputs_026("macho", "aarch64"));
-                true
-            }
-            _ => false,
-        };
-
-        let (rows, old_rows) = (swept(root, &id, &new)?, swept(root, &id, &old)?);
-        assert_eq!(rows.len(), old_rows.len(), "{name}");
-        let mut differ = 0;
-        for ((entry, now), (earlier, then)) in rows.iter().zip(&old_rows) {
-            let at = entry.candidate.address;
-            assert_eq!(entry.candidate, earlier.candidate, "{name}");
-            let graph = |entry: &SweepEntry| -> Result<(String, String)> {
-                let pin = entry
-                    .result
-                    .as_ref()
-                    .and_then(|row| row.graph_artifact_id.clone());
-                let pin = pin.context("no graph")?;
-                let page =
-                    crate::store::read_function_page_artifact(root, &id, at, 0, 1, Some(&pin))?;
-                Ok((page.analyzer_version, pin))
-            };
-            let (new, old) = (graph(entry)?, graph(earlier)?);
-            assert_eq!(new.0 == old.0, same, "{name} 0x{at:x}: {} {}", new.0, old.0);
-            assert_eq!(new.1 == old.1, same, "{name} 0x{at:x}");
-            if key.name == MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE {
-                assert!(new.0.ends_with("-outputs-026-stack-failure-v1"));
-                assert!(old.0.ends_with("-outputs-026-v1"), "{}", old.0);
-            }
-            differ += usize::from(now != then);
+            found += &format!(" | {}", digest(&old, &old_rows));
         }
-        let short = key.name.rsplit('-').next().unwrap_or_default();
-        let digest = digest(&old, &old_rows);
-        println!("before: {name} | {short} | {digest} | {differ} differ from the new plan");
+        found.push('\n');
         plans.insert((key.name, key.discovery));
     }
-    // Every name and way to find functions of `common_rules_cpus`.
+    // Every name, and every way to find functions, that a new plan can have.
     let mut expected = BTreeSet::new();
     for name in PLAN_NAMES {
+        if name == DOS_SWEEP_PROFILE {
+            continue;
+        }
         for cpu in common_rules_cpus(name) {
             expected.insert((name.to_owned(), cpu.rendering_key(name).discovery));
         }
     }
     assert_eq!(plans, expected);
+    let wanted = PLANS_OF_026.replace("\r\n", "\n");
+    assert_eq!(found, wanted, "plans-026.txt should be:\n{found}<end>");
     Ok(())
 }
 
-/// The sweep of an arm64e.x1 kernel read as such (v200) asks for one thing
-/// more than one-function commands do: it shows what the tag reads (`ldg`) of
-/// its code do, which they show as unknown. Nothing else may differ. The text
-/// is that of the same graph under their request with bit 109, and a function
-/// without a tag read has the same answer both ways.
+/// A sweep of Mach-O arm64 code and one function alone show what a read of a
+/// memory tag (`ldg`) does. Until 0.2.7 only the sweep of an arm64e.x1 kernel
+/// read as such (v200) did.
 #[test]
-fn an_x1_kernel_sweep_differs_from_one_function_alone_in_tag_reads_only() -> Result<()> {
-    use semantic_profiles::{current, with_aarch64_ldg};
-    let mut bytes = fileset_starts::tests::kernel();
-    put(&mut bytes, 0x4000, &words(&FLOATS[0]));
-    put(&mut bytes, 0x5000, &words(&[0xd960_0129, RET])); // ldg x9, [x9]
-    put(&mut bytes, 8, &0xc000_000c_u32.to_le_bytes());
-    let kind = kind("tag reads", &bytes, View::Member);
-    let (fixture, id) = stored(&kind)?;
-    let root = &fixture.root;
-    let plan = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
-    let key = open_sweep(root, &id, &plan)?.1.profile.context("no key")?;
-    assert!(plans_fileset_x1(&key) && common_rules(&key).is_some());
-    let image = ImageSource::resolve_in_store(root, &open_snapshot(root, &id)?)?.open()?;
-    let (single, _) = stored(&kind)?;
-    let mut tagged = 0;
-    for (entry, swept) in swept(root, &id, &plan)? {
-        let at = entry.candidate.address;
-        let alone = alone(&single.root, &id, at, None)?;
-        if swept == alone {
-            assert!(!swept.text.contains("ldg"), "{}", swept.text);
-            continue;
-        }
-        let graph = crate::analysis::analyze_function(&image, at, FUNCTION_LIMITS)?;
-        let text = |request| {
+fn tag_reads_are_shown_by_a_sweep_and_alone() -> Result<()> {
+    let tag_read = words(&[0xd960_0129, RET]); // ldg x9, [x9]
+    let mut kernel = fileset_starts::tests::kernel();
+    put(&mut kernel, 0x4000, &words(&FLOATS[0]));
+    put(&mut kernel, 0x5000, &tag_read);
+    put(&mut kernel, 8, &0xc000_000c_u32.to_le_bytes());
+    // The first function of a library, whose code stands at its address.
+    let mut library = MAC_ARM64.to_vec();
+    let (fixture, id) = stored(&kind("library", &library, View::File))?;
+    let plan = prepare_sweep(&fixture.root, &id, DiscoveryLimits::default())?.sweep_id;
+    let first = read_sweep_page(&fixture.root, &id, &plan, 0, 1)?.entries[0]
+        .candidate
+        .address;
+    put(&mut library, first as usize, &tag_read);
+
+    for (name, bytes, view) in [
+        ("kernel", kernel, View::Member),
+        ("library", library, View::File),
+    ] {
+        let kind = kind(name, &bytes, view);
+        let (fixture, id) = stored(&kind)?;
+        let root = &fixture.root;
+        let plan = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
+        let key = open_sweep(root, &id, &plan)?.1.profile.context("no key")?;
+        assert_eq!(plans_fileset_x1(&key), name == "kernel");
+        let image = ImageSource::resolve_in_store(root, &open_snapshot(root, &id)?)?.open()?;
+        let (single, _) = stored(&kind)?;
+        let mut tagged = 0;
+        for (entry, swept) in swept(root, &id, &plan)? {
+            let at = entry.candidate.address;
+            assert_eq!(swept, alone(&single.root, &id, at, None)?, "{name}");
+            if !swept.text.contains("__aarch64_ldg") {
+                continue;
+            }
+            assert_eq!(swept.status, DecompilationStatus::Partial, "{name}");
+            let graph = crate::analysis::analyze_function(&image, at, FUNCTION_LIMITS)?;
+            let request = semantic_profiles::before_aarch64_ldg();
             let context = pipeline::Context::for_profile(request);
-            pipeline::run(&graph, &context).decompilation.text()
-        };
-        assert_eq!(swept.text, text(with_aarch64_ldg(current())));
-        assert_eq!(alone.text, text(current()));
-        assert!(swept.text.contains("__aarch64_ldg"), "{}", swept.text);
-        tagged += 1;
+            let before = pipeline::run(&graph, &context).decompilation;
+            assert_eq!(before.status, DecompilationStatus::Partial, "{name}");
+            assert!(!before.text().contains("__aarch64_ldg"), "{name}");
+            tagged += 1;
+        }
+        assert_eq!(tagged, 1, "{name}");
     }
-    assert_eq!(tagged, 1);
     Ok(())
 }
 
@@ -1050,16 +1051,27 @@ fn a_proven_stack_check_ends_a_path_before_tables_are_read() -> Result<()> {
     Ok(())
 }
 
-/// The analyzer and the pin of the graph that one function alone has used.
-fn graph_alone(root: &Path, id: &str) -> Result<Option<(String, String)>> {
-    let found = crate::store::cached_function(root, id, TABLE, FUNCTION_LIMITS)?;
-    Ok(found.map(|graph| (graph.analyzer_version, graph.artifact_id)))
+/// The analyzer and the pin of the graph of `table` that a store has for
+/// `profile`.
+fn graph_for(root: &Path, id: &str, profile: AnalysisProfile) -> Result<Option<(String, String)>> {
+    let found = cached_graph_with_profile(root, id, TABLE, FUNCTION_LIMITS, profile)?;
+    let Some(pin) = found.map(|saved| saved.artifact_id()).transpose()? else {
+        return Ok(None);
+    };
+    let page = crate::store::read_function_page_artifact(root, id, TABLE, 0, 1, Some(&pin))?;
+    Ok(Some((page.analyzer_version, pin)))
+}
+
+/// A plan as 0.2.6 made it.
+fn plan_of_026(root: &Path, id: &str) -> Result<String> {
+    let (name, _, cpu) = snapshot_sweep_profile(root, &open_snapshot(root, id)?)?;
+    plan_with(root, id, keys_of_026(name, cpu).0)
 }
 
 /// Leaves in a store what one-function commands showed of `table` before they
 /// knew the proof: they read on behind the call, and saved the graph under the
-/// name that `Current` has for all x86-64 Mach-O code. `unproven` holds the same
-/// code without the proof.
+/// name that 0.2.6 has for all other x86-64 Mach-O code. `unproven` holds the
+/// same code without the proof.
 fn leave_earlier_answer(root: &Path, id: &str, unproven: &[u8]) -> Result<String> {
     let earlier = Fixture::build_with_bytes(unproven);
     let image = Image::open(&open_snapshot(&earlier.root, &earlier.binary_id)?)?;
@@ -1077,10 +1089,11 @@ fn leave_earlier_answer(root: &Path, id: &str, unproven: &[u8]) -> Result<String
 }
 
 /// A store may hold graphs of such a program from before its graphs had a name
-/// of their own. No sweep and no one-function command takes one: each answers
-/// as in a new store. Both share the graphs that have the name.
+/// of their own in 0.2.6. No plan of 0.2.6 takes one, and no one-function
+/// command: each answers as in a new store.
 #[test]
 fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Result<()> {
+    let at_026 = AnalysisProfile::PreOutputs027;
     for bytes in [stack_check(), large(&stack_check())] {
         let unproven = weak_import(&bytes);
         let kind = kind("stack check", &bytes, View::File);
@@ -1088,12 +1101,12 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
         let wanted = alone(&fresh.root, &id, TABLE, None)?;
         assert_eq!(wanted.status, DecompilationStatus::Complete);
         assert_eq!(wanted.text.matches("case ").count(), 6, "{}", wanted.text);
-        let (name, own) = graph_alone(&fresh.root, &id)?.context("no graph")?;
-        assert!(name.ends_with("-outputs-026-stack-failure-v1"), "{name}");
-        let sweep = |root: &Path| -> Result<(String, Vec<(SweepEntry, Answer)>)> {
-            let plan = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
-            let rows = swept(root, &id, &plan)?;
-            Ok((plan, rows))
+        let graph = graph_for(&fresh.root, &id, AnalysisProfile::Current)?;
+        let (name, own) = graph.context("no graph")?;
+        assert!(name.ends_with("-outputs-027-v1"), "{name}");
+        assert!(graph_for(&fresh.root, &id, at_026)?.is_none());
+        let sweep = |root: &Path| -> Result<Vec<(SweepEntry, Answer)>> {
+            swept(root, &id, &plan_of_026(root, &id)?)
         };
         let table = |rows: &[(SweepEntry, Answer)]| -> Result<(String, String)> {
             let row = rows.iter().find(|row| row.0.candidate.address == TABLE);
@@ -1102,69 +1115,73 @@ fn earlier_graphs_of_a_program_with_a_proven_stack_check_are_not_read() -> Resul
             let pin = result.graph_artifact_id.clone().context("no graph")?;
             Ok((pin, answer.text.clone()))
         };
-        let (_, all) = sweep(&fresh.root)?;
+        let all = sweep(&fresh.root)?;
+        let (pin, text) = table(&all)?;
+        assert_eq!(text, wanted.text);
+        let (name, saved) = graph_for(&fresh.root, &id, at_026)?.context("no graph")?;
+        assert!(name.ends_with("-outputs-026-stack-failure-v1"), "{name}");
+        assert_eq!(saved, pin);
         // The graph of one function alone was made under larger limits, and a
-        // complete one serves both.
-        assert_eq!(table(&all)?, (own, wanted.text.clone()));
+        // complete one serves a new sweep as well.
+        let new = prepare_sweep(&fresh.root, &id, DiscoveryLimits::default())?.sweep_id;
+        let new = table(&swept(&fresh.root, &id, &new)?)?;
+        assert_eq!(new, (own, wanted.text.clone()));
 
         // An earlier graph, then one function alone.
         let (store, _) = stored(&kind)?;
         let earlier = leave_earlier_answer(&store.root, &id, &unproven)?;
-        assert!(graph_alone(&store.root, &id)?.is_none());
+        for profile in [AnalysisProfile::Current, at_026] {
+            assert!(graph_for(&store.root, &id, profile)?.is_none());
+        }
         assert_eq!(alone(&store.root, &id, TABLE, None)?, wanted);
 
-        // An earlier graph, then a sweep, then one function alone.
+        // An earlier graph, then a sweep of 0.2.6, then one function alone.
         let (store, _) = stored(&kind)?;
         leave_earlier_answer(&store.root, &id, &unproven)?;
-        let (_, rows) = sweep(&store.root)?;
+        let rows = sweep(&store.root)?;
         for ((entry, now), (_, then)) in rows.iter().zip(&all) {
             assert_eq!(now, then, "0x{:x}", entry.candidate.address);
         }
-        let swept_pin = table(&rows)?.0;
-        assert_ne!(swept_pin, earlier);
+        assert_eq!(table(&rows)?.0, pin);
+        assert_ne!(pin, earlier);
         assert_eq!(alone(&store.root, &id, TABLE, None)?, wanted);
-        let shared = graph_alone(&store.root, &id)?.context("no graph")?;
-        assert_eq!(shared.1, swept_pin);
 
-        // A sweep, then an earlier build, then one function alone.
+        // A sweep of 0.2.6, then an earlier build.
         let (store, _) = stored(&kind)?;
         sweep(&store.root)?;
         leave_earlier_answer(&store.root, &id, &unproven)?;
+        let shared = graph_for(&store.root, &id, at_026)?.context("no graph")?;
+        assert_eq!(shared.1, pin);
         assert_eq!(alone(&store.root, &id, TABLE, None)?, wanted);
-        let shared = graph_alone(&store.root, &id)?.context("no graph")?;
-        assert_eq!(shared.1, swept_pin);
     }
 
-    // Without the proof the name is the one it was, and the graph is read.
+    // Without the proof the name is the one it was, and a plan of 0.2.6 reads
+    // the graph.
     let bytes = weak_import(&stack_check());
     let (store, id) = stored(&kind("stack check", &bytes, View::File))?;
     let earlier = leave_earlier_answer(&store.root, &id, &bytes)?;
-    alone(&store.root, &id, TABLE, None)?;
-    let (name, pin) = graph_alone(&store.root, &id)?.context("no graph")?;
+    let (name, pin) = graph_for(&store.root, &id, at_026)?.context("no graph")?;
     assert!(name.ends_with("-outputs-026-v1"), "{name}");
     assert_eq!(pin, earlier);
     Ok(())
 }
 
-/// The plan of a program over 8 MiB is no other one than before the name (v206).
-/// One that was left half done goes on: the rows it has stay, the others name
-/// their graphs anew, and the texts are those of a sweep in one go.
+/// The plan 0.2.6 made of a program over 8 MiB (v206) is no other one than before
+/// the name. One that was left half done goes on: the rows it has stay, the
+/// others name their graphs anew, and the texts are those of a sweep in one go.
 #[test]
 fn a_half_finished_sweep_of_a_large_program_goes_on_under_the_new_name() -> Result<()> {
     let kind = kind("stack check", &large(&stack_check()), View::File);
     let (whole, id) = stored(&kind)?;
-    let plan = prepare_sweep(&whole.root, &id, DiscoveryLimits::default())?.sweep_id;
+    let plan = plan_of_026(&whole.root, &id)?;
     let all = swept(&whole.root, &id, &plan)?;
 
     let (store, _) = stored(&kind)?;
     let root = &store.root;
-    assert_eq!(
-        prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id,
-        plan
-    );
+    assert_eq!(plan_of_026(root, &id)?, plan);
     let mut runner = SweepRunner::open(root, &id, &plan)?;
     let context = Arc::get_mut(&mut runner.context).context("shared")?;
-    assert!(context.stored_profile == AnalysisProfile::Current);
+    assert!(context.stored_profile == AnalysisProfile::PreOutputs027);
     context.stored_profile = AnalysisProfile::PreMachoStackFailure;
     let first = all.len() / 2;
     let done = runner.run(first, || {

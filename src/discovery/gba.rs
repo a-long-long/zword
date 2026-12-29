@@ -246,7 +246,7 @@ fn words_of(bytes: &[u8]) -> Vec<u32> {
     words.map(|word| u32::from_le_bytes(*word)).collect()
 }
 
-fn halves_of(bytes: &[u8]) -> Vec<u16> {
+pub(super) fn halves_of(bytes: &[u8]) -> Vec<u16> {
     let halves = bytes.as_chunks::<2>().0.iter();
     halves.map(|half| u16::from_le_bytes(*half)).collect()
 }
@@ -320,7 +320,7 @@ fn thumb_reads_flags(halves: &[u16]) -> bool {
 
 /// [`arm_before_push`] for Thumb code. `PUSH` and `SUB SP` make room for the
 /// variable arguments of a function first.
-fn thumb_before_push(half: u16) -> bool {
+pub(super) fn thumb_before_push(half: u16) -> bool {
     half & 0xf800 != 0xf000
         && !matches!(half >> 12, 0xd | 0xe)
         && gba_flow::thumb_writes(half) & 0x4ff0 == 0

@@ -33,6 +33,7 @@ use super::id_hash::IdMap;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx};
 use super::pipeline::GraphSideInfo;
 use super::profile::SemanticProfile;
+use super::shown_arguments;
 use super::ssa_build::integer_return_register;
 use super::stack_arguments::StackWidths;
 
@@ -493,14 +494,39 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether `callee`, an address or a slot, is an import that the headers of
+    /// the Apple, Swift or C++ runtime declare without a result
+    /// (`protos::returns_nothing`). Asked since the outputs of 0.2.7.
+    fn runtime_void(&self, _callee: &Callee<'_>) -> bool {
+        false
+    }
+
     /// What is in the integer result register behind a call of the function at
     /// `address`, where its code shows that it sets no result there
     /// (`void_callees::resolve`) and nothing else says that it has one. What
     /// functions without a result left there is no declaration: a caller that
-    /// reads the register knows better. The answer must be a function of the
-    /// image and the address alone.
-    fn no_result(&self, _address: u64) -> Option<super::void_callees::NoResult> {
+    /// reads the register knows better. With `runtime` the functions that
+    /// [`Self::runtime_void`] names count as declared so. The answer must be a
+    /// function of the image and the two alone.
+    fn no_result(&self, _address: u64, _runtime: bool) -> Option<super::void_callees::NoResult> {
         None
+    }
+
+    /// Whether [`Self::no_result`] is [`NoResult::Kept`]. That can be asked at
+    /// less cost.
+    ///
+    /// [`NoResult::Kept`]: super::void_callees::NoResult::Kept
+    fn keeps_result(&self, address: u64, runtime: bool) -> bool {
+        self.no_result(address, runtime) == Some(super::void_callees::NoResult::Kept)
+    }
+
+    /// Which of the registers `asked` the function at `address` leaves as they
+    /// are, by its code and that of all functions it calls
+    /// (`void_callees::resolve`). Each bit stands for a register of
+    /// `callee_effects::candidates`. Where that is not known, the register is not
+    /// among them. Asked since the outputs of 0.2.7.
+    fn keeps_registers(&self, _address: u64, _asked: u32) -> u32 {
+        0
     }
 
     /// An original Mach-O stub's verified binding to a libobjc ARC helper.
@@ -575,6 +601,10 @@ pub trait CalleeSource {
     /// What the exception table of the function start `entry` of an x86-64
     /// ELF image says that has frame descriptions but no index of them.
     /// Asked with semantic bit 60, where `unwind_entry_with` has no answer.
+    ///
+    /// With semantic bit 88 it is asked of an x86-64 Mach-O image, too, in the
+    /// place of `unwind_entry_with`: a table that the compact-unwind index and
+    /// the frame description of a function name differently is one not read.
     /// Replay already holds the selected answer.
     fn unwind_entry_later(
         &self,
@@ -790,6 +820,14 @@ pub trait CalleeSource {
     /// registers ([`UsedReads`]). Asked under the 0.2.5 outputs for a direct
     /// call that no prototype counts and whose list may end too early.
     fn used_reads(&self, _address: u64, _convention: CallConvention) -> Option<UsedReads> {
+        None
+    }
+
+    /// The arguments that the code of the function at `address` shows for certain
+    /// (`shown_arguments`), as a mask over the argument registers. Asked under the
+    /// 0.2.7 outputs, for a direct call of ARM64 code whose list may go on
+    /// ([`go_on_by_reads`]). None may stand for an answer without any of `wanted`.
+    fn list_reads(&self, _address: u64, _convention: CallConvention, _wanted: u32) -> Option<u32> {
         None
     }
 
@@ -2997,6 +3035,15 @@ impl CallTable {
             .and_then(|&index| self.calls.get(index as usize))
     }
 
+    /// Puts in the place of each argument the value that `stands` gives for it,
+    /// after the same was done in the function.
+    pub(super) fn replace_arguments(&mut self, stands: impl Fn(ValueId) -> ValueId) {
+        let arguments = self.calls.iter_mut().flat_map(|call| &mut call.args);
+        for argument in arguments {
+            argument.value = stands(argument.value);
+        }
+    }
+
     /// The place of a call value in [`Self::calls`].
     pub(super) fn place_of_value(&self, call: ValueId) -> Option<usize> {
         self.by_value.get(&call).map(|&index| index as usize)
@@ -4074,7 +4121,40 @@ fn stack_offset(
 
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    stack_offset(function, value, sp, 0, false)
+    if function.source_schema_version < crate::ir::X86_16_SEGMENT_BASES_IR_SCHEMA_VERSION {
+        legacy_entry_stack_offset(function, value, sp)
+    } else {
+        stack_offset(function, value, sp, 0, false)
+    }
+}
+
+/// [`entry_stack_offset`] as it was before 16-bit NE stack addressing: `sp`
+/// or one constant added to or subtracted from it, with no slice, update or
+/// chain of displacements.
+fn legacy_entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    let value = function.values.get(value as usize)?;
+    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
+        Some(Op::LiveIn(var)) if *var == sp => Some(None),
+        Some(Op::Const(constant)) => Some(Some(constant.get())),
+        _ => None,
+    };
+    let signed = |constant: u128| match value.bits {
+        64 => Some(constant as u64 as i64),
+        32 => Some(i64::from(constant as u32 as i32)),
+        _ => None,
+    };
+    match &value.op {
+        Op::LiveIn(var) if *var == sp => Some(0),
+        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
+            (None, Some(constant)) | (Some(constant), None) => signed(constant),
+            _ => None,
+        },
+        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
+            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// 16-bit NE (IR schema 72): like [`entry_stack_offset`], through stack
@@ -4754,6 +4834,135 @@ impl SinceHere<'_> {
     fn brought(self, convention: CallConvention) -> super::read_since::Brought {
         self.since.brought(self.address, convention)
     }
+
+    fn carried(self, convention: CallConvention) -> u32 {
+        self.since.carried(self.address, convention)
+    }
+
+    fn goes_on_by_reads(self) -> bool {
+        self.since.goes_on_by_reads()
+    }
+}
+
+/// `state` without the registers that hold only what they held in front of an
+/// earlier call, whose code leaves them alone (`kept_registers::carried`). The
+/// function reads them somewhere itself, and nothing says that this call takes
+/// one. Up to the last register that the callee's code reads, or a declaration
+/// has, they stay.
+fn without_carried<'a>(
+    mut state: Vec<Option<(&'a Arg, Held)>>,
+    site: &CallSite,
+    convention: CallConvention,
+    declared: usize,
+    prototype: Option<Prototype>,
+    callees: &dyn CalleeSource,
+    stack: &StackEvidence<'_>,
+) -> Vec<Option<(&'a Arg, Held)>> {
+    let carried = (stack.read_since)
+        .filter(|_| prototype.is_none_or(|prototype| prototype.variadic))
+        .map_or(0, |since| since.carried(convention));
+    if carried == 0 {
+        return state;
+    }
+    let read = match site.target {
+        Target::Direct { address } => callees.argument_reads(address, convention),
+        _ => None,
+    };
+    let taken = declared.max((32 - read.unwrap_or(0).leading_zeros()) as usize);
+    for (index, entry) in state.iter_mut().enumerate().skip(taken) {
+        if carried & 1 << index != 0 {
+            *entry = None;
+        }
+    }
+    state
+}
+
+/// Whether the list of a call goes on in an image of this kind where the code of
+/// the callee reads more ([`go_on_by_reads`]). Asked under the 0.2.7 outputs.
+pub(super) fn goes_on_by_reads(format: &str, architecture: &str) -> bool {
+    matches!((format, architecture), ("elf" | "macho" | "pe", "aarch64"))
+}
+
+/// Goes on behind the inferred list of a direct call of ARM64 code: `adds(&sum,
+/// bytes, count)` in a function that received the last two in the same
+/// registers. A compiler leaves such arguments alone, so nothing that the
+/// function wrote shows them. The code of the callee does. It is asked where the
+/// register behind the list holds on every path what the function received, and
+/// the list goes on as far as that is so and the callee reads. A register in
+/// front of the last one that the callee does not read is marked (`/*?*/`).
+/// Where it reads one behind them, the list has more than it shows, and says so.
+/// Nothing is added where the function has no use for a register in front that it
+/// received, the first one aside (`shown_arguments`).
+fn go_on_by_reads(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    calls_at: &BTreeSet<InsnIx>,
+    args: &mut Vec<RecoveredArg>,
+    stack: &mut StackEvidence<'_>,
+) {
+    let (Target::Direct { address }, Some(convention @ CallConvention::Aapcs64)) =
+        (site.target, site.convention)
+    else {
+        return;
+    };
+    let in_register =
+        |arg: &RecoveredArg| arg.float.is_none() && matches!(arg.place, ArgPlace::Register(_));
+    if !stack.read_since.is_some_and(SinceHere::goes_on_by_reads)
+        || stack.incomplete
+        || !args.iter().all(in_register)
+        || args
+            .last()
+            .is_none_or(|last| shown_arguments::is_number(function, last.value))
+    {
+        return;
+    }
+    let registers = argument_registers(convention);
+    let listed = args.len();
+    let received_in = |root: &&'static str| {
+        let var = register(function, root)?;
+        let arg = (site.args.iter()).find(|arg| arg.loc == ArgLoc::Register(var))?;
+        (held(function, arg) == Held::Entry).then_some((var, arg.value))
+    };
+    let behind = registers.iter().skip(listed);
+    let received: Vec<(VarId, ValueId)> = behind.map_while(received_in).collect();
+    if received.is_empty() {
+        return;
+    }
+    // This takes no look at the callee, so it is asked first.
+    let closed = stack.closed;
+    let used = |index: usize| {
+        received_in(&registers[index]).is_some()
+            || closed
+                .is_some_and(|closed| closed.uses_received(function, registers) >> index & 1 != 0)
+    };
+    if !(1..listed).all(used) {
+        return;
+    }
+    let wanted = (1u32 << (listed + received.len())) - (1 << listed);
+    let read = callees.list_reads(address, convention, wanted).unwrap_or(0) >> listed;
+    let reads = |index: usize| read >> index & 1 != 0;
+    let Some(last) = (0..received.len()).rev().find(|&index| reads(index)) else {
+        return;
+    };
+    for (index, &(var, value)) in received.iter().enumerate().take(last + 1) {
+        stack.marked |= !reads(index);
+        args.push(RecoveredArg {
+            unknown: false,
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, value, calls_at),
+            confidence: if reads(index) {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        });
+    }
+    if let Some(more) = (listed + received.len()..registers.len()).find(|&at| reads(at - listed)) {
+        stack.incomplete = true;
+        stack.unmet = Some(registers[more]);
+    }
 }
 
 /// Up to where the registers a function set are arguments of a call
@@ -5167,6 +5376,41 @@ fn read_arguments(
     }
     let mask = callees.argument_reads(address, convention)?;
     read_registers(function, state, site, convention, mask, calls_at, end)
+}
+
+/// The PLT stub that a call goes to, where the function of the file behind it is
+/// asked what it reads (`callee_reads::reads_behind_stubs`).
+fn asked_stub(
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> Option<u64> {
+    let Target::Direct { address } = site.target else {
+        return None;
+    };
+    let asked = super::callee_reads::looks_behind_stubs(convention);
+    (asked && callees.export_definition(address).is_some()).then_some(address)
+}
+
+/// Whether a call of the PLT stub at `address` may pass more than the `count`
+/// registers that the function behind it is known to read: its code, or that of a
+/// function it hands a register on to, was not read whole, or goes on through a
+/// pointer. Behind a full set of registers may stand words on the stack.
+fn may_take_more(
+    count: usize,
+    address: u64,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let known = callees.argument_reads_at_most(address, convention);
+    let words = |words: super::stack_arguments::StackWidths| {
+        !words.exact || words.bytes.iter().any(|&bytes| bytes != 0)
+    };
+    known.is_none_or(|mask| mask >> count != 0)
+        || count == argument_registers(convention).len()
+            && callees
+                .stack_argument_widths(address, convention)
+                .is_none_or(words)
 }
 
 /// The argument registers up to the last one of `mask`, which the callee reads.
@@ -6039,6 +6283,7 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    let state = without_carried(state, site, convention, declared, prototype, callees, stack);
     // The registers the function left unknown, not those a rule below takes out.
     let lost = (state.iter().enumerate())
         .filter(|(_, entry)| pairs && entry.is_none())
@@ -6327,6 +6572,16 @@ fn arguments(
             Some(args.unwrap_or_default())
         })
     {
+        if let Some(stub) = asked_stub(site, convention, callees) {
+            // A documented signature says how many a tail call hands on (below).
+            if tail
+                && let Some(all) = forwarded_arguments(function, site, &state, callees)
+                && all.len() >= args.len()
+            {
+                return (all, Source::Heuristic);
+            }
+            stack.incomplete |= may_take_more(args.len(), stub, convention, callees);
+        }
         return (with_more(args, stack), Source::Summary);
     }
     // A tail call to an unknown callee hands the function's own parameters
@@ -6665,9 +6920,19 @@ struct ClosedReads {
     /// What `CalleeSource::used_reads` says of them.
     used: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, UsedReads)>>,
     divides: std::cell::OnceCell<bool>,
+    /// `shown_arguments::uses_received` of the function.
+    uses: std::cell::OnceCell<u32>,
 }
 
 impl ClosedReads {
+    /// The registers of `registers` whose received value the function uses.
+    fn uses_received(&self, function: &Function, registers: &[&str]) -> u32 {
+        *self.uses.get_or_init(|| {
+            let vars: Vec<_> = (registers.iter().map(|root| register(function, root))).collect();
+            shown_arguments::uses_received(function, &vars)
+        })
+    }
+
     /// Whether the function calls one of the two run-time helpers of 32-bit ARM
     /// code that leave a result of 8 bytes in R2 and R3, the remainder.
     fn divides(&self, function: &Function, callees: &dyn CalleeSource) -> bool {
@@ -7920,6 +8185,9 @@ fn describe(
             });
         }
         let (mut args, mut arity) = found.expect("set above");
+        if prototype.is_none() && arity != Source::Prototype {
+            go_on_by_reads(function, site, callees, calls_at, &mut args, &mut stack);
+        }
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
             callee_stack_arguments(
                 function,

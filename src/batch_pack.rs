@@ -1446,11 +1446,14 @@ impl ExportPackDigest {
             if name.to_str().and_then(ContainerName::parse).is_some() {
                 ensure!(
                     expected.remove(name.as_os_str()),
-                    "fresh export pack set has changed"
+                    "the store holds other results of this file, from an earlier sweep or another run"
                 );
             }
         }
-        ensure!(expected.is_empty(), "fresh export pack set is incomplete");
+        ensure!(
+            expected.is_empty(),
+            "results of this run are missing in the store"
+        );
         for pack in packs {
             pack.verify(directory)?;
         }
@@ -1640,7 +1643,8 @@ pub(crate) struct ContainerIndex {
 /// admitted in full. A container with CRC-32 section checks is admitted for
 /// every lookup.
 ///
-/// A sweep and an export hold one. An idle process keeps no container open.
+/// A sweep, an export, the build of a reference index and a search of stored
+/// graphs hold one. An idle process keeps no container open.
 pub(crate) struct HeldContainers {
     /// Shared by the holders of one binary: the last one dropped closes the
     /// files.
@@ -1724,8 +1728,8 @@ impl OpenContainer {
 
 /// Files one [`Holding`] keeps open. Windows has no small limit of its own;
 /// elsewhere a process often may open 1,024. When there are more containers,
-/// the one read longest ago is closed: a sweep, an export and an index build
-/// go through the addresses in order, and so through the containers.
+/// the one read longest ago is closed: a sweep, an export, an index build and
+/// a search go through the addresses in order, and so through the containers.
 const MAX_HELD_FILES: usize = if cfg!(windows) { 2048 } else { 128 };
 
 static HOLDINGS: Mutex<Vec<std::sync::Weak<Holding>>> = Mutex::new(Vec::new());

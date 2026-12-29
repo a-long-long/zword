@@ -720,6 +720,63 @@ fn a_register_that_is_cleared_is_not_read() {
     }
 }
 
+/// A function can store such a register many times and load the slot many
+/// times. The work grows with the one plus the other, not with their product
+/// and the length of the body.
+#[test]
+fn many_stores_and_loads_of_one_slot_are_read_once_each() {
+    // and qword [rsp+8], 0; mov [rsp+8], r10
+    const PAIR: Piece = Code(&[
+        0x48, 0x83, 0x64, 0x24, 0x08, 0x00, 0x4c, 0x89, 0x54, 0x24, 0x08,
+    ]);
+    // mov [rsp+8], r10; mov [rsp+0x10], rdi; mov rax, [rsp+8]
+    const SAVE: Piece = Code(&[0x4c, 0x89, 0x54, 0x24, 0x08]);
+    const OTHER: Piece = Code(&[0x48, 0x89, 0x7c, 0x24, 0x10]);
+    const LOAD: Piece = Code(&[0x48, 0x8b, 0x44, 0x24, 0x08]);
+    let work = |pieces: &[(Piece, usize)]| {
+        let mut body: Vec<Piece> = Vec::new();
+        for &(piece, times) in pieces {
+            body.extend(std::iter::repeat_n(piece, times));
+        }
+        body.push(RET);
+        let program = Program::new(X86_64, &[&body]).asking();
+        super::entry_registers::RELOAD_WORK.set((0, 0));
+        super::put_away::PUT_AWAY_WORK.set((0, 0));
+        let declared = program.declared(0);
+        let (steps, bodies) = super::entry_registers::RELOAD_WORK.get();
+        let (more_steps, more_bodies) = super::put_away::PUT_AWAY_WORK.get();
+        (declared, steps + more_steps, bodies + more_bodies)
+    };
+    let (declared, _, few) = work(&[(PAIR, 5)]);
+    assert!(!declared.contains(&"r10".to_owned()), "{declared:?}");
+    let (declared, _, many) = work(&[(PAIR, 10)]);
+    assert!(!declared.contains(&"r10".to_owned()), "{declared:?}");
+    assert!(few > 0 && many <= 2 * few + 2, "{few} and {many} bodies");
+    let (declared, few, _) = work(&[(SAVE, 4), (OTHER, 8), (LOAD, 2)]);
+    assert!(declared.contains(&"r10".to_owned()), "{declared:?}");
+    let (declared, many, _) = work(&[(SAVE, 4), (OTHER, 8), (LOAD, 8)]);
+    assert!(declared.contains(&"r10".to_owned()), "{declared:?}");
+    assert!(few > 0 && many <= few + few / 2, "{few} and {many} steps");
+    // mov rax, [rsp+8]; and rax, 0; mov rcx, [rsp+8]; mov [rdi], rcx: the first
+    // load finds the store and says nothing, the second one reads it.
+    const TWICE: Piece = Code(&[
+        0x48, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x83, 0xe0, 0x00, 0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48,
+        0x89, 0x0f,
+    ]);
+    let (declared, ..) = work(&[(SAVE, 1), (OTHER, 1), (TWICE, 1)]);
+    assert!(declared.contains(&"r10".to_owned()), "{declared:?}");
+    // and rsp, -64: the words lie no known distance from the entry.
+    const ALIGN: Piece = Code(&[0x48, 0x83, 0xe4, 0xc0]);
+    let (declared, few, _) = work(&[(ALIGN, 1), (SAVE, 4), (OTHER, 8), (LOAD, 2)]);
+    assert!(declared.contains(&"r10".to_owned()), "{declared:?}");
+    let (declared, many, _) = work(&[(ALIGN, 1), (SAVE, 4), (OTHER, 8), (LOAD, 8)]);
+    assert!(declared.contains(&"r10".to_owned()), "{declared:?}");
+    assert!(few > 0 && many <= few + few / 2, "{few} and {many} steps");
+    let (_, _, few) = work(&[(ALIGN, 1), (LOAD, 2), (SAVE, 4)]);
+    let (_, _, many) = work(&[(ALIGN, 1), (LOAD, 12), (SAVE, 4)]);
+    assert!(few > 0 && many == few, "{few} and {many} bodies");
+}
+
 /// GCC passes the arguments of a function that only the same file calls in
 /// EAX, EDX and ECX, and no convention says so.
 #[test]

@@ -16,6 +16,7 @@
 //! ([`ReadSince::brought`]).
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -31,6 +32,12 @@ pub(super) struct ReadSince<'a> {
     ir: &'a FunctionIr,
     /// What the stack protector spent, by address.
     spent: Vec<Spent>,
+    /// Registers with a value from in front of an earlier call, by address
+    /// (`kept_registers::carried`).
+    carried: BTreeMap<u64, Vec<&'static str>>,
+    /// Whether the lists of calls go on by what the callee reads
+    /// (`calls::goes_on_by_reads`).
+    goes_on: bool,
     /// Start and index of every block, by start.
     starts: OnceCell<Vec<(u64, usize)>>,
     /// Every block with one behind it, by the latter.
@@ -286,10 +293,40 @@ impl<'a> ReadSince<'a> {
         Self {
             ir,
             spent,
+            carried: BTreeMap::new(),
+            goes_on: false,
             starts: OnceCell::new(),
             edges: OnceCell::new(),
             flow: RefCell::new(None),
         }
+    }
+
+    pub(super) fn with_carried(mut self, carried: BTreeMap<u64, Vec<&'static str>>) -> Self {
+        self.carried = carried;
+        self
+    }
+
+    pub(super) fn with_lists_by_reads(mut self, goes_on: bool) -> Self {
+        self.goes_on = goes_on;
+        self
+    }
+
+    pub(super) fn goes_on_by_reads(&self) -> bool {
+        self.goes_on
+    }
+
+    /// The argument registers of `convention` that hold, at the call or jump at
+    /// `address`, what they held in front of an earlier call that leaves them
+    /// alone, as the mask of [`Self::at`].
+    pub(super) fn carried(&self, address: u64, convention: CallConvention) -> u32 {
+        let Some(carried) = self.carried.get(&address) else {
+            return 0;
+        };
+        let registers = super::calls::argument_registers(convention)
+            .iter()
+            .enumerate();
+        let registers = registers.filter(|(_, root)| carried.contains(*root));
+        registers.fold(0, |mask, (index, _)| mask | 1 << index)
     }
 
     fn starts(&self) -> &[(u64, usize)] {

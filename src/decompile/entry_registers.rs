@@ -707,6 +707,13 @@ pub(super) fn is_kept(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The steps from a load to its store, and the bodies read for a load.
+    pub(super) static RELOAD_WORK: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Whether the body loads what the store `store` put into its frame, a pop that
 /// only drops the slot aside: a register that need not be preserved is stored
 /// there to be used, not to be given back.
@@ -751,26 +758,42 @@ fn reloaded(function: &Function, store: ValueId) -> bool {
             _ => {}
         }
     }
-    // `and dword ptr [slot], 0` sets the slot, whatever is in it.
-    loads.retain(|&(load, _)| !only_sets(function, load));
     if loads.is_empty() {
         return false;
     }
     // The last store of the slot in front of a load is what the load finds.
-    // Where paths join, it is this one if there is no other.
-    let finds = |mut memory: ValueId| {
-        loop {
+    // Where paths join, it is this one if there is no other. Many loads can
+    // stand behind the same stores, so each is passed only once.
+    let mut known: Vec<Option<bool>> = vec![None; function.values.len()];
+    let mut passed = Vec::new();
+    let mut finds = |mut memory: ValueId| {
+        let found = loop {
+            if let Some(found) = known[memory as usize] {
+                break found;
+            }
+            #[cfg(test)]
+            RELOAD_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+            passed.push(memory);
             memory = match &function.value(memory).op {
-                Op::Store { .. } if memory == store => return true,
-                Op::Store { .. } if fills(memory) => return false,
+                Op::Store { .. } if memory == store => break true,
+                Op::Store { .. } if fills(memory) => break false,
                 Op::Store { mem_in, .. } => *mem_in,
                 Op::Call(site) => site.mem,
-                _ => return stores == 1,
+                _ => break stores == 1,
             }
+        };
+        for memory in passed.drain(..) {
+            known[memory as usize] = Some(found);
         }
+        found
     };
-    let read = super::made_room::instruction_reads(function, &[], &[]);
+    let mut read = None;
+    // `only_sets` reads the whole body, so it is asked last: a load finds one
+    // store at most, and a body can have many of both.
     loads.into_iter().any(|(load, memory)| {
+        if !finds(memory) {
+            return false;
+        }
         let made = function
             .origins
             .members(function.value(load).origin)
@@ -779,13 +802,21 @@ fn reloaded(function: &Function, store: ValueId) -> bool {
         let pops = made
             .and_then(|&made| function.insns.get(made as usize))
             .is_some_and(|insn| insn.size <= 2);
-        (!pops || read.get(load as usize).is_none_or(|read| *read)) && finds(memory)
+        let is_read = !pops
+            || read
+                .get_or_insert_with(|| super::made_room::instruction_reads(function, &[], &[]))
+                .get(load as usize)
+                .is_none_or(|read| *read);
+        // `and dword ptr [slot], 0` sets the slot, whatever is in it.
+        is_read && !only_sets(function, load)
     })
 }
 
 /// Whether `value` is only taken by operations that give the same for every
 /// value.
 fn only_sets(function: &Function, value: ValueId) -> bool {
+    #[cfg(test)]
+    RELOAD_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
     let mut sets = false;
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {

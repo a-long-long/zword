@@ -325,6 +325,10 @@ pub struct Target {
     /// reused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_check: Option<&'static str>,
+    /// The ID of the Intel HEX, S-record or UF2 file at `path`; `binary_id` is
+    /// then the view of the address ranges it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_file: Option<String>,
     #[serde(skip)]
     pub snapshot: Option<PathBuf>,
 }
@@ -440,7 +444,38 @@ pub fn import_path(root: &Path, canonical: &Path, max_input_bytes: u64) -> Resul
         ensure!(!canonical.is_dir(), "input must be a regular file");
     }
     let file = file.with_context(|| format!("opening {}", canonical.display()))?;
-    import_open_file(root, canonical, file, max_input_bytes)
+    import_mapped(root, canonical, file, max_input_bytes)
+}
+
+/// Import an admitted file. An Intel HEX, S-record or UF2 file that says
+/// enough of itself becomes the view of its ranges; one that does not stays the
+/// file, and analyzing that says what to pass.
+fn import_mapped(
+    root: &Path,
+    canonical: &Path,
+    mut file: File,
+    max_input_bytes: u64,
+) -> Result<Target> {
+    use crate::firmware_records::{SNIFF_BYTES, sniff, view};
+    // Unix opens a directory, and only reading it fails.
+    ensure!(file.metadata()?.is_file(), "input must be a regular file");
+    let mut head = Vec::with_capacity(SNIFF_BYTES);
+    (&mut file)
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut target = import_open_file(root, canonical, file, max_input_bytes)?;
+    if sniff(&head).is_some() {
+        let snapshot = match &target.snapshot {
+            Some(snapshot) => snapshot.clone(),
+            None => store::open_snapshot(root, &target.binary_id)?,
+        };
+        if let Some((view, snapshot)) = view::automatic(root, &snapshot, &target.binary_id)? {
+            target.firmware_file = Some(std::mem::replace(&mut target.binary_id, view));
+            target.snapshot = Some(snapshot);
+        }
+    }
+    Ok(target)
 }
 
 /// Import a canonical path through a no-follow walk of a path-only import
@@ -453,7 +488,7 @@ pub fn import_path_under_root(
     max_input_bytes: u64,
 ) -> Result<Target> {
     let file = store::open_import_root_file(import_root, canonical)?;
-    import_open_file(root, canonical, file, max_input_bytes)
+    import_mapped(root, canonical, file, max_input_bytes)
 }
 
 /// Import bytes from a handle already admitted by the MCP server's pinned
@@ -464,7 +499,7 @@ pub fn import_admitted_file(
     file: File,
     max_input_bytes: u64,
 ) -> Result<Target> {
-    import_open_file(root, canonical, file, max_input_bytes)
+    import_mapped(root, canonical, file, max_input_bytes)
 }
 
 /// Import from the admitted handle. The pathname is only a cache key and
@@ -537,6 +572,7 @@ fn import_open_file_inner(
                 path: Some(shown),
                 imported: false,
                 path_check: Some("sampled"),
+                firmware_file: None,
                 snapshot: None,
             });
         }
@@ -596,6 +632,7 @@ fn import_open_file_inner(
         path: Some(shown),
         imported,
         path_check: Some("full_digest"),
+        firmware_file: None,
         snapshot: Some(snapshot),
     })
 }
@@ -620,6 +657,18 @@ pub fn is_universal_id(root: &Path, binary_id: &str) -> bool {
     false
 }
 
+/// As [`resolve_cli_target`], but a firmware file with addresses stays the file.
+pub(crate) fn resolve_cli_input(root: &Path, text: &str, max_input_bytes: u64) -> Result<Target> {
+    if is_binary_id(text) {
+        return resolve_cli_target(root, text, max_input_bytes);
+    }
+    let canonical = cli_input_path(text)?;
+    ensure!(!canonical.is_dir(), "input must be a regular file");
+    let file =
+        File::open(&canonical).with_context(|| format!("opening {}", canonical.display()))?;
+    import_open_file(root, &canonical, file, max_input_bytes)
+}
+
 /// Resolve a CLI target: a binary ID as given, or a local file path.
 pub fn resolve_cli_target(root: &Path, text: &str, max_input_bytes: u64) -> Result<Target> {
     if is_binary_id(text) {
@@ -628,6 +677,7 @@ pub fn resolve_cli_target(root: &Path, text: &str, max_input_bytes: u64) -> Resu
             path: None,
             imported: false,
             path_check: None,
+            firmware_file: None,
             snapshot: None,
         });
     }
@@ -2107,6 +2157,10 @@ pub fn reference_index_completeness(refs: &QuickRefs) -> Value {
     let mut reasons = Vec::new();
     for (reached, bound) in [
         (coverage.row_limit_reached, "max_reference_rows"),
+        (
+            coverage.zero_filled_limit_reached,
+            "max_zero_filled_reference_rows",
+        ),
         (coverage.decode_limit_reached, "max_total_decode_bytes"),
         (coverage.data_scan_limit_reached, "max_data_scan_bytes"),
         (
@@ -2254,9 +2308,9 @@ fn unread_reason(
         )),
         (crate::gba::FORMAT, _) => None,
         (_, "arm") => Some((
-            "data_references_not_read",
-            "the index reads branches and pointers in data for ARM32 images, not the addresses \
-             that instructions compute",
+            "data_references_partly_read",
+            "in ARM32 code the index reads the addresses that a straight run of instructions \
+             builds, not those that go through a branch, another register or memory",
         )),
         (_, crate::ne::ARCHITECTURE) => Some((
             "data_references_not_read",
@@ -10995,12 +11049,12 @@ mod tests {
             ("elf", "i386", true, Some("register_relative_addresses")),
             ("elf", "i386", false, None),
             ("pe", "i386", true, None),
-            ("elf", "arm", false, Some("data_references_not_read")),
+            ("elf", "arm", false, Some("data_references_partly_read")),
             (
                 "raw_firmware",
                 "arm",
                 false,
-                Some("data_references_not_read"),
+                Some("data_references_partly_read"),
             ),
             (crate::gba::FORMAT, "arm", false, None),
             (

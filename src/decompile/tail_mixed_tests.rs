@@ -107,7 +107,10 @@ fn an_authenticated_register_jump_beside_a_direct_tail_jump_is_a_tail_call() {
     assert_eq!(tail_calls(&new), (1, 1), "{text}");
     assert!(!text.contains("__jump_indirect"), "{text}");
     assert_eq!(text.matches("/* tail call */").count(), 2, "{text}");
-    assert!(text.contains("return free(x1, "), "{text}");
+    // `free` returns nothing, and the other path may return a value.
+    assert!(text.contains(" free(x1, "), "{text}");
+    let end = "; return; /* tail call */ /* free returns nothing */";
+    assert!(text.contains(end), "{text}");
     assert_eq!(new.decompilation.status, DecompilationStatus::Complete);
 }
 

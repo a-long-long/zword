@@ -221,7 +221,7 @@ impl Pass<'_> {
                 self.body_objects(call, &mut claims);
                 continue;
             };
-            let (types, _, _) = self.types(signature);
+            let types = self.declared_parameters(signature);
             let (symbol, says): (&str, Vec<Says>) = match signature {
                 CallSig::Proto(row) => (
                     row.symbol(),

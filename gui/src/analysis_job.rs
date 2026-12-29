@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::mcp::tools::{Status, parse_address};
 use crate::worker::Worker;
 
 pub const AUTO_ANALYSIS_BYTES: u64 = 50_000_000;
@@ -305,6 +306,86 @@ pub fn stored_sweep(list_store: &Value, binary_id: &str) -> Option<Progress> {
                 .cmp(&done(a))
                 .then_with(|| a.sweep_id.cmp(&b.sweep_id))
         })
+}
+
+/// Functions per `read_sweep_page` page (the tool's maximum).
+pub const SWEEP_PAGE: usize = 128;
+
+/// One function of a stored sweep.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepRow {
+    pub address: u64,
+    /// Its result: the status and the engine's error, if any. `None` while
+    /// the function is pending.
+    pub result: Option<(Status, Option<String>)>,
+}
+
+/// Every function of the stored sweep `sweep` of `id`, page by page, and
+/// whether `max_pages` cut the list. A page of another binary, sweep or
+/// place, and a result of another function, is an error.
+pub fn sweep_rows(
+    id: &str,
+    sweep: &str,
+    max_pages: usize,
+    mut call: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Result<(Vec<SweepRow>, bool), String> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut offset = 0;
+    for _ in 0..max_pages {
+        let reply = call(
+            "read_sweep_page",
+            json!({
+                "binary_id": id, "sweep_id": sweep, "offset": offset,
+                "limit": SWEEP_PAGE, "max_reply_bytes": 256 * 1024,
+            }),
+        )?;
+        if reply["binary_id"] != id || reply["sweep_id"] != sweep || reply["offset"] != offset {
+            return Err("Unexpected stored sweep page.".into());
+        }
+        let entries = reply["entries"]
+            .as_array()
+            .filter(|rows| rows.len() <= SWEEP_PAGE)
+            .ok_or("Invalid stored sweep rows.")?;
+        for row in entries {
+            let result = row.get("result").ok_or("Missing sweep result.")?;
+            let address = parse_address(&row["candidate"]["address"])
+                .ok_or("Invalid stored function address.")?;
+            if result.is_null() {
+                rows.push(SweepRow {
+                    address,
+                    result: None,
+                });
+                continue;
+            }
+            let of = parse_address(&result["address"]).ok_or("Invalid stored function address.")?;
+            if of != address {
+                return Err("Stored result belongs to a different function.".into());
+            }
+            // A legacy sweep can be partial even with complete pseudocode
+            // when its graph has gaps. Keep the stored result status.
+            let status = Status::parse(&result["status"]);
+            if !matches!(
+                status,
+                Status::Complete | Status::Partial | Status::Unsupported | Status::Failed
+            ) || !seen.insert(address)
+            {
+                return Err("Invalid or duplicate stored function status.".into());
+            }
+            rows.push(SweepRow {
+                address,
+                result: Some((status, result["error"].as_str().map(str::to_owned))),
+            });
+        }
+        if reply["next_offset"].is_null() {
+            return Ok((rows, false));
+        }
+        offset += entries.len();
+        if entries.is_empty() || reply["next_offset"] != offset {
+            return Err("Invalid stored sweep continuation.".into());
+        }
+    }
+    Ok((rows, true))
 }
 
 fn monitor(

@@ -26,6 +26,7 @@ pub(crate) use gba::PoolRegisters;
 mod hybrid_code;
 mod macho_inline_data;
 pub(crate) mod prelinked;
+mod raw_a32;
 mod thumb_calls;
 pub(crate) use elf_plt::is_orbis_elf_file;
 pub(crate) use macho_inline_data::MAX_MACHO_INLINE_DATA_ENTRIES;
@@ -267,6 +268,9 @@ pub enum CandidateEvidence {
     /// is not inside a decoded instruction, an exception-directory range or
     /// a run already decoded from another entry. Typical of callbacks and
     /// leaf functions whose address is passed in a register. Inferred.
+    ///
+    /// Or, in a raw ARM32 image, the `MOVT` at `source` that completes this
+    /// address in a register, with bit 0 set for Thumb code.
     CodeReference {
         source: u64,
     },
@@ -283,6 +287,9 @@ pub enum CandidateEvidence {
     /// call of its run or after a pop of LR that follows it: a branch never
     /// changes the instruction set, so the target takes the branch's mode.
     /// Inferred.
+    ///
+    /// Or a far jump at `source` in a DOS program whose segment a
+    /// relocation patches.
     TailJump {
         source: u64,
     },
@@ -665,16 +672,22 @@ pub(crate) struct DiscoveryPolicy {
     pub own_address_reads: bool,
     /// v197 sweep discovery only. Function and code indexes retain v134.
     pub arm32_thumb_calls: bool,
-    /// Follow ARM32 literal pool pointers in raw firmware (sweep v146).
-    /// Function and code indexes keep their existing discovery policy.
+    /// Follow ARM32 literal pool pointers in raw firmware (sweep v146), and
+    /// since 0.2.7 in its indexes ([`DiscoveryPolicy::for_index`]).
     pub arm32_literal_pools: bool,
     /// In raw firmware whose entry is Thumb code (sweep v192; PR #78), seed
     /// the handlers of every ARMv7-M vector table, the prologue targets of
     /// runs of Thumb code pointers, and Thumb prologues in the gaps the
     /// walk leaves that run cleanly to a return. Every such candidate is
-    /// inferred. Off in [`DiscoveryPolicy::CURRENT`]: function and code
-    /// indexes keep their existing discovery policy.
+    /// inferred. Off in [`DiscoveryPolicy::CURRENT`]; function and code
+    /// indexes do so since 0.2.7 ([`DiscoveryPolicy::for_index`]).
     pub arm32_raw_tables: bool,
+    /// Read a raw ARM32 view, but of Cortex-M flash, as its graphs of 0.2.7 do
+    /// (`DecodeProfile::RawHints`), follow its `LDR PC` literals and an A32
+    /// exception vector table at its entry, and find Thumb code behind an A32
+    /// entry ([`raw_a32`]). For new plans of these views and their indexes
+    /// ([`DiscoveryPolicy::for_index`]); off in [`DiscoveryPolicy::CURRENT`].
+    pub arm32_raw_system: bool,
     /// Seed the functions a Mach-O image's Objective-C and Swift metadata
     /// list: method implementations, selector stubs, type metadata access
     /// functions and the Swift entry point (sweep plans with the discovery
@@ -776,6 +789,7 @@ impl DiscoveryPolicy {
         arm32_thumb_calls: false,
         arm32_literal_pools: false,
         arm32_raw_tables: false,
+        arm32_raw_system: false,
         macho_metadata_starts: false,
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
@@ -788,6 +802,18 @@ impl DiscoveryPolicy {
         ne_far_calls: true,
         ne_exports: true,
     };
+
+    /// What the function and code indexes of `image` are made with: a raw
+    /// ARM32 view is read as a new sweep plan of it reads it.
+    fn for_index(image: &Image) -> Self {
+        let raw = raw_arm_index(&image.info.format, &image.info.architecture);
+        Self {
+            arm32_literal_pools: raw,
+            arm32_raw_tables: raw,
+            arm32_raw_system: raw,
+            ..Self::CURRENT
+        }
+    }
 
     /// How this policy reads a Mach-O compact unwind index.
     pub(crate) fn macho_unwind_rows(&self) -> crate::macho_unwind::RowOrder {
@@ -809,6 +835,13 @@ pub(crate) fn searches_frame_starts(format: &str, architecture: &str) -> bool {
             || crate::sparc::Variant::for_architecture(architecture).is_some())
 }
 
+/// Whether the indexes of an image can lack functions if a release up to 0.2.6
+/// made them: those of raw ARM32 views, Cortex-M flash included
+/// ([`DiscoveryPolicy::for_index`]).
+pub(crate) fn raw_arm_index(format: &str, architecture: &str) -> bool {
+    format == "raw_firmware" && architecture == "arm"
+}
+
 /// Only the split kernel profile needs the checked code ranges again:
 /// the outer section table alone cannot bound the indexed extents.
 pub(crate) fn discover_for_function_index(
@@ -824,7 +857,7 @@ pub(crate) fn discover_for_function_index(
         DiscoveryPolicy {
             user_starts,
             macho_prelinked_sections: split,
-            ..DiscoveryPolicy::CURRENT
+            ..DiscoveryPolicy::for_index(image)
         },
         ranges.as_mut(),
     );
@@ -885,7 +918,7 @@ pub(crate) fn discover_with_decoded(
     image: &Image,
     limits: DiscoveryLimits,
 ) -> (Discovery, DecodedSet) {
-    discover_with_decoded_policy(image, limits, DiscoveryPolicy::CURRENT, None)
+    discover_with_decoded_policy(image, limits, DiscoveryPolicy::for_index(image), None)
 }
 
 fn discover_with_decoded_policy(
@@ -1182,6 +1215,8 @@ fn discover_core(
         gba_data: BTreeSet::new(),
         gba_pointers: Vec::new(),
         gba_scan: gba::Scan::new(limits.max_scan_bytes),
+        raw_a32: (policy.arm32_raw_system && image.is_raw_a32_view())
+            .then(|| raw_a32::RawA32::new(limits.max_scan_bytes)),
     };
     if state.unwind_row_interiors {
         state.plt_sections = image
@@ -1356,6 +1391,12 @@ fn discover_core(
                         "{} sharing a start with one"
                     ),
                     starts.skipped_empty, starts.skipped_shared_start
+                ));
+            }
+            if starts.skipped_removed != 0 {
+                discovery.warnings.push(format!(
+                    "{} functions of LC_FUNCTION_STARTS have no code in the file: a tool removed it",
+                    starts.skipped_removed
                 ));
             }
             for start in starts.entries {
@@ -1632,6 +1673,11 @@ fn discover_core(
         && image.info.format == "raw_firmware"
         && image.info.architecture == "arm"
         && image.arm32_entry_mode() == Some(ArmMode::Thumb);
+    if state.raw_a32.is_some()
+        && let Some(entry) = entry
+    {
+        state.seed_arm32_vector_table(entry);
+    }
     if raw_thumb_tables {
         state.seed_cortex_m_vector_tables();
         state.seed_arm32_pointer_tables();
@@ -1805,6 +1851,18 @@ fn discover_core(
             if scanned >= budget {
                 break;
             }
+        }
+    }
+    if state.raw_a32.is_some() && limits.max_scan_bytes > 0 && !overlaps {
+        let (scanned, stopped) = state.discover_raw_a32(&ranges);
+        discovery.scanned_bytes += scanned;
+        if stopped {
+            discovery
+                .limits_reached
+                .push(DiscoveryLimitReached::GapScanBytes);
+            discovery
+                .warnings
+                .push("the scan for Thumb functions reached its byte limit".to_owned());
         }
     }
     if state.gba && !overlaps {
@@ -2339,6 +2397,9 @@ struct Traversal<'a> {
     gba_pointers: Vec<(u64, u64, u64)>,
     /// Of a GBA ROM, what its scans may read and have learned.
     gba_scan: gba::Scan,
+    /// [`DiscoveryPolicy::arm32_raw_system`], for an image it applies to: what
+    /// the walk and the search for its Thumb code have learned.
+    raw_a32: Option<raw_a32::RawA32>,
 }
 
 impl Traversal<'_> {
@@ -2528,6 +2589,9 @@ impl Traversal<'_> {
             self.decoded_end = 0;
             self.arm32_branches.clear();
             self.arm32_after_call.clear();
+            if let Some(raw) = &mut self.raw_a32 {
+                raw.restart();
+            }
             self.pending.clear();
             self.queued.clear();
             self.candidates.clone_from(&self.arm_seeds);
@@ -2547,7 +2611,9 @@ impl Traversal<'_> {
     }
 
     fn traverse_pending(&mut self) -> Option<u64> {
+        let image = self.image;
         while let Some((mut cursor, confidence, isa)) = self.pending.pop_front() {
+            let mut dos_ah = crate::mz::Ah::default();
             let code_end = self.code_range_end(cursor);
             let mut lifecycle_landing_pad: Option<u64> = None;
             let mut thumb_it = ThumbItState::default();
@@ -2560,6 +2626,7 @@ impl Traversal<'_> {
                 self.arm32_elf_core && isa.arm_mode().is_some() && self.image.info.format == "elf"
                     || self.gba;
             let mut gba_registers = gba::PoolRegisters::default();
+            let mut constants = raw_a32::Constants::default();
             let run_start = cursor;
             // v134 ARM32 ELF discovery: this run fell through a call (or
             // starts where a run that had did branch to) and has not
@@ -2676,6 +2743,7 @@ impl Traversal<'_> {
                 {
                     self.seed_arm32_literal_pointer(cursor, pool);
                 }
+                self.raw_a32_step(&mut constants, isa, cursor, literal_pool, confidence);
                 if self.gba {
                     flow = self.gba_step(
                         &mut gba_registers,
@@ -2776,14 +2844,34 @@ impl Traversal<'_> {
                         sources.push(cursor);
                     }
                 }
-                let direct_target = instruction
+                let mut direct_target = instruction
                     .direct_target(cursor)
                     .filter(|target| Some(*target) != slot);
-                let discovery_flow = if instruction.is_r5900_conditional_call() {
+                let mut discovery_flow = if instruction.is_r5900_conditional_call() {
                     FlowControl::Call
                 } else {
                     flow
                 };
+                if let (Some(program), DecodedInstruction::X86(x86)) = (image.mz(), &instruction) {
+                    use crate::mz::Step;
+                    match program.step(cursor, x86, dos_ah) {
+                        Some(Step::Far { call, target }) if call => direct_target = Some(target),
+                        Some(Step::Far { target, .. }) => {
+                            if self.is_code_address(target) {
+                                self.candidate(
+                                    target,
+                                    confidence.min(CandidateConfidence::Inferred),
+                                    CandidateEvidence::TailJump { source: cursor },
+                                );
+                            }
+                            break;
+                        }
+                        Some(Step::Returns { .. }) => discovery_flow = FlowControl::Next,
+                        Some(Step::Unknown { .. }) => direct_target = None,
+                        Some(Step::Exit { .. }) | None => {}
+                    }
+                    dos_ah.pass(x86, !program.patches(cursor, x86.len()).is_empty());
+                }
                 // A relocated NE far call (`9a`) or far jump (`ea`) names its
                 // target in the relocation record, an internal address or an
                 // import.
@@ -2836,6 +2924,17 @@ impl Traversal<'_> {
                                 self.warnings.insert(
                                     "ARM32 direct call target conflicts with verified code mode",
                                 );
+                            } else if isa.arm_mode() == Some(ArmMode::Arm)
+                                && target_isa.arm_mode() == Some(ArmMode::Thumb)
+                                && self.refuses_thumb(target)
+                            {
+                                self.warnings.insert(
+                                    "a word that reads as a call to Thumb code leads to A32 code or text",
+                                );
+                            } else if target >> 16 == cursor >> 16
+                                && (image.mz()).is_some_and(|dos| dos.calls_everywhere())
+                            {
+                                self.warnings.insert(crate::mz::CALLS_EVERYWHERE);
                             } else {
                                 self.candidate_in_mode(
                                     target,
@@ -2845,7 +2944,11 @@ impl Traversal<'_> {
                                 );
                             }
                         } else if ne_far != Some(None) {
-                            self.warnings.insert(if self.code_ranges.is_some() {
+                            self.warnings.insert(if self.raw_a32.is_some()
+                                && direct_target.is_some_and(|target| self.is_layout_data(target))
+                            {
+                                raw_a32::INTO_DATA
+                            } else if self.code_ranges.is_some() {
                                 if isa == InstructionSet::R5900 {
                                     "direct call target is outside R5900 discovery code ranges or unrepresentable"
                                 } else if self.image.info.format == "pe" {
@@ -2979,7 +3082,10 @@ impl Traversal<'_> {
                     self.enqueue(next, confidence, isa);
                     break;
                 }
-                if code_end.is_some_and(|end| next >= end) {
+                if code_end.is_some_and(|end| next >= end)
+                    // The offset would wrap in the segment.
+                    || image.mz().is_some() && next >> 16 != cursor >> 16
+                {
                     break;
                 }
                 previous =
@@ -3016,7 +3122,8 @@ impl Traversal<'_> {
         address: u64,
         isa: InstructionSet,
     ) -> Option<(u64, ArmMode, u64)> {
-        if !self.gba && (!self.arm32_elf_core || self.image.info.format != "elf") {
+        let linked = self.arm32_elf_core && self.image.info.format == "elf";
+        if !self.gba && self.raw_a32.is_none() && !linked {
             return None;
         }
         let mode = isa.arm_mode()?;
@@ -3418,6 +3525,12 @@ impl Traversal<'_> {
                 self.gba_pointers.push((source, slot, target));
                 return;
             }
+            if let Some(raw) = &mut self.raw_a32 {
+                // Any constant can be odd: judged when Thumb code is known.
+                raw.pointers
+                    .push((target, raw_a32::Constant::Pool { source, slot }));
+                return;
+            }
             ArmMode::Thumb
         } else {
             // Raw executable mappings may hold data. An even word in a
@@ -3661,10 +3774,7 @@ impl Traversal<'_> {
         if x86.code() != expected || x86.len() != 5 {
             return None;
         }
-        let target = self
-            .image
-            .ne_far_pointer_slots()?
-            .get(&(cursor + 1))?;
+        let target = self.image.ne_far_pointer_slots()?.get(&(cursor + 1))?;
         Some(match target {
             crate::ne::NeRelocation::Internal { address } => Some(*address),
             crate::ne::NeRelocation::Import { .. } => None,
@@ -3755,6 +3865,8 @@ impl Traversal<'_> {
         // does (`DecodeProfile::System`).
         let profile = if self.arm32_elf_core && self.image.info.format == "elf" || self.gba {
             crate::arm32::DecodeProfile::System
+        } else if self.raw_a32.is_some() {
+            crate::arm32::DecodeProfile::RawHints
         } else {
             crate::arm32::DecodeProfile::Parallel
         };
@@ -3802,6 +3914,11 @@ impl Traversal<'_> {
         };
         // Use the accepted instruction's bytes in the decode window.
         let mut flow = flow;
+        if let Some(raw) = &mut self.raw_a32 {
+            raw.last.clear();
+            raw.last
+                .extend_from_slice(&bytes[offset..offset + instruction.len()]);
+        }
         if self.gba {
             let code = &bytes[offset..offset + instruction.len()];
             let mode = isa.arm_mode().unwrap_or(crate::arm32::ArmMode::Thumb);
@@ -4514,7 +4631,13 @@ impl Traversal<'_> {
                             CandidateEvidence::PltResolverPattern { got },
                         );
                     }
-                    let (endbr, frame) = if self.isa == InstructionSet::X86_32 {
+                    let (endbr, frame) = if self.image.mz().is_some() {
+                        (
+                            false,
+                            suffix.starts_with(&[0x55, 0x89, 0xe5])
+                                || suffix.starts_with(&[0x55, 0x8b, 0xec]),
+                        )
+                    } else if self.isa == InstructionSet::X86_32 {
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb]),
                             suffix.starts_with(&[0x55, 0x89, 0xe5])
@@ -4548,8 +4671,12 @@ impl Traversal<'_> {
                             }
                             continue;
                         }
+                        let start = self.image.mz().map_or(address, |program| {
+                            let exit = |at| at == gap.start && self.ends_with_exit(at);
+                            program.start_with_pushes(address, gap.start, exit)
+                        });
                         self.candidate(
-                            address,
+                            start,
                             CandidateConfidence::Speculative,
                             CandidateEvidence::ProloguePattern,
                         );
@@ -6326,6 +6453,7 @@ mod tests {
             entries: Vec::new(),
             abi: None,
             platform: None,
+            container: None,
         };
         let image = Image::open_raw_firmware(&path, &view).unwrap();
         fs::remove_file(&path).unwrap();
@@ -6609,6 +6737,7 @@ mod tests {
             entries: Vec::new(),
             abi: None,
             platform: None,
+            container: None,
         };
         let image = Image::open_raw_firmware(&path, &view).unwrap();
         fs::remove_file(&path).unwrap();

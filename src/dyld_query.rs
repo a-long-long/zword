@@ -314,14 +314,31 @@ pub fn symbols(
     }))
 }
 
-/// Exports of an image, including re-exports and resolvers.
-pub fn exports(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> Result<Value> {
+/// Exports of an image, including re-exports and resolvers: those with `query`
+/// in the name, if it is given, or with that name if `exact`.
+pub fn exports(
+    files: &DyldFiles,
+    selector: &str,
+    query: Option<&str>,
+    exact: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
     check_page(limit)?;
     let image = files.select_image(selector)?;
     let layout = files.layout(image.index)?;
     let symbols = files.image_symbols(image.index)?;
-    let rows: Vec<_> = symbols
+    let needle = query.map(str::to_ascii_lowercase);
+    let found: Vec<_> = symbols
         .exports
+        .iter()
+        .filter(|export| match (&needle, query) {
+            (None, _) => true,
+            (Some(_), Some(query)) if exact => export.name == query,
+            (Some(needle), _) => export.name.to_ascii_lowercase().contains(needle),
+        })
+        .collect();
+    let rows: Vec<_> = found
         .iter()
         .skip(offset)
         .take(limit)
@@ -335,13 +352,13 @@ pub fn exports(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -
             row
         })
         .collect();
-    let total = symbols.exports.len();
+    let total = found.len();
     Ok(json!({
         "status": status_of(symbols.complete),
         "image": image_brief(&layout),
         "total": total,
         "exports": rows,
-        "reexports": symbols.exports.iter().filter(|e| matches!(e.kind, ExportKind::Reexport { .. })).count(),
+        "reexports": found.iter().filter(|e| matches!(e.kind, ExportKind::Reexport { .. })).count(),
         "next_offset": (offset + limit < total).then_some(offset + limit),
     }))
 }
@@ -730,7 +747,9 @@ pub fn stubs(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> 
 }
 
 /// ObjC metadata of an image: optimization tables, selector references,
-/// and classes.
+/// and classes. A page holds `limit` of both lists from `offset` on. The status
+/// is about what the page shows: it is partial if a name on it, a symbol of the
+/// image or the optimization tables could not be read.
 pub fn objc(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> Result<Value> {
     check_page(limit)?;
     let image = files.select_image(selector)?;
@@ -744,15 +763,20 @@ pub fn objc(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> R
     });
     let (selrefs, selref_total) =
         crate::dyld_objc::selector_references(files, &layout, offset, limit)?;
-    let classes = crate::dyld_objc::class_names(files, &layout, limit)?;
+    let (classes, class_total) = crate::dyld_objc::class_names(files, &layout, offset, limit)?;
     let symbols = files.image_symbols(image.index)?;
     let methods = symbols
         .names
         .iter()
         .filter(|name| name.source == NameSource::ObjcMethod)
         .count();
+    let complete = symbols.complete
+        && optimization.is_ok()
+        && selrefs.iter().all(|row| row.selector.is_some())
+        && classes.iter().all(|(_, name)| name.is_some());
+    let end = offset.saturating_add(limit);
     Ok(json!({
-        "status": "complete",
+        "status": status_of(complete),
         "image": image_brief(&layout),
         "optimization": match optimization {
             Ok(value) => serde_json::to_value(value)?,
@@ -762,7 +786,10 @@ pub fn objc(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> R
         "selector_references": selrefs,
         "selector_reference_total": selref_total,
         "classes": classes.iter().map(|(address, name)| json!({"address": hex(*address), "name": name})).collect::<Vec<_>>(),
+        "class_total": class_total,
         "method_names": methods,
+        "issues": symbols.issues,
+        "next_offset": (end < selref_total.max(class_total)).then_some(end),
     }))
 }
 

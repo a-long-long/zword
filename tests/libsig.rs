@@ -21,6 +21,9 @@ use zword::libsig::format::{
 mod ask_again;
 use ask_again::Answer as _;
 
+#[path = "pe_import_fixture.rs"]
+mod pe_imports;
+
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
 
@@ -191,6 +194,98 @@ fn applied_signatures_name_functions_in_later_answers() {
     let after_clear = zword(&store, &["decompile", &id, "0x1000"]);
     assert_eq!(after_clear["pseudocode"].as_str().unwrap(), before_text);
     assert!(after_clear.get("library_signatures").is_none());
+}
+
+/// Library functions that differ only in the import they call, as objects of
+/// a COFF library name it, against an image whose tables name the slots.
+#[test]
+fn a_call_through_an_import_slot_confirms_the_function() {
+    use pe_imports::{Body, Import, Library, image, kernel32};
+    use zword::libsig::format::{RefKind, Reference};
+
+    let scratch = fixtures::Scratch::new("libsig-pe-slots");
+    let store = scratch.0.join("store");
+    let library = |name: &str, delay, import| Library {
+        name: name.to_owned(),
+        delay,
+        imports: vec![import],
+    };
+    let libraries = [
+        kernel32(),
+        library("other.dll", false, Import::Name("Beep".to_owned())),
+        library("ordinal.dll", false, Import::Ordinal(7)),
+        library("late.dll", true, Import::Name("Late".to_owned())),
+    ];
+    // One function for each import: Sleep, ExitProcess, Beep, number 7, Late.
+    let functions: Vec<_> = (0..5).map(|import| (Body::Call, import)).collect();
+    let made = image(true, &libraries, &functions);
+    let binary = scratch.0.join("imports.exe");
+    std::fs::write(&binary, &made.bytes).unwrap();
+
+    // sub rsp, 0x28; mov ecx, 1; call [slot]; add rsp, 0x28; ret
+    let mut body = vec![0x48, 0x83, 0xec, 0x28, 0xb9, 1, 0, 0, 0, 0xff, 0x15];
+    body.extend_from_slice(&[0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let masks = vec![Mask {
+        offset: 11,
+        bits: vec![0; 4],
+    }];
+    let calls = |name: &str, import: &str| Signature {
+        name: name.into(),
+        aliases: Vec::new(),
+        len: body.len() as u32,
+        hash: masked_hash(&body, &masks),
+        prefix: apply_masks(&body, &masks),
+        masks: masks.clone(),
+        refs: vec![Reference {
+            offset: 11,
+            kind: RefKind::Data,
+            adjust: 4,
+            target: format!("__imp_{import}").into_bytes(),
+        }],
+        member: "calls.obj".into(),
+    };
+    let mut set = set();
+    set.header.object_format = "coff".into();
+    set.signatures = vec![
+        calls("waits", "Sleep"),
+        calls("ends", "ExitProcess"),
+        calls("comes_late", "Late"),
+    ];
+    let set_file = scratch.0.join("calls.zls");
+    std::fs::write(&set_file, write(&set)).unwrap();
+
+    let applied = zword(
+        &store,
+        &[
+            "libsig-apply",
+            binary.to_str().unwrap(),
+            "--set-file",
+            set_file.to_str().unwrap(),
+            "--no-build-system",
+        ],
+    );
+    // The functions are too small for a match to be shown as their name.
+    assert_eq!(applied["counts"]["matched_low"], 3, "{applied}");
+    let id = applied["binary_id"].as_str().unwrap();
+    let rows = zword(&store, &["libsig-matches", id, "--limit", "20"]);
+    let row = |function: usize| {
+        let address = format!("0x{:x}", made.functions[function]);
+        rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["address"] == address.as_str())
+            .unwrap_or_else(|| panic!("no row of {address}: {rows}"))
+            .clone()
+    };
+    for (function, name) in [(0, "waits"), (1, "ends"), (4, "comes_late")] {
+        let row = row(function);
+        assert_eq!(row["name"], name, "{row}");
+        assert_eq!(row["references"]["confirmed"], 1, "{row}");
+    }
+    // Another import contradicts all three; a number decides nothing.
+    assert_eq!(row(2)["status"], "rejected", "{rows}");
+    assert_eq!(row(3)["status"], "ambiguous", "{rows}");
 }
 
 #[test]

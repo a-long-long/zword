@@ -19,7 +19,7 @@ fn plans_that_need_the_outputs_carry_them_over_their_024_key() {
         MACHO_FLOAT_CHECKS_SWEEP_PROFILE,
         MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
     ] {
-        let fresh = SnapshotCpu::Other.rendering_key(name);
+        let fresh = SnapshotCpu::Other.outputs_026_rendering_key(name);
         assert_ne!(fresh.semantic_profile & BIT, 0, "{name}");
         let mut prior = fresh.clone();
         prior.semantic_profile &= !BIT;
@@ -37,7 +37,7 @@ fn plans_that_need_the_outputs_carry_them_over_their_024_key() {
         }
         assert_eq!(prior, before_outputs_025(newest_key(profile(name))));
         assert_eq!(fresh, with_outputs_025(prior.clone()));
-        assert_eq!(fresh, current_rendering(newest_key(profile(name))));
+        assert_eq!(fresh, before_outputs_027(newest_key(profile(name))));
         assert_eq!(plan_limits(limits, &fresh), plan_limits(limits, &prior));
         assert_ne!(
             profile_id_for(limits, &fresh).unwrap(),
@@ -63,8 +63,9 @@ fn plans_that_need_the_outputs_carry_them_over_their_024_key() {
             assert!(keys.contains(&prior), "{name}");
         }
     }
-    let thumb = thumb_calls_key();
+    let thumb = outputs_025_thumb_calls_key();
     assert_eq!(thumb, with_outputs_025(returns_thumb_calls_key()));
+    assert_ne!(thumb.semantic_profile & BIT, 0);
     assert_eq!(returns_thumb_calls_key().semantic_profile & BIT, 0);
 }
 
@@ -134,11 +135,12 @@ const CURRENT_IN_024: [&str; 29] = [
 
 /// The names of 0.2.5 that analyze under `Current`. No release made a plan
 /// of one without the bit; it would be read as 0.2.4's are.
-const CURRENT_SINCE_024: [&str; 4] = [
+const CURRENT_SINCE_024: [&str; 5] = [
     GBA_SWEEP_PROFILE,
     WIIU_RPX_SWEEP_PROFILE,
     VITA_SWEEP_PROFILE,
     RAW_AARCH64_SWEEP_PROFILE,
+    DOS_SWEEP_PROFILE,
 ];
 
 /// The names whose plans analyze as one-function commands do since 0.2.5
@@ -157,8 +159,8 @@ const CURRENT_WITH_THE_LATER_OUTPUTS: &str = MACHO_EARLY_STACK_FAILURE_SWEEP_PRO
 /// without semantic bit 60 never analyzes under `Current`, which has moved
 /// since it was made: the names 0.2.4 analyzed under its own keep that one
 /// (`PreOutputs025`), and the others the earlier analyzer they name. Nor does
-/// one of 0.2.5, which has bit 60 and lacks bit 89 (`PreOutputs026`), or a new
-/// one of code that takes no bit 89.
+/// one of 0.2.5 or 0.2.6 that has bit 60 and not bit 89 (`PreOutputs026`), or
+/// one of 0.2.6 with bit 89 (`PreOutputs027`).
 ///
 /// The names are read from the source, so a version added later fails here
 /// until it is decided what its plans analyze under. One that the match in
@@ -202,7 +204,7 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
             prior == AnalysisProfile::PreOutputs025,
             decided.is_some(),
             "{at}: decide what its plans keep when `Current` moves, and list it here. If \
-             `Current` has moved since 0.2.6, `callee_reads::landing_pad_analysis_profile` \
+             `Current` has moved since 0.2.7, `callee_reads::landing_pad_analysis_profile` \
              needs a step of its own: it reads the landing pads of every plan"
         );
         // Only the v134 name has plans of two analyzers without the bit.
@@ -214,7 +216,6 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
         assert!(plain == expected, "{at}");
         // With the bit, as new plans have it.
         for cpu in outputs_025_cpus(&name) {
-            let fresh = analysis(cpu.own_rendering_key(&name))?;
             // Of the plans under the v70 name only those of ELF i386 images
             // read `Current`: the one CPU whose keys have bit 104.
             let i386 = name == SWEEP_PROFILE && *cpu == SnapshotCpu::I386;
@@ -226,25 +227,29 @@ fn no_plan_of_an_earlier_release_moves_with_current() -> Result<()> {
             };
             let released = cpu.outputs_025_rendering_key(&name);
             let marked = takes_outputs_026(&released);
-            assert_eq!(marked, cpu.own_rendering_key(&name) != released, "{at}");
+            let latest = cpu.outputs_026_rendering_key(&name);
+            assert_eq!(marked, latest != released, "{at}");
             assert!(
                 analysis(released)? == at_025,
                 "{at} {cpu:?}: a plan of 0.2.5 moves with `Current`"
             );
             let later = name == CURRENT_WITH_THE_LATER_OUTPUTS;
             assert!(marked || !later);
-            let expected = if marked && (current || later) {
-                AnalysisProfile::Current
+            let at_026 = if marked && (current || later) {
+                AnalysisProfile::PreOutputs027
             } else {
                 at_025
             };
-            assert!(fresh == expected, "{at} {cpu:?}");
+            assert!(
+                analysis(latest)? == at_026,
+                "{at} {cpu:?}: a plan of 0.2.6 moves with `Current`"
+            );
             if i386 {
                 let without = analysis(cpu.prior_rendering_key(&name))?;
                 assert!(without == prior, "{at} moves without bit 60");
             }
         }
-        // New plans that share the rules of one-function commands.
+        // New plans share the rules of one-function commands.
         for cpu in common_rules_cpus(&name) {
             assert!(analysis(cpu.rendering_key(&name))? == AnalysisProfile::Current);
         }
@@ -399,7 +404,7 @@ fn an_orbis_sweep_and_one_function_alone_show_the_same_code_at_a_landing_pad() -
     let key = manifest.profile.context("no key")?;
     assert_eq!(key, SnapshotCpu::X64.rendering_key(ORBIS_SWEEP_PROFILE));
     let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
-    let key = SnapshotCpu::X64.own_rendering_key(ORBIS_SWEEP_PROFILE);
+    let key = SnapshotCpu::X64.outputs_026_rendering_key(ORBIS_SWEEP_PROFILE);
     assert!(made_with_outputs_025(Some(&key)));
     let plan = prepare_sweep_profile(
         &fixture.root,
@@ -489,12 +494,7 @@ fn closure_plans_settle_call_cycles_with_the_bit_alone() -> Result<()> {
     ] {
         let fresh = cpu.rendering_key(name);
         assert_ne!(fresh.semantic_profile & BIT, 0, "{name}");
-        let current = if cpu == SnapshotCpu::X64 {
-            AnalysisProfile::Current
-        } else {
-            AnalysisProfile::PreOutputs026
-        };
-        assert!(analysis(fresh)? == current, "{name}");
+        assert!(analysis(fresh)? == AnalysisProfile::Current, "{name}");
         assert!(
             analysis(cpu.prior_rendering_key(name))? == AnalysisProfile::PreOutputs025,
             "{name}"
@@ -512,18 +512,19 @@ fn raw_aarch64_views_plan_a_key_of_their_own() -> Result<()> {
     assert_eq!(one_function_model(name), Some(SWEEP_PROFILE));
     let prior = SnapshotCpu::Other.prior_rendering_key(name);
     assert_eq!(one_function_key(name).as_ref(), Some(&prior));
-    let key = SnapshotCpu::Other.rendering_key(name);
-    assert_eq!(key, with_outputs_025(prior.clone()));
+    let released = with_outputs_025(prior.clone());
+    assert_eq!(SnapshotCpu::Other.outputs_026_rendering_key(name), released);
     assert_eq!(
         expression_keys(&profile(name)).collect::<Vec<_>>(),
-        [key.clone(), prior]
+        [released, prior]
     );
+    let key = SnapshotCpu::Other.rendering_key(name);
     let requested = semantic_profile_of(Some(&key));
     assert!(requested.has_shared_results());
     assert_eq!(requested.ir_schema, key.ir_schema_version);
-    // The v70 key selects another text, with the bit as well.
-    let v70 = SnapshotCpu::Other.rendering_key(SWEEP_PROFILE);
-    let v70 = semantic_profile_of(Some(&v70));
+    // The key 0.2.6 planned with, and the v70 one, which selected another text.
+    let [released, v70] = [name, SWEEP_PROFILE]
+        .map(|name| semantic_profile_of(Some(&SnapshotCpu::Other.outputs_026_rendering_key(name))));
     // cbz x0, out; ldr x0, [x0]; out: ret, and a leaf that adds.
     for code in [
         &[0xb400_0040_u32, 0xf940_0000, 0xd65f_03c0][..],
@@ -546,14 +547,14 @@ fn raw_aarch64_views_plan_a_key_of_their_own() -> Result<()> {
             None,
         )?;
         graph.format = "raw_firmware".to_owned();
-        // No sweep key asks for the call-site evidence of a one-function
-        // answer (bit 12), which is not part of the text.
-        let one = semantic_profiles::for_graph(semantic_profiles::current(), &graph).id;
-        assert_eq!(
-            semantic_profiles::for_graph(requested, &graph).id,
-            one & !0x1000
-        );
-        assert_ne!(semantic_profiles::for_graph(v70, &graph).id, one & !0x1000);
+        let selected = |request| semantic_profiles::for_graph(request, &graph).id;
+        let one = selected(semantic_profiles::current());
+        assert_eq!(selected(requested), one);
+        // The plan of 0.2.6 did not ask for the call-site evidence of a
+        // one-function answer (bit 12), which is not part of the text.
+        let one = one & !(0x1000 | semantic_profiles::OUTPUTS_027_PROFILE_OFFSET);
+        assert_eq!(selected(released), one);
+        assert_ne!(selected(v70), one);
     }
     Ok(())
 }
@@ -573,6 +574,7 @@ fn every_new_plan_carries_the_outputs_over_its_024_key() {
         PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE,
         COFF_X64_OBJECT_SWEEP_PROFILE,
         RAW_AARCH64_SWEEP_PROFILE,
+        DOS_SWEEP_PROFILE,
         ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE,
         ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE,
         AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE,
@@ -684,11 +686,11 @@ fn every_new_plan_carries_the_outputs_over_its_024_key() {
     // The marked kernel plans.
     for (fresh, prior) in [
         (
-            current_rendering(prelinked_key()),
+            before_outputs_027(prelinked_key()),
             before_outputs_025(prelinked_key()),
         ),
         (
-            current_rendering(fileset_starts_key()),
+            before_outputs_027(fileset_starts_key()),
             before_outputs_025(fileset_starts_key()),
         ),
         (fileset_x1_ldg_key(), prior_fileset_x1_ldg_key()),
@@ -720,7 +722,7 @@ fn retired_plans_keep_their_keys() {
             "{name}"
         );
     }
-    let v198 = current_rendering(fileset_x1_key());
+    let v198 = before_outputs_027(fileset_x1_key());
     assert_eq!(v198.semantic_profile & BIT, 0);
     assert!(writable_kernel_key(&v198));
     assert!(!writable_kernel_key(&with_outputs_025(v198)));
@@ -767,7 +769,7 @@ fn sweeps_of_intel_macho_files_show_the_switches_of_one_function_alone() -> Resu
         fixture.binary_id = id;
         for entry in [GUARDED, MASKED] {
             let (analyzer, swept) = swept(&fixture, &plan.sweep_id, entry)?;
-            assert!(analyzer.ends_with("+reachable-disassembly-outputs-026-v1"));
+            assert!(analyzer.ends_with("+reachable-disassembly-outputs-027-v1"));
             assert_eq!(swept.matches("switch (").count(), 1, "{swept}");
             assert_eq!(swept.matches("case ").count(), 4, "{swept}");
             assert!(!swept.contains("__jump_indirect"), "{swept}");

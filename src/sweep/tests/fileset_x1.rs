@@ -80,8 +80,10 @@ fn v200_requires_both_the_exact_fileset_key_and_the_matching_view() -> Result<()
         change(&mut bad);
         assert!(!valid_fileset_x1_key(&bad));
     }
-    // Under the v117 name only v200 may request the tag layer.
-    let v143 = SnapshotCpu::Other.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+    // Under the v117 name only v200 may add the tag layer to a request of the
+    // name's own.
+    let v143 =
+        SnapshotCpu::Other.outputs_026_rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     assert!(valid_fileset_x1_key(&v143));
     let mut tagged = v143.clone();
     tagged.semantic_profile |= 1 << 109;
@@ -284,7 +286,7 @@ fn v198_keeps_v117_rendering_and_excludes_v196_ordered_starts() -> Result<()> {
     let (name, cpu) = fileset_profile(&parent, 0)?;
     assert_eq!(name, MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     assert_eq!(cpu, SnapshotCpu::Other);
-    let mut expected = cpu.own_rendering_key(name);
+    let mut expected = cpu.outputs_026_rendering_key(name);
     assert_eq!(
         expected.discovery.as_deref(),
         Some(MACHO_UNWIND_STARTS_DISCOVERY)
@@ -574,7 +576,7 @@ fn v198_refuses_impossible_keys_even_with_matching_seals_and_ids() -> Result<()>
         let changes: &[fn(&mut ProfileKey)] = &[
             |k| k.semantic_profile &= !(1 << 63),
             |k| k.semantic_profile &= !(1 << 117),
-            |k| k.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned()),
+            |k| k.discovery = None,
             |k| k.name = MACHO_ARM64E_X1_SWEEP_PROFILE.to_owned(),
             |k| k.callee_sources = None,
             |k| k.ir_schema_version += 1,
@@ -601,6 +603,30 @@ fn v198_refuses_impossible_keys_even_with_matching_seals_and_ids() -> Result<()>
             assert!(sweep_progress(root, id, &sid).is_err());
             assert!(read_sweep_page(root, id, &sid, 0, 1).is_err());
         }
+        // The discovery marker of ordinary arm64e members does not go with the
+        // request of v198. That of a new plan is the same for every view, so
+        // with this marker the key is one of theirs, and the run of the sweep
+        // refuses the image.
+        let mut other = key;
+        other.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned());
+        assert_eq!(valid_fileset_x1_key(&other), v200);
+        if !v200 {
+            continue;
+        }
+        let sid = profile_id_for(limits, &other)?;
+        prepare_sweep_directories(root, id, &sid)?;
+        let dir = sweep_dir(root, id, &sid)?;
+        let path = dir.join("manifest.json");
+        link_sealed_plan(&dir, &path, id, &sid, other, original.discovery, false)?;
+        let error = SweepRunner::open(root, id, &sid)?
+            .run(1, || {
+                ImageSource::resolve_in_store(root, &view.path)?.open()
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not match the sweep"),
+            "{error:#}"
+        );
     }
     Ok(())
 }

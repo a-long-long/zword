@@ -101,6 +101,15 @@ impl Memory for ImageMemory<'_> {
             .ok()
             .map(|read| read.bytes)
     }
+
+    fn pe_import(&self, address: u64) -> Option<matcher::PeImport<'_>> {
+        let index = self.0.pe_import_index().ok()??;
+        index.contains_key(&address).then(|| {
+            index
+                .name(address)
+                .map_or(matcher::PeImport::Nameless, matcher::PeImport::Name)
+        })
+    }
 }
 
 /// What `apply_signatures` does.

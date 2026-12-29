@@ -30,6 +30,15 @@ pub(crate) use aarch64_system_ir::TINDEX;
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 pub(crate) mod mips_delay;
+#[path = "mz_forms.rs"]
+mod mz_forms;
+#[path = "mz_ir.rs"]
+mod mz_ir;
+pub(crate) use mz_forms::is_string_instruction;
+pub(crate) use mz_ir::{
+    bounded_call as dos_call, interrupt_changes as dos_interrupt_changes,
+    return_note as dos_return_note,
+};
 #[path = "x86_16_ir.rs"]
 pub(crate) mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
@@ -925,11 +934,7 @@ fn read_graph_has_modeled_dit(graph: &FunctionGraph) -> bool {
             instruction.size == 4
                 && instruction.address.is_multiple_of(4)
                 && instruction.flow != "invalid"
-                && instruction
-                    .bytes
-                    .as_str()
-                    .get(6..)
-                    .is_some_and(|high| high.eq_ignore_ascii_case("d5"))
+                && matches!(instruction.bytes.as_slice(), [_, _, _, 0xd5])
                 && decode_hex_into(&instruction.bytes, &mut bytes) == Some(4)
                 && aarch64_ir::is_dit_word(u32::from_le_bytes(bytes))
         })
@@ -957,8 +962,8 @@ fn read_graph_has_aarch64_vector_compare_add(graph: &FunctionGraph) -> bool {
                     && instruction.address.is_multiple_of(4)
                     && instruction.flow != "invalid"
                     && matches!(
-                        instruction.bytes.as_str().as_bytes(),
-                        [_, _, _, _, _, _, b'0' | b'2' | b'4' | b'6', b'e' | b'E']
+                        instruction.bytes.as_slice(),
+                        [_, _, _, 0x0e | 0x2e | 0x4e | 0x6e]
                     )
                     && decode_hex_into(&instruction.bytes, &mut bytes) == Some(4)
                     && aarch64_ir::is_integer_compare_add_or_umov(u32::from_le_bytes(bytes))
@@ -1093,15 +1098,15 @@ fn numbered_name(names: &[&'static str; 32], prefix: char, number: u32) -> Regis
 }
 
 thread_local! {
-    /// The shared names of `x0` to `x31` and `sp`, and of `v0` to `v31`,
-    /// once the thread has named each: the table's own, found without
-    /// hashing the name again.
-    static AARCH64_NAMES: std::cell::RefCell<[[Option<RegisterName>; 33]; 2]> =
-        const { std::cell::RefCell::new([const { [const { None }; 33] }; 2]) };
+    /// The shared names of `x0` to `x31` and `sp`, of `v0` to `v31`, and of
+    /// the general registers of x86-64, once the thread has named each: the
+    /// table's own, found without hashing the name again.
+    static NUMBERED_NAMES: std::cell::RefCell<[[Option<RegisterName>; 33]; 3]> =
+        const { std::cell::RefCell::new([const { [const { None }; 33] }; 3]) };
 }
 
 fn cached_name(set: usize, slot: usize, name: &'static str) -> RegisterName {
-    AARCH64_NAMES.with(|names| {
+    NUMBERED_NAMES.with(|names| {
         names.borrow_mut()[set][slot]
             .get_or_insert_with(|| RegisterName::new(name))
             .clone()
@@ -1344,23 +1349,12 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         return 64;
     }
     if matches!(
-        root,
-        "rax"
-            | "rbx"
-            | "rcx"
-            | "rdx"
-            | "rsp"
-            | "rbp"
-            | "rsi"
-            | "rdi"
-            | "r8"
-            | "r9"
-            | "r10"
-            | "r11"
-            | "r12"
-            | "r13"
-            | "r14"
-            | "r15"
+        root.as_bytes(),
+        [b'r', b'a'..=b'd', b'x']
+            | [b'r', b's' | b'b', b'p']
+            | [b'r', b's' | b'd', b'i']
+            | [b'r', b'8' | b'9']
+            | [b'r', b'1', b'0'..=b'5']
     ) {
         return 64;
     }
@@ -1373,8 +1367,21 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
 /// lifted instruction names it. An operand has at most 128 bits.
 pub(crate) const X86_MEMORY_OPERAND: &str = "src";
 
+/// What the roots of the registers of a DOS program begin with. The 16-bit
+/// registers of an NE module have roots of 64 bits; these have their own 16.
+/// The text shows them without it ([`shown_root`]).
+pub(crate) const DOS_ROOT: &str = "dos_";
+
+/// The name the text gives a register.
+pub(crate) fn shown_root(root: &str) -> &str {
+    root.strip_prefix(DOS_ROOT).unwrap_or(root)
+}
+
 /// [`register_root_bits`] by the name's set.
 fn named_root_bits(root: &str) -> u8 {
+    if root.starts_with(DOS_ROOT) {
+        return 16;
+    }
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
@@ -1839,6 +1846,12 @@ pub enum FlagRule {
     /// CF and OF are set if the signed full-width product does not fit in
     /// the signed operand width. SF, ZF, AF and PF become undefined.
     X86SignedMultiply,
+    /// The same for `mul`: CF and OF are set if the unsigned full-width
+    /// product does not fit in the operand width.
+    X86UnsignedMultiply,
+    /// Every arithmetic flag becomes undefined (`div`, `idiv`). The operands
+    /// say nothing.
+    X86Undefined,
     /// ROL or ROR of the left operand by the right (count) operand. The
     /// count is masked to 6 bits for a 64-bit operand and 5 bits otherwise.
     /// A masked count of zero preserves every flag. Otherwise CF is the
@@ -2581,8 +2594,7 @@ impl CallConvention {
             Self::X86_16Cdecl => matches!(root, "sp" | "bx" | "si" | "di" | "bp"),
             Self::X86_16(call) => {
                 matches!(root, "sp" | "bx" | "si" | "di" | "bp")
-                    || (call.keeps_segment_selectors()
-                        && matches!(root, "ds" | "es" | "ss"))
+                    || (call.keeps_segment_selectors() && matches!(root, "ds" | "es" | "ss"))
                     || call.keeps_extra_register(root)
             }
         }
@@ -2605,8 +2617,7 @@ impl CallConvention {
             // Win16 callees preserve DS, ES and SS; CS may change on a far call.
             Self::X86_16Cdecl => matches!(segment, "ds" | "es" | "ss"),
             Self::X86_16(call) => {
-                matches!(segment, "ds" | "es" | "ss")
-                    || call.keeps_extra_segment_base(segment)
+                matches!(segment, "ds" | "es" | "ss") || call.keeps_extra_segment_base(segment)
             }
             _ => false,
         }
@@ -3141,6 +3152,113 @@ pub enum X86SystemOp {
     /// documented convention, an assumption about the kernel (on FreeBSD
     /// RDX may also hold a second result).
     LinuxSystemCall,
+    /// `INT` in a plain DOS program, for a service of DOS or the PC BIOS
+    /// that comes back to the next instruction (`crate::mz`). It reads the
+    /// general registers, DS, ES and memory, where a service takes its
+    /// arguments. A bounded opaque effect in the same instruction lists
+    /// what may change. `service` is the AH of an `int 21h` where it is a
+    /// proven constant.
+    DosInterrupt { vector: u8, service: Option<u8> },
+    /// An `INT` that ends a DOS program or never comes back. AX and DX hold
+    /// the service, the exit code and the memory a resident program keeps.
+    DosExit { vector: u8, service: Option<u8> },
+    /// A string instruction of a DOS program, with its repeat prefix. It
+    /// counts in CX, SI and DI, and reads `source` in place of DS where a
+    /// prefix names another segment. A repeated comparison that runs zero
+    /// times keeps the flags.
+    DosString {
+        op: X86StringOp,
+        element_bits: u16,
+        repeat: X86Repeat,
+        source: Option<DosSegment>,
+    },
+}
+
+/// Whether an [`Effect::X86CountBranch`] can count in `counter`: RCX or ECX
+/// of 64-bit code, CX of 16-bit NE code, or its DOS-program root `dos_cx`.
+pub(crate) fn is_loop_counter(counter: &RegisterSlice) -> bool {
+    counter.low_bit == 0
+        && match counter.root.as_str() {
+            "rcx" => matches!(counter.bits, 32 | 64),
+            "cx" | "dos_cx" => counter.bits == 16,
+            _ => false,
+        }
+}
+
+/// The segment a string instruction of a DOS program reads through.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DosSegment {
+    Es,
+    Cs,
+    Ss,
+    Fs,
+    Gs,
+}
+
+impl X86SystemOp {
+    /// The registers an operation of a DOS program reads.
+    pub(crate) fn dos_reads(self) -> Vec<&'static str> {
+        match self {
+            Self::DosInterrupt {
+                vector: 0x21,
+                service: Some(ah),
+            } if let Some(service) = crate::mz_services::service(ah) => std::iter::once("dos_ax")
+                .chain(service.reads.iter().map(|register| register.name()))
+                .collect(),
+            Self::DosInterrupt { .. } => {
+                vec![
+                    "dos_ax", "dos_bx", "dos_cx", "dos_dx", "dos_si", "dos_di", "dos_bp", "dos_ds",
+                    "dos_es",
+                ]
+            }
+            Self::DosExit { .. } => vec!["dos_ax", "dos_dx"],
+            Self::DosString {
+                op, repeat, source, ..
+            } => {
+                let mut reads = Vec::with_capacity(6);
+                if repeat != X86Repeat::None {
+                    reads.push("dos_cx");
+                }
+                // A load of one element keeps the rest of AX.
+                if op.reads_accumulator() || op == X86StringOp::Load {
+                    reads.push("dos_ax");
+                }
+                if op.reads_source_index() {
+                    reads.push("dos_si");
+                    match source {
+                        None => reads.push("dos_ds"),
+                        Some(DosSegment::Es) => reads.push("dos_es"),
+                        Some(_) => {}
+                    }
+                }
+                if op.reads_destination_index() {
+                    reads.push("dos_di");
+                    if !reads.contains(&"dos_es") {
+                        reads.push("dos_es");
+                    }
+                }
+                reads
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The registers a string instruction of a DOS program leaves changed.
+    pub(crate) fn dos_writes(self) -> Vec<&'static str> {
+        let Self::DosString { op, repeat, .. } = self else {
+            return Vec::new();
+        };
+        [
+            ("dos_cx", repeat != X86Repeat::None),
+            ("dos_ax", op == X86StringOp::Load),
+            ("dos_si", op.reads_source_index()),
+            ("dos_di", op.reads_destination_index()),
+        ]
+        .into_iter()
+        .filter_map(|(root, written)| written.then_some(root))
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -4662,17 +4780,26 @@ impl From<&String> for InstructionBytes {
 
 impl From<crate::analysis::HexText> for InstructionBytes {
     fn from(text: crate::analysis::HexText) -> Self {
-        Self::from(&*text)
+        let digits = text.digits();
+        if digits.len() > INLINE_INSTRUCTION_TEXT {
+            return Self::from(&*text);
+        }
+        let mut held = [0; INLINE_INSTRUCTION_TEXT];
+        held[..digits.len()].copy_from_slice(digits);
+        Self(InstructionText::Inline {
+            len: digits.len() as u8,
+            text: held,
+        })
     }
 }
 
 impl crate::analysis::HexArg for &InstructionBytes {
     fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
-        self.as_str().decode_into(buffer)
+        self.digits().decode_into(buffer)
     }
 
     fn decode(self) -> Option<Vec<u8>> {
-        self.as_str().decode()
+        self.digits().decode()
     }
 }
 
@@ -5626,6 +5753,9 @@ fn lift_function_with_layers(
                     | crate::mips64::MIPS64LE_ARCHITECTURE
             );
     let mut coverage = std::collections::BTreeMap::<&'static str, [usize; 3]>::new();
+    // The same of the mnemonics decoded here, in their order: a function has
+    // few, and no name is compared for each instruction.
+    let mut decoded_coverage: Vec<(Mnemonic, [usize; 3])> = Vec::new();
     // MIPS32/64: the entry whose `$t9` is the function's address, unless
     // some edge re-enters the entry block (then `$t9` may hold anything).
     let mips64_entry = if graph
@@ -5776,9 +5906,11 @@ fn lift_function_with_layers(
                         }
                         // A system call follows the kernel's convention,
                         // which the image format names.
-                        let system_call = match (graph.format.as_str(), &*record.bytes.as_str()) {
-                            ("pe", "0f05" | "cd2e") => Some(X86SystemOp::WindowsSystemCall),
-                            ("elf", "0f05") => Some(X86SystemOp::LinuxSystemCall),
+                        let system_call = match (record.bytes.as_slice(), graph.format.as_str()) {
+                            ([0x0f, 0x05] | [0xcd, 0x2e], "pe") => {
+                                Some(X86SystemOp::WindowsSystemCall)
+                            }
+                            ([0x0f, 0x05], "elf") => Some(X86SystemOp::LinuxSystemCall),
                             _ => None,
                         };
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -5795,6 +5927,10 @@ fn lift_function_with_layers(
                         // decoder over the segment-linearized address
                         // space.
                         x86_16_ir::lift_record(record, schema_version)
+                    } else if graph.architecture == crate::ne::ARCHITECTURE
+                        && graph.format == crate::mz::FORMAT
+                    {
+                        mz_ir::lift_record(record)
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
@@ -5810,9 +5946,9 @@ fn lift_function_with_layers(
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
-                        let op = match &*record.bytes.as_str() {
-                            "cd29" => Some(X86SystemOp::FastFail),
-                            "cc" => Some(X86SystemOp::Breakpoint),
+                        let op = match record.bytes.as_slice() {
+                            [0xcd, 0x29] => Some(X86SystemOp::FastFail),
+                            [0xcc] => Some(X86SystemOp::Breakpoint),
                             _ => None,
                         };
                         if schema_version >= I386_ABI_IR_SCHEMA_VERSION
@@ -5931,17 +6067,32 @@ fn lift_function_with_layers(
                     {
                         lifted.pe_import = None;
                     }
+                    // What the analysis notes for the lift of a DOS program
+                    // is no import either.
+                    if graph.format == crate::mz::FORMAT {
+                        lifted.pe_import = None;
+                    }
                     match lifted.status {
                         LiftStatus::Exact => exact_count += 1,
                         LiftStatus::Partial => partial_count += 1,
                         LiftStatus::Opaque => opaque_count += 1,
                     }
                     if track_coverage {
-                        let mnemonic = match decoded_mnemonic {
-                            Some(mnemonic) => mnemonic.map_or(UNDECODED_MNEMONIC, mnemonic_name),
-                            None => record_mnemonic(record),
+                        let counts = match decoded_mnemonic {
+                            Some(Some(mnemonic)) => {
+                                let known = decoded_coverage
+                                    .binary_search_by_key(&(mnemonic as u32), |(one, _)| {
+                                        *one as u32
+                                    });
+                                let at = known.unwrap_or_else(|at| {
+                                    decoded_coverage.insert(at, (mnemonic, [0; 3]));
+                                    at
+                                });
+                                &mut decoded_coverage[at].1
+                            }
+                            Some(None) => coverage.entry(UNDECODED_MNEMONIC).or_default(),
+                            None => coverage.entry(record_mnemonic(record)).or_default(),
                         };
-                        let counts = coverage.entry(mnemonic).or_default();
                         counts[match lifted.status {
                             LiftStatus::Exact => 0,
                             LiftStatus::Partial => 1,
@@ -5961,6 +6112,12 @@ fn lift_function_with_layers(
             }
         })
         .collect();
+    for (mnemonic, decoded) in decoded_coverage {
+        let counts = coverage.entry(mnemonic_name(mnemonic)).or_default();
+        for (count, more) in counts.iter_mut().zip(decoded) {
+            *count += more;
+        }
+    }
     if predicated_effects {
         blocks = blocks
             .into_iter()
@@ -7399,7 +7556,8 @@ fn decode_address(
 }
 
 fn register_slice(register: Register) -> Option<RegisterSlice> {
-    let root = match register.full_register() {
+    let whole = register.full_register();
+    let root = match whole {
         Register::RAX => "rax",
         Register::RCX => "rcx",
         Register::RDX => "rdx",
@@ -7420,7 +7578,7 @@ fn register_slice(register: Register) -> Option<RegisterSlice> {
     };
     let bits = register.size().checked_mul(8)? as u8;
     Some(RegisterSlice {
-        root: root.into(),
+        root: cached_name(2, whole.number(), root),
         low_bit: if matches!(
             register,
             Register::AH | Register::CH | Register::DH | Register::BH

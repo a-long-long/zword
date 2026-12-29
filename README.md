@@ -58,7 +58,7 @@ Zword 0.2.5 has the highest Union score on all three sets among the six traditio
 
 We compared Zword 0.2.4 and 0.2.5 using only their stored C output. Union scores rose from 60.0% to **60.4%** on 34,260 eligible unoptimized functions and from 41.1% to **41.4%** on 35,173 eligible optimized functions, and stayed at **38.4%** on the 250-function sample. Exact type matches fell slightly, from 3,981 to 3,974 on unoptimized code and from 2,116 to 2,112 on optimized code; the results page says why.
 
-These scores hold for 0.2.6 too: the C it writes for all three sets is [byte-identical](benchmarks/results/whole-binary-0.2.6/README.md#the-text-is-the-same).
+These are the scores of 0.2.5. The C that 0.2.6 writes is [byte-identical](benchmarks/results/whole-binary-0.2.6/README.md#the-text-is-the-same). For 0.2.7 it is in 681 of 736 files, and under DecBench's current rules 0.2.7 has [the same Union scores](benchmarks/results/decbench-0.2.7/README.md) on all three sets.
 
 This is a local run, not an official leaderboard entry. It uses DecBench's scorer at the revision that gives the other tools' published results. Among the six tools, Zword leads on Union and GED in all three sets, on Type for the sample set and on Byte for optimized code, and shares the Byte lead on the sample set with angr. angr leads on Type and Byte for unoptimized code, and Binary Ninja on Type for optimized code. See the [full tables and method](benchmarks/results/decbench-0.2.5/README.md).
 
@@ -75,6 +75,8 @@ The task was to analyse each binary and decompile every function in it. Across e
 When decompiled functions are recompiled and run against the original machine code, **1,229 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 7.7 to 30 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured, so part of the gap to Kuna comes from the day.
 
 **0.2.6 is as fast as 0.2.5.** Run in turn on the same machine, the two took 57.2 and 56.9 seconds, and 0.2.6 writes the same text for these binaries ([check](benchmarks/results/whole-binary-0.2.6/README.md)). So the figures above, measured with 0.2.5, hold for it.
+
+**0.2.7 is about as fast as 0.2.6.** In one session it took 60.8 seconds and 0.2.6 took 59.8; alternated run by run, the two differ by 0.3%. It passes the same 1,229 replay samples ([check](benchmarks/results/whole-binary-0.2.7/README.md)).
 
 0.2.5 is slower than 0.2.4, which took **54.9 seconds** in the same session: it reads the body of each called function to show the right arguments and results. That costs 10% more time and 28% more memory. The results of earlier releases are in their own folders ([0.2.4](benchmarks/results/whole-binary-0.2.4/README.md), [0.2.3](benchmarks/results/whole-binary-0.2.3/README.md), [0.2.2](benchmarks/results/whole-binary-0.2.2/README.md)).
 
@@ -139,15 +141,15 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.5 or earlier again](docs/release-0.2.6.md#upgrading-a-store) to use them with 0.2.6.
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. With Scoop, run `scoop update zword`. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.5 or earlier again](docs/release-0.2.7.md#upgrading-a-store) to use them with 0.2.7.
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Desktop preview
 
-`zword-gui` is an optional desktop client for `zword-mcp` 0.2.6. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
+`zword-gui` is an optional desktop client for `zword-mcp` 0.2.7. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
 
-**Windows.** Download the desktop preview and matching engine archive from the 0.2.6 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the desktop preview and matching engine archive from the 0.2.7 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Install the [build prerequisites](docs/install.md#desktop-preview), then build both executables from the source root.
 
@@ -220,7 +222,7 @@ The setup command exposes a compact core catalog and lets agents discover specia
 
 ## Use it from the terminal
 
-Zword keeps its analysis in `./.zword` (or `--store DIR`) and reuses it in later commands.
+Zword keeps its analysis in `./.zword` (or `--store DIR`) and reuses it in later commands. This folder also holds a copy of each file you analyze. To delete all of it, delete the folder while no `zword` or `zword-mcp` is running. The `binary_id` in every answer is the SHA-256 of the analyzed file, so it shows which exact bytes the answer is about. For one image of a dyld shared cache or one part of a container, it is the SHA-256 of a record that names the hashes of the files it comes from.
 
 ```sh
 zword find-function ./app parse_header        # where is it?
@@ -241,11 +243,12 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 | Area | Supported |
 | --- | --- |
-| **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; 16-bit NE (Windows 3.x and OS/2 1.x); Mach-O thin, universal and fileset |
+| **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; 16-bit NE (Windows 3.x and OS/2 1.x); plain DOS `.exe` and, if you declare them, `.com` programs ([first version](docs/dos.md)); Mach-O thin, universal and fileset |
 | **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC (including the Wii U's Espresso), MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa, Motorola 68000 ([first milestone](docs/m68k.md)) |
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |
+| **Firmware** | Intel HEX, Motorola S-record and UF2 files of Cortex-M, 32-bit ARM, AArch64 and 68000 programs ([limits](docs/apple-firmware.md#intel-hex-s-record-and-uf2-files)); raw images of the same processors |
 | **Consoles** | PS1, PS2 and PS3 executables, Wii U RPX and RPL ([limits](docs/wiiu.md)), [PlayStation Vita](docs/playstation-vita.md) modules (unencrypted SELF and SCE ELF), original Xbox XBE, PlayStation 1–5 disc and package formats, and [Game Boy Advance ROMs](docs/gba.md) |
 | **Analysis** | Whole-binary function discovery; typed C pseudocode with recovered structs, arrays, switches and loops; cross-references; callers and callees; strings and their users; imports and exports; C++ classes and vtables; Go runtime tables; MSVC, Itanium, Rust and Swift demangling |
 
@@ -253,7 +256,7 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 ## Documentation
 
-[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [16-bit NE](docs/ne-16bit.md) · [Game Boy Advance](docs/gba.md) · [Wii U](docs/wiiu.md) · [PlayStation Vita](docs/playstation-vita.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [16-bit NE](docs/ne-16bit.md) · [DOS programs](docs/dos.md) · [Game Boy Advance](docs/gba.md) · [Wii U](docs/wiiu.md) · [PlayStation Vita](docs/playstation-vita.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 

@@ -666,7 +666,11 @@ fn relocated_far_calls_and_jumps_name_their_graph_targets() {
     let call = record(0x1_0000);
     assert_eq!(call.flow, "call");
     assert_eq!(call.successors.as_slice(), [0x1_0005]);
-    assert!(graph.call_targets.contains(&0x2_0000), "{:?}", graph.call_targets);
+    assert!(
+        graph.call_targets.contains(&0x2_0000),
+        "{:?}",
+        graph.call_targets
+    );
     assert!(
         !graph
             .warnings
@@ -707,7 +711,11 @@ fn relocated_far_calls_and_jumps_name_their_graph_targets() {
     assert!(
         graph.blocks.iter().any(|block| block.start == 0x2_0010),
         "{:?}",
-        graph.blocks.iter().map(|block| block.start).collect::<Vec<_>>()
+        graph
+            .blocks
+            .iter()
+            .map(|block| block.start)
+            .collect::<Vec<_>>()
     );
     assert!(
         !graph
@@ -723,7 +731,8 @@ fn relocated_far_calls_and_jumps_name_their_graph_targets() {
     assert!(!text.contains("unrepresentable"), "{text}");
     // Discovery follows the same direct far targets and no longer reports
     // them as unrepresentable.
-    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     assert!(
         discovery.candidates.iter().any(|candidate| {
             candidate.address == 0x2_0000
@@ -738,7 +747,10 @@ fn relocated_far_calls_and_jumps_name_their_graph_targets() {
         discovery.candidates
     );
     assert!(
-        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        !discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unrepresentable")),
         "{:?}",
         discovery.warnings
     );
@@ -781,9 +793,13 @@ fn a_relocated_far_jump_to_an_import_is_an_unresolved_indirect_branch() {
         "{:?}",
         graph.warnings
     );
-    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     assert!(
-        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        !discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unrepresentable")),
         "{:?}",
         discovery.warnings
     );
@@ -2690,7 +2706,6 @@ fn ne_calls_with_caller_cleanup_still_show_their_stack_arguments() {
     );
 }
 
-
 #[test]
 fn ne_calls_with_no_pushed_arguments_show_an_empty_list() {
     // call far [0x0008] (KERNEL.91); retf
@@ -2706,10 +2721,7 @@ fn ne_calls_with_no_pushed_arguments_show_an_empty_list() {
     )
     .unwrap();
     let listing = decompiled(&graph);
-    assert!(
-        !listing.contains("unknown arguments"),
-        "{listing}"
-    );
+    assert!(!listing.contains("unknown arguments"), "{listing}");
     assert_eq!(first_import_call(&listing), "", "{listing}");
     assert!(
         listing.contains("// assumes: x86_16_cdecl_far at 1 call with inferred arguments"),
@@ -2739,9 +2751,9 @@ fn branch_call_module(then_push: u8, else_push: u8) -> Vec<u8> {
         0x55, 0x8b, 0xec, // push bp; mov bp,sp
         0x8b, 0x46, 0x06, // mov ax,[bp+6]
         0x85, 0xc9, // test cx,cx
-        0x74, 0x03, // jz +3 -> 0x0d
+        0x74, 0x03,      // jz +3 -> 0x0d
         then_push, // 0x0a
-        0xeb, 0x01, // 0x0b jmp +1 -> 0x0e
+        0xeb, 0x01,      // 0x0b jmp +1 -> 0x0e
         else_push, // 0x0d
         0xff, 0x1e, 0x08, 0x00, // 0x0e call far [0x0008]
         0x5d, 0xcb, // pop bp; retf
@@ -2892,22 +2904,26 @@ fn internal_callee_stack_reads_bound_the_call_arguments() {
         "unexpected call effects: {:?}",
         call.effects
     );
-    let earlier = crate::ir::lift_function_for_schema(
-        &graph,
-        crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION,
+    let earlier =
+        crate::ir::lift_function_for_schema(&graph, crate::ir::X86_16_WIDE_FORMS_IR_SCHEMA_VERSION);
+    assert!(
+        earlier
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(
+                |instruction| instruction.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::AbiCall {
+                        convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
+                            stack_slots: None,
+                            ..
+                        }),
+                        ..
+                    }
+                ))
+            )
     );
-    assert!(earlier.blocks.iter().flat_map(|block| &block.instructions).any(
-        |instruction| instruction.effects.iter().any(|effect| matches!(
-            effect,
-            Effect::AbiCall {
-                convention: crate::ir::CallConvention::X86_16(crate::ir::X86_16Call {
-                    stack_slots: None,
-                    ..
-                }),
-                ..
-            }
-        ))
-    ));
     let listing = decompiled(&graph);
     let arguments = call_arguments(&listing, "sub_20000");
     assert!(arguments.contains("bx"), "{listing}");
@@ -3043,7 +3059,10 @@ fn zero_segment_ne_module_is_a_resource_only_image() {
     let metadata = read_ne_metadata_from_bytes(&file, &module);
     assert_eq!(metadata.status, "complete");
     assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
-    let table = metadata.resource_table.as_ref().expect("the resource table");
+    let table = metadata
+        .resource_table
+        .as_ref()
+        .expect("the resource table");
     assert_eq!(table.alignment_shift, 4);
     assert_eq!(table.groups, 2);
     assert_eq!(table.resources, 3);
@@ -3064,7 +3083,8 @@ fn zero_segment_ne_module_is_a_resource_only_image() {
         Some(crate::ne::RESOURCE_ONLY_MESSAGE)
     );
     assert!(image.resource_only());
-    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     assert_eq!(
         discovery.status,
         crate::discovery::DiscoveryStatus::Unsupported
@@ -3095,7 +3115,10 @@ fn zero_segment_ne_module_is_a_resource_only_image() {
     assert_eq!(ne.status, "complete");
     assert!(ne.warnings.is_empty(), "{:?}", ne.warnings);
     let table = ne.resource_table.as_ref().expect("the resource table");
-    assert_eq!((table.groups, table.resources, table.status), (2, 3, "read"));
+    assert_eq!(
+        (table.groups, table.resources, table.status),
+        (2, 3, "read")
+    );
 
     // A module with a segment is still an ordinary NE image.
     let ordinary = open(&entry_module()).unwrap();
@@ -3118,7 +3141,10 @@ fn truncated_ne_resource_table_is_reported_partial() {
         metadata.warnings,
         ["the NE resource table is truncated".to_owned()]
     );
-    let table = metadata.resource_table.as_ref().expect("the resource table");
+    let table = metadata
+        .resource_table
+        .as_ref()
+        .expect("the resource table");
     assert_eq!(table.groups, 1);
     assert_eq!(table.resources, 1);
     assert_eq!(table.status, "partial");
@@ -3160,7 +3186,8 @@ fn callee_write_summary_keeps_state_the_callee_never_writes() {
         graph
             .warnings
             .iter()
-            .any(|warning| warning.contains("ne callee writes: ") && warning.contains("0x20000 none")),
+            .any(|warning| warning.contains("ne callee writes: ")
+                && warning.contains("0x20000 none")),
         "{:?}",
         graph.warnings
     );
@@ -3174,10 +3201,12 @@ fn callee_write_summary_keeps_state_the_callee_never_writes() {
         .flat_map(|block| &block.instructions)
         .find(|instruction| instruction.address == 0x1_0000)
         .expect("call");
-    let [crate::ir::Effect::AbiCall {
-        convention: CallConvention::X86_16(native),
-        ..
-    }] = call.effects.as_slice()
+    let [
+        crate::ir::Effect::AbiCall {
+            convention: CallConvention::X86_16(native),
+            ..
+        },
+    ] = call.effects.as_slice()
     else {
         panic!("unexpected call effects: {:?}", call.effects);
     };
@@ -3240,10 +3269,12 @@ fn callee_write_summary_names_written_registers_and_flags() {
         .flat_map(|block| &block.instructions)
         .find(|instruction| instruction.address == 0x1_0000)
         .expect("call");
-    let [crate::ir::Effect::AbiCall {
-        convention: CallConvention::X86_16(native),
-        ..
-    }] = call.effects.as_slice()
+    let [
+        crate::ir::Effect::AbiCall {
+            convention: CallConvention::X86_16(native),
+            ..
+        },
+    ] = call.effects.as_slice()
     else {
         panic!("unexpected call effects: {:?}", call.effects);
     };
@@ -3290,10 +3321,12 @@ fn an_import_call_keeps_segment_selectors_but_not_caller_saved_state() {
         .flat_map(|block| &block.instructions)
         .find(|instruction| instruction.address == 0x1_0000)
         .expect("call");
-    let [crate::ir::Effect::AbiCall {
-        convention: CallConvention::X86_16(native),
-        ..
-    }] = call.effects.as_slice()
+    let [
+        crate::ir::Effect::AbiCall {
+            convention: CallConvention::X86_16(native),
+            ..
+        },
+    ] = call.effects.as_slice()
     else {
         panic!("unexpected call effects: {:?}", call.effects);
     };
@@ -3355,7 +3388,11 @@ fn a_literal_far_call_with_a_chained_selector_fixup_resolves_its_target() {
         .expect("call");
     assert_eq!(call.flow, "call");
     assert_eq!(call.successors.as_slice(), [0x1_0005]);
-    assert!(graph.call_targets.contains(&0x2_0010), "{:?}", graph.call_targets);
+    assert!(
+        graph.call_targets.contains(&0x2_0010),
+        "{:?}",
+        graph.call_targets
+    );
     assert!(
         !graph
             .warnings
@@ -3367,7 +3404,8 @@ fn a_literal_far_call_with_a_chained_selector_fixup_resolves_its_target() {
     let transfer = call.pe_import.as_deref().expect("relocation annotation");
     assert_eq!(transfer.target.library.text, "");
     assert_eq!(transfer.target.slot_address, 0x2_0010);
-    let discovery = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
     assert!(
         discovery.candidates.iter().any(|candidate| {
             candidate.address == 0x2_0010
@@ -3382,7 +3420,10 @@ fn a_literal_far_call_with_a_chained_selector_fixup_resolves_its_target() {
         discovery.candidates
     );
     assert!(
-        !discovery.warnings.iter().any(|warning| warning.contains("unrepresentable")),
+        !discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unrepresentable")),
         "{:?}",
         discovery.warnings
     );
@@ -3508,10 +3549,12 @@ fn a_nested_direct_call_contributes_its_callees_writes() {
         .flat_map(|block| &block.instructions)
         .find(|instruction| instruction.address == 0x1_0000)
         .expect("call");
-    let [crate::ir::Effect::AbiCall {
-        convention: CallConvention::X86_16(native),
-        ..
-    }] = call.effects.as_slice()
+    let [
+        crate::ir::Effect::AbiCall {
+            convention: CallConvention::X86_16(native),
+            ..
+        },
+    ] = call.effects.as_slice()
     else {
         panic!("unexpected call effects: {:?}", call.effects);
     };

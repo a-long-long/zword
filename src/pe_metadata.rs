@@ -9,6 +9,8 @@ use std::{
 
 use crate::image::input::ImageInput;
 
+#[cfg(test)]
+mod export_name_tests;
 mod import_index;
 
 pub(crate) use import_index::{
@@ -17,7 +19,14 @@ pub(crate) use import_index::{
 };
 
 pub const MAX_PAGE: usize = 256;
-const MAX_NAME: usize = 1024;
+/// Bytes of one name with its terminator. Microsoft's compiler replaces a
+/// decorated name longer than 4,096 characters by a hash of it.
+const MAX_NAME: usize = 4097;
+/// The bound of releases up to 0.2.6 ([`refused_by_earlier_readers`]).
+const EARLIER_MAX_NAME: usize = 1024;
+/// What a page says once when `name_error` of some row says the rest.
+const UNREAD_NAME: &str = "an entry has no readable name: see name_error of its row";
+const UNREAD_FORWARDER: &str = "a forwarded export whose target could not be read is left out";
 const MAX_IMPORT_ENTRIES: usize = 262_144;
 const MAX_EXPORT_NAMES: usize = 262_144;
 const MAX_EXPORT_SCAN: usize = 16_384;
@@ -51,6 +60,13 @@ pub enum PeImportTable {
     /// pointer of a far call or far jump (`crate::ne`). The slot is the
     /// patched pointer; the file offsets are 0.
     NeRelocation,
+    /// Not a PE table and no import: what a DOS program as a whole says of
+    /// one instruction (`crate::mz`). The slot is the address a relocated
+    /// far call or jump leads to, or the segment word a relocation patches
+    /// as the file stores it. A name instead is the reason why the
+    /// instruction is not followed or not modeled. The lookup offset holds
+    /// what the function around it says (`crate::mz::Facts`).
+    DosProgram,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +93,9 @@ pub struct PeImport {
     pub ordinal: Option<u16>,
     pub hint: Option<u16>,
     pub name: Option<PeString>,
+    /// Why neither a name nor an ordinal is given here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -100,6 +119,9 @@ pub struct PeDelayImport {
     pub hint: Option<u16>,
     pub hint_file_offset: Option<u64>,
     pub name: Option<PeString>,
+    /// Why neither a name nor an ordinal is given here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -118,6 +140,9 @@ pub struct PeExport {
     pub name_pointer_file_offset: Option<u64>,
     pub name_ordinal_file_offset: Option<u64>,
     pub name: Option<PeString>,
+    /// Why the name of an export that has one is missing here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_error: Option<String>,
     pub target_rva: u32,
     /// The preferred virtual address of the target (`ImageBase` plus
     /// `target_rva`). Absent for a forwarder, whose RVA names a string.
@@ -262,6 +287,7 @@ struct Pe {
     thunk_size: u32,
     image_base: u64,
     layout: Layout,
+    max_name: usize,
 }
 
 fn word(data: &[u8], offset: usize) -> u16 {
@@ -287,6 +313,7 @@ impl Pe {
             thunk_size: 0,
             image_base: 0,
             layout,
+            max_name: MAX_NAME,
         };
         if pe.file_len < 2 || pe.read::<2>(0)? != *b"MZ" {
             return Ok(None);
@@ -451,14 +478,19 @@ impl Pe {
             .unwrap()
             .1
             .min(maximum)
-            .min(MAX_NAME as u64) as usize;
+            .min(self.max_name as u64) as usize;
         let mut text = Vec::new();
         self.file
             .read_until_zero(file_offset, bytes as u64, &mut text)?;
         ensure!(
-            text.pop() == Some(0) && !text.is_empty(),
-            "invalid or overlong PE string"
+            text.pop() == Some(0),
+            if bytes == self.max_name {
+                "PE string longer than is read"
+            } else {
+                "unterminated PE string"
+            }
         );
+        ensure!(!text.is_empty(), "empty PE string");
         ensure!(text.is_ascii(), "non-ASCII PE metadata string");
         Ok(PeString {
             text: String::from_utf8(text)?,
@@ -494,6 +526,53 @@ impl<T> PePage<T> {
             None => message.to_owned(),
         });
     }
+
+    /// Why one entry has no name, if `read` says so. Such an entry costs
+    /// itself and not the rest of the table; a failed read of the file is an
+    /// error.
+    fn unread(&mut self, read: Result<()>) -> Result<Option<String>> {
+        match read {
+            Ok(()) => Ok(None),
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some() => Err(error),
+            Err(error) => {
+                if !(self.diagnostic.as_deref()).is_some_and(|said| said.contains(UNREAD_NAME)) {
+                    self.partial(UNREAD_NAME);
+                }
+                Ok(Some(format!("{error:#}")))
+            }
+        }
+    }
+}
+
+/// What an entry of an import lookup table says.
+#[derive(Default)]
+struct ImportEntry {
+    ordinal: Option<u16>,
+    hint: Option<u16>,
+    hint_file_offset: Option<u64>,
+    name: Option<PeString>,
+}
+
+impl ImportEntry {
+    /// Read the entry `value`. Addresses in it count from `base`. After an
+    /// error the fields read before it are set.
+    fn read(&mut self, pe: &mut Pe, value: u64, ordinal_flag: u64, base: u64) -> Result<()> {
+        if value & ordinal_flag != 0 {
+            ensure!(
+                value & !(ordinal_flag | 0xffff) == 0,
+                "reserved PE import ordinal bits are set"
+            );
+            self.ordinal = Some(value as u16);
+            return Ok(());
+        }
+        ensure!(value <= 0x7fff_ffff, "invalid PE import name address");
+        let rva = delay_rva(value, base)?;
+        let hint_file_offset = pe.map(rva, 3)?;
+        self.hint = Some(word(&pe.read::<2>(hint_file_offset)?, 0));
+        self.hint_file_offset = Some(hint_file_offset);
+        self.name = Some(pe.string(rva + 2, u64::MAX)?);
+        Ok(())
+    }
 }
 
 fn read_page<T>(
@@ -521,6 +600,11 @@ fn read_page_from_file<T>(
         "PE page limit must be in 1..={MAX_PAGE}"
     );
     let mut page = PePage::new(offset, limit);
+    if crate::mz::probe(&mut &file).is_ok_and(|header| header.is_some()) {
+        page.status = "unsupported";
+        page.diagnostic = Some("this is a plain DOS program, which has no PE tables".into());
+        return Ok(page);
+    }
     // A page is one answer read from the file: nothing stored depends on it.
     let result = match Pe::parse(file.into(), Layout::Loaded) {
         Ok(Some(mut pe)) => scan(&mut pe, &mut page),
@@ -711,27 +795,8 @@ fn scan_delay_import_rows(
                 return Ok(());
             }
             let lookup_value = lookup_row.thunk_value;
-            let (ordinal, hint, hint_file_offset, name) = if lookup_value & ordinal_flag != 0 {
-                ensure!(
-                    lookup_value & !(ordinal_flag | 0xffff) == 0,
-                    "reserved PE delay import ordinal bits are set"
-                );
-                (Some(lookup_value as u16), None, None, None)
-            } else {
-                ensure!(
-                    lookup_value <= 0x7fff_ffff,
-                    "invalid PE delay import name address"
-                );
-                let name_rva = delay_rva(lookup_value, image_base)?;
-                let hint_file_offset = pe.map(name_rva, 3)?;
-                let hint = word(&pe.read::<2>(hint_file_offset)?, 0);
-                (
-                    None,
-                    Some(hint),
-                    Some(hint_file_offset),
-                    Some(pe.string(name_rva + 2, u64::MAX)?),
-                )
-            };
+            let mut entry = ImportEntry::default();
+            let name_error = page.unread(entry.read(pe, lookup_value, ordinal_flag, image_base))?;
             page.records.push(PeDelayImport {
                 library: library.clone(),
                 descriptor_rva,
@@ -748,10 +813,11 @@ fn scan_delay_import_rows(
                 iat_value: iat_row.thunk_value,
                 bound: bound_row,
                 unload: unload_row,
-                ordinal,
-                hint,
-                hint_file_offset,
-                name,
+                ordinal: entry.ordinal,
+                hint: entry.hint,
+                hint_file_offset: entry.hint_file_offset,
+                name: entry.name,
+                name_error,
             });
             cursor += 1;
         }
@@ -896,9 +962,15 @@ mod delay_tests {
         pages(&bytes, "partial", |path| {
             let page = delay_imports(path, 0, 2)?;
             assert_eq!(page.status, "partial");
-            assert_eq!(page.records.len(), 1);
+            // The entry costs itself, not the rows of the table.
+            assert_eq!(page.records.len(), 2);
+            assert_eq!(page.records[0].name.as_ref().unwrap().text, "Named");
+            assert_eq!(page.records[0].name_error, None);
+            let unread = &page.records[1];
+            assert!(unread.ordinal.is_none() && unread.name.is_none());
+            assert!(unread.name_error.as_ref().unwrap().contains("ordinal bits"));
             assert_eq!(page.next_offset, None);
-            assert!(page.diagnostic.unwrap().contains("ordinal bits"));
+            assert_eq!(page.diagnostic.as_deref(), Some(UNREAD_NAME));
             Ok(())
         })?;
         put32(&mut bytes, 0x200, 3);
@@ -1283,6 +1355,35 @@ pub(crate) fn read_import_index(file: ImageInput) -> Result<Option<PeImportIndex
     import_index::read(file, 8, Layout::Declared)
 }
 
+/// Whether releases up to 0.2.6 refused the export or the import table of
+/// this image for a single entry, such as a name longer than they read. What
+/// such a release stored about the image lacks every name of that table.
+/// False for a file that is no PE image.
+pub(crate) fn refused_by_earlier_readers(file: ImageInput) -> bool {
+    let Ok(Some(mut pe)) = Pe::parse(file, Layout::Declared) else {
+        return false;
+    };
+    pe.max_name = EARLIER_MAX_NAME;
+    let mut exports = PeExportPage::new(0, MAX_EXPORT_SCAN);
+    scan_exports(&mut pe, &mut exports).is_err()
+        || exports.records.iter().any(|row| row.name_error.is_some())
+        || (exports.diagnostic.as_deref()).is_some_and(|said| said.contains(UNREAD_FORWARDER))
+        || import_index::refused_within_earlier_bounds(&mut pe)
+}
+
+/// Whether the export table of this image is read, in part if need be.
+pub(crate) fn exports_are_read(file: ImageInput) -> bool {
+    read_exports_for_discovery(file, MAX_EXPORT_SCAN).is_ok()
+}
+
+/// As [`exports_are_read`], for the import tables.
+pub(crate) fn imports_are_read(file: ImageInput) -> bool {
+    let Ok(Some(mut pe)) = Pe::parse(file, Layout::Declared) else {
+        return false;
+    };
+    import_index::read_tables(&mut pe).is_ok()
+}
+
 /// The same index for a PE32 image (4-byte slots), for the 32-bit x86 call
 /// evidence of `crate::x86_32_abi`. The image's shared index stays PE32+
 /// only, so every earlier profile reads PE32 images as it did.
@@ -1521,19 +1622,8 @@ fn scan_ordinary_import_rows(
                 library = Some(pe.string(library_rva, u64::MAX)?);
             }
             let library = library.as_ref().unwrap();
-            let (ordinal, hint, name) = if lookup_value & ordinal_flag != 0 {
-                ensure!(
-                    lookup_value & !(ordinal_flag | 0xffff) == 0,
-                    "reserved PE import ordinal bits are set"
-                );
-                (Some(lookup_value as u16), None, None)
-            } else {
-                ensure!(lookup_value <= 0x7fff_ffff, "invalid PE import name RVA");
-                let name_rva = lookup_value as u32;
-                let hint_offset = pe.map(name_rva, 3)?;
-                let hint = word(&pe.read::<2>(hint_offset)?, 0);
-                (None, Some(hint), Some(pe.string(name_rva + 2, u64::MAX)?))
-            };
+            let mut entry = ImportEntry::default();
+            let name_error = page.unread(entry.read(pe, lookup_value, ordinal_flag, 0))?;
             page.records.push(PeImport {
                 library: library.clone(),
                 descriptor_file_offset,
@@ -1542,9 +1632,10 @@ fn scan_ordinary_import_rows(
                 lookup_value,
                 iat_rva,
                 iat_file_offset,
-                ordinal,
-                hint,
-                name,
+                ordinal: entry.ordinal,
+                hint: entry.hint,
+                name: entry.name,
+                name_error,
             });
             cursor += 1;
         }
@@ -1648,16 +1739,33 @@ fn scan_exports(pe: &mut Pe, page: &mut PeExportPage) -> Result<()> {
         }
         let name_pointer_file_offset = name_index.map(|index| names + index as u64 * 4);
         let name_ordinal_file_offset = name_index.map(|index| ordinals + index as u64 * 2);
-        let name = if let Some(offset) = name_pointer_file_offset {
-            let name_rva = dword(&pe.read::<4>(offset)?, 0);
-            Some(pe.string(name_rva, u64::MAX)?)
+        let forwarder = if target_rva >= dir.rva && u64::from(target_rva) < dir_end {
+            match pe.string(target_rva, dir_end - u64::from(target_rva)) {
+                Ok(forwarder) => Some(forwarder),
+                Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                    return Err(error);
+                }
+                // Without its text the row would read as an export of code
+                // or data at an address inside the export directory.
+                Err(_) => {
+                    if !(page.diagnostic.as_deref())
+                        .is_some_and(|said| said.contains(UNREAD_FORWARDER))
+                    {
+                        page.partial(UNREAD_FORWARDER);
+                    }
+                    continue;
+                }
+            }
         } else {
             None
         };
-        let forwarder = if target_rva >= dir.rva && u64::from(target_rva) < dir_end {
-            Some(pe.string(target_rva, dir_end - u64::from(target_rva))?)
+        let (name, name_error) = if let Some(offset) = name_pointer_file_offset {
+            let name_rva = dword(&pe.read::<4>(offset)?, 0);
+            let mut name = None;
+            let read = pe.string(name_rva, u64::MAX).map(|read| name = Some(read));
+            (name, page.unread(read)?)
         } else {
-            None
+            (None, None)
         };
         page.records.push(PeExport {
             directory_file_offset,
@@ -1668,6 +1776,7 @@ fn scan_exports(pe: &mut Pe, page: &mut PeExportPage) -> Result<()> {
             name_pointer_file_offset,
             name_ordinal_file_offset,
             name,
+            name_error,
             target_rva,
             target_address: forwarder
                 .is_none()

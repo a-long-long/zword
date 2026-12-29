@@ -166,6 +166,7 @@ fn decode(
             entries,
             skipped_empty: 0,
             skipped_shared_start: 0,
+            skipped_removed: 0,
         },
         warning,
     ))

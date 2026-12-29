@@ -594,6 +594,10 @@ fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
         return Unknowns::Call(CallConvention::MipsO32);
     }
     let effects = instruction.effects.as_slice();
+    // A call of a DOS program, with what it may change.
+    if crate::ir::dos_call(effects) {
+        return Unknowns::Bounded;
+    }
     let any = |test: fn(&Effect) -> bool| effects.iter().any(test);
     if any(|effect| {
         matches!(
@@ -933,7 +937,9 @@ impl Cfg {
                             matches!(
                                 effect,
                                 Effect::X86System {
-                                    op: X86SystemOp::Breakpoint | X86SystemOp::Halt
+                                    op: X86SystemOp::Breakpoint
+                                        | X86SystemOp::Halt
+                                        | X86SystemOp::DosExit { .. }
                                 } | Effect::Call { .. }
                                     | Effect::AbiCall { .. }
                             ) || matches!(
@@ -1267,6 +1273,15 @@ fn direct_value_bits(value: &Value) -> Option<u16> {
             Location::Memory { bits, .. } => Some(*bits),
         },
         _ => None,
+    }
+}
+
+/// [`direct_value_bits`] of a part of a division, which DOS programs compute
+/// from two registers or by an extension.
+fn division_bits(value: &Value) -> Option<u16> {
+    match value {
+        Value::Binary { bits, .. } | Value::Extend { bits, .. } => Some(*bits),
+        value => direct_value_bits(value),
     }
 }
 
@@ -2025,7 +2040,7 @@ impl<S: Sink> Lower<'_, S> {
                 signed,
                 remainder,
             } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if division_bits(left) != Some(32) || division_bits(right) != Some(32) {
                     return Err(Stop::Malformed);
                 }
                 let left = self.value(left, depth)?;
@@ -2572,7 +2587,7 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if !crate::ssa::count_branch_counter(counter) {
+                if !crate::ir::is_loop_counter(counter) {
                     return Err(Stop::Malformed);
                 }
                 let count = self.read_slice(counter)?;
@@ -2695,6 +2710,9 @@ impl<S: Sink> Lower<'_, S> {
                 op: X86SystemOp::Syscall
                     | X86SystemOp::WindowsSystemCall
                     | X86SystemOp::LinuxSystemCall
+                    | X86SystemOp::DosInterrupt { .. }
+                    | X86SystemOp::DosExit { .. }
+                    | X86SystemOp::DosString { .. }
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
@@ -3249,7 +3267,7 @@ fn value_reads<'a>(
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             Value::MipsDivide { left, right, .. } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if division_bits(left) != Some(32) || division_bits(right) != Some(32) {
                     return Err(Stop::Malformed);
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);
@@ -3968,6 +3986,22 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     segment: segment.to_owned(),
                 }));
                 writes.extend([Variable::Flags, Variable::Memory]);
+            }
+            X86SystemOp::DosInterrupt { .. } | X86SystemOp::DosExit { .. } => {
+                reads.extend(op.dos_reads().into_iter().map(register));
+                reads.insert(Variable::Memory);
+            }
+            X86SystemOp::DosString { op: string, .. } => {
+                reads.extend(op.dos_reads().into_iter().map(register));
+                reads.extend([Variable::Memory, Variable::DirectionFlag]);
+                writes.extend(op.dos_writes().into_iter().map(register));
+                if string.writes_memory() {
+                    writes.push(Variable::Memory);
+                }
+                if string.compares() {
+                    reads.insert(Variable::Flags);
+                    writes.push(Variable::Flags);
+                }
             }
             X86SystemOp::Breakpoint
             | X86SystemOp::UndefinedOpcode
@@ -4846,8 +4880,12 @@ impl<'a> Builder<'a> {
                 float_tails: Vec::new(),
                 float_handed: Vec::new(),
                 joined_lanes: false,
+                copied_unknowns: false,
+                dos_program: false,
+                one_path_result: None,
                 void_leftovers: Vec::new(),
                 device_memory: false,
+                inside_frame: false,
                 leftovers: None,
                 made_room: Vec::new(),
             },
@@ -5387,7 +5425,12 @@ impl<'a> Builder<'a> {
                     .and_then(return_kind)
                     .unwrap_or(ReturnKind::X86);
                 let integer = match kind {
-                    ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
+                    ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")).or_else(|| {
+                        self.float_sites
+                            .sixteen_bit_result
+                            .then(|| lookup("dos_ax"))
+                            .flatten()
+                    }),
                     ReturnKind::Mips => lookup("mips_r2"),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
                         .or_else(|| lookup("arm_r0"))

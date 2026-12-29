@@ -252,8 +252,20 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.declared_void(callee)
     }
 
-    fn no_result(&self, address: u64) -> Option<super::void_callees::NoResult> {
-        self.inner.no_result(address)
+    fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+        self.inner.runtime_void(callee)
+    }
+
+    fn no_result(&self, address: u64, runtime: bool) -> Option<super::void_callees::NoResult> {
+        self.inner.no_result(address, runtime)
+    }
+
+    fn keeps_result(&self, address: u64, runtime: bool) -> bool {
+        self.inner.keeps_result(address, runtime)
+    }
+
+    fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+        self.inner.keeps_registers(address, asked)
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -404,6 +416,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
 
     fn guarded_reads(&self, address: u64, convention: CallConvention) -> Option<(u32, bool)> {
         self.inner.guarded_reads(address, convention)
+    }
+
+    fn list_reads(&self, address: u64, convention: CallConvention, wanted: u32) -> Option<u32> {
+        self.inner.list_reads(address, convention, wanted)
     }
 
     fn used_reads(

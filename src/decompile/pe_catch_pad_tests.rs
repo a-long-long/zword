@@ -115,6 +115,47 @@ fn each_landing_pad_is_a_routine_entered_from_its_lsda_row() {
     assert!(text[first..second].contains("sp + 0x10"), "{text}");
 }
 
+/// The text of a function whose table is not followed says so in one line in
+/// front (semantic bit 88), and nothing else of it changes. The warnings are
+/// spelled out: they are in stored graphs.
+#[test]
+fn an_exception_table_that_is_not_followed_is_named_in_the_text() {
+    for (warning, reason) in [
+        (
+            "Mach-O typed LSDA personality binding is unverified",
+            "it names types of exceptions to catch, and its personality routine is not one that is known from a system library",
+        ),
+        (
+            "Mach-O exception cleanup call-site limit reached",
+            "it has more call sites than are followed",
+        ),
+    ] {
+        let mut graph = graph();
+        graph.exception_cleanup = None;
+        graph.warnings = vec![warning.to_owned()];
+        let before = pipeline::run(
+            &graph,
+            &pipeline::Context::for_profile(profile::before_outputs_027()),
+        )
+        .decompilation;
+        assert!(!before.text().contains("exception"), "{}", before.text());
+        let now = run(&graph);
+        assert_eq!(
+            now.text(),
+            format!(
+                "// exception table not read: {reason}; the code that runs when an exception is thrown is not shown\n{}",
+                before.text()
+            )
+        );
+        assert_eq!(before.status, DecompilationStatus::Partial);
+        assert_eq!(now.status, DecompilationStatus::Partial);
+        assert_eq!(reasons(&now), reasons(&before));
+        // Another reason to be partial says nothing of a table.
+        graph.warnings = vec!["Mach-O exception cleanup exceeds remaining graph limits".to_owned()];
+        assert!(!run(&graph).text().contains("exception table"));
+    }
+}
+
 #[test]
 fn a_terminal_call_in_a_detached_pad_is_not_a_trap() {
     let mut graph = graph();

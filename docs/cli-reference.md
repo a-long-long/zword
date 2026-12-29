@@ -150,13 +150,13 @@ For dyld caches, `dyld-image` reports the selected embedded Mach-O header, comma
 
 For universal Mach-O, `macho-slice-select` and the `select_macho_slice` MCP tool create an 80-byte view backed by the imported universal binary. Use the view ID for targeted analysis and sweeps at the original virtual addresses. `macho-slice-bytes` and `read_macho_slice_bytes` return bounded pages with offsets into both the slice and the parent. Use `materialize-slice` when you need a standalone thin file.
 
-A universal file (or its binary ID) given directly to `sweep-prepare`, `sweep-run`, `sweep-export`, `functions` or a one-call command is analyzed through one slice, and the reply's `image_selection` says which: `slice_index`, `architecture`, the view's `binary_id`, `selected_by` (`default` or `request`), and every slice with `cpu_type`, `cpu_subtype` and `analyzable` (`yes`, `no` with a `reason`, or `not_checked`). With no slice named, the default is the first slice that opens as a thin image in the order arm64e, arm64, x86_64, x86_64h, then the others in table order; the order does not depend on the host, so a file selects the same slice and the same results on every machine. Name a slice with `--image <architecture or index>` on a one-call command (MCP: `image`), or with `macho-slice-select` for the sweep and navigation commands. An arm64e.x1 slice (`cpu_subtype` 0x8000000c) is eligible in the fallback group when none of the four preferred architectures opens. A slice that the default search did not need to open is `not_checked`. A selected arm64e.x1 slice and a thin image of that subtype both use arm64e analysis with the x1 extensions (sweep v184). For arm64e.x1 cache images, see [dyld shared cache support](dyld-shared-cache.md).
+A universal file (or its binary ID) given directly to `sweep-prepare`, `sweep-run`, `sweep-export`, `functions`, `decompile-at` or a one-call command is analyzed through one slice, and the reply's `image_selection` says which: `slice_index`, `architecture`, the view's `binary_id`, `selected_by` (`default` or `request`), and every slice with `cpu_type`, `cpu_subtype` and `analyzable` (`yes`, `no` with a `reason`, or `not_checked`). With no slice named, the default is the first slice that opens as a thin image in the order arm64e, arm64, x86_64, x86_64h, then the others in table order; the order does not depend on the host, so a file selects the same slice and the same results on every machine. Name a slice with `--image <architecture or index>` on a one-call command (MCP: `image`), or with `macho-slice-select` for the sweep and navigation commands. An arm64e.x1 slice (`cpu_subtype` 0x8000000c) is eligible in the fallback group when none of the four preferred architectures opens. A slice that the default search did not need to open is `not_checked`. A selected arm64e.x1 slice and a thin image of that subtype both use arm64e analysis with the x1 extensions (sweep v184). For arm64e.x1 cache images, see [dyld shared cache support](dyld-shared-cache.md).
 
 `symbols` (MCP `read_symbols`) pages the ELF and Mach-O symbol tables. For a thin Mach-O image or a slice view, `--view imports` and `--view exports` also read the export trie, the chained fixups import table or bind opcodes, and the indirect symbol table, and join their entries by name: each row lists its `sources` with table, index and file offset, its weak, re-export and stub-and-resolver `flags`, and for an import the stub and pointer slots it is bound into (`bindings`). A damaged or unsupported table is a table `state` and a `partial` page, not a shorter list. [Agent workflow](agent-workflow.md) describes the fields.
 
 For a clear ARMv7 Mach-O, an `armv7_macho_entry` record identifies the observed tagged entry and a verified Thumb interval. Pass its canonical `start` to `decompile` or `decompile-at` on the thin image or retained view. This route analyzes the bounded entry and records direct calls without following their off-window destinations. The result remains partial where ARMv7 Darwin arguments or ABI effects are unresolved. Use the canonical address and returned pins to reopen the graph and pseudocode.
 
-For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` page their respective tables with original file offsets. An export that is not a forwarder also gives its virtual address, `target_address`. For an ARM64X, ARM64EC or x86 CHPE hybrid image, `inspect` includes a `pe_hybrid` section containing the code map with each range's architecture (ARM64, ARM64EC, x64, x86) and file offset, the entry-point ranges, redirections, auxiliary IATs, the extra x64 runtime functions and the x64 view that the ARM64X dynamic relocations describe, with `partial_reasons` for rows that do not check. Sweeps of ARM64X images from profile v121, `analyze`, `decompile` and `instructions-at` decode each range with its own instruction set and label candidates with `code_architecture`. Delay imports include both the encoded lookup and address table values. Exports include aliases and forwarder strings. The managed `cil-control-flow` command pages transfers and target validation for one method.
+For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` page their respective tables with original file offsets. An export that is not a forwarder also gives its virtual address, `target_address`. For an ARM64X, ARM64EC or x86 CHPE hybrid image, `inspect` includes a `pe_hybrid` section containing the code map with each range's architecture (ARM64, ARM64EC, x64, x86) and file offset, the entry-point ranges, redirections, auxiliary IATs, the extra x64 runtime functions and the x64 view that the ARM64X dynamic relocations describe, with `partial_reasons` for rows that do not check. Sweeps of ARM64X images from profile v121, `analyze`, `decompile` and `instructions-at` decode each range with its own instruction set and label candidates with `code_architecture`. Delay imports include both the encoded lookup and address table values. Exports include aliases and forwarder strings. The managed `cil-control-flow` command pages transfers and target validation for one method. Names up to 4,096 bytes are read. An entry whose name cannot be read keeps its row, with the reason in `name_error`, and the page is `partial`.
 
 For PlayStation Vita SELF and SCE ELF files, `inspect` reports a `vita` object: headers, segments, relocations, and a page of imports and exports by library and NID. See [PlayStation Vita modules](playstation-vita.md).
 
@@ -185,11 +185,21 @@ zword dyld-cache <cache> <action> ...
 zword firmware <operation> <input> ...
 zword firmware inspect <flash.bin> --arch cortex-m --base <address>
 zword firmware select <flash.bin> --arch cortex-m --base <address> [--store DIR]
+zword firmware select <image.bin> --arch arm|aarch64 --base <address> [--code 0xSTART:0xEND]... [--store DIR]
+zword firmware inspect <file.hex|file.s37|file.uf2>
+zword firmware select <file.hex|file.s37|file.uf2> [--arch cortex-m|arm|aarch64|m68k|m68020] [--child N] [--store DIR]
 zword firmware select <image.bin> --arch m68k|m68020 --base <address> [--entry <address>]... [--vectors] [--abi none|gcc] [--store DIR]
 zword firmware select <megadrive.bin> [--abi none|gcc] [--store DIR]
+zword firmware select <program.com> --arch com [--store DIR]
 zword firmware select <game.gba> [--arch gba] [--base 0x2000000] [--map ROM:RAM:SIZE]... [--entry <address>[:arm|:thumb]]... [--store DIR]
 zword apple <path> <operation> [--member NAME] [--aea-key KEY] [--aea-private-key PEM] ...
 ```
+
+Intel HEX, S-record and UF2 files state their addresses, so `--base` is not
+needed. Where the file names or shows its processor, every command takes its path
+directly: `zword decompile app.hex 0x8000410`. Otherwise use `firmware select`
+with `--arch` and pass the `binary_id` it returns. See
+[the rules and limits](apple-firmware.md#intel-hex-s-record-and-uf2-files).
 
 For a little-endian Cortex-M flash dump with its vector table at file offset zero,
 pass the address corresponding to that offset. For example, for an STM32 dump
@@ -212,6 +222,28 @@ Flash after the first two words can contain code, data, and more vectors; no
 other handlers or RAM regions are inferred. `--arch arm` retains its existing
 raw ARM instruction interpretation.
 
+For a raw image of an ARMv7-A or ARMv7-R processor, which starts in A32 state,
+pass `--arch arm` with the address of its first byte. Which parts are code is
+inferred page by page. If you know it, say it with `--code`:
+
+```sh
+zword firmware select image.bin --arch arm --base 0x20040000 \
+  --code 0x20040000:0x20041a00 --code 0x20042000:0x20042b98
+```
+
+Each range is two hexadecimal addresses, the end not included; repeat the option
+for several. Everything outside them is data. The view then has the
+`layout_state` `user_supplied`, and its sweeps carry a warning that the ranges
+are yours. A range that is empty, reversed, outside the image, not
+aligned (to 2 bytes for ARM, 4 for AArch64) or overlaps another is refused. Such
+a view has an ID of its own. `--code` also works with `--arch aarch64`; other
+architectures and the apps of SEP firmware refuse it.
+
+Name a Thumb function by its odd address, for example
+`zword define-function <id> --address 0x20040289`, and decompile it by the same
+address. A sweep looks for Thumb code in such an image by itself, see
+[Raw ARM images](apple-firmware.md#raw-arm-images).
+
 For a raw Motorola 68000-family image, pass `--arch m68k` (or `m68020`) with the
 address of the file's first byte, and name its code with `--entry` or, when the
 image starts with the exception vector table, `--vectors`. A Sega Mega Drive or
@@ -227,6 +259,10 @@ commands. Use `firmware select` to map code the program copies to work RAM
 program at 0x02000000 (`--base`), or to open a file whose header is not
 recognized (`--arch gba`). See
 [Game Boy Advance ROMs](gba.md).
+
+A DOS `.EXE` file opens directly. A `.COM` file has no header: declare it with
+`firmware select <program.com> --arch com`, which takes no other option. See
+[DOS programs](dos.md).
 
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
 
@@ -250,7 +286,7 @@ The seven question commands print a brief answer by default: the whole answer, i
 
 On a linked i386 ELF, `zword decompile sample.elf probe --text` can show `uint32_t stack_4` for the word four bytes above ESP at entry. If you saved a prototype, zword withholds it because the words may not correspond to its parameters, even when the counts match. A prototype from the file's DWARF is shown when the words match its parameters (see [the agent workflow](agent-workflow.md#types-and-debug-info)), and withheld otherwise. The JSON reply for the page containing the header then reports `status: "partial"` and gives the reason in `types.signature.withheld`. Use `--no-types` to see the underlying decompilation.
 
-Each command prepares what it needs inside the call: a function index from discovery and the image's name tables, a quick reference index from one linear decode of the indexed functions, and a string index. Preparation checks `--budget-ms` (default 2000) between stages; a stage already started can finish after the budget, so this is not a strict wall-clock deadline. A result with `status: "preparing"` carries a progress fraction and is continued by running the same command again. `decompile` returns the whole function, and pages only when it exceeds `--max-bytes`. Function starts found by decoding, extents without a declared size, and reference rows are inferred, and results say which is which. The MCP tools `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees`, and `find_string` are the same operations. On a kernelcache, `--kext BUNDLE_ID` answers for one kext; on a dyld shared cache path, `--image` answers for one cached image by index, install name or basename (the two cannot be combined). See [the agent workflow](agent-workflow.md#one-call-tools).
+Each command prepares what it needs inside the call: a function index from discovery and the image's name tables, a quick reference index from one linear decode of the indexed functions, and a string index. Preparation checks `--budget-ms` (default 2000) between stages; a stage already started can finish after the budget, so this is not a strict wall-clock deadline. A result with `status: "preparing"` carries a progress fraction and is continued by running the same command again. `decompile` returns the whole function, and pages only when it exceeds `--max-bytes`. Function starts found by decoding, extents without a declared size, and reference rows are inferred, and results say which is which. References lead to variables without a starting value (`.bss`) too, where an instruction reads, writes or computes the address; a constant in the code that only equals such an address is not listed. The MCP tools `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees`, and `find_string` are the same operations. On a kernelcache, `--kext BUNDLE_ID` answers for one kext; on a dyld shared cache path, `--image` answers for one cached image by index, install name or basename (the two cannot be combined). See [the agent workflow](agent-workflow.md#one-call-tools).
 
 `find-function` prints its rows in `matches`, which was called `functions` before. Each row has a `kind`, a `section` (or `null` when the header tables name none), and `decompilable`, plus `decompilable_reason` when that is false. `kind` is one of four values:
 
@@ -267,7 +303,7 @@ In a full answer to a call that named a path, `input.imported` is `true` when th
 
 `sweep-export` prepares or resumes the native sweep and exports its saved pseudocode through the same verified store readers used by MCP. The destination must be a new path in an existing directory on a filesystem with hard-link support. The TSV has no header. Each row contains the hexadecimal candidate address, sweep result status, standard base64 of the UTF-8 pseudocode, and a JSON object with artifact pins and any text metadata. A row with no pseudocode has an empty third field. The command prints a JSON summary with the sweep ID, discovery and result counts, and the number of rows exported. Unsupported or failed discovery and interrupted runs that leave pending work have `exported: null`. Retry with the same store and discovery options to resume.
 
-The first `sweep-export` of a binary writes the rows while the sweep runs. It cannot always do that to the end, for example when an earlier run stored part of the results, or when more rows are finished than it may keep back while one before them is still analyzed. It then writes the file from the store after the sweep. Standard error has a line for that, `{"event":"export_from_store","reason":"…","candidate_count":N}`, and about once a second a line `{"event":"export_progress","written":N,"candidate_count":N,"elapsed_ms":N}`. A later export of a finished sweep prints the progress lines as well. The rows are the same either way.
+The first `sweep-export` of a binary writes the rows while the sweep runs. It cannot always do that to the end, for example when an earlier run stored part of the results, when the store holds other results of the file (those of an earlier release, or of functions analyzed one by one), or when more rows are finished than it may keep back while one before them is still analyzed. It then writes the file from the store after the sweep. Standard error has a line for that, `{"event":"export_from_store","reason":"…","candidate_count":N}`, and about once a second a line `{"event":"export_progress","written":N,"candidate_count":N,"elapsed_ms":N}`. A later export of a finished sweep prints the progress lines as well. The rows are the same either way.
 
 A sweep reads the code and does not apply what is known of the types. `decompile` does: it loads the DWARF of an ELF file or the matching PDB of a PE file, adds what the C++ classes tell (`Class::slot_N`, resolved virtual calls) and parameter types from C++ names, and shows saved annotations. So the text of a function can differ between the two, and its status as well. To get the text of the sweep from `decompile`:
 

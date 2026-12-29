@@ -14,11 +14,13 @@ use super::ssa_build::registers_of;
 use crate::ir::{Effect, FunctionIr};
 
 /// Whether nothing is known of how a function of `ir` is called. The 68000
-/// family has a rule of its own (`m68k_results`).
+/// family and DOS programs have rules of their own (`m68k_results`,
+/// `dos_results`).
 fn is_unknown(ir: &FunctionIr, side: &GraphSideInfo, profile: &SemanticProfile) -> bool {
     super::calls::function_convention(ir, Some(side), profile).is_none()
         && AbiId::default_for(&side.format, &side.architecture).is_none()
         && crate::m68k::Abi::for_architecture(&side.architecture).is_none()
+        && side.format != crate::mz::FORMAT
 }
 
 /// Makes `function`, built from `ir`, partial where its calling convention is

@@ -1023,6 +1023,34 @@ pub(crate) fn open_checked_lock(path: &Path) -> Result<File> {
     open_lock(path)
 }
 
+/// A locked file that is unlocked when it is dropped.
+///
+/// Closing the file is not enough on Unix: a process that another thread starts
+/// has a copy of it until `exec`, and the lock lives as long as the copy. A
+/// sweep that goes on at that moment would find its own rows claimed.
+pub(crate) struct HeldLock(File);
+
+impl HeldLock {
+    /// `file` must be locked by the caller.
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for HeldLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold claims across the caller's work and batch publication. Check the
 /// result filenames again after locking to catch any just-published rows.
 pub(crate) fn claim_batch(
@@ -1030,7 +1058,7 @@ pub(crate) fn claim_batch(
     first_index: usize,
     max_rows: usize,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<Vec<(usize, File)>> {
+) -> Result<Vec<(usize, HeldLock)>> {
     let mut statuses = scan_statuses()?;
     claim_batch_with_hint(
         claims_dir,
@@ -1047,7 +1075,7 @@ pub(crate) fn claim_batch_with_hint(
     max_rows: usize,
     statuses: &mut Vec<Option<SweepResultStatus>>,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<Vec<(usize, File)>> {
+) -> Result<Vec<(usize, HeldLock)>> {
     let mut claims = Vec::with_capacity(max_rows);
     let mut next = first_index;
     while claims.len() < max_rows {
@@ -1060,7 +1088,7 @@ pub(crate) fn claim_batch_with_hint(
             }
             let claim = open_checked_lock(&claims_dir.join(format!("{index}.lock")))?;
             match io_stats::timed(Op::Lock, || claim.try_lock()) {
-                Ok(()) => claims.push((index, claim)),
+                Ok(()) => claims.push((index, HeldLock::new(claim))),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             }
@@ -1079,7 +1107,7 @@ pub(crate) fn claim_adjacent_groups_with_hint(
     max_rows: usize,
     statuses: &mut Vec<Option<SweepResultStatus>>,
     mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
-) -> Result<(Vec<usize>, Vec<File>)> {
+) -> Result<(Vec<usize>, Vec<HeldLock>)> {
     let mut rows = Vec::with_capacity(max_rows);
     let mut locks = Vec::new();
     let mut next = 0;
@@ -1097,7 +1125,7 @@ pub(crate) fn claim_adjacent_groups_with_hint(
             match io_stats::timed(Op::Lock, || lock.try_lock()) {
                 Ok(()) => {
                     rows.extend(std::iter::once(first_pending).chain(pending));
-                    locks.push(lock);
+                    locks.push(HeldLock::new(lock));
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -2454,6 +2482,33 @@ mod tests {
             claims.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             [1, 2]
         );
+        Ok(())
+    }
+
+    /// A copy of the open file, as a process that is being started has one, does
+    /// not keep a claim that was given up.
+    #[test]
+    fn dropped_claims_are_free_while_a_copy_of_the_file_is_open() -> Result<()> {
+        let staging = test_materialization()?;
+        let directory = checked_directory(staging.directory(), "claims", true)?;
+        let single = || claim_batch(&directory, 0, 1, || Ok(vec![None]));
+        let held = single()?;
+        assert_eq!(held.len(), 1);
+        let copy = held[0].1.try_clone()?;
+        assert!(single()?.is_empty());
+        drop(held);
+        assert_eq!(single()?.len(), 1);
+        drop(copy);
+
+        let group =
+            || claim_adjacent_groups_with_hint(&directory, 1, &mut vec![None], || Ok(vec![None]));
+        let (rows, held) = group()?;
+        assert_eq!(rows, [0]);
+        let copy = held[0].try_clone()?;
+        assert!(group()?.0.is_empty());
+        drop(held);
+        assert_eq!(group()?.0, [0]);
+        drop(copy);
         Ok(())
     }
 

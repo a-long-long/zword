@@ -149,6 +149,7 @@ pub(super) fn discover_x64(
         gba_data: BTreeSet::new(),
         gba_pointers: Vec::new(),
         gba_scan: super::gba::Scan::new(0),
+        raw_a32: None,
         // The x64 ranges of ARM64X images keep the padding rule of v121.
         strict_padding: false,
         frame_starts: false,

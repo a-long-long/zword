@@ -669,7 +669,7 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
         let below = profile::for_graph(profile::before_outputs_025(), &graph);
         assert_eq!(below, prior, "{format}");
-        // Bits 60 and 89 stand over it.
+        // Bits 60, 88 and 89 stand over it.
         let now = profile::for_graph(profile::current(), &graph);
         assert!(!now.has_itanium_names(), "{format}");
         let text = |dispatcher| {
@@ -693,7 +693,8 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
             prior.id
                 | profile::ITANIUM_NAMES_PROFILE_OFFSET
                 | profile::OUTPUTS_025_PROFILE_OFFSET
-                | profile::OUTPUTS_026_PROFILE_OFFSET,
+                | profile::OUTPUTS_026_PROFILE_OFFSET
+                | profile::OUTPUTS_027_PROFILE_OFFSET,
             "{format}"
         );
         let text = |dispatcher| {

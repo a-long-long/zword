@@ -15,6 +15,7 @@ pub mod document_retry;
 pub mod file_summary;
 pub mod files_sidebar;
 pub mod find;
+pub mod firmware;
 pub mod flow;
 pub mod function_list;
 pub mod global_card;

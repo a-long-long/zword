@@ -470,6 +470,7 @@ mod tests {
             SSA_PROVENANCE_PROFILE_OFFSET
                 | profile::OUTPUTS_025_PROFILE_OFFSET
                 | profile::OUTPUTS_026_PROFILE_OFFSET
+                | profile::OUTPUTS_027_PROFILE_OFFSET
         );
 
         let ask = |source: &dyn CalleeSource| {

@@ -360,9 +360,10 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
         signed: *signed,
         remainder: *remainder,
         undefined,
-        check_zero: right_word.is_none() && !undefined,
+        check_zero: right_word.is_none() && !undefined && !function.dos_program,
         check_overflow: *signed
             && !undefined
+            && !function.dos_program
             && left_word.is_none_or(|word| word == min)
             && right_word.is_none_or(|word| word == u32::MAX),
     })
@@ -785,22 +786,47 @@ pub fn returned_entry_register(
     function: &Function,
     values: &[(RetLoc, ValueId)],
 ) -> Option<(VarId, bool)> {
-    if !function.explicit_returns {
+    if !function.explicit_returns && function.one_path_result.is_none() {
+        return None;
+    }
+    // `ax` in the text of a DOS program is what the function received there.
+    if function.dos_program {
         return None;
     }
     let (RetLoc::Integer(var), value) = returned_at(function, values)? else {
         return None;
     };
     // Only a return the layer states: one that shows a value without it
-    // reaches no entry value.
-    if returned_under(function, values, false).is_some() {
+    // reaches no entry value, but for a result that one path alone sets.
+    if function.one_path_result != Some(var) && returned_under(function, values, false).is_some() {
         return None;
     }
+    received_in(function, var, value)
+}
+
+/// Whether `value` is what the function received in `var`, or (the flag) a join
+/// that some path reaches with it.
+fn received_in(function: &Function, var: VarId, value: ValueId) -> Option<(VarId, bool)> {
     let entry = |op: &Op| matches!(*op, Op::LiveIn(same) if same == var);
     if entry(&function.value(value).op) {
         return Some((var, false));
     }
     reaches(function, value, entry).then_some((var, true))
+}
+
+/// [`returned_entry_register`] for one of the places a return is laid out at,
+/// which shows the value `here` of its own path. Only a result that some paths
+/// alone set (`Function::one_path_result`) is told apart by place.
+pub fn returned_entry_register_at(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    here: Option<ValueId>,
+) -> Option<(VarId, bool)> {
+    let (var, joined) = returned_entry_register(function, values)?;
+    match here.filter(|_| function.one_path_result == Some(var)) {
+        Some(here) => received_in(function, var, here),
+        None => Some((var, joined)),
+    }
 }
 
 /// The two halves a return statement shows as a pair (the pair-results
@@ -1785,7 +1811,15 @@ fn hide_saves(
                 }
                 continue;
             }
-            if (var == sp && !back_chain)
+            // Code inside a frame has no prologue. What it stores is for the
+            // rest of the function, or for a callee that has the address. Only a
+            // `push` is still a save, of another function that it jumps to.
+            let inside = function.inside_frame
+                && !saves.is_some_and(|saves| {
+                    super::float_calls::push_of(function, id, &saves.pushes).is_some()
+                });
+            if inside
+                || (var == sp && !back_chain)
                 || (bits != width && !frame_spill)
                 || !(convention.preserves_register(root)
                     || link

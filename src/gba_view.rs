@@ -383,6 +383,7 @@ pub(crate) fn firmware(
         entries: view_entries,
         abi: None,
         platform: Some(gba::FORMAT.to_owned()),
+        container: None,
     };
     let mut published = publish_view(root, view, report)?.2;
     published["next_steps"] = json!([

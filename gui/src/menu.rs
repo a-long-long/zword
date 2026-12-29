@@ -28,6 +28,8 @@ pub enum Command {
     Settings,
     Quit,
     Open,
+    /// Ask how to open a raw firmware image.
+    OpenFirmware,
     OpenRecent(usize),
     CloseTab,
     CloseOtherTabs,
@@ -36,6 +38,12 @@ pub enum Command {
     /// discovery reorders the list while a menu is open).
     AttachSession(u64),
     DetachSession,
+    /// The open function's pseudocode, whole, as a `.c` file.
+    SavePseudocode,
+    /// Every function of the last finished analysis, as one `.c` file.
+    SaveAllPseudocode,
+    /// Stop the save that is running; nothing is written.
+    CancelSave,
     /// Names, comments and types from an IDA or Ghidra export.
     ImportInterop,
     /// A Zword annotations export, merged into the saved annotations.
@@ -167,12 +175,16 @@ impl Command {
             Command::Settings => "Settings…",
             Command::Quit => "Quit Zword",
             Command::Open => "Open…",
+            Command::OpenFirmware => "Open Firmware Image…",
             Command::OpenRecent(_) => "Open Recent",
             Command::CloseTab => "Close Tab",
             Command::CloseOtherTabs => "Close Other Tabs",
             Command::ReopenClosedTab => "Reopen Closed Tab",
             Command::AttachSession(_) => "Attach to Agent Session",
             Command::DetachSession => "Detach Session",
+            Command::SavePseudocode => "Save Pseudocode…",
+            Command::SaveAllPseudocode => "Save All Pseudocode…",
+            Command::CancelSave => "Cancel Saving",
             Command::ImportInterop => "Import from IDA/Ghidra…",
             Command::ImportAnnotations => "Import Annotations…",
             Command::LoadDebugInfo => "Load Debug Info (PDB/DWARF)…",
@@ -387,10 +399,14 @@ pub const SIMPLE: &[Command] = &[
     Command::Settings,
     Command::Quit,
     Command::Open,
+    Command::OpenFirmware,
     Command::CloseTab,
     Command::CloseOtherTabs,
     Command::ReopenClosedTab,
     Command::DetachSession,
+    Command::SavePseudocode,
+    Command::SaveAllPseudocode,
+    Command::CancelSave,
     Command::ImportInterop,
     Command::ImportAnnotations,
     Command::LoadDebugInfo,
@@ -530,6 +546,8 @@ pub struct MenuState {
     pub redo: Option<String>,
     /// An import, export or library signature run is in flight.
     pub interop_busy: bool,
+    /// The run in flight saves pseudocode: Cancel Saving stops it.
+    pub saving: bool,
     pub back: bool,
     pub forward: bool,
     pub analysis_running: bool,
@@ -791,7 +809,8 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
     }
 
     let mut file = Builder::new(state);
-    file.item(Command::Open, !modal);
+    file.item(Command::Open, !modal)
+        .item(Command::OpenFirmware, !modal);
     let mut recent = Builder::new(state);
     for (index, path) in state.recent.iter().enumerate() {
         recent.named(Command::OpenRecent(index), recent_label(path), !modal, None);
@@ -820,6 +839,13 @@ pub fn build(state: &MenuState) -> Vec<Menu> {
         sessions.named(Command::AttachSession(0), i18n::tr("No active sessions").to_owned(), false, None);
     }
     let interop = doc && !state.interop_busy;
+    file.item(Command::SavePseudocode, interop && function)
+        .item(
+            Command::SaveAllPseudocode,
+            interop && !state.analysis_running,
+        )
+        .item(Command::CancelSave, state.saving && !modal)
+        .separator();
     file.item(Command::ImportInterop, interop)
         .item(Command::ImportAnnotations, interop)
         .item(Command::LoadDebugInfo, interop)
@@ -1529,7 +1555,12 @@ mod tests {
         ] {
             assert!(!find(&menus, command).enabled, "{command:?}");
         }
-        for command in [Command::Open, Command::Settings, Command::Quit] {
+        for command in [
+            Command::Open,
+            Command::OpenFirmware,
+            Command::Settings,
+            Command::Quit,
+        ] {
             assert!(find(&menus, command).enabled, "{command:?}");
         }
         let menus = build(&state(true));
@@ -1710,6 +1741,39 @@ mod tests {
             Some(Command::ExportInterop(Export::GhidraScript))
         );
         assert_eq!(Command::from_id("export:annotations"), None);
+    }
+
+    #[test]
+    fn pseudocode_is_saved_from_file() {
+        let on = |state: &MenuState, command| find(&build(state), command).enabled;
+        let (one, all, cancel) = (
+            Command::SavePseudocode,
+            Command::SaveAllPseudocode,
+            Command::CancelSave,
+        );
+        let ready = MenuState {
+            function: true,
+            analysis_running: false,
+            ..state(true)
+        };
+        assert!(on(&ready, one) && on(&ready, all) && !on(&ready, cancel));
+        let no_function = MenuState {
+            function: false,
+            ..ready.clone()
+        };
+        assert!(!on(&no_function, one) && on(&no_function, all));
+        // The last finished analysis: not one that still runs.
+        let analyzing = MenuState {
+            analysis_running: true,
+            ..ready.clone()
+        };
+        assert!(on(&analyzing, one) && !on(&analyzing, all));
+        let saving = MenuState {
+            interop_busy: true,
+            saving: true,
+            ..ready
+        };
+        assert!(!on(&saving, one) && !on(&saving, all) && on(&saving, cancel));
     }
 
     #[test]

@@ -123,6 +123,18 @@ impl Image {
             .get_or_init(|| self.read_exiting_errors().unwrap_or_default())
     }
 
+    /// Whether an import slot of the image is bound to a name that
+    /// `is_error` takes for `error` or `error_at_line`, of whatever library.
+    pub(crate) fn imports_error(&self, is_error: impl Fn(&str) -> bool) -> bool {
+        *self.function_evidence.imports_error.get_or_init(|| {
+            let named = self.import_slots().values();
+            named
+                .filter_map(|bound| Some(&bound.name.as_ref()?.0))
+                .chain(self.loader_slots().values())
+                .any(|name| is_error(name))
+        })
+    }
+
     fn read_exiting_errors(&self) -> Option<BTreeSet<u64>> {
         const SYMBOL_BYTES: u64 = 24;
         let named: Vec<(u64, u64)> = self

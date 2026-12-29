@@ -1,6 +1,6 @@
 [package]
 name = "zword-gui"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 publish = false
 description = "Desktop client for zword-mcp over stdio and same-user sessions."
@@ -32,7 +32,9 @@ base64 = "0.23"
 # Display names in the function list: Itanium C++ and Rust symbols
 # (MIT OR Apache-2.0).
 cpp_demangle = "0.6"
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+# `system_fonts`: text in a script the bundled fonts lack (Chinese, Japanese,
+# Korean, Arabic, Thai, ...) is drawn with a font of the system.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
 egui = "0.38"
 egui_extras = "0.38"
 png = "0.18"

@@ -89,6 +89,7 @@ fn saved_tab(tab: &Tab, zoom: f32, window: Option<WindowBounds>) -> Option<Saved
         path: tab.path()?.to_path_buf(),
         workspace: tab.workspace(zoom, window),
         meta: tab.meta.clone(),
+        firmware: tab.firmware.clone(),
         ..Default::default()
     })
 }
@@ -219,6 +220,7 @@ impl ZwordApp {
                 None => Tab::dormant(&self.ctx, entry.path, entry.workspace),
             };
             tab.meta = entry.meta;
+            tab.firmware = entry.firmware;
             self.tabs.push(tab);
         }
         if !self.tabs.is_empty() {
@@ -260,6 +262,13 @@ impl ZwordApp {
         self.release_idle();
         self.load_shown(ctx, now);
         self.run_analysis_queue(ctx, now);
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && std::mem::take(&mut tab.ask_firmware)
+            && let Some(path) = tab.path().map(Path::to_path_buf)
+        {
+            let uid = tab.uid;
+            self.ask_firmware(ctx, path, Some(uid));
+        }
         if let Some(path) = self
             .tabs
             .get_mut(self.active)
@@ -322,7 +331,7 @@ impl ZwordApp {
     fn pending_for_close(&self, target: &CloseTarget) -> bool {
         self.tabs.iter().any(|tab| {
             target.includes(tab.uid)
-                && (tab.has_pending_writes() || interop::busy_for(&self.ctx, tab.uid))
+                && (tab.has_pending_writes() || interop::edits_for(&self.ctx, tab.uid).is_some())
         })
     }
 
@@ -330,7 +339,7 @@ impl ZwordApp {
         self.tabs.iter().any(|tab| {
             target.includes(tab.uid)
                 && ((tab.has_pending_writes() && !tab.write_overdue())
-                    || interop::started_for(&self.ctx, tab.uid)
+                    || interop::edits_for(&self.ctx, tab.uid)
                         .is_some_and(|at| at.elapsed() < crate::worker::OVERDUE))
         })
     }
@@ -542,6 +551,7 @@ impl ZwordApp {
     /// Drop every tab: each server is killed without waiting for it.
     pub(super) fn shut_down(&mut self) {
         self.active = 0;
+        self.firmware = None;
         self.tabs.clear();
     }
 

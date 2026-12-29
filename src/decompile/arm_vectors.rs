@@ -731,11 +731,12 @@ fn access_slots(
 
 /// The A64 word of `instruction`.
 fn a64_word(instruction: &InstructionIr) -> Option<u32> {
-    let text = std::str::from_utf8(instruction.bytes.as_bytes()).ok()?;
-    if instruction.size != 4 || text.len() != 8 {
+    if instruction.size != 4 || instruction.bytes.digits().len() != 8 {
         return None;
     }
-    Some(u32::from_str_radix(text, 16).ok()?.swap_bytes())
+    let mut word = [0; 4];
+    crate::ir::decode_hex_into(&instruction.bytes, &mut word)?;
+    Some(u32::from_le_bytes(word))
 }
 
 /// What an A64 instruction that the lift leaves opaque does, where only the

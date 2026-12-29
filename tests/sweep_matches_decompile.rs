@@ -18,6 +18,9 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "common/firmware_files.rs"]
+mod firmware_files;
+
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 fn zword(state: &Path, args: &[&str]) -> Value {
@@ -331,6 +334,76 @@ fn raw_arm32_sweep_rows_equal_one_function_answers() {
         text.contains("uint32_t sub_8000104(uint32_t arm_r0)"),
         "{text}"
     );
+}
+
+/// A raw ARM32 image and the same bytes as Intel HEX, S-records and UF2 have
+/// the same functions with the same status and text, from the sweep and one by
+/// one. Where the file shows its processor, nothing has to be passed.
+#[test]
+fn firmware_files_read_as_the_raw_image_they_hold() {
+    let raw_a32 = ["--arch", "arm", "--base", "0x20040000"];
+    let flash = ["--arch", "cortex-m", "--base", "0x08000000"];
+    for (fixture, base, view) in [
+        ("arm32_semantics/cortexm-O2.bin", 0x0800_0000, flash),
+        ("arm32_semantics/cortexm-gcc-O0.bin", 0x0800_0000, flash),
+        ("raw_arm32/thumb.bin", 0x2004_0000, raw_a32),
+        ("raw_arm32/both.bin", 0x2004_0000, raw_a32),
+    ] {
+        let store = Store::new("firmware-files");
+        let raw = select(&store, fixture, &view);
+        let raw = compare(&store, raw["binary_id"].as_str().unwrap());
+        assert!(raw.rows.len() > 2, "{fixture}");
+        assert_same(fixture, &raw);
+        let bytes = fs::read(format!("{FIXTURES}/{fixture}")).unwrap();
+        let memory = [(base, &bytes[..])];
+        for (name, file) in [
+            ("hex", firmware_files::intel_hex(&memory, None).into_bytes()),
+            ("s37", firmware_files::s_records(3, &memory, 0).into_bytes()),
+            ("uf2", firmware_files::uf2(&memory, None)),
+        ] {
+            let path = store.root.join("firmware.bin");
+            fs::write(&path, file).unwrap();
+            let path = path.to_str().unwrap();
+            let selected = store.run(&["firmware", "select", path, view[0], view[1]]);
+            let id = selected["binary_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{selected}"));
+            assert_eq!(selected["view"]["base_state"], "declared", "{selected}");
+            let read = compare(&store, id);
+            assert_same(name, &read);
+            assert_eq!(read.profile, raw.profile);
+            for (theirs, ours) in raw.rows.iter().zip(&read.rows) {
+                assert_eq!(ours, theirs, "{fixture} as {name}");
+            }
+            assert_eq!(read.rows.len(), raw.rows.len(), "{fixture} as {name}");
+        }
+    }
+}
+
+/// A raw image that starts in A32 state, with Thumb code behind it, A32 code,
+/// or both (`tests/fixtures/raw_arm32`): the starts are functions of the
+/// program, in the right instruction set, and read as alone.
+#[test]
+fn raw_a32_entry_sweep_rows_equal_one_function_answers() {
+    for (fixture, thumb) in [("thumb", 12), ("a32", 0), ("both", 8)] {
+        let store = Store::new("raw-a32");
+        let file = format!("raw_arm32/{fixture}.bin");
+        let view = ["--arch", "arm", "--base", "0x20040000"];
+        let selected = select(&store, &file, &view);
+        let id = selected["binary_id"].as_str().unwrap();
+        let compared = compare(&store, id);
+        assert!(compared.profile.ends_with("+image-sweep-v203"), "{fixture}");
+        assert_same(fixture, &compared);
+        let list = format!("{FIXTURES}/raw_arm32/{fixture}.functions.txt");
+        let list = fs::read_to_string(list).unwrap();
+        let mut found = 0;
+        for (address, ..) in &compared.rows {
+            let row = list.lines().find(|row| address[2..] == row[..8]);
+            let row = row.unwrap_or_else(|| panic!("{fixture}: {address} is no function"));
+            found += usize::from(row.contains(" thumb "));
+        }
+        assert_eq!(found, thumb, "{fixture}");
+    }
 }
 
 /// New raw AArch64 sweeps plan v212: the dispatcher, the layers and the

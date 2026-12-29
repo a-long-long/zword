@@ -534,6 +534,132 @@ fn only_passed(
         && !put_back()
 }
 
+/// The argument registers at the end of `summary`'s list whose value, as the
+/// function received it, goes nowhere but into memory, one bit each. `behind`
+/// are the registers read only behind a call that keeps them by its code
+/// (`kept_registers::read_only_behind`). Such a value may be an argument. It may
+/// also be a register that the function pushes to align the stack, or that it
+/// writes into the padding of a structure. They leave the list, with those in
+/// front of them that only keep their place, and [`handed_on`] marks them.
+pub(super) fn only_stored(
+    function: &Function,
+    calls: &CallTable,
+    summary: &mut FunctionSummary,
+    call_boundaries: bool,
+    behind: &[&str],
+) -> u32 {
+    let Some(convention) = summary.convention else {
+        return 0;
+    };
+    let registers = argument_registers(convention);
+    let listed = summary.listed_registers();
+    let on_stack = |param: &Param| matches!(param.place, ParamPlace::Stack { .. });
+    // A word on the stack comes behind all the registers.
+    if summary.has_result_address()
+        || summary.params.iter().any(on_stack)
+        || !(summary.params.iter()).any(|param| behind.contains(&param.name.as_str()))
+    {
+        return 0;
+    }
+    let used = real_uses(function, calls, call_boundaries);
+    let (mut first, mut stored) = (listed, 0);
+    for (at, param) in summary.params[..listed].iter().enumerate().rev() {
+        if registers.get(at) != Some(&param.name.as_str()) {
+            break;
+        }
+        if param.confidence != Confidence::Low {
+            let ParamPlace::Register(var) = param.place else {
+                break;
+            };
+            if !behind.contains(&param.name.as_str())
+                || !goes_only_into_memory(function, calls, &used, var)
+            {
+                break;
+            }
+            stored |= 1 << at;
+        }
+        first = at;
+    }
+    if stored != 0 {
+        summary.params.drain(first..listed);
+    }
+    stored
+}
+
+/// Whether what the function received in `var` is stored, whole or in part and
+/// also where paths meet, and has no other use: no address, no calculation, no
+/// comparison, no argument and no result. `used` are the values the function
+/// really reads ([`real_uses`]).
+fn goes_only_into_memory(
+    function: &Function,
+    calls: &CallTable,
+    used: &[bool],
+    var: VarId,
+) -> bool {
+    let values = || {
+        let values = function.values.iter().enumerate();
+        values.filter(|(id, _)| used[*id])
+    };
+    let mut held: Vec<bool> = (function.values.iter())
+        .map(|value| matches!(value.op, Op::LiveIn(entry) if entry == var))
+        .collect();
+    loop {
+        let mut more = false;
+        for (id, value) in values() {
+            let holds = |id: &ValueId| held[*id as usize];
+            if !held[id]
+                && match &value.op {
+                    Op::Phi { inputs, .. } => inputs.iter().any(|(_, input)| holds(input)),
+                    Op::Ext { v, .. } | Op::Extract { v, .. } => holds(v),
+                    Op::Insert { into, v, .. } => holds(into) || holds(v),
+                    Op::Select { t, f, .. } => holds(t) || holds(f),
+                    _ => false,
+                }
+            {
+                held[id] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let holds = |id: &ValueId| held[*id as usize];
+    let mut stored = false;
+    let mut operands = Vec::new();
+    for (id, value) in values() {
+        let otherwise = match &value.op {
+            Op::Phi { .. } | Op::Ext { .. } | Op::Extract { .. } | Op::Insert { .. } => false,
+            Op::Select { c, .. } => holds(c),
+            Op::Store { addr, v, .. } => {
+                stored |= holds(v);
+                holds(addr)
+            }
+            _ => {
+                printed_operands(function, calls, id as ValueId, &mut operands);
+                operands.iter().any(holds)
+            }
+        };
+        if otherwise {
+            return false;
+        }
+    }
+    for (index, block) in function.blocks.iter().enumerate() {
+        terminator_operands(function, calls, index as u32, &mut operands);
+        if let Terminator::Return {
+            target: Some(target),
+            ..
+        } = &block.term
+        {
+            operands.push(*target);
+        }
+        if operands.iter().any(holds) {
+            return false;
+        }
+    }
+    stored
+}
+
 /// The argument registers the text hands on to calls that may not take them
 /// and that are none of `summary`'s parameters ([`real_uses`]). The text
 /// names them, so the header declares them, marked as in the calls. Nothing
@@ -544,11 +670,15 @@ fn only_passed(
 /// are listed than the convention has, and none that is a parameter already:
 /// those of a function that also takes stack arguments include every register,
 /// and may stand behind the floating-point ones.
+///
+/// `stored` are general-purpose ones that the function only stores
+/// ([`only_stored`]).
 pub(crate) fn handed_on(
     function: &Function,
     calls: &CallTable,
     summary: &FunctionSummary,
     call_boundaries: bool,
+    stored: u32,
 ) -> Vec<UncertainParam> {
     let Some(convention) = summary.convention else {
         return Vec::new();
@@ -560,8 +690,9 @@ pub(crate) fn handed_on(
             argument_registers(convention),
             summary.listed_registers(),
             0u32,
+            stored,
         ),
-        (class_registers(convention), 0, 0),
+        (class_registers(convention), 0, 0, 0),
     ];
     let mut look = |site: &CallSite, call: &super::calls::RecoveredCall| {
         for arg in call.displayed_arguments() {
@@ -569,7 +700,7 @@ pub(crate) fn handed_on(
                 && let super::calls::ArgPlace::Register(var) = arg.place
             {
                 let name = function.var_name_ref(var);
-                for (registers, _, handed) in &mut classes {
+                for (registers, _, handed, _) in &mut classes {
                     if let Some(at) = registers.iter().position(|root| *root == name) {
                         *handed |= 1 << at;
                     }
@@ -593,8 +724,8 @@ pub(crate) fn handed_on(
     }
     let listed = |name: &str| summary.params.iter().any(|param| param.name == name);
     let mut found = Vec::new();
-    for (registers, first, handed) in classes {
-        let up_to = (u32::BITS - handed.leading_zeros()) as usize;
+    for (registers, first, handed, stored) in classes {
+        let up_to = (u32::BITS - (handed | stored).leading_zeros()) as usize;
         for (at, &name) in registers.iter().enumerate().take(up_to).skip(first) {
             if listed(name) {
                 continue;
@@ -605,7 +736,9 @@ pub(crate) fn handed_on(
                     name: name.to_owned(),
                     confidence: Confidence::Low,
                 },
-                reason: if handed & (1 << at) != 0 {
+                reason: if stored & (1 << at) != 0 {
+                    UncertainReason::Stored
+                } else if handed & (1 << at) != 0 {
                     UncertainReason::HandedOn
                 } else {
                     UncertainReason::Position
@@ -1132,11 +1265,20 @@ pub(super) fn summarize(
     }
 }
 
+/// Whether a register of unknown value that a function copied into the place of
+/// its result is one (`Function::copied_unknowns`). The `restore` at the end of a
+/// SPARC function copies `%i0` to `%o0` whether it has a result or not, and for
+/// the 68000 nobody has compared it with functions known to have none.
+pub(super) fn returns_copies(architecture: &str) -> bool {
+    architecture != crate::sparc::SPARC64_ARCHITECTURE && !crate::m68k::is_m68k(architecture)
+}
+
 /// Whether the value reaching the return register at a return is one the
 /// function produced on every path: not the register's own entry value,
 /// not an unbound result, and not a join that some path reaches with either. A
 /// function that leaves the register alone on one path does not return a
-/// value a caller could use.
+/// value a caller could use, unless its code shows that the other paths made
+/// one for the return (`Function::one_path_result`).
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     // Only an unknown, an entry value and a join need the walk below; any
     // other value is one the function produced.
@@ -1149,10 +1291,15 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     // Most walks meet a few joins: the lists stay on the stack.
     let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
     let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
+    // The values of `seen` modulo 64, so that few are looked for among them.
+    let mut marks = 0u64;
+    let (mut entry, mut own) = (false, false);
     while let Some((id, depth)) = work.pop() {
-        if seen.contains(&id) {
+        let mark = 1 << (id % 64);
+        if marks & mark != 0 && seen.contains(&id) {
             continue;
         }
+        marks |= mark;
         seen.push(id);
         match &function.value(id).op {
             // An explicit DIT read after a clobber still produces a return
@@ -1162,14 +1309,28 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
                 if matches!(
                     &function.vars[usize::from(*source)].variable,
                     Variable::Register { root } if root == "dit"
-                ) => {}
+                ) =>
+            {
+                own = true;
+            }
+            // `call f; mov rax, rcx; ret`: the function returns what `f` left
+            // in RCX, or let stand there. The text names it and says that it
+            // is not known.
+            Op::Unknown { var: source, .. } if function.copied_unknowns && *source != var => {
+                own = true;
+            }
             Op::Unknown { .. } => return false,
-            Op::LiveIn(same) if *same == var => return false,
+            Op::LiveIn(same) if *same == var => {
+                if function.one_path_result != Some(var) {
+                    return false;
+                }
+                entry = true;
+            }
             Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }
-            _ => {}
+            _ => own = true,
         }
     }
-    true
+    own || !entry
 }

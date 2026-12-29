@@ -75,7 +75,7 @@ pub(crate) const MAX_SUMMARIZED_CALLEES: usize = 64;
 /// register (the call's result), and on AArch64 the intra-procedure-call
 /// registers x16 and x17 (a linker veneer may change them), the platform
 /// register x18 and the link register.
-fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
+pub(crate) fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
     match (format, architecture) {
         ("pe", "x86_64") => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
         ("elf" | "macho", "x86_64") => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
@@ -319,6 +319,9 @@ const BRANCH_PROOFS_DEPTH: u32 = 1 << 26;
 /// The cache depth bit of a summary whose callee graph settles call cycles
 /// to the end (`analysis::call_cycles`), which answers only for that rule.
 const CYCLES_DEPTH: u32 = 1 << 25;
+/// The cache depth bit of a summary whose callee graph follows the rules of
+/// 0.2.7 (`analysis::outputs_027`), which answers only for them.
+const OUTPUTS_027_DEPTH: u32 = 1 << 24;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
 /// Instructions of a callee whose own callees are summarized in turn: the
@@ -358,7 +361,18 @@ fn summarize_at(
             } else {
                 0
             };
-            KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH | BRANCH_PROOFS_DEPTH | cycles
+            let outputs_027 = if crate::analysis::outputs_027::active() {
+                OUTPUTS_027_DEPTH
+            } else {
+                0
+            };
+            KEEPS_DEPTH
+                | SYSTEM_DEPTH
+                | AUTH_DEPTH
+                | DYLINKER_DEPTH
+                | BRANCH_PROOFS_DEPTH
+                | cycles
+                | outputs_027
         }
         Some(setting) if setting.dylinker_tables => {
             KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH
@@ -473,6 +487,12 @@ fn summarize_uncached_at(
                         if !crate::analysis::call_cycles::active() =>
                     {
                         crate::analysis::AnalysisProfile::PreOutputs025
+                    }
+                    // The rules of the caller, which is `Current` before 0.2.7.
+                    crate::analysis::AnalysisProfile::Current
+                        if !crate::analysis::outputs_027::active() =>
+                    {
+                        crate::analysis::AnalysisProfile::PreOutputs027
                     }
                     profile => profile,
                 },

@@ -2,9 +2,9 @@ use zword_gui::paths::TITLE;
 
 #[test]
 fn preview_identity_and_user_instructions_match_the_release() {
-    assert_eq!(TITLE, "Zword 0.2.6 preview");
+    assert_eq!(TITLE, "Zword 0.2.7 preview");
     let readme = include_str!("../README.md");
-    for term in ["Windows", "macOS", "Linux", "--bin zword-mcp", "0.2.6"] {
+    for term in ["Windows", "macOS", "Linux", "--bin zword-mcp", "0.2.7"] {
         assert!(readme.contains(term));
     }
     for text in [

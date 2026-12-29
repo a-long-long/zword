@@ -120,7 +120,13 @@ impl Listing<'_> {
                     .get(usize::from(*var))
                     .is_none_or(|var| var.class == value.class);
                 if whole {
-                    format!("unknown_{name}_{address:x}")
+                    let first = format!("unknown_{name}_{address:x}");
+                    super::dos_results::with_other_causes(
+                        first,
+                        self.function,
+                        value.origin,
+                        *cause,
+                    )
                 } else {
                     // One undefined bit of the tuple. Two such bits are
                     // different values, so each carries its own number.
@@ -556,6 +562,13 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::M68kConditionCodesLeft => {
             "the condition codes of a compare or test reach the return unread; they may be a result"
         }
+        IssueKind::DosValueLeftInRegister => {
+            "a value the function wrote is left in a register at the return and may be a result; the text names it behind the return, unless on some path it is unknown"
+        }
+        IssueKind::DosFlagsLeft => {
+            "the flags of a comparison, or a carry flag the function set, reach the return unread; they may be a result"
+        }
+        IssueKind::DosDirectionLeft => "the direction flag is or may be set at the return",
         IssueKind::CallArgumentNotRendered => {
             "an argument the call's format string takes is not rendered"
         }
@@ -594,6 +607,9 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         }
         IssueKind::ConventionNotKnown => {
             "the calling convention of this code is not known: parameters and a result are not shown"
+        }
+        IssueKind::ResultOnOnePath => {
+            "only some paths set the value returned; on the others the register is as the function received it"
         }
         IssueKind::FloatLeft(register) => float_left_reason(register),
         IssueKind::UsedResultNotProven => {

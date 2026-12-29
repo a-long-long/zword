@@ -506,12 +506,8 @@ fn a_summary_is_the_same_whatever_was_asked_before() {
     assert!(shared > 20, "{shared}");
 }
 
-/// How many of the summaries of the functions that a program calls hold for a
-/// greater depth than they were asked for.
-fn summaries_in_any_order(file: &'static [u8]) -> usize {
-    const PROFILE: AnalysisProfile = AnalysisProfile::I386Outputs025;
-    let open = move || Image::open_snapshot_bytes("file.exe".as_ref(), file.into()).unwrap();
-    let image = open();
+/// The functions that a small program calls directly.
+fn targets_of_calls(image: &Image) -> std::collections::BTreeSet<u64> {
     // The code of these files is less than one page.
     let mut code = [0; 0x1000];
     let start = image.info.entry.unwrap() & !0xfff;
@@ -527,8 +523,22 @@ fn summaries_in_any_order(file: &'static [u8]) -> usize {
         }
     }
     assert!(targets.len() >= 8, "{}", targets.len());
+    targets
+}
+
+/// How many of the summaries of the functions that a program calls hold for a
+/// greater depth than they were asked for.
+fn summaries_in_any_order(file: &'static [u8]) -> usize {
+    const PROFILE: AnalysisProfile = AnalysisProfile::I386Outputs025;
+    let open = move || Image::open_snapshot_bytes("file.exe".as_ref(), file.into()).unwrap();
+    let targets = targets_of_calls(&open());
     let of = |image: &Image, target: u64, depth: u32| {
-        let (summary, levels) = summarize_levels(image, target, depth, PROFILE);
+        let (summary, reach) = summarize_levels(image, target, depth, PROFILE);
+        let levels = match reach {
+            Reach::Whole(levels) => Some(levels),
+            Reach::Cut => None,
+            Reach::Alone => panic!("0x{target:x}: nothing failed"),
+        };
         assert!(levels.is_none_or(|levels| levels <= depth));
         (summary, levels)
     };
@@ -550,11 +560,72 @@ fn summaries_in_any_order(file: &'static [u8]) -> usize {
     on_a_new_thread(move || {
         for target in targets {
             for depth in 0..=NESTED_DEPTH {
+                // It finds them all, also those that stopped at their depth.
+                let before = SUMMARIZED.get();
                 let (found, _) = summarize_levels(&handle, target, depth, PROFILE);
+                assert_eq!(SUMMARIZED.get(), before, "0x{target:x} at {depth}");
                 let (alone, _) = summarize_levels(&open(), target, depth, PROFILE);
                 assert_eq!(found, alone, "0x{target:x} at {depth}");
             }
         }
     });
     shared
+}
+
+/// What a cancelled request cut short stays with its thread, and so does the
+/// summary of a caller that takes it in later.
+#[test]
+fn what_was_cut_short_reaches_no_other_thread() {
+    let (whole, cut, alone) = (Reach::Whole(1), Reach::Cut, Reach::Alone);
+    assert_eq!(Reach::Whole(0).with_callee(whole), Reach::Whole(2));
+    assert_eq!(Reach::Whole(3).with_callee(whole), Reach::Whole(3));
+    assert_eq!(whole.with_callee(cut), cut);
+    assert_eq!(cut.with_callee(whole), cut);
+    for other in [whole, cut, alone] {
+        assert_eq!(alone.with_callee(other), alone);
+        assert_eq!(other.with_callee(alone), alone);
+    }
+
+    let files: [&'static [u8]; 2] = [
+        include_bytes!("../tests/fixtures/types/pdb/m32.exe"),
+        include_bytes!("../tests/fixtures/classes/hier-msvc-i686-O2.exe"),
+    ];
+    let taken_in: usize = files.map(callers_of_what_was_cancelled).iter().sum();
+    assert!(taken_in > 0);
+}
+
+/// How many summaries took in one that a cancelled request on the same thread
+/// had cut short. No other thread may see them.
+fn callers_of_what_was_cancelled(file: &'static [u8]) -> usize {
+    use crate::decompile::cancel;
+    const PROFILE: AnalysisProfile = AnalysisProfile::I386Outputs025;
+    let open = move || Image::open_snapshot_bytes("file.exe".as_ref(), file.into()).unwrap();
+    let evidence = std::sync::Arc::<crate::image::Pe32Evidence>::default();
+    let (image, handle) = (open(), open());
+    image.reuse_pe32_evidence(&evidence);
+    handle.reuse_pe32_evidence(&evidence);
+    let targets = targets_of_calls(&image);
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    cancel::scoped(Some(token.id()), || {
+        for &target in &targets {
+            let (_, reach) = summarize_levels(&image, target, 0, PROFILE);
+            assert_eq!(reach, Reach::Alone);
+        }
+    });
+    let mut kept = 0;
+    for &target in &targets {
+        let (_, reach) = summarize_levels(&image, target, 1, PROFILE);
+        kept += usize::from(reach == Reach::Alone);
+    }
+    on_a_new_thread(move || {
+        for target in targets {
+            for depth in 0..=NESTED_DEPTH {
+                let (found, _) = summarize_levels(&handle, target, depth, PROFILE);
+                let (alone, _) = summarize_levels(&open(), target, depth, PROFILE);
+                assert_eq!(found, alone, "0x{target:x} at {depth}");
+            }
+        }
+    });
+    kept
 }

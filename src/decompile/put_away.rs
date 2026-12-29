@@ -29,6 +29,8 @@
 //!
 //! [`entry_registers`]: super::entry_registers
 
+use std::cell::{Cell, RefCell};
+
 use super::hir::{ArgLoc, CallSite, Function, Op, RetLoc, Terminator, ValueId, VarId};
 use crate::ir::{BinaryOp, CallConvention};
 
@@ -126,6 +128,19 @@ pub(super) struct Stack<'a> {
     pub(super) sp: VarId,
     /// The value that each one lies a constant above, and how far.
     places: Vec<(ValueId, i64)>,
+    /// What [`Self::finds`] said last of a memory value, with the store it was
+    /// asked for. Many loads can stand behind the same stores, so each is
+    /// passed only once for one store.
+    found: RefCell<Vec<Option<(ValueId, bool)>>>,
+    /// The last answer of [`Self::is_filled_again`], with the store.
+    filled_again: Cell<Option<(ValueId, bool)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps of [`Stack::finds`], and the bodies [`Stack::is_filled_again`]
+    /// read.
+    pub(super) static PUT_AWAY_WORK: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 impl<'a> Stack<'a> {
@@ -157,6 +172,8 @@ impl<'a> Stack<'a> {
             function,
             sp,
             places,
+            found: RefCell::default(),
+            filled_again: Cell::new(None),
         }
     }
 
@@ -187,28 +204,64 @@ impl<'a> Stack<'a> {
 
     /// Whether another store fills a part of the word of `store`.
     fn is_filled_again(&self, store: ValueId, word: Word) -> bool {
-        self.operations().any(|id| {
+        if let Some((of, again)) = self.filled_again.get()
+            && of == store
+        {
+            return again;
+        }
+        #[cfg(test)]
+        PUT_AWAY_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
+        let again = self.operations().any(|id| {
             id != store
                 && matches!(self.function.value(id).op, Op::Store { addr, v, .. }
                     if self.overlaps(word, addr, self.function.value(v).bits))
-        })
+        });
+        self.filled_again.set(Some((store, again)));
+        again
     }
 
     /// Whether the word of `store` holds in the memory `memory` what this
-    /// store put there. Behind a join it does if nothing else fills it.
-    fn finds(&self, mut memory: ValueId, store: ValueId, word: Word) -> bool {
-        loop {
-            memory = match &self.function.value(memory).op {
-                Op::Store { .. } if memory == store => return true,
+    /// store put there. Behind a join it does if nothing else fills it. `word`
+    /// is the word of `store`.
+    fn finds(&self, memory: ValueId, store: ValueId, word: Word) -> bool {
+        let mut known = self.found.borrow_mut();
+        if known.is_empty() {
+            known.resize(self.function.values.len(), None);
+        }
+        let mut at = memory;
+        let found = loop {
+            if let Some((of, found)) = known[at as usize]
+                && of == store
+            {
+                break found;
+            }
+            #[cfg(test)]
+            PUT_AWAY_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+            at = match &self.function.value(at).op {
+                Op::Store { .. } if at == store => break true,
                 Op::Store { addr, v, mem_in } => {
                     if self.overlaps(word, *addr, self.function.value(*v).bits) {
-                        return false;
+                        break false;
                     }
                     *mem_in
                 }
                 Op::Call(site) => site.mem,
-                _ => return !self.is_filled_again(store, word),
+                _ => break !self.is_filled_again(store, word),
             }
+        };
+        // All that the walk passed has the same answer.
+        let end = at;
+        at = memory;
+        loop {
+            known[at as usize] = Some((store, found));
+            if at == end {
+                return found;
+            }
+            at = match &self.function.value(at).op {
+                Op::Store { mem_in, .. } => *mem_in,
+                Op::Call(site) => site.mem,
+                _ => return found,
+            };
         }
     }
 

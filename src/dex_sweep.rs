@@ -21,7 +21,7 @@ use crate::io_stats;
 use crate::store::{Materialization, is_redirect, object_directory, trust, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
-    self, BatchRecord, Isolated, ResultIndex, StagedBatch, checked_directory,
+    self, BatchRecord, HeldLock, Isolated, ResultIndex, StagedBatch, checked_directory,
     claim_adjacent_groups_with_hint, claim_batch_with_hint, is_transient, isolate_whole_batch,
     open_checked_lock, transient_member,
 };
@@ -47,11 +47,11 @@ enum ResultStorage {
     ContiguousV2,
 }
 
-type ClaimedMethod = (usize, Option<File>);
+type ClaimedMethod = (usize, Option<HeldLock>);
 
 struct ClaimedMethods {
     rows: Vec<ClaimedMethod>,
-    _range_locks: Vec<File>,
+    _range_locks: Vec<HeldLock>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -758,7 +758,7 @@ impl Runner {
             for (((index, claim), &selector), artifact) in
                 claims.iter().zip(selectors).zip(artifacts.by_ref())
             {
-                match self.result_row(*index, claim.as_ref(), selector, artifact) {
+                match self.result_row(*index, claim.as_deref(), selector, artifact) {
                     Ok(row) => rows.push(row),
                     Err(error) => {
                         first_error.get_or_insert(error);

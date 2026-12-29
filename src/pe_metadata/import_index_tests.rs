@@ -177,13 +177,15 @@ fn rows_of_a_damaged_large_table_are_kept_and_the_gap_is_stated() -> Result<()> 
     assert!(!index.unread(image.slots[8]));
     assert_eq!(index.name(image.slots[8]), Some("Import000008"));
 
-    // Reserved ordinal bits, and a name that never ends.
+    // Reserved ordinal bits, and a name that never ends. The names behind it
+    // run into each other, and all together are longer than the tables.
     let (_, index) = damaged(|image| {
+        image.bytes.resize(image.bytes.len() + (1 << 20), 0);
         let at = lookup_of(image, 0);
         put32(&mut image.bytes, at + 4, 0x8000_0001);
         let (file, rva) = image.tables;
         let name = (get32(&image.bytes, at + 8) - rva) as usize + file;
-        image.bytes[name + 2..name + 2 + 2000].fill(b'a');
+        image.bytes[name + 2..name + 2 + MAX_NAME].fill(b'a');
     })?;
     assert!(
         index
@@ -191,7 +193,7 @@ fn rows_of_a_damaged_large_table_are_kept_and_the_gap_is_stated() -> Result<()> 
             .unwrap()
             .ends_with("imports have no readable name or ordinal")
     );
-    assert!(index.len() > 9_800);
+    assert!(index.len() > 9_600);
 
     // A library name outside the file: its rows are lost, not the others.
     let (_, index) = damaged(|image| {
@@ -263,19 +265,75 @@ fn a_library_listed_twice_says_nothing_new() -> Result<()> {
     Ok(())
 }
 
-/// An image that was refused for damage and not for its size keeps the
-/// refusal: text and graphs of released builds were made under it.
+/// One entry that cannot be read costs that entry, in a small table as in a
+/// large one. Releases up to 0.2.6 refused such a table, and what they
+/// stored about the image is known by that.
 #[test]
-fn a_small_damaged_table_is_refused_as_before() {
-    let mut image = image_of(&libraries(100, 2, false, false));
+fn a_damaged_entry_of_a_small_table_costs_that_entry() -> Result<()> {
+    let sound = image_of(&libraries(100, 2, false, false));
+    assert!(!refused_by_earlier_readers(input(&sound.bytes)));
+    let mut image = sound;
     let at = lookup_of(&image, 0);
     put32(&mut image.bytes, at, 0x7000_0000);
-    let error = index(true, &image.bytes).unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "reading PE ordinary import index: unmapped PE metadata RVA"
-    );
+    let index = index(true, &image.bytes)?.unwrap();
+    assert_eq!(index.len(), 99);
+    assert!(index.incomplete().is_some());
+    assert!(index.unread(image.slots[0]));
+    assert_eq!(index.name(image.slots[1]), Some("Import000001"));
+    assert_eq!(index.name(image.slots[99]), Some("Import000099"));
+    assert!(refused_by_earlier_readers(input(&image.bytes)));
     assert!(!exceeds_earlier_bounds(input(&image.bytes)));
+
+    // Reserved bits of an ordinal.
+    let mut image = image_of(&libraries(100, 2, false, false));
+    let at = lookup_of(&image, 0) + 8 * 3;
+    put32(&mut image.bytes, at + 4, 0x8000_0001);
+    let read = self::index(true, &image.bytes)?.unwrap();
+    assert_eq!(read.len(), 99);
+    assert!(read.unread(image.slots[3]));
+    assert!(refused_by_earlier_readers(input(&image.bytes)));
+
+    // A table that is itself broken stays refused, also with such an entry:
+    // the second library writes over the slots of the first.
+    let iat = get32(&image.bytes, image.descriptors[0] + 16);
+    let at = image.descriptors[0] + 20 + 16;
+    put32(&mut image.bytes, at, iat);
+    let error = self::index(true, &image.bytes).unwrap_err();
+    assert!(format!("{error:#}").contains("duplicate or overlapping"));
+    assert!(!refused_by_earlier_readers(input(&image.bytes)));
+    Ok(())
+}
+
+/// Names up to 4,096 bytes are read; a longer one costs itself.
+#[test]
+fn a_long_name_does_not_cost_the_others() -> Result<()> {
+    for (wide, delay) in [(true, false), (true, true), (false, false), (false, true)] {
+        for (bytes, refused, read) in [
+            (1023, false, true),
+            (1024, true, true),
+            (4096, true, true),
+            (4097, true, false),
+        ] {
+            let mut library = kernel32();
+            library.delay = delay;
+            library.imports.insert(1, Import::Name("n".repeat(bytes)));
+            let image = image(wide, &[library], &[(Body::Call, 0)]);
+            let index = index(wide, &image.bytes)?.unwrap();
+            let case = format!("{bytes} bytes, wide {wide}, delay {delay}");
+            let named = |slot: usize| index.name(image.slots[slot]).map(str::len);
+            assert_eq!(named(0), Some("Sleep".len()), "{case}");
+            assert_eq!(named(1), read.then_some(bytes), "{case}");
+            assert_eq!(named(2), Some("ExitProcess".len()), "{case}");
+            assert_eq!(index.incomplete().is_none(), read, "{case}");
+            assert_eq!(index.unread(image.slots[1]), !read, "{case}");
+            assert_eq!(
+                refused_by_earlier_readers(input(&image.bytes)),
+                refused,
+                "{case}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// How long one hostile image may take, in an unoptimized build too.
@@ -327,19 +385,21 @@ fn hostile_tables_end_at_a_bound() {
     let index = hostile(&image.bytes);
     assert!(index.incomplete().is_some());
 
-    // 40,000 names of the greatest length: 40 MiB of text.
-    let long = "n".repeat(MAX_NAME - 1);
-    let image = image_of(&[Library {
-        name: "long.dll".to_owned(),
-        delay: false,
-        imports: vec![Import::Name(long); 40_000],
-    }]);
-    let index = hostile(&image.bytes);
-    assert_eq!(
-        index.incomplete(),
-        Some("the names are longer than are read")
-    );
-    assert!(index.len() > 30_000);
+    // 40,000 names of 1,023 bytes and 10,000 of the greatest length: 40 MiB of
+    // text.
+    for (bytes, names, read) in [(1023, 40_000, 30_000), (MAX_NAME - 1, 10_000, 8_000)] {
+        let image = image_of(&[Library {
+            name: "long.dll".to_owned(),
+            delay: false,
+            imports: vec![Import::Name("n".repeat(bytes)); names],
+        }]);
+        let index = hostile(&image.bytes);
+        assert_eq!(
+            index.incomplete(),
+            Some("the names are longer than are read")
+        );
+        assert!(index.len() > read);
+    }
 
     // A directory that claims every descriptor its section can hold.
     let mut image = image_of(&libraries(200_000, 1, false, true));

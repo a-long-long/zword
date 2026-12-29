@@ -42,6 +42,7 @@ use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
 use super::literals::{Reserved, Shape, Shown, StringWindow, Uses};
 use super::protos;
+use crate::ir::{decode_hex, decode_hex_into};
 
 /// Bytes of the code scanned for landing instructions per image.
 const MAX_LANDING_SCAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -346,21 +347,16 @@ pub(crate) fn computed(
         else {
             return false;
         };
-        let Some(bytes) = decode_hex(instruction.bytes.as_str()) else {
+        let mut buffer = [0; 32];
+        let Some(size) = decode_hex_into(&instruction.bytes, &mut buffer) else {
             return false;
         };
-        !bytes.windows(4).any(|window| window == needle)
+        let holds = |bytes: &[u8]| bytes.windows(4).any(|window| window == needle);
+        match buffer.get(..size) {
+            Some(bytes) => !holds(bytes),
+            None => decode_hex(&instruction.bytes).is_some_and(|bytes| !holds(&bytes)),
+        }
     })
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let text = text.as_bytes();
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
 }
 
 /// The rendering of one constant no constant-literal rule printed.

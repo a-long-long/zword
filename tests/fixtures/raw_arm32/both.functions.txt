@@ -1,0 +1,14 @@
+20040000 arm _start
+20040010 arm reset
+20040100 thumb main
+20040158 thumb callback
+20040160 thumb length
+20040178 arm hash
+200401b0 thumb mix
+200401f0 thumb on_read
+20040208 thumb on_write
+20040234 arm on_reset
+2004025c thumb on_error
+20040288 arm apply
+200402bc thumb leftover
+200402f8 arm leftover_too

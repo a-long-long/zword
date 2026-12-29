@@ -26,6 +26,7 @@ use crate::{
         Materialization, default_max_input_bytes, object_directory, sync_directory, trust,
         validate_binary_id,
     },
+    sweep_results::HeldLock,
 };
 
 mod batch;
@@ -316,7 +317,7 @@ impl StagedDexArtifacts {
 pub(crate) struct DexArtifactPublication {
     directory_to_sync: Option<PathBuf>,
     shared_directory_to_sync: Option<PathBuf>,
-    _locks: Vec<File>,
+    _locks: Vec<HeldLock>,
 }
 
 pub(crate) fn sync_sweep_artifact_wave<'a>(
@@ -417,7 +418,7 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
                     let file =
                         open_method_lock(&MethodPaths::lock_path(&directory, selector, profile))?;
                     file.lock()?;
-                    file
+                    HeldLock::new(file)
                 }
             };
             locks.push(lock);
@@ -496,17 +497,17 @@ pub(crate) fn stage_sweep_batch_with_snapshot(
 
 pub(crate) enum SweepMethodLock {
     Opened(File),
-    Acquired(File),
+    Acquired(HeldLock),
 }
 
 impl SweepMethodLock {
-    fn acquire(self) -> Result<File> {
+    fn acquire(self) -> Result<HeldLock> {
         match self {
             Self::Opened(file) => {
                 file.lock()?;
-                Ok(file)
+                Ok(HeldLock::new(file))
             }
-            Self::Acquired(file) => Ok(file),
+            Self::Acquired(lock) => Ok(lock),
         }
     }
 }
@@ -541,7 +542,7 @@ pub(crate) fn try_lock_sweep_methods(
         let selector = (class_index as usize, method_index);
         let lock = match open_method_lock(&MethodPaths::lock_path(&directory, selector, profile)) {
             Ok(file) => match file.try_lock() {
-                Ok(()) => Ok(SweepMethodLock::Acquired(file)),
+                Ok(()) => Ok(SweepMethodLock::Acquired(HeldLock::new(file))),
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
                 Err(fs::TryLockError::Error(error)) => Err(error.into()),
             },

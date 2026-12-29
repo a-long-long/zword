@@ -183,6 +183,15 @@ pub enum IssueKind {
     /// return at the address with nothing in the function reading them
     /// (`m68k_results`).
     M68kConditionCodesLeft,
+    /// The return at the address, of a DOS program, leaves a value the
+    /// function wrote in a register other than AX (`dos_results`).
+    DosValueLeftInRegister,
+    /// The flags of a comparison, or the carry flag the function set, reach
+    /// the return at the address, of a DOS program, unread (`dos_results`).
+    DosFlagsLeft,
+    /// The return at the address, of a DOS program, leaves the direction
+    /// flag set (`dos_results`).
+    DosDirectionLeft,
     /// The constant format string of the call at the address takes an
     /// argument the pseudocode does not show (`calls::report_formats`).
     CallArgumentNotRendered,
@@ -235,6 +244,10 @@ pub enum IssueKind {
     /// Nothing says in which registers the function gets its parameters and
     /// returns its result (`no_convention`).
     ConventionNotKnown,
+    /// Some path reaches the return at the address with a value the function
+    /// made, and another with the result register as the function received it
+    /// (`one_path_results`).
+    ResultOnOnePath,
 }
 
 impl IssueKind {
@@ -1428,6 +1441,21 @@ pub struct Function {
     /// bit 60).
     #[serde(default, skip_serializing_if = "is_false")]
     pub joined_lanes: bool,
+    /// What the function copied into the register of its result is its result
+    /// also where nobody knows what the copied register held
+    /// (`summary::returned_value`, semantic profile bit 88).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub copied_unknowns: bool,
+    /// This is a function of a DOS program: a register holds 16 bits, and a
+    /// division without a result raises interrupt 0 and does not go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dos_program: bool,
+    /// The integer return register, where a return also shows its value if some
+    /// path reaches it with the register as the function received it
+    /// (`one_path_results`, semantic profile bit 88). It says nothing of the
+    /// other result registers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_path_result: Option<VarId>,
     /// The call instructions of callees declared without a result whose
     /// leftover in the integer return register was made an unknown
     /// (`readable_declarations::forget_void_results`,
@@ -1442,6 +1470,12 @@ pub struct Function {
     /// Advance function is decompiled, never stored.
     #[serde(skip)]
     pub device_memory: bool,
+    /// The code is entered inside the frame of the function it belongs to: a
+    /// landing pad or an exception continuation (semantic profile bit 88). A
+    /// store of a register there is one of that function and no save, unless a
+    /// `push` makes it. Set while the routine is decompiled, never stored.
+    #[serde(skip)]
+    pub inside_frame: bool,
     /// The calls of `void_leftovers` that `void_callees::forget` listed, and
     /// the jumps to functions that return nothing. Kept as those.
     #[serde(skip)]
@@ -1561,7 +1595,7 @@ impl Function {
     pub fn var_name_ref(&self, var: VarId) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
         match self.vars.get(usize::from(var)).map(|var| &var.variable) {
-            Some(Variable::Register { root }) => Cow::Borrowed(root),
+            Some(Variable::Register { root }) => Cow::Borrowed(crate::ir::shown_root(root)),
             Some(Variable::SegmentBase { segment }) => Cow::Owned(format!("{segment}_base")),
             Some(Variable::Flags) => Cow::Borrowed("flags"),
             Some(Variable::Nzcv) => Cow::Borrowed("nzcv"),

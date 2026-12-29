@@ -13,7 +13,7 @@ use crate::{
     devicetree,
     firmware_base::RawArch,
     im4m,
-    raw_firmware::{self, InspectOptions, LoadOutcome, SelectOptions, SymbolKind},
+    raw_firmware::{self, CodeRange, InspectOptions, LoadOutcome, SelectOptions, SymbolKind},
     secret::SecretText,
     sep, trustcache,
 };
@@ -23,13 +23,15 @@ use crate::{
 #[derive(Clone, Default, Serialize, Deserialize, Args)]
 pub struct FirmwareArgs {
     /// Load base (0x...) overriding inference for raw images. For a GBA ROM,
-    /// 0x2000000 maps a multiboot program where the BIOS puts it.
+    /// 0x2000000 maps a multiboot program where the BIOS puts it. An Intel HEX,
+    /// S-record or UF2 file states its addresses: there it is the address of
+    /// the Cortex-M vector table to start from.
     #[arg(long)]
     #[serde(default)]
     pub base: Option<String>,
     /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw
     /// flash; m68k or m68020 with --base for a raw 68000-family image; gba for a Game
-    /// Boy Advance ROM whose header is not recognized.
+    /// Boy Advance ROM whose header is not recognized; com for a DOS .COM program.
     #[arg(long)]
     #[serde(default)]
     pub arch: Option<String>,
@@ -43,6 +45,12 @@ pub struct FirmwareArgs {
     #[arg(long, value_name = "ROM:RAM:SIZE")]
     #[serde(default)]
     pub map: Vec<String>,
+    /// select, arm/aarch64 raw images: addresses that hold code, the end not included,
+    /// as 0xSTART:0xEND; repeat for several. Everything outside them is data. Without
+    /// it the code ranges are inferred.
+    #[arg(long, value_name = "START:END")]
+    #[serde(default)]
+    pub code: Vec<String>,
     /// m68k/m68020: the image starts with the exception vector table (initial
     /// stack pointer, reset PC and the vectors that follow).
     #[arg(long)]
@@ -59,7 +67,8 @@ pub struct FirmwareArgs {
     #[arg(long)]
     #[serde(default)]
     pub iv_key: Option<String>,
-    /// SEP child index (from sep-apps) to select instead of the whole image.
+    /// SEP child index (from sep-apps) to select instead of the whole image, or
+    /// the image of a UF2 file that holds several.
     #[arg(long)]
     #[serde(default)]
     pub child: Option<usize>,
@@ -126,6 +135,7 @@ impl std::fmt::Debug for FirmwareArgs {
             .field("arch", &self.arch)
             .field("entry", &self.entry)
             .field("map", &self.map)
+            .field("code", &self.code)
             .field("vectors", &self.vectors)
             .field("abi", &self.abi)
             .field("iv_key", &self.iv_key.as_ref().map(|_| "[redacted]"))
@@ -205,10 +215,39 @@ fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
         Some(other) => {
             bail!(
                 "unknown architecture {other:?}; use aarch64, arm, cortex-m (raw flash), m68k, \
-                 m68020 or gba"
+                 m68020, gba or com"
             )
         }
     })
+}
+
+/// The ranges of `--code`. Hexadecimal is written as such: `--base` reads a
+/// number without `0x` as a decimal one.
+fn parse_code(ranges: &[String]) -> Result<Vec<CodeRange>> {
+    let address = |text: &str| {
+        let text = text.trim();
+        text.strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .and_then(|digits| u64::from_str_radix(&digits.replace('_', ""), 16).ok())
+    };
+    ranges
+        .iter()
+        .map(|text| {
+            text.split_once(':')
+                .and_then(|(start, end)| {
+                    Some(CodeRange {
+                        start: address(start)?,
+                        end: address(end)?,
+                    })
+                })
+                .with_context(|| {
+                    format!(
+                        "invalid --code {text:?}: write two hexadecimal addresses as \
+                         0xSTART:0xEND, the end not included"
+                    )
+                })
+        })
+        .collect()
 }
 
 fn inspect_options(args: &FirmwareArgs) -> Result<InspectOptions> {
@@ -232,7 +271,23 @@ pub fn run_operation(
     store: &Path,
     args: &FirmwareArgs,
 ) -> Result<Value> {
+    let no_code = || {
+        ensure!(
+            args.code.is_empty(),
+            "--code is for select on a raw image with --arch arm or aarch64"
+        );
+        Ok(())
+    };
+    if operation != Operation::Select {
+        no_code()?;
+    }
+    if matches!(operation, Operation::Inspect | Operation::Select)
+        && crate::firmware_records::sniff_file(input)?.is_some()
+    {
+        return firmware_records(operation, input, input_id, store, args);
+    }
     if args.arch.as_deref() == Some("cortex-m") {
+        no_code()?;
         let selection = match operation {
             Operation::Inspect => None,
             Operation::Select if args.child.is_none() => Some((
@@ -249,8 +304,30 @@ pub fn run_operation(
         return raw_firmware::cortex_m(&raw_firmware::read_input(input)?, base, selection);
     }
     let whole = matches!(operation, Operation::Inspect | Operation::Select) && args.child.is_none();
+    if args.arch.as_deref() == Some(crate::dos_view::ARCH) {
+        no_code()?;
+        ensure!(whole, "--arch com is for inspect or select on a whole file");
+        ensure!(
+            args.base.is_none()
+                && args.map.is_empty()
+                && args.entry.is_empty()
+                && !args.vectors
+                && args.abi.is_none(),
+            "--arch com takes no --base, --entry, --map, --vectors or --abi: DOS loads every .COM \
+             program at offset 0x100 of its segment and starts it there"
+        );
+        let selection = match operation {
+            Operation::Select => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => None,
+        };
+        return crate::dos_view::firmware(input, selection);
+    }
     let gba = args.arch.as_deref() == Some(crate::gba::FORMAT);
     if gba || args.arch.is_none() && whole && crate::gba_view::file_is_rom(input) {
+        no_code()?;
         ensure!(whole, "--arch gba is for inspect or select on a whole ROM");
         ensure!(
             !args.vectors && args.abi.is_none(),
@@ -283,6 +360,7 @@ pub fn run_operation(
             .with_context(|| format!("unknown --abi {name}: none or gcc"))?,
     };
     if m68k.is_some() || (args.arch.is_none() && whole && raw_firmware::file_is_mega_drive(input)) {
+        no_code()?;
         let selection = match operation {
             Operation::Inspect => None,
             Operation::Select if args.child.is_none() => Some((
@@ -309,6 +387,7 @@ pub fn run_operation(
                 },
                 entries: &entries,
                 vectors: args.vectors,
+                others: &[],
             }),
             None => None,
         };
@@ -449,10 +528,45 @@ pub fn run_operation(
                 arch: options.arch,
                 child: args.child,
                 iv_key: args.iv_key.clone().map(SecretText::from),
+                code: parse_code(&args.code)?,
             };
             Ok(raw_firmware::select(store, input, id, &select)?.2)
         }
     }
+}
+
+/// Inspect or select on an Intel HEX, S-record or UF2 file.
+fn firmware_records(
+    operation: Operation,
+    input: &Path,
+    input_id: Option<&str>,
+    store: &Path,
+    args: &FirmwareArgs,
+) -> Result<Value> {
+    ensure!(
+        args.map.is_empty() && args.iv_key.is_none(),
+        "--map and --iv-key do not apply to an Intel HEX, S-record or UF2 file"
+    );
+    let entries = args
+        .entry
+        .iter()
+        .map(|text| parse_u64(&Some(text.clone()), "entry").map(Option::unwrap_or_default))
+        .collect::<Result<Vec<_>>>()?;
+    let choice = crate::firmware_records::view::Choice {
+        arch: args.arch.as_deref(),
+        base: parse_u64(&args.base, "base")?,
+        child: args.child,
+        code: &parse_code(&args.code)?,
+        entries: &entries,
+        vectors: args.vectors,
+        abi: match args.abi.as_deref() {
+            None => crate::m68k::Abi::None,
+            Some(name) => crate::m68k::Abi::for_name(name)
+                .with_context(|| format!("unknown --abi {name}: none or gcc"))?,
+        },
+    };
+    let store = (operation == Operation::Select).then_some(store);
+    crate::firmware_records::view::operation(input, input_id, &choice, store)
 }
 
 /// CLI entry point: prints the JSON result.
@@ -465,7 +579,8 @@ pub fn run(command: FirmwareCommand) -> Result<()> {
         args,
     } = command;
     let result = if operation == Operation::Select {
-        let target = crate::onecall::resolve_cli_target(
+        // The file itself: the user says here how it is mapped.
+        let target = crate::onecall::resolve_cli_input(
             &store,
             &input,
             crate::store::default_max_input_bytes(),

@@ -1,8 +1,9 @@
 //! Constant tables of 32-bit x86 images: bytes that the file fixes and that
 //! neither the program nor its loader writes, as far as the headers say so.
 
-use super::{BoundedObjectRead, Image, MAX_PE_LOADER_WRITES, MAX_STATIC_TABLE_BYTES};
-use super::{merge_loader_writes, pe_loader_slot_writes, verify_pe_dispatch_table};
+use super::{BoundedObjectRead, Image, LoaderWriteLimit, MAX_STATIC_TABLE_BYTES};
+use super::{loader_writes_for_tables, merge_loader_writes};
+use super::{pe_loader_slot_writes, verify_pe_dispatch_table};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use object::{ReadRef, elf, pe};
 use std::ops::Range;
@@ -42,8 +43,9 @@ impl Pe32LoaderWrites {
     fn read<'data, R: ReadRef<'data>>(
         image: &object::read::pe::PeFile32<'data, R>,
         data: R,
+        limit: LoaderWriteLimit,
     ) -> Result<Self> {
-        let slots = pe_loader_slot_writes(image, data, true, MAX_PE_LOADER_WRITES)?;
+        let slots = pe_loader_slot_writes(image, data, true, limit.writes())?;
         let mut relocations = Vec::new();
         let directory = image
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
@@ -201,20 +203,17 @@ impl Image {
         let object::File::Pe32(image) = object::File::parse(&bounded)? else {
             bail!("not a PE32 image");
         };
-        let writes = self
-            .function_evidence
-            .pe32_loader_writes
-            .get_or_init(|| {
-                let writes = Pe32LoaderWrites::read(&image, &bounded);
-                // A refused read may have hidden a loader write.
-                if bounded.budget_refused.get() {
-                    Err("PE loader metadata exceeds the static table read budget".to_owned())
-                } else {
-                    writes.map_err(|error| format!("{error:#}"))
-                }
-            })
-            .as_ref()
-            .map_err(|error| anyhow!("{error}"))?;
+        let read = |bounded: &BoundedObjectRead<'_>, limit: LoaderWriteLimit| {
+            let image = object::read::pe::PeFile32::parse(bounded)?;
+            Pe32LoaderWrites::read(&image, bounded, limit)
+        };
+        let evidence = &self.function_evidence;
+        let writes = loader_writes_for_tables(
+            &cache,
+            &evidence.pe32_loader_writes,
+            &evidence.pe32_large_loader_writes,
+            &read,
+        )?;
         let size = len as u64;
         let offset = verify_pe_dispatch_table(&image, &writes.slots, address, size, file.len()?)?;
         let start = address

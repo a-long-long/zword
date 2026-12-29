@@ -1,0 +1,155 @@
+{
+ "gba": {
+  "header": {
+   "boots_on_hardware": false,
+   "complement_computed": 127,
+   "complement_stored": 127,
+   "complement_valid": true,
+   "device_type": 0,
+   "entry_target": 134217920,
+   "entry_word": 3925868590,
+   "fixed_byte": 150,
+   "fixed_byte_valid": true,
+   "game_code": {
+    "raw_hex": "5a575445",
+    "text": "ZWTE"
+   },
+   "logo": "blank",
+   "main_unit_code": 0,
+   "maker_code": {
+    "raw_hex": "5a57",
+    "text": "ZW"
+   },
+   "software_version": 1,
+   "title": {
+    "raw_hex": "5a574f524454455354000000",
+    "text": "ZWORDTEST"
+   }
+  },
+  "memory_map": [
+   {
+    "description": "BIOS ROM, not part of the cartridge",
+    "end": "0x4000",
+    "file_backed": false,
+    "kind": "bios",
+    "name": "bios",
+    "start": "0x0"
+   },
+   {
+    "description": "256 KiB on-board work RAM",
+    "end": "0x2040000",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "ewram",
+    "start": "0x2000000"
+   },
+   {
+    "description": "32 KiB on-chip work RAM",
+    "end": "0x3008000",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "iwram",
+    "start": "0x3000000"
+   },
+   {
+    "description": "the last 256 bytes of on-chip work RAM",
+    "end": "0x4000000",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "iwram_top_mirror",
+    "start": "0x3ffff00"
+   },
+   {
+    "description": "I/O registers",
+    "end": "0x4000400",
+    "file_backed": false,
+    "kind": "registers",
+    "name": "io",
+    "start": "0x4000000"
+   },
+   {
+    "description": "palette RAM",
+    "end": "0x5000400",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "palette",
+    "start": "0x5000000"
+   },
+   {
+    "description": "video RAM",
+    "end": "0x6018000",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "vram",
+    "start": "0x6000000"
+   },
+   {
+    "description": "object attributes",
+    "end": "0x7000400",
+    "file_backed": false,
+    "kind": "ram",
+    "name": "oam",
+    "start": "0x7000000"
+   },
+   {
+    "description": "cartridge ROM, wait state 0",
+    "end": "0xa000000",
+    "file_backed": true,
+    "kind": "rom",
+    "name": "rom",
+    "start": "0x8000000"
+   },
+   {
+    "description": "the same ROM, wait state 1",
+    "end": "0xc000000",
+    "file_backed": false,
+    "kind": "rom_mirror",
+    "name": "rom_mirror_1",
+    "start": "0xa000000"
+   },
+   {
+    "description": "the same ROM, wait state 2 (EEPROM saves answer at its end)",
+    "end": "0xe000000",
+    "file_backed": false,
+    "kind": "rom_mirror",
+    "name": "rom_mirror_2",
+    "start": "0xc000000"
+   },
+   {
+    "description": "cartridge SRAM or flash, 8-bit bus",
+    "end": "0xe010000",
+    "file_backed": false,
+    "kind": "save",
+    "name": "save",
+    "start": "0xe000000"
+   }
+  ],
+  "recognized_by": "header_checks",
+  "save": {
+   "evidence": [
+    {
+     "address": "0x80006f8",
+     "file_offset": 1784,
+     "id": "SRAM_V113",
+     "save_type": "sram",
+     "sizes": [
+      32768
+     ]
+    }
+   ],
+   "note": "Inferred from the ID strings save libraries embed. A program may link a library it does not use, or save without one.",
+   "save_type": "sram",
+   "status": "inferred",
+   "truncated": false
+  }
+ },
+ "input_binary_id": "eb2dbe145fa0d4a7eedbc930dd97a4eaa234766f361d00367643ec820dcf98f0",
+ "input_size": 2012,
+ "origin": {
+  "container": "raw",
+  "transform": "none"
+ },
+ "payload_kind": "gba_rom",
+ "payload_size": 2012,
+ "status": "complete"
+}

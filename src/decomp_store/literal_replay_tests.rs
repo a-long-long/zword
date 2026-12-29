@@ -408,6 +408,7 @@ fn named_load(
         status.profile.id ^ new.profile.id,
         if version == 7 {
             (1 << 60)
+                | (1 << 88)
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
@@ -417,9 +418,9 @@ fn named_load(
                 | (1 << 107)
                 | (1 << 108)
         } else if graph.architecture == "x86_64" {
-            (1 << 60) | (1 << 89)
+            (1 << 60) | (1 << 88) | (1 << 89)
         } else {
-            1 << 60
+            (1 << 60) | (1 << 88)
         }
     );
     assert_eq!(status_log, new_log);

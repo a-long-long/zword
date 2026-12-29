@@ -26,9 +26,10 @@ fn only_a_new_plan_has_the_functions_found_by_their_opening() -> Result<()> {
         let new = prepare_sweep_with_snapshot(root, &binary_id, limits, &snapshot)?;
         assert_eq!(new.candidate_count, 2);
 
-        let (mut key, _) = verified_snapshot_sweep_profile(root, &snapshot, &binary_id)?;
+        let (key, _) = verified_snapshot_sweep_profile(root, &snapshot, &binary_id)?;
         assert!(made_with_outputs_025(Some(&key)));
-        key.semantic_profile &= !semantic_profiles::OUTPUTS_025_PROFILE_OFFSET;
+        let key = SnapshotCpu::Other.prior_rendering_key(&key.name);
+        assert!(!made_with_outputs_025(Some(&key)));
         let old = prepare_sweep_profile(root, &binary_id, limits, key, None, || {
             ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored)
         })?;

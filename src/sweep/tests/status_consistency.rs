@@ -21,7 +21,7 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         (X64, MACHO_SLICE_SWEEP_PROFILE),
     ] {
         let old = before_ssa_provenance(cpu.newest_key(name));
-        let fresh = cpu.own_rendering_key(name);
+        let fresh = cpu.outputs_026_rendering_key(name);
         let mut expected = old.clone();
         expected.semantic_profile |= STATUS;
         let status = before_individual_frame_declarations(cpu.newest_key(name));
@@ -63,7 +63,7 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
             if returned { 1 + outputs } else { 0 }
         );
         let all = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
-        assert_eq!(current_rendering(all[0].clone()), fresh);
+        assert_eq!(before_outputs_027(all[0].clone()), fresh);
         // The list comes back below its bit 60 keys, but for the ARM32 ELF
         // one, and below the key that takes bit 98: those were checked. The
         // bit 99 key, where there is one, is checked here.
@@ -94,16 +94,16 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
             prior
         } else {
             assert_eq!(all[0], expected);
-            if returned {
-                assert_eq!(
-                    fresh,
-                    with_outputs_025(with_explicit_returns(expected.clone()))
-                );
-            } else if cpu == X64 {
-                assert_eq!(fresh, with_outputs_026(with_outputs_025(expected.clone())));
+            let below = if returned {
+                with_explicit_returns(expected.clone())
             } else {
-                assert_eq!(fresh, with_outputs_025(expected.clone()));
+                expected.clone()
+            };
+            let mut released = with_outputs_025(below);
+            if cpu == X64 {
+                released = with_outputs_026(released);
             }
+            assert_eq!(fresh, released);
             all
         };
         let mut keys = prior.iter().cloned();
@@ -144,7 +144,10 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
             before_itanium_names(input.clone()),
             before_ssa_provenance(input)
         );
-        assert_eq!(cpu.own_rendering_key(name).semantic_profile & STATUS, 0);
+        assert_eq!(
+            cpu.outputs_026_rendering_key(name).semantic_profile & STATUS,
+            0
+        );
     }
     Ok(())
 }
@@ -209,8 +212,9 @@ fn detached_pe_x64_plans_keep_leaf_pins_without_the_call_layer() -> Result<()> {
     let after = read(&fresh)?;
     fixture.assert_only_the_analyzer_differs(entry, &before.0, &after.0)?;
     assert_ne!(after.1, before.1);
-    // Bits 60 and 89 stand over the status bit.
-    assert_eq!(after.2, before.2 | STATUS | (1 << 60) | (1 << 89));
+    // Bits 12, 60, 88 and 89 stand over the status bit.
+    let outputs = (1 << 12) | (1 << 60) | (1 << 88) | (1 << 89);
+    assert_eq!(after.2, before.2 | STATUS | outputs);
     assert_eq!(read(&old)?, before);
     Ok(())
 }
@@ -269,13 +273,13 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
     assert_eq!(marked, returns_thumb_calls_key());
     // And the 0.2.5 outputs of bit 60 over those.
     let marked = with_outputs_025(marked);
-    assert_eq!(marked, thumb_calls_key());
+    assert_eq!(marked, outputs_025_thumb_calls_key());
     let fresh = fixture.prepare();
     assert_eq!(fresh.candidate_count, 3);
     assert_eq!(original, inventory(&fresh)?);
     assert_eq!(
         fresh.sweep_id,
-        profile_id_for(DiscoveryLimits::default(), &marked)?
+        profile_id_for(DiscoveryLimits::default(), &thumb_calls_key())?
     );
     assert_eq!(detached()?.sweep_id, fresh.sweep_id);
     for plan in [&fresh, &old, &ordinary] {
@@ -342,7 +346,9 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
         assert_eq!(stored(&before.1)? ^ stored(&status.1)?, STATUS);
         assert_eq!(
             stored(&status.1)? ^ stored(&after.1)?,
-            (1 << 60)
+            (1 << 12)
+                | (1 << 60)
+                | (1 << 88)
                 | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
@@ -387,6 +393,11 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
             assert_eq!(line != page.lines[1].text, pin != after.1);
             page.lines[1].text = line;
             page.lines[1].tokens = Default::default();
+            // New plans record the instruction of a call beside its line, which
+            // has a schema of its own.
+            let schema = if pin == after.1 { 12 } else { 11 };
+            assert_eq!(page.artifact.schema_version, schema);
+            page.artifact.schema_version = 12;
             Ok(page)
         };
         let mut old_text = text(&before.1)?;

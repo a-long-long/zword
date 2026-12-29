@@ -1,0 +1,207 @@
+{
+ "tools": [
+  {
+   "name": "list_functions",
+   "inputSchema": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  {
+   "name": "apple_firmware",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+     "abi": {
+      "description": "m68k/m68020: the calling convention calls and returns are read\nunder: none (default) or gcc (stack arguments, result in D0, D2-D7\nand A2-A6 preserved).",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "against_binary_id": {
+      "default": null,
+      "description": "im4m: an imported IPSW to match component digests against.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "arch": {
+      "default": null,
+      "description": "aarch64 or arm, or cortex-m with a flash base for raw inspect/select;\nm68k or m68020 with base for a raw 68000-family image (a Sega Mega\nDrive ROM is recognized without arch or base); gba for a Game Boy\nAdvance ROM whose header is not recognized.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "base": {
+      "default": null,
+      "description": "Load base (0x...) overriding inference for raw images; 0x2000000 for\na GBA multiboot program.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "binary_id": {
+      "description": "The imported input: an IM4P/IMG4/raw image, an IPSW (components), or\nan IM4M/IMG4/SHSH plist (im4m).",
+      "type": "string"
+     },
+     "board": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "board_id": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "child": {
+      "default": null,
+      "description": "select: SEP child index from sep_apps.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "chip_id": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "code": {
+      "description": "select, arm/aarch64 raw images: address ranges that hold code, each\n0xSTART:0xEND, the end not included. Everything outside them is data.\nWithout it the code ranges are inferred.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "component": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "entry": {
+      "description": "m68k/m68020/gba: addresses of code (0x...), each a function entry.\nFor a GBA ROM bit 0 selects Thumb, or write ADDRESS:thumb.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "image": {
+      "description": "Container member, as for decompile.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "iv_key": {
+      "description": "Unwrapped AES IV followed by the key, hex. Never searched for.\nPrefer iv_key_file, which keeps the key out of the request.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "writeOnly": true
+     },
+     "iv_key_file": {
+      "description": "A file under the server's import roots holding the IV and key as\nhex (whitespace ignored, at most 1 KiB). Give iv_key or this.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "writeOnly": true
+     },
+     "limit": {
+      "default": null,
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "map": {
+      "description": "GBA ROM: ranges the program copies to work RAM and runs there, each\nROM_ADDRESS:RAM_ADDRESS:SIZE.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "node_path": {
+      "default": null,
+      "description": "devicetree: node path such as /arm-io/uart0.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "offset": {
+      "default": 0,
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "operation": {
+      "description": "inspect, components, sep_apps, iboot_symbols, devicetree, trustcache,\nim4m, decrypt, or select.",
+      "type": "string"
+     },
+     "path": {
+      "description": "File under the import root, in place of binary_id.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "product_type": {
+      "default": null,
+      "description": "components filters.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "symbol_kind": {
+      "default": null,
+      "description": "iboot_symbols: commands, env, tasks, functions, or source_paths.",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "variant": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "vectors": {
+      "default": false,
+      "description": "m68k/m68020: the image starts with the exception vector table.",
+      "type": "boolean"
+     },
+     "verify_digests": {
+      "default": false,
+      "description": "components: hash referenced members and compare with the manifest.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "operation"
+    ],
+    "type": "object"
+   }
+  }
+ ]
+}

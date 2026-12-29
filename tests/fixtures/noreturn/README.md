@@ -1,6 +1,6 @@
 # Fixtures for calls that do not return (issue #24)
 
-Small files for analysis only: ELF, and three Mach-O. The ELF files import their C library names from a
+Small files for analysis only: ELF, and five Mach-O. The ELF files import their C library names from a
 stub (`libc_stub.c`) and are never run; no C library or start-up code is
 linked into them.
 
@@ -21,6 +21,10 @@ linked into them.
 | `handlers-clang-O1.macho` | `handlers.cpp`, twice | Clang 18.1.3 `-target arm64-apple-macos13 -O1`, LLD 18.1.3 (`ld64.lld`) |
 | `mac-x64-clang-O1.macho` | `mac-x64.cpp`, twice | Clang 18.1.3 `-target x86_64-apple-macos13 -O1`, LLD 18.1.3 (`ld64.lld`) |
 | `mac-x64-rust-O2.dylib` | `mac-x64.rs` | Rust 1.98.1 `--target x86_64-apple-darwin -C opt-level=2`, LLD 18.1.3 (`ld64.lld`) |
+| `mac-a64-clang-O1.macho` | `mac-x64.cpp`, twice | Clang 18.1.3 `-target arm64-apple-macos13 -O1`, LLD 18.1.3 (`ld64.lld`) |
+| `mac-x64-traps-O1.macho` | `mac-traps.cpp`, twice | Clang 18.1.3 `-target x86_64-apple-macos13 -O1`, LLD 18.1.3 (`ld64.lld`) |
+| `mac-a64-traps-O1.macho` | `mac-traps.cpp`, twice | Clang 18.1.3 `-target arm64-apple-macos13 -O1`, LLD 18.1.3 (`ld64.lld`) |
+| `mac-a64-rust-O2.dylib` | `mac-x64.rs` | Rust 1.98.1 `--target aarch64-apple-darwin -C opt-level=2`, LLD 18.1.3 (`ld64.lld`) |
 
 `noreturn_chain.c` is the reproduction of the issue with its two C library
 headers replaced by the declarations it uses: `xmalloc_like` ends in a call
@@ -44,7 +48,16 @@ return, those of `catches` and `catches_guarded` do. `ring` and `ring_again`
 call each other and never return, `open_ring` and `open_ring_again` can.
 `mac-x64.rs` has the panics of Rust code: `calls_guarded` ends in the call of a
 function that panics, and its text used to run on into `catches_panic`, which
-returns from its landing pad. The Rust libraries are not linked in. `arm32.cpp` is for 32-bit
+returns from its landing pad. The Rust libraries are not linked in. Both
+sources are built for AArch64, too. In both Rust files the compact index leaves
+the three functions with a landing pad to their frame descriptions, and lists
+their exception tables without the flag that says so in the row.
+`mac-traps.cpp` has traps in functions that otherwise end in `abort`:
+`dies_or_traps` and `dies_by_switch` branch to theirs, the one of
+`traps_after_call` stands right behind a call that returns, and those of
+`breaks` and `breaks_and_dies` are for a debugger (`__builtin_debugtrap`), which
+goes on behind them.
+`arm32.cpp` is for 32-bit
 ARM, where the constants of a function stand behind its last call. `dies` and
 `dies_deeper` never return and can be proven not to; `other_dies` (in the other
 instruction set), `weak_dies` and `leaves` (through a pointer) cannot; `catches`
@@ -54,6 +67,6 @@ a stripped file are. `arm32-words.s` has a word behind a call that does not
 return; read as code, it loads what stands behind the next call, which does.
 
 Rebuild with `sh build.sh <output directory>` on Ubuntu 24.04 (GCC, Clang and
-LLD, and Rust with the target `x86_64-apple-darwin`; no AArch64 GCC or sysroot
-is needed). `tests/noreturn_closure.rs` reads
+LLD, and Rust with the targets `x86_64-apple-darwin` and
+`aarch64-apple-darwin`; no AArch64 GCC or sysroot is needed). `tests/noreturn_closure.rs` reads
 the files.

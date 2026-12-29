@@ -482,12 +482,13 @@ fn single_destination(word: u32) -> Option<bool> {
 /// write. Unclassified instructions stop the search.
 fn upper_half_is_zero(before: &[InstructionRecord], register: usize) -> bool {
     for record in before.iter().rev() {
-        if record.size != 4 || record.bytes.byte_len() != 4 {
-            return false;
-        }
-        let Ok(word) = u32::from_str_radix(&record.bytes.as_str(), 16).map(u32::swap_bytes) else {
+        let Ok(bytes) = <[u8; 4]>::try_from(record.bytes.as_slice()) else {
             return false;
         };
+        if record.size != 4 {
+            return false;
+        }
+        let word = u32::from_le_bytes(bytes);
         if is_plain_store(word) {
             continue;
         }
@@ -1037,18 +1038,11 @@ enum Encoding {
 }
 
 fn word(record: &InstructionRecord, address: u64) -> Option<u32> {
-    if record.address != address
-        || address % 4 != 0
-        || record.size != 4
-        || record.bytes.byte_len() != 4
-    {
+    if record.address != address || address % 4 != 0 || record.size != 4 {
         return None;
     }
-    Some(
-        u32::from_str_radix(&record.bytes.as_str(), 16)
-            .ok()?
-            .swap_bytes(),
-    )
+    let bytes = record.bytes.as_slice().try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 fn register(bits: u32) -> Option<usize> {

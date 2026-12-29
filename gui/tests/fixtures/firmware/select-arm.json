@@ -1,0 +1,66 @@
+{
+ "banner": null,
+ "base": {
+  "base": 32768,
+  "candidates": [],
+  "confidence": "user",
+  "evidence": [
+   {
+    "kind": "user_supplied",
+    "value": 32768
+   },
+   {
+    "aligned_words": 174,
+    "in_image_pointers": 6,
+    "kind": "pointer_density"
+   }
+  ],
+  "state": "user_supplied"
+ },
+ "binary_id": "afe9ac4778b8f51bb196ba9755be578eedc2f519be38003e883493af41d4aed8",
+ "input_binary_id": "d210be064f3b145b127c210030f990e5a8171aab190488b15b0ba2cf2da4ed03",
+ "kind": "raw_firmware_view",
+ "layout": {
+  "code_end": "0x2b8",
+  "code_like_pages": 1,
+  "data_like_pages": 0,
+  "pages_examined": 1,
+  "segments": [
+   {
+    "executable": true,
+    "name": "__TEXT",
+    "offset": 0,
+    "size": 696,
+    "writable": false
+   }
+  ],
+  "state": "inferred_layout"
+ },
+ "next_steps": [
+  "Use this binary_id with find/decompile/xrefs/callers/sweep like any other image.",
+  "The load base and code/data layout are labelled in the view; rerun with --base to override."
+ ],
+ "status": "complete",
+ "view": {
+  "architecture": "arm",
+  "base": 32768,
+  "base_confidence": "user",
+  "base_state": "user_supplied",
+  "entry": "0x8000",
+  "label": "raw firmware",
+  "layout_state": "inferred_layout",
+  "parent_binary_id": "d210be064f3b145b127c210030f990e5a8171aab190488b15b0ba2cf2da4ed03",
+  "segments": [
+   {
+    "address": "0x8000",
+    "executable": true,
+    "file_offset": 0,
+    "file_size": 696,
+    "memory_size": 696,
+    "name": "__TEXT",
+    "writable": false
+   }
+  ],
+  "version": 1
+ }
+}

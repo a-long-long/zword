@@ -214,6 +214,52 @@ pub struct NameChange {
     pub before: Vec<String>,
 }
 
+/// Every page of the pseudocode of the function at `address`, with the
+/// current annotated names. `call` runs `decompile`.
+pub(crate) fn whole_pseudocode(
+    binary_id: &str,
+    address: u64,
+    call: impl Fn(Value) -> Result<Value, String>,
+) -> Result<Decompilation, String> {
+    let request = |offset| {
+        Decompile {
+            binary: BinaryRef::BinaryId(binary_id.to_owned()),
+            address,
+            offset,
+            budget_ms: tools::PREPARE_BUDGET_MS,
+            max_bytes: Decompile::MAX_BYTES,
+        }
+        .arguments()
+    };
+    let reply = call(request(0))?;
+    let mut whole = Decompilation::parse(&reply);
+    if !whole.status.has_answer() {
+        return Err(tools::reply_message(
+            &reply,
+            "The pseudocode was not read again.",
+        ));
+    }
+    let mut next = whole.next_offset;
+    while let Some(offset) = next {
+        let reply = call(request(offset))?;
+        let page = Decompilation::parse(&reply);
+        if !page.status.has_answer() {
+            return Err(tools::reply_message(
+                &reply,
+                "A pseudocode page was not read again.",
+            ));
+        }
+        if page.artifact_id != whole.artifact_id {
+            return Err("The function was decompiled again while it was read.".into());
+        }
+        check_next_offset(offset, page.next_offset)?;
+        next = page.next_offset;
+        whole.lines.extend(page.lines);
+    }
+    whole.next_offset = None;
+    Ok(whole)
+}
+
 /// Parse one `annotations` page of function names into `names`; returns
 /// the page's revision and next offset.
 fn parse_names_page(
@@ -598,47 +644,9 @@ impl Worker {
         current: &dyn Fn() -> bool,
     ) -> Result<Box<Decompilation>, String> {
         let client = self.client().ok_or("zword-mcp is not running")?;
-        let request = Decompile {
-            binary: BinaryRef::BinaryId(binary_id),
-            address,
-            offset: 0,
-            budget_ms: tools::PREPARE_BUDGET_MS,
-            max_bytes: Decompile::MAX_BYTES,
-        };
-        let reply =
-            self.call_with_retry(&client, "decompile", request.arguments(), None, current)?;
-        let mut whole = Decompilation::parse(&reply);
-        if !whole.status.has_answer() {
-            return Err(tools::reply_message(
-                &reply,
-                "The pseudocode was not read again.",
-            ));
-        }
-        let mut next = whole.next_offset;
-        while let Some(offset) = next {
-            let page_request = Decompile {
-                offset,
-                ..request.clone()
-            };
-            let reply = self.call_with_retry(
-                &client,
-                "decompile",
-                page_request.arguments(),
-                None,
-                current,
-            )?;
-            let page = Decompilation::parse(&reply);
-            if !page.status.has_answer() {
-                return Err(tools::reply_message(
-                    &reply,
-                    "A pseudocode page was not read again.",
-                ));
-            }
-            check_next_offset(offset, page.next_offset)?;
-            next = page.next_offset;
-            whole.lines.extend(page.lines);
-        }
-        whole.next_offset = None;
+        let mut whole = whole_pseudocode(&binary_id, address, |arguments| {
+            self.call_with_retry(&client, "decompile", arguments, None, current)
+        })?;
         self.read_unknowns(&client, &mut whole, current);
         Ok(Box::new(whole))
     }

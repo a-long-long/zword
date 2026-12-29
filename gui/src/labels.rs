@@ -22,6 +22,7 @@ pub const ASK_AGENT: &str = Command::AskAgent.label();
 pub const RESTORE_PREVIOUS: &str = "Restore Previous";
 pub const VIEW_BYTES: &str = "View Bytes";
 pub const HIDE_BYTES: &str = "Hide Bytes";
+pub const OPEN_AS_FIRMWARE: &str = "Open as Firmware Image…";
 pub const SHOW_LOG: &str = Command::ShowLog.label();
 pub const CLOSE_TAB: &str = Command::CloseTab.label();
 
@@ -46,13 +47,14 @@ mod tests {
             RESTORE_PREVIOUS,
             VIEW_BYTES,
             HIDE_BYTES,
+            OPEN_AS_FIRMWARE,
             SHOW_LOG,
             CLOSE_TAB,
         ] {
             assert!(!label.contains("..."), "{label}");
             for word in label.split_whitespace() {
                 // Short joining words stay lower case ("Go to Address…").
-                if matches!(word, "to" | "in" | "of") {
+                if matches!(word, "to" | "in" | "of" | "as") {
                     continue;
                 }
                 assert!(

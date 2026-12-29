@@ -10,8 +10,9 @@ library named in `build.sh`.
 `src/sweep/tests/every_kind.rs` decompiles every function of each file in a
 sweep and alone, and compares the two. Files that hold several images
 (universal files, kernel collections, dyld caches) are made in the test.
-`later.txt` holds both texts of the functions that still differ, by the order of
-their lines.
+`plans-026.txt` holds, for each file, a digest of the plan that 0.2.6 made of it,
+and of the names of its graphs and texts; a second one is that of the plan with
+the request the kind had before it shared the rules of one-function commands.
 
 Nothing here comes from a system library, a console or its development kit, and
 no test runs any of it. There is no start-up code and no debug data. Only the

@@ -560,6 +560,8 @@ pub struct Sites {
     /// (`m68k_results`), and those an AArch64 function makes for its caller
     /// (`left_registers`).
     pub left_returns: BTreeMap<u64, Vec<&'static str>>,
+    /// A function of a DOS program: its returns show AX (`dos_results`).
+    pub sixteen_bit_result: bool,
     /// The registers the builder observes at every return because they can
     /// hold a floating-point result and no return shows one
     /// (`left_floats::registers`).
@@ -632,6 +634,7 @@ impl Sites {
             integer_beside: false,
         },
         left_returns: BTreeMap::new(),
+        sixteen_bit_result: false,
         left_floats: &[],
         declared: BTreeMap::new(),
         needed: BTreeMap::new(),
@@ -654,6 +657,7 @@ impl Sites {
             && self.second_returns.is_empty()
             && self.float_alone.alone.is_empty()
             && self.left_returns.is_empty()
+            && !self.sixteen_bit_result
             && self.left_floats.is_empty()
             && self.declared.is_empty()
             && self.needed.is_empty()
@@ -1466,7 +1470,7 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 
 /// An instruction's bytes, from the graph's hexadecimal text.
 pub(super) fn instruction_bytes(instruction: &InstructionIr) -> Option<InstructionBytes> {
-    let text = instruction.bytes.as_bytes();
+    let text = instruction.bytes.digits();
     if text.len() % 2 != 0 {
         return None;
     }
@@ -1562,7 +1566,7 @@ fn each_address(value: &serde_json::Value, found: &mut dyn FnMut(Option<&str>, b
 pub(super) fn zero_idiom(instruction: &InstructionIr) -> Option<u8> {
     // Every form below is three or four bytes long: most instructions are
     // ruled out by the length of their text.
-    if !matches!(instruction.bytes.len(), 6 | 8) {
+    if !matches!(instruction.bytes.digits().len(), 6 | 8) {
         return None;
     }
     let bytes = instruction_bytes(instruction)?;

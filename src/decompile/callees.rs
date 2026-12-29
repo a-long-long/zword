@@ -158,6 +158,9 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let fixed = semantic.has_win64_declared_floats();
     // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
     let arm_stubs = semantic.names_arm32_import_stubs();
+    // Bit 88: a question that 0.2.7 is the first to ask, whichever layer of it
+    // does, is not answered by a log recorded without the bit.
+    let outputs = semantic.has_outputs_027();
     if !coverage
         && !evidence
         && !code_addresses
@@ -177,10 +180,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !itanium
         && !fixed
         && !arm_stubs
+        && !outputs
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -211,6 +215,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 itanium,
                 fixed,
                 arm_stubs,
+                outputs,
             ],
         ))
         .or_insert_with(|| {
@@ -258,6 +263,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (itanium, "\0itanium-names/v6"),
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
+                (outputs, "\0outputs-027/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -880,6 +886,10 @@ struct VoidNames {
     /// (`CalleeSource::declared_void`).
     functions: Vec<u64>,
     slots: Vec<u64>,
+    /// Imports that the headers of a runtime declare so
+    /// (`CalleeSource::runtime_void`), and their slots.
+    runtime: Vec<u64>,
+    runtime_slots: Vec<u64>,
     /// Functions of the image that have the name of a library function. It can
     /// be another function: many programs have an `error` that returns a
     /// number.
@@ -914,6 +924,11 @@ pub struct CalleeNames {
     plt_declarations: Vec<u64>,
     plt_slots: Vec<(u64, u64)>,
     slots: InputMap<u64, Entry>,
+    /// The system library behind a Mach-O stub that [`macho_stub_slot`] reads,
+    /// where a contract of that library has its name. Outputs before those of
+    /// 0.2.7 did not know it ([`plain_stubs`]), and `Entry::library` does not say
+    /// it.
+    plain_stub_libraries: InputMap<u64, Box<str>>,
     objc_arc_registers: InputMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
     /// Objective-C selector-reference slots and their selectors.
@@ -3466,6 +3481,13 @@ impl CalleeNames {
                 let bare = raw.strip_prefix('_').filter(|_| self.format == "macho");
                 bare.unwrap_or(raw).to_owned()
             };
+            // ELF puts a version behind the name.
+            let runtime = |symbol: &str| {
+                let name = symbol.split('@').next().unwrap_or(symbol);
+                // The runtime of GNUstep gives the value back.
+                let other = self.format != "macho" && name == "objc_storeStrong";
+                family == Some(Family::Posix) && !other && protos::returns_nothing(name)
+            };
             for (&address, entry) in &self.functions {
                 let library = match entry.source {
                     NameSource::ImportStub => true,
@@ -3476,6 +3498,9 @@ impl CalleeNames {
                     _ => continue,
                 };
                 let symbol = symbol(entry);
+                if library && runtime(&symbol) {
+                    names.runtime.push(address);
+                }
                 if is_operator_delete(&symbol)
                     || library && is_declared(family, entry.library.as_deref(), &symbol)
                 {
@@ -3490,13 +3515,22 @@ impl CalleeNames {
                 }
             }
             for (&slot, entry) in &self.slots {
+                if entry.source == NameSource::ImportSlot && runtime(&symbol(entry)) {
+                    names.runtime_slots.push(slot);
+                }
                 if entry.source == NameSource::ImportSlot
                     && is_declared(family, entry.library.as_deref(), &symbol(entry))
                 {
                     names.slots.push(slot);
                 }
             }
-            for list in [&mut names.functions, &mut names.slots, &mut names.own] {
+            for list in [
+                &mut names.functions,
+                &mut names.slots,
+                &mut names.runtime,
+                &mut names.runtime_slots,
+                &mut names.own,
+            ] {
                 list.sort_unstable();
                 list.shrink_to_fit();
             }
@@ -3518,14 +3552,16 @@ impl CalleeNames {
     }
 
     /// What the function at `address` leaves in the integer result register, by
-    /// its code (`void_callees::resolve`).
-    fn left_by(&self, address: u64) -> Left {
+    /// its code (`void_callees::resolve`). `runtime` counts the functions that
+    /// the headers of a runtime declare without a result.
+    fn left_by(&self, address: u64, runtime: bool) -> Left {
         use super::void_callees::Place;
         let declared = |place| {
-            self.declared_void(&match place {
+            let callee = match place {
                 Place::Address(address) => Callee::Address(address),
                 Place::Slot(slot) => Callee::Slot(slot),
-            })
+            };
+            self.declared_void(&callee) || runtime && self.runtime_void(&callee)
         };
         let named = |address: u64| self.void_names().own.binary_search(&address).is_ok();
         // The result of such a function is in the memory of its caller.
@@ -3538,7 +3574,7 @@ impl CalleeNames {
         };
         let reads = self.reads.as_ref();
         reads.map_or(Left::Unknown, |reads| {
-            reads.left_by(address, declared, named, stores, |address| {
+            reads.left_by((address, runtime), declared, named, stores, |address| {
                 self.shows_argument(address)
             })
         })
@@ -3604,14 +3640,20 @@ impl CalleeNames {
         (bound && found.name.stack_bytes_agree != Some(false)).then_some(found.prototype)
     }
 
+    /// The library of [`Self::plain_stub_libraries`] for the stub `entry` at
+    /// `address`, where the outputs of the running function know it.
+    fn plain_stub_library(&self, address: u64, entry: &Entry) -> Option<&str> {
+        if entry.source != NameSource::ImportStub || !PLAIN_STUBS.with(std::cell::Cell::get) {
+            return None;
+        }
+        self.plain_stub_libraries.get(&address).map(Box::as_ref)
+    }
+
     fn library_prototype(&self, entry: &Entry) -> Option<Prototype> {
         if !self.library_call(entry) {
             return None;
         }
-        let contract = || {
-            objc_arc_runtime_prototype(entry.library.as_deref(), entry.raw())
-                .or_else(|| darwin_runtime_prototype(entry.library.as_deref(), entry.raw()))
-        };
+        let contract = || system_contract(entry.library.as_deref()?, entry.raw());
         if self.format == "macho" && entry.source == NameSource::ImportStub {
             // The stub library is newly attached only for an exact runtime
             // binding. Reserved rows let archived profiles ignore it.
@@ -3899,6 +3941,35 @@ fn objc_arc_runtime_prototype(library: Option<&str>, symbol: &str) -> Option<Pro
         // the embedded C prototype database.
         row: u32::MAX - 1,
     })
+}
+
+thread_local! {
+    /// Whether the function this thread is decompiling has the 0.2.7 outputs
+    /// ([`plain_stubs`]).
+    static PLAIN_STUBS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the returned guard lives, a call through a Mach-O stub of a form that
+/// [`macho_stub_slot`] reads has, when `enabled`, the contract of the function
+/// behind it on this thread.
+pub(super) fn plain_stubs(enabled: bool) -> PlainStubs {
+    PlainStubs(PLAIN_STUBS.with(|layer| layer.replace(enabled)))
+}
+
+/// The guard of [`plain_stubs`].
+pub(super) struct PlainStubs(bool);
+
+impl Drop for PlainStubs {
+    fn drop(&mut self) {
+        PLAIN_STUBS.with(|layer| layer.set(self.0));
+    }
+}
+
+/// What a runtime or a system header declares of an exactly bound import.
+fn system_contract(library: &str, symbol: &str) -> Option<Prototype> {
+    let library = Some(library);
+    objc_arc_runtime_prototype(library, symbol)
+        .or_else(|| darwin_runtime_prototype(library, symbol))
 }
 
 /// Darwin C declarations for exactly bound libSystem imports. Apple's
@@ -4536,7 +4607,9 @@ impl CalleeSource for CalleeNames {
             Callee::Address(address) => {
                 let entry = self.functions.get(&address)?;
                 if entry.source != NameSource::Identified {
-                    return self.library_prototype(entry);
+                    let plain = self.plain_stub_library(address, entry);
+                    let contract = plain.and_then(|library| system_contract(library, entry.raw()));
+                    return contract.or_else(|| self.library_prototype(entry));
                 }
                 self.identified
                     .get(&address)
@@ -4616,16 +4689,20 @@ impl CalleeSource for CalleeNames {
     }
 
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
-        let entry = match *callee {
-            Callee::Address(address) => self.functions.get(&address),
-            Callee::Slot(slot) => self.slots.get(&slot),
-            Callee::Import { .. } => None,
+        let (entry, plain) = match *callee {
+            Callee::Address(address) => {
+                let entry = self.functions.get(&address);
+                let plain = entry.and_then(|entry| self.plain_stub_library(address, entry));
+                (entry, plain)
+            }
+            Callee::Slot(slot) => (self.slots.get(&slot), None),
+            Callee::Import { .. } => (None, None),
         };
         entry.is_some_and(|entry| {
             matches!(
                 entry.source,
                 NameSource::ImportStub | NameSource::ImportSlot
-            ) && objc_arc_runtime_returns_void(entry.library.as_deref(), entry.raw())
+            ) && objc_arc_runtime_returns_void(plain.or(entry.library.as_deref()), entry.raw())
         })
     }
 
@@ -4640,8 +4717,17 @@ impl CalleeSource for CalleeNames {
         }
     }
 
-    fn no_result(&self, address: u64) -> Option<NoResult> {
-        match self.left_by(address) {
+    fn runtime_void(&self, callee: &Callee<'_>) -> bool {
+        let names = self.void_names();
+        match *callee {
+            Callee::Address(address) => names.runtime.binary_search(&address).is_ok(),
+            Callee::Slot(slot) => names.runtime_slots.binary_search(&slot).is_ok(),
+            Callee::Import { .. } => false,
+        }
+    }
+
+    fn no_result(&self, address: u64, runtime: bool) -> Option<NoResult> {
+        match self.left_by(address, runtime) {
             Left::Nothing => Some(NoResult::Leftover),
             Left::Kept => {
                 // What is in another register is no value of the callee, whoever
@@ -4653,6 +4739,17 @@ impl CalleeSource for CalleeNames {
             Left::Argument => (!self.shows_argument(address)).then_some(NoResult::Leftover),
             Left::Value | Left::Unknown => None,
         }
+    }
+
+    fn keeps_result(&self, address: u64, runtime: bool) -> bool {
+        let reads = self.reads.as_ref();
+        reads.is_some_and(|reads| !reads.never_keeps_result(address))
+            && self.no_result(address, runtime) == Some(NoResult::Kept)
+    }
+
+    fn keeps_registers(&self, address: u64, asked: u32) -> u32 {
+        let reads = self.reads.as_ref();
+        reads.map_or(0, |reads| reads.keeps_registers(address, asked))
     }
 
     fn objc_selector(&self, slot: u64) -> Option<String> {
@@ -4689,6 +4786,15 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .guarded_reads(address, convention, import_reads)
+    }
+
+    fn list_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        wanted: u32,
+    ) -> Option<u32> {
+        (self.reads.as_ref()?).list_reads(address, convention, wanted, self)
     }
 
     fn used_reads(
@@ -5876,10 +5982,43 @@ fn objc_arc_auth_stub_slot(address: u64, bytes: &[u8]) -> Option<u64> {
         .filter(|slot| slot.is_multiple_of(8))
 }
 
+/// The pointer slot that the stub at `address` of a Mach-O file jumps through,
+/// for the forms Apple's linker and LLD write: `adrp x16, page; ldr x16, [x16,
+/// #offset]; br x16`, before that `nop; ldr x16, slot; br x16`, and on x86-64
+/// `jmp [rip+disp32]`.
+fn macho_stub_slot(arm: bool, address: u64, bytes: &[u8]) -> Option<u64> {
+    if !arm {
+        let found = x86_stub_entries(address, bytes.get(..6)?);
+        let stub = found.into_iter().find(|&(entry, _)| entry == address);
+        return stub.map(|(_, slot)| slot);
+    }
+    let word = |index: usize| {
+        let bytes = bytes.get(index * 4..index * 4 + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let (first, load) = (word(0)?, word(1)?);
+    if !address.is_multiple_of(4) || word(2)? != 0xd61f_0200 {
+        return None;
+    }
+    // A field of `bits` bits is a signed number of units.
+    let signed = |field: u32, bits: u32| i64::from(((field << (32 - bits)) as i32) >> (32 - bits));
+    if first & 0x9f00_001f == 0x9000_0010 && load & 0xffc0_03ff == 0xf940_0210 {
+        let page = signed((((first >> 5) & 0x7ffff) << 2) | ((first >> 29) & 3), 21);
+        return (address & !0xfff)
+            .checked_add_signed(page << 12)?
+            .checked_add(u64::from((load >> 10) & 0xfff) * 8);
+    }
+    if first == 0xd503_201f && load & 0xff00_001f == 0x5800_0010 {
+        let distance = signed((load >> 5) & 0x7ffff, 19) * 4;
+        return (address + 4).checked_add_signed(distance);
+    }
+    None
+}
+
 /// Authenticated stubs were historically named by their indirect-symbol
 /// row. Keep that name and attach a library only when the decoded pointer
 /// slot agrees exactly; a conflicting row is not a trusted import contract.
-fn authenticated_stub_contract(
+fn agreed_stub_contract(
     table_name: &str,
     slot: u64,
     named: &HashMap<u64, (String, Option<String>)>,
@@ -6121,6 +6260,7 @@ struct Builder {
     /// The same of another ELF image (`CalleeNames::own_exports`).
     other_stubs: Vec<(u64, u64)>,
     slots: Vec<(u64, String, Option<String>)>,
+    plain_stub_libraries: HashMap<u64, Box<str>>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
     /// PE exports with an ordinal and no name, until the image's own name
@@ -6402,6 +6542,9 @@ impl Builder {
                 self.image_base = Some(base);
                 if page.next_offset.is_some() {
                     self.warn(format!("only the first {MAX_EXPORTS} PE exports were read"));
+                }
+                if let Some(reason) = &page.diagnostic {
+                    self.warn(format!("PE exports were read in part: {reason}"));
                 }
                 for export in page.records {
                     let Some(address) = base.checked_add(u64::from(export.target_rva)) else {
@@ -7512,8 +7655,10 @@ impl Builder {
     /// `adrp x16; ldr x17, [x16, #off]; br x17` through a pointer slot the
     /// table binds is named by that slot instead: the decoded jump is the
     /// stronger evidence. An authenticated stub keeps its historical table
-    /// name, and takes the slot's library only when the two names agree.
-    /// Any other stub keeps the table's name.
+    /// name, and takes the slot's library only when the two names agree. Any
+    /// other stub keeps the table's name; the library behind one of the forms
+    /// that [`macho_stub_slot`] reads goes into a table of its own
+    /// ([`CalleeNames::plain_stub_libraries`]).
     fn macho_stubs(
         &mut self,
         image: &Image,
@@ -7543,25 +7688,30 @@ impl Builder {
             if arm && let Some(contract) = verified_objc_arc_stub(image, address, &name) {
                 self.objc_arc_registers.insert(address, contract);
             }
-            let decoded = arm
-                .then(|| {
-                    image
-                        .read_code(address, 16)
-                        .or_else(|_| image.read_code(address, 12))
-                        .ok()
+            let code = |bytes| image.read_code(address, bytes).ok();
+            let bytes = match image.info.architecture.as_str() {
+                _ if arm => code(16).or_else(|| code(12)),
+                "x86_64" => code(6),
+                _ => None,
+            };
+            let decoded = bytes.as_ref().filter(|_| arm).and_then(|bytes| {
+                let ordinary = aarch64_stub_entries(address, bytes)
+                    .into_iter()
+                    .find(|&(entry, _)| entry == address)
+                    .map(|(_, slot)| slot)
+                    .and_then(|slot| named.get(&slot).cloned());
+                ordinary.or_else(|| {
+                    let slot = objc_arc_auth_stub_slot(address, bytes)?;
+                    agreed_stub_contract(&name, slot, &named)
                 })
-                .flatten()
-                .and_then(|bytes| {
-                    let ordinary = aarch64_stub_entries(address, &bytes)
-                        .into_iter()
-                        .find(|&(entry, _)| entry == address)
-                        .map(|(_, slot)| slot)
-                        .and_then(|slot| named.get(&slot).cloned());
-                    ordinary.or_else(|| {
-                        let slot = objc_arc_auth_stub_slot(address, &bytes)?;
-                        authenticated_stub_contract(&name, slot, &named)
-                    })
-                });
+            });
+            if decoded.is_none()
+                && let Some(slot) =
+                    bytes.and_then(|bytes| macho_stub_slot(arm, address, bytes.as_ref()))
+                && let Some((_, Some(library))) = agreed_stub_contract(&name, slot, &named)
+            {
+                self.plain_stub_libraries.insert(address, library.into());
+            }
             let (name, library) = decoded.unwrap_or((name, None));
             self.candidates
                 .push((address, NameSource::ImportStub, name, library));
@@ -7850,6 +8000,7 @@ impl Builder {
             plt_declarations: self.plt_declarations,
             plt_slots: self.plt_slots,
             slots,
+            plain_stub_libraries: self.plain_stub_libraries.into_iter().collect(),
             objc_arc_registers: self.objc_arc_registers.into_iter().collect(),
             darwin_stack_checks: self.darwin_stack_checks,
             objc_selectors: InputMap::default(),
@@ -8754,6 +8905,44 @@ fn objc_arc_auth_stub_requires_exact_linkage_instructions() {
     assert_eq!(objc_arc_auth_stub_slot(0x4138, &bytes[..12]), None);
 }
 
+#[test]
+fn a_plain_mach_o_stub_names_its_slot() {
+    let words = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+    // adrp x16, +4 pages; ldr x16, [x16, #0x18]; br x16
+    let plain = words([0x9000_0030, 0xf940_0e10, 0xd61f_0200]);
+    assert_eq!(macho_stub_slot(true, 0x15ec, &plain), Some(0x5018));
+    assert_eq!(macho_stub_slot(true, 0x15ee, &plain), None);
+    assert_eq!(macho_stub_slot(true, 0x15ec, &plain[..8]), None);
+    // One page back.
+    let back = words([0xf0ff_fff0, 0xf940_0210, 0xd61f_0200]);
+    assert_eq!(macho_stub_slot(true, 0x4000, &back), Some(0x3000));
+    // nop; ldr x16, +0x1000 and -4; br x16
+    let near = words([0xd503_201f, 0x5800_8010, 0xd61f_0200]);
+    assert_eq!(macho_stub_slot(true, 0x4000, &near), Some(0x5004));
+    let behind = words([0xd503_201f, 0x58ff_fff0, 0xd61f_0200]);
+    assert_eq!(macho_stub_slot(true, 0x4000, &behind), Some(0x4000));
+    // Another register, and a jump that is a call.
+    for other in [
+        [0x9000_0030, 0xf940_0e11, 0xd61f_0200],
+        [0x9000_0031, 0xf940_0e10, 0xd61f_0200],
+        [0x9000_0030, 0xf940_0e10, 0xd63f_0200],
+        [0xd503_201f, 0x5800_8011, 0xd61f_0200],
+    ] {
+        assert_eq!(
+            macho_stub_slot(true, 0x4000, &words(other)),
+            None,
+            "{other:x?}"
+        );
+    }
+    let jump = [0xff, 0x25, 0x10, 0x20, 0, 0];
+    assert_eq!(macho_stub_slot(false, 0x1000, &jump), Some(0x3016));
+    assert_eq!(macho_stub_slot(false, 0x1000, &jump[..5]), None);
+    assert_eq!(
+        macho_stub_slot(false, 0x1000, &[0xff, 0x15, 0, 0, 0, 0]),
+        None
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
@@ -8769,19 +8958,16 @@ fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
         ),
     )]);
     assert_eq!(
-        authenticated_stub_contract("_objc_release", slot, &named),
+        agreed_stub_contract("_objc_release", slot, &named),
         Some((
             "_objc_release".to_owned(),
             Some("/usr/lib/libobjc.A.dylib".to_owned())
         ))
     );
-    assert_eq!(
-        authenticated_stub_contract("_objc_retain", slot, &named),
-        None
-    );
+    assert_eq!(agreed_stub_contract("_objc_retain", slot, &named), None);
     named.get_mut(&slot).unwrap().1 = None;
     assert_eq!(
-        authenticated_stub_contract("_objc_release", slot, &named),
+        agreed_stub_contract("_objc_release", slot, &named),
         Some(("_objc_release".to_owned(), None))
     );
 }

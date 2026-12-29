@@ -227,6 +227,9 @@ pub struct Failure<'a> {
     /// Why View Bytes cannot run (an attached session has no file here; an
     /// empty file has no bytes).
     pub bytes_disabled: Option<&'a str>,
+    /// Offer the firmware dialog: the format is unknown, or the file was
+    /// opened as a firmware image and the engine refused it.
+    pub firmware: bool,
 }
 
 /// What the user chose in the failure panel.
@@ -234,6 +237,7 @@ pub struct Failure<'a> {
 pub enum FailureAction {
     ViewBytes,
     HideBytes,
+    OpenFirmware,
     ShowLog,
     CloseTab,
 }
@@ -297,6 +301,12 @@ pub fn failure(ui: &mut Ui, failure: &Failure) -> Option<FailureAction> {
         });
         ui.add_space(tokens::S2);
         ui.label(text::ui(failure_reason(failure.raw)));
+        if failure.firmware {
+            ui.label(text::caption(
+                "A raw firmware image has no header that names its format. Open it as one to \
+                 choose the architecture and the load base.",
+            ));
+        }
         ui.add_space(tokens::S2);
         egui::CollapsingHeader::new(text::subheader("Details"))
             .id_salt("failure_detail")
@@ -320,6 +330,11 @@ pub fn failure(ui: &mut Ui, failure: &Failure) -> Option<FailureAction> {
                 } else {
                     FailureAction::ViewBytes
                 });
+            }
+            if failure.firmware
+                && widgets::action_with_hint(ui, labels::OPEN_AS_FIRMWARE, None, None).clicked()
+            {
+                action = Some(FailureAction::OpenFirmware);
             }
             if widgets::action_with_hint(ui, labels::SHOW_LOG, None, None).clicked() {
                 action = Some(FailureAction::ShowLog);
@@ -520,6 +535,7 @@ mod tests {
             raw,
             bytes: None,
             bytes_disabled: None,
+            firmware: false,
         };
         let output = run(800.0, |ui| {
             failure(ui, &failure_view);
@@ -536,6 +552,19 @@ mod tests {
             !shown.iter().any(|t| t.contains("list_functions")),
             "{shown:?}"
         );
+        // The firmware dialog is offered only where it may help.
+        let offered = |shown: &[String]| shown.iter().any(|t| t == labels::OPEN_AS_FIRMWARE);
+        assert!(!offered(&shown), "{shown:?}");
+        let output = run(800.0, |ui| {
+            failure(
+                ui,
+                &Failure {
+                    firmware: true,
+                    ..failure_view
+                },
+            );
+        });
+        assert!(offered(&texts(&output)));
     }
 
     #[test]
@@ -574,6 +603,7 @@ mod tests {
             raw: "list_functions: unrecognized input format",
             bytes: Some(&bytes),
             bytes_disabled: None,
+            firmware: false,
         };
         let output = run(900.0, |ui| {
             failure(ui, &failure_view);

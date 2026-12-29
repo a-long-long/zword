@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BinaryHeap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -21,7 +21,9 @@ use crate::{
     discovery::DiscoveryStatus,
     image::Image,
     ir::decode_hex,
+    native_view::ImageSource,
     pe_import_calls,
+    quick_refs::{RefKind, arm32::GraphReader},
     store::{
         Materialization, is_redirect, load_function_graph, object_directory,
         read_function_page_artifact, validate_binary_id,
@@ -363,6 +365,10 @@ pub struct ReferenceMetadata {
     pub sweep_id: String,
     pub status: ReferenceStatus,
     pub coverage: ReferenceCoverage,
+    /// Whether the data references are those of 32-bit ARM code. Until 0.2.7
+    /// an index had none there, and it does not say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arm32_data: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -654,13 +660,16 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// Whether an index built with data references has those of this instruction
-/// set's code: whether [`DataDetector::reference`] looks for any.
+/// set's code: whether [`DataDetector::reference`] looks for any, or for 32-bit
+/// ARM code [`GraphReader`].
 pub(crate) fn reads_data_references(isa: InstructionSet) -> bool {
     match isa {
-        InstructionSet::X86 | InstructionSet::Aarch64 | InstructionSet::Riscv(_) => true,
+        InstructionSet::X86
+        | InstructionSet::Aarch64
+        | InstructionSet::Riscv(_)
+        | InstructionSet::Arm32(_) => true,
         InstructionSet::X86_32
         | InstructionSet::X86_16
-        | InstructionSet::Arm32(_)
         | InstructionSet::MipsI
         | InstructionSet::R5900
         | InstructionSet::Cell(_)
@@ -720,6 +729,51 @@ impl DataDetector {
             has_setup: found.setup.is_some(),
         })
     }
+}
+
+/// The input of a binary, for the constants of its 32-bit ARM code: the graphs
+/// do not have them. `None` when the store has no input, and for the code of a
+/// Game Boy Advance.
+fn arm32_input(root: &Path, binary_id: &str) -> Option<Image> {
+    let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
+    let image = ImageSource::resolve_in_store(root, &snapshot)
+        .ok()?
+        .open()
+        .ok()?;
+    let isa = InstructionSet::for_format(&image.info.format, &image.info.architecture);
+    (matches!(isa, Some(InstructionSet::Arm32(_))) && image.info.format != crate::gba::FORMAT)
+        .then_some(image)
+}
+
+/// The rows of the addresses that a graph of 32-bit ARM code builds.
+fn arm32_rows(
+    reader: &mut GraphReader<'_>,
+    graph: &FunctionGraph,
+    mode: crate::arm32::ArmMode,
+    ordinal: u32,
+    pins: &HashSet<u64>,
+) -> Vec<Row> {
+    reader
+        .read(graph, mode, &|address| pins.contains(&address))
+        .into_iter()
+        .map(|found| {
+            let mut bytes = [0; 15];
+            bytes[..found.bytes.len()].copy_from_slice(&found.bytes);
+            Row {
+                target: found.target,
+                source: found.source,
+                graph: ordinal,
+                kind: match found.kind {
+                    RefKind::DataRead => ReferenceKind::DataRead,
+                    RefKind::DataWrite => ReferenceKind::DataWrite,
+                    _ => ReferenceKind::DataAddress,
+                },
+                size: found.bytes.len() as u8,
+                bytes,
+                has_setup: false,
+            }
+        })
+        .collect()
 }
 
 /// Capture a sweep's currently published pins and index encoded control
@@ -990,20 +1044,36 @@ fn build_and_publish(
     let mut rows = Vec::new();
     let mut graphs = Vec::new();
     let mut data = include_data.then(DataDetector::default);
-    let mut ne_image: Option<Option<Image>> = None;
-    for pin in pins {
-        if graphs.len() == limits.graphs {
-            coverage.stop_at(IndexBound::Graphs, &limits);
-            break;
-        }
-        let Ok((graph, _)) = load_function_graph(
+    let load = |pin: &SweepGraphPin| {
+        load_function_graph(
             root,
             binary_id,
             pin.address,
             Some(&pin.artifact_id),
             progress.function_limits.max_instructions,
             progress.function_limits.max_blocks,
-        ) else {
+        )
+    };
+    let mut ne_image: Option<Option<Image>> = None;
+    // The input is opened for 32-bit ARM code only, as the first graph says,
+    // and where no graph can say it.
+    let is_arm32 = include_data
+        && pins
+            .iter()
+            .find_map(|pin| load(pin).ok())
+            .is_none_or(|(graph, _)| graph.architecture == "arm");
+    let arm32 = is_arm32.then(|| arm32_input(root, binary_id)).flatten();
+    let arm32_starts: HashSet<u64> = match arm32 {
+        Some(_) => pins.iter().map(|pin| pin.address).collect(),
+        None => HashSet::new(),
+    };
+    let mut arm32 = arm32.as_ref().map(GraphReader::new);
+    for pin in pins {
+        if graphs.len() == limits.graphs {
+            coverage.stop_at(IndexBound::Graphs, &limits);
+            break;
+        }
+        let Ok((graph, _)) = load(&pin) else {
             coverage.unreadable_graphs += 1;
             continue;
         };
@@ -1192,6 +1262,16 @@ fn build_and_publish(
                 unresolved += 1;
             }
         }
+        if !coverage.budget_limited
+            && let (Some(reader), InstructionSet::Arm32(mode)) = (&mut arm32, isa)
+        {
+            let found = arm32_rows(reader, &graph, mode, graphs.len() as u32, &arm32_starts);
+            if found.len() > limits.references - runs.received - rows.len() {
+                coverage.stop_at(IndexBound::References, &limits);
+            } else {
+                rows.extend(found);
+            }
+        }
         if coverage.budget_limited {
             rows.truncate(start);
             break;
@@ -1229,7 +1309,9 @@ fn build_and_publish(
             if coverage.graphs_indexed == coverage.candidate_count
                 && coverage.partial_graphs == 0
                 && coverage.unresolved_direct_sites == 0
-                && coverage.indirect_sites == coverage.resolved_table_sites =>
+                && coverage.indirect_sites == coverage.resolved_table_sites
+                // Of ARM32 code only what a straight run builds is read.
+                && arm32.is_none() =>
         {
             ReferenceStatus::Complete
         }
@@ -1249,6 +1331,7 @@ fn build_and_publish(
         sweep_id: sweep_id.to_owned(),
         status,
         coverage,
+        arm32_data: arm32.is_some(),
     };
     let manifest = Manifest {
         metadata,
@@ -1588,12 +1671,20 @@ fn reference(
     let ne_direct_far = isa == InstructionSet::X86_16
         && matches!(kind, ReferenceKind::Call | ReferenceKind::Jump)
         && matches!(bytes[0], 0x9a | 0xea);
-    let target = match decoded.direct_target(record.address) {
-        Some(target) => target,
-        // An NE direct far transfer (`9a`/`ea`) patches an inline 16:16
-        // pointer; the relocation annotation names its internal target.
-        None if ne_direct_far => record.pe_import.as_ref()?.target.slot_address,
-        None => return None,
+    let dos_program = record
+        .pe_import
+        .as_ref()
+        .and_then(|transfer| transfer.dos_program());
+    let target = match dos_program {
+        Some(note) if note.reason.is_some() => return None,
+        Some(note) if note.facts.named => note.value,
+        _ => match decoded.direct_target(record.address) {
+            Some(target) => target,
+            // An NE direct far transfer (`9a`/`ea`) patches an inline 16:16
+            // pointer; the relocation annotation names its internal target.
+            None if ne_direct_far => record.pe_import.as_ref()?.target.slot_address,
+            None => return None,
+        },
     };
     // A conditional call returns to the path after its slot, so its target is
     // no edge of the graph, like that of any other call.
@@ -2478,6 +2569,7 @@ mod tests {
                         budget_limited: false,
                         limit_hit: None,
                     },
+                    arm32_data: false,
                 },
                 graphs: vec![graph],
                 chunks: Vec::new(),
@@ -2556,6 +2648,7 @@ mod tests {
                             budget_limited: false,
                             limit_hit: None,
                         },
+                        arm32_data: false,
                     },
                     graphs: Vec::new(),
                     chunks: Vec::new(),
@@ -2664,6 +2757,7 @@ mod tests {
                         budget_limited: false,
                         limit_hit: None,
                     },
+                    arm32_data: false,
                 },
                 graphs: vec![graph],
                 chunks: Vec::new(),
@@ -3222,6 +3316,7 @@ mod tests {
             sweep_id: String::new(),
             status: ReferenceStatus::Partial,
             coverage,
+            arm32_data: false,
         };
         let reasons = incomplete_reasons(&metadata, None);
         assert_eq!(
@@ -3288,6 +3383,7 @@ mod tests {
                 sweep_id: "f".repeat(64),
                 status: ReferenceStatus::Partial,
                 coverage,
+                arm32_data: false,
             },
             graphs: Vec::new(),
             chunks: Vec::new(),
@@ -3332,6 +3428,7 @@ mod tests {
             sweep_id: String::new(),
             status: ReferenceStatus::Partial,
             coverage,
+            arm32_data: false,
         };
         let check = |metadata: &ReferenceMetadata| {
             let coverage = &metadata.coverage;
@@ -3405,6 +3502,7 @@ mod tests {
                 sweep_id: String::new(),
                 status: ReferenceStatus::Partial,
                 coverage,
+                arm32_data: false,
             }
         };
         let check = |graphs: usize, references: usize| {
@@ -3562,7 +3660,7 @@ mod tests {
     }
 
     fn chosen(root: &Path, binary: &str) -> Result<ReferenceIndex> {
-        crate::strings::find_data_reference_index(root, binary)?
+        crate::strings::find_data_reference_index(root, binary, false)?
             .index
             .context("an index")
     }

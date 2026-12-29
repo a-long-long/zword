@@ -84,7 +84,8 @@ pub struct DyldQuery {
     #[arg(long)]
     #[serde(default)]
     pub copy: bool,
-    /// Search text: install name filter, symbol substring, or string text.
+    /// Search text: install name filter, symbol or export substring, or string
+    /// text.
     #[arg(long)]
     #[serde(default)]
     pub query: Option<String>,
@@ -179,6 +180,11 @@ pub fn answer(files: &DyldFiles, action: DyldAction, query: &DyldQuery) -> Resul
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(64);
     let image = || image(query, action);
+    // A list that cannot be searched says so: the whole of it would read like
+    // what was found.
+    if matches!(action, DyldAction::Stubs | DyldAction::Objc) && query.query.is_some() {
+        bail!("{action:?} takes no query: page through it with offset and limit");
+    }
     match action {
         DyldAction::Info => dyld_query::info(files),
         DyldAction::Images => dyld_query::images(files, query.query.as_deref(), offset, limit),
@@ -187,7 +193,10 @@ pub fn answer(files: &DyldFiles, action: DyldAction, query: &DyldQuery) -> Resul
             let text = query.address.as_deref().or(query.query.as_deref());
             dyld_query::symbols(files, image()?, text, query.exact, offset, limit)
         }
-        DyldAction::Exports => dyld_query::exports(files, image()?, offset, limit),
+        DyldAction::Exports => {
+            let text = query.query.as_deref();
+            dyld_query::exports(files, image()?, text, query.exact, offset, limit)
+        }
         DyldAction::Resolve => dyld_query::resolve(files, address(query, action)?),
         DyldAction::Pointers => {
             dyld_query::pointers(files, address(query, action)?, limit.min(512))

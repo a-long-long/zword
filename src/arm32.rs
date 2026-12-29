@@ -42,25 +42,49 @@ pub(crate) enum DecodeProfile {
     /// entry, where a frame load of the PC stays the indirect branch it
     /// was; `Frames` has the hint too.
     Hints,
+    /// `Frames` for the functions of a raw image, which begin where the
+    /// processor starts: `CPS` and `CLREX` (`a32_system`) continue as well.
+    /// Raw ARM32 views from 0.2.7 on; in ELF code they still end the path.
+    RawFrames,
+    /// `Hints` with what `RawFrames` adds.
+    RawHints,
 }
 
 impl DecodeProfile {
     fn parallel(self) -> bool {
         matches!(
             self,
-            Self::Parallel | Self::System | Self::Frames | Self::Hints
+            Self::Parallel
+                | Self::System
+                | Self::Frames
+                | Self::Hints
+                | Self::RawFrames
+                | Self::RawHints
         )
     }
 
     /// The A32 system encodings, the T32 stack return and the VFP words
     /// of `System`.
     fn system(self) -> bool {
-        matches!(self, Self::System | Self::Frames | Self::Hints)
+        matches!(
+            self,
+            Self::System | Self::Frames | Self::Hints | Self::RawFrames | Self::RawHints
+        )
     }
 
     /// The A32 `NOP` hint continues.
     fn hints(self) -> bool {
-        matches!(self, Self::Frames | Self::Hints)
+        self.frames() || matches!(self, Self::Hints | Self::RawHints)
+    }
+
+    /// The A32 returns of an APCS frame.
+    fn frames(self) -> bool {
+        matches!(self, Self::Frames | Self::RawFrames)
+    }
+
+    /// `CPS` and `CLREX` continue.
+    fn processor_state(self) -> bool {
+        matches!(self, Self::RawFrames | Self::RawHints)
     }
 }
 
@@ -708,7 +732,7 @@ pub(crate) fn decode_with_extra_loads(
                 {
                     return Some(FlowControl::Return);
                 }
-                if profile == DecodeProfile::Frames
+                if profile.frames()
                     && mode == ArmMode::Arm
                     && let [b0, b1, b2, b3] = *bytes
                     && a32_apcs_return(u32::from_le_bytes([b0, b1, b2, b3]))
@@ -754,7 +778,7 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
                 FlowControl::Next,
             ));
         }
-        if profile == DecodeProfile::Frames
+        if profile.frames()
             && mode == ArmMode::Arm
             && a32_apcs_return(word).is_some_and(|load| load.condition != 14)
         {
@@ -765,7 +789,12 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
             ));
         }
         if profile.system() && mode == ArmMode::Arm {
-            return a32_system::decode(word);
+            return a32_system::decode(word).or_else(|| {
+                profile
+                    .processor_state()
+                    .then(|| a32_system::processor_state(word))
+                    .flatten()
+            });
         }
         return None;
     }

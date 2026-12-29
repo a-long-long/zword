@@ -81,6 +81,10 @@ pub enum ArtifactKind {
     DyldCacheView,
     /// A raw firmware view (`raw_firmware`): iBoot, SEP child, ...
     RawFirmwareView,
+    /// Firmware files that state the address of every byte.
+    IntelHex,
+    SRecord,
+    Uf2,
     HfsVolume,
     Apfs,
     Iso9660,
@@ -96,6 +100,9 @@ pub enum ArtifactKind {
     Le,
     /// A 32-bit LX executable (OS/2 2.x and later).
     Lx,
+    /// A plain DOS program: an MZ header and its load image, with no newer
+    /// format after it.
+    Mz,
     Unknown,
 }
 
@@ -213,6 +220,9 @@ pub struct ArtifactInfo {
     pub xbe: Option<XbePage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gba: Option<Box<crate::gba::GbaReport>>,
+    /// The address ranges of an Intel HEX, S-record or UF2 file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_file: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r5900_elf: Option<R5900ElfPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +266,10 @@ pub struct ArtifactInfo {
     /// The header fields of an NE, LE or LX executable, which is unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_executable: Option<crate::pe_header::legacy::LegacyExecutable>,
+    /// The header, the inferred segments and the gaps of a plain DOS
+    /// program.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dos_program: Option<crate::mz::DosProgram>,
 }
 
 /// A relocatable object has no image layout until it is linked. `status`
@@ -685,6 +699,7 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
             Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
             Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
+            None if crate::mz::probe(file)?.is_some() => ArtifactKind::Mz,
             None => ArtifactKind::Pe,
         }
     } else if bytes.starts_with(psx::MAGIC) {
@@ -747,6 +762,13 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
         ArtifactKind::DyldCacheView
     } else if crate::raw_firmware::has_view_magic(bytes) {
         ArtifactKind::RawFirmwareView
+    } else if let Some(format) = crate::firmware_records::sniff(bytes) {
+        use crate::firmware_records::Format;
+        match format {
+            Format::IntelHex => ArtifactKind::IntelHex,
+            Format::SRecord => ArtifactKind::SRecord,
+            Format::Uf2 => ArtifactKind::Uf2,
+        }
     } else if ps_tim::signature(bytes) && standalone_tim(file, length)? {
         ArtifactKind::PsTim
     } else if ps_vag::signature(bytes) && standalone_vag(file, length)? {
@@ -953,6 +975,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     let mut ps3_ppu_elf = None;
     let mut ps3_spu_elf = None;
     let mut pe_hybrid = None;
+    let mut dos_program = None;
     let image = match kind {
         ArtifactKind::Gba => {
             let header = crate::gba::probe(&mut file, file_len)?
@@ -989,6 +1012,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::MachO
         | ArtifactKind::PsxExe
             if fat.is_none() && image_status.is_none() =>
@@ -1004,6 +1028,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                     }
                     pe_hybrid =
                         crate::image::pe_hybrid::report(image.pe_hybrid_status(), offset, limit);
+                    dos_program = image.mz().map(|program| program.report(offset, limit));
                     if let Some(encryption) = &image.info.encryption {
                         image_status =
                             Some(ImageUnavailable::unsupported(encryption.reason.clone()));
@@ -1192,6 +1217,16 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         None
     };
     let relocatable = relocatable_note(path, kind)?;
+    let firmware_file = if matches!(
+        kind,
+        ArtifactKind::IntelHex | ArtifactKind::SRecord | ArtifactKind::Uf2
+    ) {
+        let (page, reason) = crate::firmware_records::view::describe(path)?;
+        image_status = reason.map(ImageUnavailable::unsupported);
+        page
+    } else {
+        None
+    };
     let vita = if matches!(kind, ArtifactKind::VitaSelf | ArtifactKind::Elf) {
         crate::vita::inspect::inspect(path, offset, limit)?
     } else {
@@ -1260,9 +1295,9 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
             Some(crate::pe_resources::RESOURCE_ONLY_MESSAGE)
         }
         ArtifactKind::Ne
-            if image
-                .as_ref()
-                .is_some_and(|info| info.format == crate::ne::FORMAT && info.segments.is_empty()) =>
+            if image.as_ref().is_some_and(|info| {
+                info.format == crate::ne::FORMAT && info.segments.is_empty()
+            }) =>
         {
             Some(crate::ne::RESOURCE_ONLY_MESSAGE)
         }
@@ -1295,6 +1330,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         vita,
         xbe,
         gba,
+        firmware_file,
         r5900_elf,
         ps3_ppu_elf,
         ps3_spu_elf,
@@ -1311,6 +1347,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         resource_only,
         pe_header,
         legacy_executable,
+        dos_program,
     })
 }
 

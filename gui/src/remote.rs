@@ -41,7 +41,7 @@ impl<T: Send + 'static> Remote<T> {
         &mut self,
         ctx: &egui::Context,
         worker: &Worker,
-        job: impl FnOnce(&Worker, &dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+        job: impl FnOnce(&Worker, &(dyn Fn() -> bool + Sync)) -> Result<T, String> + Send + 'static,
     ) {
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending = Some(revision);

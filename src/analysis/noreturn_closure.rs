@@ -29,17 +29,19 @@
 //! - Elsewhere the path runs on unless `C` stands alone, which cuts it.
 //!
 //! So a higher answer only ever cuts, and of less code more is true: that it
-//! holds no return, no trap, no indirect transfer, no call that denies the
-//! ground and no call a handler covers. What a proof needs besides, a call
-//! that is reached and stands alone, is only lost where another such call
-//! cut the way to it. The evidence of names and of the code before a call is
-//! read from the first traversal and stays the same throughout. Whether the
-//! function makes a call at all (`call_free`) does too: a cut leaves its
-//! call in the graph. And a cut traversal cannot reach a limit that a
-//! larger, proven one did not: a proven graph has no indirect jump, so each
-//! later one is a part of it.
+//! holds no return, no trap (or, in Mach-O code from 0.2.7 on, none that a call
+//! leads to without a condition, [`super::every_trap_is_decided`]), no indirect
+//! transfer, no call that denies the ground and no call a handler covers. What
+//! a proof needs besides, a call that is reached and stands alone, is only lost
+//! where another such call cut the way to it. The evidence of names and of the
+//! code before a call is read from the first traversal and stays the same
+//! throughout. Whether the function makes a call at all (`call_free`) does too:
+//! a cut leaves its call in the graph. And a cut traversal cannot reach a limit
+//! that a larger, proven one did not: a proven graph has no indirect jump, so
+//! each later one is a part of it.
 //!
-//! In Mach-O x86-64 code (from 0.2.6 on) the functions with an exception table
+//! In Mach-O code (x86-64 from 0.2.6 on, AArch64 from 0.2.7 on,
+//! [`super::landing_pad_proofs`]) the functions with an exception table
 //! are examined with their landing pads: each is a further entry of the
 //! traversal, and every rule above holds for the code it reaches as well.
 //! Elsewhere a call in such a function never gives a proof that stands alone
@@ -148,8 +150,8 @@
 //! function whose limits are spent behind any other call stays unproven.
 //!
 //! Bounds: traversals of at most [`super::NORETURN_PROOF_LIMITS`], three per
-//! function ([`MAX_NAMED_ROUNDS`] more where the first stops at its limits, in
-//! Mach-O x86-64 code then one with [`super::WIDE_PROOF_LIMITS`] and the
+//! function ([`MAX_NAMED_ROUNDS`] more where the first stops at its limits, and
+//! where landing pads are read then one with [`super::WIDE_PROOF_LIMITS`] and the
 //! examination too, and those again where they were not kept), and in the later rounds of a
 //! component [`MAX_REPEATED_WORK`] times what its first round makes of them,
 //! which is at most [`MAX_CYCLE_WORK`] instructions. That also bounds the
@@ -161,17 +163,18 @@
 //! closure: functions not settled by then are answered "may return", which
 //! is the answer that ends no path, and which of them were settled before
 //! can then depend on what was asked first. The path of a search is kept
-//! in pieces and the traversals of at most [`KEPT_GRAPHS`] functions are
-//! held at once, so a call chain of any depth asks for no large
-//! allocation.
+//! in pieces and the traversals of at most [`KEPT_GRAPHS`] functions, of at most
+//! [`KEPT_INSTRUCTIONS`] instructions together, are held at once, so a call chain
+//! of any depth asks for no large allocation.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
     FunctionGraph, InstructionRecord, InstructionSet, Limits, Literals, NoReturnProof, Reach,
-    called_function, closure_limits, direct_record_target, examine_no_return, hybrid_scope,
-    is_conditional_arm_call, named_noreturn_target, noreturn_calls_by, observed_arm_mode_with,
-    proof_evidence, proof_graph, record_reads_own_address, stays_in_isa, stub_slot,
+    called_function, closure_limits, examine_no_return, hybrid_scope, is_conditional_arm_call,
+    named_noreturn_target, noreturn_calls_by, observed_arm_mode_with, proof_evidence, proof_graph,
+    record_reads_own_address, record_target, stays_in_isa, stub_slot,
 };
 use crate::arm32::ArmMode;
 use crate::image::{ClosureSlot, Image};
@@ -198,6 +201,15 @@ const MAX_OPEN: usize = 1 << 19;
 /// Functions on the path whose traversal is kept for their examination;
 /// the others are traversed again then.
 const KEPT_GRAPHS: usize = 64;
+/// Instructions of the traversals kept at once: what [`KEPT_GRAPHS`] of them can
+/// have within [`super::NORETURN_PROOF_LIMITS`]. One within
+/// [`super::WIDE_PROOF_LIMITS`] can have four times as many, and every worker of a
+/// sweep has a search of its own.
+const KEPT_INSTRUCTIONS: usize = 16_384;
+// Only the wide limits reach the total. Raised, the others would make ELF and PE
+// code traverse functions again that it has kept so far.
+const _: () =
+    assert!(KEPT_GRAPHS * super::NORETURN_PROOF_LIMITS.max_instructions <= KEPT_INSTRUCTIONS);
 /// Entries in one piece of a [`Pieces`] stack.
 const PIECE: usize = 1024;
 
@@ -207,11 +219,13 @@ const PIECE: usize = 1024;
 /// (`AnalysisProfile::Current` on ELF; those neither x86-64 nor AArch64 from
 /// 0.2.5 on, [`super::settles_later_elf_calls`] and
 /// [`super::settles_arm32_calls`]; Mach-O x86-64 from 0.2.6 on,
-/// [`super::takes_outputs_026`]).
+/// [`super::takes_outputs_026`]), or 16-bit x86 of a DOS program, not of an
+/// NE module.
 pub(super) fn applies(isa: InstructionSet) -> bool {
     match isa {
         InstructionSet::X86
         | InstructionSet::X86_32
+        | InstructionSet::X86_16
         | InstructionSet::Aarch64
         | InstructionSet::Riscv(_)
         | InstructionSet::Power(_)
@@ -244,6 +258,16 @@ fn target_evidence(
     isa: InstructionSet,
     call: &InstructionRecord,
 ) -> Option<(String, bool)> {
+    let slot = slot(image, isa);
+    // Only a function that no name decides is ever settled (this is where
+    // every search starts, and [`Search::enter`] visits no other), so the name
+    // of a settled one is not looked for again: most calls are to one, and the
+    // code at a target has to be read to know that it is no import stub.
+    if let Some(known) = image.noreturn_closure_proof(target, slot)
+        && stays_in_isa(isa, call)
+    {
+        return known.map(|proof| proof_evidence(image, proof));
+    }
     named_noreturn_target(image, target, isa).or_else(|| {
         stays_in_isa(isa, call)
             .then(|| proof(image, target, isa))
@@ -252,21 +276,26 @@ fn target_evidence(
     })
 }
 
-/// The closure's proof that the function at `target` does not return.
-pub(super) fn proof(image: &Image, target: u64, isa: InstructionSet) -> Option<NoReturnProof> {
-    let limits = closure_limits::active();
+/// Where the image keeps the closure's answers for what this thread analyzes.
+fn slot(image: &Image, isa: InstructionSet) -> ClosureSlot {
     // Mach-O varies by the treatment of truncated traversals, ELF by
     // whether a system call continues, ARM32 by the instruction set. Each
     // image has only one format and machine, so one bit of the slot serves
     // all of them. The latter two never change limits.
-    let cycles = super::call_cycles::active();
-    let slot = ClosureSlot {
+    ClosureSlot {
         traversal: match isa {
             InstructionSet::Arm32(mode) => mode == ArmMode::Thumb,
-            _ => limits || super::linux_syscalls::active(),
+            _ => closure_limits::active() || super::linux_syscalls::active(),
         },
-        cycles,
-    };
+        cycles: super::call_cycles::active(),
+        pads: super::landing_pad_proofs::active(),
+        traps: super::decides_by_traps(image),
+    }
+}
+
+/// The closure's proof that the function at `target` does not return.
+pub(super) fn proof(image: &Image, target: u64, isa: InstructionSet) -> Option<NoReturnProof> {
+    let slot = slot(image, isa);
     if let Some(known) = image.noreturn_closure_proof(target, slot) {
         return known;
     }
@@ -276,16 +305,19 @@ pub(super) fn proof(image: &Image, target: u64, isa: InstructionSet) -> Option<N
     let mut search = Search {
         image,
         isa,
-        limits,
+        limits: closure_limits::active(),
         slot,
-        cycles,
+        cycles: slot.cycles,
         unstored: HashMap::new(),
         open: HashMap::new(),
+        kinds: RefCell::default(),
         callees: Vec::new(),
         visited: 0,
         kept: 0,
+        kept_instructions: 0,
     };
     search.settle(target);
+    debug_assert_eq!((search.kept, search.kept_instructions), (0, 0));
     search.known(target).flatten()
 }
 
@@ -387,6 +419,44 @@ impl Traversal {
     }
 }
 
+/// What the code and the name at the target of a call say of it by themselves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A well-known name, its own or that of the import behind it, says that
+    /// it does not return ([`named_noreturn_target`]).
+    Named,
+    /// Another import stub ([`is_import_stub`]).
+    Stub,
+    /// A function whose answer is in its code.
+    Function,
+}
+
+/// The [`Kind`] of each target asked about, two bits for every address of a
+/// stretch of 32: calls lie as close as four bytes, and so can their targets.
+#[derive(Default)]
+struct Kinds(HashMap<u64, u64>);
+
+impl Kinds {
+    fn get(&self, target: u64) -> Option<Kind> {
+        let row = self.0.get(&(target / 32))?;
+        match row >> (target % 32 * 2) & 3 {
+            1 => Some(Kind::Named),
+            2 => Some(Kind::Stub),
+            3 => Some(Kind::Function),
+            _ => None,
+        }
+    }
+
+    fn keep(&mut self, target: u64, kind: Kind) {
+        let bits = match kind {
+            Kind::Named => 1,
+            Kind::Stub => 2,
+            Kind::Function => 3,
+        };
+        *self.0.entry(target / 32).or_default() |= bits << (target % 32 * 2);
+    }
+}
+
 /// One function on the depth-first path.
 struct Frame {
     target: u64,
@@ -424,12 +494,17 @@ struct Search<'a> {
     /// Visit numbers of the functions on the path or in a component that
     /// is not settled yet.
     open: HashMap<u64, usize>,
+    /// The kinds of the targets asked about: the traversals of neighbours
+    /// overlap, and every caller of a function asks the same of it.
+    kinds: RefCell<Kinds>,
     /// The callees of the functions on the path, each function's after its
     /// caller's.
     callees: Vec<u64>,
     visited: usize,
-    /// Traversals held by the path and the waiting functions.
+    /// Traversals held by the path and the waiting functions, and the
+    /// instructions of them all.
     kept: usize,
+    kept_instructions: usize,
 }
 
 impl Search<'_> {
@@ -453,14 +528,36 @@ impl Search<'_> {
         }
     }
 
+    /// The [`Kind`] of `callee`, read from the image once in a search.
+    fn kind(&self, callee: u64) -> Kind {
+        if let Some(kind) = self.kinds.borrow().get(callee) {
+            return kind;
+        }
+        let kind = if named_noreturn_target(self.image, callee, self.isa).is_some() {
+            Kind::Named
+        } else if is_import_stub(self.image, callee, self.isa) {
+            Kind::Stub
+        } else {
+            Kind::Function
+        };
+        self.kinds.borrow_mut().keep(callee, kind);
+        kind
+    }
+
+    /// [`named_noreturn_target`], looked for only where there is one.
+    fn named(&self, callee: u64) -> Option<(String, bool)> {
+        (self.kind(callee) == Kind::Named)
+            .then(|| named_noreturn_target(self.image, callee, self.isa))
+            .flatten()
+    }
+
     /// Whether a direct call to `callee` certainly returns as far as this
     /// image can tell: see [`is_import_stub`]. One of `error` does not where
     /// its status is a constant other than zero, which the examination reads
     /// (`super::exiting_error`). Before 0.2.5 a function whose last call is
     /// such a one was never examined for it.
     fn returns(&self, callee: u64) -> bool {
-        is_import_stub(self.image, callee, self.isa)
-            && named_noreturn_target(self.image, callee, self.isa).is_none()
+        self.kind(callee) == Kind::Stub
             && !(self.cycles
                 && super::exiting_error::import(self.image, callee, self.isa).is_some())
     }
@@ -477,25 +574,25 @@ impl Search<'_> {
     }
 
     /// Whether evidence that names a routine that raises leaves a proof
-    /// weak. A PE x64 or Mach-O x86-64 callee is grounded only where no handler
-    /// covers it ([`handler_free`]): a call in it that raises
-    /// (`_CxxThrowException`, `__cxa_throw`) then leaves it as surely as one
-    /// that exits, and counts. ELF and Mach-O arm64 callees keep the rule they
-    /// had.
+    /// weak. A PE x64 callee, and a Mach-O one where landing pads are read, is
+    /// grounded only where no handler covers it ([`handler_free`]): a call in it
+    /// that raises (`_CxxThrowException`, `__cxa_throw`) then leaves it as surely
+    /// as one that exits, and counts. ELF callees, and those of Mach-O arm64
+    /// before 0.2.7, keep the rule they had.
     fn catchable_weak(&self) -> bool {
-        let info = &self.image.info;
-        info.format != "pe" && (&*info.format, &*info.architecture) != ("macho", "x86_64")
+        self.image.info.format != "pe" && !self.slot.pads
     }
 
     /// The landing pads of the function at `target`, from which code of it runs
     /// that its entry need not reach; none where nothing says that it has an
-    /// exception table. Only x86-64 Mach-O images are asked. An error where it
-    /// has a table and its pads are not all known: such a function may return.
+    /// exception table. Only Mach-O images are asked, x86-64 ones and from 0.2.7
+    /// on AArch64 ones. An error where it has a table and its pads are not all
+    /// known: such a function may return.
     fn landing_pads(&self, target: u64) -> Result<Option<Box<[u64]>>, &'static str> {
-        if self.image.info.format != "macho" {
+        if !self.slot.pads {
             return Ok(None);
         }
-        let row = (self.image.macho_handlers()).and_then(|tables| tables.handled(target));
+        let row = (self.image.macho_handlers(true)).and_then(|tables| tables.handled(target));
         let Some(row) = row else {
             return Ok(None);
         };
@@ -503,8 +600,13 @@ impl Search<'_> {
         if row.range.start != target {
             return Err("its unwind row starts in front of it");
         }
-        crate::decompile::unwind_parts::all_landing_pads(self.image, table, row.range.clone())
-            .map(Some)
+        let pads =
+            crate::decompile::unwind_parts::all_landing_pads(self.image, table, row.range.clone())?;
+        if pads.iter().all(|&pad| self.isa.is_aligned(pad)) {
+            Ok(Some(pads))
+        } else {
+            Err("a landing pad is no address of an instruction")
+        }
     }
 
     /// The traversal of `target` that its callees and its examination are
@@ -520,8 +622,8 @@ impl Search<'_> {
     /// failed stack check alone is no reason to look again. Any function may
     /// make it, and one that does nearly always has a path that returns.
     ///
-    /// In Mach-O x86-64 code one that still stops is made once more with
-    /// [`super::WIDE_PROOF_LIMITS`], where no return was met.
+    /// Where landing pads are read, one that still stops is made once more with
+    /// [`super::WIDE_PROOF_LIMITS`], if no return was met.
     ///
     /// A traversal that stops at its limits all the same says so, and
     /// [`examine_no_return`] proves nothing from one that is not whole.
@@ -553,7 +655,7 @@ impl Search<'_> {
                 &graph,
                 isa,
                 self.catchable_weak(),
-                &mut |callee, _| named_noreturn_target(image, callee, isa),
+                &mut |callee, _| self.named(callee),
             );
             if met
                 .iter()
@@ -566,7 +668,7 @@ impl Search<'_> {
             work += graph.instruction_count;
             stopped = stopped_at_limit(&graph);
         }
-        if stopped && greatest(image) && !self.returns_anyway(&graph, entries, true) {
+        if stopped && self.slot.pads && !self.returns_anyway(&graph, entries, true) {
             reach.limits = super::WIDE_PROOF_LIMITS;
             graph = proof_graph(image, target, reach, isa, &ends(&named)).ok()?;
             work += graph.instruction_count;
@@ -608,6 +710,7 @@ impl Search<'_> {
             graph,
             pads,
             self.isa,
+            |record| record_target(self.image, self.isa, record),
             truncated,
             |record, callee| {
                 self.returns(callee) || record_reads_own_address(self.image, record, callee)
@@ -656,10 +759,11 @@ impl Search<'_> {
         let mut kept = start;
         for at in start..self.callees.len() {
             let callee = self.callees[at];
+            // One that is settled is not visited.
             if (kept == start || self.callees[kept - 1] != callee)
+                && self.known(callee).is_none()
                 && is_candidate(self.image, callee, self.isa)
-                && named_noreturn_target(self.image, callee, self.isa).is_none()
-                && !is_import_stub(self.image, callee, self.isa)
+                && self.kind(callee) == Kind::Function
             {
                 self.callees[kept] = callee;
                 kept += 1;
@@ -669,8 +773,12 @@ impl Search<'_> {
         let index = self.visited;
         self.open.insert(target, index);
         let work = traversal.work as u32;
-        let graph = (self.kept < KEPT_GRAPHS).then(|| {
+        let instructions = self.kept_instructions + traversal.graph.instruction_count;
+        let graph = (self.kept < KEPT_GRAPHS && instructions <= kept_instructions()).then(|| {
             self.kept += 1;
+            self.kept_instructions = instructions;
+            #[cfg(test)]
+            tests::KEPT_MOST.with(|most| most.set(most.get().max(instructions)));
             Box::new(traversal)
         });
         Some(Frame {
@@ -750,14 +858,17 @@ impl Search<'_> {
                 }
                 for (target, graph) in &members {
                     self.open.remove(target);
-                    self.kept -= usize::from(graph.is_some());
+                    if let Some(first) = graph {
+                        self.kept -= 1;
+                        self.kept_instructions -= first.graph.instruction_count;
+                    }
                 }
             }
         }
     }
 
     /// Settle the members of one component, callees of other components
-    /// being settled already ([`least_answers`], or in Mach-O x86-64 code
+    /// being settled already ([`least_answers`], or where landing pads are read
     /// [`greatest_answers`]). `work` is that of its first round, and one past
     /// [`MAX_CYCLE_WORK`] is not examined at all.
     fn settle_component(&mut self, members: &[(u64, Option<Box<Traversal>>)], work: usize) {
@@ -773,7 +884,8 @@ impl Search<'_> {
             return;
         }
         let targets: Vec<u64> = members.iter().map(|(target, _)| *target).collect();
-        let settled = if greatest(self.image) {
+        // Only landing pads make the cycles that need it (see the module's text).
+        let settled = if self.slot.pads {
             greatest_answers
         } else {
             least_answers
@@ -859,7 +971,7 @@ impl Search<'_> {
             isa,
             self.catchable_weak(),
             &mut |callee, call| {
-                named_noreturn_target(image, callee, isa).or_else(|| {
+                self.named(callee).or_else(|| {
                     if !stays_in_isa(isa, call) {
                         return None;
                     }
@@ -907,12 +1019,6 @@ type Answers = BTreeMap<u64, Option<NoReturnProof>>;
 type Examine<'a> =
     dyn FnMut(usize, &Answers, &mut Asked<'_>) -> (Option<NoReturnProof>, usize) + 'a;
 
-/// Whether a component of `image` takes the greatest solution (see the
-/// module's text): only where the landing pads of a function are read.
-fn greatest(image: &Image) -> bool {
-    (&*image.info.format, &*image.info.architecture) == ("macho", "x86_64")
-}
-
 /// Told a member that is asked about, with whether code goes on behind the
 /// call that asks.
 type Asked<'a> = dyn FnMut(u64, &dyn Fn() -> bool) + 'a;
@@ -921,6 +1027,14 @@ type Asked<'a> = dyn FnMut(u64, &dyn Fn() -> bool) + 'a;
 /// path where the call site agrees, or that it always does.
 fn rank(proof: Option<NoReturnProof>) -> u8 {
     proof.map_or(0, |proof| 1 + u8::from(proof.stands_alone()))
+}
+
+/// [`KEPT_INSTRUCTIONS`], which a test may lower.
+fn kept_instructions() -> usize {
+    #[cfg(test)]
+    return tests::KEPT_LIMIT.get();
+    #[cfg(not(test))]
+    KEPT_INSTRUCTIONS
 }
 
 /// [`MAX_CYCLE_WORK`], which a test may lower.
@@ -958,7 +1072,9 @@ fn greatest_answers(members: &[u64], examine: &mut Examine<'_>) -> Answers {
         instructions: 0,
         call_free: false,
         grounded: true,
+        traps: false,
         landing_pads: false,
+        ends_program: false,
     };
     let (answers, stopped) = answers_from(members, Some(never), examine);
     if stopped {
@@ -1069,7 +1185,8 @@ fn answers_from(
 /// lists (`Image::macho_handlers`). What a call
 /// raises then leaves the function, so no landing pad or exception filter
 /// of its own can turn a path that ends in a call that does not return
-/// into one that returns.
+/// into one that returns. Where landing pads are read, those of the function
+/// itself are entries of `graph`, and its own table counts, too.
 fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
     let mut calls = graph
         .blocks
@@ -1080,7 +1197,7 @@ fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
     if image.info.format == "macho" {
         return super::call_cycles::active()
             && image
-                .macho_handlers()
+                .macho_handlers(super::landing_pad_proofs::active())
                 .is_some_and(|tables| tables.covers(target, calls));
     }
     let Some(cover) = image
@@ -1106,7 +1223,8 @@ pub(super) fn stopped_at_limit(graph: &FunctionGraph) -> bool {
 /// return: a return, a jump the traversal did not resolve, a successor
 /// outside the graph. No answer about a callee removes such a path, so the
 /// function is not proven whatever its callees do, and they need not be
-/// visited for it. `returns` names the direct
+/// visited for it. `target` gives the target of a direct
+/// call; `returns` names the direct
 /// calls known to return, by record and target; `ends` names the indirect
 /// calls and the direct branches (by block and index) whose own evidence
 /// ends a path.
@@ -1122,6 +1240,7 @@ fn returns_whatever_its_callees_do(
     graph: &FunctionGraph,
     pads: &[u64],
     isa: InstructionSet,
+    target: impl Fn(&InstructionRecord) -> Option<u64>,
     truncated: bool,
     returns: impl Fn(&InstructionRecord, u64) -> bool,
     ends: impl Fn(&super::Block, usize) -> bool,
@@ -1155,7 +1274,7 @@ fn returns_whatever_its_callees_do(
                 "call" if is_conditional_arm_call(isa, record) => {}
                 // A direct call may be one that does not return, unless
                 // its target is known to return.
-                "call" => match direct_record_target(isa, record) {
+                "call" => match target(record) {
                     Some(callee) if returns(record, callee) => {}
                     Some(_) => {
                         ended = true;
@@ -1325,6 +1444,10 @@ mod tests {
         pub(super) static WORK: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, false)) };
         /// The limit on the work of a component's first round on this thread.
         pub(super) static CYCLE_WORK: Cell<usize> = const { Cell::new(MAX_CYCLE_WORK) };
+        /// The limit on the instructions of the traversals a search on this thread
+        /// keeps, and the most that one has kept.
+        pub(super) static KEPT_LIMIT: Cell<usize> = const { Cell::new(KEPT_INSTRUCTIONS) };
+        pub(super) static KEPT_MOST: Cell<usize> = const { Cell::new(0) };
         /// Calls [`least_answers`] passed by on this thread because their
         /// callee's proof is no evidence where they stand.
         pub(super) static PASSED_BY: Cell<usize> = const { Cell::new(0) };
@@ -1344,10 +1467,14 @@ mod tests {
     const OLD: ClosureSlot = ClosureSlot {
         traversal: false,
         cycles: false,
+        pads: false,
+        traps: false,
     };
     const NEW: ClosureSlot = ClosureSlot {
         traversal: false,
         cycles: true,
+        pads: false,
+        traps: false,
     };
 
     /// The slot of the rule that is in force on this thread.
@@ -1642,6 +1769,61 @@ mod tests {
     /// traversal of a function runs on through all that follow it, so more
     /// of them would not fit in [`super::super::NORETURN_PROOF_LIMITS`].
     #[test]
+    fn the_kinds_of_neighbours_are_kept_apart() {
+        let mut kinds = Kinds::default();
+        let kind = |at: u64| match at % 5 {
+            0 => Some(Kind::Named),
+            1 => Some(Kind::Stub),
+            2 | 3 => Some(Kind::Function),
+            _ => None,
+        };
+        let targets = || (0x1000..0x1100).chain(u64::MAX - 70..=u64::MAX);
+        for target in targets() {
+            assert!(kinds.get(target).is_none());
+            if let Some(kind) = kind(target) {
+                kinds.keep(target, kind);
+            }
+        }
+        for target in targets() {
+            assert!(kinds.get(target) == kind(target), "0x{target:x}");
+        }
+    }
+
+    #[test]
+    fn code_at_a_target_is_read_once_whoever_calls_it() {
+        // Every function runs on through the calls of all the functions behind
+        // it, so the traversals of neighbours hold the same calls.
+        const COUNT: usize = 400;
+        let mut code: Vec<u8> = Vec::new();
+        for index in 0..COUNT {
+            let to = (index * 149 + 7) % COUNT;
+            code.push(0xe8);
+            code.extend((5 * to as i32 - 5 * (index as i32 + 1)).to_le_bytes());
+        }
+        code.push(0xc3);
+        let bytes = fixtures::elf64_code(&code);
+        let (_scratch, image) = open("closure-many-calls", &bytes);
+        let (reads, looks) = super::super::CALL_READS.replace((0, 0));
+        let graph = analyze_function_with_profile(
+            &image,
+            0x1000,
+            Limits {
+                max_instructions: 1024,
+                max_blocks: 1024,
+            },
+            AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
+        let (own_reads, own_looks) = super::super::CALL_READS.replace((reads, looks));
+        assert!(graph.instruction_count > 0 && own_reads >= COUNT / 2);
+        // Before, 150,000 and more: once for every call of every traversal.
+        assert!(own_reads <= 4 * COUNT, "{own_reads} reads of targets");
+        // Behind a call the graphs look once in each round, not twice.
+        assert!(own_looks <= 80_000, "{own_looks} reads behind calls");
+    }
+
+    #[test]
     fn a_long_cycle_settles() {
         const LENGTH: usize = MAX_ROUNDS + 1;
         let mut code = Code::default();
@@ -1760,6 +1942,91 @@ mod tests {
         }
     }
 
+    /// The same whatever the traversals may have together that a search keeps
+    /// ([`KEPT_INSTRUCTIONS`]): those that it does not keep are made again, and the
+    /// work counts all of them as if they were.
+    #[test]
+    fn a_dense_cycle_stops_at_the_same_place_whatever_is_kept() {
+        let (code, starts) = dense_of(DENSE.0, DENSE.1, true);
+        let bytes = fixtures::elf64_code(&code);
+        let mut expected = None;
+        for limit in [KEPT_INSTRUCTIONS, 2000, 300, 0] {
+            for entry in [0, 45, 99] {
+                let (_scratch, image) = open("closure-dense-kept", &bytes);
+                KEPT_LIMIT.set(limit);
+                KEPT_MOST.set(0);
+                settled(&image, starts[entry]);
+                let (work, most) = (WORK.get(), KEPT_MOST.get());
+                KEPT_LIMIT.set(KEPT_INSTRUCTIONS);
+                assert!(work.2 && most <= limit, "{limit} {entry}: {most}");
+                assert_eq!(most == 0, limit == 0, "{limit} {entry}");
+                let found: Vec<_> = starts.iter().map(|&start| settled(&image, start)).collect();
+                let found = (found, work);
+                assert_eq!(
+                    *expected.get_or_insert_with(|| found.clone()),
+                    found,
+                    "{limit} {entry}"
+                );
+            }
+        }
+    }
+
+    /// Functions of Mac code that are looked at with [`super::super::WIDE_PROOF_LIMITS`],
+    /// fewer than a search may keep traversals of, but with more instructions
+    /// together than it may keep: they never pass that, and the answers and the
+    /// work are the same wherever the cycle of them is entered.
+    #[test]
+    fn the_traversals_of_long_functions_are_kept_within_a_total() {
+        const COUNT: usize = 40;
+        const LONG: usize = 602;
+        const { assert!(COUNT < KEPT_GRAPHS && COUNT * LONG > KEPT_INSTRUCTIONS) };
+        const { assert!(LONG > super::super::NORETURN_PROOF_LIMITS.max_instructions) };
+        const { assert!(LONG < super::super::WIDE_PROOF_LIMITS.max_instructions) };
+        let start = |index: usize| NEVER + ((index % COUNT) * LONG * 4) as u64;
+        // Each: 600 times nop, a call of the next one, and brk #1.
+        let mut code = Vec::new();
+        for index in 0..COUNT {
+            let call = start(index) + (LONG as u64 - 2) * 4;
+            let words = std::iter::repeat_n(0xd503_201f, LONG - 2)
+                .chain([bl(call, start(index + 1)), 0xd420_0020]);
+            code.extend(words.flat_map(u32::to_le_bytes));
+        }
+        let mut bytes = mac_image_bytes(true, code.len());
+        bytes[0x300..0x300 + code.len()].copy_from_slice(&code);
+        let limits = Limits {
+            max_instructions: 1024,
+            max_blocks: 64,
+        };
+        let mut expected = None;
+        for limit in [KEPT_INSTRUCTIONS, LONG, 0] {
+            for entry in [0, 13, 39] {
+                let (_scratch, image) = open("closure-long-kept", &bytes);
+                let ends = |index| {
+                    let profile = AnalysisProfile::Current;
+                    analyze_function_with_profile(&image, start(index), limits, profile, None)
+                        .unwrap()
+                        .noreturn_calls()
+                };
+                KEPT_LIMIT.set(limit);
+                KEPT_MOST.set(0);
+                ends(entry);
+                let (work, most) = (WORK.get(), KEPT_MOST.get());
+                KEPT_LIMIT.set(KEPT_INSTRUCTIONS);
+                // As many of them as there is room for.
+                assert_eq!(most, limit / LONG * LONG, "{limit} {entry}");
+                assert!(work.0 > COUNT * LONG, "{limit} {entry}: {work:?}");
+                let found: Vec<_> = (0..COUNT).map(ends).collect();
+                assert!(found.iter().all(|calls| calls.len() == 1), "{found:?}");
+                let found = (found, work);
+                assert_eq!(
+                    *expected.get_or_insert_with(|| found.clone()),
+                    found,
+                    "{limit} {entry}"
+                );
+            }
+        }
+    }
+
     /// A cycle almost as dense as the bound allows is settled to the end: no
     /// function is examined again more often than it has calls.
     #[test]
@@ -1855,7 +2122,9 @@ mod tests {
                     instructions: called + 1,
                     call_free: false,
                     grounded: false,
+                    traps: false,
                     landing_pads: false,
+                    ends_program: false,
                 };
                 (proven.then_some(proof), called + 1)
             });
@@ -1879,7 +2148,9 @@ mod tests {
             instructions: 1,
             call_free: false,
             grounded: true,
+            traps: false,
             landing_pads: false,
+            ends_program: false,
         };
         let members: Vec<u64> = (0..callees.len() as u64).collect();
         let mut examine = |index: usize, answers: &Answers, asked: &mut Asked<'_>| {
@@ -2574,9 +2845,11 @@ mod tests {
                 cycles: true,
                 unstored: HashMap::new(),
                 open: HashMap::new(),
+                kinds: RefCell::default(),
                 callees: Vec::new(),
                 visited: 0,
                 kept: 0,
+                kept_instructions: 0,
             };
             // A function that returns whatever its callees do is settled
             // before any of them is asked about (`Search::enter`).
@@ -2837,30 +3110,36 @@ mod tests {
         assert_eq!(ends(), [true, true]);
     }
 
-    /// The same for Mach-O x86-64 code, whose calls are settled over the
-    /// closure from 0.2.6 on. `calls_dies` of the C++ fixture calls a function
-    /// that ends in `abort`, and code follows its call.
+    /// The same for Mach-O code. That of x86-64 has its calls settled over the
+    /// closure from 0.2.6 on: `calls_dies` of the C++ fixture calls a function
+    /// that ends in `abort`, and code follows its call. That of AArch64 has them
+    /// settled by landing pads from 0.2.7 on: `calls_dies_guarded` calls one that
+    /// has such a pad.
     #[test]
-    fn a_landing_pad_of_intel_mac_code_is_read_as_its_plan_was_made() {
+    fn a_landing_pad_of_mac_code_is_read_as_its_plan_was_made() {
         use crate::decompile::callee_reads::{StoredReads, plan_analysis};
-        const CALLS_DIES: u64 = 0x1_0000_0a00;
-        let root = fixtures::Scratch::new("closure-pad-mac");
-        let file = include_bytes!("../../tests/fixtures/noreturn/mac-x64-clang-O1.macho");
-        let binary_id = import_fixture(&root.0, file);
-        let reads = StoredReads::new(root.0.clone(), binary_id);
-        let ends = || {
-            let graph = reads.landing_pad_graph(CALLS_DIES).unwrap();
-            graph.noreturn_calls().len()
-        };
-        assert_eq!(ends(), 1);
-        for (analysis, outputs_026, expected) in [
-            (AnalysisProfile::Current, true, 1),
-            (AnalysisProfile::PreOutputs026, false, 0),
-        ] {
-            let _plan = plan_analysis(analysis)
-                .made_with_outputs_025(true)
-                .made_with_outputs_026(outputs_026);
-            assert_eq!(ends(), expected, "{outputs_026}");
+        let intel = &include_bytes!("../../tests/fixtures/noreturn/mac-x64-clang-O1.macho")[..];
+        let arm64 = &include_bytes!("../../tests/fixtures/noreturn/mac-a64-clang-O1.macho")[..];
+        for (file, caller, at_026) in [(intel, 0x1_0000_0a00, 1), (arm64, 0x1_0000_0ae0, 0)] {
+            let root = fixtures::Scratch::new("closure-pad-mac");
+            let binary_id = import_fixture(&root.0, file);
+            let reads = StoredReads::new(root.0.clone(), binary_id);
+            let ends = || {
+                let graph = reads.landing_pad_graph(caller).unwrap();
+                graph.noreturn_calls().len()
+            };
+            assert_eq!(ends(), 1);
+            for (analysis, [outputs_026, outputs_027], expected) in [
+                (AnalysisProfile::Current, [true, true], 1),
+                (AnalysisProfile::PreOutputs027, [true, false], at_026),
+                (AnalysisProfile::PreOutputs026, [false, false], 0),
+            ] {
+                let _plan = plan_analysis(analysis)
+                    .made_with_outputs_025(true)
+                    .made_with_outputs_026(outputs_026)
+                    .made_with_outputs_027(outputs_027);
+                assert_eq!(ends(), expected, "0x{caller:x} {outputs_026} {outputs_027}");
+            }
         }
     }
 
@@ -2920,7 +3199,7 @@ mod tests {
     }
 
     /// A Mach-O arm64 or x86-64 image whose `__text` (0x100000300 to
-    /// 0x1000013c0) holds:
+    /// 0x100001bc0) holds:
     ///
     /// - `_main` (`NEVER`, 0x100000300): `brk #1`, which nothing returns
     ///   from;
@@ -2932,41 +3211,13 @@ mod tests {
     /// follows the taken branch first and runs on through the `nop`s past
     /// `NORETURN_PROOF_LIMITS` before it decodes the `nop` at 0x100000310,
     /// as the one of dyld's `__assert_rtn` does. The x86-64 code is the same,
-    /// with `ud2`, `call` and `jne`, behind `front` more `nop`s.
+    /// with `ud2`, `call` and `jne`. `TRUNCATED` begins with `front` more
+    /// `nop`s.
     fn truncated_image_bytes(arm64: bool, front: usize) -> Vec<u8> {
-        const TEXT_END: usize = 0x13c0;
-        const LINKEDIT: usize = 0x1400;
+        let mut bytes = mac_image_bytes(arm64, 0x18c0);
         let put32 = |bytes: &mut [u8], at: usize, value: u32| {
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         };
-        let put64 = |bytes: &mut [u8], at: usize, value: u64| {
-            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        };
-        let mut bytes = fixtures::macho64();
-        let linkedit_data = bytes[0x400..0x500].to_vec();
-        bytes.resize(LINKEDIT + 0x100, 0);
-        bytes[0x300..LINKEDIT].fill(0);
-        bytes[LINKEDIT..].copy_from_slice(&linkedit_data);
-        if arm64 {
-            put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
-            put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
-        }
-        // __TEXT: vmsize and filesize; __text and __cstring.
-        let text = 0x20;
-        put64(&mut bytes, text + 32, 0x2000);
-        put64(&mut bytes, text + 48, LINKEDIT as u64);
-        put64(&mut bytes, text + 72 + 40, (TEXT_END - 0x300) as u64);
-        put64(&mut bytes, text + 152 + 32, 0x1_0000_0000 + TEXT_END as u64);
-        put32(&mut bytes, text + 152 + 48, TEXT_END as u32);
-        // __LINKEDIT and the symbol and string tables in it.
-        let linkedit = text + 232;
-        put64(&mut bytes, linkedit + 24, 0x1_0000_2000);
-        put64(&mut bytes, linkedit + 40, LINKEDIT as u64);
-        let symtab = linkedit + 72;
-        put32(&mut bytes, symtab + 8, LINKEDIT as u32);
-        put32(&mut bytes, symtab + 16, LINKEDIT as u32 + 0x40);
-        // _local_helper's n_value.
-        put64(&mut bytes, LINKEDIT + 8, CALLER);
         let at = |address: u64| (address - 0x1_0000_0000) as usize;
         if !arm64 {
             let trap = [0x0f, 0x0b];
@@ -2983,19 +3234,67 @@ mod tests {
             }
             return bytes;
         }
-        let bl =
-            |from: u64, to: u64| 0x9400_0000 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff);
         put32(&mut bytes, at(NEVER), 0xd420_0020);
         put32(&mut bytes, at(CALLER), bl(CALLER, TRUNCATED));
         put32(&mut bytes, at(CALLER) + 4, 0xd420_0020);
-        put32(&mut bytes, at(TRUNCATED), 0xb500_0040); // cbnz x0, +8
-        put32(&mut bytes, at(TRUNCATED) + 4, 0xd503_201f);
-        put32(&mut bytes, at(TRUNCATED) + 8, bl(TRUNCATED + 8, NEVER));
-        for index in 0..300 {
-            put32(&mut bytes, at(TRUNCATED) + 12 + index * 4, 0xd503_201f);
+        for index in 0..front {
+            put32(&mut bytes, at(TRUNCATED) + index * 4, 0xd503_201f);
         }
-        put32(&mut bytes, at(TRUNCATED) + 12 + 300 * 4, 0xd65f_03c0);
+        let truncated = TRUNCATED + front as u64 * 4;
+        put32(&mut bytes, at(truncated), 0xb500_0040); // cbnz x0, +8
+        put32(&mut bytes, at(truncated) + 4, 0xd503_201f);
+        put32(&mut bytes, at(truncated) + 8, bl(truncated + 8, NEVER));
+        for index in 0..300 {
+            put32(&mut bytes, at(truncated) + 12 + index * 4, 0xd503_201f);
+        }
+        put32(&mut bytes, at(truncated) + 12 + 300 * 4, 0xd65f_03c0);
         bytes
+    }
+
+    /// A Mach-O arm64 or x86-64 image with room for `code` bytes in its `__text`,
+    /// which starts at `NEVER` (0x100000300). `_main` is there, and
+    /// `_local_helper` at `CALLER`.
+    fn mac_image_bytes(arm64: bool, code: usize) -> Vec<u8> {
+        let text_end = 0x300 + code;
+        let link = (text_end + 0x40).next_multiple_of(0x100);
+        let memory = link.next_multiple_of(0x1000);
+        let put32 = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let put64 = |bytes: &mut [u8], at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let mut bytes = fixtures::macho64();
+        let linkedit_data = bytes[0x400..0x500].to_vec();
+        bytes.resize(link + 0x100, 0);
+        bytes[0x300..link].fill(0);
+        bytes[link..].copy_from_slice(&linkedit_data);
+        if arm64 {
+            put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
+            put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
+        }
+        // __TEXT: vmsize and filesize; __text and __cstring.
+        let text = 0x20;
+        put64(&mut bytes, text + 32, memory as u64);
+        put64(&mut bytes, text + 48, link as u64);
+        put64(&mut bytes, text + 72 + 40, (text_end - 0x300) as u64);
+        put64(&mut bytes, text + 152 + 32, 0x1_0000_0000 + text_end as u64);
+        put32(&mut bytes, text + 152 + 48, text_end as u32);
+        // __LINKEDIT and the symbol and string tables in it.
+        let linkedit = text + 232;
+        put64(&mut bytes, linkedit + 24, 0x1_0000_0000 + memory as u64);
+        put64(&mut bytes, linkedit + 40, link as u64);
+        let symtab = linkedit + 72;
+        put32(&mut bytes, symtab + 8, link as u32);
+        put32(&mut bytes, symtab + 16, link as u32 + 0x40);
+        // _local_helper's n_value.
+        put64(&mut bytes, link + 8, CALLER);
+        bytes
+    }
+
+    /// `bl to` at `from`.
+    fn bl(from: u64, to: u64) -> u32 {
+        0x9400_0000 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff)
     }
 
     const NEVER: u64 = 0x1_0000_0300;
@@ -3069,18 +3368,126 @@ mod tests {
     /// A function of its own instructions past the limits of the first traversal
     /// is looked at with wider ones, and one past those is not proven.
     #[test]
-    fn a_long_function_of_intel_mac_code_is_examined_to_its_end() {
-        let found = |front: usize, profile| {
-            let root = fixtures::Scratch::new("closure-limits-wide");
-            let binary_id = import_fixture(&root.0, &truncated_image_bytes(false, front));
-            let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
-            caller_noreturn(&Image::open(&snapshot).unwrap(), profile).len()
+    fn a_long_function_of_mac_code_is_examined_to_its_end() {
+        for arm64 in [false, true] {
+            let found = |front: usize, profile| {
+                let root = fixtures::Scratch::new("closure-limits-wide");
+                let binary_id = import_fixture(&root.0, &truncated_image_bytes(arm64, front));
+                let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+                caller_noreturn(&Image::open(&snapshot).unwrap(), profile).len()
+            };
+            let narrow = super::super::NORETURN_PROOF_LIMITS.max_instructions;
+            let wide = super::super::WIDE_PROOF_LIMITS.max_instructions;
+            assert_eq!(found(narrow, AnalysisProfile::Current), 1, "{arm64}");
+            assert_eq!(found(narrow, AnalysisProfile::PreOutputs026), 0, "{arm64}");
+            assert_eq!(found(wide - 4, AnalysisProfile::Current), 1, "{arm64}");
+            assert_eq!(found(wide, AnalysisProfile::Current), 0, "{arm64}");
+        }
+    }
+
+    /// The same for the proofs of functions that branch to a trap: from 0.2.7 on
+    /// they stand alone, in the code of both machines. `dies_or_traps` traps if
+    /// its argument is negative and ends in `abort` otherwise. No ELF image has
+    /// the rule, whatever its plan.
+    #[test]
+    fn an_image_of_mac_code_keeps_the_proofs_by_traps_apart() {
+        let intel = &include_bytes!("../../tests/fixtures/noreturn/mac-x64-traps-O1.macho")[..];
+        let arm64 = &include_bytes!("../../tests/fixtures/noreturn/mac-a64-traps-O1.macho")[..];
+        let profiles = [
+            AnalysisProfile::PreOutputs026,
+            AnalysisProfile::PreOutputs027,
+            AnalysisProfile::Current,
+        ];
+        for (file, caller, call) in [
+            (intel, 0x1_0000_06f0, 0x1_0000_06ff),
+            (arm64, 0x1_0000_06ac, 0x1_0000_06c8),
+        ] {
+            let ends = |image: &Image, profile| {
+                analyze_function_with_profile(image, caller, LIMITS, profile, None)
+                    .unwrap()
+                    .noreturn_calls()
+            };
+            for order in [[0, 1, 2, 1], [2, 1, 0, 2], [1, 2, 1, 0]] {
+                let (_scratch, image) = open("closure-traps", file);
+                for index in order {
+                    let expected = if index == 2 { vec![call] } else { vec![] };
+                    assert_eq!(ends(&image, profiles[index]), expected, "{order:?} {index}");
+                }
+            }
+        }
+        with_image("closure-traps-elf", |image| {
+            let _scope = super::super::outputs_027::enter(true);
+            assert!(!super::super::decides_by_traps(image));
+        });
+    }
+
+    /// Two functions of a PE image that only call each other prove nothing about
+    /// each other, under the rules of 0.2.7 as under the earlier ones. Only
+    /// Mach-O images take the greatest solution of such a cycle, for the landing
+    /// pads that are read there ([`super::super::landing_pad_proofs`]).
+    #[test]
+    fn a_cycle_of_calls_in_a_windows_program_is_not_proven() {
+        const ENTRY: u64 = 0x1_4000_1000;
+        // Each: call <the function>; int3. The first calls the second, and the
+        // second and the third call each other.
+        let bytes = crate::discovery::padding_tests::pe_with_code(&[
+            (0, &[0xe8, 0x0b, 0, 0, 0]),
+            (0x10, &[0xe8, 0x0b, 0, 0, 0]),
+            (0x20, &[0xe8, 0xeb, 0xff, 0xff, 0xff]),
+        ]);
+        for profile in [AnalysisProfile::PreOutputs027, AnalysisProfile::Current] {
+            let image =
+                Image::open_snapshot_bytes("cycle.exe".as_ref(), bytes.clone().into()).unwrap();
+            assert_eq!(image.info.entry, Some(ENTRY));
+            let graph =
+                analyze_function_with_profile(&image, ENTRY, LIMITS, profile, None).unwrap();
+            assert!(graph.noreturn_calls().is_empty());
+        }
+    }
+
+    /// One image answers a plan of 0.2.6 and a new one, in either order, as a
+    /// fresh image does: the proofs that rest on landing pads are kept apart, and
+    /// so are the summaries of the registers a callee keeps, which are read from
+    /// its graph under the same rule. `calls_dies_guarded` of the C++ fixture
+    /// calls a function that ends in `abort` and runs a destructor when what it
+    /// calls throws.
+    #[test]
+    fn an_image_of_arm64_mac_code_keeps_the_proofs_by_landing_pads_apart() {
+        const CALLS_DIES_GUARDED: u64 = 0x1_0000_0ae0;
+        const CALL: u64 = 0x1_0000_0afc;
+        let file = include_bytes!("../../tests/fixtures/noreturn/mac-a64-clang-O1.macho");
+        let profiles = [
+            AnalysisProfile::PreOutputs025,
+            AnalysisProfile::PreOutputs026,
+            AnalysisProfile::Current,
+        ];
+        let graph = |image: &Image, profile| {
+            analyze_function_with_profile(image, CALLS_DIES_GUARDED, LIMITS, profile, None).unwrap()
         };
-        let narrow = super::super::NORETURN_PROOF_LIMITS.max_instructions;
-        let wide = super::super::WIDE_PROOF_LIMITS.max_instructions;
-        assert_eq!(found(narrow, AnalysisProfile::Current), 1);
-        assert_eq!(found(narrow, AnalysisProfile::PreOutputs026), 0);
-        assert_eq!(found(wide - 4, AnalysisProfile::Current), 1);
-        assert_eq!(found(wide, AnalysisProfile::Current), 0);
+        let fresh = profiles.map(|profile| {
+            let (_scratch, image) = open("closure-pads-fresh", file);
+            graph(&image, profile)
+        });
+        let ends = fresh.each_ref().map(FunctionGraph::noreturn_calls);
+        assert_eq!(ends, [vec![], vec![], vec![CALL]]);
+        let evidence = &fresh[2].warnings;
+        assert!(
+            evidence.iter().any(|warning| warning
+                .ends_with("; LC_FUNCTION_STARTS lists it, and its exception table was read")),
+            "{evidence:?}"
+        );
+        for order in [[0, 1, 2, 1], [2, 1, 0, 2], [1, 2, 1, 0]] {
+            let (_scratch, image) = open("closure-pads-shared", file);
+            for index in order {
+                assert!(
+                    crate::graph_codec::same_graph(
+                        &graph(&image, profiles[index]),
+                        &fresh[index],
+                        true
+                    ),
+                    "{order:?} {index}"
+                );
+            }
+        }
     }
 }

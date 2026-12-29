@@ -816,7 +816,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
 
 /// Whether some path brings `value` from an unknown (what a call or an
 /// unmodelled instruction left): the text could not show it.
-fn unknown_on_a_path(function: &Function, value: super::hir::ValueId) -> bool {
+pub(super) fn unknown_on_a_path(function: &Function, value: super::hir::ValueId) -> bool {
     let mut seen = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {

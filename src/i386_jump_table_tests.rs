@@ -597,6 +597,11 @@ impl Mapped {
         default_if(&mut code, 0x77);
         code.extend([0x0f, 0xb6, 0x81]);
         code.extend((self.map_at - 0x34).to_le_bytes());
+        self.graph_of(code, &[0x33, 0xc0, 0xc3])
+    }
+
+    /// The code up to the byte in `eax`, and the default.
+    fn graph_of(self, mut code: Vec<u8>, default: &[u8]) -> FunctionGraph {
         code.extend([0xff, 0x24, 0x85]);
         code.extend(self.words_at.to_le_bytes());
         let mut pe = Pe32::new();
@@ -605,7 +610,7 @@ impl Mapped {
         for (index, start) in CASES.iter().enumerate() {
             pe.text(start - 0x40_0000, &case(index as u8 + 1));
         }
-        pe.text(0x1052, &[0x33, 0xc0, 0xc3]);
+        pe.text(0x1052, default);
         // The words, then the bytes over them where a test lets them meet.
         for (index, word) in self.words.iter().enumerate() {
             pe.u32(self.words_at - 0x40_0000 + index as u32 * 4, *word);
@@ -641,6 +646,47 @@ fn a_table_of_bytes_picks_the_word() {
         .map(|entry| entry.entry_address)
         .collect();
     assert_eq!(places, slots.map(|slot| 0x40_105d + 4 * slot as u64));
+}
+
+/// The byte is loaded into the register that held the index, and one way out
+/// returns what the register holds: the index behind the bound, the byte
+/// behind the table. The jump reads the byte alone, so the two could have one
+/// variable, and `switch` then tested the byte against values of the index. A
+/// text of 0.2.6 keeps that; with semantic bit 88 the index is read at the jump.
+#[test]
+fn a_switch_behind_a_table_of_bytes_tests_the_index() {
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+    let mut mapped = Mapped::new();
+    // The word of the second row is the default, a bare `ret`.
+    mapped.words[1] = DEFAULT as u32;
+    // mov ecx, [esp + 4]; mov eax, [ecx + 0x18]; cmp eax, 7; ja default;
+    // movzx eax, byte [eax + map]
+    let mut code = vec![0x8b, 0x4c, 0x24, 4, 0x8b, 0x41, 0x18, 0x83, 0xf8, 7];
+    default_if(&mut code, 0x77);
+    code.extend([0x0f, 0xb6, 0x80]);
+    code.extend(mapped.map_at.to_le_bytes());
+    let graph = mapped.graph_of(code, &[0xc3]);
+    assert!(table(&graph).unwrap().index_remap.is_some());
+    // Whether the variable of the switch takes the byte in front of it.
+    let overwritten = |profile| {
+        let text = run(&graph, &Context::for_profile(profile))
+            .decompilation
+            .text();
+        let (before, rest) = text.split_once("switch (").expect("a switch");
+        let (tested, _) = rest.split_once(')').unwrap();
+        assert!(rest.contains("case 3: case 4:"), "{text}");
+        assert!(before.contains(&format!("{tested} > 7")), "{text}");
+        // The byte is loaded here, or in the one case that returns it.
+        assert!(text.contains(&format!("({tested} + 0x401055)")), "{text}");
+        let assignment = format!("{tested} = ");
+        before.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with(&assignment) && line.contains("0x401055")
+        })
+    };
+    assert!(overwritten(profile::before_outputs_027()));
+    assert!(!overwritten(profile::current()));
 }
 
 #[test]

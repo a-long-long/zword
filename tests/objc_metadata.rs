@@ -684,15 +684,22 @@ fn type_encodings_decode_only_when_unambiguous() {
 /// Review fix: a relative method list's name offset is a selector
 /// reference outside the shared cache (objc4 `getSmallNameAsSELRef`); an
 /// offset straight to a string is not read as a name, and a list flagged
-/// with shared-cache selector offsets (0x40000000) is not read at all.
+/// with shared-cache offsets of selectors (0x40000000) or of types as well
+/// (0x20000000) is not read at all.
 #[test]
 fn relative_method_names_are_read_only_through_selector_references() {
+    for flags in [0xC000_0000, 0xA000_0000, 0xE000_0000] {
+        names_are_read_only_through_selector_references(flags);
+    }
+}
+
+fn names_are_read_only_through_selector_references(flags: u32) {
     let mut m = fixture(CPU_TYPE_ARM64);
     // Foo's instance method: the name offset points at "doThing:with:" in
     // __objc_methname instead of at its selector reference.
     m.rel(a(0x5508), a(0x2010));
     // Foo's class method list: relative with direct shared-cache selectors.
-    m.u32(a(0x5540), 0xC000_0000 | 12);
+    m.u32(a(0x5540), flags | 12);
     let (_, objc) = parsed(&m);
     let foo = objc
         .classes
@@ -716,6 +723,46 @@ fn relative_method_names_are_read_only_through_selector_references() {
         "{:?}",
         foo.problems
     );
+}
+
+/// In the shared cache a list says with 0x20000000 that its types count from
+/// the selector base, as its names do. Without it they count from the entry.
+#[test]
+fn method_types_count_from_where_their_list_says() {
+    const BASE: u64 = 0x2000;
+    const TYPES: u64 = 0x2410;
+    const NAME: u64 = 0x2010;
+    let read_from = |base: u64, flags: u32, types: u32| {
+        let mut m = fixture(CPU_TYPE_ARM64);
+        m.u32(a(0x5500), flags | 12);
+        m.u32(a(0x5508), NAME.wrapping_sub(base) as u32);
+        m.u32(a(0x550C), types);
+        let mut meta = MachoMeta::from_file_bytes(&m.finish()).expect("fixture parses");
+        meta.relative_selector_base = Some(a(base));
+        let objc = objc::parse(&meta, &PlainPointers { meta: &meta });
+        let mut classes = objc.classes.iter();
+        let class = classes.find(|class| class.name.as_deref() == Some("Foo"));
+        let class = class.unwrap();
+        let method = &class.methods.instance[0];
+        assert_eq!(method.selector, "doThing:with:", "{flags:#x}");
+        let said = class.problems.iter().any(|p| p.contains("type encoding"));
+        (method.types.clone(), said)
+    };
+    let read = |flags, types| read_from(BASE, flags, types);
+    let expected = Some("v32@0:8@16q24".to_owned());
+    let from_base = (TYPES - BASE) as u32;
+    let from_entry = TYPES.wrapping_sub(0x550C) as u32;
+    assert_eq!(read(0xE000_0000, from_base), (expected.clone(), false));
+    assert_eq!(read(0xA000_0000, from_base), (expected.clone(), false));
+    assert_eq!(read(0xC000_0000, from_entry), (expected, false));
+    // Nothing is there: no type, and the class says so.
+    assert_eq!(read(0xE000_0000, 0x7fff_0000), (None, true));
+    // The offset has no sign: a type below the base cannot be named, and the
+    // string that is there is not taken for one. The name's offset has a sign.
+    let base = TYPES + 0x10;
+    let below = TYPES.wrapping_sub(base) as u32;
+    assert_eq!(below, 0xffff_fff0);
+    assert_eq!(read_from(base, 0xE000_0000, below), (None, true));
 }
 
 fn query(

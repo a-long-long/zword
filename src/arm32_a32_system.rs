@@ -17,6 +17,9 @@
 //!   `ASR`, `ROR Rd, Rm, Rs`; the decoder takes the data-processing class
 //!   with a register shift except these two), which write Rd and continue.
 //! - the barriers `DMB`, `DSB` and `ISB` (unconditional), which continue.
+//! - `CPS` and `CLREX` (unconditional), which continue; under
+//!   `DecodeProfile::RawFrames` and `DecodeProfile::RawHints` only. `CPS` may
+//!   change the mode, and with it which SP and LR the registers are.
 //! - the media instructions (Arm ARM A5.4): parallel add and subtract,
 //!   packing, unpacking, saturation, reversal, signed multiplies and
 //!   divides, `USAD8`, and the bitfield instructions. Each writes general
@@ -44,6 +47,9 @@ pub(crate) enum Kind {
     },
     /// `DSB`, `DMB` or `ISB` with its option.
     Barrier(&'static str),
+    /// `CPS`, `CPSIE` or `CPSID`, with or without a mode.
+    ProcessorState,
+    ClearExclusive,
     /// The `NOP` hint with the condition always (`arm32::A32_NOP`), under
     /// `DecodeProfile::Frames` only.
     Nop,
@@ -157,6 +163,29 @@ pub(super) fn decode(word: u32) -> Option<Extension> {
         }
         _ => None,
     }
+}
+
+/// `CPS` (1111 0001 0000 imod M 0 0000000 AIF 0 mode) and `CLREX`. The forms
+/// of `CPS` the architecture calls unpredictable keep no flow.
+pub(super) fn processor_state(word: u32) -> Option<Extension> {
+    let next = |kind| Some(Extension::A32System(kind, word, FlowControl::Next));
+    if word == 0xf57f_f01f {
+        return next(Kind::ClearExclusive);
+    }
+    if word & 0xfff1_fe20 != 0xf100_0000 {
+        return None;
+    }
+    let (imod, changes_mode) = ((word >> 18) & 3, word & 0x2_0000 != 0);
+    let (masks, mode) = ((word >> 6) & 7, word & 31);
+    let defined = match imod {
+        0 => changes_mode && masks == 0,
+        1 => false,
+        _ => masks != 0,
+    };
+    if !defined || !changes_mode && mode != 0 {
+        return Some(Extension::Unsupported);
+    }
+    next(Kind::ProcessorState)
 }
 
 /// `DSB`, `DMB` or `ISB` (1111 0101 0111 1111 1111 0000 01op option).
@@ -358,6 +387,25 @@ impl Kind {
                 15 => format!("{name} sy"),
                 option => format!("{name} #{option}"),
             },
+            Self::ProcessorState => {
+                let mut text = match (word >> 18) & 3 {
+                    2 => "cpsie ",
+                    3 => "cpsid ",
+                    _ => "cps",
+                }
+                .to_owned();
+                for (bit, letter) in [(8, 'a'), (7, 'i'), (6, 'f')] {
+                    if word >> bit & 1 != 0 {
+                        text.push(letter);
+                    }
+                }
+                if word & 0x2_0000 != 0 {
+                    let comma = if text == "cps" { "" } else { "," };
+                    text.push_str(&format!("{comma} #{}", word & 31));
+                }
+                text
+            }
+            Self::ClearExclusive => "clrex".to_owned(),
             Self::ConditionalReturn => String::new(),
             Self::Nop => "nop".to_owned(),
             Self::Undefined => format!("udf #{}", ((word >> 8) & 0xfff) << 4 | (word & 15)),
@@ -497,5 +545,46 @@ mod tests {
             decoded(0xfe11_0f10, DecodeProfile::System).flow(),
             decoded(0xfe11_0f10, DecodeProfile::Parallel).flow()
         );
+    }
+
+    /// The reset code of a raw image masks interrupts and changes modes. Both
+    /// continue there; ELF code is read as it was.
+    #[test]
+    fn processor_state_changes_continue_in_raw_images_only() {
+        for (word, text) in [
+            (0xf10c_00c0_u32, "cpsid if"),
+            (0xf108_0080, "cpsie i"),
+            (0xf102_0013, "cps #19"),
+            (0xf10e_00d2, "cpsid if, #18"),
+            (0xf57f_f01f, "clrex"),
+        ] {
+            assert!(decoded(word, DecodeProfile::Hints).unknown_flow());
+            for profile in [DecodeProfile::RawHints, DecodeProfile::RawFrames] {
+                let raw = decoded(word, profile);
+                assert_eq!(raw.flow(), Some(FlowControl::Next), "{word:08x}");
+                assert_eq!(raw.text(), text);
+            }
+        }
+        // Unpredictable: no mask bit, a mode without M, masks without imod,
+        // imod 1, nothing at all. And SETEND, after which memory is read in
+        // another byte order: nothing here follows that.
+        for word in [
+            0xf10c_0000_u32,
+            0xf10c_00d3,
+            0xf102_0093,
+            0xf104_00c0,
+            0xf100_0000,
+            0xf101_0200,
+        ] {
+            let raw = decoded(word, DecodeProfile::RawHints);
+            assert!(raw.unknown_flow(), "{word:08x}");
+        }
+        // MSR CPSR_c, from a register and as a constant, in both.
+        for word in [0xe121_f000_u32, 0xe321_f0d3] {
+            for profile in [DecodeProfile::Hints, DecodeProfile::RawHints] {
+                let flow = decoded(word, profile).flow();
+                assert_eq!(flow, Some(FlowControl::Next), "{word:08x}");
+            }
+        }
     }
 }

@@ -1655,7 +1655,7 @@ fn a_function_that_does_not_touch_the_register_keeps_it_on_each_cpu() {
             let mut functions = names.functions.iter();
             let found = functions.find(|(_, entry)| entry.raw() == name);
             let (&address, _) = found.unwrap_or_else(|| panic!("no {name} in {file}"));
-            names.no_result(address)
+            names.no_result(address, false)
         };
         assert_eq!(left("sets_shared"), Some(NoResult::Kept), "{file}");
         assert_eq!(left("only_sets"), Some(NoResult::Kept), "{file}");
@@ -1663,6 +1663,152 @@ fn a_function_that_does_not_touch_the_register_keeps_it_on_each_cpu() {
         assert_eq!(left("counted"), None, "{file}");
         assert_eq!(left("counts_then_sets"), None, "{file}");
         assert_eq!(left("sets_if_none"), None, "{file}");
+    }
+}
+
+/// The functions that the headers of a runtime declare without a result count
+/// only where the question asks for them, as imports, and not where the file has
+/// a function of that name.
+#[test]
+fn a_runtime_function_without_a_result_counts_where_it_is_asked_for() {
+    use super::super::callee_reads::StoredReads;
+    use super::super::void_callees::NoResult;
+    let files: [(&str, &[u8]); 4] = [
+        (
+            "arm64.dylib",
+            include_bytes!("../../tests/fixtures/runtime_void/arm64.dylib"),
+        ),
+        (
+            "x86_64.dylib",
+            include_bytes!("../../tests/fixtures/runtime_void/x86_64.dylib"),
+        ),
+        (
+            "aarch64.so",
+            include_bytes!("../../tests/fixtures/runtime_void/aarch64.so"),
+        ),
+        (
+            "x86_64.so",
+            include_bytes!("../../tests/fixtures/runtime_void/x86_64.so"),
+        ),
+    ];
+    for (file, bytes) in files {
+        let bytes: Arc<[u8]> = bytes.into();
+        let open = || Image::open_snapshot_bytes(file.as_ref(), bytes.clone()).unwrap();
+        let tables = Some(CalleeTables::Compact(&bytes));
+        let mut names = CalleeNames::build_with_tables(&open(), tables);
+        names.reads = Some(StoredReads::of_image(open()));
+        let address = |name: &str| {
+            let mut functions = names.functions.iter();
+            let found = functions.find(|(_, entry)| {
+                entry.raw().trim_start_matches('_') == name.trim_start_matches('_')
+            });
+            *found.unwrap_or_else(|| panic!("no {name} in {file}")).0
+        };
+        for name in ["objc_release", "swift_release", "__cxa_end_catch"] {
+            let callee = Callee::Address(address(name));
+            assert!(names.runtime_void(&callee), "{file} {name}");
+            assert!(!names.declared_void(&callee), "{file} {name}");
+        }
+        for name in ["objc_retain", "objc_storeWeak", "CFRelease", "calls_own"] {
+            let callee = Callee::Address(address(name));
+            assert!(!names.runtime_void(&callee), "{file} {name}");
+        }
+        // The runtime of GNUstep returns the value from `objc_storeStrong`.
+        let stores = Entry::new(
+            "objc_storeStrong",
+            "objc_storeStrong",
+            None,
+            NameSource::ImportStub,
+        );
+        let others = CalleeNames {
+            format: names.format.clone(),
+            architecture: names.architecture.clone(),
+            functions: [(0x10, stores)].into_iter().collect(),
+            ..CalleeNames::default()
+        };
+        let stores = others.runtime_void(&Callee::Address(0x10));
+        assert_eq!(stores, names.format == "macho", "{file}");
+        let left = |name, runtime| names.no_result(address(name), runtime);
+        assert_eq!(left("releases_two", false), None, "{file}");
+        assert_eq!(left("calls_it", false), None, "{file}");
+        let nothing = Some(NoResult::Leftover);
+        assert_eq!(left("releases_two", true), nothing, "{file}");
+        // It ends in a jump to `releases_two`, where the analysis of x86-64
+        // code ends the function and that of AArch64 code reads on.
+        assert_eq!(left("calls_it", true), nothing, "{file}");
+        assert_eq!(left("calls_passes_on", true), nothing, "{file}");
+        for name in [
+            "retains_behind",
+            "number_behind",
+            "calls_own",
+            "retains_one",
+            "retains_or_not",
+        ] {
+            assert_eq!(names.no_result(address(name), true), None, "{file} {name}");
+        }
+    }
+}
+
+/// The runtime declares what a call through a plain stub of a Mach-O file takes
+/// and gives. The outputs of 0.2.7 know it, and a text of 0.2.6 stays as it was.
+#[test]
+fn a_plain_stub_has_the_contract_of_its_library_under_bit_88_only() {
+    use super::super::pipeline::{self, Context};
+    use super::super::profile;
+    let files: [(&str, &str, &[u8]); 2] = [
+        (
+            "arm64.dylib",
+            "x1",
+            include_bytes!("../../tests/fixtures/objc_stubs/arm64.dylib"),
+        ),
+        (
+            "x86_64.dylib",
+            "rsi",
+            include_bytes!("../../tests/fixtures/objc_stubs/x86_64.dylib"),
+        ),
+    ];
+    for (file, second, bytes) in files {
+        let bytes: Arc<[u8]> = bytes.into();
+        let image = Image::open_snapshot_bytes(file.as_ref(), bytes.clone()).unwrap();
+        let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+        let address = |name: &str| {
+            let found = names
+                .functions
+                .iter()
+                .find(|(_, entry)| entry.raw() == name);
+            *found.unwrap_or_else(|| panic!("no {name} in {file}")).0
+        };
+        let stores = Callee::Address(address("_objc_storeStrong"));
+        let releases = Callee::Address(address("_objc_release"));
+        let ask = || (names.prototype(&stores), names.returns_void(&releases));
+        assert_eq!(ask(), (None, false), "{file}");
+        {
+            let _known = plain_stubs(true);
+            let (prototype, void) = ask();
+            assert_eq!(prototype.map(|found| found.parameters), Some(2), "{file}");
+            assert!(void, "{file}");
+            let _older = plain_stubs(false);
+            assert_eq!(ask(), (None, false), "{file}");
+        }
+        assert_eq!(ask(), (None, false), "{file}");
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 4096,
+            max_blocks: 256,
+        };
+        let graph = crate::analysis::analyze_function(&image, address("_sets"), limits).unwrap();
+        let call = |dispatcher| {
+            let output = pipeline::run_with(&graph, &Context::for_profile(dispatcher), &names);
+            let text = output.decompilation.text();
+            let line = text.lines().find(|line| line.contains("objc_storeStrong("));
+            line.unwrap_or_else(|| panic!("no call: {text}")).to_owned()
+        };
+        let (now, before) = (
+            call(profile::current()),
+            call(profile::before_outputs_027()),
+        );
+        assert!(now.ends_with(&format!(", {second});")), "{file}: {now}");
+        assert!(!before.contains(second), "{file}: {before}");
     }
 }
 
@@ -1701,7 +1847,7 @@ fn a_function_that_calls_free_last_leaves_nothing_on_each_cpu() {
             let mut functions = names.functions.iter();
             let found = functions.find(|(_, entry)| entry.raw() == name);
             let (&address, _) = found.unwrap_or_else(|| panic!("no {name} in {file}"));
-            names.no_result(address)
+            names.no_result(address, false)
         };
         assert_eq!(left("frees_field"), Some(NoResult::Leftover), "{file}");
         assert_eq!(left("calls_it"), Some(NoResult::Leftover), "{file}");

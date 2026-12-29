@@ -6,6 +6,14 @@ pub(crate) const MACHO_PAD_ENTRY_WARNING: &str =
     "Mach-O exception cleanup entry state is unmodeled";
 /// The prefix of each warning of the pads' detached traversal.
 pub(crate) const MACHO_DETACHED_WARNING_PREFIX: &str = "Mach-O exception cleanup: ";
+/// The warning of a function whose table names caught types and whose
+/// personality routine is none of [`supported_personality`]: no pad is read.
+pub(crate) const MACHO_TYPED_TABLE_WARNING: &str =
+    "Mach-O typed LSDA personality binding is unverified";
+/// The warning of a function whose table has more than [`MAX_CLEANUP_ROWS`]
+/// call sites: no pad is read.
+pub(crate) const MACHO_LONG_TABLE_WARNING: &str =
+    "Mach-O exception cleanup call-site limit reached";
 use std::num::NonZeroU64;
 use std::ops::Range;
 
@@ -71,6 +79,8 @@ pub struct MachoLsdaTypeTableEvidence {
 pub struct MachoLsdaPersonalityEvidence {
     pub slot_address: u64,
     pub slot_file_offset: u64,
+    /// Where the four bytes are that name the slot: an entry of the compact
+    /// unwind index's personality array, or the pointer of a CIE.
     pub table_file_offset: u64,
     pub table_bytes: String,
     pub fixup_format: u16,
@@ -285,10 +295,7 @@ pub(super) fn append(
             table
         }
         Ok(_) => {
-            unmodeled(
-                graph,
-                "Mach-O exception cleanup call-site limit reached".to_owned(),
-            );
+            unmodeled(graph, MACHO_LONG_TABLE_WARNING.to_owned());
             return;
         }
         Err(reason) => {
@@ -309,10 +316,7 @@ pub(super) fn append(
     };
     let macho_lsda_type_table = if let Some(base_file_offset) = table.type_table_base {
         let Some(personality) = personality_evidence(image, owner) else {
-            unmodeled(
-                graph,
-                "Mach-O typed LSDA personality binding is unverified".to_owned(),
-            );
+            unmodeled(graph, MACHO_TYPED_TABLE_WARNING.to_owned());
             return;
         };
         Some(MachoLsdaTypeTableEvidence {

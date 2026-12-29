@@ -196,6 +196,16 @@ impl HexText {
     }
 }
 
+impl HexText {
+    /// The digits, without the check that they are text.
+    pub(crate) fn digits(&self) -> &[u8] {
+        match &self.0 {
+            HexStorage::Inline { digits, len } => &digits[..usize::from(*len)],
+            HexStorage::Heap(text) => text.as_bytes(),
+        }
+    }
+}
+
 impl Deref for HexText {
     type Target = str;
     fn deref(&self) -> &str {
@@ -241,10 +251,21 @@ pub(crate) trait HexArg {
 
 impl HexArg for &str {
     fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
+        self.as_bytes().decode_into(buffer)
+    }
+
+    fn decode(self) -> Option<Vec<u8>> {
+        self.as_bytes().decode()
+    }
+}
+
+/// The digits as bytes: anything that is no digit has no value.
+impl HexArg for &[u8] {
+    fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
         if !self.len().is_multiple_of(2) {
             return None;
         }
-        for (index, pair) in self.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in self.chunks_exact(2).enumerate() {
             let byte = decode_hex_pair(pair)?;
             if let Some(output) = buffer.get_mut(index) {
                 *output = byte;
@@ -258,7 +279,7 @@ impl HexArg for &str {
             return None;
         }
         let mut bytes = Vec::with_capacity(self.len() / 2);
-        for pair in self.as_bytes().chunks_exact(2) {
+        for pair in self.chunks_exact(2) {
             bytes.push(decode_hex_pair(pair)?);
         }
         Some(bytes)
@@ -287,21 +308,21 @@ impl HexArg for &RecordBytes {
 
 impl HexArg for HexText {
     fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
-        (*self).decode_into(buffer)
+        self.digits().decode_into(buffer)
     }
 
     fn decode(self) -> Option<Vec<u8>> {
-        (*self).decode()
+        self.digits().decode()
     }
 }
 
 impl HexArg for &HexText {
     fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
-        (**self).decode_into(buffer)
+        self.digits().decode_into(buffer)
     }
 
     fn decode(self) -> Option<Vec<u8>> {
-        (**self).decode()
+        self.digits().decode()
     }
 }
 

@@ -54,7 +54,23 @@ pub trait Memory {
     fn code(&self, address: u64, len: usize) -> Option<Vec<u8>>;
     /// Up to `max` mapped bytes at `address`, or `None`.
     fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>>;
+    /// The import the loader writes into the slot at `address`, or `None`
+    /// when the import tables of a PE image have no slot there.
+    fn pe_import(&self, _address: u64) -> Option<PeImport<'_>> {
+        None
+    }
 }
+
+/// What the import tables of a PE image say about one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeImport<'a> {
+    Name(&'a str),
+    /// Bound by ordinal, or claimed by two imports: no name to compare.
+    Nameless,
+}
+
+/// How COFF objects name the slot of the import `X`: `__imp_X`.
+const PE_SLOT_PREFIX: &str = "__imp_";
 
 struct Group {
     key_len: usize,
@@ -485,6 +501,17 @@ fn check(
             let Ok(expected) = std::str::from_utf8(&reference.target) else {
                 return Check::Unknown;
             };
+            // `__imp_X` is the slot of `X`, not `X`: a function of that name
+            // in the image confirms nothing.
+            if let Some(import) = expected.strip_prefix(PE_SLOT_PREFIX)
+                && let Some(bound) = memory.pe_import(target)
+            {
+                return match bound {
+                    PeImport::Name(name) if index.same_name(name, import) => Check::Confirmed,
+                    PeImport::Name(_) => Check::Contradicted,
+                    PeImport::Nameless => Check::Unknown,
+                };
+            }
             match hard.get(&target) {
                 Some(actual) if !actual.is_empty() => {
                     if actual.iter().any(|name| index.same_name(name, expected)) {
@@ -747,6 +774,22 @@ mod tests {
         data: Vec<u8>,
     }
 
+    /// Code beside the import slots of a PE image.
+    struct WithSlots(Bytes, HashMap<u64, Option<&'static str>>);
+
+    impl Memory for WithSlots {
+        fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.code(address, len)
+        }
+        fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
+            self.0.bytes(address, max)
+        }
+        fn pe_import(&self, address: u64) -> Option<PeImport<'_>> {
+            let name = self.1.get(&address)?;
+            Some(name.map_or(PeImport::Nameless, PeImport::Name))
+        }
+    }
+
     impl Memory for Bytes {
         fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
             let start = usize::try_from(address.checked_sub(self.base)?).ok()?;
@@ -909,6 +952,64 @@ mod tests {
         assert_eq!(rows[0].status, "rejected");
         assert!(!rows[0].shown);
         assert_eq!((counts.ambiguous, counts.rejected_by_reference), (0, 1));
+    }
+
+    #[test]
+    fn an_import_slot_is_compared_as_a_slot() {
+        let masks = vec![Mask {
+            offset: 20,
+            bits: vec![0; 4],
+        }];
+        let code = body(6);
+        let slot = |name: &str| Reference {
+            offset: 20,
+            kind: RefKind::Data,
+            adjust: 4,
+            target: name.as_bytes().to_vec(),
+        };
+        let index = Index::new(
+            vec![set(vec![signature(
+                "waits",
+                &code,
+                masks.clone(),
+                vec![slot("__imp_Sleep")],
+            )])],
+            Arch::X86_64,
+        );
+        let mut data = code.clone();
+        data[20..24].copy_from_slice(&(0x5000i32 - 0x1000 - 24).to_le_bytes());
+        // What the image names at 0x5000, and what its import tables say.
+        let decided = |named: Option<&str>, bound: Option<Option<&'static str>>| {
+            let memory = WithSlots(
+                Bytes {
+                    base: 0x1000,
+                    data: data.clone(),
+                },
+                bound.map(|bound| (0x5000, bound)).into_iter().collect(),
+            );
+            let names = named
+                .map(|name| (0x5000, vec![name.to_owned()]))
+                .into_iter()
+                .collect();
+            let (rows, _, _) = run(&index, &memory, &[0x1000], &names, || true);
+            (rows[0].status.clone(), rows[0].references.confirmed)
+        };
+        let matched = |confirmed| ("matched".to_owned(), confirmed);
+        let rejected = ("rejected".to_owned(), 0);
+        // The slot of that import, whether or not the image names it too.
+        assert_eq!(decided(Some("Sleep"), Some(Some("Sleep"))), matched(1));
+        assert_eq!(decided(None, Some(Some("Sleep"))), matched(1));
+        // The slot of another import.
+        assert_eq!(decided(Some("Beep"), Some(Some("Beep"))), rejected);
+        // An ordinal says neither yes nor no.
+        assert_eq!(decided(None, Some(None)), matched(0));
+        assert_eq!(decided(Some("ordinal_7"), Some(None)), matched(0));
+        // A function named `Sleep` is not the slot of one.
+        assert_eq!(decided(Some("Sleep"), None), rejected);
+        // A symbol table that names the slot as the object does, and an
+        // address nothing is known about: as before.
+        assert_eq!(decided(Some("__imp_Sleep"), None), matched(1));
+        assert_eq!(decided(None, None).0, "matched");
     }
 
     #[test]

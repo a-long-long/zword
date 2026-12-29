@@ -1363,8 +1363,7 @@ pub(crate) fn model_calls(
                     _ => None,
                 })
                 .flatten();
-            let keeps = (schema_version
-                >= crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION)
+            let keeps = (schema_version >= crate::ir::X86_16_CALLEE_PRESERVES_IR_SCHEMA_VERSION)
                 .then(|| match &target {
                     ControlTarget::Direct { address } => {
                         preserves.get(address).copied().unwrap_or(0)

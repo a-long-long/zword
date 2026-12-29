@@ -15,7 +15,7 @@ use super::{
     pattern::BytePattern,
     stream_cache,
 };
-use crate::{nav_format::Source, onecall::Session, store, sweep};
+use crate::{batch_pack::HeldContainers, nav_format::Source, onecall::Session, store, sweep};
 
 /// Bytes read from the file at a time.
 pub const CHUNK: usize = 1024 * 1024;
@@ -563,6 +563,12 @@ pub struct GraphStream<'a> {
     ordinal: usize,
     previous_end: Option<u64>,
     scratch: String,
+    /// The stream reads the graph of every candidate, most of them from a few
+    /// containers. None where the folder has no valid name: then no graph can
+    /// be read either, and each says so. None also for a store whose files are
+    /// not kept open anyway ([`store::trust::checks_are_settled`]): each read
+    /// would ask again whether they may be.
+    _containers: Option<HeldContainers>,
     pub stats: Rc<RefCell<GraphStats>>,
 }
 
@@ -596,6 +602,9 @@ impl<'a> GraphStream<'a> {
             ordinal: 0,
             previous_end: None,
             scratch: String::new(),
+            _containers: store::trust::checks_are_settled(session.root)
+                .then(|| HeldContainers::new(session.root, session.binary_id).ok())
+                .flatten(),
             stats,
         }
     }

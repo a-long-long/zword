@@ -47,6 +47,10 @@ pub struct GraphSideInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_mode: Option<ArmMode>,
     pub call_targets: Vec<u64>,
+    /// What each return of a DOS program leaves in registers and flags
+    /// (`dos_results`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dos_returns: super::dos_results::Left,
     /// Jump-table evidence by the address of its indirect jump.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump_tables: Vec<(u64, JumpTableEvidence)>,
@@ -74,6 +78,10 @@ pub struct GraphSideInfo {
     /// analysis (see `crate::callee_effects`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_across_calls: Vec<(u64, Vec<String>)>,
+    /// Those of them that the callee's code alone shows, one bit for each of
+    /// `callee_effects::candidates` (`kept_registers::add`).
+    #[serde(skip)]
+    pub(super) kept_by_code: std::collections::BTreeMap<u64, u32>,
     /// Calls after which the function reads the second integer result
     /// register and the callee is not known to return a value there
     /// (`second_registers::keep`).
@@ -160,7 +168,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 20] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 21] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -187,6 +195,8 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 20] = [
     crate::analysis::BARE_RETURNS_WARNING_PREFIX,
     // Which register a call through a `BX Rn` routine reads.
     crate::gba_flow::REGISTER_CALL_PREFIX,
+    // A transfer of a DOS program, which the text explains where it is.
+    crate::mz::WARNING_PREFIX,
 ];
 
 pub(super) fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
@@ -247,6 +257,18 @@ impl GraphSideInfo {
             arm_mode: graph.arm_mode,
             graph_partial: has_unaccounted_gaps(graph),
             call_targets: graph.call_targets.clone(),
+            dos_returns: if graph.format == crate::mz::FORMAT {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .filter_map(|record| {
+                        Some((record.address, crate::ir::dos_return_note(record)?))
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            },
             jump_tables: graph
                 .blocks
                 .iter()
@@ -285,6 +307,7 @@ impl GraphSideInfo {
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
+            kept_by_code: Default::default(),
             kept_across_calls: graph
                 .warnings
                 .iter()
@@ -1238,15 +1261,35 @@ pub(crate) fn signature_both_ways(
 /// document, a PE resource note, PE32 import thunks), the whole run is
 /// made. The unwind-parts layer changes no signature: the status it read
 /// before the layer is the one the signature reads.
+#[cfg(test)]
 pub(crate) fn read_signature(
     graph: FunctionGraph,
     requested: &'static SemanticProfile,
     callees: &dyn CalleeSource,
 ) -> Option<super::library_types::BodySignature> {
+    read_signature_unless(graph, requested, callees, &mut |_| false)
+}
+
+/// [`read_signature`], without an answer where `known` has the one under the
+/// profile that the graph selects. Two requests for which a graph selects the
+/// same profile make the same text. `known` is asked only of a profile for
+/// which the graph selects that profile itself, and not of `requested`.
+pub(crate) fn read_signature_unless(
+    graph: FunctionGraph,
+    requested: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+    known: &mut dyn FnMut(&'static SemanticProfile) -> bool,
+) -> Option<super::library_types::BodySignature> {
     let context = Context::for_profile(requested);
     super::cancel::scoped(context.token(), || {
         let facts = super::graph_facts::GraphFacts::default();
         let profile = facts.select_with_callees(requested, &graph, callees);
+        if profile.id != requested.id
+            && facts.select_with_callees(profile, &graph, callees).id == profile.id
+            && known(profile)
+        {
+            return None;
+        }
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
         if profile.is_legacy()
@@ -1976,6 +2019,8 @@ fn native_forked(
     // A push of a callee that only makes room on the stack reads nothing, nor
     // does an instruction that clears a register.
     let _taken_reads = super::callee_reads::taken_reads(profile.has_outputs_025_later());
+    let _stub_reads = super::callee_reads::reads_behind_stubs(profile.has_outputs_027());
+    let _plain_stubs = super::callees::plain_stubs(profile.has_outputs_027());
     // The valid-C layer: the x87 register-clearing runs change no tracked
     // state (`x87`). Before everything else, so the stored IR is the one
     // the HIR was built from.
@@ -2019,6 +2064,13 @@ fn native_forked(
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
+        if profile.has_outputs_027()
+            && let Some(side) = side.as_mut()
+        {
+            let candidates = crate::callee_effects::candidates(&side.architecture, &side.format);
+            side.kept_by_code =
+                super::kept_registers::add(&ir, candidates, &mut side.kept_across_calls, callees);
+        }
         if let Some(side) = side.as_ref() {
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
         }
@@ -2307,6 +2359,16 @@ fn native_forked(
     if let Some(plan) = &m68k_plan {
         sites.left_returns = plan.observed();
     }
+    // A DOS program: AX, and the registers each return leaves
+    // (`dos_results`).
+    let dos_left = side
+        .as_ref()
+        .filter(|side| side.format == crate::mz::FORMAT)
+        .map(|side| side.dos_returns.clone());
+    if let Some(left) = &dos_left {
+        sites.sixteen_bit_result = true;
+        sites.left_returns = super::dos_results::observed(left);
+    }
     // The registers beside the arguments that this function makes for its
     // caller. What the functions called do with them is asked for behind the
     // build (`build_asking`).
@@ -2527,6 +2589,10 @@ fn native_forked(
                 if let Some(plan) = &retry_m68k {
                     retry_sites.left_returns = plan.observed();
                 }
+                if let Some(left) = &dos_left {
+                    retry_sites.sixteen_bit_result = true;
+                    retry_sites.left_returns = super::dos_results::observed(left);
+                }
                 side_registers_of(&again, Some(&trimmed_side), &mut retry_sites);
                 trimmed_side.float_sites = retry_sites.clone();
                 let (retried, asked) = build_asking(
@@ -2596,7 +2662,14 @@ fn native_forked(
                         .retain(|issue| issue.kind != IssueKind::SourcePartial);
                 }
             }
+            function.inside_frame =
+                profile.has_outputs_027() && side.as_ref().is_some_and(|side| side.landing_pad);
             function.joined_lanes = profile.has_outputs_025_later();
+            function.dos_program = dos_left.is_some();
+            function.copied_unknowns = profile.has_outputs_027()
+                && side
+                    .as_ref()
+                    .is_none_or(|side| super::summary::returns_copies(&side.architecture));
             // What the function itself does with the registers in which its
             // convention passes nothing. Simplification can drop the marks of
             // that, so they are looked for in front of it.
@@ -2630,6 +2703,10 @@ fn native_forked(
             // the function partial, at each return that leaves it.
             if let Some(plan) = &m68k_plan {
                 super::m68k_results::settle(&mut function, plan);
+            }
+            // So does one a function of a DOS program leaves outside AX.
+            if let Some(left) = &dos_left {
+                super::dos_results::settle(&mut function, left);
             }
             // Simplification spends what construction left of the
             // function's budget. At a cap it stops with a valid, partially
@@ -2827,7 +2904,19 @@ fn native_forked(
                 } else {
                     Vec::new()
                 };
-                let read_since = super::read_since::ReadSince::new(&ir, spent);
+                let carried = side.as_ref().map(|side| {
+                    let candidates =
+                        crate::callee_effects::candidates(&side.architecture, &side.format);
+                    super::kept_registers::carried(&ir, candidates, &side.kept_by_code)
+                });
+                let read_since = super::read_since::ReadSince::new(&ir, spent)
+                    .with_carried(carried.unwrap_or_default())
+                    .with_lists_by_reads(
+                        profile.has_outputs_027()
+                            && side.as_ref().is_some_and(|side| {
+                                calls::goes_on_by_reads(&side.format, &side.architecture)
+                            }),
+                    );
                 let mut table = calls::recover_with_objc_arc(
                     &function,
                     callees,
@@ -3338,11 +3427,13 @@ fn typed_text(
         .then(|| profile::callee_reader(profile));
     // The readable-declarations layer: a `void` callee's
     // leftover register that only reaches returns is no result.
+    let mut void_tails = Vec::new();
     let mut forgotten = match side {
         Some(side) if profile.has_readable_declarations() => {
             let super::library_types::VoidResults {
                 mut results,
                 tail_result,
+                tails,
             } = super::library_types::void_call_results(
                 function,
                 &table,
@@ -3352,11 +3443,19 @@ fn typed_text(
                 callee_types,
             );
             if profile.has_outputs_025_later() {
-                super::void_callees::keep_typed(function, callees, &results);
+                let runtime = profile.has_outputs_027();
+                let convention = super::calls::function_convention(ir, Some(side), profile);
+                let arguments = convention.and_then(|convention| {
+                    super::void_callees::copied_arguments(convention, profile)
+                });
+                super::void_callees::keep_typed(
+                    function, runtime, &mut table, callees, &results, arguments,
+                );
             }
             if tail_result {
                 results.clear();
             }
+            void_tails = tails;
             let forgotten = super::readable_declarations::forget_void_results(function, &results);
             if profile.has_outputs_025_later() {
                 super::void_callees::forget_typed(function, ir, Some(side), profile, &results);
@@ -3388,6 +3487,9 @@ fn typed_text(
             )
         })
         .flatten();
+    if unread.is_none() {
+        super::void_callees::keep_at_jumps(function, callees, &void_tails);
+    }
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -3404,6 +3506,11 @@ fn typed_text(
     super::explicit_returns::settle(function, false, false, callees);
     let convention = calls::function_convention(ir, side, profile)
         .map(|convention| calls::i386::with_tail_pops(convention, function));
+    // So is one that only some paths set, but a caller has to know of it: the
+    // signature shows it as well.
+    if profile.has_outputs_027() && unread.is_none() {
+        super::one_path_results::settle(function, ir);
+    }
     let floats = convention.and_then(|convention| {
         if profile.has_outputs_025_later() {
             FloatArguments::of(convention)
@@ -3435,16 +3542,24 @@ fn typed_text(
         summary
     };
     let mut summary = summarized(function);
-    let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
+    // Every return of a DOS program's function with a result states AX: nothing
+    // says that a caller did not pass a value there.
+    let dos = function.dos_program;
+    let explicit =
+        (profile.has_explicit_returns() || dos) && unread.is_none() && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,
         explicit
-            && convention.is_some_and(|convention| {
-                super::explicit_returns::result_is_argument(function, convention)
-            }),
+            && (dos
+                || convention.is_some_and(|convention| {
+                    super::explicit_returns::result_is_argument(function, convention)
+                })),
         callees,
     );
+    if let Some(side) = side.filter(|_| dos) {
+        super::dos_results::settle_shown(function, &side.dos_returns);
+    }
     // The shared-results layer: a result that meets the incoming return
     // register before the return. One of the printed text alone, as above.
     // A raw AArch64 view has no convention for a function's own interface,
@@ -3535,6 +3650,17 @@ fn typed_text(
         summary.params.retain(|param| {
             !matches!(param.place, summary::ParamPlace::Register(var) if saved.contains(&var))
         });
+    }
+    // A register that only the code of a callee shows to be kept, and that is
+    // then only stored, may be none of the parameters.
+    let mut stored = 0;
+    if let Some(side) = side.filter(|side| !side.kept_by_code.is_empty()) {
+        let candidates = crate::callee_effects::candidates(&side.architecture, &side.format);
+        let behind = super::kept_registers::read_only_behind(ir, candidates, &side.kept_by_code);
+        if !behind.is_empty() {
+            let layer = profile.has_call_boundaries();
+            stored = summary::only_stored(function, &table, &mut summary, layer, &behind);
+        }
     }
     // The two register classes the body reads, with no order
     // between them: the signature lists a parameter order the
@@ -3735,8 +3861,13 @@ fn typed_text(
     // The text names a register it hands on to a call that may not take it,
     // so the header declares it, marked. Callers read `summary.params`.
     if profile.has_outputs_025_later() {
-        summary.uncertain =
-            summary::handed_on(function, &table, &summary, profile.has_call_boundaries());
+        summary.uncertain = summary::handed_on(
+            function,
+            &table,
+            &summary,
+            profile.has_call_boundaries(),
+            stored,
+        );
     }
     table.aarch64 = side.is_some_and(|side| crate::aarch64::is_aarch64(&side.architecture));
     table.arm32 = side.is_some_and(|side| side.architecture == "arm");

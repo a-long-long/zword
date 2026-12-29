@@ -65,7 +65,12 @@ pub(super) fn reason(
 pub(super) fn import(image: &Image, target: u64, isa: InstructionSet) -> Option<&str> {
     // Most images do not import it, and nothing is read of their stubs.
     let bound = image.info.format == "elf" && (isa != InstructionSet::X86 || call_cycles::active());
-    if bound && image.exiting_error_slots().is_empty() {
+    let macho = image.info.format == "macho";
+    let none = match bound {
+        true => image.exiting_error_slots().is_empty(),
+        false => !image.imports_error(|name| is_error(name, macho)),
+    };
+    if none {
         return None;
     }
     let slot = stub_slot(image, target, isa)?;
@@ -78,12 +83,19 @@ pub(super) fn import(image: &Image, target: u64, isa: InstructionSet) -> Option<
         Some(bound) => &bound.name.as_ref()?.0,
         None => image.loader_slots().get(&slot)?,
     };
+    let name = plain_name(name, macho);
+    is_error(name, false).then_some(name)
+}
+
+/// `name` without its version, and without the underscore that Mach-O puts in
+/// front of a name.
+fn plain_name(name: &str, macho: bool) -> &str {
     let name = name.split('@').next().unwrap_or(name);
-    let name = name
-        .strip_prefix('_')
-        .filter(|_| image.info.format == "macho")
-        .unwrap_or(name);
-    matches!(name, "error" | "error_at_line").then_some(name)
+    name.strip_prefix('_').filter(|_| macho).unwrap_or(name)
+}
+
+fn is_error(name: &str, macho: bool) -> bool {
+    matches!(plain_name(name, macho), "error" | "error_at_line")
 }
 
 fn decode(isa: InstructionSet, record: &InstructionRecord) -> Option<iced_x86::Instruction> {

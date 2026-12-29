@@ -202,7 +202,7 @@ impl<'r, 'a> Reader<'r, 'a> {
                 self.little = mach.endian.little;
                 self.width = if mach.is_64 { 8 } else { 4 };
             }
-            Details::Pe | Details::Gba => {}
+            Details::Pe | Details::Gba | Details::Dos => {}
         }
         if self.sections.is_empty() {
             self.sections = layout
@@ -312,14 +312,29 @@ impl<'r, 'a> Reader<'r, 'a> {
         }
     }
 
-    /// The first data name at each address that names data.
+    /// The first data name at each address that names data. In AArch64 ELF
+    /// images a mapping symbol (`$d`) is one only where there is no other.
     fn data_names(&self) -> &BTreeMap<u64, usize> {
         self.data_names.get_or_init(|| {
             let mut names = BTreeMap::new();
+            let header = &self.index.header;
+            let elf = header.format == "elf" && header.architecture == "aarch64";
+            let marks = |ordinal| {
+                elf && crate::function_index::aarch64_elf_mapping_name(
+                    self.index.name(ordinal).name,
+                )
+            };
             for ordinal in 0..self.index.name_count() {
                 let name = self.index.name(ordinal);
                 if name.kind == NameKind::Data {
-                    names.entry(name.address).or_insert(ordinal);
+                    names
+                        .entry(name.address)
+                        .and_modify(|first| {
+                            if marks(*first) {
+                                *first = ordinal;
+                            }
+                        })
+                        .or_insert(ordinal);
                 }
             }
             names

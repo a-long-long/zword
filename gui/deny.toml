@@ -1,0 +1,86 @@
+# cargo-deny policy for the desktop app, which has a lock file of its own. CI and
+# the release workflow run, in this folder,
+#   cargo deny --locked check advisories bans sources licenses
+# and a release cannot be built while any check fails. The engine's policy is
+# ../deny.toml.
+
+[graph]
+# Every target the desktop app builds for, plus the Windows GNU developer target.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound crates always fail, unmaintained and yanked ones
+# too, unless they are named below.
+unmaintained = "all"
+yanked = "deny"
+# An exception that no locked crate needs any more fails, so none outlives its
+# reason.
+unused-ignored-advisory = "deny"
+# Each of these is unmaintained, with no known vulnerability, has no patched
+# version, and is only in the Linux build: neither the Windows nor the macOS app
+# contains it. Checked on 2026-12-26.
+ignore = [
+    # The three were merged into zbus 6. The newest accesskit_unix (0.24.2, the
+    # accessibility tree of the window for screen readers) still needs zbus 5
+    # and atspi 0.29. They read messages of the user's own D-Bus session. Ends
+    # with an accesskit_unix on zbus 6.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: Linux only; no accesskit_unix on zbus 6 yet" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: Linux only; no accesskit_unix on zbus 6 yet" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: Linux only; no accesskit_unix on zbus 6 yet" },
+    # winit 0.30 draws the title bar on Wayland desktops without one of their
+    # own (GNOME) with sctk-adwaita 0.10, whose ab_glyph reads the title font of
+    # the system with ttf-parser. It never reads a file the user opens. Ends
+    # with a stable winit on sctk-adwaita 0.12, which can use skrifa instead.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: Linux only; winit 0.30 needs sctk-adwaita 0.10" },
+]
+
+[bans]
+# Duplicate versions are reported, not refused.
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "openssl-sys", reason = "no C TLS stack; the desktop app makes no outbound connections" },
+    { crate = "reqwest", reason = "the desktop app makes no outbound connections" },
+]
+
+[sources]
+# crates.io only: no git dependencies and no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+# The permissive set the locked dependencies use today, and nothing they do not
+# use. A new licence needs a decision and a look at NOTICES.md.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "BSL-1.0",
+]
+exceptions = [
+    # The fonts in this crate, not code; their texts ship with the app.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+unused-allowed-license = "deny"
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = false
